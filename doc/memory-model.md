@@ -23,7 +23,7 @@ A **snapshot** is the set of trees a commit points to. A commit's snapshot is re
 1. It is a branch head.
 2. It is the fork point of an existing branch.
 3. It is pinned in the `:datahike/gc-roots` registry (pins, checkpoints, leases; exists today).
-4. It is younger than the **reader grace**.
+4. It stopped being a branch head less than the **reader grace** ago. The grace runs from when the snapshot was replaced, not from when it was committed: a head can be a month old when a reader picks it up a moment before the next commit.
 5. The **thinning schedule** keeps it (for example one per hour for a day, one per day for a week).
 
 When none holds, the snapshot is **dropped**: the commit record keeps its metadata and lineage (id, parents, tx, time, tx-meta) and loses its tree pointers. Records are small and kept indefinitely.

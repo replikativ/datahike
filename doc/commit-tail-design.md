@@ -105,6 +105,18 @@ Cold load: 1 GET, then up to about 6 segments in parallel. Lookups and scans: th
 7. **Secondary indices** (stratum, scriptum, proximum) seal per transaction today.
 8. **Buffer budget versus branch size** on object stores.
 
+## Review findings (external review, 2026-11-18)
+
+Verified against `Branch.java` by the reviewer; not yet re-checked by us.
+
+1. **The fold as written loses data.** `projectBranch` replaces a restored branch's slots with what is pushed down. Today the writer makes that safe by serializing the branch's whole accumulated buffer into the ancestor (`assembleNested`). An incremental delta pushed onto a branch that has its own stored slots drops them.
+2. **Fold under the index comparator.** Datom equality ignores tx and added, which the temporal comparators distinguish. A set- or hash-based fold conflates entries.
+3. **`installSlots` is not enough for the root.** The reader must rebuild a private root with updated addresses, separators, counts and measures; a stale root maximum makes `contains` reject a newly inserted maximum.
+4. **Paths are not stable under the stated rule.** A split absorbed inside a branch shifts its siblings' indices without changing the root. A `:replace` must cover the whole subtree at the lowest position above every changed child list.
+5. **Publication.** Await segment, replacement nodes and secondary generations, then the commit descriptor, then CAS the head. An ambiguous CAS needs reconciliation. Merge commits have several parents, so replay needs an explicit predecessor. Each retained commit needs a bounded descriptor naming its checkpoint and exact tail prefix; a fork pins it.
+6. **Measurement gaps.** Batching K updates into one transaction removes K-1 tx-instant datoms and changes the split schedule. `tail_sim` estimates payload size and never tests replay.
+7. **Suggested first prototype:** checkpoint bases without slots, and checkpoint the affected index on any structural change. That removes layered slots and nested replacement from the first experiment. Compare against compressed copy-on-write with root fusion and dead lists, which is the simpler baseline.
+
 ## Alternatives considered
 
 - Smaller nodes (bf 64: 35 KB per commit, but 7.5x the objects and slower scans).
