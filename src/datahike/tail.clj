@@ -17,10 +17,11 @@
    opening the head needs no chain walk. A SEGMENT is an immutable object holding a
    sealed run of deltas.
 
-   A checkpoint flushes the trees (persistent-sorted-set `Branch/STORE_FLUSH`), so its
-   roots carry no buffer. Between checkpoints only the root buffers
-   (`Branch/STORE_ROOT`): a structural commit writes its path with every buffered
-   sibling flushed, so no durable node below a root ever carries slots.
+   Flushing is steered through persistent-sorted-set's `Branch/STORE_BUDGETS`
+   {root, below}. Between checkpoints only the root buffers ({MAX, 0}): a structural
+   commit writes its path with every buffered sibling flushed. A checkpoint flushes
+   down to `checkpoint-budgets`; [0 0] leaves no buffer anywhere, larger budgets keep
+   the smallest diffs buffered (in the root and in the branches it writes).
 
    Limits of the prototype: JVM only; GC does not understand tail records or segments;
    sealing is by commit count, not bytes; segment reads are sequential."
@@ -33,6 +34,11 @@
 (def checkpoint-every
   "nil = tail off. n = flush the trees and write complete roots at least every n commits."
   (atom nil))
+
+(def checkpoint-budgets
+  "[root below]: how many buffered entries a checkpoint may keep in the root and in
+   each branch it writes. [0 0] flushes everything."
+  (atom [0 0]))
 
 (def seal-every
   "Seal the head record's inline deltas into a segment once there are this many."
@@ -136,8 +142,11 @@
                           (< (:n st) (dec n)))
           plan (if continues? :root :flush)]
       (swap! state assoc-in [skey :plan] plan)
-      (.set Branch/STORE_MODE (if continues? Branch/STORE_ROOT Branch/STORE_FLUSH))
-      (try (f) (finally (.remove Branch/STORE_MODE))))
+      (.set Branch/STORE_BUDGETS
+            (if continues?
+              (int-array [Integer/MAX_VALUE 0])
+              (int-array @checkpoint-budgets)))
+      (try (f) (finally (.remove Branch/STORE_BUDGETS))))
     (f)))
 
 (defn encode

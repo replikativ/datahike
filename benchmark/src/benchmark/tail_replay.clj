@@ -185,3 +185,56 @@
 (defn updates-only [n]
   (fn [n-entities]
     (let [r (Random. 123)] (vec (repeatedly n #(vector (m/update-datom r n-entities)))))))
+
+
+(defn skewed-updates
+  "90% of updates hit the first 2% of entities."
+  [n]
+  (fn [n-entities]
+    (let [r (Random. 321) hot (max 1 (quot n-entities 50))]
+      (vec (repeatedly n #(vector (m/update-datom r (if (< (.nextInt r 10) 9) hot n-entities))))))))
+
+(defn measure
+  "Long measurement run: bytes per commit in windows, sparse correctness checks.
+   opts: :every checkpoint interval, :budgets [root below], :txs-fn, :window, :check-every."
+  [label n-entities {:keys [every budgets txs-fn window check-every]
+                     :or {budgets [0 0] window 250 check-every 100}}]
+  (reset! tail/checkpoint-every nil)
+  (tail/reset-state!)
+  (let [ht (make-tail (str label "-tail")) hr (make-ref (str label "-ref"))
+        failures (atom []) wlog (atom []) rows (atom [])]
+    (try
+      (m/seed! ht n-entities 2000) (m/seed! hr n-entities 2000)
+      (reset! tail/checkpoint-budgets budgets)
+      (reset! tail/checkpoint-every every)
+      (m/hook! ht wlog)
+      (let [flen (fn [kk] (.length (io/file (:path ht) (kd/key->store-key kk))))
+            store (:store @(:conn ht))]
+        (doseq [[i tx] (map-indexed vector (txs-fn n-entities))]
+          (reset! wlog [])
+          (let [ra (d/transact (:conn ht) tx)
+                _ (d/transact (:conn hr) tx)
+                ca (get-in ra [:db-after :meta :datahike/commit-id])
+                ws (distinct @wlog)
+                rec? #(or (= :db %) (= ca %))]
+            (swap! rows conj {:bytes (reduce + 0 (map flen ws)) :objs (count ws)
+                              :rec-bytes (reduce + 0 (map flen (filter rec? ws)))})
+            (when (zero? (mod (inc i) check-every))
+              (when-let [f (quick-same? (dv/commit-as-db store ca) @(:conn hr) [5 17 (dec n-entities)])]
+                (swap! failures conj (assoc f :commit i))))))
+        (when-let [f (same-db? (dv/commit-as-db store (get-in @(:conn ht) [:meta :datahike/commit-id]))
+                               @(:conn hr))]
+          (swap! failures conj (assoc f :phase :final-full)))
+        {:label label :every every :budgets budgets :failures @failures
+         :windows (vec (for [part (partition-all window @rows)]
+                         (let [n (count part)]
+                           {:kb (/ (reduce + (map :bytes part)) 1024.0 n)
+                            :rec-kb (/ (reduce + (map :rec-bytes part)) 1024.0 n)
+                            :objs (double (/ (reduce + (map :objs part)) n))})))})
+      (finally
+        (reset! tail/checkpoint-every nil)
+        (reset! tail/checkpoint-budgets [0 0])
+        (try (d/release (:conn ht)) (catch Throwable _))
+        (try (d/release (:conn hr)) (catch Throwable _))
+        (m/del-tree! (io/file (:path ht)))
+        (m/del-tree! (io/file (:path hr)))))))
