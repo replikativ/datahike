@@ -5,6 +5,7 @@
             [datahike.datom :as dd]
             [datahike.gc-guard :as guard]
             [datahike.gc-roots :as roots]
+            #?(:clj [datahike.tail :as tail])
             [datahike.index.interface :refer [-mark -seed-root! -slice with-storage]]
             [datahike.index.secondary :as sec]
             [datahike.schema :as schema]
@@ -137,8 +138,13 @@
         (if to-check
           (if (visited to-check) ;; skip
             (recur r visited reachable refs external-roots building-secondary?)
-            (if-let [record (<?- (k/get store to-check nil opts))]
-              (let [{:keys                         [eavt-key avet-key aevt-key
+            (if-let [raw-record (<?- (k/get store to-check nil opts))]
+              (let [;; PROTOTYPE (commit tail): a tail record names its checkpoint
+                    ;; record, its segments and its :prev chain — all live while it
+                    ;; is — and is marked through its REBUILT roots.
+                    tail-deps #?(:clj (tail/deps store raw-record) :cljs nil)
+                    record #?(:clj (tail/decode store raw-record) :cljs raw-record)
+                    {:keys                         [eavt-key avet-key aevt-key
                                                     temporal-eavt-key temporal-avet-key temporal-aevt-key
                                                     eavt-root aevt-root avet-root
                                                     temporal-eavt-root temporal-aevt-root temporal-avet-root
@@ -260,6 +266,7 @@
                                    extra-keys)
                       new-reachable (cond-> (set/union reachable #{to-check}
                                                        extra-keys
+                                                       tail-deps
                                                        (when schema-meta-key #{schema-meta-key}))
                                       ;; A checkpoint record may name only the
                                       ;; trees built so far; absent families are

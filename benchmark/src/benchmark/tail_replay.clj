@@ -302,3 +302,54 @@
         (try (d/release (:conn hr)) (catch Throwable _))
         (m/del-tree! (io/file (:path ht)))
         (m/del-tree! (io/file (:path hr)))))))
+
+(defn gc-test
+  "gc-storage on a tail store: keeping all commits must keep old commits loadable;
+   dropping history must keep the head (and what it depends on) intact."
+  [every n-entities]
+  (reset! tail/checkpoint-every nil)
+  (tail/reset-state!)
+  (let [ht (make-tail "gc-tail") hr (make-ref "gc-ref")
+        failures (atom []) notes (atom []) cids (atom [])
+        r (Random. 31)
+        check (fn [phase a b] (when-let [f (same-db? a b)] (swap! failures conj (assoc f :phase phase))))
+        both (fn [tx] (let [ra (d/transact (:conn ht) tx) rb (d/transact (:conn hr) tx)]
+                        (swap! cids conj [(get-in ra [:db-after :meta :datahike/commit-id])
+                                          (get-in rb [:db-after :meta :datahike/commit-id])])))]
+    (try
+      (m/seed! ht n-entities 2000) (m/seed! hr n-entities 2000)
+      (reset! tail/checkpoint-every every)
+      (dotimes [i (+ (* 4 every) 6)]
+        (both (if (zero? (mod i 7)) [(m/new-entity r (+ n-entities i))] [(m/update-datom r n-entities)])))
+      (let [store (:store @(:conn ht)) rstore (:store @(:conn hr))
+            files #(:files (m/dir-stats (:path ht)))
+            f0 (files)]
+        ;; 1. keep everything
+        (let [removed @(d/gc-storage (:conn ht))]
+          (swap! notes conj {:gc :keep-all :files-before f0 :files-after (files)
+                             :removed (if (coll? removed) (count removed) removed)}))
+        (check :head-after-keep-all (dv/commit-as-db store (first (last @cids))) @(:conn hr))
+        (doseq [j [3 (+ every 2) (* 2 every) (+ (* 3 every) 4)]]
+          (let [[ca cb] (nth @cids j)]
+            (try (check [:historical j] (dv/commit-as-db store ca) (dv/commit-as-db rstore cb))
+                 (catch Throwable e (swap! failures conj {:phase [:historical j] :error (ex-message e)})))))
+        ;; 2. drop all history before now
+        (Thread/sleep 50)
+        (let [f1 (files)
+              removed @(d/gc-storage (:conn ht) (java.util.Date.))]
+          (swap! notes conj {:gc :drop-history :files-before f1 :files-after (files)
+                             :removed (if (coll? removed) (count removed) removed)}))
+        (try (check :head-after-drop (dv/commit-as-db store (first (last @cids))) @(:conn hr))
+             (catch Throwable e (swap! failures conj {:phase :head-after-drop :error (ex-message e)})))
+        ;; 3. keep writing, then read cold
+        (dotimes [_ (+ every 3)] (both [(m/update-datom r n-entities)]))
+        (d/release (:conn ht)) (tail/reset-state!)
+        (let [cold (d/connect (:cfg ht))]
+          (try (check :cold-after-gc-and-writes @cold @(:conn hr))
+               (finally (d/release cold)))))
+      {:failures @failures :notes @notes}
+      (finally
+        (reset! tail/checkpoint-every nil)
+        (try (d/release (:conn hr)) (catch Throwable _))
+        (m/del-tree! (io/file (:path ht)))
+        (m/del-tree! (io/file (:path hr)))))))

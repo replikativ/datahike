@@ -223,3 +223,15 @@
                                    (nodes/blob->leaf ctx blob)))]))]
       (-> record (dissoc :tail) (merge roots)))
     record))
+
+
+(defn deps
+  "Store keys a tail record depends on besides tree nodes: its checkpoint record, its
+   segments, and the commit records on its :prev chain. nil for a non-tail record."
+  [store record]
+  (when-let [{:keys [base segments prev]} (:tail record)]
+    (into (into #{base} segments)
+          (loop [acc [] prev prev]
+            (if prev
+              (recur (conj acc prev) (:prev (:tail (get! store prev "previous commit record"))))
+              acc)))))
