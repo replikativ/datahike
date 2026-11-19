@@ -1237,7 +1237,11 @@
                       ;; Flush first → cid sees post-flush storage
                       ;; addresses (true merkle leaves under crypto-hash?).
                             [schema-meta-kv-to-write db-to-store-pre]
-                            (db->stored db true key-maps)
+                            ;; PROTOTYPE (commit tail): the flush runs under the store
+                            ;; mode this commit needs (root-only buffering or checkpoint).
+                            #?(:clj (tail/with-store-mode gc-store-id (:branch config) parents
+                                      #(db->stored db true key-maps))
+                               :cljs (db->stored db true key-maps))
                             cid           (create-commit-id db db-to-store-pre)
                             _             (reset! primary-commit-id* cid)
                             _             (reset! secondary-index-keys* key-maps)
@@ -1252,12 +1256,16 @@
                                             (remove (fn [[k _]] (contains? fused-addrs k))))
                       ;; PROTOTYPE (commit tail): replace the inlined roots by
                       ;; checkpoint + patches. After fused-addrs, which reads
-                      ;; :merkle-roots, and before either record is written.
-                            db-to-store   #?(:clj (if (seq fused-addrs)
+                      ;; :merkle-roots, and before either record is written. The
+                      ;; commit record and the head record differ; a sealed
+                      ;; segment joins the value writes, ahead of both.
+                            tail-enc      #?(:clj (when (seq fused-addrs)
                                                     (tail/encode gc-store-id (:branch config) cid
-                                                                 parents db-to-store)
-                                                    db-to-store)
-                                             :cljs db-to-store)
+                                                                 db-to-store))
+                                             :cljs nil)
+                            head-to-store (or (:head-record tail-enc) db-to-store)
+                            db-to-store   (or (:commit-record tail-enc) db-to-store)
+                            pending-kvs   (concat pending-kvs (:extra-kvs tail-enc))
                         ;; Commit graph (opt-out): the immutable cid record is
                         ;; the provenance chain (audit, ancestry, ?commit=
                         ;; refs). With :commit-graph? false only the branch
@@ -1296,7 +1304,7 @@
                                 writes (cond-> (vec pending-kvs)
                                          schema-meta-kv-to-write (conj [meta-key meta-val])
                                          commit-graph?           (conj [cid db-to-store])
-                                         (not head-revision)     (conj [branch-key db-to-store]))
+                                         (not head-revision)     (conj [branch-key head-to-store]))
                             ;; nodes + schema-meta (uuid) + commit (cid) are content-addressed →
                             ;; immutable; the branch-head pointer stays mutable (unmarked).
                                 metas  (into {}
@@ -1333,7 +1341,7 @@
                               ;; and each one a caller-visible error under
                               ;; :head-conflict-retries 0.
                               (let [_ (reset! head-write-issued? true)
-                                    r (<?- (k/assoc store branch-key db-to-store
+                                    r (<?- (k/assoc store branch-key head-to-store
                                                     {:sync? sync?
                                                      :expected-revision head-revision
                                                      :with-revision? true}))]
@@ -1370,7 +1378,7 @@
                             ;; compare, or a caller that did not read a revision —
                             ;; and behaves exactly as before.
                                 _ (reset! head-write-issued? true)
-                                branch-written     (k/assoc store (:branch config) db-to-store
+                                branch-written     (k/assoc store (:branch config) head-to-store
                                                             (cond-> {:sync? sync?}
                                                               head-revision
                                                               (assoc :expected-revision head-revision

@@ -69,7 +69,7 @@
 
 (defn run
   "Returns {:commits n :failures [...] :bytes-tail .. :bytes-ref ..}. `every` = checkpoint interval."
-  [every n-entities & [{:keys [limit full-every reconnect-every] :or {full-every 50 reconnect-every 120}}]]
+  [every n-entities & [{:keys [limit full-every reconnect-every txs-fn] :or {full-every 50 reconnect-every 120}}]]
   (reset! tail/checkpoint-every nil)
   (tail/reset-state!)
   (let [ht (atom (make-tail "replay-tail"))
@@ -81,7 +81,7 @@
       (m/seed! hr n-entities 2000)
       (reset! tail/checkpoint-every every)
       (m/hook! @ht wlog) (m/hook! hr rlog)
-      (let [txs (cond->> (workload n-entities) limit (take limit))
+      (let [txs (cond->> (if txs-fn (txs-fn n-entities) (workload n-entities)) limit (take limit))
             flen (fn [h ks] (reduce + 0 (map #(.length (io/file (:path h) (kd/key->store-key %))) (distinct ks))))
             totals (atom {:tail 0 :ref 0 :tail-objs 0 :ref-objs 0 :tail-records 0})]
         (doseq [[i tx] (map-indexed vector txs)]
@@ -137,3 +137,51 @@
         (try (d/release (:conn hr)) (catch Throwable _))
         (m/del-tree! (io/file (:path @ht)))
         (m/del-tree! (io/file (:path hr)))))))
+
+
+(defn branch-test
+  "Fork a branch off a head that sits mid-tail, write to both sides, and compare each
+   side with the same history on a plain store."
+  [every n-entities]
+  (reset! tail/checkpoint-every nil)
+  (tail/reset-state!)
+  (let [ht (make-tail "branch-tail") hr (make-ref "branch-ref")
+        failures (atom [])
+        r (Random. 3)
+        check (fn [phase a b] (when-let [f (same-db? a b)] (swap! failures conj (assoc f :phase phase))))]
+    (try
+      (m/seed! ht n-entities 2000) (m/seed! hr n-entities 2000)
+      (reset! tail/checkpoint-every every)
+      (let [both (fn [ca cb tx] (d/transact ca tx) (d/transact cb tx))]
+        (dotimes [_ (+ every 7)] (both (:conn ht) (:conn hr) [(m/update-datom r n-entities)]))
+        (dv/branch! (:conn ht) :db :b1)
+        (dv/branch! (:conn hr) :db :b1)
+        (let [bt (d/connect (assoc (:cfg ht) :branch :b1))
+              br (d/connect (assoc (:cfg hr) :branch :b1))]
+          (try
+            (check :branch-at-fork @bt @br)
+            (dotimes [i 30]
+              (both bt br [(m/new-entity r (+ n-entities i))])
+              (both (:conn ht) (:conn hr) [(m/update-datom r n-entities)]))
+            (check :branch-after-writes @bt @br)
+            (check :main-after-writes @(:conn ht) @(:conn hr))
+            ;; cold: reconnect both sides
+            (d/release bt) (d/release (:conn ht)) (tail/reset-state!)
+            (let [bt2 (d/connect (assoc (:cfg ht) :branch :b1))
+                  mt2 (d/connect (:cfg ht))]
+              (try
+                (check :branch-cold @bt2 @br)
+                (check :main-cold @mt2 @(:conn hr))
+                (finally (d/release bt2) (d/release mt2))))
+            (finally (try (d/release br) (catch Throwable _))))))
+      {:failures @failures}
+      (finally
+        (reset! tail/checkpoint-every nil)
+        (try (d/release (:conn hr)) (catch Throwable _))
+        (m/del-tree! (io/file (:path ht)))
+        (m/del-tree! (io/file (:path hr)))))))
+
+
+(defn updates-only [n]
+  (fn [n-entities]
+    (let [r (Random. 123)] (vec (repeatedly n #(vector (m/update-datom r n-entities)))))))

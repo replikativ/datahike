@@ -11,8 +11,19 @@
    with datoms compared as full [e a v tx added] tuples. It involves no comparator and
    no knowledge of the tree: folding reproduces the root diff-buf would have stored.
 
-   Limits of the prototype: JVM only; GC does not understand tail records; the whole
-   tail is carried in both the db record and the commit record; no segments."
+   Records are slim. The COMMIT record carries only its own delta, the sealed segments
+   before it, and a `:prev` link to the previous commit of the current unsealed run. The
+   HEAD (db) record carries the sealed segments and the unsealed deltas inline, so
+   opening the head needs no chain walk. A SEGMENT is an immutable object holding a
+   sealed run of deltas.
+
+   A checkpoint flushes the trees (persistent-sorted-set `Branch/STORE_FLUSH`), so its
+   roots carry no buffer. Between checkpoints only the root buffers
+   (`Branch/STORE_ROOT`): a structural commit writes its path with every buffered
+   sibling flushed, so no durable node below a root ever carries slots.
+
+   Limits of the prototype: JVM only; GC does not understand tail records or segments;
+   sealing is by commit count, not bytes; segment reads are sequential."
   (:require [konserve.core :as k]
             [datahike.datom :as dd]
             [org.replikativ.persistent-sorted-set.impl.nodes :as nodes])
@@ -20,8 +31,12 @@
            [org.replikativ.persistent_sorted_set ANode Branch]))
 
 (def checkpoint-every
-  "nil = tail off. n = write complete roots at least every n commits."
+  "nil = tail off. n = flush the trees and write complete roots at least every n commits."
   (atom nil))
+
+(def seal-every
+  "Seal the head record's inline deltas into a segment once there are this many."
+  (atom 8))
 
 (def root-keys [:eavt-root :aevt-root :avet-root
                 :temporal-eavt-root :temporal-aevt-root :temporal-avet-root])
@@ -94,7 +109,9 @@
 ;; ---- writer state ----
 
 (defonce ^:private state
-  ;; {[store-id branch] {:head cid :base cid :deltas [..] :blobs {root-key canonical-blob}}}
+  ;; {[store-id branch] {:head cid :base cid :n commits-since-base
+  ;;                     :segments [addr ..] :inline [delta ..] :blobs {root-key blob}
+  ;;                     :plan :root|:flush}}
   (atom {}))
 
 (defn- root-blobs [record]
@@ -105,45 +122,91 @@
 
 (defn reset-state! [] (reset! state {}))
 
-(defn encode
-  "Called by commit! with the record about to be written under `cid`. Returns the record
-   to write: unchanged (a checkpoint) or with the roots replaced by a tail."
-  [store-id branch cid parents record]
+(defn with-store-mode
+  "Runs `f` (the index flush) under the store mode this commit needs, and remembers the
+   decision for `encode`. A commit continues the tail only if it extends the commit
+   this writer encoded last; anything else — first commit, restart, a failed commit —
+   is a checkpoint."
+  [store-id branch parents f]
   (if-let [n @checkpoint-every]
-    (let [blobs (root-blobs record)
-          skey [store-id branch]
+    (let [skey [store-id branch]
           st (get @state skey)
           continues? (and st
                           (contains? (set parents) (:head st))
-                          (< (count (:deltas st)) (dec n))
-                          (= (set (keys blobs)) (set (keys (:blobs st)))))]
-      (if (or (empty? blobs) (not continues?))
-        (do (swap! state assoc skey {:head cid :base cid :deltas [] :blobs blobs})
-            record)
-        (let [delta (into {} (for [[rk b] blobs
-                                   :let [o (get (:blobs st) rk)]
-                                   :when (not= o b)]
-                               [rk (patch o b)]))
-              deltas (conj (:deltas st) (decanon delta))]
-          (swap! state assoc skey (assoc st :head cid :deltas deltas :blobs blobs))
-          (-> (apply dissoc record root-keys)
-              (assoc :tail {:base (:base st) :deltas deltas})))))
-    record))
+                          (< (:n st) (dec n)))
+          plan (if continues? :root :flush)]
+      (swap! state assoc-in [skey :plan] plan)
+      (.set Branch/STORE_MODE (if continues? Branch/STORE_ROOT Branch/STORE_FLUSH))
+      (try (f) (finally (.remove Branch/STORE_MODE))))
+    (f)))
+
+(defn encode
+  "Called by commit! with the record about to be written under `cid`. Returns
+   {:commit-record .. :head-record .. :extra-kvs [[k v] ..]}; the extra kvs (a sealed
+   segment) must be written before either record."
+  [store-id branch cid record]
+  (if @checkpoint-every
+    (let [blobs (root-blobs record)
+          skey [store-id branch]
+          st (get @state skey)
+          tail? (and (= :root (:plan st))
+                     (seq blobs)
+                     (= (set (keys blobs)) (set (keys (:blobs st)))))]
+      (if-not tail?
+        (do (swap! state assoc skey {:head cid :base cid :n 0 :segments [] :inline []
+                                     :blobs blobs})
+            {:commit-record record :head-record record :extra-kvs []})
+        (let [delta (decanon (into {} (for [[rk b] blobs
+                                            :let [o (get (:blobs st) rk)]
+                                            :when (not= o b)]
+                                        [rk (patch o b)])))
+              inline (conj (:inline st) delta)
+              seal? (>= (count inline) @seal-every)
+              seg-addr (when seal? (java.util.UUID/randomUUID))
+              segments' (cond-> (:segments st) seal? (conj seg-addr))
+              inline' (if seal? [] inline)
+              bare (apply dissoc record root-keys)]
+          (swap! state assoc skey (assoc st :head cid :n (inc (:n st))
+                                         :segments segments' :inline inline' :blobs blobs))
+          {:commit-record (assoc bare :tail {:base (:base st)
+                                             :segments (:segments st)
+                                             :prev (when (seq (:inline st)) (:head st))
+                                             :delta delta})
+           :head-record (assoc bare :tail {:base (:base st)
+                                           :segments segments'
+                                           :inline inline'})
+           :extra-kvs (if seal? [[seg-addr {:tail/segment inline}]] [])})))
+    {:commit-record record :head-record record :extra-kvs []}))
+
+(defn- get! [store kk what]
+  (or (k/get store kk nil {:sync? true})
+      (throw (ex-info (str "Commit tail: " what " is missing.") {:key kk}))))
+
+(defn- tail-deltas
+  "All deltas from the checkpoint to this record, oldest first."
+  [store {:keys [segments inline prev delta] :as tail}]
+  (let [sealed (mapcat #(:tail/segment (get! store % "segment")) segments)]
+    (if (contains? tail :inline)
+      (concat sealed inline)
+      (concat sealed
+              (loop [acc (list delta) prev prev]
+                (if prev
+                  (let [t (:tail (get! store prev "previous commit record"))]
+                    (recur (conj acc (:delta t)) (:prev t)))
+                  acc))))))
 
 (defn decode
   "Called by stored->db. Turns a tail record back into one with complete roots."
   [store record]
-  (if-let [{:keys [base deltas]} (:tail record)]
-    (let [base-rec (k/get store base nil {:sync? true})
-          _ (when-not base-rec
-              (throw (ex-info "Commit tail: checkpoint record is missing." {:base base})))
+  (if-let [tail (:tail record)]
+    (let [base-rec (get! store (:base tail) "checkpoint record")
           bf (or (:datahike/branching-factor store) 512)
           ctx (nodes/reader-context {:default-bf bf})
           blobs (reduce (fn [bs delta]
                           (reduce-kv (fn [bs rk p] (assoc bs rk (apply-patch (get bs rk) p)))
                                      bs (canon delta)))
                         (root-blobs base-rec)
-                        deltas)
+                        (tail-deltas store tail))
           roots (into {} (for [[rk b] blobs]
                            [rk (let [blob (decanon (dissoc b ::branch?))]
                                  (if (::branch? b)
