@@ -205,18 +205,20 @@
   (reset! tail/checkpoint-every nil)
   (tail/reset-state!)
   (let [ht (make-tail (str label "-tail")) hr (make-ref (str label "-ref"))
-        failures (atom []) wlog (atom []) rows (atom [])]
+        failures (atom []) wlog (atom []) rlog (atom []) ref-bytes (atom 0) rows (atom [])]
     (try
       (m/seed! ht n-entities 2000) (m/seed! hr n-entities 2000)
       (reset! tail/checkpoint-budgets budgets)
       (reset! tail/checkpoint-every every)
-      (m/hook! ht wlog)
+      (m/hook! ht wlog) (m/hook! hr rlog)
       (let [flen (fn [kk] (.length (io/file (:path ht) (kd/key->store-key kk))))
+            rflen (fn [kk] (.length (io/file (:path hr) (kd/key->store-key kk))))
             store (:store @(:conn ht))]
         (doseq [[i tx] (map-indexed vector (txs-fn n-entities))]
-          (reset! wlog [])
+          (reset! wlog []) (reset! rlog [])
           (let [ra (d/transact (:conn ht) tx)
                 _ (d/transact (:conn hr) tx)
+                _ (swap! ref-bytes + (reduce + 0 (map rflen (distinct @rlog))))
                 ca (get-in ra [:db-after :meta :datahike/commit-id])
                 ws (distinct @wlog)
                 rec? #(or (= :db %) (= ca %))]
@@ -238,6 +240,7 @@
                                              :head-record-bytes head-bytes
                                              :cold {:tail cold-t :plain cold-r}}))
         {:label label :every every :budgets budgets :failures @failures
+         :plain-kb (/ @ref-bytes 1024.0 (max 1 (count @rows)))
          :read (:read (meta @rows))
          :windows (vec (for [part (partition-all window @rows)]
                          (let [n (count part)]
