@@ -7,6 +7,7 @@
             [datahike.gc-roots :as roots]
             [datahike.db.transaction :as dbtx]
             #?(:clj [datahike.backfill.capture :as capture])
+            #?(:clj [datahike.tail :as tail])
             #?(:clj [datahike.backfill.admission :as avet-admission])
             #?(:clj [datahike.backfill.job :as avet-job])
             [datahike.db.utils :as dbu]
@@ -641,7 +642,9 @@
 (defn stored->db
   "Constructs in-memory db instance from stored map value."
   [stored-db store]
-  (let [{:keys [eavt-key aevt-key avet-key
+  (let [;; PROTOTYPE (commit tail): rebuild complete roots from checkpoint + patches.
+        stored-db #?(:clj (tail/decode store stored-db) :cljs stored-db)
+        {:keys [eavt-key aevt-key avet-key
                 temporal-eavt-key temporal-aevt-key temporal-avet-key
                 eavt-root aevt-root avet-root
                 temporal-eavt-root temporal-aevt-root temporal-avet-root
@@ -1247,6 +1250,14 @@
                             pending-kvs   (cond->> (get-and-clear-pending-kvs! store)
                                             (seq fused-addrs)
                                             (remove (fn [[k _]] (contains? fused-addrs k))))
+                      ;; PROTOTYPE (commit tail): replace the inlined roots by
+                      ;; checkpoint + patches. After fused-addrs, which reads
+                      ;; :merkle-roots, and before either record is written.
+                            db-to-store   #?(:clj (if (seq fused-addrs)
+                                                    (tail/encode gc-store-id (:branch config) cid
+                                                                 parents db-to-store)
+                                                    db-to-store)
+                                             :cljs db-to-store)
                         ;; Commit graph (opt-out): the immutable cid record is
                         ;; the provenance chain (audit, ancestry, ?commit=
                         ;; refs). With :commit-graph? false only the branch

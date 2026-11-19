@@ -1,0 +1,133 @@
+(ns benchmark.tail-replay
+  "PROTOTYPE test (not for merge): a store written through the commit tail must read
+   back, cold, as the same database as a plain copy-on-write store given the same
+   transactions — head, reconnects, and historical commits."
+  (:require [benchmark.commit-anatomy :as m]
+            [datahike.api :as d]
+            [datahike.datom :as dd]
+            [datahike.tail :as tail]
+            [datahike.versioning :as dv]
+            [konserve.core :as k]
+            [konserve.impl.defaults :as kd]
+            [clojure.java.io :as io])
+  (:import [java.util Random UUID]))
+
+(defn store-cfg [label]
+  {:backend :file :path (str m/root "/" label) :id (UUID/randomUUID)
+   :config {:encoding {:compressor {:type :zstd}}}})
+
+(defn make-tail [label]
+  (m/make label {:store (store-cfg label)
+                 :fuse-index-roots? true
+                 :index-config {:diff-buf-size 1000000}}))
+
+(defn make-ref [label]
+  (m/make label {:store (store-cfg label)}))
+
+(defn norm [db idx]
+  (mapv (fn [x] [(.-e x) (.-a x) (if (= :db/txInstant (.-a x)) :inst (.-v x))
+                 (dd/datom-tx x) (dd/datom-added x)])
+        (d/datoms db idx)))
+
+(defn same-db?
+  "Full comparison: every index, current and history. Returns nil or a description."
+  [a b]
+  (some (fn [[nm f]]
+          (let [x (f a) y (f b)]
+            (when (not= x y)
+              {:differs nm :count-a (count x) :count-b (count y)
+               :first (first (remove nil? (map (fn [p q] (when (not= p q) [p q])) x y)))})))
+        [[:eavt #(norm % :eavt)] [:aevt #(norm % :aevt)] [:avet #(norm % :avet)]
+         [:h-eavt #(norm (d/history %) :eavt)] [:h-aevt #(norm (d/history %) :aevt)]
+         [:h-avet #(norm (d/history %) :avet)]]))
+
+(defn quick-same?
+  "Cheap comparison for every commit: counts, point lookups and seeks around `ids`."
+  [a b ids]
+  (let [probe (fn [db]
+                [(count (d/datoms db :eavt))
+                 (mapv #(d/pull db '[:e/id :e/name :e/n :e/score :e/tag] [:e/id %]) ids)
+                 (mapv (fn [id] (mapv (fn [x] [(.-e x) (.-a x) (.-v x)])
+                                      (take 5 (d/seek-datoms db :avet :e/id id))))
+                       ids)
+                 (d/q '[:find (count ?e) . :where [?e :e/tag "tag-3"]] db)])]
+    (when (not= (probe a) (probe b)) {:differs :quick :ids ids})))
+
+(defn workload [n-entities]
+  (let [r (Random. 99) next-id (atom n-entities)]
+    (concat
+     (repeatedly 250 #(vector (m/update-datom r n-entities)))
+     (repeatedly 150 #(vector (m/new-entity r (first (swap-vals! next-id inc)))))
+     (repeatedly 60 #(vector [:db/retractEntity [:e/id (+ 1000 (.nextInt r 30000))]]))
+     (repeatedly 100 #(vec (repeatedly 5 (fn [] (m/update-datom r n-entities)))))
+     (repeatedly 40 #(mapv (fn [_] (m/new-entity r (first (swap-vals! next-id inc)))) (range 20))))))
+
+(defn tx-ids [tx]
+  (vec (distinct (keep (fn [op] (cond (map? op) (:e/id op)
+                                      (and (vector? op) (vector? (second op))) (second (second op))))
+                       tx))))
+
+(defn run
+  "Returns {:commits n :failures [...] :bytes-tail .. :bytes-ref ..}. `every` = checkpoint interval."
+  [every n-entities & [{:keys [limit full-every reconnect-every] :or {full-every 50 reconnect-every 120}}]]
+  (reset! tail/checkpoint-every nil)
+  (tail/reset-state!)
+  (let [ht (atom (make-tail "replay-tail"))
+        hr (make-ref "replay-ref")
+        failures (atom []) cids (atom [])
+        wlog (atom []) rlog (atom [])]
+    (try
+      (m/seed! @ht n-entities 2000)
+      (m/seed! hr n-entities 2000)
+      (reset! tail/checkpoint-every every)
+      (m/hook! @ht wlog) (m/hook! hr rlog)
+      (let [txs (cond->> (workload n-entities) limit (take limit))
+            flen (fn [h ks] (reduce + 0 (map #(.length (io/file (:path h) (kd/key->store-key %))) (distinct ks))))
+            totals (atom {:tail 0 :ref 0 :tail-objs 0 :ref-objs 0 :tail-records 0})]
+        (doseq [[i tx] (map-indexed vector txs)]
+          (reset! wlog []) (reset! rlog [])
+          (let [ra (d/transact (:conn @ht) tx)
+                rb (d/transact (:conn hr) tx)
+                ca (get-in ra [:db-after :meta :datahike/commit-id])
+                cb (get-in rb [:db-after :meta :datahike/commit-id])
+                store (:store @(:conn @ht))]
+            (swap! cids conj [ca cb])
+            (swap! totals (fn [t] (-> t
+                                      (update :tail + (flen @ht @wlog)) (update :ref + (flen hr @rlog))
+                                      (update :tail-objs + (count (distinct @wlog)))
+                                      (update :ref-objs + (count (distinct @rlog)))
+                                      (update :tail-records + (flen @ht (filter #(or (= :db %) (= ca %)) @wlog))))))
+            ;; cold view of the head: the stored record, decoded and restored
+            (let [cold (dv/commit-as-db store ca)
+                  refdb @(:conn hr)]
+              (when-let [f (quick-same? cold refdb (take 3 (concat (tx-ids tx) [5 17 39999])))]
+                (swap! failures conj (assoc f :commit i :phase :cold-head)))
+              (when (zero? (mod (inc i) full-every))
+                (when-let [f (same-db? cold refdb)]
+                  (swap! failures conj (assoc f :commit i :phase :cold-head-full)))))
+            ;; writer restart: the next commit continues from a tail head
+            (when (zero? (mod (inc i) reconnect-every))
+              (d/release (:conn @ht))
+              (tail/reset-state!)
+              (swap! ht assoc :conn (d/connect (:cfg @ht)))
+              (m/hook! @ht wlog)
+              (when-let [f (same-db? @(:conn @ht) @(:conn hr))]
+                (swap! failures conj (assoc f :commit i :phase :reconnect))))))
+        ;; historical commits, sampled
+        (let [store (:store @(:conn @ht)) rstore (:store @(:conn hr))
+              r (Random. 5)]
+          (doseq [j (distinct (repeatedly 12 #(.nextInt r (count @cids))))]
+            (let [[ca cb] (nth @cids j)]
+              (when-let [f (same-db? (dv/commit-as-db store ca) (dv/commit-as-db rstore cb))]
+                (swap! failures conj (assoc f :commit j :phase :historical))))))
+        (let [n (count txs) t @totals]
+          {:commits n :failures @failures
+           :tail-kb-per-commit (/ (:tail t) 1024.0 n) :ref-kb-per-commit (/ (:ref t) 1024.0 n)
+           :tail-objs-per-commit (double (/ (:tail-objs t) n)) :ref-objs-per-commit (double (/ (:ref-objs t) n))
+           :tail-record-kb-per-commit (/ (:tail-records t) 1024.0 n)}))
+      (finally
+        (reset! tail/checkpoint-every nil)
+        (try (d/release (:conn @ht)) (catch Throwable _))
+        (try (d/release (:conn hr)) (catch Throwable _))
+        (m/del-tree! (io/file (:path @ht)))
+        (m/del-tree! (io/file (:path hr)))))))
