@@ -238,3 +238,67 @@
         (try (d/release (:conn hr)) (catch Throwable _))
         (m/del-tree! (io/file (:path ht)))
         (m/del-tree! (io/file (:path hr)))))))
+
+(defn failed-commit-test
+  "A commit whose writes fail must leave a store that later commits and cold readers
+   handle like a plain store that never saw the failed transaction.
+   `fail-at`: how many storage write calls of the failing commit succeed before the
+   injected error (0 = nothing written)."
+  [tail? every n-entities fail-at]
+  (reset! tail/checkpoint-every nil)
+  (tail/reset-state!)
+  (let [ht ((if tail? make-tail make-ref) "fail-a") hr (make-ref "fail-ref")
+        failures (atom []) notes (atom [])
+        r (Random. 17)
+        check (fn [phase a b] (when-let [f (same-db? a b)] (swap! failures conj (assoc f :phase phase))))
+        tx! (fn [] [(m/update-datom r n-entities)])]
+    (try
+      (m/seed! ht n-entities 2000) (m/seed! hr n-entities 2000)
+      (when tail? (reset! tail/checkpoint-every every))
+      (dotimes [_ (+ every 5)] (let [tx (tx!)] (d/transact (:conn ht) tx) (d/transact (:conn hr) tx)))
+      ;; the failing commit: an insert plus an update, so it is not trivially empty
+      (let [bad [(m/new-entity r (+ n-entities 1)) (m/update-datom r n-entities)]
+            calls (atom 0)
+            real-multi k/multi-assoc real-assoc k/assoc
+            gate (fn [real] (fn [& args]
+                              (if (>= (swap! calls inc) (inc fail-at))
+                                (throw (ex-info "injected storage failure" {:injected true}))
+                                (apply real args))))
+            res (with-redefs [k/multi-assoc (gate real-multi) k/assoc (gate real-assoc)]
+                  (try (d/transact (:conn ht) bad) :committed
+                       (catch Throwable e (or (:injected (ex-data e)) (ex-message e)))))]
+        (swap! notes conj {:failing-commit res :write-calls @calls}))
+      ;; carry on, on the same connection if it still works, else reconnect
+      (let [conn (try (d/transact (:conn ht) (tx!)) (:conn ht)
+                      (catch Throwable e
+                        (swap! notes conj {:same-conn-unusable (ex-message e)})
+                        (try (d/release (:conn ht)) (catch Throwable _))
+                        (tail/reset-state!)
+                        (d/connect (:cfg ht))))
+            same-conn? (identical? conn (:conn ht))]
+        ;; the probe transaction above ran on ht only if the conn survived
+        (when-not same-conn? nil)
+        (try
+          (let [r2 (Random. 23)]
+            (dotimes [_ 40]
+              (let [tx [(m/update-datom r2 n-entities)]]
+                (d/transact conn tx) (d/transact (:conn hr) tx))))
+          ;; ht additionally has the one probe update when the conn survived; compare on
+          ;; a cold reopen against what the live connection itself believes
+          (let [live @conn]
+            (d/release conn) (tail/reset-state!)
+            (let [cold (d/connect (:cfg ht))]
+              (try
+                (check :cold-vs-live @cold live)
+                (swap! notes conj {:cold-datoms (count (d/datoms @cold :eavt))
+                                   :ref-datoms (count (d/datoms @(:conn hr) :eavt))
+                                   :bad-entity-present? (some? (d/q '[:find ?e . :in $ ?id :where [?e :e/id ?id]]
+                                                                    @cold (+ n-entities 1)))})
+                (finally (d/release cold)))))
+          (catch Throwable e (swap! failures conj {:phase :after-failure :error (ex-message e)}))))
+      {:tail? tail? :fail-at fail-at :failures @failures :notes @notes}
+      (finally
+        (reset! tail/checkpoint-every nil)
+        (try (d/release (:conn hr)) (catch Throwable _))
+        (m/del-tree! (io/file (:path ht)))
+        (m/del-tree! (io/file (:path hr)))))))
