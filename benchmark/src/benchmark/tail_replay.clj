@@ -10,7 +10,8 @@
             [konserve.core :as k]
             [konserve.impl.defaults :as kd]
             [clojure.java.io :as io])
-  (:import [java.util Random UUID]))
+  (:import [java.util Random UUID]
+           [org.replikativ.persistent_sorted_set PersistentSortedSet]))
 
 (defn store-cfg [label]
   {:backend :file :path (str m/root "/" label) :id (UUID/randomUUID)
@@ -194,6 +195,8 @@
     (let [r (Random. 321) hot (max 1 (quot n-entities 50))]
       (vec (repeatedly n #(vector (m/update-datom r (if (< (.nextInt r 10) 9) hot n-entities))))))))
 
+(declare follower-metrics cold-metrics)
+
 (defn measure
   "Long measurement run: bytes per commit in windows, sparse correctness checks.
    opts: :every checkpoint interval, :budgets [root below], :txs-fn, :window, :check-every."
@@ -225,7 +228,17 @@
         (when-let [f (same-db? (dv/commit-as-db store (get-in @(:conn ht) [:meta :datahike/commit-id]))
                                @(:conn hr))]
           (swap! failures conj (assoc f :phase :final-full)))
+        (let [fol-t (follower-metrics (:conn ht) 7)
+              fol-r (follower-metrics (:conn hr) 7)
+              head-bytes (flen :db)
+              _ (do (d/release (:conn ht)) (d/release (:conn hr)) (tail/reset-state!))
+              cold-t (cold-metrics (:cfg ht) n-entities 5)
+              cold-r (cold-metrics (:cfg hr) n-entities 5)]
+          (swap! rows vary-meta assoc :read {:follower-scan-ms {:tail fol-t :plain fol-r}
+                                             :head-record-bytes head-bytes
+                                             :cold {:tail cold-t :plain cold-r}}))
         {:label label :every every :budgets budgets :failures @failures
+         :read (:read (meta @rows))
          :windows (vec (for [part (partition-all window @rows)]
                          (let [n (count part)]
                            {:kb (/ (reduce + (map :bytes part)) 1024.0 n)
@@ -353,3 +366,48 @@
         (try (d/release (:conn hr)) (catch Throwable _))
         (m/del-tree! (io/file (:path ht)))
         (m/del-tree! (io/file (:path hr)))))))
+
+
+;; ---- read-side cost ----
+
+(defn- reads [db] (:reads @(:stats (._storage ^PersistentSortedSet (:eavt db)))))
+
+(defn- timed [db f]
+  (let [r0 (reads db) t0 (System/nanoTime) v (f)]
+    {:ms (/ (- (System/nanoTime) t0) 1e6) :reads (- (reads db) r0) :v v}))
+
+(defn cold-metrics
+  "Fresh connection (node cache released with the old one), then: open, 100 point
+   lookups, one attribute scan, one full scan. Median of `reps` fresh connections."
+  [cfg n-entities reps]
+  (let [one (fn []
+              (let [t0 (System/nanoTime)
+                    conn (d/connect cfg)
+                    db @conn
+                    open-ms (/ (- (System/nanoTime) t0) 1e6)
+                    open-reads (reads db)
+                    r (Random. 9)
+                    ids (vec (repeatedly 100 #(.nextInt r (int n-entities))))
+                    lk (timed db #(reduce + 0 (map (fn [id] (if-let [x (first (d/datoms db :avet :e/id id))] (count (seq (d/datoms db :eavt (.-e x)))) 0)) ids)))
+                    sa (timed db #(count (d/datoms db :aevt :e/name)))
+                    sf (timed db #(count (d/datoms db :eavt)))]
+                (d/release conn)
+                {:open-ms open-ms :open-reads open-reads
+                 :lookup-ms (:ms lk) :lookup-reads (:reads lk)
+                 :attr-scan-ms (:ms sa) :attr-scan-reads (:reads sa)
+                 :full-scan-ms (:ms sf) :full-scan-reads (:reads sf)}))
+        runs (vec (repeatedly reps one))
+        med (fn [kk] (nth (sort (map kk runs)) (quot reps 2)))]
+    (into {} (for [kk (keys (first runs))] [kk (let [v (med kk)] (if (float? v) (/ (Math/round (* 10.0 v)) 10.0) v))]))))
+
+(defn follower-metrics
+  "A reader that picks up the head as a new db value (nodes cached, roots rebuilt) and
+   scans one attribute: median ms over `reps` fresh db values."
+  [conn reps]
+  (let [store (:store @conn) cid (get-in @conn [:meta :datahike/commit-id])
+        one (fn [] (let [t0 (System/nanoTime)
+                         db (dv/commit-as-db store cid)
+                         n (count (d/datoms db :aevt :e/name))]
+                     (/ (- (System/nanoTime) t0) 1e6)))]
+    (dotimes [_ 2] (one))
+    (/ (Math/round (* 10.0 (nth (sort (repeatedly reps one)) (quot reps 2)))) 10.0)))

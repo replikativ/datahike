@@ -35,6 +35,11 @@
   "nil = tail off. n = flush the trees and write complete roots at least every n commits."
   (atom nil))
 
+(def checkpoint-entries
+  "nil, or: checkpoint once the tail holds at least this many buffered datom changes
+   (counted over all indices), whatever the commit count."
+  (atom nil))
+
 (def checkpoint-budgets
   "[root below]: how many buffered entries a checkpoint may keep in the root and in
    each branch it writes. [0 0] flushes everything."
@@ -139,7 +144,9 @@
           st (get @state skey)
           continues? (and st
                           (contains? (set parents) (:head st))
-                          (< (:n st) (dec n)))
+                          (< (:n st) (dec n))
+                          (or (nil? @checkpoint-entries)
+                              (< (:entries st 0) @checkpoint-entries)))
           plan (if continues? :root :flush)]
       (swap! state assoc-in [skey :plan] plan)
       (.set Branch/STORE_BUDGETS
@@ -162,7 +169,7 @@
                      (seq blobs)
                      (= (set (keys blobs)) (set (keys (:blobs st)))))]
       (if-not tail?
-        (do (swap! state assoc skey {:head cid :base cid :n 0 :segments [] :inline []
+        (do (swap! state assoc skey {:head cid :base cid :n 0 :entries 0 :segments [] :inline []
                                      :blobs blobs})
             {:commit-record record :head-record record :extra-kvs []})
         (let [delta (decanon (into {} (for [[rk b] blobs
@@ -176,6 +183,9 @@
               inline' (if seal? [] inline)
               bare (apply dissoc record root-keys)]
           (swap! state assoc skey (assoc st :head cid :n (inc (:n st))
+                                         :entries (+ (:entries st 0)
+                                                     (count (filter #(instance? Datom %)
+                                                                    (tree-seq coll? seq delta))))
                                          :segments segments' :inline inline' :blobs blobs))
           {:commit-record (assoc bare :tail {:base (:base st)
                                              :segments (:segments st)
