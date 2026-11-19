@@ -86,8 +86,14 @@
             totals (atom {:tail 0 :ref 0 :tail-objs 0 :ref-objs 0 :tail-records 0})]
         (doseq [[i tx] (map-indexed vector txs)]
           (reset! wlog []) (reset! rlog [])
-          (let [ra (d/transact (:conn @ht) tx)
-                rb (d/transact (:conn hr) tx)
+          (let [ra (try (d/transact (:conn @ht) tx) (catch Exception e e))
+                rb (try (d/transact (:conn hr) tx) (catch Exception e e))]
+           (if (or (instance? Exception ra) (instance? Exception rb))
+            ;; a transaction the database rejects (e.g. a lookup ref to a retracted entity)
+            ;; must be rejected by both; nothing was committed
+            (when-not (and (instance? Exception ra) (instance? Exception rb))
+              (swap! failures conj {:commit i :phase :rejected-by-one}))
+           (let [
                 ca (get-in ra [:db-after :meta :datahike/commit-id])
                 cb (get-in rb [:db-after :meta :datahike/commit-id])
                 store (:store @(:conn @ht))]
@@ -112,7 +118,7 @@
               (swap! ht assoc :conn (d/connect (:cfg @ht)))
               (m/hook! @ht wlog)
               (when-let [f (same-db? @(:conn @ht) @(:conn hr))]
-                (swap! failures conj (assoc f :commit i :phase :reconnect))))))
+                (swap! failures conj (assoc f :commit i :phase :reconnect))))))))
         ;; historical commits, sampled
         (let [store (:store @(:conn @ht)) rstore (:store @(:conn hr))
               r (Random. 5)]
