@@ -142,7 +142,16 @@
               (let [;; PROTOTYPE (commit tail): a tail record names its checkpoint
                     ;; record, its segments and its :prev chain — all live while it
                     ;; is — and is marked through its REBUILT roots.
-                    tail-deps #?(:clj (tail/deps store raw-record) :cljs nil)
+                    ;; The head's COMMIT record is kept too (head-cid, above) and is
+                    ;; never visited when its lineage is out of range, so its own
+                    ;; dependencies — the :prev chain the head record does not
+                    ;; need — are collected here.
+                    tail-deps #?(:clj (set/union
+                                       (tail/deps store raw-record)
+                                       (when (and (= to-check branch) head-cid)
+                                         (when-let [hc (k/get store head-cid nil {:sync? true})]
+                                           (tail/deps store hc))))
+                                 :cljs nil)
                     record #?(:clj (tail/decode store raw-record) :cljs raw-record)
                     {:keys                         [eavt-key avet-key aevt-key
                                                     temporal-eavt-key temporal-avet-key temporal-aevt-key
