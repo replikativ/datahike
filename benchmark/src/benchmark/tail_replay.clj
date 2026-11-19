@@ -46,7 +46,7 @@
   [a b ids]
   (let [probe (fn [db]
                 [(count (d/datoms db :eavt))
-                 (mapv #(d/pull db '[:e/id :e/name :e/n :e/score :e/tag] [:e/id %]) ids)
+                 (mapv #(d/q '[:find (pull ?e [:e/id :e/name :e/n :e/score :e/tag]) . :in $ ?id :where [?e :e/id ?id]] db %) ids)
                  (mapv (fn [id] (mapv (fn [x] [(.-e x) (.-a x) (.-v x)])
                                       (take 5 (d/seek-datoms db :avet :e/id id))))
                        ids)
