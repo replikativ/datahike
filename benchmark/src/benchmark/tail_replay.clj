@@ -401,13 +401,20 @@
     (into {} (for [kk (keys (first runs))] [kk (let [v (med kk)] (if (float? v) (/ (Math/round (* 10.0 v)) 10.0) v))]))))
 
 (defn follower-metrics
-  "A reader that picks up the head as a new db value (nodes cached, roots rebuilt) and
-   scans one attribute: median ms over `reps` fresh db values."
+  "A reader that picks up the head as a NEW db value (nodes cached, roots rebuilt):
+   median ms over `reps` fresh db values for (a) just obtaining the db, (b) iterating
+   one attribute (40k datoms), (c) iterating the whole EAVT index."
   [conn reps]
   (let [store (:store @conn) cid (get-in @conn [:meta :datahike/commit-id])
+        ms (fn [t0] (/ (- (System/nanoTime) t0) 1e6))
+        iter (fn [xs] (reduce (fn [a _] (inc a)) 0 xs))
         one (fn [] (let [t0 (System/nanoTime)
                          db (dv/commit-as-db store cid)
-                         n (count (d/datoms db :aevt :e/name))]
-                     (/ (- (System/nanoTime) t0) 1e6)))]
-    (dotimes [_ 2] (one))
-    (/ (Math/round (* 10.0 (nth (sort (repeatedly reps one)) (quot reps 2)))) 10.0)))
+                         open (ms t0)
+                         t1 (System/nanoTime) _ (iter (d/datoms db :aevt :e/name)) attr (ms t1)
+                         t2 (System/nanoTime) _ (iter (d/datoms db :eavt)) full (ms t2)]
+                     {:open open :attr attr :full full}))
+        _ (dotimes [_ 3] (one))
+        runs (vec (repeatedly reps one))
+        med (fn [kk] (/ (Math/round (* 10.0 (nth (sort (map kk runs)) (quot reps 2)))) 10.0))]
+    {:open (med :open) :attr (med :attr) :full (med :full)}))
