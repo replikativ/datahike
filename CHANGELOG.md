@@ -6,10 +6,10 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
-- **A tiered store can skip the connect-time copy (JVM) ([#TODO]).**
+- **A tiered store can skip the connect-time copy (JVM) ([#1201]).**
   `:populate-on-connect? false` skips the full backend-to-frontend copy at
   connect; misses read through under `:read-policy :frontend-first`. It does
-  not bound the frontend's size. (0.8, [#TODO])
+  not bound the frontend's size. (0.8, [#1201])
 - **Indexing an attribute created earlier in the same transaction includes
   its earlier values.** Transaction functions, lookup refs and subsequent
   indexed reads can see values written before the index declaration.
@@ -1292,6 +1292,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#980]: https://github.com/replikativ/datahike/pull/980
 [#1092]: https://github.com/replikativ/datahike/pull/1092
 [#1090]: https://github.com/replikativ/datahike/pull/1090
+[#1201]: https://github.com/replikativ/datahike/pull/1201
 [#1122]: https://github.com/replikativ/datahike/pull/1122
 [#1154]: https://github.com/replikativ/datahike/pull/1154
 [#1153]: https://github.com/replikativ/datahike/issues/1153
