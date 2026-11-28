@@ -39,6 +39,15 @@
 
 (defn- cljs-env? [env] (some? (:ns env)))
 
+(defmacro await-api
+  "In a deftest-async body, read a sync CLJ result or take a CLJS
+   result channel, propagating errors returned by the CLJS writer."
+  [expr]
+  (if (cljs-env? &env)
+    `(let [value# (clojure.core.async/<! ~expr)]
+       (if (instance? js/Error value#) (throw value#) value#))
+    expr))
+
 (defmacro deftest-async
   "Like `clojure.test/deftest` but wraps the body in a `go` block.
    On CLJ blocks the test thread until the go-block completes via
