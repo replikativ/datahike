@@ -4,6 +4,7 @@
             [datahike.test.datom-test]
             [datahike.test.dependency-tracking-test]
             [datahike.test.filter-test]
+            [datahike.test.index-test]
             [datahike.test.query-resource-additional-test]))
 
 (defn- successful-run? [summary]
@@ -18,6 +19,7 @@
   (let [summary (t/run-tests 'datahike.test.datom-test
                              'datahike.test.dependency-tracking-test
                              'datahike.test.filter-test
+                             'datahike.test.index-test
                              'datahike.test.query-resource-additional-test)]
     #?(:clj (do (shutdown-agents)
                 (when-not (successful-run? summary)
