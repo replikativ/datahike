@@ -6,6 +6,10 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **A tiered store can skip the connect-time copy (JVM) ([#TODO]).**
+  `:populate-on-connect? false` skips the full backend-to-frontend copy at
+  connect; misses read through under `:read-policy :frontend-first`. It does
+  not bound the frontend's size. (0.8, [#TODO])
 - **Indexing an attribute created earlier in the same transaction includes
   its earlier values.** Transaction functions, lookup refs and subsequent
   indexed reads can see values written before the index declaration.
