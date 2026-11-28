@@ -11,8 +11,9 @@ When something is added, it's typically marked *Experimental*. When the API cont
   answers into `:writer/timeout` (under `:import/apply-failed`), for each batch
   and for the index build's publish. Before, the import waited forever. The
   write in flight may still land, so the import keeps its GC protection until
-  it resolves; releasing the connection does not stop that write, so restart
-  the process before resuming. The bound does not apply to legacy single-file
+  it resolves; releasing the connection does not stop that write, so stop the
+  writer that owns the database (restart this process, or the server's writer
+  under kabel) before retrying. The bound does not apply to legacy single-file
   dumps. A writer that answers with nothing is a failure too, not an empty
   success. Separately, an `Error`
   the writer *did* deliver passed through the async import as a batch report
@@ -25,10 +26,6 @@ When something is added, it's typically marked *Experimental*. When the API cont
   `Error` as its cause. `deref` still throws the `Error` itself. A timed
   `deref` now returns its timeout value instead of throwing, and returns a
   delivered `nil`/`false` as delivered.
-- **A tiered store can skip the connect-time copy (JVM) ([#1131]).**
-  `:populate-on-connect? false` skips the full backend-to-frontend copy at
-  connect; misses read through under `:read-policy :frontend-first`. It does
-  not bound the frontend's size.
 - **`:attribute-refs?` databases accept entity specs, map-form renames and long schema values** —
   `:db.entity/attrs` / `:db.entity/preds` had no system entity, so a spec could
   not be transacted (attribute `nil`) and `:db/ensure` checked nothing; they are
