@@ -50,6 +50,7 @@
        (-nth [this i not-found] (nth-datom this i not-found))
 
        IAssociative
+       (-contains-key? [_ k] (contains? #{:e :a :v :tx :added} k))
        (-assoc [d k v] (assoc-datom d k v))
 
        IPrintWithWriter
