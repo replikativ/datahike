@@ -2590,7 +2590,8 @@
                                                                                (resolve-attr index-db ma)))))))
                                               merge-ops)))
         temporal-cursors
-        #?(:clj (when (and temporal-eavt-pss merge-temporal-only (some true? (seq merge-temporal-only)))
+        #?(:jolt nil
+           :clj (when (and temporal-eavt-pss merge-temporal-only (some true? (seq merge-temporal-only)))
                   (let [cursors (object-array n-merges)]
                     (dotimes [i n-merges]
                       (when (aget merge-temporal-only i)
@@ -2599,7 +2600,7 @@
                                               ^java.util.Comparator fast-cmp-ea))))
                     cursors))
            :cljs nil)
-        merge-cursor-cache (when temporal
+        merge-cursor-cache (when temporal-cursors
                              #?(:clj (let [cache (object-array n-merges)]
                                        (dotimes [i n-merges] (aset cache i (long-array 1 -1)))
                                        cache)
