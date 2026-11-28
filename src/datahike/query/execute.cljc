@@ -3,6 +3,7 @@
    Supports fused scan+merge for entity groups, hash-probe value joins,
    anti-merge NOT, and direct-to-HashSet output."
   (:require
+   #?(:jolt [org.replikativ.persistent-sorted-set :as public-pss])
    [clojure.set :as set]
    [datahike.constants :refer [e0 tx0 emax txmax]]
    [datahike.array :as da]
@@ -83,13 +84,15 @@
 (defn- pss-instance?
   "Check if x is a PersistentSortedSet (CLJ) or BTSet (CLJS)."
   [x]
-  #?(:clj  (instance? PersistentSortedSet x)
+  #?(:jolt (instance? org.replikativ.persistent_sorted_set.BTSet x)
+     :clj  (instance? PersistentSortedSet x)
      :cljs (instance? BTSet x)))
 
 (defn- pss-lookup-ge
   "Cross-platform lookupGE: first element >= key."
   [pss key]
-  #?(:clj  (.lookupGE ^PersistentSortedSet pss key)
+  #?(:jolt (first (public-pss/slice pss key nil))
+     :clj  (.lookupGE ^PersistentSortedSet pss key)
      :cljs (btset/lookup-ge pss key nil {:sync? true})))
 
 (defn- make-result-list
@@ -1347,7 +1350,7 @@
                                        ^Datom d (if merge-cursors
                                                   (.seekGE ^PersistentSortedSet$ForwardCursor
                                                    (aget merge-cursors mi) probe)
-                                                  (.lookupGE ^PersistentSortedSet eavt-pss probe))
+                                                  (pss-lookup-ge eavt-pss probe))
                                        found? (and d (merge-datom-match? d eid ra vg? vgv eq-v eq-tx scan-d merge-datoms))
                                        present? (and single? d
                                                      (== (.-e d) eid)
@@ -1597,7 +1600,7 @@
                                    ^Datom d (if merge-cursors
                                               (.seekGE ^PersistentSortedSet$ForwardCursor
                                                (aget merge-cursors mi) probe)
-                                              (.lookupGE ^PersistentSortedSet eavt-pss probe))
+                                              (pss-lookup-ge eavt-pss probe))
                                    found? (and d
                                                (== (.-e d) eid)
                                                (= (.-a d) ra)
@@ -2166,7 +2169,7 @@
                                ;; Card-one merge
                                  (if (nil? temporal-type)
                                    (let [probe (datom eid ra vgv tx0)
-                                         ^Datom d (.lookupGE ^PersistentSortedSet eavt-pss probe)
+                                         ^Datom d (pss-lookup-ge eavt-pss probe)
                                          eq-v (aget merge-eq-v mi)
                                          eq-tx (aget merge-eq-tx mi)
                                          found? (and d (temporal-merge-datom-match? d eid ra vg? vgv eq-v eq-tx scan-d temporal-tx-filter added-filter merge-datoms))]
@@ -2202,7 +2205,7 @@
                                    (if (and (not= temporal-type :historical) temporal-tx-filter)
                                    ;; Fast path: lookupGE on current EAVT, check tx filter
                                      (let [probe (datom eid ra vgv tx0)
-                                           ^Datom d (.lookupGE ^PersistentSortedSet eavt-pss probe)
+                                           ^Datom d (pss-lookup-ge eavt-pss probe)
                                            eq-v (aget merge-eq-v mi)
                                            eq-tx (aget merge-eq-tx mi)
                                            found? (and d (temporal-merge-datom-match? d eid ra vg? vgv eq-v eq-tx scan-d temporal-tx-filter added-filter merge-datoms))]
@@ -2604,7 +2607,7 @@
 
         ;; Non-temporal pipeline annotation
         _ (when-not temporal (assert pipeline "Plans must have :pipeline annotation"))
-        use-cursors? (when pipeline (:use-cursors? pipeline))
+        use-cursors? #?(:jolt false :default (when pipeline (:use-cursors? pipeline)))
         attr-refs? (when pipeline (:attr-refs? pipeline))
         fused-path (when pipeline (:fused-path pipeline))
         ;; `execute-sorted-merge` walks the merges in ATTRIBUTE order, so a
@@ -2633,7 +2636,7 @@
         ;; Probe-driven AVET optimization: when the probe-set is small relative
         ;; to the scan size and the probed field is the value position, use targeted
         ;; AVET seeks instead of scanning all datoms and filtering.
-        use-probe-driven? #?(:clj (let [probe-field (int probe-datom-field)]
+        use-probe-driven? #?(:jolt false :clj (let [probe-field (int probe-datom-field)]
                                     (and probe-set
                                          resolved-a
                                          (or (= probe-field 0) (= probe-field 2)) ;; entity or value position
@@ -3682,7 +3685,7 @@
    dedup strategy (:hash, :adjacent, or nil for the no-duplicates fast path)."
   [result-list dedup-strategy]
   #?(:clj
-     (case dedup-strategy
+     (case #?(:jolt :hash :clj dedup-strategy)
        :hash
        (let [n (result-list-size result-list)]
          (persistent!

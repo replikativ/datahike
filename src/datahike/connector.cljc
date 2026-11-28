@@ -165,7 +165,7 @@
   (Connection. (atom db :meta {:listeners (atom {})
                                :commit-listeners (atom {})})))
 
-(s/def ::connection #(and (instance? Connection %)
+(s/def ::connection #(and (connection? %)
                           (not= @(:wrapped-atom %) :released)))
 
 (defonce ^:private counts-warned (atom #{}))

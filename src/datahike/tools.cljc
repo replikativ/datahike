@@ -294,9 +294,10 @@
                      "/" (name dep) "/pom.properties")
            props (io/resource path)]
        (when props
-         (with-open [stream (io/input-stream props)]
+         #?(:jolt (some (fn [line] (second (re-matches #"version=(.*)" line))) (str/split-lines (slurp props)))
+            :clj (with-open [stream (io/input-stream props)]
            (let [props (doto (Properties.) (.load stream))]
-             (.getProperty props "version")))))))
+             (.getProperty props "version"))))))))
 
 #?(:clj
    (defn- build-resource

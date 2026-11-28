@@ -219,7 +219,7 @@
      :cljs (- a b)))
 
 (defn boolean-cmp [a b]
-  #?(:clj  (Boolean/compare ^Boolean a ^Boolean b)
+  #?(:jolt (compare a b) :clj  (Boolean/compare ^Boolean a ^Boolean b)
      :cljs (- a b)))
 
 (comment
@@ -275,7 +275,8 @@
 
 (defn cmp-attr-quick [a1 a2]
   ;; either both are keywords or both are strings
-  #?(:cljs
+  #?(:jolt (compare a1 a2)
+     :cljs
      (if (keyword? a1)
        (-compare a1 a2)
        (garray/defaultCompare a1 a2))

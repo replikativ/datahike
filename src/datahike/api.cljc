@@ -10,7 +10,7 @@
             #?(:clj [malli.util :as mu])
             [datahike.api.impl]
             [datahike.writer :as dw]
-            #?(:clj [datahike.http.writer])
+            #?@(:jolt [] :clj [[datahike.http.writer]])
             [datahike.writing :as writing]
             [konserve.store]
             [datahike.constants :as const]
