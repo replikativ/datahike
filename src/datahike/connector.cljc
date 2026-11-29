@@ -78,16 +78,20 @@
    A local commit, writer swap or release that finished meanwhile wins: its
    value is returned and nothing is remembered."
   [wrapped-atom current reloaded]
-  ;; The memo and the atom cannot change together. A memo is only USED while
-  ;; its :base is the atom's value (`refresh-base`), so a race can at worst keep
-  ;; an obsolete snapshot until the next refresh or release replaces it, or
-  ;; drop a newer memo (a rebuild on the next deref), never return it.
+  ;; The memo and the atom cannot change together. A deref never returns a db
+  ;; older than the connection held when it began. A commit racing it can make
+  ;; an obsolete memo the comparison base of a read whose result is then
+  ;; discarded; a release racing it can leave a memo on the retired connection;
+  ;; two derefs racing each other can drop a newer memo (a rebuild next time).
   (let [now @wrapped-atom]
     (cond
       (= now :released) (do (alter-meta! wrapped-atom dissoc ::reloaded) (released!))
       (not (identical? now current)) (do (alter-meta! wrapped-atom dissoc ::reloaded) now)
       (identical? reloaded current) (do (alter-meta! wrapped-atom dissoc ::reloaded) reloaded)
-      :else (do (alter-meta! wrapped-atom assoc ::reloaded {:base current :db reloaded})
+      :else (do (alter-meta! wrapped-atom
+                             (fn [m] (if (identical? @wrapped-atom current)
+                                       (assoc m ::reloaded {:base current :db reloaded})
+                                       (dissoc m ::reloaded))))
                 reloaded))))
 
 (defn- refresh-base
