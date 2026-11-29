@@ -14,7 +14,7 @@
         cfg {:store {:backend :tiered
                      :id id
                      :frontend-config {:backend :memory :id id}
-                     :backend-config {:backend :memory :id (random-uuid)}}
+                     :backend-config {:backend :memory :id id}}
              :keep-history? false
              :schema-flexibility :read}]
     (d/create-database cfg)
