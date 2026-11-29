@@ -146,13 +146,7 @@
                        (sec/abort-tracked-secondary-transients!)
                        (throw failure))))
            ;; Propagate query result cache with selective invalidation
-          rim (:ref-ident-map (:db-after report))
-          modified-attrs (into #{}
-                               (comp (map :a)
-                                     (clojure.core/filter some?)
-                                     (map (fn [a] (if (and rim (number? a)) (get rim a a) a))))
-                               (:tx-data report))
-          _ (dq/propagate-query-cache db (:db-after report) modified-attrs)]
+          _ (dq/propagate-query-cache db (:db-after report) report)]
       report)))
 
 (defn with

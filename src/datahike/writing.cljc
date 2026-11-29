@@ -1477,19 +1477,12 @@
 
 (defn complete-db-update [old tx-report]
   (let [{:keys [writer]} old
-        {:keys [db-after tx-data]
+        {:keys [db-after]
          {:keys [db/txInstant]} :tx-meta} tx-report
         new-meta  (assoc (:meta db-after) :datahike/updated-at txInstant)
         db        (tracking/schema-transition old (assoc db-after :meta new-meta :writer writer))
         ;; Propagate query result cache from old DB to new DB
-        ;; Extract modified attributes from tx-data for selective invalidation
-        rim (:ref-ident-map db)
-        modified-attrs (into #{}
-                             (comp (map :a)
-                                   (filter some?)
-                                   (map (fn [a] (if (and rim (number? a)) (get rim a a) a))))
-                             tx-data)
-        _ (dq/propagate-query-cache old db modified-attrs)
+        _ (dq/propagate-query-cache old db tx-report)
         tx-report (assoc tx-report :db-after db)]
     tx-report))
 

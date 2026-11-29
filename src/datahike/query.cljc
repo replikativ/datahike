@@ -31,6 +31,7 @@
    [datahike.query.resolve :as qr]
    #?(:clj [datahike.query.logical :as logical])
    #?(:clj [datahike.query.lower :as lower])
+   [datahike.db :as ddb]
    #?(:cljs [datahike.db :refer [DB AsOfDB SinceDB HistoricalDB]])
    #?(:cljs [datahike.query.execute :as execute])
    #?(:cljs [datahike.query.logical :as logical])
@@ -3857,21 +3858,28 @@
           (datahike.lru/weighted-lru *query-cache-size* n bucket-weight))
   n)
 
+(defn- snapshot-identity
+  "What names this database value, or nil when nothing does. A value a
+   transaction produced in this process carries its own mark (see
+   `datahike.db/new-snapshot`); it is kept through the commit, so a result
+   carried forward by `propagate-query-cache` is found again on the committed
+   value. A value read from storage is named by its commit id, which is
+   content-addressed. The content itself cannot name a value: the additive
+   `:hash` omits the tx and collides, and a `with` result still carries its
+   parent's commit id."
+  [db]
+  (or (ddb/snapshot-id db) (:datahike/commit-id (:meta db))))
+
 (defn- db-cache-key
-  "Identity of a DB snapshot for the result cache: everything a query's
-   answer depends on. The additive `:hash` with the counters stands for the
-   datoms, but is shared across stores and branches (a restored database
-   allocates the same ids as its source), so the key is scoped to store and
-   branch, as `datahike.db.search/db-snapshot-key` is. The schema and the
-   ident map decide which attribute a name resolves to, and they are not
-   determined by the datoms: an ident kept as an alias after a rename is not
-   a datom, so two snapshots with the same datoms can disagree on it. Both
-   maps are persistent and cache their hash, and an unchanged schema is the
-   same instance, so the key stays cheap."
+  "Key of a DB snapshot in the result cache. The snapshot identity alone
+   decides; store, branch, the counters, the schema and the ident map (which
+   decide what a name resolves to, and are not datoms) only guard it. All are
+   cheap: the maps are persistent, cache their hash, and are the same
+   instance across data transactions."
   [db]
   (let [config (:config db)]
-    [(:store config) (:branch config) (:hash db) (:max-tx db) (:max-eid db)
-     (:schema db) (:ident-ref-map db)]))
+    [(snapshot-identity db) (:store config) (:branch config)
+     (:hash db) (:max-tx db) (:max-eid db) (:schema db) (:ident-ref-map db)]))
 
 (defn- extract-query-attr-deps
   "Extract the set of attributes referenced in where-clauses.
@@ -3884,8 +3892,9 @@
       attrs
       (let [[clause & rest-clauses] clauses]
         (cond
-          ;; Data pattern: [?e :attr ?v] or with src-var [$ ?e :attr ?v]
-          (and (vector? clause) (not (vector? (first clause))))
+          ;; Data pattern: [?e :attr ?v], [[:id 1] :attr ?v] or with src-var
+          ;; [$ ?e :attr ?v]
+          (vector? clause)
           (let [f (first clause)
                 src? (and (symbol? f) (clojure.string/starts-with? (name f) "$"))
                 a (if src? (nth clause 2 nil) (second clause))]
@@ -3896,11 +3905,6 @@
                      (if (some? a)
                        (conj attrs a)
                        attrs))))
-
-          ;; Predicate/function clause [(> ?a 50)] — deps come from binding
-          ;; pattern clauses, safe to skip.
-          (and (sequential? clause) (vector? (first clause)))
-          (recur rest-clauses attrs)
 
           ;; or / not / and / or-join / not-join — add sub-clauses to work queue
           (and (sequential? clause) (symbol? (first clause)))
@@ -3940,6 +3944,18 @@
            attrs)))
      #{}
      find-elements)))
+
+(defn- lookup-ref-attrs
+  "Attributes of the lookup refs a query may resolve: of every `[attr value]`
+   vector with a keyword first, in the where clauses or the inputs. A lookup
+   ref names its entity through that attribute, so a write to it changes which
+   entity the query reads. Over-approximates (a pair of keywords counts too),
+   which costs only a cache entry. Database inputs are not walked."
+  [where-clauses inputs]
+  (into #{}
+        (comp (filter #(and (vector? %) (= 2 (count %)) (keyword? (first %))))
+              (map first))
+        (tree-seq #(and (coll? %) (not (dbu/db? %))) seq [where-clauses inputs])))
 
 (defn- merge-attr-deps
   "Merge two attr-dep sets. :all dominates."
@@ -4012,17 +4028,30 @@
                                 (vary-meta assoc ::weight (+ (- old-total replaced) w)))]
                  (assoc lru dk bucket)))))))
 
+(def ^:private purge-ops
+  #{:db/purge :db.purge/entity :db.purge/attribute :db.history.purge/before})
+
 (defn propagate-query-cache
   "Propagate query result cache from parent DB to child DB after a transaction.
-   Entries whose attribute deps overlap with modified-attrs are evicted.
+   Entries whose attribute deps overlap with the attributes the transaction's
+   `:tx-data` names are evicted.
    Uses dissoc for structural sharing — child cache shares most of parent's
    persistent map when few entries are invalidated.
    Parent cache is NOT removed — parent DB may still be queried (e.g. d/with).
    Called from datahike.writing/complete-db-update and datahike.core/with."
-  [parent-db child-db modified-attrs]
+  [parent-db child-db {:keys [tx-data] :as tx-report}]
   (let [parent-key (db-cache-key parent-db)
-        child-key  (db-cache-key child-db)]
-    (when (and (not= parent-key child-key)
+        child-key  (db-cache-key child-db)
+        rim (:ref-ident-map child-db)
+        modified-attrs (into #{}
+                             (comp (map :a)
+                                   (filter some?)
+                                   (map (fn [a] (if (and rim (number? a)) (get rim a a) a))))
+                             tx-data)]
+    (when (and (first child-key)
+               (not= parent-key child-key)
+               ;; A purge removes datoms without naming them in :tx-data.
+               (not (some purge-ops (:datahike/tx-ops tx-report)))
                ;; A schema change (an ident that now names another attribute,
                ;; a rename, an old name reused, a cardinality change) changes
                ;; what a query MEANS without a datom of the queried attribute
@@ -4052,7 +4081,7 @@
                     child-entries (reduce-kv
                                    (fn [m k {:keys [attrs weight]}]
                                      (if (or (= attrs :all)
-                                             (some user-attrs attrs))
+                                             (some modified-attrs attrs))
                                        (do (vswap! removed + (or weight 0))
                                            (dissoc m k))
                                        m))
@@ -6580,7 +6609,7 @@
       (recorded :bypass uncached)
       ;; Try result cache
       (let [db (first args)
-            cacheable? (and (dbu/db? db) (instance? DB db))]
+            cacheable? (and (dbu/db? db) (instance? DB db) (snapshot-identity db))]
         (if-not cacheable?
           (recorded :bypass uncached)
           (let [non-db-args (vec (rest args))
@@ -6626,7 +6655,8 @@
                        find-deps  (extract-find-pull-attr-deps
                                    (:qfind (memoized-parse-query query)))
                        attr-deps  (canonical-attr-deps
-                                   db (merge-attr-deps where-deps find-deps))]
+                                   db (-> (merge-attr-deps where-deps find-deps)
+                                          (merge-attr-deps (lookup-ref-attrs (:where query) non-db-args))))]
                    (result-cache-put! db cache-key result attr-deps)
                    result))))))))))
 

@@ -243,6 +243,65 @@
            (d/release src) (d/release dst)
            (d/delete-database src-cfg) (d/delete-database dst-cfg))))))
 
+(deftest snapshots-whose-datoms-hash-alike-do-not-share-results
+  (with-temp-db label-schema
+    (fn [conn]
+      (d/transact conn [{:c/id "t1"}])
+      (let [db @conn
+            q '[:find ?n :where [_ :c/note ?n]]
+            ;; "Aa" and "BB" have the same hash, and the tx instant is the
+            ;; same, so both snapshots have the same :hash, max-tx, max-eid.
+            a (d/db-with db [{:c/id "t1" :c/note "Aa"} fixed-tx-instant])
+            b (d/db-with db [{:c/id "t1" :c/note "BB"} fixed-tx-instant])]
+        (is (= #{["Aa"]} (d/q q a)))
+        (is (= #{["BB"]} (d/q q b)))))))
+
+(def ^:private person-schema
+  [{:db/ident :p/uid :db/valueType :db.type/string
+    :db/unique :db.unique/identity :db/cardinality :db.cardinality/one}
+   {:db/ident :p/name :db/valueType :db.type/string
+    :db/cardinality :db.cardinality/one}])
+
+(deftest moving-a-lookup-ref-invalidates
+  (with-temp-db person-schema
+    (fn [conn]
+      (d/transact conn [{:db/id -1 :p/uid "u1" :p/name "Pat"}
+                        {:db/id -2 :p/name "Sam"}])
+      (let [pat (d/q '[:find ?e . :where [?e :p/name "Pat"]] @conn)
+            sam (d/q '[:find ?e . :where [?e :p/name "Sam"]] @conn)
+            by-input '[:find ?n :in $ ?e :where [?e :p/name ?n]]
+            in-where '[:find ?n :where [[:p/uid "u1"] :p/name ?n]]]
+        (is (= #{["Pat"]} (d/q by-input @conn [:p/uid "u1"])))
+        (is (= #{["Pat"]} (d/q in-where @conn)))
+        (d/transact conn [[:db/retract pat :p/uid "u1"] [:db/add sam :p/uid "u1"]])
+        (is (= #{["Sam"]} (d/q by-input @conn [:p/uid "u1"])))
+        (is (= #{["Sam"]} (d/q in-where @conn)))))))
+
+(deftest a-write-invalidates-a-tx-instant-query
+  (with-temp-db label-schema
+    (fn [conn]
+      (let [q '[:find (count ?t) . :where [?t :db/txInstant]]
+            before (d/q q @conn)]
+        (d/transact conn [{:c/id "t1"}])
+        (is (= (inc before) (cold-q q @conn)))
+        (is (= (inc before) (d/q q @conn)))))))
+
+(deftest a-purge-beside-another-write-invalidates
+  (let [cfg {:store {:backend :memory :id (random-uuid)}
+             :keep-history? true :schema-flexibility :write}
+        _ (d/create-database cfg)
+        conn (d/connect cfg)]
+    (try
+      (d/transact conn label-schema)
+      (d/transact conn [{:c/id "t1" :c/note "x"}])
+      (let [e (:db/id (d/entity @conn [:c/id "t1"]))
+            q '[:find ?n :where [_ :c/note ?n]]]
+        (is (= #{["x"]} (d/q q @conn)))
+        (d/transact conn [[:db/purge e :c/note "x"] {:c/id "t2"}])
+        (is (= #{} (cold-q q @conn)))
+        (is (= #{} (d/q q @conn))))
+      (finally (d/release conn) (d/delete-database cfg)))))
+
 (deftest repeated-queries-hit-the-cache
   (with-temp-db label-schema
     (fn [conn]
