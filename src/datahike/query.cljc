@@ -3959,7 +3959,9 @@
   [db where-clauses inputs where-attrs]
   (boolean
    (or (some #(and (sequential? %) (= 2 (count %)) (not (symbol? (first %))))
-             (tree-seq coll? seq [where-clauses inputs]))
+             ;; each clause and each input a root: the lists holding them
+             ;; are not values
+             (mapcat #(tree-seq coll? seq %) (concat where-clauses inputs)))
        (let [schema (dbi/-schema db)]
          (some #(not (scalar-value-types (get-in schema [% :db/valueType])))
                where-attrs)))))
