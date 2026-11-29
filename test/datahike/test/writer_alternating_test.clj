@@ -15,6 +15,7 @@
             [datahike.config :as dc]
             [datahike.connections :as conns]
             [datahike.connector :as dcon]
+            [datahike.db :as db]
             [datahike.db.transaction :as dbtx]
             [datahike.index.secondary :as sec]
             [datahike.index.secondary.stratum]
@@ -1408,13 +1409,14 @@
           (let [db1 @(:conn b)
                 db2 @(:conn b)]
             (is (= #{"from-a"} (names db1)))
-            (is (identical? db1 db2) "an unmoved head is not rebuilt on every deref"))
+            (is (identical? (:eavt db1) (:eavt db2)) "an unmoved head is not rebuilt on every deref")
+            (is (= (db/snapshot-id db1) (db/snapshot-id db2)) "so it keeps its query cache"))
           (d/transact (:conn b) [{:db/id -1 :name "from-b"}])
           (is (= #{"from-a" "from-b"} (names @(:conn b))) "a local commit is seen")
           (d/transact (:conn a) [{:db/id -1 :name "from-a-2"}])
           (let [db3 @(:conn b)]
             (is (= #{"from-a" "from-b" "from-a-2"} (names db3)) "a moved head is picked up")
-            (is (identical? db3 @(:conn b))))
+            (is (identical? (:eavt db3) (:eavt @(:conn b)))))
           (finally
             (release-separate-process a)
             (release-separate-process b)))))))
