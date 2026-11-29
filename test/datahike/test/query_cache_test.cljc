@@ -11,18 +11,20 @@
 
 (defn- with-temp-db
   "Create a temp in-memory db with schema, run f with the connection, then clean up."
-  [schema-txs f]
-  (let [cfg {:store {:backend :memory :id (random-uuid)}
-             :schema-flexibility :write
-             :attribute-refs? false}
-        _ (d/create-database cfg)
-        conn (d/connect cfg)]
-    (try
-      (d/transact conn schema-txs)
-      (f conn)
-      (finally
-        (d/release conn)
-        (d/delete-database cfg)))))
+  ([schema-txs f] (with-temp-db {} schema-txs f))
+  ([extra-config schema-txs f]
+   (let [cfg (merge {:store {:backend :memory :id (random-uuid)}
+                     :schema-flexibility :write
+                     :attribute-refs? false}
+                    extra-config)
+         _ (d/create-database cfg)
+         conn (d/connect cfg)]
+     (try
+       (d/transact conn schema-txs)
+       (f conn)
+       (finally
+         (d/release conn)
+         (d/delete-database cfg))))))
 
 (def ^:private label-schema
   [{:db/ident :c/id
@@ -323,7 +325,7 @@
          (finally (d/release conn) (d/delete-database cfg))))))
 
 (deftest a-transaction-function-sees-the-value-in-progress
-  (with-temp-db label-schema
+  (with-temp-db {:keep-history? false} label-schema
     (fn [conn]
       (d/transact conn [{:c/id "t1" :c/note "Aa"}])
       (let [e (:db/id (d/entity @conn [:c/id "t1"]))
@@ -365,10 +367,11 @@
         (is (= #{["Pat"]} (d/q by-list @conn (list :p/uid "u1"))))
         (is (= #{[sam]} (d/q missing @conn)))
         (is (= #{} (d/q exists @conn 4242)))
+        ;; writes only :p/uid, which none of the three names in a pattern
         (d/transact conn [[:db/retract pat :p/uid "u1"] [:db/add sam :p/uid "u1"]
-                          {:db/id 4242 :p/name "Kim"}])
+                          {:db/id 4242 :p/uid "u2"}])
         (is (= #{["Sam"]} (d/q by-list @conn (list :p/uid "u1"))))
-        (is (= #{[pat] [4242]} (d/q missing @conn)))
+        (is (= #{[pat]} (d/q missing @conn)))
         (is (= #{[4242]} (d/q exists @conn 4242)))))))
 
 (deftest repeated-queries-hit-the-cache
