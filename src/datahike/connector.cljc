@@ -125,7 +125,12 @@
        (throw (ex-info "Connection has been released."
                        {:type :connection-has-been-released})))
      (if (w/refresh-on-deref? (:writer current))
-       (<?- (dsi/reload-branch-head current false))
+       ;; the same memo as `deref-conn`
+       (let [{:keys [base db]} (::reloaded (meta wrapped-atom))
+             reloaded (<?- (dsi/reload-branch-head (if (identical? base current) db current) false))]
+         (when-not (identical? reloaded current)
+           (alter-meta! wrapped-atom assoc ::reloaded {:base current :db reloaded}))
+         reloaded)
        current))))
 
 (defn conn-from-db
