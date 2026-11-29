@@ -15,6 +15,26 @@ When something is added, it's typically marked *Experimental*. When the API cont
   attribute became unique are unique. A retraction the replay applies is kept
   in history even under `:db/noHistory`, since the dump decides what history
   holds. Historical AVET is not rebuilt. (0.8, [#1194])
+- **konserve 0.9.408 and the storage backends.** A tiered store no longer
+  caches part of a value as the whole: a cold nested read (GC reads a branch
+  head's commit id that way) cached only that path, so the next read of the
+  branch could load a stripped database. Also: GC sweeps read keys a page at a
+  time and delete in native batches on the S3, JDBC, DynamoDB, Redis, GCS and
+  Azure Blob backends (the file and tiered stores still list every key; online GC still
+  deletes with `multi-dissoc`); `konserve-gcs` connects under current konserve
+  again (the standalone server could not create a `:gcs` database) and retries
+  transient Google errors; `konserve-sync` replicates a nested `assoc-in` as the
+  operation, where subscribers stored the leaf as the key's value. (0.8, [#1203])
+- **Indexing an attribute created earlier in the same transaction includes
+  its earlier values.** Transaction functions, lookup refs and subsequent
+  indexed reads can see values written before the index declaration.
+  Adding uniqueness also checks those values for duplicates at commit.
+  The fix applies to new transactions. (0.8)
+- **Creating and altering ordinary attributes costs less on large schemas.**
+  The transactor updates reverse-schema memberships for the changed attribute
+  at each operation. Later operations in the same transaction see the update.
+  Composite tuples and secondary-index declarations retain the full rebuild.
+  (0.8, [#1196])
 - **`:attribute-refs?` databases accept entity specs, map-form renames and long schema values** —
   `:db.entity/attrs` / `:db.entity/preds` had no system entity, so a spec could
   not be transacted (attribute `nil`) and `:db/ensure` checked nothing; they are
@@ -1300,6 +1320,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1123]: https://github.com/replikativ/datahike/pull/1123
 [#1112]: https://github.com/replikativ/datahike/issues/1112
 [#1105]: https://github.com/replikativ/datahike/issues/1105
+[#1196]: https://github.com/replikativ/datahike/pull/1196
 [#1126]: https://github.com/replikativ/datahike/pull/1126
 [#1125]: https://github.com/replikativ/datahike/pull/1125
 [#1127]: https://github.com/replikativ/datahike/pull/1127
@@ -1340,3 +1361,4 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1108]: https://github.com/replikativ/datahike/issues/1108
 [#1164]: https://github.com/replikativ/datahike/pull/1164
 [#1166]: https://github.com/replikativ/datahike/pull/1166
+[#1203]: https://github.com/replikativ/datahike/pull/1203
