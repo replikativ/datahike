@@ -127,7 +127,11 @@
   (async+sync
    (:sync? opts) *default-sync-translation*
    (go-try-
-    (let [head-cid (<?- (k/get-in store [branch :meta :datahike/commit-id] nil opts))]
+    ;; the branch head is read WHOLE: a nested read through a tiered store
+    ;; whose frontend does not hold it cached only this path as the branch head
+    ;; (konserve before replikativ/konserve#205), and the next read of the
+    ;; branch loaded a stripped database
+    (let [head-cid (get-in (<?- (k/get store branch nil opts)) [:meta :datahike/commit-id])]
       (loop [[to-check & r] [branch]
              visited        #{}
              reachable      #{branch head-cid}
