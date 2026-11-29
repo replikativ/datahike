@@ -109,3 +109,26 @@
                 label))
           (finally (d/release conn))))
       (d/delete-database c))))
+
+(deftest gc-on-an-opt-out-store-with-a-cold-branch-head
+  (testing "with the opt-out, GC can be the first to read a branch head the
+            frontend does not hold. Its nested read of the commit id cached only
+            that path as the head on konserve before 0.9.407; a reconnect then
+            loaded a stripped database"
+    (let [c (cfg false)]
+      (filled! c)
+      (ks/delete-store (get-in c [:store :frontend-config]))
+      (let [conn (d/connect c)
+            {:keys [frontend-store backend-store]} (:store @conn)
+            head (k/get backend-store :db nil {:sync? true})]
+        (try
+          (k/dissoc frontend-store :db {:sync? true})
+          (d/gc-storage conn (java.util.Date.))
+          (Thread/sleep 200)
+          (is (contains? #{nil head} (k/get frontend-store :db nil {:sync? true}))
+              "the frontend holds the whole branch head or nothing")
+          (finally (d/release conn))))
+      (let [conn (d/connect c)]
+        (try
+          (is (= 1000 (count (d/q '[:find ?n :where [_ :name ?n]] @conn))))
+          (finally (d/release conn)))))))
