@@ -90,7 +90,20 @@
         ;; would re-run the secondary index restore on EVERY deref, contend with
         ;; a live writer's lock (scriptum) and drop the index. The connection's
         ;; :writer is carried over either way.
-        (dsi/reload-branch-head @wrapped-atom))
+        ;;
+        ;; When another process moved the head, the rebuilt db is not put into
+        ;; the connection (that would notify watchers from inside a deref), so
+        ;; it is remembered beside it: the next deref compares the stored head
+        ;; with THAT db and, if unmoved, returns it again instead of rebuilding
+        ;; it, with its query cache. The memo is used only while the connection
+        ;; still holds the value it was derived from; a local commit replaces it.
+        (let [current @wrapped-atom
+              {:keys [base db]} (::reloaded (meta wrapped-atom))
+              old (if (identical? base current) db current)
+              reloaded (dsi/reload-branch-head old)]
+          (when-not (identical? reloaded current)
+            (alter-meta! wrapped-atom assoc ::reloaded {:base current :db reloaded}))
+          reloaded))
       @wrapped-atom)))
 
 (defn db-async
