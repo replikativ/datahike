@@ -91,12 +91,12 @@
               (go-try- true)))
 
 (defn- tiered-configs
-  "`store-config` and every tiered store config nested in it."
+  "`store-config`, a tiered store config, and every tiered store config nested
+   in it."
   [store-config]
-  (when (= :tiered (:backend store-config))
-    (cons store-config
-          (concat (tiered-configs (:frontend-config store-config))
-                  (tiered-configs (:backend-config store-config))))))
+  (cons store-config
+        (mapcat #(when (= :tiered (:backend %)) (tiered-configs %))
+                [(:frontend-config store-config) (:backend-config store-config)])))
 
 (defn tiered-populate-on-connect?
   "Whether tiered store config `store-config` copies the backend into its
