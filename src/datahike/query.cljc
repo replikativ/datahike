@@ -1185,7 +1185,8 @@
 
 (defn lookup-ref? [form]
   ;; Using looks-like? here is quite inefficient.
-  (and (vector? form)
+  ;; A list is a lookup ref too, as in Datomic and `dbu/entid`.
+  (and (sequential? form)
        (= 2 (count form))
        (attr? (first form))))
 

@@ -4,6 +4,7 @@
       :clj  [clojure.test :as t :refer        [is are deftest testing]])
    [datahike.api :as d]
    [datahike.db :as db]
+   [datahike.query :as dq]
    [datahike.test.core-test :as tdc]))
 
 #?(:cljs (def Throwable js/Error))
@@ -263,4 +264,19 @@
                                    :where [[:name "Valery"] :friend ?e]]
                                  db))))))
 
-
+(deftest a-list-is-a-lookup-ref
+  ;; As in Datomic: a lookup ref may be a list as well as a vector, as a query
+  ;; input, on both query engines, and in `datoms`.
+  (let [db (d/db-with (db/empty-db {:name   {:db/unique :db.unique/identity}
+                                    :friend {:db/valueType :db.type/ref}})
+                      [{:db/id 1 :name "Ivan" :age 35}
+                       {:db/id 2 :name "Petr" :friend 1}])
+        by-entity '[:find ?a :in $ ?e :where [?e :age ?a]]
+        by-value  '[:find ?n :in $ ?f :where [?e :friend ?f] [?e :name ?n]]]
+    (doseq [planner-off? [false true]]
+      (testing (str "disable-planner " planner-off?)
+        (binding [dq/*disable-planner* planner-off?]
+          (is (= #{[35]} (d/q by-entity db (list :name "Ivan"))))
+          (is (= #{[35]} (d/q by-entity db [:name "Ivan"])))
+          (is (= #{["Petr"]} (d/q by-value db (list :name "Ivan")))))))
+    (is (= [35] (map :v (d/datoms db :eavt (list :name "Ivan") :age))))))

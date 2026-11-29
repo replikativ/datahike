@@ -56,8 +56,8 @@
     (when-not (or (number? e)
                   (nil? e)
                   (bound-var? e)
-                  (and (vector? e) (= 2 (count e))))
-      (log/raise "Bad format for entity-id in pattern, must be a number, nil or vector of two elements."
+                  (and (sequential? e) (= 2 (count e))))
+      (log/raise "Bad format for entity-id in pattern, must be a number, nil or a lookup ref of two elements."
                  {:error :search/pattern :e e :pattern pattern}))
 
     (when-not (or (number? a)
