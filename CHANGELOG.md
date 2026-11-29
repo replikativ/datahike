@@ -6,6 +6,12 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **GC reads a branch head whole.** It read the commit id as a nested path
+  (`[branch :meta :datahike/commit-id]`). On a tiered store whose frontend did
+  not hold the branch head, konserve cached that path alone as the head, and
+  the next read of the branch loaded a stripped database. Tiered stores copy
+  every key into the frontend at connect, so this needed a branch head that
+  reached the backend later. (0.8, [#TODO])
 - **Indexing an attribute created earlier in the same transaction includes
   its earlier values.** Transaction functions, lookup refs and subsequent
   indexed reads can see values written before the index declaration.
