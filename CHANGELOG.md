@@ -12,7 +12,7 @@ When something is added, it's typically marked *Experimental*. When the API cont
   that datom was a `:db.entity/attrs` requirement, `:db/ensure` stopped
   enforcing it; when it was a component link, the old link purged the live
   child entity. The cutoff purge no longer removes current datoms itself, and
-  does not cascade through a component link that is current again. (0.8, [#TODO])
+  does not cascade through a component link that is current again. (0.8, [#1204])
 - **An import's waits on the writer can be bounded, and an `Error` from the
   writer fails it ([#1131]).** `:writer-timeout-ms` turns a writer that never
   answers into `:writer/timeout` (under `:import/apply-failed`), for each batch
@@ -1195,7 +1195,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 - integration factui/reactive?
 
 [#1131]: https://github.com/replikativ/datahike/pull/1131
-[#TODO]: https://github.com/replikativ/datahike/pull/TODO
+[#1204]: https://github.com/replikativ/datahike/pull/1204
 [#232]: https://github.com/replikativ/datahike/pull/232
 [#337]: https://github.com/replikativ/datahike/pull/337
 [#566]: https://github.com/replikativ/datahike/pull/566
