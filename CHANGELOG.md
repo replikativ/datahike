@@ -6,6 +6,13 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **A lookup ref written as a list resolves on the base query engine too.**
+  `(d/q '[:find ?a :in $ ?e :where [?e :age ?a]] db (list :name "Ivan"))`
+  returned nothing (logging "Invalid entid") when the planner was off, while
+  the planner, `entity`, `pull` and transactions accepted the list, as Datomic
+  does. Because the query cache treats equal list and vector inputs as the
+  same input, the empty answer was then also returned for the vector form.
+  (0.8, [#TODO])
 - **The query result cache no longer serves one database value's answer for
   another.** It was keyed on the additive datom hash and counters, which omit
   the tx and collide, so two `db-with` snapshots, two heads of a branch, a
