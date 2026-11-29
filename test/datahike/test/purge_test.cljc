@@ -206,10 +206,8 @@
                guard-attrs (fn [db]
                              (set (:db.entity/attrs
                                    (d/pull db '[:db.entity/attrs] [:db/ident :person/guard]))))]
-           (Thread/sleep 2)
            (d/transact conn [[:db/retract [:name "Alice"] :age 25]
                              [:db/retract :person/guard :db.entity/attrs :name]])
-           (Thread/sleep 2)
            (d/transact conn [[:db/add [:name "Alice"] :age 25]
                              [:db/add :person/guard :db.entity/attrs :name]])
            (let [reasserted (tx-instant @conn)
@@ -246,9 +244,7 @@
                child (:db/id (d/entity @conn [:name "child"]))
                parts (fn [db]
                        (d/q '[:find ?c . :where [?p :name "parent"] [?p :part ?x] [?x :name ?c]] db))]
-           (Thread/sleep 2)
            (d/transact conn [[:db/retract [:name "parent"] :part child]])
-           (Thread/sleep 2)
            (d/transact conn [[:db/add [:name "parent"] :part child]])
            (let [reasserted (d/q '[:find ?inst . :in $ ?tx :where [?tx :db/txInstant ?inst]]
                                  @conn (:max-tx @conn))]
