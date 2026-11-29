@@ -13,6 +13,32 @@ When something is added, it's typically marked *Experimental*. When the API cont
   enforcing it; when it was a component link, the old link purged the live
   child entity. The cutoff purge no longer removes current datoms itself, and
   does not cascade through a component link that is current again. (0.8, [#1204])
+- **`import-db` sorts an unsorted history dump before replaying it ([#1193]).**
+  A history exported with `{:sort? false}` holds the schema records first and
+  each attribute's values in value order. Replayed as written, a later value
+  could be applied before an earlier one: a cardinality-one value set back to
+  an earlier or smaller value came out missing, and an attribute widened to
+  cardinality-many lost values, sometimes with `:verified? true`. Such a dump
+  is now put into transaction order first, in memory when it fits one
+  `:sort-buffer` window and through scratch files otherwise, in the order a
+  sorted export writes. Needs #1194: index changes now reach the replay at
+  their own transaction rather than up front. The manifest records whether the exporter sorted as
+  `:sorted?`. A dump without the mark whose transactions are already in order
+  is replayed as written. An `:xform` on a sorted streaming import sees transaction
+  order. Not covered, as with a sorted dump: data in the transaction that
+  installs its attribute, on an entity older than the attribute (a ref
+  attribute installed and used there keeps the source id, or under
+  `:attribute-refs?` the import stops); and dumps written before
+  same-transaction pairs were netted at export (#1188). (0.8, [#1193])
+- **A streaming restore keeps the current value index right across `:db/index` and `:db/unique` changes ([#1194]).**
+  The import replay skipped the AVET step of an index change: an attribute
+  indexed after its data came back with an empty AVET (range reads and lookup
+  refs missed its values), and one that stopped being indexed kept stale
+  entries, both with `:verified? true`. The replay now brings current AVET in
+  line after each such change, and checks that values written before an
+  attribute became unique are unique. A retraction the replay applies is kept
+  in history even under `:db/noHistory`, since the dump decides what history
+  holds. Historical AVET is not rebuilt. (0.8, [#1194])
 - **An import's waits on the writer can be bounded, and an `Error` from the
   writer fails it ([#1131]).** `:writer-timeout-ms` turns a writer that never
   answers into `:writer/timeout` (under `:import/apply-failed`), for each batch
@@ -1333,6 +1359,8 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#980]: https://github.com/replikativ/datahike/pull/980
 [#1092]: https://github.com/replikativ/datahike/pull/1092
 [#1090]: https://github.com/replikativ/datahike/pull/1090
+[#1193]: https://github.com/replikativ/datahike/pull/1193
+[#1194]: https://github.com/replikativ/datahike/pull/1194
 [#1201]: https://github.com/replikativ/datahike/pull/1201
 [#1122]: https://github.com/replikativ/datahike/pull/1122
 [#1154]: https://github.com/replikativ/datahike/pull/1154
