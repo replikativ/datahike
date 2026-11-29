@@ -3941,32 +3941,41 @@
     (= b :all) :all
     :else (into a b)))
 
-(def ^:private scalar-value-types
-  "Value types whose values are never a collection, so never a lookup ref."
-  #{:db.type/bigdec :db.type/bigint :db.type/boolean :db.type/double
-    :db.type/float :db.type/instant :db.type/keyword :db.type/long
-    :db.type/number :db.type/ref :db.type/string :db.type/symbol :db.type/uuid})
+(defn- data-patterns
+  "The data patterns of where clauses, nested ones included, without a `$`
+   source prefix. Shapes `extract-query-attr-deps` does not know make the
+   query read everything, so they need not be found here."
+  [clauses]
+  (mapcat (fn [c]
+            (cond
+              (and (vector? c) (seq? (first c))) nil
+              (vector? c) [(if (src-var? (first c)) (vec (rest c)) c)]
+              (seq? c) (data-patterns (case (first c)
+                                        (or-join not-join) (drop 2 c)
+                                        (rest c)))
+              :else nil))
+          clauses))
 
 (defn- may-resolve-lookup-ref?
   "Whether a query may resolve a lookup ref: the only way the datoms of a unique
    attribute it does not name reach its answer (`dbu/entid` on `[attr value]`;
    everything else consults only the `:db/unique` flag, a schema change). True
    when its clauses or inputs hold a two-element collection that does not
-   start with a variable, or it reads an attribute whose values may be
-   collections (a tuple, `:db.type/any`, an array or bytes, or no declared
-   type; under `:schema-flexibility :read` writes are not checked against the
-   declared type, so any attribute). A function binding an output, a pull and rules count as reading
+   start with a variable, or a variable bound in a value position also stands
+   in an entity or value position of another pattern (a stored value, of any
+   declared type since the direct load path does not check it, is resolved
+   there). A function binding an output, a pull and rules count as reading
    everything already."
-  [db where-clauses inputs where-attrs]
+  [where-clauses inputs]
   (boolean
    (or (some #(and (sequential? %) (= 2 (count %)) (not (symbol? (first %))))
              ;; each clause and each input a root: the lists holding them
              ;; are not values
              (mapcat #(tree-seq coll? seq %) (concat where-clauses inputs)))
-       (let [schema (dbi/-schema db)
-             typed? (= :write (:schema-flexibility (dbi/-config db)))]
-         (some #(not (and typed? (scalar-value-types (get-in schema [% :db/valueType]))))
-               where-attrs)))))
+       (let [patterns (data-patterns where-clauses)
+             var? #(and (symbol? %) (not= '_ %))
+             uses (frequencies (mapcat (fn [[e _ v]] (filter var? [e v])) patterns))]
+         (some (fn [[_ _ v]] (and (var? v) (< 1 (uses v)))) patterns)))))
 
 (defn- query-attr-deps
   "The attributes a query reads, or :all. Beyond the where clauses and :find:
@@ -3985,7 +3994,7 @@
           (merge-attr-deps (extract-find-attr-deps
                             (:find query) (:qfind (memoized-parse-query query))))
           (merge-attr-deps (cond-> #{:db/ident}
-                             (may-resolve-lookup-ref? db (:where query) inputs where-attrs)
+                             (may-resolve-lookup-ref? (:where query) inputs)
                              (into (dbi/-attrs-by db :db/unique))))))))
 
 (defn- plain-input?
