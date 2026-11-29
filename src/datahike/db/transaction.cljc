@@ -2583,6 +2583,8 @@
                       (interleave initial-es (repeat ::flush-tuples))
                       initial-es)
         initial-report (-> initial-report
+                           ;; marked again by the caller when finished
+                           (update :db-after db/without-snapshot)
                            (update :db-after tracking/enroll (:track-dependencies tx-options))
                            (update :datahike/tx-ops #(or % #{}))
                            (update :tx-meta
@@ -2771,7 +2773,7 @@
                     ;; recorded data is stored as given, never netted
                     (assoc ::as-given true)
                     (update :datahike/tx-ops #(or % #{}))
-                    (update :db-after db/db-transient))
+                    (update :db-after (comp db/db-transient db/without-snapshot)))
          es initial-es
          migration-state (or (:migration initial-report) {})]
     (if (empty? es)
