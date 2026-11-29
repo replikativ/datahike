@@ -10,14 +10,12 @@ When something is added, it's typically marked *Experimental*. When the API cont
   caches part of a value as the whole: a cold nested read (GC reads a branch
   head's commit id that way) cached only that path, so the next read of the
   branch could load a stripped database. Also: GC sweeps read keys a page at a
-  time and delete in native batches on the S3, JDBC, Redis, GCS and Azure Blob
-  backends (the file and tiered stores still list every key; online GC still
+  time and delete in native batches on the S3, JDBC, DynamoDB, Redis, GCS and
+  Azure Blob backends (the file and tiered stores still list every key; online GC still
   deletes with `multi-dissoc`); `konserve-gcs` connects under current konserve
   again (the standalone server could not create a `:gcs` database) and retries
   transient Google errors; `konserve-sync` replicates a nested `assoc-in` as the
-  operation, where subscribers stored the leaf as the key's value. DynamoDB
-  stays at 0.1.33: 0.1.34+ splits a commit batch's 4 MiB budget evenly across
-  its items and rejects a batch with one large node. (0.8, [#1203])
+  operation, where subscribers stored the leaf as the key's value. (0.8, [#1203])
 - **Indexing an attribute created earlier in the same transaction includes
   its earlier values.** Transaction functions, lookup refs and subsequent
   indexed reads can see values written before the index declaration.

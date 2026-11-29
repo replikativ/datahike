@@ -202,7 +202,7 @@
                                                               :exclusions [com.amazonaws/aws-xray-recorder-sdk-aws-sdk-v2]}
                                org.replikativ/konserve-jdbc  {:mvn/version "0.2.103"}
                                org.replikativ/konserve-dynamodb
-                               {:mvn/version "0.1.33"
+                               {:mvn/version "0.1.36"
                                 :exclusions [com.amazonaws/aws-xray-recorder-sdk-aws-sdk-v2]}
                                org.replikativ/konserve-redis {:mvn/version "0.1.30"}
                                org.replikativ/konserve-gcs
@@ -284,7 +284,7 @@
                                       org.replikativ/konserve-jdbc
                                       {:mvn/version "0.2.103"}
                                       org.replikativ/konserve-dynamodb
-                                      {:mvn/version "0.1.33"
+                                      {:mvn/version "0.1.36"
                                        :exclusions [com.amazonaws/aws-xray-recorder-sdk-aws-sdk-v2]}
                                       org.replikativ/konserve-redis
                                       {:mvn/version "0.1.30"}
