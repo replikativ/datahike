@@ -6,14 +6,17 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
-- **The query result cache no longer serves one database's answer for
-  another.** It was keyed on the datom hash and counters alone, so a database
-  restored from a dump got its source's cached results, two `db-with`
-  snapshots that disagreed on an attribute's old name shared them, and under
-  `:attribute-refs?` a query through a renamed attribute's old name kept its
-  result after a write through the new name. The key now includes the store,
-  branch, schema and ident map, and a query's attributes are recorded by
-  current name (0.8, [#TODO]).
+- **The query result cache no longer serves one database value's answer for
+  another.** It was keyed on the additive datom hash and counters, which omit
+  the tx and collide, so two `db-with` snapshots could share results, and so
+  could a restored database and its source when they disagreed on an
+  attribute's old name. A cached result is now keyed on the value itself: a
+  mark each transaction gives the value it produces, or the commit id of a
+  value read from storage. Results carried from one transaction to the next are
+  now also dropped when the transaction purges, when they read
+  `:db/txInstant`, or when they resolve a lookup ref through a written
+  attribute, and under `:attribute-refs?` a write through a renamed
+  attribute's new name drops results read through its old one (0.8, [#TODO]).
 
 - **An import's waits on the writer can be bounded, and an `Error` from the
   writer fails it ([#1131]).** `:writer-timeout-ms` turns a writer that never
