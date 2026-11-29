@@ -5,6 +5,7 @@
    loaded a stripped database."
   (:require [clojure.test :refer [deftest is]]
             [datahike.api :as d]
+            [datahike.migrate.fs :as fs]
             [konserve.core :as k]
             [superv.async :refer [<?? S]])
   (:import [java.util Date]))
@@ -14,7 +15,8 @@
         cfg {:store {:backend :tiered
                      :id id
                      :frontend-config {:backend :memory :id id}
-                     :backend-config {:backend :memory :id id}}
+                     :backend-config {:backend :file :id id
+                                      :path (fs/temp-store-path! "dh-gc-tiered-branch-head")}}
              :keep-history? false
              :schema-flexibility :read}]
     (d/create-database cfg)
