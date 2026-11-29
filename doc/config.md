@@ -155,6 +155,44 @@ Memory hierarchy (e.g., Memory → IndexedDB for browsers):
          ;; All :id values must match for konserve validation
 ```
 
+By default a tiered store copies **every** backend key into its frontend when it
+connects, so the frontend is a mirror of the whole store and must be sized to
+hold all of it. Under the default `:read-policy :frontend-first` a key missing
+from the frontend is still read from the backend, so a missing key is a slow
+read, not a wrong answer; under `:read-policy :frontend-only` it reads as absent.
+
+On the JVM, `:populate-on-connect? false` skips the copy. The frontend then
+fills by read-through: under `:read-policy :frontend-first` a miss reads the
+backend and caches the value.
+
+```clojure
+{:store {:backend :tiered :id id
+         :populate-on-connect? false
+         :frontend-config {:backend :memory :id id}
+         :backend-config {:backend :file :path "/var/db" :id id}}}
+```
+
+This makes connecting cheap; it does **not** bound the frontend. No konserve
+frontend evicts on its own, and every value read stays cached. A GC mark warms
+what it reads: the index's internal nodes, and the leaves its scan of
+`:db.type/store-ref` attributes reads. Other leaf addresses, and the blobs
+behind store-ref values, are recorded by key without being fetched. Use it to avoid the connect-time copy, and size the frontend as
+you would without it. A frontend that bounds itself (a Redis with an eviction
+policy, say) is safe under `:frontend-first` as long as the backend holds every
+write (`:write-through`, the default): an evicted key is read through again.
+
+The option must be `true` or `false`. It is refused on ClojureScript, because
+the synchronous engine cannot read through to an asynchronous backend there;
+with `:read-policy :frontend-only`, under which a key the frontend lacks reads
+as absent; unless every tiered store in the config uses `:write-policy :write-through`
+(under `:write-behind` and `:frontend-only` the frontend takes a write first and
+an update of a key it does not hold would start from nothing; under
+`:write-around` the frontend copy is evicted only after the backend commit); and on a kabel-synced tiered
+store, whose sync handshake depends on
+the connect-time walk. When another writer moves the branch head on a legacy
+(non-persistent-set) index, the full frontend refresh is skipped as well, and
+the new nodes read through.
+
 For complete backend options and selection guidance, see [Storage Backends](./storage-backends.md).
 
 
