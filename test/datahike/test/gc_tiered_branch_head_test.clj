@@ -18,7 +18,9 @@
                      :backend-config {:backend :file :id id
                                       :path (fs/temp-store-path! "dh-gc-tiered-branch-head")}}
              :keep-history? false
-             :schema-flexibility :read}]
+             :schema-flexibility :read
+             ;; GC is implemented for the persistent-set index
+             :index :datahike.index/persistent-set}]
     (d/create-database cfg)
     (let [conn (d/connect cfg)]
       (try
@@ -32,7 +34,16 @@
           (is (map? head))
           ;; the branch head as a frontend that never held it sees it
           (k/dissoc frontend :db {:sync? true})
-          (<?? S (d/gc-storage conn (Date.)))
+          (let [nested-reads (atom [])
+                get-in* k/get-in]
+            ;; the deterministic check: GC reads no branch through a nested
+            ;; path, which a tiered store's read-through cached as the value
+            (with-redefs [k/get-in (fn [store key-vec & more]
+                                     (when (next key-vec) (swap! nested-reads conj key-vec))
+                                     (apply get-in* store key-vec more))]
+              (<?? S (d/gc-storage conn (Date.))))
+            (is (empty? @nested-reads) (str "nested reads: " @nested-reads)))
+          ;; and the outcome, once any fill has landed
           (Thread/sleep 200)
           (is (contains? #{nil head} (k/get frontend :db nil {:sync? true}))
               "the frontend holds the whole branch head or nothing, never a part")
