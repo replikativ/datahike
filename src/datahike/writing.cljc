@@ -1069,7 +1069,9 @@
                           (recur (rest ops)
                                  (or err (when (instance? #?(:clj Throwable :cljs js/Error) r) r))))
                         err))]
-         (throw e))))))
+         ;; an Error rethrown by hand is not caught by `go-try-`: the block
+         ;; would die and its channel close empty, which reads as success
+         (throw #?(:clj (dt/error->ex-info e) :cljs e)))))))
 
 (defn- as-awaitable
   "Hand `x` back in the shape the streaming index builder's `await` expects.

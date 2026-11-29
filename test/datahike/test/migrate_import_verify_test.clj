@@ -19,7 +19,9 @@
             [datahike.migrate.manifest :as mman]
             [datahike.store :as dh-store]
             [konserve.core :as k]
-            [datahike.test.utils :as utils]))
+            [datahike.test.utils :as utils]
+            [datahike.writing :as dwriting]
+            [clojure.core.async :as a]))
 
 (def ^:private t1 536870913)
 (def ^:private t2 536870914)
@@ -262,3 +264,18 @@
         (is (= datoms-before (count (d/datoms @conn :eavt))) "no datom was written")
         (teardown conn)
         (teardown src)))))
+
+(deftest an-async-node-write-waits-for-every-write-and-reports-an-error
+  (testing "every started write is awaited before the failure is reported, so a
+            caller does not release its GC guard while writes are still landing;
+            and a JVM Error comes back as a failure, not as an empty channel that
+            reads as success"
+    (let [late-done (atom false)]
+      (with-redefs [k/assoc (fn [_store key _v _opts _sync-opts]
+                              (if (= key :fails)
+                                (a/go (AssertionError. "write failed"))
+                                (a/go (a/<! (a/timeout 200)) (reset! late-done true) true)))]
+        (let [r (a/<!! (dwriting/write-pending-kvs! nil [[:fails 1] [:late 2]] false))]
+          (is (instance? Throwable r))
+          (is (instance? AssertionError (ex-cause r)))
+          (is (true? @late-done) "the later write landed before the failure was reported"))))))

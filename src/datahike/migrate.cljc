@@ -3803,17 +3803,22 @@
            ;; (the lost atom only hears renewals), and a root we released would
            ;; trivially be gone. Then release inside the guard, like every
            ;; other write this import makes.
-           (when-not (instance? #?(:clj Throwable :cljs js/Error) res)
-             (assert-root-kept! blob-lost "import")
-             (when blob-root (roots/assert-live! @conn blob-root nil {:sync? true})))
-           ;; Deferred past a timed-out write that may still land and name a
-           ;; carried blob (`release-when-landed!`).
-           (let [db root-db]
-             (release-when-landed! opts (fn []
-                                          (try (quiet-release-root! db blob-root stop-blob-renewal!)
-                                               (finally (guard/done! gc-sid gc-token))))))
-           (<?- (mstore/close m opts))
-           (if (instance? #?(:clj Throwable :cljs js/Error) res) (throw res) res))
+           ;; A gate failure becomes the result rather than escaping, so the
+           ;; release and the close below still run.
+           (let [res (if (instance? #?(:clj Throwable :cljs js/Error) res)
+                       res
+                       (try (assert-root-kept! blob-lost "import")
+                            (when blob-root (roots/assert-live! @conn blob-root nil {:sync? true}))
+                            res
+                            (catch #?(:clj Throwable :cljs :default) e e)))]
+             ;; Deferred past a timed-out write that may still land and name a
+             ;; carried blob (`release-when-landed!`).
+             (let [db root-db]
+               (release-when-landed! opts (fn []
+                                            (try (quiet-release-root! db blob-root stop-blob-renewal!)
+                                                 (finally (guard/done! gc-sid gc-token))))))
+             (<?- (mstore/close m opts))
+             (if (instance? #?(:clj Throwable :cljs js/Error) res) (throw res) res)))
          (let [dump (open-dump source opts)]
            (if (:legacy? dump)
              ;; `*import-batch-size*` read HERE, so the value is the caller's
@@ -3857,14 +3862,18 @@
                                                       {:op :read-chunk :chunk f}))}
                                             opts))
                            (catch #?(:clj Throwable :cljs :default) e e))]
-                 (when-not (instance? #?(:clj Throwable :cljs js/Error) res)
-                   (assert-root-kept! blob-lost "import")
-                   (when blob-root (roots/assert-live! @conn blob-root nil {:sync? true})))
-                 (let [db root-db]
-                   (release-when-landed! opts (fn []
-                                                (try (quiet-release-root! db blob-root stop-blob-renewal!)
-                                                     (finally (guard/done! gc-sid gc-token))))))
-                 (if (instance? #?(:clj Throwable :cljs js/Error) res) (throw res) res)))))))))))
+                 ;; as on the store arm: a gate failure still releases
+                 (let [res (if (instance? #?(:clj Throwable :cljs js/Error) res)
+                             res
+                             (try (assert-root-kept! blob-lost "import")
+                                  (when blob-root (roots/assert-live! @conn blob-root nil {:sync? true}))
+                                  res
+                                  (catch #?(:clj Throwable :cljs :default) e e)))]
+                   (let [db root-db]
+                     (release-when-landed! opts (fn []
+                                                  (try (quiet-release-root! db blob-root stop-blob-renewal!)
+                                                       (finally (guard/done! gc-sid gc-token))))))
+                   (if (instance? #?(:clj Throwable :cljs js/Error) res) (throw res) res))))))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; verify
