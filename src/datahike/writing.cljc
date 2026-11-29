@@ -824,8 +824,11 @@
          ;; compare-and-set on. Kept as an internal top-level field so it travels
          ;; with the db through the writer loop, but never enters db->stored,
          ;; public database metadata, or the content-derived commit id.
-         stamp (fn [db] (cond-> db head-revision
-                                (assoc ::head-revision head-revision)))]
+         ;; Re-stamp only a changed revision: an unmoved head then comes back as
+         ;; the very db the caller holds, not an equal copy.
+         stamp (fn [db] (cond-> db
+                          (and head-revision (not= head-revision (::head-revision db)))
+                          (assoc ::head-revision head-revision)))]
      (if same-head?
        ;; Unmoved head: the db is unchanged, but the revision may not be — the blob
        ;; can have been rewritten with identical content. Take the fresh one.
