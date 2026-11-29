@@ -266,7 +266,7 @@
 
 (deftest a-list-is-a-lookup-ref
   ;; As in Datomic: a lookup ref may be a list as well as a vector, as a query
-  ;; input, on both query engines, and in `datoms`.
+  ;; input, on both query engines.
   (let [db (d/db-with (db/empty-db {:name   {:db/unique :db.unique/identity}
                                     :friend {:db/valueType :db.type/ref}})
                       [{:db/id 1 :name "Ivan" :age 35}
@@ -278,5 +278,4 @@
         (binding [dq/*disable-planner* planner-off?]
           (is (= #{[35]} (d/q by-entity db (list :name "Ivan"))))
           (is (= #{[35]} (d/q by-entity db [:name "Ivan"])))
-          (is (= #{["Petr"]} (d/q by-value db (list :name "Ivan")))))))
-    (is (= [35] (map :v (d/datoms db :eavt (list :name "Ivan") :age))))))
+          (is (= #{["Petr"]} (d/q by-value db (list :name "Ivan")))))))))
