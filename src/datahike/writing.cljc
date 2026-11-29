@@ -729,40 +729,43 @@
         attach (fn [idx root]
                  (cond-> (di/with-storage (:index config) idx (:storage store))
                    root (di/-seed-root! root)))]
-    (merge
-     (assoc empty
-            :max-tx max-tx
-            :max-eid max-eid
-            :config config
-            :meta meta
-            :schema runtime-schema
-            :hash hash
-            :op-count op-count
-            :eavt (attach eavt-key eavt-root)
-            :aevt (attach aevt-key aevt-root)
-            :avet (attach avet-key avet-root)
-            :temporal-eavt (attach temporal-eavt-key temporal-eavt-root)
-            :temporal-aevt (attach temporal-aevt-key temporal-aevt-root)
-            :temporal-avet (attach temporal-avet-key temporal-avet-root)
-            :rschema rschema
-            :system-entities system-entities
-            :ident-ref-map ident-ref-map
-            :ref-ident-map ref-ident-map
-            :store store)
+    ;; A value of its own for the query result cache: what was stored cannot
+    ;; name it (`db->stored` keeps a `with` result's parent commit id).
+    (db/new-snapshot
+     (merge
+      (assoc empty
+             :max-tx max-tx
+             :max-eid max-eid
+             :config config
+             :meta meta
+             :schema runtime-schema
+             :hash hash
+             :op-count op-count
+             :eavt (attach eavt-key eavt-root)
+             :aevt (attach aevt-key aevt-root)
+             :avet (attach avet-key avet-root)
+             :temporal-eavt (attach temporal-eavt-key temporal-eavt-root)
+             :temporal-aevt (attach temporal-aevt-key temporal-aevt-root)
+             :temporal-avet (attach temporal-avet-key temporal-avet-root)
+             :rschema rschema
+             :system-entities system-entities
+             :ident-ref-map ident-ref-map
+             :ref-ident-map ref-ident-map
+             :store store)
      ;; Kept on the db so the next db->stored can carry forward the pointer of
      ;; an index whose restore failed (see there). Only when there is one: an
      ;; explicit nil would make every db built from storage unequal to the
      ;; same db built in memory.
-     (select-keys stored-db [:avet-build :avet-build-result])
-     (when (seq secondary-index-keys)
-       {:secondary-index-keys secondary-index-keys})
-     (when (seq sec-indices)
-       {:secondary-indices sec-indices})
+      (select-keys stored-db [:avet-build :avet-build-result])
+      (when (seq secondary-index-keys)
+        {:secondary-index-keys secondary-index-keys})
+      (when (seq sec-indices)
+        {:secondary-indices sec-indices})
      ;; Runtime-only identity for cid-less legacy heads. db->stored deliberately
      ;; does not include this field.
-     (when-not (get-in stored-db [:meta :datahike/commit-id])
-       {::stored-head-identity (stored-head-identity stored-db)})
-     runtime-schema-meta)))
+      (when-not (get-in stored-db [:meta :datahike/commit-id])
+        {::stored-head-identity (stored-head-identity stored-db)})
+      runtime-schema-meta))))
 
 (defn stored->db-read-only
   "`stored->db` for a db that can never be written back — a historical commit, a

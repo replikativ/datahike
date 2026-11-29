@@ -4,7 +4,8 @@
       :clj  [clojure.test :as t :refer [is deftest testing]])
    [datahike.api :as d]
    [datahike.query :as dq]
-   #?(:clj [datahike.migrate :as m]))
+   #?(:clj [datahike.migrate :as m])
+   #?(:clj [datahike.versioning :as v]))
   #?(:clj (:import [java.nio.file Files]
                    [java.nio.file.attribute FileAttribute])))
 
@@ -301,6 +302,74 @@
         (is (= #{} (cold-q q @conn)))
         (is (= #{} (d/q q @conn))))
       (finally (d/release conn) (d/delete-database cfg)))))
+
+#?(:clj
+   (deftest heads-whose-datoms-hash-alike-do-not-share-results
+     (let [cfg {:store {:backend :memory :id (random-uuid)}
+                :keep-history? false :schema-flexibility :write}
+           _ (d/create-database cfg)
+           conn (d/connect cfg)
+           q '[:find ?n :where [_ :c/note ?n]]
+           on-x (fn [] (let [c (d/connect (assoc cfg :branch :x))]
+                         (try (d/q q @c) (finally (d/release c)))))]
+       (try
+         (d/transact conn label-schema)
+         (d/transact conn [{:c/id "t1"}])
+         (let [db @conn]
+           (v/force-branch! (d/db-with db [{:c/id "t1" :c/note "Aa"} fixed-tx-instant]) :x #{:db})
+           (is (= #{["Aa"]} (on-x)))
+           (v/force-branch! (d/db-with db [{:c/id "t1" :c/note "BB"} fixed-tx-instant]) :x #{:db})
+           (is (= #{["BB"]} (on-x))))
+         (finally (d/release conn) (d/delete-database cfg))))))
+
+(deftest a-transaction-function-sees-the-value-in-progress
+  (with-temp-db label-schema
+    (fn [conn]
+      (d/transact conn [{:c/id "t1" :c/note "Aa"}])
+      (let [e (:db/id (d/entity @conn [:c/id "t1"]))
+            seen (atom [])
+            look (fn [db] (swap! seen conj (d/q '[:find ?n :where [_ :c/note ?n]] db)) [])]
+        (d/transact conn [[:db.fn/call look]
+                          [:db/add e :c/note "BB"]
+                          [:db.fn/call look]])
+        (is (= [#{["Aa"]} #{["BB"]}] @seen))))))
+
+(deftest a-second-database-input-is-not-served-from-cache
+  (with-temp-db label-schema
+    (fn [conn]
+      (d/transact conn [{:c/id "t1"} {:c/id "t2"}])
+      (let [db @conn
+            t1 (:db/id (d/entity db [:c/id "t1"]))
+            t2 (:db/id (d/entity db [:c/id "t2"]))
+            at (fn [ms] {:db/id "datomic.tx" :db/txInstant #?(:clj (java.util.Date. ms) :cljs (js/Date. ms))})
+            ;; the same facts in opposite transaction order: equal as values
+            a (-> db (d/db-with [[:db/add t1 :c/note "n1"] (at 4102444800000)])
+                  (d/db-with [[:db/add t2 :c/note "n2"] (at 4102444900000)]))
+            b (-> db (d/db-with [[:db/add t2 :c/note "n2"] (at 4102444800000)])
+                  (d/db-with [[:db/add t1 :c/note "n1"] (at 4102444900000)]))
+            q '[:find ?tx :in $ $x :where [$x _ :c/note "n1" ?tx]]]
+        (is (not= (cold-q q db a) (cold-q q db b)))
+        (is (= (cold-q q db a) (d/q q db a)))
+        (is (= (cold-q q db b) (d/q q db b)))))))
+
+(deftest reads-outside-attribute-position-invalidate
+  (with-temp-db person-schema
+    (fn [conn]
+      (d/transact conn [{:db/id -1 :p/uid "u1" :p/name "Pat"}
+                        {:db/id -2 :p/name "Sam"}])
+      (let [pat (d/q '[:find ?e . :where [?e :p/name "Pat"]] @conn)
+            sam (d/q '[:find ?e . :where [?e :p/name "Sam"]] @conn)
+            by-list '[:find ?n :in $ ?e :where [?e :p/name ?n]]
+            missing '[:find ?e :where [?e :p/name] [(missing? $ ?e :p/uid)]]
+            exists '[:find ?e :in $ ?e :where [?e]]]
+        (is (= #{["Pat"]} (d/q by-list @conn (list :p/uid "u1"))))
+        (is (= #{[sam]} (d/q missing @conn)))
+        (is (= #{} (d/q exists @conn 4242)))
+        (d/transact conn [[:db/retract pat :p/uid "u1"] [:db/add sam :p/uid "u1"]
+                          {:db/id 4242 :p/name "Kim"}])
+        (is (= #{["Sam"]} (d/q by-list @conn (list :p/uid "u1"))))
+        (is (= #{[pat] [4242]} (d/q missing @conn)))
+        (is (= #{[4242]} (d/q exists @conn 4242)))))))
 
 (deftest repeated-queries-hit-the-cache
   (with-temp-db label-schema

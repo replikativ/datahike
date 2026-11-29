@@ -145,6 +145,7 @@
                      (catch #?(:clj Throwable :cljs js/Error) failure
                        (sec/abort-tracked-secondary-transients!)
                        (throw failure))))
+          report (update report :db-after db/new-snapshot)
            ;; Propagate query result cache with selective invalidation
           _ (dq/propagate-query-cache db (:db-after report) report)]
       report)))
@@ -168,15 +169,16 @@
    (let [tracker (atom [])]
      (binding [sec/*secondary-transient-tracker* tracker]
        (try
-         (dbt/transact-entities-directly
-          (db/map->TxReport {:db-before db
-                             :db-after  db
-                             :tx-data   []
-                             :tempids   {}
-                             :tx-meta   tx-meta
-                             ;; The import id mapping, threaded by the CALLER.
-                             :migration migration})
-          entities)
+         (-> (dbt/transact-entities-directly
+              (db/map->TxReport {:db-before db
+                                 :db-after  db
+                                 :tx-data   []
+                                 :tempids   {}
+                                 :tx-meta   tx-meta
+                                 ;; The import id mapping, threaded by the CALLER.
+                                 :migration migration})
+              entities)
+             (update :db-after db/new-snapshot))
          (catch #?(:clj Throwable :cljs js/Error) failure
            (sec/abort-tracked-secondary-transients!)
            (throw failure)))))))
