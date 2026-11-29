@@ -3881,8 +3881,7 @@
    is not handed a source and binds nothing; and not/or/and over those.
    Anything else (a variable or missing attribute, another source, a rule,
    `missing?`, `get-else`, a function given `$`, a function binding an output,
-   which may build a lookup ref) is :all. Lookup refs are added by
-   `lookup-ref-attrs`.
+   which may build a lookup ref) is :all. See `query-attr-deps` for the rest.
    Uses a work-queue loop so :all short-circuits cleanly without nested reduces."
   [where-clauses]
   (loop [clauses where-clauses
@@ -3934,18 +3933,38 @@
     :all
     #{}))
 
-(defn- lookup-ref-attrs
-  "Attributes of the lookup refs a query may resolve: of every `[attr value]`
-   pair with a keyword first, vector or list, in the where clauses or the
-   inputs. A lookup ref names its entity through that attribute, so a write to
-   it changes which entity the query reads. Over-approximates (a pair of
-   keywords counts too), which costs only a cache entry. Database inputs are
-   not walked."
-  [where-clauses inputs]
-  (into #{}
-        (comp (filter #(and (sequential? %) (= 2 (count %)) (keyword? (first %))))
-              (map first))
-        (tree-seq #(and (coll? %) (not (dbu/db? %))) seq [where-clauses inputs])))
+(defn- query-attr-deps
+  "The attributes a query reads, or :all. Beyond the where clauses and :find:
+   every unique attribute, since a lookup ref (written in the query or an
+   input, stored as a value, or built by a function) resolves through one, and
+   `:db/ident`, since a keyword in entity or value position resolves through
+   it. :all when the database is bound to anything but `$`, or the query takes
+   rules (they may shadow `or`, `not`, …)."
+  [db query]
+  (let [in (:in query)]
+    (if (or (and (seq in) (not= '$ (first in)))
+            (some #(and (symbol? %) (clojure.string/starts-with? (name %) "%")) in))
+      :all
+      (-> (extract-query-attr-deps (:where query))
+          (merge-attr-deps (extract-find-attr-deps
+                            (:find query) (:qfind (memoized-parse-query query))))
+          (merge-attr-deps (into #{:db/ident} (dbi/-attrs-by db :db/unique)))))))
+
+(defn- plain-input?
+  "Whether an input can be part of the cache key: values and persistent
+   collections of them, no database at any depth and no mutable or host
+   collection the key could not compare by content."
+  [x]
+  (cond
+    (nil? x) true
+    (dbu/db? x) false
+    (coll? x) (every? plain-input? x)
+    #?@(:clj [(instance? java.util.Collection x) false
+              (instance? java.util.Map x) false
+              (.isArray (class x)) false]
+        :cljs [(array? x) false
+               (object? x) false])
+    :else true))
 
 (defn- merge-attr-deps
   "Merge two attr-dep sets. :all dominates."
@@ -6599,12 +6618,10 @@
       (recorded :bypass uncached)
       ;; Try result cache
       (let [db (first args)
-            ;; One database input only, also not nested in another input:
-            ;; the key names that one by its mark, and propagation follows
-            ;; writes to it alone.
+            ;; One database input only: the key names that one by its mark,
+            ;; and propagation follows writes to it alone.
             cacheable? (and (dbu/db? db) (instance? DB db) (ddb/snapshot-id db)
-                            (not-any? dbu/db? (tree-seq #(and (coll? %) (not (dbu/db? %)))
-                                                        seq (rest args))))]
+                            (every? plain-input? (rest args)))]
         (if-not cacheable?
           (recorded :bypass uncached)
           (let [non-db-args (vec (rest args))
@@ -6646,15 +6663,7 @@
                        ;; This closes the window for whatever neither
                        ;; reaches.
                        _ (qcancel/check!)
-                       where-deps (extract-query-attr-deps (:where query))
-                       find-deps  (extract-find-attr-deps
-                                   (:find query) (:qfind (memoized-parse-query query)))
-                       ;; :db/ident too: a keyword in entity or value position
-                       ;; resolves through it.
-                       attr-deps  (canonical-attr-deps
-                                   db (-> (merge-attr-deps where-deps find-deps)
-                                          (merge-attr-deps (lookup-ref-attrs (:where query) non-db-args))
-                                          (merge-attr-deps #{:db/ident})))]
+                       attr-deps  (canonical-attr-deps db (query-attr-deps db query))]
                    (result-cache-put! db cache-key result attr-deps)
                    result))))))))))
 

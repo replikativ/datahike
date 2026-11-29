@@ -13,13 +13,15 @@ When something is added, it's typically marked *Experimental*. When the API cont
   and after a write could share results. Each value a transaction produces or
   a read from storage materializes now carries a runtime mark the cache is
   keyed on; a transaction's value in progress is not cached, nor is a query
-  with a second database input, also inside another input. A cached result is
-  carried to the next transaction only when the attributes it reads are known
-  and none was written: lookup refs in clauses or inputs, `:db/txInstant` and
-  `:db/ident` count; a pull, a purge, a rule, a variable attribute, a function
-  given `$` (`missing?`, `get-else`, an aggregate) or binding an output drops
-  it on every write. Under `:attribute-refs?` a write through a renamed
-  attribute's new name drops results read through its old one (0.8, [#TODO]).
+  with a second database or a host collection (a Java list or array) among
+  its inputs. A cached result is carried to the next transaction only when
+  the attributes it reads are known and none was written; every unique
+  attribute (lookup refs resolve through one), `:db/txInstant` and `:db/ident`
+  count as read. A pull, a purge, rules, a variable attribute, a database
+  bound to a name other than `$`, or a function given a source (`missing?`,
+  `get-else`, an aggregate) or binding an output drops it on every write.
+  Under `:attribute-refs?` a write through a renamed attribute's new name
+  drops results read through its old one (0.8, [#TODO]).
 
 - **An import's waits on the writer can be bounded, and an `Error` from the
   writer fails it ([#1131]).** `:writer-timeout-ms` turns a writer that never

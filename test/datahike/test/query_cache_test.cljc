@@ -391,7 +391,11 @@
             q '[:find ?tx . :in $ ?dbs ?f :where [(?f ?dbs) ?tx]]]
         (is (not= (tx-of [a]) (tx-of [b])))
         (is (= (tx-of [a]) (d/q q db [a] tx-of)))
-        (is (= (tx-of [b]) (d/q q db [b] tx-of)))))))
+        (is (= (tx-of [b]) (d/q q db [b] tx-of)))
+        #?(:clj
+           (testing "inside a host collection"
+             (is (= (tx-of [a]) (d/q q db (java.util.ArrayList. [a]) tx-of)))
+             (is (= (tx-of [b]) (d/q q db (java.util.ArrayList. [b]) tx-of)))))))))
 
 (deftest an-aggregate-given-the-database-invalidates
   (with-temp-db label-schema
@@ -427,6 +431,45 @@
           (is (= #{["Pat"]} (d/q q @conn "u1")))
           (d/transact conn [[:db/retract pat :p/uid "u1"] [:db/add sam :p/uid "u1"]])
           (is (= #{["Sam"]} (d/q q @conn "u1"))))))))
+
+(deftest a-database-bound-to-a-variable-invalidates
+  (with-temp-db label-schema
+    (fn [conn]
+      (d/transact conn [{:c/id "t1" :c/note "old"}])
+      (let [old? (fn [db id] (= "old" (:c/note (d/entity db [:c/id id]))))
+            q '[:find ?id :in ?db [?id ...] ?old? :where [(?old? ?db ?id)]]]
+        (is (= #{["t1"]} (d/q q @conn ["t1"] old?)))
+        (d/transact conn [{:c/id "t1" :c/note "new"}])
+        (is (= #{} (d/q q @conn ["t1"] old?)))))))
+
+(deftest a-rule-named-like-a-clause-invalidates
+  ;; The base engine resolves a supplied rule before the clause of that name.
+  (binding [dq/*disable-planner* true]
+    (with-temp-db label-schema
+      (fn [conn]
+        (d/transact conn [{:c/id "t1" :c/note "old"}])
+        (let [rules '[[(or ?unused) [_ :c/note "old"]]]
+              q '[:find ?n :in $ % :where [?e :c/id ?n] (or [?e :c/id ?n])]
+              before (d/q q @conn rules)]
+          (d/transact conn [{:c/id "t1" :c/note "new"}])
+          (is (= (cold-q q @conn rules) (d/q q @conn rules)))
+          (is (not= before (d/q q @conn rules))))))))
+
+(deftest a-stored-lookup-ref-invalidates
+  (binding [dq/*disable-planner* true]
+    (with-temp-db (conj person-schema
+                        {:db/ident :p/look :db/valueType :db.type/tuple
+                         :db/tupleTypes [:db.type/keyword :db.type/string]
+                         :db/cardinality :db.cardinality/one})
+      (fn [conn]
+        (d/transact conn [{:db/id -1 :p/uid "u1" :p/name "Pat" :p/look [:p/uid "u1"]}
+                          {:db/id -2 :p/name "Sam"}])
+        (let [pat (d/q '[:find ?e . :where [?e :p/name "Pat"]] @conn)
+              sam (d/q '[:find ?e . :where [?e :p/name "Sam"]] @conn)
+              q '[:find ?n :where [_ :p/look ?ref] [?ref :p/name ?n]]]
+          (is (= #{["Pat"]} (d/q q @conn)))
+          (d/transact conn [[:db/retract pat :p/uid "u1"] [:db/add sam :p/uid "u1"]])
+          (is (= #{["Sam"]} (d/q q @conn))))))))
 
 (deftest repeated-queries-hit-the-cache
   (with-temp-db label-schema
