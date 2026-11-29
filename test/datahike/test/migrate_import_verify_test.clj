@@ -270,12 +270,15 @@
             caller does not release its GC guard while writes are still landing;
             and a JVM Error comes back as a failure, not as an empty channel that
             reads as success"
-    (let [late-done (atom false)]
+    (let [gate (a/promise-chan)]
       (with-redefs [k/assoc (fn [_store key _v _opts _sync-opts]
                               (if (= key :fails)
                                 (a/go (AssertionError. "write failed"))
-                                (a/go (a/<! (a/timeout 200)) (reset! late-done true) true)))]
-        (let [r (a/<!! (dwriting/write-pending-kvs! nil [[:fails 1] [:late 2]] false))]
-          (is (instance? Throwable r))
-          (is (instance? AssertionError (ex-cause r)))
-          (is (true? @late-done) "the later write landed before the failure was reported"))))))
+                                (a/go (a/<! gate) true)))]
+        (let [result (dwriting/write-pending-kvs! nil [[:fails 1] [:late 2]] false)
+              [early _] (a/alts!! [result (a/timeout 300)])]
+          (is (nil? early) "no answer while a started write is still running")
+          (a/put! gate true)
+          (let [r (a/<!! result)]
+            (is (instance? Throwable r))
+            (is (instance? AssertionError (ex-cause r)))))))))
