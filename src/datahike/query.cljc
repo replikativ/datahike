@@ -3954,7 +3954,8 @@
    when its clauses or inputs hold a two-element collection that does not
    start with a variable, or it reads an attribute whose values may be
    collections (a tuple, `:db.type/any`, an array or bytes, or no declared
-   type). A function binding an output, a pull and rules count as reading
+   type; under `:schema-flexibility :read` writes are not checked against the
+   declared type, so any attribute). A function binding an output, a pull and rules count as reading
    everything already."
   [db where-clauses inputs where-attrs]
   (boolean
@@ -3962,8 +3963,9 @@
              ;; each clause and each input a root: the lists holding them
              ;; are not values
              (mapcat #(tree-seq coll? seq %) (concat where-clauses inputs)))
-       (let [schema (dbi/-schema db)]
-         (some #(not (scalar-value-types (get-in schema [% :db/valueType])))
+       (let [schema (dbi/-schema db)
+             typed? (= :write (:schema-flexibility (dbi/-config db)))]
+         (some #(not (and typed? (scalar-value-types (get-in schema [% :db/valueType]))))
                where-attrs)))))
 
 (defn- query-attr-deps

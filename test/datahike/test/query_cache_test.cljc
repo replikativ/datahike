@@ -489,6 +489,26 @@
           (d/transact conn [[:db/retract pat :p/uid "u1"] [:db/add sam :p/uid "u1"]])
           (is (= #{["Sam"]} (d/q q @conn))))))))
 
+(deftest a-lookup-ref-stored-without-type-checks-invalidates
+  ;; under :schema-flexibility :read a string attribute can hold a lookup ref
+  (with-temp-db {:schema-flexibility :read}
+    (conj person-schema {:db/ident :p/look :db/valueType :db.type/string
+                         :db/cardinality :db.cardinality/one})
+    (fn [conn]
+      (d/transact conn [{:db/id -1 :p/uid "u1" :p/name "Pat" :p/look [:p/uid "u1"]}
+                        {:db/id -2 :p/name "Sam"}])
+      (let [pat (d/q '[:find ?e . :where [?e :p/name "Pat"]] @conn)
+            sam (d/q '[:find ?e . :where [?e :p/name "Sam"]] @conn)
+            base '[:find ?n :where [_ :p/look ?ref] [?ref :p/name ?n]]
+            planner '[:find ?ref :where [_ :p/look ?ref] (not [?ref :p/name "Pat"])]
+            run (fn [legacy? q] (binding [dq/*disable-planner* legacy?] (d/q q @conn)))
+            cold (fn [legacy? q] (binding [dq/*disable-planner* legacy?] (cold-q q @conn)))
+            before [(run true base) (run false planner)]]
+        (d/transact conn [[:db/retract pat :p/uid "u1"] [:db/add sam :p/uid "u1"]])
+        (is (= (cold true base) (run true base)))
+        (is (= (cold false planner) (run false planner)))
+        (is (not= before [(run true base) (run false planner)]))))))
+
 (deftest a-write-to-a-unique-attribute-keeps-unrelated-results
   (with-temp-db label-schema
     (fn [conn]
