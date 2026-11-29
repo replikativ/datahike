@@ -12,7 +12,8 @@
             [datahike.store :as ds]
             [datahike.migrate.fs :as fs]
             [konserve.core :as k]
-            [konserve.store :as ks]))
+            [konserve.store :as ks]
+            [superv.async :refer [<?? S]]))
 
 (defn- cfg [populate?]
   (let [id (java.util.UUID/randomUUID)]
@@ -123,7 +124,7 @@
             head (k/get backend-store :db nil {:sync? true})]
         (try
           (k/dissoc frontend-store :db {:sync? true})
-          (d/gc-storage conn (java.util.Date.))
+          (<?? S (d/gc-storage conn (java.util.Date.)))
           (Thread/sleep 200)
           (is (contains? #{nil head} (k/get frontend-store :db nil {:sync? true}))
               "the frontend holds the whole branch head or nothing")
