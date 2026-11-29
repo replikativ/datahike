@@ -68,6 +68,31 @@
        (.write w "#datahike/Connection")
        (.write w (pr-str [(ds/store-identity (:store config)) (:branch config)])))))
 
+(defn- released! []
+  (throw (ex-info "Connection has been released."
+                  {:type :connection-has-been-released})))
+
+(defn- refreshed
+  "Publish `reloaded`, re-read from `current`, as the connection's remembered
+   refresh and return it, but only while the connection still holds `current`.
+   A local commit, writer swap or release that finished meanwhile wins: its
+   value is returned and nothing is remembered."
+  [wrapped-atom current reloaded]
+  (let [now @wrapped-atom]
+    (cond
+      (= now :released) (released!)
+      (not (identical? now current)) now
+      :else (do (when-not (identical? reloaded current)
+                  (alter-meta! wrapped-atom assoc ::reloaded {:base current :db reloaded}))
+                reloaded))))
+
+(defn- refresh-base
+  "The db to compare the stored head against: the remembered refresh while it
+   was derived from `current`, else `current`."
+  [wrapped-atom current]
+  (let [{:keys [base db]} (::reloaded (meta wrapped-atom))]
+    (if (identical? base current) db current)))
+
 (defn deref-conn [^Connection conn]
   (let [wrapped-atom (.-wrapped-atom conn)]
     (when (= @wrapped-atom :released)
@@ -96,14 +121,11 @@
         ;; it is remembered beside it: the next deref compares the stored head
         ;; with THAT db and, if unmoved, returns it again instead of rebuilding
         ;; it, with its query cache. The memo is used only while the connection
-        ;; still holds the value it was derived from; a local commit replaces it.
-        (let [current @wrapped-atom
-              {:keys [base db]} (::reloaded (meta wrapped-atom))
-              old (if (identical? base current) db current)
-              reloaded (dsi/reload-branch-head old)]
-          (when-not (identical? reloaded current)
-            (alter-meta! wrapped-atom assoc ::reloaded {:base current :db reloaded}))
-          reloaded))
+        ;; still holds the value it was derived from, and any change to the
+        ;; connection drops it (see `conn-from-db`).
+        (let [current @wrapped-atom]
+          (refreshed wrapped-atom current
+                     (dsi/reload-branch-head (refresh-base wrapped-atom current)))))
       @wrapped-atom)))
 
 (defn db-async
@@ -126,18 +148,19 @@
                        {:type :connection-has-been-released})))
      (if (w/refresh-on-deref? (:writer current))
        ;; the same memo as `deref-conn`
-       (let [{:keys [base db]} (::reloaded (meta wrapped-atom))
-             reloaded (<?- (dsi/reload-branch-head (if (identical? base current) db current) false))]
-         (when-not (identical? reloaded current)
-           (alter-meta! wrapped-atom assoc ::reloaded {:base current :db reloaded}))
-         reloaded)
+       (refreshed wrapped-atom current
+                  (<?- (dsi/reload-branch-head (refresh-base wrapped-atom current) false)))
        current))))
 
 (defn conn-from-db
   "Creates a mutable reference to a given immutable database. See [[create-conn]]."
   [db]
-  (Connection. (atom db :meta {:listeners (atom {})
-                               :commit-listeners (atom {})})))
+  (let [a (atom db :meta {:listeners (atom {})
+                          :commit-listeners (atom {})})]
+    ;; a refresh remembered by `deref-conn` is only valid for the value it was
+    ;; derived from; drop it on any change, release included
+    (add-watch a ::reloaded (fn [_ r _ _] (alter-meta! r dissoc ::reloaded)))
+    (Connection. a)))
 
 (s/def ::connection #(and (instance? Connection %)
                           (not= @(:wrapped-atom %) :released)))
