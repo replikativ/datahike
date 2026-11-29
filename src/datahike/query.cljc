@@ -3941,22 +3941,48 @@
     (= b :all) :all
     :else (into a b)))
 
+(def ^:private scalar-value-types
+  "Value types whose values are never a collection, so never a lookup ref."
+  #{:db.type/bigdec :db.type/bigint :db.type/boolean :db.type/double
+    :db.type/float :db.type/instant :db.type/keyword :db.type/long
+    :db.type/number :db.type/ref :db.type/string :db.type/symbol :db.type/uuid})
+
+(defn- may-resolve-lookup-ref?
+  "Whether a query may resolve a lookup ref: the only way the datoms of a unique
+   attribute it does not name reach its answer (`dbu/entid` on `[attr value]`;
+   everything else consults only the `:db/unique` flag, a schema change). True
+   when its clauses or inputs hold a two-element collection that does not
+   start with a variable, or it reads an attribute whose values may be
+   collections (a tuple, `:db.type/any`, an array or bytes, or no declared
+   type). A function binding an output, a pull and rules count as reading
+   everything already."
+  [db where-clauses inputs where-attrs]
+  (boolean
+   (or (some #(and (sequential? %) (= 2 (count %)) (not (symbol? (first %))))
+             (tree-seq coll? seq [where-clauses inputs]))
+       (let [schema (dbi/-schema db)]
+         (some #(not (scalar-value-types (get-in schema [% :db/valueType])))
+               where-attrs)))))
+
 (defn- query-attr-deps
   "The attributes a query reads, or :all. Beyond the where clauses and :find:
-   every unique attribute, since a lookup ref (written in the query or an
-   input, stored as a value, or built by a function) resolves through one, and
    `:db/ident`, since a keyword in entity or value position resolves through
-   it. :all when the database is bound to anything but `$`, or the query takes
-   rules (they may shadow `or`, `not`, …)."
-  [db query]
-  (let [in (:in query)]
+   it, and every unique attribute when the query may resolve a lookup ref
+   (`may-resolve-lookup-ref?`). :all when the database is bound to anything
+   but `$`, or the query takes rules (they may shadow `or`, `not`, …)."
+  [db query inputs]
+  (let [in (:in query)
+        where-attrs (extract-query-attr-deps (:where query))]
     (if (or (and (seq in) (not= '$ (first in)))
-            (some #(and (symbol? %) (clojure.string/starts-with? (name %) "%")) in))
+            (some #(and (symbol? %) (clojure.string/starts-with? (name %) "%")) in)
+            (= :all where-attrs))
       :all
-      (-> (extract-query-attr-deps (:where query))
+      (-> where-attrs
           (merge-attr-deps (extract-find-attr-deps
                             (:find query) (:qfind (memoized-parse-query query))))
-          (merge-attr-deps (into #{:db/ident} (dbi/-attrs-by db :db/unique)))))))
+          (merge-attr-deps (cond-> #{:db/ident}
+                             (may-resolve-lookup-ref? db (:where query) inputs where-attrs)
+                             (into (dbi/-attrs-by db :db/unique))))))))
 
 (defn- plain-input?
   "Whether an input can be part of the cache key: a scalar, a function, or a
@@ -6664,7 +6690,7 @@
                        ;; This closes the window for whatever neither
                        ;; reaches.
                        _ (qcancel/check!)
-                       attr-deps  (canonical-attr-deps db (query-attr-deps db query))]
+                       attr-deps  (canonical-attr-deps db (query-attr-deps db query non-db-args))]
                    (result-cache-put! db cache-key result attr-deps)
                    result))))))))))
 

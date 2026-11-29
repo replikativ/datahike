@@ -489,6 +489,20 @@
           (d/transact conn [[:db/retract pat :p/uid "u1"] [:db/add sam :p/uid "u1"]])
           (is (= #{["Sam"]} (d/q q @conn))))))))
 
+(deftest a-write-to-a-unique-attribute-keeps-unrelated-results
+  (with-temp-db label-schema
+    (fn [conn]
+      (d/transact conn [{:c/id "t1" :c/note "n"}])
+      (let [runs (atom 0)
+            counting (fn [_] (swap! runs inc) true)
+            q '[:find ?n :in $ ?pred :where [_ :c/note ?n] [(?pred ?n)]]]
+        (is (= #{["n"]} (d/q q @conn counting)))
+        ;; writes only :c/id, unique, which the query neither names nor
+        ;; resolves a lookup ref through
+        (d/transact conn [{:c/id "t2"}])
+        (is (= #{["n"]} (d/q q @conn counting)))
+        (is (= 1 @runs))))))
+
 (deftest repeated-queries-hit-the-cache
   (with-temp-db label-schema
     (fn [conn]
