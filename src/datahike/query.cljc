@@ -3962,7 +3962,7 @@
    everything else consults only the `:db/unique` flag, a schema change). True
    when its clauses or inputs hold a two-element collection that does not
    start with a variable, or a variable bound in a value position also stands
-   in an entity or value position of another pattern (a stored value, of any
+   in an entity, value or transaction position of another pattern (a stored value, of any
    declared type since the direct load path does not check it, is resolved
    there). A function binding an output, a pull and rules count as reading
    everything already."
@@ -3974,7 +3974,7 @@
              (mapcat #(tree-seq coll? seq %) (concat where-clauses inputs)))
        (let [patterns (data-patterns where-clauses)
              var? #(and (symbol? %) (not= '_ %))
-             uses (frequencies (mapcat (fn [[e _ v]] (filter var? [e v])) patterns))]
+             uses (frequencies (mapcat (fn [[e _ v tx]] (filter var? [e v tx])) patterns))]
          (some (fn [[_ _ v]] (and (var? v) (< 1 (uses v)))) patterns)))))
 
 (defn- query-attr-deps

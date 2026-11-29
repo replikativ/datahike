@@ -503,11 +503,38 @@
             planner '[:find ?ref :where [_ :p/look ?ref] (not [?ref :p/name "Pat"])]
             run (fn [legacy? q] (binding [dq/*disable-planner* legacy?] (d/q q @conn)))
             cold (fn [legacy? q] (binding [dq/*disable-planner* legacy?] (cold-q q @conn)))
-            before [(run true base) (run false planner)]]
+            base-before (run true base)
+            planner-before (run false planner)]
         (d/transact conn [[:db/retract pat :p/uid "u1"] [:db/add sam :p/uid "u1"]])
         (is (= (cold true base) (run true base)))
         (is (= (cold false planner) (run false planner)))
-        (is (not= before [(run true base) (run false planner)]))))))
+        (is (not= base-before (run true base)))
+        (is (not= planner-before (run false planner)))))))
+
+(deftest a-stored-lookup-ref-in-transaction-position-invalidates
+  (with-temp-db (conj person-schema
+                      {:db/ident :p/look :db/valueType :db.type/tuple
+                       :db/tupleTypes [:db.type/keyword :db.type/string]
+                       :db/cardinality :db.cardinality/one})
+    (fn [conn]
+      ;; Pat's transaction entity holds the unique id the stored ref names
+      (d/transact conn [{:db/id -1 :p/name "Pat"} [:db/add "datomic.tx" :p/uid "u1"]])
+      (d/transact conn [{:p/look [:p/uid "u1"]}])
+      (let [pat (d/q '[:find ?e . :where [?e :p/name "Pat"]] @conn)
+            pat-tx (d/q '[:find ?tx . :where [?e :p/uid "u1" ?tx]] @conn)
+            q '[:find ?tx :in $ ?pat :where [_ :p/look ?tx] (not [?pat :p/name "Pat" ?tx])]]
+        (doseq [legacy? [true false]]
+          (testing (str "disable-planner " legacy?)
+            (binding [dq/*disable-planner* legacy?]
+              (is (= #{} (d/q q @conn pat))))))
+        (d/transact conn [[:db/retract (:db/id (d/entity @conn [:p/uid "u1"])) :p/uid "u1"]
+                          [:db/add "datomic.tx" :p/uid "u1"]])
+        (is (some? pat-tx))
+        (doseq [legacy? [true false]]
+          (testing (str "disable-planner " legacy?)
+            (binding [dq/*disable-planner* legacy?]
+              (is (= (cold-q q @conn pat) (d/q q @conn pat)))
+              (is (= #{[[:p/uid "u1"]]} (d/q q @conn pat))))))))))
 
 (deftest a-write-to-a-unique-attribute-keeps-unrelated-results
   (with-temp-db label-schema
