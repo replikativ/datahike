@@ -14,12 +14,15 @@ When something is added, it's typically marked *Experimental*. When the API cont
   a read from storage materializes now carries a runtime mark the cache is
   keyed on; a transaction's value in progress is not cached, nor is a query
   with an input other than plain values and persistent collections of them
-  (a second database, a Datom, a Java or JS collection). A cached result is carried to the next transaction only when
-  the attributes it reads are known and none was written; every unique
-  attribute (lookup refs resolve through one), `:db/txInstant` and `:db/ident`
-  count as read. A pull, a purge, rules, a variable attribute, a database
-  bound to a name other than `$`, or a function given a source (`missing?`,
-  `get-else`, an aggregate) or binding an output drops it on every write.
+  (a second database, a Datom, a Java or JS collection). A cached result is
+  carried to the next transaction only when the attributes it reads are known
+  and none was written. `:db/ident` always counts as read; the unique
+  attributes count when the query may resolve a lookup ref (a two-element
+  collection in its clauses or inputs, or a value it joins into an entity,
+  value or transaction position). A pull, a purge, rules, a variable
+  attribute, a database bound to a name other than `$`, or a function given a
+  source (`missing?`, `get-else`, an aggregate) or binding an output drops it
+  on every write. Query functions are taken to be pure.
   Under `:attribute-refs?` a write through a renamed attribute's new name
   drops results read through its old one (0.8, [#1206]).
 - **`:db.history.purge/before` keeps a current datom whose value was retracted
