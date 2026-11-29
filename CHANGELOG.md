@@ -6,6 +6,15 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **konserve 0.9.408 and the storage backends.** A tiered store no longer
+  caches part of a value as the whole: a cold nested read (GC reads a branch
+  head's commit id that way) cached only that path, so the next read of the
+  branch could load a stripped database. Also: GC sweeps read keys a page at a
+  time and delete in native batches on every backend; `konserve-gcs` connects
+  under current konserve again (the standalone server could not create a `:gcs`
+  database) and retries transient Google errors; `konserve-sync` replicates a
+  nested `assoc-in` as the operation, where subscribers stored the leaf as the
+  key's value. (0.8, [#TODO])
 - **Indexing an attribute created earlier in the same transaction includes
   its earlier values.** Transaction functions, lookup refs and subsequent
   indexed reads can see values written before the index declaration.
