@@ -1348,6 +1348,84 @@
   [db]
   (boolean (some #(> (d/datom-tx %) c/tx0) (api/datoms db :eavt))))
 
+(defn- await-writer
+  "Wait for writer promise `p` — sync or async per `opts`, bounded by
+   `:writer-timeout-ms` when given. `async+sync`.
+
+   The bound exists because a writer can fail without answering — a JVM `Error`
+   lost inside the commit pipeline's go blocks never reaches the callback, and
+   the caller's wait then never returns. An import that runs for hours should
+   fail loudly instead, with `:writer/timeout`. The clock covers the whole
+   wait, INCLUDING time queued behind other transactions on the same
+   connection; size it for that.
+
+   A timeout does NOT mean the write was dropped: it may still be queued, and
+   land later. So the promise is recorded in `opts`'s `::pending-write` atom,
+   and the callers' cleanups (`release-when-landed!`) keep their GC protection
+   until it resolves. Nothing in this process can make that write safe to
+   ignore: `release` does not wait for a commit in flight, so a reconnect can
+   be overwritten by it. The error says what is safe — wait for the write, or
+   restart the process.
+
+   A JVM `Error` from the writer is raised wrapped (`dt/error->ex-info`) on
+   both paths, so the import classifies it as `:import/apply-failed` instead of
+   letting a bare `Error` escape every `Exception` handler on the way out.
+
+   Unbounded by default — a slow but healthy commit must not be cut off by a
+   guess."
+  [p opts what]
+  (let [ms (:writer-timeout-ms opts)
+        timeout! (fn []
+                   (when-let [a (::pending-write opts)] (reset! a p))
+                   (throw (ex-info (str "The writer did not answer within " ms " ms (" (name (:op what))
+                                        "; the wait includes queueing behind other transactions). "
+                                        "It may have died on an Error, or still be working: the write "
+                                        "in flight may yet land. The import is stopped. Do not write "
+                                        "to this database again until the writer that owns it has "
+                                        "stopped: releasing the connection does not stop a commit in "
+                                        "flight, and a late one can replace newer commits. With a local "
+                                        "writer, restart this process; with a remote one (kabel), the "
+                                        "server's writer holds the batch and must be stopped or drained "
+                                        "there. Then retry into a fresh target.")
+                                   (merge {:error :writer/timeout :timeout-ms ms} what))))]
+    (async+sync
+     (:sync? opts) *default-sync-translation*
+     (go-try-
+      #?(:clj (if (:sync? opts)
+                (try
+                  (if ms
+                    (let [v (deref p ms ::timeout)]
+                      (if (= ::timeout v) (timeout!) v))
+                    @p)
+                  ;; `deref` rethrows a delivered `Error` as itself; wrap it so
+                  ;; it is classified like the channel side's (see
+                  ;; `dt/throwable-promise`).
+                  (catch Error e (throw (dt/error->ex-info e))))
+                (if ms
+                  (let [[v port] (async/alts! [p (async/timeout ms)])]
+                    (if (= port p) v (timeout!)))
+                  (async/<! p)))
+         ;; ClojureScript has no blocking deref, and `:sync? true` is refused
+         ;; there by `assert-sync-supported!` at the entry points.
+         :cljs (if ms
+                 (let [[v port] (async/alts! [p (async/timeout ms)])]
+                   (if (= port p) v (timeout!)))
+                 (async/<! p)))))))
+
+(defn- release-when-landed!
+  "Run `release!` — the cleanup that drops an import's GC protection — now, or,
+   if a wait on the writer timed out (`await-writer`), once that write resolves.
+
+   A timed-out write may still be queued. Releasing the guard and the root while
+   it can land lets a concurrent collector delete what it is about to name: the
+   late commit then points the head at swept nodes. If the writer never answers
+   at all, the protection stays until the process ends (the guard) or the lease
+   lapses after the connection is released (the root)."
+  [opts release!]
+  (if-let [p (some-> (::pending-write opts) deref)]
+    (async/take! p (fn [_] #?(:clj (future (release!)) :cljs (release!))))
+    (release!)))
+
 (defn- load-batch!
   "One `load-entities` call, awaited. `async+sync`: yields the tx-report in sync
    mode, a channel of it otherwise.
@@ -1371,11 +1449,23 @@
     ;; the sake of an internal one. The tx-report carries the UPDATED mapping
     ;; back out; see `transact-entities-directly` for why it does not live on
     ;; the database value.
-    (let [p (dwriter/load-entities-migrating conn batch migration)]
-      ;; ClojureScript has no blocking deref, and `:sync? true` is refused there
-      ;; by `assert-sync-supported!` at the entry points.
-      #?(:clj (if (:sync? opts) @p (<?- p))
-         :cljs (<?- p))))))
+    (let [p (dwriter/load-entities-migrating conn batch migration)
+          r (<?- (await-writer p opts {:op :load-entities :batch-size (count batch)}))]
+      ;; A JVM `Error` the writer delivered used to arrive here as a VALUE:
+      ;; superv.async rethrows only `Exception`s (#971). `throwable-promise`
+      ;; now wraps it on the channel side and `await-writer` on the deref side,
+      ;; so this is a backstop. It throws an `ex-info`, never the raw `Error`:
+      ;; `go-try-` catches only `Exception`, and a raw `Error` thrown here would
+      ;; kill the go block and close its channel empty.
+      (when (instance? #?(:clj Throwable :cljs js/Error) r)
+        (throw #?(:clj (dt/error->ex-info r) :cljs r)))
+      ;; nil is left to the callers' `delivered!`; anything else without the
+      ;; `:db-after` and `:migration` a batch report carries (a `false`, an
+      ;; empty map) is not a batch that applied either
+      (when (and (some? r) (not (and (map? r) (contains? r :db-after) (contains? r :migration))))
+        (throw (ex-info (str "The writer answered a batch with " (pr-str r) " instead of a report.")
+                        {:error :writer/malformed-reply :reply r})))
+      r))))
 
 (defn- verification-result
   "Decide, ONCE, whether an import verified — for both import paths.
@@ -1597,7 +1687,12 @@
           (if (nil? groups)
             {:errors errs :migration m}
             (let [tx-group (vec (first groups))
-                  rt (try {:rep (<?- (load-batch! conn tx-group m opts))}
+                  ;; `delivered!` here and below as on the first attempt: a
+                  ;; retry the writer answers with nothing is not a retry that
+                  ;; applied, and it is not a bad record either.
+                  rt (try {:rep (dt/delivered! (<?- (load-batch! conn tx-group m opts))
+                                               {:op :load-entities :tx-size (count tx-group)}
+                                               "a batch was applied but the writer returned no report")}
                           (catch #?(:clj Exception :cljs :default) e {:ex e}))
                   tx-rep (:rep rt)]
               (when (and (:ex rt) (not (record-fault? (:ex rt))))
@@ -1609,7 +1704,10 @@
                                    (if (nil? ds)
                                      [errs m]
                                      (let [d (first ds)
-                                           r (try {:rep (<?- (load-batch! conn [d] m opts))}
+                                           r (try {:rep (dt/delivered!
+                                                         (<?- (load-batch! conn [d] m opts))
+                                                         {:op :load-entities :datom d}
+                                                         "a batch was applied but the writer returned no report")}
                                                   (catch #?(:clj Exception :cljs :default) e {:ex e}))]
                                        (when (and (:ex r) (not (record-fault? (:ex r))))
                                          (abort-not-a-record-fault! (:ex r) {:datom d}))
@@ -2598,7 +2696,10 @@
   ;; restore that reproduces its source's ids exactly. `:allocate` remains
   ;; available for a caller who wants the dump renumbered densely.
   (let [opts       (merge {:verify? true :on-error :abort :sync? true
-                           :eids :preserve}
+                           :eids :preserve
+                           ;; see `await-writer` / `release-when-landed!`;
+                           ;; `import-db` passes its own
+                           ::pending-write (atom nil)}
                           opts)
         opts       (update opts :eids #(or % :preserve))
         ;; `reduce-source-records` reads the timeline from `opts`; it arrives in
@@ -2657,8 +2758,13 @@
             ;; floor (others).
             checkpoint-record (atom {:meta {:datahike/commit-id (random-uuid)}
                                      :config (:config @conn)})
+            ;; The database the root is taken on is also the one it is released
+            ;; on. A cleanup can run after a writer timeout, when dereferencing
+            ;; the connection may reload the head from the storage that is
+            ;; failing, or after the connection was released, when it throws.
+            root-db @conn
             [build-root stop-build-renewal! build-lost]
-            (quiet-root! @conn :checkpoint @checkpoint-record "index build")
+            (quiet-root! root-db :checkpoint @checkpoint-record "index build")
             ;; The family IN FLIGHT flushes nodes for possibly longer than any
             ;; sweep floor. Capture every key the build writes (a konserve
             ;; write hook) and fold them into the checkpoint's
@@ -2683,6 +2789,9 @@
                                                    (log/warn :datahike/gc-root-checkpoint-failed
                                                              {:error (.getMessage ^Throwable e)}))))))
                                  :cljs (fn [] nil))
+            ;; held here: the hook is removed by a cleanup that can run after
+            ;; the connection is released
+            build-store (:store @conn)
             hook-id #?(:clj (when build-root
                               (let [store (:store @conn)
                                     id (keyword "datahike.migrate" (str "build-capture-" (random-uuid)))]
@@ -2705,7 +2814,7 @@
                                             (recur))))
                                       (fn []
                                         (async/close! stop)
-                                        (when hook-id (k/remove-write-hook! (:store @conn) hook-id)))))
+                                        (when hook-id (k/remove-write-hook! build-store hook-id)))))
                              :cljs nil)
             res
             (try
@@ -2923,10 +3032,39 @@
                                                        "If verification fails below, re-run the import."))))
                                 :cljs nil)
                     p        (dwriter/publish-built-db! conn fields)
-                    report   #?(:clj (if (:sync? opts) @p (<?- p))
-                                :cljs (<?- p))
+                    ;; Captured and rethrown outside the handler (core.async
+                    ;; cannot park inside a `catch`). Every publish failure is
+                    ;; the store's or the writer's, never a record's, so it is
+                    ;; `:import/apply-failed` — a timeout included.
+                    pub      (try {:rep (dt/delivered!
+                                         (<?- (await-writer p opts {:op :publish-built-db}))
+                                         {:op :publish-built-db}
+                                         "the writer answered the publish without a report")}
+                                  (catch #?(:clj Exception :cljs :default) e {:ex e}))
+                    _        (when-let [e (:ex pub)]
+                               (throw (ex-info (str "Import aborted: publishing the built indexes failed — "
+                                                    (ex-message e)
+                                                    (when (= :writer/timeout (dt/ex-error e))
+                                                      (str " This import keeps its GC guard and renews its "
+                                                           "GC root until the publish resolves. A collector "
+                                                           "in another process spares the built trees only "
+                                                           "while that root's lease holds; if this process "
+                                                           "stalls past it, a late publish can name swept "
+                                                           "nodes.")))
+                                               {:error :import/apply-failed
+                                                :cause-error (dt/ex-error e)
+                                                :op :publish-built-db}
+                                               e)))
+                    report   (:rep pub)
+                    _        (when-not (or (and (map? report) (contains? report :db-after))
+                                           (instance? #?(:clj Throwable :cljs js/Error) report))
+                               (throw (ex-info (str "Import aborted: the writer answered the publish with "
+                                                    (pr-str report) " instead of a report.")
+                                               {:error :import/apply-failed
+                                                :cause-error :writer/malformed-reply
+                                                :op :publish-built-db})))
                     _        (when (instance? #?(:clj Throwable :cljs js/Error) report)
-                               (throw report))
+                               (throw #?(:clj (dt/error->ex-info report) :cljs report)))
                     live (long (user-datom-count @conn (boolean (:history? source-meta))))
                     ;; NET removed by the transducer, exactly as `run-import`
                     ;; counts it — a transducer may expand as well as filter, so
@@ -2980,12 +3118,20 @@
               ;; the guard and the scratch — same posture as import's cleanup.
               (catch #?(:clj Throwable :cljs :default) e e))]
         ;; The guard closes and the scratch goes away on BOTH paths, here rather
-        ;; than in a `finally` — see the docstring. The guard must outlive the
-        ;; publish, and it does: `publish-built-db!`'s promise resolves only after
-        ;; the writer has committed and `reset!` the connection.
-        #?(:clj (when stop-capture! (stop-capture!)) :cljs nil)
-        (quiet-release-root! @conn build-root stop-build-renewal!)
-        (guard/done! store-id token)
+        ;; than in a `finally` — see the docstring. The guard and the root must
+        ;; outlive the publish. Awaited, they do: `publish-built-db!`'s promise
+        ;; resolves only after the writer has committed and `reset!` the
+        ;; connection. A publish that TIMED OUT has not resolved and may still
+        ;; land, so `release-when-landed!` defers the release until it does.
+        ;; The spool is local scratch the publish never reads; it goes now.
+        (let [db root-db]
+          (release-when-landed!
+           opts
+           (fn []
+             (try
+               #?(:clj (when stop-capture! (stop-capture!)) :cljs nil)
+               (quiet-release-root! db build-root stop-build-renewal!)
+               (finally (guard/done! store-id token))))))
         (doseq [n (or (fs/list-names tmp) [])] (fs/delete! (fs/join tmp n)))
         (fs/delete! tmp)
         (if (instance? #?(:clj Throwable :cljs js/Error) res) (throw res) res))))))
@@ -3369,7 +3515,11 @@
    (assert-sync-supported! opts)
    (assert-sizes-positive! opts)
    (msch/validate-opts! msch/ImportOpts opts "import-db")
-   (let [opts (merge {:sync? default-sync?} opts)
+   (let [opts (merge {:sync? default-sync?
+                      ;; A write that timed out (`await-writer`) is recorded
+                      ;; here, so the blob root and guard below outlive it.
+                      ::pending-write (atom nil)}
+                     opts)
          batch-size (get opts :batch-size default-batch-size)]
      (async+sync
       (:sync? opts) *default-sync-translation*
@@ -3419,9 +3569,12 @@
                ;; until a datom names them, possibly in the LAST batch. The
                ;; in-process guard above covers this process; the root covers
                ;; every other collector.
+               ;; taken once and used to release the root too; see the index
+               ;; build's `root-db`
+               root-db @conn
                [blob-root stop-blob-renewal! blob-lost]
                (if-let [carried (seq (get-in manifest [:store-refs :carried]))]
-                 (quiet-root! @conn :checkpoint
+                 (quiet-root! root-db :checkpoint
                               {:meta {:datahike/commit-id (random-uuid)}
                                :datahike.gc/keys (set carried)}
                               "import-db carried blobs")
@@ -3458,8 +3611,12 @@
            (when-not (instance? #?(:clj Throwable :cljs js/Error) res)
              (assert-root-kept! blob-lost "import")
              (when blob-root (roots/assert-live! @conn blob-root nil {:sync? true})))
-           (quiet-release-root! @conn blob-root stop-blob-renewal!)
-           (guard/done! gc-sid gc-token)
+           ;; Deferred past a timed-out write that may still land and name a
+           ;; carried blob (`release-when-landed!`).
+           (let [db root-db]
+             (release-when-landed! opts (fn []
+                                          (try (quiet-release-root! db blob-root stop-blob-renewal!)
+                                               (finally (guard/done! gc-sid gc-token))))))
            (<?- (mstore/close m opts))
            (if (instance? #?(:clj Throwable :cljs js/Error) res) (throw res) res))
          (let [dump (open-dump source opts)]
@@ -3487,9 +3644,10 @@
                (let [gc-sid (dh-store/canonical-store-id
                              (:store @conn) (get-in @conn [:config :store]))
                      gc-token (guard/writing! gc-sid)
+                     root-db @conn
                      [blob-root stop-blob-renewal! blob-lost]
                      (if-let [carried (seq (get-in manifest [:store-refs :carried]))]
-                       (quiet-root! @conn :checkpoint
+                       (quiet-root! root-db :checkpoint
                                     {:meta {:datahike/commit-id (random-uuid)}
                                      :datahike.gc/keys (set carried)}
                                     "import-db carried blobs")
@@ -3507,8 +3665,10 @@
                  (when-not (instance? #?(:clj Throwable :cljs js/Error) res)
                    (assert-root-kept! blob-lost "import")
                    (when blob-root (roots/assert-live! @conn blob-root nil {:sync? true})))
-                 (quiet-release-root! @conn blob-root stop-blob-renewal!)
-                 (guard/done! gc-sid gc-token)
+                 (let [db root-db]
+                   (release-when-landed! opts (fn []
+                                                (try (quiet-release-root! db blob-root stop-blob-renewal!)
+                                                     (finally (guard/done! gc-sid gc-token))))))
                  (if (instance? #?(:clj Throwable :cljs js/Error) res) (throw res) res)))))))))))
 
 ;; ---------------------------------------------------------------------------
