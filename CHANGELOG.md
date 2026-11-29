@@ -6,6 +6,12 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **`:db.history.purge/before` keeps a current datom whose value was retracted
+  and asserted again.** Purging the old assertion matched the current
+  index on `[e a v]` alone, so it also deleted the current reassertion. When
+  that datom was a `:db.entity/attrs` requirement, `:db/ensure` stopped
+  enforcing it. Purge now removes a current datom only when its transaction
+  matches. (0.8, [#TODO])
 - **An import's waits on the writer can be bounded, and an `Error` from the
   writer fails it ([#1131]).** `:writer-timeout-ms` turns a writer that never
   answers into `:writer/timeout` (under `:import/apply-failed`), for each batch
@@ -1188,6 +1194,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 - integration factui/reactive?
 
 [#1131]: https://github.com/replikativ/datahike/pull/1131
+[#TODO]: https://github.com/replikativ/datahike/pull/TODO
 [#232]: https://github.com/replikativ/datahike/pull/232
 [#337]: https://github.com/replikativ/datahike/pull/337
 [#566]: https://github.com/replikativ/datahike/pull/566

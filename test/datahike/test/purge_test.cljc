@@ -184,3 +184,41 @@
         (is (= #{[30 true]}
                (find-ages (d/history @conn) name)))))
     (d/release conn)))
+
+#?(:clj
+   (deftest history-purge-before-keeps-a-reasserted-current-datom
+     ;; A value asserted, retracted and asserted again is current through its
+     ;; reassertion. Purging the history before the reassertion removes the old
+     ;; assertion and its retraction, never the current datom with the same
+     ;; [e a v].
+     (doseq [attribute-refs? [false true]]
+       (testing (str ":attribute-refs? " attribute-refs?)
+         (let [conn (tu/setup-db (-> cfg-template
+                                     (assoc-in [:store :id] (random-uuid))
+                                     (assoc :attribute-refs? attribute-refs?)
+                                     (assoc :initial-tx
+                                            (conj schema-tx
+                                                  {:db/ident :person/guard
+                                                   :db.entity/attrs [:name]}))))
+               tx-instant (fn [db]
+                            (d/q '[:find ?inst . :in $ ?tx :where [?tx :db/txInstant ?inst]]
+                                 db (:max-tx db)))
+               guard-attrs (fn [db]
+                             (set (:db.entity/attrs
+                                   (d/pull db '[:db.entity/attrs] [:db/ident :person/guard]))))]
+           (Thread/sleep 2)
+           (d/transact conn [[:db/retract [:name "Alice"] :age 25]
+                             [:db/retract :person/guard :db.entity/attrs :name]])
+           (Thread/sleep 2)
+           (d/transact conn [[:db/add [:name "Alice"] :age 25]
+                             [:db/add :person/guard :db.entity/attrs :name]])
+           (let [reasserted (tx-instant @conn)]
+             (d/transact conn [[:db.history.purge/before reasserted]]))
+           (testing "the current data value survives; only its reassertion remains in history"
+             (is (= #{[25 true]} (find-ages @conn "Alice")))
+             (is (= #{[25 true]} (find-ages (d/history @conn) "Alice"))))
+           (testing "the current spec requirement survives and is enforced"
+             (is (= #{:name} (guard-attrs @conn)))
+             (is (thrown-with-msg? Throwable #"missing attributes"
+                                   (d/transact conn [{:age 40 :db/ensure :person/guard}]))))
+           (d/release conn))))))

@@ -690,7 +690,10 @@
   (let [{a-ident :ident} (dbu/attr-info db (.-a datom) :error-on-missing)
         indexing? (dbu/indexing? db a-ident)
         schema? (or (ds/schema-attr? a-ident) (ds/entity-spec-attr? a-ident))
-        current-datom ^Datom (first (dbi/search db [(.-e datom) (.-a datom) (.-v datom)]))
+        ;; Match the transaction too: a value retracted and asserted again is
+        ;; current through its reassertion, which purging the old assertion
+        ;; must leave in place.
+        current-datom ^Datom (first (dbi/search db [(.-e datom) (.-a datom) (.-v datom) (datom-tx datom)]))
         history-datom ^Datom (first (dbs/search-temporal-indices db [(.-e datom) (.-a datom) (.-v datom) (.-tx datom)]))
         current? (not (nil? current-datom))
         history? (not (nil? history-datom))
