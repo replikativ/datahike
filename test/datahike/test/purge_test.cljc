@@ -184,3 +184,74 @@
         (is (= #{[30 true]}
                (find-ages (d/history @conn) name)))))
     (d/release conn)))
+
+#?(:clj
+   (deftest history-purge-before-keeps-a-reasserted-current-datom
+     ;; A value asserted, retracted and asserted again is current through its
+     ;; reassertion. Purging the history before the reassertion removes the old
+     ;; assertion and its retraction, never the current datom with the same
+     ;; [e a v].
+     (doseq [attribute-refs? [false true]]
+       (testing (str ":attribute-refs? " attribute-refs?)
+         (let [conn (tu/setup-db (-> cfg-template
+                                     (assoc-in [:store :id] (random-uuid))
+                                     (assoc :attribute-refs? attribute-refs?)
+                                     (assoc :initial-tx
+                                            (conj schema-tx
+                                                  {:db/ident :person/guard
+                                                   :db.entity/attrs [:name]}))))
+               tx-instant (fn [db]
+                            (d/q '[:find ?inst . :in $ ?tx :where [?tx :db/txInstant ?inst]]
+                                 db (:max-tx db)))
+               guard-attrs (fn [db]
+                             (set (:db.entity/attrs
+                                   (d/pull db '[:db.entity/attrs] [:db/ident :person/guard]))))]
+           (Thread/sleep 2)
+           (d/transact conn [[:db/retract [:name "Alice"] :age 25]
+                             [:db/retract :person/guard :db.entity/attrs :name]])
+           (Thread/sleep 2)
+           (d/transact conn [[:db/add [:name "Alice"] :age 25]
+                             [:db/add :person/guard :db.entity/attrs :name]])
+           (let [reasserted (tx-instant @conn)
+                 reassert-tx (:max-tx @conn)
+                 alice (:db/id (d/entity @conn [:name "Alice"]))
+                 ages (fn [db] (mapv (juxt :v :tx :added) (d/datoms db :eavt alice :age)))]
+             (d/transact conn [[:db.history.purge/before reasserted]])
+             (testing "the current data value survives; only its reassertion remains in history"
+               (is (= [[25 reassert-tx true]] (ages @conn)))
+               (is (= [[25 reassert-tx true]] (ages (d/history @conn))))))
+           (testing "the current spec requirement survives and is enforced"
+             (is (= #{:name} (guard-attrs @conn)))
+             (is (thrown-with-msg? Throwable #"missing attributes"
+                                   (d/transact conn [{:age 40 :db/ensure :person/guard}]))))
+           (d/release conn))))))
+
+#?(:clj
+   (deftest history-purge-before-keeps-the-child-of-a-reasserted-component-link
+     (doseq [attribute-refs? [false true]]
+       (testing (str ":attribute-refs? " attribute-refs?)
+         (let [conn (tu/setup-db (-> cfg-template
+                                     (assoc-in [:store :id] (random-uuid))
+                                     (assoc :attribute-refs? attribute-refs?)
+                                     (assoc :initial-tx
+                                            [{:db/ident :name
+                                              :db/valueType :db.type/string
+                                              :db/unique :db.unique/identity
+                                              :db/cardinality :db.cardinality/one}
+                                             {:db/ident :part
+                                              :db/valueType :db.type/ref
+                                              :db/isComponent true
+                                              :db/cardinality :db.cardinality/one}
+                                             {:name "parent" :part {:name "child"}}])))
+               child (:db/id (d/entity @conn [:name "child"]))
+               parts (fn [db]
+                       (d/q '[:find ?c . :where [?p :name "parent"] [?p :part ?x] [?x :name ?c]] db))]
+           (Thread/sleep 2)
+           (d/transact conn [[:db/retract [:name "parent"] :part child]])
+           (Thread/sleep 2)
+           (d/transact conn [[:db/add [:name "parent"] :part child]])
+           (let [reasserted (d/q '[:find ?inst . :in $ ?tx :where [?tx :db/txInstant ?inst]]
+                                 @conn (:max-tx @conn))]
+             (d/transact conn [[:db.history.purge/before reasserted]]))
+           (is (= "child" (parts @conn)))
+           (d/release conn))))))

@@ -6,6 +6,13 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **`:db.history.purge/before` keeps a current datom whose value was retracted
+  and asserted again.** Purging the old assertion matched the current
+  index on `[e a v]` alone, so it also deleted the current reassertion. When
+  that datom was a `:db.entity/attrs` requirement, `:db/ensure` stopped
+  enforcing it; when it was a component link, the old link purged the live
+  child entity. The cutoff purge no longer removes current datoms itself, and
+  does not cascade through a component link that is current again. (0.8, [#1204])
 - **`import-db` sorts an unsorted history dump before replaying it ([#1193]).**
   A history exported with `{:sort? false}` holds the schema records first and
   each attribute's values in value order. Replayed as written, a later value
@@ -1214,6 +1221,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 - integration factui/reactive?
 
 [#1131]: https://github.com/replikativ/datahike/pull/1131
+[#1204]: https://github.com/replikativ/datahike/pull/1204
 [#232]: https://github.com/replikativ/datahike/pull/232
 [#337]: https://github.com/replikativ/datahike/pull/337
 [#566]: https://github.com/replikativ/datahike/pull/566

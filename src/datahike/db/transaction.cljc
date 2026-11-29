@@ -694,11 +694,15 @@
            true (update :op-count + (if (or keep-history? indexing?) 2 1)))
          db)))))
 
-(defn- with-temporal-datom [db ^Datom datom]
+(defn- with-temporal-datom
+  "Purge `datom` from history and, when `purge-current?`, the current datom
+   with its `[e a v]`."
+  [db ^Datom datom purge-current?]
   (let [{a-ident :ident} (dbu/attr-info db (.-a datom) :error-on-missing)
         indexing? (dbu/indexing? db a-ident)
         schema? (or (ds/schema-attr? a-ident) (ds/entity-spec-attr? a-ident))
-        current-datom ^Datom (first (dbi/search db [(.-e datom) (.-a datom) (.-v datom)]))
+        current-datom ^Datom (when purge-current?
+                               (first (dbi/search db [(.-e datom) (.-a datom) (.-v datom)])))
         history-datom ^Datom (first (dbs/search-temporal-indices db [(.-e datom) (.-a datom) (.-v datom) (.-tx datom)]))
         current? (not (nil? current-datom))
         history? (not (nil? history-datom))
@@ -1453,7 +1457,16 @@
   [report ^Datom d]
   (-> report
       (assoc ::as-written true)
-      (update-in [:db-after] with-temporal-datom d)))
+      (update-in [:db-after] with-temporal-datom d true)))
+
+(defn- transact-purge-history-datom
+  "`:db.history.purge/before` selects only datoms that are not current, so it
+   purges history alone. A value retracted and asserted again has a current
+   datom with the same `[e a v]`, which must stay."
+  [report ^Datom d]
+  (-> report
+      (assoc ::as-written true)
+      (update-in [:db-after] with-temporal-datom d false)))
 
 (defn- temporal-entry
   "The entry the history index holds for exactly this `[e a v tx added]`, or nil."
@@ -2024,9 +2037,12 @@
                                                      (into-sorted-set (dbs/search-temporal-indices db nil))
                                                      (into-sorted-set (dbs/search-current-indices db nil)))
                                                     (filter-before e db)
-                                                    vec)]
-                                   [(reduce transact-purge-datom report e-datoms)
-                                    (purge-components history e-datoms)])
+                                                    vec)
+                                       ;; a component link asserted again is current, and so is its child
+                                       old-links (remove (fn [^Datom d] (seq (dbi/search db [(.-e d) (.-a d) (.-v d)])))
+                                                         e-datoms)]
+                                   [(reduce transact-purge-history-datom report e-datoms)
+                                    (purge-components history old-links)])
                                  (log/raise "Purge entity is only available in temporal databases."
                                             {:error :transact/purge :operation op :tx-data op-vec}))
 
