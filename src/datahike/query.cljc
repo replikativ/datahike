@@ -3878,9 +3878,10 @@
   "The attributes the where clauses read, or :all when that is not known.
    Known: a data pattern on the default source with a keyword (or, under
    `:attribute-refs?`, entity id) attribute; a predicate or function call that
-   is not handed a source; and not/or/and over those. Anything else (a
-   variable or missing attribute, another source, a rule, `missing?`,
-   `get-else`, a function given `$`) is :all. Lookup refs are added by
+   is not handed a source and binds nothing; and not/or/and over those.
+   Anything else (a variable or missing attribute, another source, a rule,
+   `missing?`, `get-else`, a function given `$`, a function binding an output,
+   which may build a lookup ref) is :all. Lookup refs are added by
    `lookup-ref-attrs`.
    Uses a work-queue loop so :all short-circuits cleanly without nested reduces."
   [where-clauses]
@@ -3890,9 +3891,10 @@
       attrs
       (let [[clause & rest-clauses] clauses]
         (cond
-          ;; Predicate or function call: [(f arg …) binding?]
+          ;; Predicate [(f arg …)]; a function call binding an output is not
+          ;; on the list
           (and (vector? clause) (seq? (first clause)))
-          (if (some src-var? (rest (first clause)))
+          (if (or (next clause) (some src-var? (rest (first clause))))
             :all
             (recur rest-clauses attrs))
 
@@ -3908,11 +3910,12 @@
 
           ;; or / not / and / or-join / not-join — add sub-clauses to work queue
           (and (seq? clause) (symbol? (first clause)))
-          (case (name (first clause))
-            ("or" "and" "not")
+          ;; Only the unqualified special forms: `demo/or-join` is a rule.
+          (case (first clause)
+            (or and not)
             (recur (into rest-clauses (rest clause)) attrs)
 
-            ("or-join" "not-join")
+            (or-join not-join)
             ;; Skip the binding-var vector (second element)
             (recur (into rest-clauses (rest (rest clause))) attrs)
 
@@ -3921,36 +3924,15 @@
 
           :else :all)))))
 
-(defn- pull-pattern-attrs
-  "Every attribute a pull pattern may read, or :all for a wildcard: each
-   keyword in it (options such as `:limit` over-approximate), a reverse
-   reference `:a/_b` as the attribute `:a/b` it reads."
-  [pattern]
-  (let [nodes (tree-seq coll? seq pattern)]
-    (if (some #{'* "*"} nodes)
-      :all
-      (into #{}
-            (comp (filter keyword?)
-                  (map (fn [k]
-                         (let [n (name k)]
-                           (if (and (namespace k) (clojure.string/starts-with? n "_"))
-                             (keyword (namespace k) (subs n 1))
-                             k)))))
-            nodes))))
-
-(defn- extract-find-pull-attr-deps
-  "The attributes the pull patterns in :find read, or :all for a wildcard or
-   a pattern given as an input."
-  [find-clause]
-  (reduce
-   (fn [attrs el]
-     (if (instance? Pull el)
-       (let [pattern (:pattern el)
-             deps (if (sequential? pattern) (pull-pattern-attrs pattern) :all)]
-         (if (= :all deps) (reduced :all) (into attrs deps)))
-       attrs))
-   #{}
-   (dpip/find-elements find-clause)))
+(defn- extract-find-attr-deps
+  "What the :find elements read beyond the where clauses: nothing, or :all for
+   a pull (its pattern reaches here as a parsed constant, so it is not read)
+   or an element given a source, such as `(aggregate ?f $ ?x)`."
+  [find-form find-clause]
+  (if (or (some #(instance? Pull %) (dpip/find-elements find-clause))
+          (some src-var? (tree-seq coll? seq find-form)))
+    :all
+    #{}))
 
 (defn- lookup-ref-attrs
   "Attributes of the lookup refs a query may resolve: of every `[attr value]`
@@ -6617,10 +6599,12 @@
       (recorded :bypass uncached)
       ;; Try result cache
       (let [db (first args)
-            ;; One database input only: the key names that one by its mark,
-            ;; and propagation follows writes to it alone.
+            ;; One database input only, also not nested in another input:
+            ;; the key names that one by its mark, and propagation follows
+            ;; writes to it alone.
             cacheable? (and (dbu/db? db) (instance? DB db) (ddb/snapshot-id db)
-                            (not-any? dbu/db? (rest args)))]
+                            (not-any? dbu/db? (tree-seq #(and (coll? %) (not (dbu/db? %)))
+                                                        seq (rest args))))]
         (if-not cacheable?
           (recorded :bypass uncached)
           (let [non-db-args (vec (rest args))
@@ -6663,8 +6647,8 @@
                        ;; reaches.
                        _ (qcancel/check!)
                        where-deps (extract-query-attr-deps (:where query))
-                       find-deps  (extract-find-pull-attr-deps
-                                   (:qfind (memoized-parse-query query)))
+                       find-deps  (extract-find-attr-deps
+                                   (:find query) (:qfind (memoized-parse-query query)))
                        ;; :db/ident too: a keyword in entity or value position
                        ;; resolves through it.
                        attr-deps  (canonical-attr-deps

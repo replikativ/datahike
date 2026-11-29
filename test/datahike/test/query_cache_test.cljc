@@ -374,6 +374,61 @@
         (is (= #{[pat]} (d/q missing @conn)))
         (is (= #{[4242]} (d/q exists @conn 4242)))))))
 
+(deftest a-database-inside-an-input-is-not-served-from-cache
+  (with-temp-db label-schema
+    (fn [conn]
+      (d/transact conn [{:c/id "t1"} {:c/id "t2"}])
+      (let [db @conn
+            t1 (:db/id (d/entity db [:c/id "t1"]))
+            t2 (:db/id (d/entity db [:c/id "t2"]))
+            at (fn [ms] {:db/id "datomic.tx" :db/txInstant #?(:clj (java.util.Date. ms) :cljs (js/Date. ms))})
+            ;; the same facts in opposite transaction order: equal as values
+            a (-> db (d/db-with [[:db/add t1 :c/note "n1"] (at 4102444800000)])
+                  (d/db-with [[:db/add t2 :c/note "n2"] (at 4102444900000)]))
+            b (-> db (d/db-with [[:db/add t2 :c/note "n2"] (at 4102444800000)])
+                  (d/db-with [[:db/add t1 :c/note "n1"] (at 4102444900000)]))
+            tx-of (fn [dbs] (:tx (first (d/datoms (first dbs) :eavt t1 :c/note))))
+            q '[:find ?tx . :in $ ?dbs ?f :where [(?f ?dbs) ?tx]]]
+        (is (not= (tx-of [a]) (tx-of [b])))
+        (is (= (tx-of [a]) (d/q q db [a] tx-of)))
+        (is (= (tx-of [b]) (d/q q db [b] tx-of)))))))
+
+(deftest an-aggregate-given-the-database-invalidates
+  (with-temp-db label-schema
+    (fn [conn]
+      (d/transact conn [{:c/id "t1" :c/note "old"}])
+      (let [note (fn [db ids] (:c/note (d/entity db [:c/id (first ids)])))
+            q '[:find (aggregate ?note $ ?id) . :in $ ?note :where [_ :c/id ?id]]]
+        (is (= "old" (d/q q @conn note)))
+        (d/transact conn [{:c/id "t1" :c/note "new"}])
+        (is (= "new" (d/q q @conn note)))))))
+
+(deftest a-qualified-rule-is-not-a-logical-clause
+  (with-temp-db label-schema
+    (fn [conn]
+      (d/transact conn [{:c/id "t1" :c/note "old"}])
+      (let [rules '[[(demo/or-join ?n) [_ :c/note ?n]]]
+            q '[:find ?n :in $ % :where (demo/or-join ?n)]]
+        (is (= #{["old"]} (d/q q @conn rules)))
+        (d/transact conn [{:c/id "t1" :c/note "new"}])
+        (is (= #{["new"]} (d/q q @conn rules)))))))
+
+(deftest a-lookup-ref-built-by-a-function-invalidates
+  (doseq [legacy? [true false]]
+    (testing (str "disable-planner " legacy?)
+      (with-temp-db person-schema
+        (fn [conn]
+          (d/transact conn [{:db/id -1 :p/uid "u1" :p/name "Pat"}
+                            {:db/id -2 :p/name "Sam"}])
+          (let [pat (d/q '[:find ?e . :where [?e :p/name "Pat"]] @conn)
+                sam (d/q '[:find ?e . :where [?e :p/name "Sam"]] @conn)
+                q '[:find ?n :in $ ?u :where [(vector :p/uid ?u) ?ref] [?ref :p/name ?n]]
+                run #(binding [dq/*disable-planner* legacy?] (d/q q @conn "u1"))
+                before (run)]
+            (d/transact conn [[:db/retract pat :p/uid "u1"] [:db/add sam :p/uid "u1"]])
+            (is (= (binding [dq/*disable-planner* legacy?] (cold-q q @conn "u1")) (run)))
+            (is (not= before (run)))))))))
+
 (deftest repeated-queries-hit-the-cache
   (with-temp-db label-schema
     (fn [conn]
