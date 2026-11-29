@@ -13,8 +13,8 @@ When something is added, it's typically marked *Experimental*. When the API cont
   and after a write could share results. Each value a transaction produces or
   a read from storage materializes now carries a runtime mark the cache is
   keyed on; a transaction's value in progress is not cached, nor is a query
-  with a second database or a host collection (a Java list or array) among
-  its inputs. A cached result is carried to the next transaction only when
+  with an input other than plain values and persistent collections of them
+  (a second database, a Datom, a Java or JS collection). A cached result is carried to the next transaction only when
   the attributes it reads are known and none was written; every unique
   attribute (lookup refs resolve through one), `:db/txInstant` and `:db/ident`
   count as read. A pull, a purge, rules, a variable attribute, a database

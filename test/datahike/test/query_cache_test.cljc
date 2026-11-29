@@ -5,6 +5,7 @@
    [datahike.api :as d]
    [datahike.query :as dq]
    #?(:clj [datahike.migrate :as m])
+   #?(:clj [datahike.datom :as dd])
    #?(:clj [datahike.versioning :as v]))
   #?(:clj (:import [java.nio.file Files]
                    [java.nio.file.attribute FileAttribute])))
@@ -392,10 +393,27 @@
         (is (not= (tx-of [a]) (tx-of [b])))
         (is (= (tx-of [a]) (d/q q db [a] tx-of)))
         (is (= (tx-of [b]) (d/q q db [b] tx-of)))
+        (testing "in a collection's metadata"
+          (let [via-meta (fn [v] (tx-of [(:db (meta v))]))]
+            (is (= (tx-of [a]) (d/q q db (with-meta [1] {:db a}) via-meta)))
+            (is (= (tx-of [b]) (d/q q db (with-meta [1] {:db b}) via-meta)))))
         #?(:clj
            (testing "inside a host collection"
              (is (= (tx-of [a]) (d/q q db (java.util.ArrayList. [a]) tx-of)))
-             (is (= (tx-of [b]) (d/q q db (java.util.ArrayList. [b]) tx-of)))))))))
+             (is (= (tx-of [b]) (d/q q db (java.util.ArrayList. [b]) tx-of)))
+             (let [via-entry (fn [^java.util.Map$Entry e] (tx-of [(.getKey e)]))]
+               (is (= (tx-of [a]) (d/q q db (java.util.AbstractMap$SimpleImmutableEntry. a 1) via-entry)))
+               (is (= (tx-of [b]) (d/q q db (java.util.AbstractMap$SimpleImmutableEntry. b 1) via-entry))))))))))
+
+#?(:clj
+   (deftest datoms-equal-but-for-their-tx-are-different-inputs
+     (with-temp-db label-schema
+       (fn [conn]
+         (d/transact conn [{:c/id "t1"}])
+         (let [from-100? (fn [d] (= 100 (:tx d)))
+               q '[:find ?id :in $ ?d ?from-100? :where [_ :c/id ?id] [(?from-100? ?d)]]]
+           (is (= #{["t1"]} (d/q q @conn (dd/datom 1 :c/id "t1" 100) from-100?)))
+           (is (= #{} (d/q q @conn (dd/datom 1 :c/id "t1" 200) from-100?))))))))
 
 (deftest an-aggregate-given-the-database-invalidates
   (with-temp-db label-schema

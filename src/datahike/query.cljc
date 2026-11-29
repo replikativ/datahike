@@ -3959,20 +3959,21 @@
           (merge-attr-deps (into #{:db/ident} (dbi/-attrs-by db :db/unique)))))))
 
 (defn- plain-input?
-  "Whether an input can be part of the cache key: values and persistent
-   collections of them, no database at any depth and no mutable or host
-   collection the key could not compare by content."
+  "Whether an input can be part of the cache key: a scalar, a function, or a
+   persistent vector, list, set or map of those, metadata included. Anything
+   else (a database, a Datom, whose equality ignores the tx, a record, a host
+   or mutable object) makes the query uncached."
   [x]
   (cond
-    (nil? x) true
-    (dbu/db? x) false
-    (coll? x) (every? plain-input? x)
-    #?@(:clj [(instance? java.util.Collection x) false
-              (instance? java.util.Map x) false
-              (.isArray (class x)) false]
-        :cljs [(array? x) false
-               (object? x) false])
-    :else true))
+    (or (nil? x) (string? x) (number? x) (keyword? x) (symbol? x)
+        (boolean? x) (char? x) (uuid? x) (inst? x) (fn? x))
+    true
+
+    (and (or (vector? x) (seq? x) (set? x) (map? x))
+         (not (record? x)) (not (dbu/db? x)))
+    (and (every? plain-input? x) (plain-input? (meta x)))
+
+    :else false))
 
 (defn- canonical-attr-deps
   "The attributes a query depends on, by current ident. Under
