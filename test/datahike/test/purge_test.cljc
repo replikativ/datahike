@@ -222,3 +222,33 @@
              (is (thrown-with-msg? Throwable #"missing attributes"
                                    (d/transact conn [{:age 40 :db/ensure :person/guard}]))))
            (d/release conn))))))
+
+#?(:clj
+   (deftest history-purge-before-keeps-the-child-of-a-reasserted-component-link
+     (doseq [attribute-refs? [false true]]
+       (testing (str ":attribute-refs? " attribute-refs?)
+         (let [conn (tu/setup-db (-> cfg-template
+                                     (assoc-in [:store :id] (random-uuid))
+                                     (assoc :attribute-refs? attribute-refs?)
+                                     (assoc :initial-tx
+                                            [{:db/ident :name
+                                              :db/valueType :db.type/string
+                                              :db/unique :db.unique/identity
+                                              :db/cardinality :db.cardinality/one}
+                                             {:db/ident :part
+                                              :db/valueType :db.type/ref
+                                              :db/isComponent true
+                                              :db/cardinality :db.cardinality/one}
+                                             {:name "parent" :part {:name "child"}}])))
+               child (:db/id (d/entity @conn [:name "child"]))
+               parts (fn [db]
+                       (d/q '[:find ?c . :where [?p :name "parent"] [?p :part ?x] [?x :name ?c]] db))]
+           (Thread/sleep 2)
+           (d/transact conn [[:db/retract [:name "parent"] :part child]])
+           (Thread/sleep 2)
+           (d/transact conn [[:db/add [:name "parent"] :part child]])
+           (let [reasserted (d/q '[:find ?inst . :in $ ?tx :where [?tx :db/txInstant ?inst]]
+                                 @conn (:max-tx @conn))]
+             (d/transact conn [[:db.history.purge/before reasserted]]))
+           (is (= "child" (parts @conn)))
+           (d/release conn))))))
