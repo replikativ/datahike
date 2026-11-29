@@ -11,7 +11,7 @@ When something is added, it's typically marked *Experimental*. When the API cont
   not hold the branch head, konserve cached that path alone as the head, and
   the next read of the branch loaded a stripped database. Tiered stores copy
   every key into the frontend at connect, so this needed a branch head that
-  reached the backend later. (0.8, [#TODO])
+  reached the backend later. (0.8, [#1202])
 - **Indexing an attribute created earlier in the same transaction includes
   its earlier values.** Transaction functions, lookup refs and subsequent
   indexed reads can see values written before the index declaration.
@@ -1347,3 +1347,4 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1108]: https://github.com/replikativ/datahike/issues/1108
 [#1164]: https://github.com/replikativ/datahike/pull/1164
 [#1166]: https://github.com/replikativ/datahike/pull/1166
+[#1202]: https://github.com/replikativ/datahike/pull/1202
