@@ -21,7 +21,7 @@ When something is added, it's typically marked *Experimental*. When the API cont
   bound to a name other than `$`, or a function given a source (`missing?`,
   `get-else`, an aggregate) or binding an output drops it on every write.
   Under `:attribute-refs?` a write through a renamed attribute's new name
-  drops results read through its old one (0.8, [#TODO]).
+  drops results read through its old one (0.8, [#1206]).
 - **`:db.history.purge/before` keeps a current datom whose value was retracted
   and asserted again.** Purging the old assertion matched the current
   index on `[e a v]` alone, so it also deleted the current reassertion. When
@@ -1237,6 +1237,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 - integration factui/reactive?
 
 [#1131]: https://github.com/replikativ/datahike/pull/1131
+[#1206]: https://github.com/replikativ/datahike/pull/1206
 [#1204]: https://github.com/replikativ/datahike/pull/1204
 [#232]: https://github.com/replikativ/datahike/pull/232
 [#337]: https://github.com/replikativ/datahike/pull/337
