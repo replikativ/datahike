@@ -134,7 +134,7 @@
           (is (= 1000 (count (d/q '[:find ?n :where [_ :name ?n]] @conn))))
           (finally (d/release conn)))))))
 
-(deftest frontend-first-write-policies-refuse-the-opt-out
+(deftest only-write-through-allows-the-opt-out
   (testing "under :write-behind and :frontend-only the frontend takes a write
             first, and an update of a key it does not hold starts from nothing:
             after a cold connect a GC pin registry held only the new pin"
@@ -143,10 +143,25 @@
              (try (ds/tiered-populate-on-connect? {:populate-on-connect? false :write-policy policy}) nil
                   (catch Exception e (:type (ex-data e)))))
           (str policy))))
-  (testing "policies that keep the backend authoritative are allowed"
-    (doseq [policy [nil :write-through :write-around]]
+  (testing ":write-around evicts the frontend copy only after the backend
+            commit, so a GC can read the old registry in between"
+    (is (= :store/tiered-populate-required
+           (try (ds/tiered-populate-on-connect? {:populate-on-connect? false :write-policy :write-around}) nil
+                (catch Exception e (:type (ex-data e)))))))
+  (testing "a nested tier with another policy is refused too: it leaves its own
+            tiers stale for the outer one to read"
+    (is (= :store/tiered-populate-required
+           (try (ds/tiered-populate-on-connect?
+                 {:backend :tiered :populate-on-connect? false
+                  :frontend-config {:backend :tiered :write-policy :frontend-only
+                                    :frontend-config {:backend :memory} :backend-config {:backend :memory}}
+                  :backend-config {:backend :memory}})
+                nil
+                (catch Exception e (:type (ex-data e)))))))
+  (testing "write-through everywhere is allowed"
+    (doseq [policy [nil :write-through]]
       (is (false? (ds/tiered-populate-on-connect?
-                   (cond-> {:populate-on-connect? false} policy (assoc :write-policy policy))))
+                   (cond-> {:backend :tiered :populate-on-connect? false} policy (assoc :write-policy policy))))
           (str policy)))))
 
 (deftest nested-tiers-are-checked

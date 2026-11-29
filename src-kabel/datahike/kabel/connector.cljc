@@ -159,6 +159,8 @@
           ;; frontend directly, so a cold frontend would be refilled with the
           ;; branch's whole reachable state by the sync anyway, over the network
           ;; instead of from the local backend.
+             ;; nested tiers are checked here too, before anything is created
+             _ (ds/validate-tiered-config! store-config)
              _ (when (and is-tiered?
                           (not (true? (get store-config :populate-on-connect? true))))
                  (throw (ex-info (str ":populate-on-connect? " (pr-str (:populate-on-connect? store-config))

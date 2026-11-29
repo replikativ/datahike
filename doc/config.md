@@ -174,9 +174,9 @@ backend and caches the value.
 
 This makes connecting cheap; it does **not** bound the frontend. No konserve
 frontend evicts on its own, and every value read stays cached. A GC mark warms
-what it reads: the index's internal nodes; it records leaf addresses and blobs
-behind `:db.type/store-ref` values by key without fetching them, so those stay
-cold until queried. Use it to avoid the connect-time copy, and size the frontend as
+what it reads: the index's internal nodes, and the leaves its scan of
+`:db.type/store-ref` attributes reads. Other leaf addresses, and the blobs
+behind store-ref values, are recorded by key without being fetched. Use it to avoid the connect-time copy, and size the frontend as
 you would without it. A frontend that bounds itself (a Redis with an eviction
 policy, say) is safe under `:frontend-first` as long as the backend holds every
 write (`:write-through`, the default): an evicted key is read through again.
@@ -184,9 +184,10 @@ write (`:write-through`, the default): an evicted key is read through again.
 The option must be `true` or `false`. It is refused on ClojureScript, because
 the synchronous engine cannot read through to an asynchronous backend there;
 with `:read-policy :frontend-only`, under which a key the frontend lacks reads
-as absent; with a `:write-policy` other than `:write-through` or
-`:write-around`, under which the frontend takes a write first and an update of
-a key it does not hold would start from nothing; and on a kabel-synced tiered
+as absent; unless every tiered store in the config uses `:write-policy :write-through`
+(under `:write-behind` and `:frontend-only` the frontend takes a write first and
+an update of a key it does not hold would start from nothing; under
+`:write-around` the frontend copy is evicted only after the backend commit); and on a kabel-synced tiered
 store, whose sync handshake depends on
 the connect-time walk. When another writer moves the branch head on a legacy
 (non-persistent-set) index, the full frontend refresh is skipped as well, and

@@ -90,6 +90,14 @@
   (async+sync (:sync? opts) *default-sync-translation*
               (go-try- true)))
 
+(defn- tiered-configs
+  "`store-config` and every tiered store config nested in it."
+  [store-config]
+  (when (= :tiered (:backend store-config))
+    (cons store-config
+          (concat (tiered-configs (:frontend-config store-config))
+                  (tiered-configs (:backend-config store-config))))))
+
 (defn tiered-populate-on-connect?
   "Whether tiered store config `store-config` copies the backend into its
    frontend on connect (the default) — and refuse `:populate-on-connect?` where
@@ -122,19 +130,24 @@
                                        "as absent.")
                                   {:type :store/tiered-populate-required
                                    :read-policy (:read-policy store-config)})))
-                ;; Under :write-behind and :frontend-only the frontend takes a
-                ;; write first, and an update of a key it does not hold starts
-                ;; from nothing: after a cold connect, adding a GC pin built a
-                ;; registry holding only the new pin, and GC trusted it. Only
-                ;; policies that keep the backend authoritative are allowed.
-                (when-not (#{:write-through :write-around}
-                           (get store-config :write-policy :write-through))
+                ;; Every tier must keep the backend authoritative and the
+                ;; frontend current at once. Under :write-behind and
+                ;; :frontend-only the frontend takes a write first, and an update
+                ;; of a key it does not hold starts from nothing: after a cold
+                ;; connect, adding a GC pin built a registry holding only the new
+                ;; pin, and GC trusted it. Under :write-around the frontend copy
+                ;; is evicted after the backend commit, asynchronously, so a GC
+                ;; can read the old registry in between. A nested tier with such
+                ;; a policy leaves its own backend or frontend stale for the
+                ;; outer tier to read.
+                (when-let [bad (first (remove #(= :write-through (get % :write-policy :write-through))
+                                              (tiered-configs store-config)))]
                   (throw (ex-info (str ":populate-on-connect? false needs :write-policy :write-through "
-                                       "or :write-around: under " (pr-str (:write-policy store-config))
-                                       " the frontend takes a write first, and an update of a key it "
-                                       "does not hold starts from nothing.")
+                                       "on every tiered store; got " (pr-str (:write-policy bad))
+                                       ". Other policies let the frontend go stale or start an "
+                                       "update from nothing.")
                                   {:type :store/tiered-populate-required
-                                   :write-policy (:write-policy store-config)}))))))
+                                   :write-policy (:write-policy bad)}))))))
     v))
 
 (defn validate-tiered-config!
