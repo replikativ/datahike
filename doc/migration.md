@@ -407,7 +407,10 @@ the dump's `:source-config` (the manifest records it). Import:
   target**: delete it and import again. The index build (`:build-indexes? true`)
   verifies the built database before publishing it, so a verification failure
   that throws publishes nothing (under `:on-error :collect` it does not throw:
-  the database is published and the report says `:failed`).
+  the database is published and the report says `:failed`). On ClojureScript
+  the count reads the built database synchronously, so on a store that can
+  only be read asynchronously a node missing from the cache fails the import
+  before the publish.
 
 Options:
 

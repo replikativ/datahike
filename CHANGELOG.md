@@ -15,7 +15,10 @@ When something is added, it's typically marked *Experimental*. When the API cont
   with `:import/config-mismatch` before anything is written, instead of
   committing into a target without history and failing afterwards. The index
   build (`:build-indexes? true`) verifies the built database before publishing
-  it, so a failed verification leaves the target empty. A failed streaming
+  it, so a failed verification leaves the target empty (under `:on-error
+  :collect`, which reports instead of throwing, it is still published). The
+  build also writes its nodes through a buffer of its own, so a transaction
+  committing on the same connection meanwhile keeps its nodes. A failed streaming
   import can still leave the batches it committed: delete the target and import
   again. Not covered: a dump written before #1188 cannot say how a pair ended
   and is restored as if it ended present; re-export it. (0.8, [#TODO])

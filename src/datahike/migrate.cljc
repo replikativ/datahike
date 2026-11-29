@@ -2877,6 +2877,11 @@
         config     (:config db0)
         keep-hist? (boolean (:keep-history? config))
         store      (:store db0)
+        ;; The build's nodes go through a pending buffer of its own. The
+        ;; connection's is shared with every transaction committing on it
+        ;; meanwhile, and a flush draining it wrote (or, failing, lost) nodes
+        ;; of a commit that was not the build's.
+        own-store (dwriting/with-own-pending-writes store)
         store-id   (dh-store/canonical-store-id store (:store config))
         ;; 200k, not the export path's 1,000,000.
         ;;
@@ -3116,7 +3121,7 @@
                     index-config (assoc (:index-config config)
                                         :indexed (:db/index rschema)
                                         :sync? build-sync?
-                                        :flush-fn (dwriting/bulk-flush-fn store build-sync?)
+                                        :flush-fn (dwriting/bulk-flush-fn own-store build-sync?)
                                         ;; Grow the checkpoint root as families
                                         ;; complete. Non-parking, synchronous —
                                         ;; the seam's contract in init.cljc.
@@ -3154,11 +3159,19 @@
                     ;; `index-config` above. Passing `build-sync?` here meant a
                     ;; JVM `:sync? false` import awaited a plain map — "No
                     ;; implementation of method: :take! of protocol: ReadPort".
-                    indexes  (<?- (init/build-indexes! store (:index config) index-config rschema
+                    indexes  (<?- (init/build-indexes! own-store (:index config) index-config rschema
                                                        keep-hist?
                                                        #(init/spool-records spool-files spool-codec)
                                                        run-size tmp (:sync? opts)))
-                    fields   (merge sfields indexes
+                    fields   (merge sfields
+                                    ;; Rebound from the build's storage to the
+                                    ;; connection's: a transaction on the
+                                    ;; published database writes its nodes
+                                    ;; through the tree's storage, and only the
+                                    ;; connection's buffer is drained by a commit.
+                                    (into {} (map (fn [[k idx]]
+                                                    [k (di/with-storage (:index config) idx (:storage store))]))
+                                          indexes)
                                     ;; The running maxima from pass 2, for EVERY
                                     ;; mapping. They are folded over the records
                                     ;; AFTER remapping and already count ref values,
@@ -3191,7 +3204,7 @@
                     ;; committed behind the exception. Reading it needs the
                     ;; build's last nodes written first: the cache may have
                     ;; evicted them, and the commit has not written them yet.
-                    _        (<?- (dwriting/flush-pending-nodes! store (:sync? opts)))
+                    _        (<?- (dwriting/flush-pending-nodes! own-store (:sync? opts)))
                     live (long (imported-datom-count (merge db0 fields)
                                                      (boolean (:history? source-meta))))
                     ;; NET removed by the transducer, exactly as `run-import`
@@ -3730,6 +3743,14 @@
                ;; source — a pooled backend handle leaks otherwise.
                [manifest mem] (try
                                 (let [manifest (<?- (mstore/read-manifest m opts))]
+                                  ;; The SAME guard the filesystem arm gets from
+                                  ;; `open-dump`, and the target's refusals — all
+                                  ;; before the GC root below, so a refused dump
+                                  ;; writes nothing.
+                                  (mman/assert-dump-manifest! manifest source opts)
+                                  (refuse-incomplete-dump! manifest opts)
+                                  (check-capabilities! manifest)
+                                  (check-target! conn manifest opts)
                                   [manifest (estimate-from-manifest manifest (manifest-total-bytes manifest nil) batch-size)])
                                 (catch #?(:clj Throwable :cljs :default) e
                                   (<?- (mstore/close m opts))
@@ -3760,12 +3781,6 @@
                               "import-db carried blobs")
                  [nil nil nil])
                res (try
-                     ;; The SAME guard the filesystem arm gets from `open-dump`.
-                     ;; Inside the `try` so a refused dump still closes the store.
-                     (mman/assert-dump-manifest! manifest source opts)
-                     (refuse-incomplete-dump! manifest opts)
-                     (check-capabilities! manifest)
-                     (check-target! conn manifest opts)
                      (<?- (restore-blobs! conn manifest source opts))
                      (<?- (import-via conn manifest mem
                                       {:chunks (:chunks manifest)

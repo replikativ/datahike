@@ -15,7 +15,10 @@
             [clojure.test :refer [deftest testing is]]
             [datahike.api :as d]
             [datahike.migrate :as m]
+            [datahike.gc-guard :as guard]
             [datahike.migrate.manifest :as mman]
+            [datahike.store :as dh-store]
+            [konserve.core :as k]
             [datahike.test.utils :as utils]))
 
 (def ^:private t1 536870913)
@@ -150,21 +153,59 @@
         (teardown conn)))))
 
 (deftest a-failed-index-build-verification-publishes-nothing
-  (let [conn (target false true true)
-        max-tx-before (:max-tx @conn)
-        recs (pair-records)
-        err (try (m/import-source conn (m/records->chunk-src recs 3)
-                                  {:build-indexes? true :schema schema
-                                   :source-meta {:history? true
-                                                 :expected-count (inc (count recs))}})
-                 nil
-                 (catch clojure.lang.ExceptionInfo e e))]
-    (is (= :import/verify-failed (:error (ex-data err))))
-    (is (= max-tx-before (:max-tx @conn)) "no commit")
-    (is (empty? (filter #(> (:tx %) max-tx-before) (d/datoms (d/history @conn) :eavt)))
-        "no datom of the import is visible")
-    (is (nil? (:tag (:schema @conn))) "nor its schema")
-    (teardown conn)))
+  (testing "nothing is committed, the stored head is unchanged when read back,
+            and the GC guard is released"
+    (let [c {:store {:backend :file :id (random-uuid)
+                     :path (str (System/getProperty "java.io.tmpdir") "/dh-import-verify-" (random-uuid))}
+             :keep-history? true :schema-flexibility :write :attribute-refs? false}
+          _ (d/create-database c)
+          conn (d/connect c)
+          store-id (dh-store/canonical-store-id (:store @conn) (:store c))
+          max-tx-before (:max-tx @conn)
+          recs (pair-records)
+          err (try (m/import-source conn (m/records->chunk-src recs 3)
+                                    {:build-indexes? true :schema schema
+                                     :source-meta {:history? true
+                                                   :expected-count (inc (count recs))}})
+                   nil
+                   (catch clojure.lang.ExceptionInfo e e))]
+      (is (= :import/verify-failed (:error (ex-data err))))
+      (is (= max-tx-before (:max-tx @conn)) "no commit")
+      (is (empty? (filter #(> (:tx %) max-tx-before) (d/datoms (d/history @conn) :eavt)))
+          "no datom of the import is visible")
+      (is (nil? (:tag (:schema @conn))) "nor its schema")
+      (is (not (guard/in-flight? store-id)) "the GC guard is released")
+      (d/release conn)
+      (let [conn (d/connect c)]
+        (is (= max-tx-before (:max-tx @conn)) "the stored head is the empty one")
+        (is (empty? (filter #(> (:tx %) max-tx-before) (d/datoms (d/history @conn) :eavt))))
+        (teardown conn)))))
+
+(deftest an-index-build-leaves-the-connection-s-pending-nodes-alone
+  (testing "a transaction committing on the same connection while the build runs
+            has its nodes in the connection's pending buffer until its commit
+            writes them. The build flushes its own buffer only: it used to drain
+            the shared one, writing (or, failing, losing) the other commit's
+            nodes. Modelled by a pending entry that appears mid-build; the build
+            then fails verification, so no commit of its own drains the buffer."
+    (let [conn (target false true true)
+          pending (-> @conn :store :storage :pending-writes)
+          entry [(random-uuid) {:sentinel true}]
+          err (try (m/import-source conn (m/records->chunk-src (pair-records) 3)
+                                    {:build-indexes? true :schema schema
+                                     :progress-fn (fn [{:keys [phase]}]
+                                                    (when (= :build-indexes phase)
+                                                      (swap! pending conj entry)))
+                                     :source-meta {:history? true
+                                                   :expected-count 100}})
+                   nil
+                   (catch clojure.lang.ExceptionInfo e e))]
+      (is (= :import/verify-failed (:error (ex-data err))))
+      (is (= [entry] @pending) "still pending, for the commit it belongs to")
+      (is (nil? (k/get (:store @conn) (first entry) nil {:sync? true}))
+          "and not written by the build")
+      (reset! pending [])
+      (teardown conn))))
 
 (deftest an-index-build-is-read-back-before-publishing-with-a-small-cache
   (testing "the count before the publish reads nodes the cache has evicted and the
