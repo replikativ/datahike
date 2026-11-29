@@ -23,6 +23,14 @@ When something is added, it's typically marked *Experimental*. When the API cont
   attribute installed and used there keeps the source id, or under
   `:attribute-refs?` the import stops); and dumps written before
   same-transaction pairs were netted at export (#1188). (0.8, [#1193])
+- **A tiered store can skip the connect-time copy (JVM).**
+  `:populate-on-connect? false` skips the full backend-to-frontend copy at
+  connect; misses read through under `:read-policy :frontend-first`. It needs
+  `:write-through` and `:frontend-first` on every tier, and does not bound the
+  frontend's size. With konserve 0.9.409, a tiered store's write-through
+  `multi-assoc`, `multi-dissoc` and `dissoc` are no longer undone by an older
+  cache fill, which could write a superseded branch head back into the
+  frontend. (0.8, [#1201])
 - **konserve 0.9.408 and the storage backends.** A tiered store no longer
   caches part of a value as the whole: a cold nested read (GC reads a branch
   head's commit id that way) cached only that path, so the next read of the
@@ -1316,6 +1324,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1092]: https://github.com/replikativ/datahike/pull/1092
 [#1090]: https://github.com/replikativ/datahike/pull/1090
 [#1193]: https://github.com/replikativ/datahike/pull/1193
+[#1201]: https://github.com/replikativ/datahike/pull/1201
 [#1122]: https://github.com/replikativ/datahike/pull/1122
 [#1154]: https://github.com/replikativ/datahike/pull/1154
 [#1153]: https://github.com/replikativ/datahike/issues/1153
