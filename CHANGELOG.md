@@ -6,6 +6,15 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **The query result cache no longer serves one database's answer for
+  another.** It was keyed on the datom hash and counters alone, so a database
+  restored from a dump got its source's cached results, two `db-with`
+  snapshots that disagreed on an attribute's old name shared them, and under
+  `:attribute-refs?` a query through a renamed attribute's old name kept its
+  result after a write through the new name. The key now includes the store,
+  branch, schema and ident map, and a query's attributes are recorded by
+  current name (0.8, [#TODO]).
+
 - **An import's waits on the writer can be bounded, and an `Error` from the
   writer fails it ([#1131]).** `:writer-timeout-ms` turns a writer that never
   answers into `:writer/timeout` (under `:import/apply-failed`), for each batch

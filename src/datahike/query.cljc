@@ -3858,9 +3858,20 @@
   n)
 
 (defn- db-cache-key
-  "Compute the cache identity key for a DB snapshot."
+  "Identity of a DB snapshot for the result cache: everything a query's
+   answer depends on. The additive `:hash` with the counters stands for the
+   datoms, but is shared across stores and branches (a restored database
+   allocates the same ids as its source), so the key is scoped to store and
+   branch, as `datahike.db.search/db-snapshot-key` is. The schema and the
+   ident map decide which attribute a name resolves to, and they are not
+   determined by the datoms: an ident kept as an alias after a rename is not
+   a datom, so two snapshots with the same datoms can disagree on it. Both
+   maps are persistent and cache their hash, and an unchanged schema is the
+   same instance, so the key stays cheap."
   [db]
-  [(:hash db) (:max-tx db) (:max-eid db)])
+  (let [config (:config db)]
+    [(:store config) (:branch config) (:hash db) (:max-tx db) (:max-eid db)
+     (:schema db) (:ident-ref-map db)]))
 
 (defn- extract-query-attr-deps
   "Extract the set of attributes referenced in where-clauses.
@@ -3938,6 +3949,24 @@
     (= b :all) :all
     :else (into a b)))
 
+(defn- canonical-attr-deps
+  "The attributes a query depends on, by current ident. Under
+   `:attribute-refs?` a query may name an attribute by an alias (the old ident
+   kept after a rename) or by its entity id, while a write's modified
+   attributes are named by current ident (see `propagate-query-cache`
+   callers); without this a write through the new name would not invalidate
+   a query through the old one."
+  [db deps]
+  (let [ident-ref-map (:ident-ref-map db)
+        ref-ident-map (:ref-ident-map db)]
+    (if (or (= :all deps) (not (:attribute-refs? (:config db))))
+      deps
+      (into #{}
+            (map (fn [a]
+                   (let [ref (if (number? a) a (get ident-ref-map a))]
+                     (get ref-ident-map ref a))))
+            deps))))
+
 (defn- result-cache-get
   "Look up a cached query result for the given DB."
   [db cache-key]
@@ -3994,10 +4023,12 @@
   (let [parent-key (db-cache-key parent-db)
         child-key  (db-cache-key child-db)]
     (when (and (not= parent-key child-key)
-               ;; An ident that now names another attribute (a rename, or an
-               ;; old name reused) changes what a query MEANS without a datom
-               ;; of the queried attribute changing, so selective invalidation
-               ;; cannot see it. Rare (schema transactions only): start cold.
+               ;; A schema change (an ident that now names another attribute,
+               ;; a rename, an old name reused, a cardinality change) changes
+               ;; what a query MEANS without a datom of the queried attribute
+               ;; changing, so selective invalidation cannot see it. Rare
+               ;; (schema transactions only): start cold.
+               (= (:schema parent-db) (:schema child-db))
                (= (:ident-ref-map parent-db) (:ident-ref-map child-db)))
       ;; Only propagate if we have user-visible modified attrs for selective invalidation.
       ;; If modified-attrs is empty or only has system attrs (e.g. purge ops where
@@ -6594,7 +6625,8 @@
                        where-deps (extract-query-attr-deps (:where query))
                        find-deps  (extract-find-pull-attr-deps
                                    (:qfind (memoized-parse-query query)))
-                       attr-deps  (merge-attr-deps where-deps find-deps)]
+                       attr-deps  (canonical-attr-deps
+                                   db (merge-attr-deps where-deps find-deps))]
                    (result-cache-put! db cache-key result attr-deps)
                    result))))))))))
 

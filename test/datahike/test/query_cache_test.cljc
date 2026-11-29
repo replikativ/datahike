@@ -3,7 +3,10 @@
    #?(:cljs [cljs.test :as t :refer-macros [is deftest testing]]
       :clj  [clojure.test :as t :refer [is deftest testing]])
    [datahike.api :as d]
-   #?(:clj [datahike.query :as dq])))
+   [datahike.query :as dq]
+   #?(:clj [datahike.migrate :as m]))
+  #?(:clj (:import [java.nio.file Files]
+                   [java.nio.file.attribute FileAttribute])))
 
 (defn- with-temp-db
   "Create a temp in-memory db with schema, run f with the connection, then clean up."
@@ -158,3 +161,105 @@
                  (is (= "1.5" (run legacy? "1.5")) tag)
                  (is (= "1.50" (run legacy? "1.50")) tag)
                  (is (= "1.500" (run legacy? "1.500")) tag)))))))))
+
+;; ---------------------------------------------------------------------------
+;; What a cached result is keyed on. A result may only be served for a
+;; database whose answer to the query is the same: the same store and branch,
+;; the same datoms, and the same schema (which names resolve to which
+;; attribute). Under :attribute-refs? an attribute keeps its old ident as an
+;; alias after a rename, and the alias is not a datom.
+
+(defn- with-refs-conn [f]
+  (let [cfg {:store {:backend :memory :id (random-uuid)}
+             :keep-history? false
+             :schema-flexibility :write
+             :attribute-refs? true}
+        _ (d/create-database cfg)
+        conn (d/connect cfg)]
+    (try (f conn)
+         (finally (d/release conn) (d/delete-database cfg)))))
+
+(defn- cold-q [q & args]
+  (binding [dq/*query-result-cache?* false] (apply d/q q args)))
+
+(def ^:private fixed-tx-instant
+  {:db/id "datomic.tx" :db/txInstant #?(:clj (java.util.Date. 4102444800000)
+                                        :cljs (js/Date. 4102444800000))})
+
+(deftest snapshots-with-different-aliases-do-not-share-results
+  (with-refs-conn
+    (fn [conn]
+      (d/transact conn [{:db/ident :p/old :db/valueType :db.type/string
+                         :db/cardinality :db.cardinality/one}])
+      (d/transact conn [{:p/old "Ann"}])
+      (let [aid (:db/id (d/entity @conn :p/old))
+            db @conn
+            q '[:find ?v :where [_ :p/old ?v]]
+            ;; Same datoms, max-tx and max-eid; in `kept` the old name stays
+            ;; an alias, in `dropped` it was retracted.
+            kept    (d/db-with db [[:db/add aid :db/ident :p/new] fixed-tx-instant])
+            dropped (d/db-with db [[:db/retract aid :db/ident :p/old]
+                                   [:db/add aid :db/ident :p/new] fixed-tx-instant])]
+        (is (= #{["Ann"]} (d/q q kept)))
+        (is (= (cold-q q dropped) (d/q q dropped)))))))
+
+(deftest a-write-through-the-new-name-invalidates-the-alias
+  (with-refs-conn
+    (fn [conn]
+      (d/transact conn [{:db/ident :p/old :db/valueType :db.type/string
+                         :db/cardinality :db.cardinality/one}])
+      (let [aid (:db/id (d/entity @conn :p/old))
+            q '[:find ?v :where [_ :p/old ?v]]]
+        (d/transact conn [[:db/add aid :db/ident :p/new]])
+        (d/transact conn [{:db/id 1000 :p/new "a"}])
+        (is (= #{["a"]} (d/q q @conn)))
+        (d/transact conn [[:db/add 1000 :p/new "b"]])
+        (is (= #{["b"]} (cold-q q @conn)))
+        (is (= #{["b"]} (d/q q @conn)))))))
+
+#?(:clj
+   (deftest a-restored-database-does-not-share-results-with-its-source
+     (let [cfg (fn [] {:store {:backend :memory :id (random-uuid)}
+                       :keep-history? true :schema-flexibility :write
+                       :attribute-refs? true})
+           src-cfg (doto (cfg) d/create-database)
+           dst-cfg (doto (cfg) d/create-database)
+           src (d/connect src-cfg)
+           dst (d/connect dst-cfg)
+           dir (str (Files/createTempDirectory "dh-query-cache" (make-array FileAttribute 0)) "/dump")
+           q '[:find ?v :where [_ :a/x ?v]]]
+       (try
+         (d/transact src [{:db/ident :a/x :db/valueType :db.type/string
+                           :db/cardinality :db.cardinality/one}])
+         (d/transact src [{:a/x "Ann"}])
+         (d/transact src [[:db/add (:db/id (d/entity @src :a/x)) :db/ident :a/b]])
+         (m/export-db @src dir)
+         (m/import-db dst dir)
+         (is (= #{["Ann"]} (d/q '[:find ?v :where [_ :a/b ?v]] @dst)))
+         (is (= #{["Ann"]} (d/q q @src)) "the old name is an alias on the source")
+         (is (= (cold-q q @dst) (d/q q @dst))
+             "the target has no alias; it must not get the source's row")
+         (finally
+           (d/release src) (d/release dst)
+           (d/delete-database src-cfg) (d/delete-database dst-cfg))))))
+
+(deftest repeated-queries-hit-the-cache
+  (with-temp-db label-schema
+    (fn [conn]
+      (d/transact conn [{:c/id "t1" :c/note "n"}])
+      (let [runs (atom 0)
+            counting (fn [_] (swap! runs inc) true)
+            q '[:find ?id :in $ ?pred :where [?c :c/id ?id] [(?pred ?id)]]]
+        (is (= #{["t1"]} (d/q q @conn counting)))
+        (is (= 1 @runs))
+        (testing "the same database value"
+          (is (= #{["t1"]} (d/q q @conn counting)))
+          (is (= 1 @runs)))
+        (testing "the next database value, after a write to another attribute"
+          (d/transact conn [{:c/id "t1" :c/note "m"}])
+          (is (= #{["t1"]} (d/q q @conn counting)))
+          (is (= 1 @runs)))
+        (testing "a write to the queried attribute runs the query again"
+          (d/transact conn [{:c/id "t2"}])
+          (is (= #{["t1"] ["t2"]} (d/q q @conn counting)))
+          (is (= 3 @runs)))))))
