@@ -3933,6 +3933,14 @@
     :all
     #{}))
 
+(defn- merge-attr-deps
+  "Merge two attr-dep sets. :all dominates."
+  [a b]
+  (cond
+    (= a :all) :all
+    (= b :all) :all
+    :else (into a b)))
+
 (defn- query-attr-deps
   "The attributes a query reads, or :all. Beyond the where clauses and :find:
    every unique attribute, since a lookup ref (written in the query or an
@@ -3965,14 +3973,6 @@
         :cljs [(array? x) false
                (object? x) false])
     :else true))
-
-(defn- merge-attr-deps
-  "Merge two attr-dep sets. :all dominates."
-  [a b]
-  (cond
-    (= a :all) :all
-    (= b :all) :all
-    :else (into a b)))
 
 (defn- canonical-attr-deps
   "The attributes a query depends on, by current ident. Under
