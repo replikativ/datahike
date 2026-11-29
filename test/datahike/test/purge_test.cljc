@@ -212,11 +212,14 @@
            (Thread/sleep 2)
            (d/transact conn [[:db/add [:name "Alice"] :age 25]
                              [:db/add :person/guard :db.entity/attrs :name]])
-           (let [reasserted (tx-instant @conn)]
-             (d/transact conn [[:db.history.purge/before reasserted]]))
-           (testing "the current data value survives; only its reassertion remains in history"
-             (is (= #{[25 true]} (find-ages @conn "Alice")))
-             (is (= #{[25 true]} (find-ages (d/history @conn) "Alice"))))
+           (let [reasserted (tx-instant @conn)
+                 reassert-tx (:max-tx @conn)
+                 alice (:db/id (d/entity @conn [:name "Alice"]))
+                 ages (fn [db] (mapv (juxt :v :tx :added) (d/datoms db :eavt alice :age)))]
+             (d/transact conn [[:db.history.purge/before reasserted]])
+             (testing "the current data value survives; only its reassertion remains in history"
+               (is (= [[25 reassert-tx true]] (ages @conn)))
+               (is (= [[25 reassert-tx true]] (ages (d/history @conn))))))
            (testing "the current spec requirement survives and is enforced"
              (is (= #{:name} (guard-attrs @conn)))
              (is (thrown-with-msg? Throwable #"missing attributes"

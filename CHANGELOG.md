@@ -11,8 +11,8 @@ When something is added, it's typically marked *Experimental*. When the API cont
   index on `[e a v]` alone, so it also deleted the current reassertion. When
   that datom was a `:db.entity/attrs` requirement, `:db/ensure` stopped
   enforcing it; when it was a component link, the old link purged the live
-  child entity. The cutoff purge now removes history only, and does not
-  cascade through a component link that is current. (0.8, [#TODO])
+  child entity. The cutoff purge no longer removes current datoms itself, and
+  does not cascade through a component link that is current again. (0.8, [#TODO])
 - **An import's waits on the writer can be bounded, and an `Error` from the
   writer fails it ([#1131]).** `:writer-timeout-ms` turns a writer that never
   answers into `:writer/timeout` (under `:import/apply-failed`), for each batch
