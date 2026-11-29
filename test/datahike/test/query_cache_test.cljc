@@ -365,13 +365,17 @@
             by-list '[:find ?n :in $ ?e :where [?e :p/name ?n]]
             missing '[:find ?e :where [?e :p/name] [(missing? $ ?e :p/uid)]]
             exists '[:find ?e :in $ ?e :where [?e]]]
-        (is (= #{["Pat"]} (d/q by-list @conn (list :p/uid "u1"))))
+        ;; a lookup ref written as a list resolves on the planner only; the
+        ;; base engine takes vectors (`lookup-ref?`)
+        (is (= #{["Pat"]} (binding [dq/*disable-planner* false]
+                            (d/q by-list @conn (list :p/uid "u1")))))
         (is (= #{[sam]} (d/q missing @conn)))
         (is (= #{} (d/q exists @conn 4242)))
         ;; writes only :p/uid, which none of the three names in a pattern
         (d/transact conn [[:db/retract pat :p/uid "u1"] [:db/add sam :p/uid "u1"]
                           {:db/id 4242 :p/uid "u2"}])
-        (is (= #{["Sam"]} (d/q by-list @conn (list :p/uid "u1"))))
+        (is (= #{["Sam"]} (binding [dq/*disable-planner* false]
+                            (d/q by-list @conn (list :p/uid "u1")))))
         (is (= #{[pat]} (d/q missing @conn)))
         (is (= #{[4242]} (d/q exists @conn 4242)))))))
 
