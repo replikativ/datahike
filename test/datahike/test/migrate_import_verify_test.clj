@@ -109,6 +109,30 @@
         (teardown conn)
         (teardown src)))))
 
+(deftest an-old-dump-whose-pair-ended-absent-fails-on-the-streaming-path
+  (testing "a known limit, pinned: the dump cannot say how a pair ended. The sorted
+            replay applies the retraction first, finds nothing to retract and drops
+            it, then restores the value — a record lost, which the count sees"
+    (doseq [attr-refs? [false true]]
+      (testing (pr-str :attribute-refs? attr-refs?)
+        (let [src (utils/setup-db (cfg attr-refs? true))
+              _ (d/transact src [{:db/ident :tag :db/valueType :db.type/keyword
+                                  :db/cardinality :db.cardinality/many}])
+              _ @(d/load-entities src [[t1 :db/txInstant #inst "2021-01-01" t1 true]
+                                       [1001 :tag :y t1 true]
+                                       [t2 :db/txInstant #inst "2021-02-01" t2 true]
+                                       [1001 :tag :x t2 true]
+                                       [1001 :tag :x t2 false]])
+              path (dump-path)
+              _ (old-dump! src path)
+              conn (target attr-refs? true false)
+              err (try (m/import-db conn path) nil
+                       (catch clojure.lang.ExceptionInfo e e))]
+          (is (= :import/verify-failed (:error (ex-data err))))
+          (is (= 1 (:missing (:verification (ex-data err)))))
+          (teardown conn)
+          (teardown src))))))
+
 (deftest a-lost-record-still-fails-verification
   (doseq [[attr-refs? opts] paths]
     (testing (pr-str :attribute-refs? attr-refs? opts)
@@ -142,19 +166,41 @@
     (is (nil? (:tag (:schema @conn))) "nor its schema")
     (teardown conn)))
 
-(defn- drop-keep-history!
-  "Remove `:keep-history?` from a dump's `:source-config`, leaving the
-   manifest's top-level `:history? true`."
-  [path]
+(deftest an-index-build-is-read-back-before-publishing-with-a-small-cache
+  (testing "the count before the publish reads nodes the cache has evicted and the
+            commit has not written yet; they are written first"
+    (let [c (assoc (cfg false true) :store-cache-size 1)
+          _ (d/create-database c)
+          conn (d/connect c)
+          n 5000
+          recs (into [[t1 :db/txInstant #inst "2021-01-01" t1 true]
+                      [100 :db/ident :tag t1 true]
+                      [100 :db/valueType :db.type/keyword t1 true]
+                      [100 :db/cardinality :db.cardinality/many t1 true]
+                      [t2 :db/txInstant #inst "2021-02-01" t2 true]]
+                     (for [i (range n)] [(+ 1000 i) :tag (keyword (str "k" i)) t2 true]))
+          report (m/import-source conn (m/records->chunk-src recs 1000)
+                                  {:build-indexes? true :schema schema
+                                   :source-meta {:expected-count (count recs)}})]
+      (is (true? (:verified? report)))
+      (is (= n (count (d/q '[:find ?e :where [?e :tag]] @conn))))
+      (teardown conn))))
+
+(defn- edit-source-config!
+  "Apply `edit` to a dump's `:source-config`, leaving the manifest's top-level
+   `:history? true`."
+  [path edit]
   (let [f (str path "/manifest.edn")
         manifest (edn/read-string {:readers *data-readers* :default tagged-literal} (slurp f))]
     (is (true? (:history? manifest)))
     (is (contains? (:source-config manifest) :keep-history?))
-    (spit f (pr-str (update manifest :source-config dissoc :keep-history?)))))
+    (spit f (pr-str (update manifest :source-config edit)))))
 
 (deftest a-history-dump-without-keep-history-is-refused-before-writing
-  (doseq [[attr-refs? opts] paths]
-    (testing (pr-str :attribute-refs? attr-refs? opts)
+  (doseq [[attr-refs? opts] paths
+          [nm edit] [["missing" #(dissoc % :keep-history?)]
+                     ["false" #(assoc % :keep-history? false)]]]
+    (testing (pr-str nm :attribute-refs? attr-refs? opts)
       (let [src (utils/setup-db (cfg attr-refs? true))
             _ (d/transact src [{:db/ident :tag :db/valueType :db.type/keyword
                                 :db/cardinality :db.cardinality/many}])
@@ -162,7 +208,7 @@
             _ (d/transact src [[:db/retract 1001 :tag :x]])
             path (dump-path)
             _ (m/export-db @src path {:history? true})
-            _ (drop-keep-history! path)
+            _ (edit-source-config! path edit)
             conn (target attr-refs? false (:build-indexes? opts))
             max-tx-before (:max-tx @conn)
             datoms-before (count (d/datoms @conn :eavt))

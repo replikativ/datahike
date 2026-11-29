@@ -1129,6 +1129,18 @@
            ;; has to hand back something awaitable.
            (when-not sync? (as-awaitable nil))))))))
 
+(defn flush-pending-nodes!
+  "Write every node waiting in `pending-writes` now rather than at the commit.
+
+   A bulk build calls this to read its database back before publishing it: a
+   pending node the cache has evicted is in neither the cache nor the store,
+   and reading it fails with `:node-not-found`. Same guard contract as
+   `bulk-flush-fn`. Under root fusion the commit would have inlined the roots
+   rather than written them; written here, they are also separate objects that
+   nothing names, which the GC reclaims."
+  [store sync?]
+  (write-pending-kvs! store (get-and-clear-pending-kvs! store) sync?))
+
 (defn ^:private fencing-required?
   "Did the caller demand fencing for this connection?
 

@@ -1786,12 +1786,11 @@
   (let [tgt (dbi/-config @conn)
         src (:source-config manifest)
         ;; A history dump needs a target that keeps history, whatever its
-        ;; config says. A manifest without `:keep-history?` skipped the check
-        ;; below, and the import committed into a historyless target before
-        ;; failing on the history it could not count.
-        src (cond-> src
-              (and (:history? manifest) (not (contains? src :keep-history?)))
-              (assoc :keep-history? true))]
+        ;; config says. A manifest without `:keep-history?` (or with a false
+        ;; one) passed the check below, and the import committed into a
+        ;; historyless target before failing on the history it could not
+        ;; count.
+        src (cond-> src (:history? manifest) (assoc :keep-history? true))]
     (doseq [k config-must-match]
       (when (and (contains? src k) (not= (get src k) (get tgt k)))
         (throw (ex-info (str "Config mismatch on " k
@@ -3189,7 +3188,10 @@
                     ;; publishes nothing, and the unnamed trees are left to the GC
                     ;; like those of any other failed build. It used to be
                     ;; counted after the publish, so a failure left the import
-                    ;; committed behind the exception.
+                    ;; committed behind the exception. Reading it needs the
+                    ;; build's last nodes written first: the cache may have
+                    ;; evicted them, and the commit has not written them yet.
+                    _        (<?- (dwriting/flush-pending-nodes! store (:sync? opts)))
                     live (long (imported-datom-count (merge db0 fields)
                                                      (boolean (:history? source-meta))))
                     ;; NET removed by the transducer, exactly as `run-import`

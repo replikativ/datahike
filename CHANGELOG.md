@@ -11,13 +11,14 @@ When something is added, it's typically marked *Experimental*. When the API cont
   (a record source, or a dump written before #1188 netted such pairs) was
   imported in full and then failed `:import/verify-failed`, because the target
   was counted netted and the source was not. Both sides now count every
-  record. A history dump whose manifest lacks `:keep-history?` is refused
+  record. A history dump whose manifest lacks `:keep-history?` (or says false) is refused
   with `:import/config-mismatch` before anything is written, instead of
   committing into a target without history and failing afterwards. The index
   build (`:build-indexes? true`) verifies the built database before publishing
   it, so a failed verification leaves the target empty. A failed streaming
-  import still leaves the batches it committed: delete the target and import
-  again. (0.8, [#TODO])
+  import can still leave the batches it committed: delete the target and import
+  again. Not covered: a dump written before #1188 cannot say how a pair ended
+  and is restored as if it ended present; re-export it. (0.8, [#TODO])
 - **`import-db` sorts an unsorted history dump before replaying it ([#1193]).**
   A history exported with `{:sort? false}` holds the schema records first and
   each attribute's values in value order. Replayed as written, a later value
