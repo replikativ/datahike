@@ -6,6 +6,12 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **A connection does not rebuild a head another process moved on every
+  deref.** Under the default shared writer ownership, each deref re-reads the
+  branch head; once another process had committed, every deref rebuilt the
+  database from that head again (and so started with an empty query cache)
+  until this connection committed itself. The rebuilt database is now
+  remembered and returned while the head stays where it is. (0.8, [#TODO])
 - **The query result cache no longer serves one database value's answer for
   another.** It was keyed on the additive datom hash and counters, which omit
   the tx and collide, so two `db-with` snapshots, two heads of a branch, a
