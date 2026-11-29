@@ -149,23 +149,16 @@
       otherwise hand it to the taker as a value (#971)."
      []
      (let [cf (CompletableFuture.)
-           p (async/promise-chan)
-           timed-out (Object.)]
+           p (async/promise-chan)]
        (reify
          clojure.lang.IDeref
          (deref [_] (throw-if-throwable- (try (.get cf) (catch Throwable t (unwrap-execution t)))))
          clojure.lang.IBlockingDeref
          (deref [_ timeout-ms timeout-val]
-           ;; A timeout is `timeout-val`, as `IBlockingDeref` promises — not an
-           ;; exception. `.get` signals it with `TimeoutException`, which the
-           ;; Throwable catch below used to hand to `throw-if-throwable-`, so a
-           ;; timed deref THREW on timeout instead of returning. A sentinel, not
-           ;; truthiness: a promise delivered `nil` or `false` must return that,
-           ;; not the timeout value.
-           (let [v (try (.get cf timeout-ms java.util.concurrent.TimeUnit/MILLISECONDS)
-                        (catch java.util.concurrent.TimeoutException _ timed-out)
-                        (catch Throwable t (unwrap-execution t)))]
-             (if (identical? timed-out v) timeout-val (throw-if-throwable- v))))
+           (try
+             (.get cf timeout-ms java.util.concurrent.TimeUnit/MILLISECONDS)
+             (catch java.util.concurrent.TimeoutException _ timeout-val)
+             (catch Throwable t (throw-if-throwable- (unwrap-execution t)))))
          clojure.lang.IPending
          (isRealized [_] (.isDone cf))
          clojure.lang.IFn

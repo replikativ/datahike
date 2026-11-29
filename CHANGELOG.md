@@ -23,9 +23,17 @@ When something is added, it's typically marked *Experimental*. When the API cont
   Taken from the channel side (`<?`/`<?-` on `transact!`, `load-entities` …),
   a JVM `Error` came back as a value, because superv.async rethrows only
   `Exception`s. It now arrives as an `ex-info` (`:error :async/error`) with the
-  `Error` as its cause. `deref` still throws the `Error` itself. A timed
-  `deref` now returns its timeout value instead of throwing, and returns a
-  delivered `nil`/`false` as delivered.
+  `Error` as its cause. `deref` still throws the `Error` itself.
+- **konserve 0.9.408 and the storage backends.** A tiered store no longer
+  caches part of a value as the whole: a cold nested read (GC reads a branch
+  head's commit id that way) cached only that path, so the next read of the
+  branch could load a stripped database. Also: GC sweeps read keys a page at a
+  time and delete in native batches on the S3, JDBC, DynamoDB, Redis, GCS and
+  Azure Blob backends (the file and tiered stores still list every key; online GC still
+  deletes with `multi-dissoc`); `konserve-gcs` connects under current konserve
+  again (the standalone server could not create a `:gcs` database) and retries
+  transient Google errors; `konserve-sync` replicates a nested `assoc-in` as the
+  operation, where subscribers stored the leaf as the key's value. (0.8, [#1203])
 - **Indexing an attribute created earlier in the same transaction includes
   its earlier values.** Transaction functions, lookup refs and subsequent
   indexed reads can see values written before the index declaration.
@@ -1362,3 +1370,4 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1108]: https://github.com/replikativ/datahike/issues/1108
 [#1164]: https://github.com/replikativ/datahike/pull/1164
 [#1166]: https://github.com/replikativ/datahike/pull/1166
+[#1203]: https://github.com/replikativ/datahike/pull/1203
