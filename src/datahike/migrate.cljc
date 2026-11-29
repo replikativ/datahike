@@ -3810,7 +3810,7 @@
                        (try (assert-root-kept! blob-lost "import")
                             (when blob-root (roots/assert-live! @conn blob-root nil {:sync? true}))
                             res
-                            (catch #?(:clj Throwable :cljs :default) e e)))]
+                            (catch #?(:clj Throwable :cljs js/Error) e e)))]
              ;; Deferred past a timed-out write that may still land and name a
              ;; carried blob (`release-when-landed!`).
              (let [db root-db]
@@ -3868,7 +3868,7 @@
                              (try (assert-root-kept! blob-lost "import")
                                   (when blob-root (roots/assert-live! @conn blob-root nil {:sync? true}))
                                   res
-                                  (catch #?(:clj Throwable :cljs :default) e e)))]
+                                  (catch #?(:clj Throwable :cljs js/Error) e e)))]
                    (let [db root-db]
                      (release-when-landed! opts (fn []
                                                   (try (quiet-release-root! db blob-root stop-blob-renewal!)

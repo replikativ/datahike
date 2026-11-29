@@ -276,8 +276,9 @@
                                 (a/go (AssertionError. "write failed"))
                                 (a/go (a/<! gate) true)))]
         (let [result (dwriting/write-pending-kvs! nil [[:fails 1] [:late 2]] false)
-              [early _] (a/alts!! [result (a/timeout 300)])]
-          (is (nil? early) "no answer while a started write is still running")
+              timeout (a/timeout 300)
+              [_ port] (a/alts!! [result timeout])]
+          (is (= timeout port) "no answer while a started write is still running")
           (a/put! gate true)
           (let [r (a/<!! result)]
             (is (instance? Throwable r))

@@ -1156,9 +1156,15 @@
    commit may write. Same guard contract as `bulk-flush-fn`. Under root fusion
    the commit would have inlined the roots rather than written them; written
    here, they are also separate objects that nothing names, which the GC
-   reclaims."
+   reclaims. Written as one ordered batch on a store that takes one, the way
+   the commit would have written them."
   [store sync?]
-  (write-pending-kvs! store (get-and-clear-pending-kvs! store) sync?))
+  (let [kvs (get-and-clear-pending-kvs! store)]
+    ;; one ordered batch where the store takes one, as the commit writes them
+    (if (and (seq kvs) (multi-key-capable? store))
+      (k/multi-assoc store kvs (into {} (map (fn [[k _]] [k {:immutable? true}])) kvs)
+                     {:sync? sync?})
+      (write-pending-kvs! store kvs sync?))))
 
 (defn with-own-pending-writes
   "`store` with an index storage whose `pending-writes` buffer is a fresh one,
