@@ -1295,6 +1295,17 @@
    ;; not carry is not a record it lost
    (count (filter #(> (d/datom-tx %) c/tx0) (mman/export-datoms db history?)))))
 
+(defn- imported-datom-count
+  "Count user-transaction datoms (tx > tx0) as the database holds them, for an
+   import to compare with the records its source declares. NOT netted like
+   `user-datom-count`: replay writes one datom per record, a same-transaction
+   pair included, and a source may carry such pairs — a record source, or a dump
+   written before the export netted them. Netting only this side counted fewer
+   datoms than records and failed a complete import."
+  [db history?]
+  (let [src (if history? (api/history db) db)]
+    (count (filter #(> (d/datom-tx %) c/tx0) (api/datoms src :eavt)))))
+
 (defn- with-source-count
   "Add an INDEPENDENT witness of how much the source held.
 
@@ -1773,7 +1784,14 @@
 
 (defn- config-compat! [manifest conn]
   (let [tgt (dbi/-config @conn)
-        src (:source-config manifest)]
+        src (:source-config manifest)
+        ;; A history dump needs a target that keeps history, whatever its
+        ;; config says. A manifest without `:keep-history?` skipped the check
+        ;; below, and the import committed into a historyless target before
+        ;; failing on the history it could not count.
+        src (cond-> src
+              (and (:history? manifest) (not (contains? src :keep-history?)))
+              (assoc :keep-history? true))]
     (doseq [k config-must-match]
       (when (and (contains? src k) (not= (get src k) (get tgt k)))
         (throw (ex-info (str "Config mismatch on " k
@@ -2185,7 +2203,7 @@
           ;; but on a populated one it is a full index read and paying for it
           ;; when `:verify? false` would be waste.
             live-before (if (and (:merge? opts) (:verify? opts))
-                          (long (user-datom-count db (boolean (:history? source-meta))))
+                          (long (imported-datom-count db (boolean (:history? source-meta))))
                           0)
             max-eid-before (:max-eid db)
           ;; system entities are TRANSLATED, never re-allocated (#508), and
@@ -2429,7 +2447,7 @@
               hist?  (boolean (:history? source-meta))
           ;; What this import ADDED. Identical to the whole-database count for
           ;; the ordinary empty-target import, where `live-before` is 0.
-              live   (- (long (user-datom-count @conn hist?)) live-before)
+              live   (- (long (imported-datom-count @conn hist?)) live-before)
               dropped (long (+ (long (:dropped final)) (long @removed)))
           ;; A translator that DROPS records makes the dump's own count the wrong
           ;; expectation — the mismatch is the transformation working, not a
@@ -3165,6 +3183,28 @@
                                      ;; hitchhiker-tree — the only index that
                                      ;; reads it — is refused above.
                                      :op-count (:n state)})
+                    ;; ---- verified BEFORE the publish ----
+                    ;; The database the publish would commit, counted while
+                    ;; nothing names it yet: a failed check throws here and
+                    ;; publishes nothing, and the unnamed trees are left to the GC
+                    ;; like those of any other failed build. It used to be
+                    ;; counted after the publish, so a failure left the import
+                    ;; committed behind the exception.
+                    live (long (imported-datom-count (merge db0 fields)
+                                                     (boolean (:history? source-meta))))
+                    ;; NET removed by the transducer, exactly as `run-import`
+                    ;; counts it — a transducer may expand as well as filter, so
+                    ;; an input becoming three makes this negative, which RAISES
+                    ;; the expectation. Subtracting it keeps the check meaningful
+                    ;; (records that should have landed and did not are still
+                    ;; caught) rather than either failing spuriously on a working
+                    ;; transformation or being switched off.
+                    dropped (- (long @raw-n) (long (:n state)))
+                    vres (verification-result {:verify? (:verify? opts)
+                                               :source-count (:expected-count source-meta)
+                                               :dropped dropped :live live
+                                               :on-error (:on-error opts)})
+                    verified? (:verified? vres)
                     ;; Awaited the way `flush-batch!` awaits the writer, and for
                     ;; the same reason: `throwable-promise` is derefable AND
                     ;; parkable on the JVM, while ClojureScript has only the
@@ -3178,7 +3218,7 @@
                                            (warn! (str "[datahike.migrate] a checkpoint update failed during this "
                                                        "build (" why "); a collector in another process may have "
                                                        "swept unpublished nodes older than its sweep floor. "
-                                                       "If verification fails below, re-run the import."))))
+                                                       "If the imported database reads back wrong, re-run the import."))))
                                 :cljs nil)
                     p        (dwriter/publish-built-db! conn fields)
                     ;; Captured and rethrown outside the handler (core.async
@@ -3214,20 +3254,6 @@
                                                 :op :publish-built-db})))
                     _        (when (instance? #?(:clj Throwable :cljs js/Error) report)
                                (throw #?(:clj (dt/error->ex-info report) :cljs report)))
-                    live (long (user-datom-count @conn (boolean (:history? source-meta))))
-                    ;; NET removed by the transducer, exactly as `run-import`
-                    ;; counts it — a transducer may expand as well as filter, so
-                    ;; an input becoming three makes this negative, which RAISES
-                    ;; the expectation. Subtracting it keeps the check meaningful
-                    ;; (records that should have landed and did not are still
-                    ;; caught) rather than either failing spuriously on a working
-                    ;; transformation or being switched off.
-                    dropped (- (long @raw-n) (long (:n state)))
-                    vres (verification-result {:verify? (:verify? opts)
-                                               :source-count (:expected-count source-meta)
-                                               :dropped dropped :live live
-                                               :on-error (:on-error opts)})
-                    verified? (:verified? vres)
                     refs (when (:check-refs? opts)
                            (dangling-refs @conn (get opts :dangling-sample 10)))]
                 (when (and refs (pos? (long (:count refs))))

@@ -401,13 +401,18 @@ the dump's `:source-config` (the manifest records it). Import:
 - **refuses a dump that holds fewer records than its source did, with nothing to
   explain the gap** (`:import/incomplete-dump`, carrying `:missing`) — see
   [Detecting an incomplete dump](#detecting-an-incomplete-dump) below;
-- verifies itself against the manifest by default (`:verify? true`).
+- verifies itself against the manifest by default (`:verify? true`). The
+  streaming import commits batch by batch and verifies at the end, so a failed
+  import, a failed verification included, leaves a **partially written
+  target**: delete it and import again. The index build (`:build-indexes? true`)
+  verifies the built database before publishing it, so there a failed
+  verification publishes nothing.
 
 Options:
 
 | option | default | what it does |
 |---|---|---|
-| `:verify?` | `true` | check the imported datom count against the manifest's |
+| `:verify?` | `true` | check the imported datom count against the manifest's. A history import counts every assertion and retraction, a value asserted and retracted in one transaction as two, on both sides |
 | `:on-error` | `:abort` | `:abort` or `:collect` — never silently skips |
 | `:batch-size` | 100k | datoms per `load-entities` call (default path; a batch is cut at a transaction boundary once it reaches this size, and cut wherever it reaches `:max-pending`, which can split a transaction) |
 | `:xform` | — | a transducer over `[e a v t op]` records |
