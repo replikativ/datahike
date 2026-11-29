@@ -78,12 +78,16 @@
    A local commit, writer swap or release that finished meanwhile wins: its
    value is returned and nothing is remembered."
   [wrapped-atom current reloaded]
+  ;; The memo and the atom cannot change together. A memo is only USED while
+  ;; its :base is the atom's value (`refresh-base`), so a race can at worst keep
+  ;; an obsolete snapshot until the next refresh or release replaces it, or
+  ;; drop a newer memo (a rebuild on the next deref), never return it.
   (let [now @wrapped-atom]
     (cond
-      (= now :released) (released!)
-      (not (identical? now current)) now
-      :else (do (when-not (identical? reloaded current)
-                  (alter-meta! wrapped-atom assoc ::reloaded {:base current :db reloaded}))
+      (= now :released) (do (alter-meta! wrapped-atom dissoc ::reloaded) (released!))
+      (not (identical? now current)) (do (alter-meta! wrapped-atom dissoc ::reloaded) now)
+      (identical? reloaded current) (do (alter-meta! wrapped-atom dissoc ::reloaded) reloaded)
+      :else (do (alter-meta! wrapped-atom assoc ::reloaded {:base current :db reloaded})
                 reloaded))))
 
 (defn- refresh-base
@@ -121,8 +125,7 @@
         ;; it is remembered beside it: the next deref compares the stored head
         ;; with THAT db and, if unmoved, returns it again instead of rebuilding
         ;; it, with its query cache. The memo is used only while the connection
-        ;; still holds the value it was derived from, and any change to the
-        ;; connection drops it (see `conn-from-db`).
+        ;; still holds the value it was derived from (see `refreshed`).
         (let [current @wrapped-atom]
           (refreshed wrapped-atom current
                      (dsi/reload-branch-head (refresh-base wrapped-atom current)))))
@@ -155,12 +158,8 @@
 (defn conn-from-db
   "Creates a mutable reference to a given immutable database. See [[create-conn]]."
   [db]
-  (let [a (atom db :meta {:listeners (atom {})
-                          :commit-listeners (atom {})})]
-    ;; a refresh remembered by `deref-conn` is only valid for the value it was
-    ;; derived from; drop it on any change, release included
-    (add-watch a ::reloaded (fn [_ r _ _] (alter-meta! r dissoc ::reloaded)))
-    (Connection. a)))
+  (Connection. (atom db :meta {:listeners (atom {})
+                               :commit-listeners (atom {})})))
 
 (s/def ::connection #(and (instance? Connection %)
                           (not= @(:wrapped-atom %) :released)))
