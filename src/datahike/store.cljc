@@ -98,6 +98,35 @@
         (mapcat #(when (= :tiered (:backend %)) (tiered-configs %))
                 [(:frontend-config store-config) (:backend-config store-config)])))
 
+(defn- check-opt-out-tiers!
+  "Refuse `:populate-on-connect? false` unless every tier in `tiers` reads
+   frontend-first and writes through.
+
+   Under `:read-policy :frontend-only` a key the frontend does not hold reads as
+   absent. Every tier must also keep the backend authoritative and the frontend
+   current at once. Under :write-behind and :frontend-only the frontend takes a
+   write first, and an update of a key it does not hold starts from nothing:
+   after a cold connect, adding a GC pin built a registry holding only the new
+   pin, and GC trusted it. Under :write-around the frontend copy is evicted after
+   the backend commit, asynchronously, so a GC can read the old registry in
+   between. A tier with such a policy, nested or enclosing, leaves a store stale
+   for the tier above it to read."
+  [tiers]
+  (doseq [tier tiers]
+    (when (= :frontend-only (:read-policy tier))
+      (throw (ex-info (str ":populate-on-connect? false needs :read-policy :frontend-first "
+                           "on every tiered store: under :frontend-only a key the frontend "
+                           "does not hold reads as absent.")
+                      {:type :store/tiered-populate-required
+                       :read-policy (:read-policy tier)})))
+    (when-not (= :write-through (get tier :write-policy :write-through))
+      (throw (ex-info (str ":populate-on-connect? false needs :write-policy :write-through "
+                           "on every tiered store; got " (pr-str (:write-policy tier))
+                           ". Other policies let the frontend go stale or start an "
+                           "update from nothing.")
+                      {:type :store/tiered-populate-required
+                       :write-policy (:write-policy tier)})))))
+
 (defn tiered-populate-on-connect?
   "Whether tiered store config `store-config` copies the backend into its
    frontend on connect (the default) — and refuse `:populate-on-connect?` where
@@ -108,8 +137,8 @@
    is read from the backend and cached. That is sound wherever the backend can
    be read synchronously, which on the JVM every konserve backend can. It is
    refused on ClojureScript, where the synchronous engine must never fall
-   through to an asynchronous backend, and with `:read-policy :frontend-only`,
-   under which a key missing from the frontend reads as absent.
+   through to an asynchronous backend, and unless every tier reads frontend-first
+   and writes through (`check-opt-out-tiers!`).
 
    The policy is read from the CONFIG, the source of truth, not from the
    cache-wrapped store record."
@@ -123,43 +152,21 @@
                                     "ClojureScript: the synchronous engine cannot read through to "
                                     "an asynchronous backend. Remove :populate-on-connect? false.")
                                {:type :store/tiered-populate-required}))
-         :clj (do
-                (when (= :frontend-only (:read-policy store-config))
-                  (throw (ex-info (str ":populate-on-connect? false needs :read-policy :frontend-first: "
-                                       "under :frontend-only a key the frontend does not hold reads "
-                                       "as absent.")
-                                  {:type :store/tiered-populate-required
-                                   :read-policy (:read-policy store-config)})))
-                ;; Every tier must keep the backend authoritative and the
-                ;; frontend current at once. Under :write-behind and
-                ;; :frontend-only the frontend takes a write first, and an update
-                ;; of a key it does not hold starts from nothing: after a cold
-                ;; connect, adding a GC pin built a registry holding only the new
-                ;; pin, and GC trusted it. Under :write-around the frontend copy
-                ;; is evicted after the backend commit, asynchronously, so a GC
-                ;; can read the old registry in between. A nested tier with such
-                ;; a policy leaves its own backend or frontend stale for the
-                ;; outer tier to read.
-                (when-let [bad (first (remove #(= :write-through (get % :write-policy :write-through))
-                                              (tiered-configs store-config)))]
-                  (throw (ex-info (str ":populate-on-connect? false needs :write-policy :write-through "
-                                       "on every tiered store; got " (pr-str (:write-policy bad))
-                                       ". Other policies let the frontend go stale or start an "
-                                       "update from nothing.")
-                                  {:type :store/tiered-populate-required
-                                   :write-policy (:write-policy bad)}))))))
+         :clj (check-opt-out-tiers! (tiered-configs store-config))))
     v))
 
 (defn validate-tiered-config!
   "Check `:populate-on-connect?` on a tiered store config and on every tiered
    store nested in it, before anything is opened or reused: `ready-store`
    checks each tier as it opens it, but a connection that is reused opens
-   nothing."
+   nothing. A tier that opts out needs every tier of the tree to qualify, the
+   ones enclosing it too, which `ready-store` on that tier cannot see."
   [store-config]
   (when (= :tiered (:backend store-config))
-    (tiered-populate-on-connect? store-config)
-    (validate-tiered-config! (:frontend-config store-config))
-    (validate-tiered-config! (:backend-config store-config)))
+    (let [tiers (tiered-configs store-config)]
+      (run! tiered-populate-on-connect? tiers)
+      (when (some #(false? (get % :populate-on-connect? true)) tiers)
+        #?(:clj (check-opt-out-tiers! tiers)))))
   nil)
 
 (defmethod ready-store :tiered [{:keys [opts frontend-config backend-config] :as store-config}

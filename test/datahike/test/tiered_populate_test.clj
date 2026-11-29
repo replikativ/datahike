@@ -175,3 +175,23 @@
                   nil
                   (catch Exception e (:type (ex-data e))))))
       (is (nil? (ds/validate-tiered-config! {:backend :memory}))))))
+
+(deftest an-opt-out-needs-every-tier-of-the-tree
+  (let [mem (fn [] {:backend :memory :id (random-uuid)})
+        tier (fn [m] (merge {:backend :tiered :id (random-uuid)
+                             :frontend-config (mem) :backend-config (mem)}
+                            m))
+        refused (fn [cfg] (try (ds/validate-tiered-config! cfg)
+                               nil
+                               (catch Exception e (select-keys (ex-data e)
+                                                               [:type :read-policy :write-policy]))))]
+    (testing "a nested tier that reads :frontend-only"
+      (is (= {:type :store/tiered-populate-required :read-policy :frontend-only}
+             (refused (tier {:populate-on-connect? false
+                             :backend-config (tier {:read-policy :frontend-only})})))))
+    (testing "an enclosing tier that writes around an inner opt-out"
+      (is (= {:type :store/tiered-populate-required :write-policy :write-around}
+             (refused (tier {:write-policy :write-around
+                             :backend-config (tier {:populate-on-connect? false})})))))
+    (testing "write-through and frontend-first everywhere is accepted"
+      (is (nil? (refused (tier {:backend-config (tier {:populate-on-connect? false})})))))))
