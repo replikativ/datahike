@@ -133,3 +133,30 @@
         (try
           (is (= 1000 (count (d/q '[:find ?n :where [_ :name ?n]] @conn))))
           (finally (d/release conn)))))))
+
+(deftest frontend-first-write-policies-refuse-the-opt-out
+  (testing "under :write-behind and :frontend-only the frontend takes a write
+            first, and an update of a key it does not hold starts from nothing:
+            after a cold connect a GC pin registry held only the new pin"
+    (doseq [policy [:write-behind :frontend-only]]
+      (is (= :store/tiered-populate-required
+             (try (ds/tiered-populate-on-connect? {:populate-on-connect? false :write-policy policy}) nil
+                  (catch Exception e (:type (ex-data e)))))
+          (str policy))))
+  (testing "policies that keep the backend authoritative are allowed"
+    (doseq [policy [nil :write-through :write-around]]
+      (is (false? (ds/tiered-populate-on-connect?
+                   (cond-> {:populate-on-connect? false} policy (assoc :write-policy policy))))
+          (str policy)))))
+
+(deftest nested-tiers-are-checked
+  (testing "the connector checks every tier before opening or reusing anything"
+    (let [bad-inner {:backend :tiered :id (random-uuid) :populate-on-connect? "no"
+                     :frontend-config {:backend :memory :id (random-uuid)}
+                     :backend-config {:backend :memory :id (random-uuid)}}]
+      (is (= :store/invalid-populate-on-connect
+             (try (ds/validate-tiered-config! {:backend :tiered :frontend-config bad-inner
+                                               :backend-config {:backend :memory}})
+                  nil
+                  (catch Exception e (:type (ex-data e))))))
+      (is (nil? (ds/validate-tiered-config! {:backend :memory}))))))

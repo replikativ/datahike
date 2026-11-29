@@ -115,13 +115,39 @@
                                     "ClojureScript: the synchronous engine cannot read through to "
                                     "an asynchronous backend. Remove :populate-on-connect? false.")
                                {:type :store/tiered-populate-required}))
-         :clj (when (= :frontend-only (:read-policy store-config))
-                (throw (ex-info (str ":populate-on-connect? false needs :read-policy :frontend-first: "
-                                     "under :frontend-only a key the frontend does not hold reads "
-                                     "as absent.")
-                                {:type :store/tiered-populate-required
-                                 :read-policy (:read-policy store-config)})))))
+         :clj (do
+                (when (= :frontend-only (:read-policy store-config))
+                  (throw (ex-info (str ":populate-on-connect? false needs :read-policy :frontend-first: "
+                                       "under :frontend-only a key the frontend does not hold reads "
+                                       "as absent.")
+                                  {:type :store/tiered-populate-required
+                                   :read-policy (:read-policy store-config)})))
+                ;; Under :write-behind and :frontend-only the frontend takes a
+                ;; write first, and an update of a key it does not hold starts
+                ;; from nothing: after a cold connect, adding a GC pin built a
+                ;; registry holding only the new pin, and GC trusted it. Only
+                ;; policies that keep the backend authoritative are allowed.
+                (when-not (#{:write-through :write-around}
+                           (get store-config :write-policy :write-through))
+                  (throw (ex-info (str ":populate-on-connect? false needs :write-policy :write-through "
+                                       "or :write-around: under " (pr-str (:write-policy store-config))
+                                       " the frontend takes a write first, and an update of a key it "
+                                       "does not hold starts from nothing.")
+                                  {:type :store/tiered-populate-required
+                                   :write-policy (:write-policy store-config)}))))))
     v))
+
+(defn validate-tiered-config!
+  "Check `:populate-on-connect?` on a tiered store config and on every tiered
+   store nested in it, before anything is opened or reused: `ready-store`
+   checks each tier as it opens it, but a connection that is reused opens
+   nothing."
+  [store-config]
+  (when (= :tiered (:backend store-config))
+    (tiered-populate-on-connect? store-config)
+    (validate-tiered-config! (:frontend-config store-config))
+    (validate-tiered-config! (:backend-config store-config)))
+  nil)
 
 (defmethod ready-store :tiered [{:keys [opts frontend-config backend-config] :as store-config}
                                 store]

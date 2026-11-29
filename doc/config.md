@@ -173,19 +173,21 @@ backend and caches the value.
 ```
 
 This makes connecting cheap; it does **not** bound the frontend. No konserve
-frontend evicts on its own, every value read stays cached, and a full GC mark
-reads every live index node, so after a collection the frontend holds the live
-indexes again (blobs behind `:db.type/store-ref` values are marked by key and
-stay cold). Use it to avoid the connect-time copy, and size the frontend as
+frontend evicts on its own, and every value read stays cached. A GC mark warms
+what it reads: the index's internal nodes; it records leaf addresses and blobs
+behind `:db.type/store-ref` values by key without fetching them, so those stay
+cold until queried. Use it to avoid the connect-time copy, and size the frontend as
 you would without it. A frontend that bounds itself (a Redis with an eviction
 policy, say) is safe under `:frontend-first` as long as the backend holds every
 write (`:write-through`, the default): an evicted key is read through again.
-Under `:write-behind` a key evicted before it reached the backend is lost.
 
 The option must be `true` or `false`. It is refused on ClojureScript, because
 the synchronous engine cannot read through to an asynchronous backend there;
 with `:read-policy :frontend-only`, under which a key the frontend lacks reads
-as absent; and on a kabel-synced tiered store, whose sync handshake depends on
+as absent; with a `:write-policy` other than `:write-through` or
+`:write-around`, under which the frontend takes a write first and an update of
+a key it does not hold would start from nothing; and on a kabel-synced tiered
+store, whose sync handshake depends on
 the connect-time walk. When another writer moves the branch head on a legacy
 (non-persistent-set) index, the full frontend refresh is skipped as well, and
 the new nodes read through.

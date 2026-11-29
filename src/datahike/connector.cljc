@@ -535,8 +535,7 @@
                      ;; connect that would have been refused must not succeed
                      ;; because a connection is already open, and a refused
                      ;; one must not leave a store open behind it.
-                     _ (when (= :tiered (:backend store-config))
-                         (ds/tiered-populate-on-connect? store-config))
+                     _ (ds/validate-tiered-config! store-config)
                      store-id (ds/store-identity store-config)
                      conn-id [store-id (:branch config)]
                      lease* (volatile! nil)]
