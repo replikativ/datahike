@@ -717,7 +717,7 @@
    ## What a sink gets, and what it does NOT get
 
    It gets the same `[e a v t op]` records `export-db` writes, in the same
-   `(t, txInstant-first, e, a, op)` order, transformed by the same `:xform`.
+   `(t, kind, e, a, op)` order, transformed by the same `:xform`.
 
    It does NOT get what makes a dump a dump: no manifest, no per-chunk SHA-256,
    no semantic digest, nothing `verify` can later read back. Those are properties

@@ -199,12 +199,19 @@ consistent even under concurrent writes.
 
 A sorted dump holds the records in transaction order. Inside a transaction it
 writes the transaction's instant first, then the data retractions, then the
-schema datoms, then the data assertions, so the import replays each record
-under the schema it was written with. A transaction that installs or widens an
-attribute and writes to it restores correctly. So does a unique value moved
-from one entity to another in one transaction. Sorted dumps written by
-earlier versions order a transaction's records by entity id instead. They
-replay as before, and such a transaction can fail to import from them.
+schema datoms, then the data assertions. A retraction is replayed under the
+schema from before the transaction and an assertion under the schema after it.
+A transaction that installs or widens an attribute and writes to it restores
+correctly, and so does a unique value moved from one entity to another in one
+transaction. A dump does not record the order a transaction's operations were
+written in. A transaction that asserts a value and turns `:db/index` or
+`:db/noHistory` on or off at once restores as if the setting changed first.
+
+Sorted dumps written by earlier versions order a transaction's records by
+entity id instead. They replay as before, so a transaction of the kind above
+can fail to import from them. One case that imported from them before no
+longer does: under `:attribute-refs? true`, a retraction of an attribute
+renamed in the same transaction. Export such a database again.
 
 ### Transforming on the way out: `export-transformed`
 

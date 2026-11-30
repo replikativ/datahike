@@ -18,7 +18,11 @@ When something is added, it's typically marked *Experimental*. When the API cont
   `:db/index` off also lost that retraction from the historical index. The
   import sorts unsorted history dumps into the same order, including ones
   written by earlier versions. Sorted dumps written by earlier versions keep
-  their order and restore as before. (0.8, [#TODO])
+  their order. Under `:attribute-refs? true`, a retraction of an attribute renamed
+  in the same transaction no longer imports from such a dump; export it again.
+  A dump does not record the order a transaction's operations were written in,
+  so a transaction that writes a value and turns `:db/index` or `:db/noHistory`
+  on or off at once restores as if the setting changed first. (0.8, [#TODO])
 - **The bundled pg-datahike is 0.1.464.** It brings the transactional work since
   0.1.428: faster READ COMMITTED command views and prepared point reads,
   command snapshots with locking reads rechecked on peer commits, failed
