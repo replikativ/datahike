@@ -2769,10 +2769,14 @@
      :cljs (.add counter t))
   nil)
 
-(defn- tx-seen? [counter x]
-  #?(:clj (let [i (- (long x) (long c/tx0))]
-            (and (<= 0 i Integer/MAX_VALUE) (.get ^java.util.BitSet counter (int i))))
-     :cljs (.has counter x)))
+(defn- tx-seen?
+  "Has the fold marked `x` as a transaction? Any value: a tuple's ref slot can
+   hold any integer, so the range is checked before anything is subtracted."
+  [counter x]
+  (and (integer? x)
+       #?(:clj (and (<= (long c/tx0) x (+ (long c/tx0) Integer/MAX_VALUE))
+                    (.get ^java.util.BitSet counter (int (- (long x) (long c/tx0)))))
+          :cljs (.has counter x))))
 
 (defn- tx-cardinality [counter]
   #?(:clj (.cardinality ^java.util.BitSet counter)
@@ -3023,7 +3027,7 @@
                                ;; its id, as the transaction does; the caller's
                                ;; mapping is for entities
                                caller-mapping {:eids caller-mapping
-                                               :tids (fn [x] (when (and (int? x) (tx-seen? txs x)) x))}
+                                               :tids (fn [x] (when (tx-seen? txs x) x))}
                                (= :allocate (:eids opts))
                                (<?- (ids/build-mapping
                                      {:schema source-schema
@@ -3058,7 +3062,7 @@
                                      ;; seen before its records are mapped, so a ref
                                      ;; to its own transaction is recognised
                                      (let [t0 (nth record 3)]
-                                       (when (and caller-mapping (int? t0) (>= (long t0) (long c/tx0)))
+                                       (when (and caller-mapping (integer? t0) (>= t0 (long c/tx0)))
                                          (tx-seen! txs t0)))
                                      (let [r (if mapping
                                                (ids/apply-mapping mapping source-schema record)

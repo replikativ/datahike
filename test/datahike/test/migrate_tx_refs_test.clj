@@ -22,8 +22,13 @@
     (d/release conn)
     (d/delete-database cfg)))
 
-(defn- dump-dir []
-  (str (Files/createTempDirectory "dh-tx-refs" (make-array FileAttribute 0)) "/dump"))
+(defn- temp-dir []
+  (.toFile (Files/createTempDirectory "dh-tx-refs" (make-array FileAttribute 0))))
+
+(defn- delete-tree [^java.io.File f]
+  (when (.isDirectory f)
+    (run! delete-tree (.listFiles f)))
+  (.delete f))
 
 (defn- populate!
   "Returns the keys whose ref names a transaction that only appears later."
@@ -83,7 +88,8 @@
         (doseq [history? [true false]
                 [label opts later?] imports]
           (testing (str label (if history? ", history" ", current-only"))
-            (let [dir (dump-dir)
+            (let [tmp (temp-dir)
+                  dir (str tmp "/dump")
                   dst (fresh)]
               (try
                 (m/export-db @src dir {:history? history?})
@@ -93,5 +99,5 @@
                       drop-later #(if later? % (apply dissoc % later-keys))]
                   (is (true? (:verified? report)))
                   (is (= (drop-later expected) (drop-later (tx-refs @dst)))))
-                (finally (teardown dst)))))))
+                (finally (teardown dst) (delete-tree tmp)))))))
       (finally (teardown src)))))
