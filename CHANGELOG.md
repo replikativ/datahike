@@ -6,6 +6,14 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **The bundled pg-datahike is 0.1.464.** It brings the transactional work since
+  0.1.428: faster READ COMMITTED command views and prepared point reads,
+  command snapshots with locking reads rechecked on peer commits, failed
+  transactions releasing their locks, and stale repeatable-read writes
+  rejected. Upserts lock their physical targets and avoid repeated key-range
+  scans. Migration and ORM compatibility improved as well: identity and
+  sequence options, domain defaults, partial and expression indexes, and
+  foreign-key semantics. (0.8, [#1210])
 - **An import's verification counts a same-transaction pair, and a failed index build publishes nothing ([#1209]).**
   A history source holding a value asserted and retracted in one transaction
   (a record source, or a dump written before #1188 netted such pairs) was
@@ -1268,6 +1276,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 - generalize interface to indices
 - integration factui/reactive?
 
+[#1210]: https://github.com/replikativ/datahike/pull/1210
 [#1208]: https://github.com/replikativ/datahike/pull/1208
 [#1207]: https://github.com/replikativ/datahike/pull/1207
 [#1131]: https://github.com/replikativ/datahike/pull/1131
