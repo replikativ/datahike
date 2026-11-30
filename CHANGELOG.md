@@ -22,6 +22,19 @@ When something is added, it's typically marked *Experimental*. When the API cont
   import can still leave the batches it committed: delete the target and import
   again. Not covered: a dump written before #1188 cannot say how a pair ended
   and is restored as if it ended present; re-export it. (0.8, [#1209])
+- **A connection does not rebuild a head another process moved on every
+  deref.** Under the default shared writer ownership, each deref re-reads the
+  branch head; once another process had committed, every deref rebuilt the
+  database from that head again (and so started with an empty query cache)
+  until this connection committed itself. The rebuilt database is now
+  remembered and returned while the head stays where it is. (0.8, [#1208])
+- **A lookup ref written as a list resolves on the base query engine too.**
+  `(d/q '[:find ?a :in $ ?e :where [?e :age ?a]] db (list :name "Ivan"))`
+  returned nothing (logging "Invalid entid") when the planner was off, while
+  the planner, `entity`, `pull` and transactions accepted the list, as Datomic
+  does. Because the query cache treats equal list and vector inputs as the
+  same input, the empty answer was then also returned for the vector form.
+  (0.8, [#1207])
 - **The query result cache no longer serves one database value's answer for
   another.** It was keyed on the additive datom hash and counters, which omit
   the tx and collide, so two `db-with` snapshots, two heads of a branch, a
@@ -1255,6 +1268,8 @@ Thanks to all the contributors and the community for helping on this release. Sp
 - generalize interface to indices
 - integration factui/reactive?
 
+[#1208]: https://github.com/replikativ/datahike/pull/1208
+[#1207]: https://github.com/replikativ/datahike/pull/1207
 [#1131]: https://github.com/replikativ/datahike/pull/1131
 [#1206]: https://github.com/replikativ/datahike/pull/1206
 [#1204]: https://github.com/replikativ/datahike/pull/1204
