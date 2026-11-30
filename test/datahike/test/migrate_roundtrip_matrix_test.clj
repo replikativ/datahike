@@ -597,7 +597,7 @@
                       ["the same on replay; an unsorted current-only dump writes the transactions first"
                        {:aref? false :path :stream :eids #{:allocate :fn :lookup}}]
                       [":offset is not the identity under attribute refs"
-                       {:aref? true :path :stream :eids #{:allocate :offset :fn}}]]
+                       {:aref? true :path :stream :eids #{:allocate :offset :fn :lookup}}]]
         history? [true false]]
     {:id "D1" :outcome :fails :note note
      :parts (if history? history-parts current-parts)
@@ -606,11 +606,7 @@
 
 (def known-failures
   (concat
-   [{:id "D3" :outcome :throws :error ClassCastException :message "clojure.lang.IPersistentCollection"
-     :note "a lookup-only ILookup mapping is merged into the system-id map"
-     :match {:aref? true :path :stream :eids :lookup}}
-
-   ;; refs to transactions: `d1-rules`, concatenated below
+   [;; refs to transactions: `d1-rules`, concatenated below
 
    ;; history the source's own history view does not hold
     {:id "F6" :outcome :fails :parts #{:current}
