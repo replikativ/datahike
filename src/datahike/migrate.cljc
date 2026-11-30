@@ -2222,7 +2222,9 @@
                    (and (fn? policy) (seq sys)) (fn [e] (if-some [t (get sys e)] t (policy e)))
                    (fn? policy) policy
                    ;; the seed wins here too, as in the function case above
-                   (and policy (seq sys)) (merge policy sys)
+                   (and (map? policy) (seq sys)) (merge policy sys)
+                   ;; a lookup-only `ILookup` cannot be merged into
+                   (and policy (seq sys)) (fn [e] (if-some [t (get sys e)] t (ids/lookup-id policy e nil)))
                    policy policy
                    (seq sys) sys)
           ;; THE id mapping for this import, owned here and threaded through the

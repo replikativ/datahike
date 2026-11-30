@@ -130,3 +130,32 @@
       (is (= (dec n-entities) (count (:chain r))) "every ref resolves to a named entity")
       (is (<= (:max-state r) (count holes))
           "only the unnamed entities are remembered"))))
+
+(deftest a-lookup-mapping-works-with-attribute-refs
+  (testing "with :attribute-refs? the system entities are put in front of the
+            caller's mapping; a lookup-only ILookup used to be `merge`d into
+            them and failed with a ClassCastException"
+    (let [cfg (fn [] {:store {:backend :memory :id (java.util.UUID/randomUUID)}
+                      :keep-history? true :schema-flexibility :write
+                      :attribute-refs? true})
+          src (let [c (cfg)] (d/create-database c) (d/connect c))
+          dst (let [c (cfg)] (d/create-database c) (d/connect c))
+          dir (str (java.nio.file.Files/createTempDirectory
+                    "dh-lookup-aref" (make-array java.nio.file.attribute.FileAttribute 0)))
+          shift (reify clojure.lang.ILookup
+                  (valAt [this k] (.valAt this k nil))
+                  (valAt [_ k nf] (if (number? k) (+ (long k) 5000) nf)))
+          people (fn [db] (set (d/q '[:find ?n ?f :where [?e :name ?n] [?e :friend ?x] [?x :name ?f]] db)))]
+      (try
+        (d/transact src [{:db/ident :name :db/valueType :db.type/string
+                          :db/cardinality :db.cardinality/one :db/unique :db.unique/identity}
+                         {:db/ident :friend :db/valueType :db.type/ref
+                          :db/cardinality :db.cardinality/one}])
+        (d/transact src [{:name "a"} {:name "b"}])
+        (d/transact src [{:name "a" :friend [:name "b"]} {:name "b" :friend [:name "a"]}])
+        (m/export-db @src (str dir "/dump") {:history? true})
+        (is (true? (:verified? (m/import-db dst (str dir "/dump") {:eids shift}))))
+        (is (= #{["a" "b"] ["b" "a"]} (people @dst)))
+        (is (every? #(> (long %) 5000) (map first (d/q '[:find ?e :where [?e :name]] @dst)))
+            "the user entities took the mapped ids")
+        (finally (teardown src) (teardown dst))))))
