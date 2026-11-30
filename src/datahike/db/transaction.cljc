@@ -625,30 +625,6 @@
     (dd/datom (.-e datom) (.-a datom) (secondary-only-hash (.-v datom)) (.-tx datom) (datom-added datom))
     datom))
 
-(defn- drop-past-value
-  "`db` without any temporal record of `datom`'s `[e a v]`, assertions and
-   retractions alike. See `drop-history-setting`.
-
-   Read by `[e a]` and matched by value here, not looked up by value: a search
-   pattern validates its value (a vector reads as a lookup ref) and a `false`
-   value bounds a range differently on the hitchhiker tree. AVET too, whatever
-   the attribute's index setting now, as purge does."
-  [db ^Datom datom a-ident op-count]
-  (let [v (.-v datom)
-        same? (fn [^Datom d]
-                (try (zero? (dd/compare-value (.-v d) v))
-                     ;; values a comparator cannot order (hash-equal maps under
-                     ;; `:db.type/any`) are not this value
-                     (catch #?(:clj Exception :cljs :default) _ false)))
-        past (into [] (filter same?) (dbs/search-temporal-indices db [(.-e datom) (.-a datom)]))]
-    (reduce (fn [db ^Datom d]
-              (cond-> db
-                true (update-in [:temporal-eavt] #(di/-remove % d :eavt op-count))
-                (effects/enabled? db) (effects/emit a-ident :temporal :remove d nil)
-                true (update-in [:temporal-aevt] #(di/-remove % d :aevt op-count))
-                true (update-in [:temporal-avet] #(di/-remove % d :avet op-count))))
-            db past)))
-
 (defn- with-datom
   "`removing`, for a retraction, is the current datom it removes when the
    caller has already looked it up (see `transact-report`).
@@ -2293,26 +2269,57 @@
                 db-after (schema-attr-current-datoms db-after ident)))
       db-after)))
 
+(defn- drop-open-assertion
+  "`db` without the temporal assertion of current datom `d`: the record a
+   cardinality-one write put there, with `d`'s transaction. Earlier, closed
+   periods of the same value stay.
+
+   Read by `[e a]` and matched by value here, not looked up by value: a search
+   pattern validates its value (a vector reads as a lookup ref) and a `false`
+   value bounds a range differently on the hitchhiker tree. AVET too, whatever
+   the attribute's index setting now, as purge does."
+  [db ^Datom d a-ident]
+  (let [v (.-v d)
+        t (datom-tx d)
+        open? (fn [^Datom r]
+                (and (datom-added r) (== t (datom-tx r))
+                     (try (zero? (dd/compare-value (.-v r) v))
+                          ;; values a comparator cannot order (hash-equal maps
+                          ;; under `:db.type/any`) are not this value
+                          (catch #?(:clj Exception :cljs :default) _ false))))
+        op-count (:op-count db)]
+    (reduce (fn [db ^Datom r]
+              (cond-> db
+                true (update-in [:temporal-eavt] #(di/-remove % r :eavt op-count))
+                (effects/enabled? db) (effects/emit a-ident :temporal :remove r nil)
+                true (update-in [:temporal-aevt] #(di/-remove % r :aevt op-count))
+                true (update-in [:temporal-avet] #(di/-remove % r :avet op-count))))
+            db (into [] (filter open?) (dbs/search-temporal-indices db [(.-e d) (.-a d)])))))
+
 (defn- drop-history-setting
-  "After a `:db/noHistory` datom on attribute entity `e`: when the attribute
-   became `:db/noHistory`, remove its current values' records from the
-   temporal indexes. `db-before` is the database before that datom.
+  "After a `:db/noHistory` datom on attribute entity `e`: when a
+   cardinality-one attribute became `:db/noHistory`, remove its current values'
+   assertions from the temporal indexes. `db-before` is the database before
+   that datom.
 
    `:db/noHistory` keeps no past values, and a write under it puts nothing in
-   the temporal indexes. A value written while the attribute still kept history
-   does have records there (a cardinality-one write puts its assertion there at
-   once), and an overwrite or retraction under `:db/noHistory` records no
-   retraction: history held that value asserted and never retracted. The
-   history view reads a `:db/noHistory` attribute's current values from the
-   current index, so they stay visible. Done once here rather than at every
-   later write, which would search the temporal index each time.
+   the temporal indexes. A cardinality-one value written while the attribute
+   still kept history has its assertion there, and an overwrite or retraction
+   under `:db/noHistory` records no retraction: history held that value
+   asserted and never retracted. The history view reads a `:db/noHistory`
+   attribute's current values from the current index, so they stay visible.
+   Done once here rather than at every later write, which would search the
+   temporal index each time. A cardinality-many value's assertion is in the
+   current index until it is retracted, so there is nothing to remove.
 
-   Not on the migration replay: a dump's records are stored as given."
+   The migration replay calls it too: a dump writes the value before the flag,
+   so the replay stores its assertion as a write under kept history does."
   [db-after db-before e]
   (let [ident (let [x (get (dbi/-schema db-after) e)] (when (keyword? x) x))]
     (if (and ident (dbi/-keep-history? db-after)
-             (not (dbu/no-history? db-before ident)) (dbu/no-history? db-after ident))
-      (reduce (fn [db ^Datom d] (drop-past-value db d ident (:op-count db)))
+             (not (dbu/no-history? db-before ident)) (dbu/no-history? db-after ident)
+             (not (dbu/multival? db-after ident)))
+      (reduce (fn [db ^Datom d] (drop-open-assertion db d ident))
               db-after (schema-attr-current-datoms db-after ident))
       db-after)))
 
@@ -3004,7 +3011,8 @@
                      (contains? #{:db/index :db/unique :db/valueType} a-ident)
                      (update :db-after follow-index-setting (:db-after report) (.-e new-datom))
                      (= :db/noHistory a-ident)
-                     (update :db-after follow-history-setting (:db-after report) (.-e new-datom)))
+                     (update :db-after #(-> (follow-history-setting % (:db-after report) (.-e new-datom))
+                                            (drop-history-setting (:db-after report) (.-e new-datom)))))
                    entities
                    (if mapped
                      migration-state
