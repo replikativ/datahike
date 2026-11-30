@@ -367,9 +367,8 @@
         current (for [d (d/datoms db :eavt)
                       :when (and (user-datom? r db d) (data-datom? db d))]
                   ((:datom r) d true))]
-    {:current (set (map #(subvec % 0 3) current))
-     ;; the current data with the transaction that asserted each datom
-     :current-tx (frequencies current)
+    {;; the current data with the transaction that asserted each datom
+     :current (frequencies current)
      :history (set (for [d (d/datoms hdb :eavt) :when (user-datom? r db d)]
                      ((:datom r) d true)))
      :data-history (frequencies (for [d (d/datoms hdb :eavt)
@@ -377,16 +376,16 @@
                                   ((:datom r) d true)))
      :tx-order (:tx-order (entity-keys db))
      ;; the same datoms read through AEVT, which nothing else here reads
-     :aevt-agrees? (and (= (set (map #(subvec % 0 3) current))
-                           (set (for [d (d/datoms db :aevt)
-                                      :when (and (user-datom? r db d) (data-datom? db d))]
-                                  ((:datom r) d false))))
-                        (= (set (for [d (d/datoms hdb :eavt) :when (user-datom? r db d)]
-                                  ((:datom r) d true)))
-                           (set (for [d (d/datoms hdb :aevt) :when (user-datom? r db d)]
-                                  ((:datom r) d true)))))
-     :eids (into {} (for [d (d/datoms db :eavt) :when (= :k (attr-ident db (:a d)))]
+     ;; every datom, transactions and schema included, read through AEVT as
+     ;; through EAVT; nothing else here reads AEVT
+     :aevt-agrees? (let [raw (fn [ds] (set (map (juxt :e :a :v :tx :added) ds)))]
+                     (and (= (raw (d/datoms db :eavt)) (raw (d/datoms db :aevt)))
+                          (= (raw (d/datoms hdb :eavt)) (raw (d/datoms hdb :aevt)))))
+     ;; {key -> eid} of every entity that ever had a key, and of the current ones
+     :eids (into {} (for [d (d/datoms hdb :eavt) :when (= :k (attr-ident db (:a d)))]
                       [(:v d) (:e d)]))
+     :current-eids (into {} (for [d (d/datoms db :eavt) :when (= :k (attr-ident db (:a d)))]
+                              [(:v d) (:e d)]))
      :schema (into {} (for [a attrs] [a (dissoc (get (d/schema db) a) :db/id)]))
      :avet (avet db r attrs false)
      :history-avet (avet hdb r attrs true)}))
@@ -418,12 +417,13 @@
   (let [expected (if history?
                    (select-keys src [:current :history :schema :avet :history-avet])
                    (assoc (select-keys src [:current :schema :avet])
-                          :data-history (:current-tx src)))
+                          :data-history (:current src)))
         actual (select-keys dst (keys expected))
         order (:tx-order src)
+        ids (if history? :eids :current-eids)
         promised-eids (case eids
-                        :preserve (:eids src)
-                        (:fn :lookup) (update-vals (:eids src) #(+ (long %) 5000))
+                        :preserve (ids src)
+                        (:fn :lookup) (update-vals (ids src) #(+ (long %) 5000))
                         nil)]
     (cond-> (into {} (for [[p v] expected :when (not= v (actual p))] [p (diff v (actual p))]))
       (not= order (if (= :build path)
@@ -432,8 +432,8 @@
       (assoc :tx-order {:expected order :actual (:tx-order dst)})
       (not (:aevt-agrees? dst))
       (assoc :aevt :disagrees-with-eavt)
-      (and promised-eids (not= promised-eids (:eids dst)))
-      (assoc :eids {:expected promised-eids :actual (:eids dst)})
+      (and promised-eids (not= promised-eids (ids dst)))
+      (assoc :eids {:expected promised-eids :actual (ids dst)})
       (not (true? (:verified? report)))
       (assoc :verified? (:verified? report)))))
 
@@ -533,8 +533,10 @@
 ;; first matching rule wins. It records HOW the cell fails: the parts of the
 ;; target that differ (`:parts`), or the error and a piece of its message. A fix
 ;; changes that, even where another defect still fails the cell, and the rule
-;; has to change with it. A cell the index build refuses is never a known
-;; failure: the refusal comes before anything a rule could describe.
+;; has to change with it. It records which parts differ, not how many rows: a
+;; fix of part of what one part gets wrong (one of two wrong refs) goes
+;; unnoticed until the part is right. A cell the index build refuses is never
+;; a known failure: the refusal comes before anything a rule could describe.
 
 (def ^:private late-schema
   "The scenarios whose schema is not all installed in their first transaction."
