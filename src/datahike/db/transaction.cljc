@@ -741,8 +741,31 @@
              true (update :op-count inc))
            db))))))
 
-(defn- orphan-key [^Datom datom]
-  [(.-e datom) (.-a datom) (.-v datom) (datom-tx datom)])
+(defn- remember-orphan
+  "`orphans` with the replay's stored retraction `datom` added. Only one
+   transaction's are kept: records come in transaction order, so an earlier
+   transaction's can no longer pair."
+  [orphans ^Datom datom]
+  (let [t (datom-tx datom)
+        orphans (if (= t (:tx orphans)) orphans {:tx t})]
+    (update-in orphans [:vs [(.-e datom) (.-a datom)]] (fnil conj []) (.-v datom))))
+
+(defn- paired-orphan
+  "The stored retraction among `orphans` that assertion `datom` pairs with:
+   same `[e a]` and transaction, a value that compares equal (a byte array is
+   not `=` to an equal one), or nil."
+  [orphans ^Datom datom]
+  (when (= (datom-tx datom) (:tx orphans))
+    (let [v (.-v datom)]
+      (some (fn [v']
+              (when (try (zero? (dd/compare-value v' v))
+                         (catch #?(:clj Exception :cljs :default) _ false))
+                (dd/datom (.-e datom) (.-a datom) v' (datom-tx datom) false)))
+            (get-in orphans [:vs [(.-e datom) (.-a datom)]])))))
+
+(defn- forget-orphan [orphans ^Datom orphan]
+  (update-in orphans [:vs [(.-e orphan) (.-a orphan)]]
+             (fn [vs] (into [] (remove #(identical? % (.-v orphan))) vs))))
 
 (defn- withdraw-orphan
   "Undo what `with-datom` stored for the replay's retraction `datom` that
@@ -1111,12 +1134,13 @@
          removing (when (and (not as-given?) (not upsert?) (not added?))
                     (current-datom db (.-e datom) (.-a datom) (.-v datom)))
          ;; the replay's retraction that nothing current matches is stored in
-         ;; history (see `with-datom`); remembered until its transaction
-         ;; asserts the same value, which withdraws it (`withdraw-orphan`)
+         ;; history (see `with-datom`); remembered while its transaction
+         ;; lasts, across replay batches (`:migration`): an assertion of the
+         ;; same value withdraws it (`withdraw-orphan`)
          given-removing (when (and as-given? (not added?))
                           (current-datom db (.-e datom) (.-a datom) (.-v datom)))
          orphan? (and as-given? (not added?) (nil? given-removing) (dbi/-keep-history? db))
-         paired? (and as-given? added? (contains? (::orphans report) (orphan-key datom)))]
+         paired (when (and as-given? added?) (paired-orphan (::orphans report) datom))]
      (if (and (not as-given?) (not upsert?) (not added?) (nil? removing))
        ;; Retracts a fact the database does not hold: nothing changes, and
        ;; nothing is reported.
@@ -1182,11 +1206,10 @@
                        (and db-attr?
                             (or (= :db/ident a-ident) (ds/secondary-index-attr? a-ident)))
                        (assoc ::as-written true)
-                       paired? (-> (update :db-after withdraw-orphan
-                                           (dd/datom (.-e datom) (.-a datom) (.-v datom) (datom-tx datom) false))
-                                   (update ::orphans disj (orphan-key datom)))
+                       paired (-> (update :db-after withdraw-orphan paired)
+                                  (update ::orphans forget-orphan paired))
                        true (update-in [:db-after] write)
-                       orphan? (update ::orphans (fnil conj #{}) (orphan-key datom))
+                       orphan? (update ::orphans remember-orphan datom)
                        (and db-attr? (#{:db/ident :db/index :db/unique :db/valueType} a-ident))
                        (sync-new-attribute-index db (.-e datom))
                        (and db-attr? (= :db/noHistory a-ident))
@@ -2889,6 +2912,7 @@
   (loop [report (-> initial-report
                     ;; recorded data is stored as given, never netted
                     (assoc ::as-given true)
+                    (assoc ::orphans (:orphans (:migration initial-report)))
                     (update :datahike/tx-ops #(or % #{}))
                     (update :db-after (comp db/db-transient db/without-snapshot)))
          es initial-es
@@ -2908,8 +2932,10 @@
       ;; `max-tx`-identical to its source, which is what the index-build path
       ;; already produced.
       (-> report
-          (dissoc ::as-given)
-          (assoc :migration migration-state)
+          (dissoc ::as-given ::orphans)
+          (assoc :migration (if-some [orphans (::orphans report)]
+                              (assoc migration-state :orphans orphans)
+                              migration-state))
           (update :db-after db/db-persistent!)
           (update :db-after finalize-secondary-indices)
           (update :db-after #(tracking/schema-transition (:db-before initial-report) %)))
