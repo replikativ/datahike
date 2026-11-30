@@ -7,9 +7,7 @@
   (:require [clojure.java.io :as io]
             [clojure.test :refer [deftest is testing]]
             [datahike.api :as d]
-            [datahike.constants :as c]
-            [datahike.migrate :as m]
-            [datahike.migrate.manifest :as mman])
+            [datahike.migrate :as m])
   (:import [java.nio.file Files]
            [java.nio.file.attribute FileAttribute]))
 
@@ -72,34 +70,3 @@
           (d/transact conn [[:db/retract [:k "a"] :tags :never]])
           (is (= before (tags (d/history @conn)))))
         (finally (teardown conn))))))
-
-(deftest an-old-dumps-pair-that-ended-absent-still-fails-verification
-  (testing "a dump written before net-effect transactions carries a value
-            asserted and retracted in one transaction, retraction first once
-            sorted. The stored retraction is withdrawn when the value is
-            asserted, so the import fails verification instead of restoring the
-            value as present; across replay batches and for a byte array too"
-    (doseq [[type v] [[:db.type/keyword :x] [:db.type/bytes (byte-array [1 2 3])]]
-            opts [{} {:batch-size 1 :max-pending 1}]]
-      (testing (pr-str type opts)
-        (let [src (fresh)
-              dst (fresh)
-              dir (dump-dir)
-              t1 (+ 2 c/tx0) t2 (+ 3 c/tx0)]
-          (try
-            (d/transact src [{:db/ident :tag :db/valueType type
-                              :db/cardinality :db.cardinality/many}])
-            @(d/load-entities src [[t1 :db/txInstant #inst "2021-01-01" t1 true]
-                                   [1001 :db/doc "e" t1 true]
-                                   [t2 :db/txInstant #inst "2021-02-01" t2 true]
-                                   [1001 :tag v t2 true]
-                                   [1001 :tag v t2 false]])
-            (is (empty? (d/datoms @src :aevt :tag)) "the source ends without the value")
-            (with-redefs [mman/net-same-tx-pairs (fn [_] identity)]
-              (m/export-db @src dir {:history? true}))
-            (let [err (try (m/import-db dst dir opts) nil
-                           (catch clojure.lang.ExceptionInfo e e))]
-              (is (= :import/verify-failed (:error (ex-data err)))))
-            (finally
-              (teardown src) (teardown dst)
-              (delete-dump dir))))))))

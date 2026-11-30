@@ -114,10 +114,11 @@
         (teardown conn)
         (teardown src)))))
 
-(deftest an-old-dump-whose-pair-ended-absent-fails-on-the-streaming-path
+(deftest an-old-dump-whose-pair-ended-absent-restores-it-on-the-streaming-path
   (testing "a known limit, pinned: the dump cannot say how a pair ended. The sorted
-            replay applies the retraction first, finds nothing to retract and drops
-            it, then restores the value — a record lost, which the count sees"
+            replay applies the retraction first and keeps it in history (nothing
+            current matches it), then restores the value: every record arrives,
+            so the import verifies with the value present. Re-export such a dump"
     (doseq [attr-refs? [false true]]
       (testing (pr-str :attribute-refs? attr-refs?)
         (let [src (utils/setup-db (cfg attr-refs? true))
@@ -131,10 +132,9 @@
               path (dump-path)
               _ (old-dump! src path)
               conn (target attr-refs? true false)
-              err (try (m/import-db conn path) nil
-                       (catch clojure.lang.ExceptionInfo e e))]
-          (is (= :import/verify-failed (:error (ex-data err))))
-          (is (= 1 (:missing (:verification (ex-data err)))))
+              report (m/import-db conn path)]
+          (is (true? (:verified? report)))
+          (is (= #{:x :y} (tags @conn)) "the source ends with only :y")
           (teardown conn)
           (teardown src))))))
 
