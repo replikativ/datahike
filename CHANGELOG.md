@@ -6,6 +6,12 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **An import with a lookup-only `:eids` mapping works on an attribute-refs
+  target.** With `:attribute-refs? true`, the import puts the target's system
+  entities in front of the caller's mapping. A mapping that implements only
+  `ILookup` (not a map, not a function) was merged into them and failed with a
+  `ClassCastException`. It is now consulted after them, as a function is.
+  (0.8, [#TODO])
 - **An unsorted current-only dump restores its transactions in order.** An
   export with `{:history? false :sort? false}` wrote the current schema first,
   so an attribute changed in a later transaction reached the import before the
