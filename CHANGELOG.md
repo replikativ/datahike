@@ -13,7 +13,7 @@ When something is added, it's typically marked *Experimental*. When the API cont
   retraction. `:db.history.purge/before` can leave one too. The export wrote it, the import had nothing to retract, and
   failed verification. The export now leaves it out, so a database holding
   such retractions round-trips; the restored history lacks only those
-  retractions. (0.8, [#TODO])
+  retractions. (0.8, [#1220])
 - **A value written under `:db/noHistory` is in history once the flag is off.**
   The history view reads a cardinality-one attribute's values from the history
   index, where each write puts its assertion, and a `:db/noHistory` write puts
@@ -1316,6 +1316,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1214]: https://github.com/replikativ/datahike/pull/1214
 [#1216]: https://github.com/replikativ/datahike/pull/1216
 [#1217]: https://github.com/replikativ/datahike/pull/1217
+[#1220]: https://github.com/replikativ/datahike/pull/1220
 [#1208]: https://github.com/replikativ/datahike/pull/1208
 [#1207]: https://github.com/replikativ/datahike/pull/1207
 [#1131]: https://github.com/replikativ/datahike/pull/1131
