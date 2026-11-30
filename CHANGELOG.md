@@ -22,7 +22,7 @@ When something is added, it's typically marked *Experimental*. When the API cont
   in the same transaction no longer imports from such a dump; export it again.
   A dump does not record the order a transaction's operations were written in,
   so a transaction that writes a value and turns `:db/index` or `:db/noHistory`
-  on or off at once restores as if the setting changed first. (0.8, [#TODO])
+  on or off at once restores as if the setting changed first. (0.8, [#1212])
 - **The bundled pg-datahike is 0.1.464.** It brings the transactional work since
   0.1.428: faster READ COMMITTED command views and prepared point reads,
   command snapshots with locking reads rechecked on peer commits, failed
@@ -1294,6 +1294,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 - integration factui/reactive?
 
 [#1210]: https://github.com/replikativ/datahike/pull/1210
+[#1212]: https://github.com/replikativ/datahike/pull/1212
 [#1208]: https://github.com/replikativ/datahike/pull/1208
 [#1207]: https://github.com/replikativ/datahike/pull/1207
 [#1131]: https://github.com/replikativ/datahike/pull/1131
