@@ -529,11 +529,20 @@
 
 (defn export-records-streaming
   "Lazy seq of encoded records for `db` in a load-safe order WITHOUT sorting (so
-   export needs no scratch space — for hard read-only / diskless targets). Two lazy
-   passes over `:eavt`: first schema/ident and tx-entity (`meta-attr?`) datoms — so
-   schema precedes the data that uses it (#262) and every tx entity (with its
-   `:db/txInstant`) exists before any data datom — then the data datoms. Emits only
-   user-transaction datoms (tx > tx0).
+   export needs no scratch space — for hard read-only / diskless targets). Three
+   lazy reads of `:eavt`, all user-transaction datoms only (tx > tx0):
+
+     1. every transaction's `:db/txInstant`, in transaction order. The replay
+        hands out target transaction ids in the order it first meets a
+        transaction, so meeting them all here, oldest first, keeps the restored
+        transactions in the source's order. These sit at the end of `:eavt`
+        (transaction ids start at tx0) and are read from there.
+     2. the schema/ident and the other tx-entity (`meta-attr?`) datoms, so
+        schema precedes the data that uses it (#262). A schema datom carries
+        the transaction that last changed it, which can be later than data
+        written under it; that is why the schema is not interleaved by
+        transaction here.
+     3. the data datoms.
 
    Load-entities tolerates the remaining EAVT ordering: cross-tx and intra-tx
    forward refs allocate on first sight, and ids remap consistently. The one shape
@@ -544,15 +553,18 @@
   (let [sys-ents (if (attribute-refs? db) (dbi/-system-entities db) #{})
         sidents  (system-idents db)
         user?    (fn [dm] (> (d/datom-tx dm) c/tx0))
+        instant? (fn [dm] (= :db/txInstant (a-ident db (nth dm 1))))
         schema-or-meta? (fn [dm]
                           (let [a (a-ident db (nth dm 1))]
                             (or (ds/schema-attr? a) (ds/meta-attr? a))))
         sec-read (secondary-only-reader db)
         renamed  (not-empty (set (keys (ident-timeline db))))
         make     (fn [dm] (datom->record db sys-ents sidents sec-read renamed dm))
-        datoms   (fn [] (export-datoms db history?))]
+        datoms   (fn [] (export-datoms db history?))
+        tx-datoms (fn [] (api/seek-datoms (if history? (api/history db) db) :eavt (inc (long c/tx0))))]
     (concat
-     (->> (datoms) (filter user?) (filter schema-or-meta?) (map make))
+     (->> (tx-datoms) (filter user?) (filter instant?) (map make))
+     (->> (datoms) (filter user?) (filter schema-or-meta?) (remove instant?) (map make))
      (->> (datoms) (filter user?) (remove schema-or-meta?) (map make)))))
 
 (defn ident-schema
