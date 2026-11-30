@@ -741,6 +741,27 @@
              true (update :op-count inc))
            db))))))
 
+(defn- orphan-key [^Datom datom]
+  [(.-e datom) (.-a datom) (.-v datom) (.-tx datom)])
+
+(defn- withdraw-orphan
+  "Undo what `with-datom` stored for the replay's retraction `datom` that
+   nothing current matched. Its value is asserted next in the same transaction:
+   a pair from a dump written before net-effect transactions, which cannot say
+   whether the value ended present or absent. Storing the retraction would
+   restore it as present and pass verification; without it the import fails
+   verification, as it did before."
+  [db ^Datom datom]
+  (let [{a-ident :ident} (dbu/attr-info db (.-a datom) :error-on-missing)
+        op-count (:op-count db)]
+    (cond-> db
+      true (update-in [:temporal-eavt] #(di/-remove % datom :eavt op-count))
+      (effects/enabled? db) (effects/emit a-ident :temporal :remove datom nil)
+      true (update-in [:temporal-aevt] #(di/-remove % datom :aevt op-count))
+      true (update-in [:temporal-avet] #(di/-remove % datom :avet op-count))
+      true (update :hash - (hash datom))
+      true (update :op-count inc))))
+
 (defn- with-temporal-datom
   "Purge `datom` from history and, when `purge-current?`, the current datom
    with its `[e a v]`."
@@ -1088,7 +1109,14 @@
          ;; A retraction is looked up here, once: it is reported and tracked
          ;; only when it removes something.
          removing (when (and (not as-given?) (not upsert?) (not added?))
-                    (current-datom db (.-e datom) (.-a datom) (.-v datom)))]
+                    (current-datom db (.-e datom) (.-a datom) (.-v datom)))
+         ;; the replay's retraction that nothing current matches is stored in
+         ;; history (see `with-datom`); remembered until its transaction
+         ;; asserts the same value, which withdraws it (`withdraw-orphan`)
+         given-removing (when (and as-given? (not added?))
+                          (current-datom db (.-e datom) (.-a datom) (.-v datom)))
+         orphan? (and as-given? (not added?) (nil? given-removing) (dbi/-keep-history? db))
+         paired? (and as-given? added? (contains? (::orphans report) (orphan-key datom)))]
      (if (and (not as-given?) (not upsert?) (not added?) (nil? removing))
        ;; Retracts a fact the database does not hold: nothing changes, and
        ;; nothing is reported.
@@ -1127,7 +1155,8 @@
              write   (fn [db]
                        (cond
                          upsert?  (with-datom-upsert db datom old tx-meta as-given?)
-                         as-given? (with-datom db datom tx-meta ::not-looked-up true)
+                         as-given? (with-datom db datom tx-meta
+                                     (if added? ::not-looked-up given-removing) true)
                          added?   (with-datom db datom tx-meta)
                          :else    (with-datom db datom tx-meta removing)))
              report' (cond-> report
@@ -1153,7 +1182,11 @@
                        (and db-attr?
                             (or (= :db/ident a-ident) (ds/secondary-index-attr? a-ident)))
                        (assoc ::as-written true)
+                       paired? (-> (update :db-after withdraw-orphan
+                                           (dd/datom (.-e datom) (.-a datom) (.-v datom) (.-tx datom) false))
+                                   (update ::orphans disj (orphan-key datom)))
                        true (update-in [:db-after] write)
+                       orphan? (update ::orphans (fnil conj #{}) (orphan-key datom))
                        (and db-attr? (#{:db/ident :db/index :db/unique :db/valueType} a-ident))
                        (sync-new-attribute-index db (.-e datom))
                        (and db-attr? (= :db/noHistory a-ident))
