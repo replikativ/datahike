@@ -6,6 +6,14 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **A value written under `:db/noHistory` is in history once the flag is off.**
+  The history view reads a cardinality-one attribute's values from the history
+  index, where each write puts its assertion, and a `:db/noHistory` write puts
+  none. When the flag was switched off, a value written while it was on was
+  missing from `d/history` and from a history export, which then restored
+  without it, until an overwrite, which recorded only its retraction. Switching
+  the flag off now copies the attribute's current values into history, with
+  their own transactions. (0.8, [#TODO])
 - **`:db/noHistory` keeps no past value it once kept.** A cardinality-one value
   written while its attribute still kept history has its assertion in the
   history index. When the attribute was then switched to `:db/noHistory true`
