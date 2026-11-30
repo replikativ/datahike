@@ -18,6 +18,14 @@ When something is added, it's typically marked *Experimental*. When the API cont
   switched on and then overwritten before [#1216] now fails verification by
   the stale assertions it carries; `{:verify? false}` imports it with them
   removed. (0.8, [#1219])
+- **A history export leaves out a retraction of a value its history never
+  asserted.** Narrowing an attribute from cardinality many to one leaves its
+  earlier values' assertions out of history, and so did switching
+  `:db/noHistory` off before [#1217]; a later overwrite then records only the
+  retraction. `:db.history.purge/before` can leave one too. The export wrote it, the import had nothing to retract, and
+  failed verification. The export now leaves it out, so a database holding
+  such retractions round-trips; the restored history lacks only those
+  retractions. (0.8, [#1220])
 - **A dump restores a transaction that changes the schema and writes data under
   it.** An export now writes a transaction's records in the order their net
   effect needs: data retractions, then schema, then data assertions. Before,
@@ -1368,6 +1376,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1216]: https://github.com/replikativ/datahike/pull/1216
 [#1217]: https://github.com/replikativ/datahike/pull/1217
 [#1219]: https://github.com/replikativ/datahike/pull/1219
+[#1220]: https://github.com/replikativ/datahike/pull/1220
 [#1221]: https://github.com/replikativ/datahike/pull/1221
 [#1208]: https://github.com/replikativ/datahike/pull/1208
 [#1207]: https://github.com/replikativ/datahike/pull/1207
