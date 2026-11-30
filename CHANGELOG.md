@@ -6,6 +6,14 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **The index build keeps a ref to a transaction on that transaction.** With
+  `:build-indexes? true`, a ref naming a transaction (such as `:db/current-tx`
+  stored in a ref attribute or a ref element of a tuple) was sent through an
+  `:eids` function or lookup mapping and moved onto an entity id. Under
+  `:allocate`, a ref to a transaction later in the dump got an entity id of its
+  own. Both now name the transaction. Still open: on the streaming import and
+  under a caller's mapping, a ref to a transaction that only appears later in
+  the dump gets an entity id. (0.8, [#1213])
 - **An import with a lookup-only `:eids` mapping works on an attribute-refs
   target.** With `:attribute-refs? true`, the import puts the target's system
   entities in front of the caller's mapping. A mapping that implements only
@@ -1324,6 +1332,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 - integration factui/reactive?
 
 [#1210]: https://github.com/replikativ/datahike/pull/1210
+[#1213]: https://github.com/replikativ/datahike/pull/1213
 [#1214]: https://github.com/replikativ/datahike/pull/1214
 [#1215]: https://github.com/replikativ/datahike/pull/1215
 [#1216]: https://github.com/replikativ/datahike/pull/1216
