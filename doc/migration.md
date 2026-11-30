@@ -273,10 +273,16 @@ mount if needed). For a container with **no writable filesystem at all**, pass
 (m/export-db @conn {:store my-store :prefix "backup"} {:history? true :sort? false})
 ```
 
-It streams schema/tx-entity datoms then data in `:eavt` order straight to the
-target — no temp files, bounded memory. The dump holds the same records as a
-sorted one, not in transaction order, and its manifest says so
-(`:sorted? false`).
+It streams each transaction's own `:db/txInstant` in transaction-id order, then
+the schema and the other transaction-entity datoms, then the data, each in
+`:eavt` order, straight to the target — no temp files, bounded memory. The dump
+holds the same records as a sorted one, not in transaction order, and its
+manifest says so (`:sorted? false`). Meeting the transactions first is what
+keeps a current-only restore's transactions in the source's order. That covers
+transactions whose instant the source keeps (`:keep-history? false` keeps
+none). A current-only dump written by an earlier version restores them in dump
+order, which leaves `as-of` and `since` on the restore wrong although its data
+is right. An export `:xform` sees the records in this order.
 
 The sort an unsorted **history** dump skipped happens on import instead:
 `import-db` puts the records into transaction order before replaying them.
