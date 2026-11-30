@@ -78,3 +78,35 @@
           (finally
             (teardown src) (teardown dst)
             (delete-dump dir)))))))
+
+(deftest a-retraction-read-back-from-a-store-stays-with-its-assertion
+  (testing "a tuple holding bytes, read back from a file store, is not `=` to
+            itself: the export groups a value's records as the index orders
+            them, so the overwritten value's retraction is kept"
+    (let [dir (str (Files/createTempDirectory "dh-orphan-store" (make-array FileAttribute 0)))
+          cfg {:store {:backend :file :path (str dir "/db") :id (random-uuid)}
+               :keep-history? true :schema-flexibility :write}
+          dump (dump-dir)
+          dst (fresh)
+          b (fn [& xs] (byte-array (map byte xs)))
+          vals (fn [db] (set (map (fn [[t op]] [(vec (first t)) (second t) op])
+                                  (d/q '[:find ?t ?op :where [_ :bt ?t _ ?op]] db))))]
+      (d/create-database cfg)
+      (try
+        (let [src (d/connect cfg)]
+          (d/transact src [{:db/ident :bt :db/valueType :db.type/tuple
+                            :db/tupleTypes [:db.type/bytes :db.type/long]
+                            :db/cardinality :db.cardinality/one}])
+          (d/transact src [{:db/id 1000 :bt [(b 1) 1]}])
+          (d/transact src [{:db/id 1000 :bt [(b 2) 2]}])
+          (d/release src))
+        (let [src (d/connect cfg)]
+          (try
+            (m/export-db @src dump {:history? true})
+            (is (true? (:verified? (m/import-db dst dump {:eids :preserve}))))
+            (is (= (vals (d/history @src)) (vals (d/history @dst))))
+            (finally (d/release src))))
+        (finally
+          (teardown dst)
+          (d/delete-database cfg)
+          (delete-dump dump))))))

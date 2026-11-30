@@ -446,6 +446,17 @@
             (recur (rest events) (boolean (d/datom-added (last event))) (into out event))))
         out))))
 
+(defn- same-eav?
+  "Whether datoms `p` and `dm` are records of one `[e a v]`, as the index
+   orders them."
+  [^datahike.datom.Datom p ^datahike.datom.Datom dm]
+  (and (== (.-e p) (.-e dm))
+       (= (.-a p) (.-a dm))
+       (try (zero? (d/compare-value (.-v p) (.-v dm)))
+            ;; values a comparator cannot order (hash-equal maps under
+            ;; `:db.type/any`) are not the same value
+            (catch #?(:clj Exception :cljs :default) _ false))))
+
 (defn net-same-tx-pairs
   "A transducer over a history in `:eavt` order: every value that one
    transaction both asserted and retracted is reduced to what that transaction
@@ -467,12 +478,16 @@
    A retraction of a value that is absent at that point is left out too. A
    history can hold one without the assertion before it: an attribute narrowed
    from cardinality many to one keeps its earlier values' assertions only in
-   the current index, and a value written under `:db/noHistory` before #1217
-   had none. An import cannot store a retraction of nothing, so the dump would
-   declare a record its restore never holds.
+   the current index, a value written under `:db/noHistory` before #1217 had
+   none, and `:db.history.purge/before` removes an assertion older than its
+   cutoff while keeping a later retraction. An import cannot store a
+   retraction of nothing, so the dump would declare a record its restore
+   never holds.
 
    ONE pass, holding the records of one `[e a v]` at a time: they are adjacent
-   in `:eavt`, and `=` on datoms compares exactly `[e a v]`. A value without a
+   in `:eavt`. They are told apart as the index does (`same-eav?`), not with
+   `=`: a `##NaN`, or a tuple holding bytes, read back from a store is not `=`
+   to itself, and its retraction would start a group of its own. A value without a
    pair or absent retraction is passed on as it came, so a history without any
    costs one comparison per datom, and one with a few pays for those few."
   [db]
@@ -503,7 +518,7 @@
              (do (when-not (d/datom-added dm) (vreset! odd? true))
                  #?(:clj (.add ^java.util.ArrayList run dm) :cljs (.push run dm)) acc)
              (let [p (at (dec n))]
-               (if (= p dm)
+               (if (same-eav? p dm)
                  (do (when (if (== (d/datom-tx p) (d/datom-tx dm))
                              ;; a same-transaction pair
                              (not= (d/datom-added p) (d/datom-added dm))
