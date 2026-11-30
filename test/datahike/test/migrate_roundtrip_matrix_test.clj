@@ -175,20 +175,33 @@
     (d/transact conn [{:k "c" :pal b :coords [4 5 6] :hetero [a "y"]}])
     (d/transact conn [{:k "d" :label "D" :pal a}])))
 
-(defn- tx-refs [conn]
-  (d/transact conn [k-attr (attr :at :db.type/ref :one) (attr :note :db.type/string :one)
-                    (attr :at-pair :db.type/tuple :one :db/tupleTypes [:db.type/ref :db.type/long])])
+(defn- tx-refs
+  "Refs to transaction entities as scalar values."
+  [conn]
+  (d/transact conn [k-attr (attr :at :db.type/ref :one) (attr :note :db.type/string :one)])
   (let [t1 (:max-tx (:db-after (d/transact conn [{:k "a"}])))]
     ;; a ref to the transaction that writes it, and one to an earlier one
     (d/transact conn [{:k "b" :at :db/current-tx}])
-    (d/transact conn [{:k "c" :at t1 :at-pair [t1 1]}])
+    (d/transact conn [{:k "c" :at t1}])
     ;; a ref to a transaction that only appears later
     (let [later (+ 2 (long (:max-tx @conn)))]
-      (d/transact conn [{:k "d" :at later :at-pair [later 2]}])
+      (d/transact conn [{:k "d" :at later}])
       (d/transact conn [{:k "e"}])
       (is (= later (:max-tx @conn)) "precondition: the referenced transaction exists"))
     ;; transaction metadata pointing at an entity
     (d/transact conn {:tx-data [{:k "f"}] :tx-meta {:note "meta" :at [:k "a"]}})))
+
+(defn- tx-ref-tuples
+  "Refs to transaction entities as tuple elements, kept apart from `tx-refs`
+   so that a fix of one shows."
+  [conn]
+  (d/transact conn [k-attr (attr :at-pair :db.type/tuple :one :db/tupleTypes [:db.type/ref :db.type/long])])
+  (let [t1 (:max-tx (:db-after (d/transact conn [{:k "a"}])))]
+    (d/transact conn [{:k "c" :at-pair [t1 1]}])
+    (let [later (+ 2 (long (:max-tx @conn)))]
+      (d/transact conn [{:k "d" :at-pair [later 2]}])
+      (d/transact conn [{:k "e"}])
+      (is (= later (:max-tx @conn)) "precondition: the referenced transaction exists"))))
 
 (defn- unique-handoff [conn]
   (d/transact conn [k-attr (attr :email :db.type/string :one :db/unique :db.unique/value)])
@@ -240,6 +253,7 @@
    :rename-tuple-component [rename-tuple-component #{true}]
    :tuples                 [tuples #{false true}]
    :tx-refs                [tx-refs #{false true}]
+   :tx-ref-tuples          [tx-ref-tuples #{false true}]
    :unique-handoff         [unique-handoff #{false true}]
    :no-history             [no-history #{false true}]
    :components             [components #{false true}]
@@ -362,6 +376,17 @@
                                       :when (and (user-datom? r db d) (data-datom? db d))]
                                   ((:datom r) d true)))
      :tx-order (:tx-order (entity-keys db))
+     ;; the same datoms read through AEVT, which nothing else here reads
+     :aevt-agrees? (and (= (set (map #(subvec % 0 3) current))
+                           (set (for [d (d/datoms db :aevt)
+                                      :when (and (user-datom? r db d) (data-datom? db d))]
+                                  ((:datom r) d false))))
+                        (= (set (for [d (d/datoms hdb :eavt) :when (user-datom? r db d)]
+                                  ((:datom r) d true)))
+                           (set (for [d (d/datoms hdb :aevt) :when (user-datom? r db d)]
+                                  ((:datom r) d true)))))
+     :eids (into {} (for [d (d/datoms db :eavt) :when (= :k (attr-ident db (:a d)))]
+                      [(:v d) (:e d)]))
      :schema (into {} (for [a attrs] [a (dissoc (get (d/schema db) a) :db/id)]))
      :avet (avet db r attrs false)
      :history-avet (avet hdb r attrs true)}))
@@ -379,24 +404,36 @@
   "{part -> difference} for every part of the target that does not match what
    this cell is supposed to give.
 
-     history export   current state, full history, transaction order, schema,
-                      current and historical AVET
-     current export   current state, schema, current AVET, transaction order,
-                      and a data history of exactly the source's current datoms,
-                      each asserted once in the transaction that asserted it
-
-   Transaction order: the target may hold transactions the source does not (a
-   streaming import ends with one), never the source's in another order."
-  [src dst history? report]
+     history export   current state, full history, schema, current and
+                      historical AVET
+     current export   current state, schema, current AVET, and a data history
+                      of exactly the source's current datoms, each asserted once
+                      in the transaction that asserted it
+     both             the source's transactions in their order (a streaming
+                      import may add transactions after them, the index build
+                      none), EAVT and AEVT agreeing, `:verified? true`, and the
+                      ids the policy promises: the source's under `:preserve`,
+                      the mapped ones under a function or lookup"
+  [src dst {:keys [history? path eids]} report]
   (let [expected (if history?
                    (select-keys src [:current :history :schema :avet :history-avet])
                    (assoc (select-keys src [:current :schema :avet])
                           :data-history (:current-tx src)))
         actual (select-keys dst (keys expected))
-        order (filterv (set (:tx-order src)) (:tx-order dst))]
+        order (:tx-order src)
+        promised-eids (case eids
+                        :preserve (:eids src)
+                        (:fn :lookup) (update-vals (:eids src) #(+ (long %) 5000))
+                        nil)]
     (cond-> (into {} (for [[p v] expected :when (not= v (actual p))] [p (diff v (actual p))]))
-      (not= (:tx-order src) order)
-      (assoc :tx-order {:expected (:tx-order src) :actual order})
+      (not= order (if (= :build path)
+                    (:tx-order dst)
+                    (vec (take (count order) (:tx-order dst)))))
+      (assoc :tx-order {:expected order :actual (:tx-order dst)})
+      (not (:aevt-agrees? dst))
+      (assoc :aevt :disagrees-with-eavt)
+      (and promised-eids (not= promised-eids (:eids dst)))
+      (assoc :eids {:expected promised-eids :actual (:eids dst)})
       (not (true? (:verified? report)))
       (assoc :verified? (:verified? report)))))
 
@@ -434,7 +471,7 @@
     (catch Exception e
       {:error (or (:error (ex-data e)) (type e)) :message (ex-message e)})))
 
-(defn- run-cell [src-picture dir {:keys [aref? history?] :as cell}]
+(defn- run-cell [src-picture dir {:keys [aref?] :as cell}]
   (let [dst (fresh aref?)]
     (try
       (let [before (target-state @dst)
@@ -450,7 +487,7 @@
           {:outcome :throws :error error :message message}
 
           :else
-          (let [problems (judge src-picture (picture @dst) history? report)]
+          (let [problems (judge src-picture (picture @dst) cell report)]
             (if (empty? problems)
               {:outcome :pass}
               {:outcome :fails :problems problems}))))
@@ -504,103 +541,99 @@
   #{:card-narrow :card-widen :index-toggle :no-history :schema-with-data :unique-toggle
     :double-rename})
 
-(def ^:private tx-refs-history #{:current :history :avet :history-avet})
-(def ^:private tx-refs-current #{:current :data-history :avet})
+(defn- d1-rules
+  "D1 for one scenario: the parts its history and its current-only cells get
+   wrong. Scalar refs are AVET-indexed, tuple refs are not."
+  [scenario history-parts current-parts]
+  (for [[note match] [["the bulk remapper shifts a ref to a transaction under a mapping"
+                       {:aref? false :path :build :eids #{:fn :lookup}}]
+                      ["a ref to a transaction that appears later gets an entity id"
+                       {:aref? false :path :build :sort? true :eids :allocate}]
+                      ["the same on replay; an unsorted current-only dump writes the transactions first"
+                       {:aref? false :path :stream :eids #{:allocate :fn :lookup}}]
+                      [":offset is not the identity under attribute refs"
+                       {:aref? true :path :stream :eids #{:allocate :offset :fn}}]]
+        history? [true false]]
+    {:id "D1" :outcome :fails :note note
+     :parts (if history? history-parts current-parts)
+     :match (assoc match :scenario scenario :history? history?)
+     :unless (when (= :stream (:path match)) {:sort? false :history? false})}))
 
 (def known-failures
-  [{:id "D3" :outcome :throws :error ClassCastException :message "clojure.lang.IPersistentCollection"
-    :note "a lookup-only ILookup mapping is merged into the system-id map"
-    :match {:aref? true :path :stream :eids :lookup}}
+  (concat
+   [{:id "D3" :outcome :throws :error ClassCastException :message "clojure.lang.IPersistentCollection"
+     :note "a lookup-only ILookup mapping is merged into the system-id map"
+     :match {:aref? true :path :stream :eids :lookup}}
 
    ;; unsorted dumps: ids, transactions included, are handed out in dump order
-   {:id "A9" :outcome :fails :parts #{:tx-order}
-    :note "the schema pass carries later transactions first, and they get the lower ids"
-    :match {:scenario late-schema :path :stream :sort? false :history? false}
+    {:id "A9" :outcome :fails :parts #{:tx-order}
+     :note "the schema pass carries later transactions first, and they get the lower ids"
+     :match {:scenario late-schema :path :stream :sort? false :history? false}
     ;; without attribute refs its later schema datom is retracted again (F11 keeps it)
-    :unless {:scenario :unique-toggle :aref? false}}
-   {:id "A3" :outcome :fails :parts #{:tx-order}
-    :match {:scenario (disj late-schema :unique-toggle) :aref? false :path :build
-            :sort? false :history? false :eids :allocate}}
-   {:id "A3" :outcome :fails :parts #{:tx-order}
-    :match {:scenario :card-widen :aref? false :path :build :sort? false :history? true :eids :allocate}}
-   {:id "A3+F6" :outcome :fails :parts #{:tx-order :current}
-    :match {:scenario :card-narrow :aref? false :path :build :sort? false :history? true :eids :allocate}}
-   {:id "A3+A6" :outcome :fails :parts #{:tx-order :schema :avet :history-avet}
-    :note "a superseded :db/index true is installed as the final schema"
-    :match {:scenario :index-toggle :aref? false :path :build :sort? false :history? true :eids :allocate}}
-   {:id "A3+A6" :outcome :fails :parts #{:tx-order :history-avet}
-    :match {:scenario :unique-toggle :aref? false :path :build :sort? false :history? true :eids :allocate}}
-   {:id "A3+A8" :outcome :fails :parts #{:tx-order :schema :current}
-    :note "a superseded :db/noHistory true is installed as the final schema"
-    :match {:scenario :no-history :aref? false :path :build :sort? false :history? true :eids :allocate}}
-   {:id "A3" :outcome :throws :error :retract/schema :message "Schema with entity id"
-    :match {:scenario :schema-with-data :aref? false :path :build :sort? false :history? true
-            :eids :allocate}}
+     :unless {:scenario :unique-toggle :aref? false}}
+    {:id "A3" :outcome :fails :parts #{:tx-order}
+     :match {:scenario (disj late-schema :unique-toggle) :aref? false :path :build
+             :sort? false :history? false :eids :allocate}}
+    {:id "A3" :outcome :fails :parts #{:tx-order}
+     :match {:scenario :card-widen :aref? false :path :build :sort? false :history? true :eids :allocate}}
+    {:id "A3+F6" :outcome :fails :parts #{:tx-order :current}
+     :match {:scenario :card-narrow :aref? false :path :build :sort? false :history? true :eids :allocate}}
+    {:id "A3+A6" :outcome :fails :parts #{:tx-order :schema :avet :history-avet}
+     :note "a superseded :db/index true is installed as the final schema"
+     :match {:scenario :index-toggle :aref? false :path :build :sort? false :history? true :eids :allocate}}
+    {:id "A3+A6" :outcome :fails :parts #{:tx-order :history-avet}
+     :match {:scenario :unique-toggle :aref? false :path :build :sort? false :history? true :eids :allocate}}
+    {:id "A3+A8" :outcome :fails :parts #{:tx-order :schema :current}
+     :note "a superseded :db/noHistory true is installed as the final schema"
+     :match {:scenario :no-history :aref? false :path :build :sort? false :history? true :eids :allocate}}
+    {:id "A3" :outcome :throws :error :retract/schema :message "Schema with entity id"
+     :match {:scenario :schema-with-data :aref? false :path :build :sort? false :history? true
+             :eids :allocate}}
 
-   ;; refs to transactions
-   {:id "D1" :outcome :fails :parts tx-refs-history
-    :note "the bulk remapper shifts a ref to a transaction under a mapping"
-    :match {:scenario :tx-refs :aref? false :path :build :eids #{:fn :lookup} :history? true}}
-   {:id "D1" :outcome :fails :parts tx-refs-current
-    :match {:scenario :tx-refs :aref? false :path :build :eids #{:fn :lookup} :history? false}}
-   {:id "D1" :outcome :fails :parts tx-refs-history
-    :note "a ref to a transaction that appears later gets an entity id"
-    :match {:scenario :tx-refs :aref? false :path :build :sort? true :eids :allocate :history? true}}
-   {:id "D1" :outcome :fails :parts tx-refs-current
-    :match {:scenario :tx-refs :aref? false :path :build :sort? true :eids :allocate :history? false}}
-   {:id "D1" :outcome :fails :parts tx-refs-history
-    :note "the same on replay"
-    :match {:scenario :tx-refs :aref? false :path :stream :eids #{:allocate :fn :lookup} :history? true}}
-   {:id "D1" :outcome :fails :parts tx-refs-current
-    :note "an unsorted current-only dump writes the transactions first and passes"
-    :match {:scenario :tx-refs :aref? false :path :stream :eids #{:allocate :fn :lookup}
-            :history? false :sort? true}}
-   {:id "D1" :outcome :fails :parts tx-refs-history
-    :note ":offset is not the identity under attribute refs"
-    :match {:scenario :tx-refs :aref? true :path :stream :eids #{:allocate :offset :fn} :history? true}}
-   {:id "D1" :outcome :fails :parts tx-refs-current
-    :match {:scenario :tx-refs :aref? true :path :stream :eids #{:allocate :offset :fn}
-            :history? false :sort? true}}
+   ;; refs to transactions: `d1-rules`, concatenated below
 
    ;; history the source's own history view does not hold
-   {:id "F6" :outcome :fails :parts #{:current}
-    :note "after many->one the source's history omits values its current state holds"
-    :match {:scenario :card-narrow :aref? false :path :build :history? true}}
-   {:id "F6" :outcome :throws :error :import/verify-failed :message "20 datom(s) were expected and 19"
-    :match {:scenario :card-narrow :path :stream :history? true}}
-   {:id "A7" :outcome :fails :parts #{:history}
-    :note "the replay drops a retraction with nothing current to remove (source side: A8)"
-    :match {:scenario :no-history :path :stream :history? true}}
-   {:id "A8" :outcome :fails :parts #{:current}
-    :note "the source's history keeps an assertion without its retraction; the build trusts it"
-    :match {:scenario :no-history :aref? false :path :build :history? true}}
-   {:id "A6" :outcome :fails :parts #{:history-avet}
-    :note "the index build writes historical AVET by the final schema only"
-    :match {:scenario #{:index-toggle :unique-toggle} :aref? false :path :build :history? true}}
+    {:id "F6" :outcome :fails :parts #{:current}
+     :note "after many->one the source's history omits values its current state holds"
+     :match {:scenario :card-narrow :aref? false :path :build :history? true}}
+    {:id "F6+A7" :outcome :throws :error :import/verify-failed :message "20 datom(s) were expected and 19"
+     :note "the dump lacks b's current value (F6); the replay drops a's orphan retraction (A7)"
+     :match {:scenario :card-narrow :path :stream :history? true}}
+    {:id "A7" :outcome :fails :parts #{:history}
+     :note "the replay drops a retraction with nothing current to remove (source side: A8)"
+     :match {:scenario :no-history :path :stream :history? true}}
+    {:id "A8" :outcome :fails :parts #{:current}
+     :note "the source's history keeps an assertion without its retraction; the build trusts it"
+     :match {:scenario :no-history :aref? false :path :build :history? true}}
+    {:id "A6" :outcome :fails :parts #{:history-avet}
+     :note "the index build writes historical AVET by the final schema only"
+     :match {:scenario #{:index-toggle :unique-toggle} :aref? false :path :build :history? true}}
 
    ;; renames
-   {:id "B2" :outcome :fails :parts #{:history}
-    :note "the source keeps the intermediate ident as a pair in one transaction; the dump nets it away"
-    :match {:scenario :double-rename :path :stream :history? true}}
-   {:id "B1+A9" :outcome :fails :parts #{:current :data-history :tx-order}
-    :note "the value written under the old, re-bound name lands under the new attribute"
-    :match {:scenario :rename :path :stream :history? false :sort? false}}
-   {:id "B1" :outcome :throws :error :import/corrupt-datom :message "Attribute :p/name is not installed"
-    :match {:scenario :rename :path :stream :history? false :sort? true}}
-   {:id "B1" :outcome :throws :error :import/corrupt-datom :message "Attribute :pal is not installed"
-    :match {:scenario :rename-tuple-component :path :stream :history? false}}
+    {:id "B2" :outcome :fails :parts #{:history}
+     :note "the source keeps the intermediate ident as a pair in one transaction; the dump nets it away"
+     :match {:scenario :double-rename :path :stream :history? true}}
+    {:id "B1+A9" :outcome :fails :parts #{:current :data-history :tx-order}
+     :note "the value written under the old, re-bound name lands under the new attribute"
+     :match {:scenario :rename :path :stream :history? false :sort? false}}
+    {:id "B1" :outcome :throws :error :import/corrupt-datom :message "Attribute :p/name is not installed"
+     :match {:scenario :rename :path :stream :history? false :sort? true}}
+    {:id "B1" :outcome :throws :error :import/corrupt-datom :message "Attribute :pal is not installed"
+     :match {:scenario :rename-tuple-component :path :stream :history? false}}
 
    ;; one transaction
-   {:id "A4" :outcome :throws :error :import/verify-failed :message "Post-import verification failed"
-    :note "cardinality widened and used in one transaction"
-    :match {:scenario :schema-with-data :aref? false :path :stream}
-    :unless {:sort? false :history? false}}
-   {:id "A4" :outcome :throws :error :import/corrupt-datom :message "Attribute :late is not installed"
-    :note "an attribute installed and used in one transaction"
-    :match {:scenario :schema-with-data :aref? true :path :stream}
-    :unless {:sort? false :history? false}}
-   {:id "A5" :outcome :throws :error :import/corrupt-datom :message "because of unique constraint"
-    :match {:scenario :unique-handoff :path :stream :history? true}}])
+    {:id "A4" :outcome :throws :error :import/verify-failed :message "Post-import verification failed"
+     :note "cardinality widened and used in one transaction"
+     :match {:scenario :schema-with-data :aref? false :path :stream}
+     :unless {:sort? false :history? false}}
+    {:id "A4" :outcome :throws :error :import/corrupt-datom :message "Attribute :late is not installed"
+     :note "an attribute installed and used in one transaction"
+     :match {:scenario :schema-with-data :aref? true :path :stream}
+     :unless {:sort? false :history? false}}
+    {:id "A5" :outcome :throws :error :import/corrupt-datom :message "because of unique constraint"
+     :match {:scenario :unique-handoff :path :stream :history? true}}]
+   (d1-rules :tx-refs #{:current :history :avet :history-avet} #{:current :data-history :avet})
+   (d1-rules :tx-ref-tuples #{:current :history} #{:current :data-history})))
 
 (defn- matches? [m cell]
   (and m (every? (fn [[k v]] (if (set? v) (contains? v (cell k)) (= v (cell k)))) m)))
