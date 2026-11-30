@@ -10,7 +10,7 @@ When something is added, it's typically marked *Experimental*. When the API cont
   asserted.** Narrowing an attribute from cardinality many to one leaves its
   earlier values' assertions out of history, and so did switching
   `:db/noHistory` off before [#1217]; a later overwrite then records only the
-  retraction. The export wrote it, the import had nothing to retract, and
+  retraction. `:db.history.purge/before` can leave one too. The export wrote it, the import had nothing to retract, and
   failed verification. The export now leaves it out, so a database holding
   such retractions round-trips; the restored history lacks only those
   retractions. (0.8, [#TODO])
