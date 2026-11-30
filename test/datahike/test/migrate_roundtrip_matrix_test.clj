@@ -10,27 +10,31 @@
      attribute refs off / on, source and target alike
      import path    `:stream` (`import-db`) / `:build` (`:build-indexes? true`)
      eids policy    `:allocate`, `:preserve` (into an empty target), `:offset`,
-                    and a computed function
+                    a function and a lookup-only `ILookup` (the same mapping)
 
    The ORACLE compares target and source by value, never by id: every entity
    is named by a stable key (the unique `:k` every scenario entity carries, an
    attribute's ident, a transaction's instant), refs and ref tuple elements are
-   resolved to those keys, attributes to their idents. A cell is supposed to give:
+   resolved to those keys, attributes to their idents. A cell is supposed to give
+   (see `judge`):
 
-     history export   the source's current state, full history (assertions and
-                      retractions by transaction), schema, AVET (current and
-                      historical), and `:verified? true`
-     current export   the source's current state, schema and current AVET,
-                      `:verified? true`, and a history holding nothing but the
-                      assertions of that current state
+     history export   the source's current state, full history (every assertion
+                      and retraction with its transaction), schema, current and
+                      historical AVET, the source's transactions in their order,
+                      and `:verified? true`
+     current export   the source's current state, schema and current AVET, its
+                      transactions in their order, `:verified? true`, and a
+                      history holding exactly the current datoms, each asserted
+                      once in the transaction that asserted it in the source
 
    The index build refuses `:attribute-refs? true` and `:eids :offset`; those
-   cells must refuse cleanly, with nothing written to the target.
+   cells must refuse with that reason and nothing written to the target.
 
    Every cell is classified as `:pass`, `:fails` (wrong result), `:throws` or
    `:refused`. Cells that are wrong today are listed in `known-failures` with
-   the backlog id of the defect, and the test asserts they STILL fail that way:
-   a fix flips the cell and the list has to be updated with it."
+   the backlog id of the defect and how they fail (the parts that differ, or the
+   error); the test asserts they STILL fail exactly that way, so a fix flips the
+   cell and the list has to be updated with it."
   (:require [clojure.set :as set]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
@@ -253,17 +257,18 @@
 
 (defn- entity-keys
   "`:keys` {eid -> key}: `[:k v]` (the current value, else the last one),
-   `[:ident kw]`, or
-   `[:tx instant-ms n]` (the n-th transaction of that millisecond)."
+   `[:ident kw]`, or `[:tx instant-ms n]` (the n-th transaction of that
+   millisecond). `:tx-order` the transaction keys in transaction-id order."
   [db]
   (let [hist (d/datoms (d/history db) :eavt)
         by-attr (fn [ident] (filter #(= ident (attr-ident db (:a %))) hist))
         txs (->> (by-attr :db/txInstant)
                  (filter :added)
                  (map (fn [d] [(:e d) (.getTime ^java.util.Date (:v d))]))
-                 (sort-by first)
-                 (group-by second))
-        tx-keys (into {} (for [[ms es] txs [n [e]] (map-indexed vector es)] [e [:tx ms n]]))
+                 (sort-by first))
+        tx-keys (into {} (for [[ms es] (group-by second txs)
+                               [n [e]] (map-indexed vector es)]
+                           [e [:tx ms n]]))
         k-keys (->> (concat (->> (by-attr :k) (filter :added) (sort-by :tx))
                             ;; the current value wins: a current-only dump knows no other
                             (filter #(= :k (attr-ident db (:a %))) (d/datoms db :eavt)))
@@ -275,6 +280,7 @@
                        (into {} (map (fn [d] [(:e d) [:ident (:v d)]]))))
         idents (merge ident-hist ident-now)]
     {:keys (merge k-keys idents tx-keys)
+     :tx-order (mapv (comp tx-keys first) txs)
      ;; every ident an attribute ever had -> the one it has now
      :aliases (into {} (for [d (by-attr :db/ident) :let [now (idents (:e d))] :when now]
                          [(:v d) (second now)]))}))
@@ -284,13 +290,13 @@
    a vector of booleans for a tuple, or nil. A composite may still name a
    component by an ident it has given up (B3); `aliases` finds it."
   [schema aliases a]
-  (let [{:db/keys [valueType tupleType tupleTypes tupleAttrs]} (get schema a)]
+  (let [{:db/keys [valueType tupleType tupleTypes tupleAttrs]} (get schema a)
+        component (fn [c] (if (contains? schema c) c (aliases c)))]
     (cond
       (= :db.type/ref valueType) :all
       (= :db.type/ref tupleType) :each
       tupleTypes (mapv #(= :db.type/ref %) tupleTypes)
-      tupleAttrs (mapv #(= :db.type/ref (get-in schema [(if (contains? schema %) % (aliases %)) :db/valueType]))
-                       tupleAttrs)
+      tupleAttrs (mapv #(= :db.type/ref (get-in schema [(component %) :db/valueType])) tupleAttrs)
       :else nil)))
 
 (defn- resolver [db]
@@ -308,6 +314,7 @@
                       (nil? mask) v
                       (= :all mask) (ekey v)
                       (= :each mask) (mapv ekey v)
+                      (not= (count mask) (count v)) [:tuple-arity v]
                       :else (mapv (fn [ref? x] (if (and ref? (some? x)) (ekey x) x)) mask v)))))]
     {:ekey ekey
      :datom (fn [d with-tx?]
@@ -315,15 +322,16 @@
                     row [(ekey (:e d)) a (value a (:v d))]]
                 (if with-tx? (conj row (ekey (:tx d)) (:added d)) row)))}))
 
-(defn- user-datom? [{:keys [ekey]} db d]
-  (let [a (attr-ident db (:a d))
-        k (ekey (:e d))]
-    (and (not= :db/txInstant a)
-         ;; system entities (attribute refs) are not the import's to restore
+(defn- user-datom?
+  "Not a transaction's instant (that is its key), not a system entity's
+   datom (attribute refs install those; they are not the import's to restore)."
+  [{:keys [ekey]} db d]
+  (let [k (ekey (:e d))]
+    (and (not= :db/txInstant (attr-ident db (:a d)))
          (not (and (= :ident (first k)) (system-ident? (second k)))))))
 
 (defn- data-datom?
-  "Not a schema datom: those are compared through `d/schema`."
+  "Not a schema datom: the current schema is compared through `d/schema`."
   [db d]
   (not (system-ident? (attr-ident db (:a d)))))
 
@@ -341,38 +349,54 @@
   [db]
   (let [r (resolver db)
         hdb (d/history db)
-        attrs (user-attrs db)]
-    {:current (set (for [d (d/datoms db :eavt)
-                         :when (and (user-datom? r db d) (data-datom? db d))]
-                     ((:datom r) d false)))
+        attrs (user-attrs db)
+        current (for [d (d/datoms db :eavt)
+                      :when (and (user-datom? r db d) (data-datom? db d))]
+                  ((:datom r) d true))]
+    {:current (set (map #(subvec % 0 3) current))
+     ;; the current data with the transaction that asserted each datom
+     :current-tx (frequencies current)
      :history (set (for [d (d/datoms hdb :eavt) :when (user-datom? r db d)]
                      ((:datom r) d true)))
+     :data-history (frequencies (for [d (d/datoms hdb :eavt)
+                                      :when (and (user-datom? r db d) (data-datom? db d))]
+                                  ((:datom r) d true)))
+     :tx-order (:tx-order (entity-keys db))
      :schema (into {} (for [a attrs] [a (dissoc (get (d/schema db) a) :db/id)]))
      :avet (avet db r attrs false)
      :history-avet (avet hdb r attrs true)}))
 
-(defn- only-current-history
-  "What the target's history must be after a current-only import: the
-   assertions of its current data and nothing else."
-  [{:keys [current history]}]
-  (= current (set (for [[e a v _ added] history
-                        :when (not (system-ident? a))]
-                    (if added [e a v] [:retracted e a v])))))
-
 (defn- diff [x y]
-  (if (and (set? x) (set? y))
+  (cond
+    (and (set? x) (set? y))
     {:missing (take 4 (set/difference x y)) :extra (take 4 (set/difference y x))}
-    {:expected x :actual y}))
+    (and (map? x) (map? y) (every? integer? (vals x)))
+    {:missing (take 4 (remove #(= (x %) (y %)) (keys x)))
+     :extra (take 4 (remove #(contains? x %) (keys y)))}
+    :else {:expected x :actual y}))
 
 (defn- judge
-  "The parts of the target that do not match what this cell is supposed to give."
+  "{part -> difference} for every part of the target that does not match what
+   this cell is supposed to give.
+
+     history export   current state, full history, transaction order, schema,
+                      current and historical AVET
+     current export   current state, schema, current AVET, transaction order,
+                      and a data history of exactly the source's current datoms,
+                      each asserted once in the transaction that asserted it
+
+   Transaction order: the target may hold transactions the source does not (a
+   streaming import ends with one), never the source's in another order."
   [src dst history? report]
-  (let [parts (if history?
-                [:current :history :schema :avet :history-avet]
-                [:current :schema :avet])]
-    (cond-> (into {} (for [p parts :when (not= (p src) (p dst))] [p (diff (p src) (p dst))]))
-      (and (not history?) (not (only-current-history dst)))
-      (assoc :history :more-than-current)
+  (let [expected (if history?
+                   (select-keys src [:current :history :schema :avet :history-avet])
+                   (assoc (select-keys src [:current :schema :avet])
+                          :data-history (:current-tx src)))
+        actual (select-keys dst (keys expected))
+        order (filterv (set (:tx-order src)) (:tx-order dst))]
+    (cond-> (into {} (for [[p v] expected :when (not= v (actual p))] [p (diff v (actual p))]))
+      (not= (:tx-order src) order)
+      (assoc :tx-order {:expected (:tx-order src) :actual order})
       (not (true? (:verified? report)))
       (assoc :verified? (:verified? report)))))
 
@@ -390,153 +414,229 @@
                (valAt [_ e] (+ (long e) 5000))
                (valAt [_ e _] (+ (long e) 5000)))})
 
-(defn- refusal-expected? [{:keys [path aref? eids]}]
-  (and (= :build path) (or aref? (= :offset eids))))
+(defn- refusal-expected
+  "What the index build names when it refuses this cell, or nil."
+  [{:keys [path aref? eids]}]
+  (when (= :build path)
+    (cond aref? ":attribute-refs? true"
+          (= :offset eids) ":eids :offset")))
 
-(defn- target-state [db]
-  [(count (d/datoms db :eavt)) (:max-eid db) (:max-tx db)])
+(defn- target-state
+  "Enough of `db` to tell that nothing was written."
+  [db]
+  [(count (d/datoms db :eavt)) (count (d/datoms (d/history db) :eavt))
+   (:max-eid db) (:max-tx db) (:hash db)])
 
-(defn- run-cell [src-picture dir {:keys [aref? history? path eids]}]
-  (let [dst (fresh aref?)
-        before (target-state @dst)]
+(defn- import! [dst dir {:keys [path eids]}]
+  (try
+    {:report (m/import-db dst dir (cond-> {:eids (eids-policies eids)}
+                                    (= :build path) (assoc :build-indexes? true)))}
+    (catch Exception e
+      {:error (or (:error (ex-data e)) (type e)) :message (ex-message e)})))
+
+(defn- run-cell [src-picture dir {:keys [aref? history?] :as cell}]
+  (let [dst (fresh aref?)]
     (try
-      (let [report (m/import-db dst dir (cond-> {:eids (eids-policies eids)}
-                                          (= :build path) (assoc :build-indexes? true)))
-            problems (judge src-picture (picture @dst) history? report)]
-        (if (empty? problems)
-          {:outcome :pass}
-          {:outcome :fails :problems problems}))
-      (catch Exception e
-        (let [data (ex-data e)]
-          (if (= :import/build-indexes-refused (:error data))
-            (if (= before (target-state @dst))
-              {:outcome :refused}
-              {:outcome :fails :problems {:refusal-wrote (target-state @dst)}})
-            {:outcome :throws :error (:error data) :message (ex-message e)})))
+      (let [before (target-state @dst)
+            {:keys [report error message]} (import! dst dir cell)
+            reason (refusal-expected cell)]
+        (cond
+          (and reason (= :import/build-indexes-refused error))
+          (if (and (= before (target-state @dst)) (str/includes? message reason))
+            {:outcome :refused}
+            {:outcome :fails :problems {:refusal (target-state @dst) :message message}})
+
+          error
+          {:outcome :throws :error error :message message}
+
+          :else
+          (let [problems (judge src-picture (picture @dst) history? report)]
+            (if (empty? problems)
+              {:outcome :pass}
+              {:outcome :fails :problems problems}))))
       (finally (teardown dst)))))
+
+(defn- scenario-cells
+  "[cell result] for every dimension of one scenario under one attribute-refs
+   mode: four dumps, ten imports each."
+  [scenario build aref?]
+  (let [src (fresh aref?)]
+    (try
+      (build src)
+      (let [src-picture (picture @src)]
+        (vec (for [sort? [true false]
+                   history? [true false]
+                   :let [root (fs/temp-dir! "dh-roundtrip-matrix")]
+                   cell (try
+                          (let [dir (fs/join root "dump")]
+                            (m/export-db @src dir {:history? history? :sort? sort?})
+                            (vec (for [path [:stream :build]
+                                       eids [:allocate :preserve :offset :fn :lookup]
+                                       :let [cell {:scenario scenario :sort? sort? :history? history?
+                                                   :aref? aref? :path path :eids eids}]]
+                                   [cell (run-cell src-picture dir cell)])))
+                          (finally (delete-tree (File. ^String root))))]
+               cell)))
+      (finally (teardown src)))))
 
 (defn- run-matrix
   "{cell -> result} for every scenario and dimension."
   []
-  (into
-   (sorted-map-by #(compare (str %1) (str %2)))
-   (for [[scenario [build aref-modes]] scenarios
-         aref? [false true]
-         :when (contains? aref-modes aref?)
-         :let [src (fresh aref?)
-               _ (build src)
-               src-picture (picture @src)
-               results
-               (doall
-                (for [sort? [true false]
-                      history? [true false]
-                      :let [root (fs/temp-dir! "dh-roundtrip-matrix")
-                            dir (fs/join root "dump")
-                            _ (m/export-db @src dir {:history? history? :sort? sort?})]
-                      cell (doall
-                            (for [path [:stream :build]
-                                  eids [:allocate :preserve :offset :fn :lookup]
-                                  :let [cell {:scenario scenario :sort? sort? :history? history?
-                                              :aref? aref? :path path :eids eids}]]
-                              [cell (run-cell src-picture dir cell)]))
-                      :let [_ (delete-tree (File. ^String root))]]
-                  cell))
-               _ (teardown src)]
-         cell results]
-     cell)))
+  (into (sorted-map-by #(compare (str %1) (str %2)))
+        (for [[scenario [build aref-modes]] scenarios
+              aref? [false true]
+              :when (contains? aref-modes aref?)
+              cell (scenario-cells scenario build aref?)]
+          cell)))
 
 ;; ---------------------------------------------------------------------------
 ;; What fails today. A rule names the backlog id of the defect (BACKLOG.md of
 ;; the import round) and matches every cell whose dimensions equal (or, for a
-;; set, are in) the ones under `:match`, except those matching `:unless`. The
-;; first matching rule wins. A cell the index build refuses is never a known
+;; set, are in) the ones under `:match`, except those matching `:unless`; the
+;; first matching rule wins. It records HOW the cell fails: the parts of the
+;; target that differ (`:parts`), or the error and a piece of its message. A fix
+;; changes that, even where another defect still fails the cell, and the rule
+;; has to change with it. A cell the index build refuses is never a known
 ;; failure: the refusal comes before anything a rule could describe.
 
+(def ^:private late-schema
+  "The scenarios whose schema is not all installed in their first transaction."
+  #{:card-narrow :card-widen :index-toggle :no-history :schema-with-data :unique-toggle
+    :double-rename})
+
+(def ^:private tx-refs-history #{:current :history :avet :history-avet})
+(def ^:private tx-refs-current #{:current :data-history :avet})
+
 (def known-failures
-  [{:id "D3" :outcome :throws
+  [{:id "D3" :outcome :throws :error ClassCastException :message "clojure.lang.IPersistentCollection"
     :note "a lookup-only ILookup mapping is merged into the system-id map"
     :match {:aref? true :path :stream :eids :lookup}}
-   {:id "A3" :outcome :fails
-    :note "unsorted bulk restore with :allocate applies a superseded schema value"
-    :match {:scenario #{:index-toggle :no-history} :aref? false :path :build
-            :sort? false :history? true :eids :allocate}}
-   {:id "A3" :outcome :throws
-    :note "the same; here it retracts a schema value it has not installed"
-    :match {:scenario :schema-with-data :aref? false :path :build
-            :sort? false :history? true :eids :allocate}}
-   {:id "D1" :outcome :fails
+
+   ;; unsorted dumps: ids, transactions included, are handed out in dump order
+   {:id "A10" :outcome :fails :parts #{:tx-order}
+    :note "the schema pass carries later transactions first, and they get the lower ids"
+    :match {:scenario late-schema :path :stream :sort? false :history? false}
+    ;; without attribute refs its later schema datom is retracted again (F11 keeps it)
+    :unless {:scenario :unique-toggle :aref? false}}
+   {:id "A3" :outcome :fails :parts #{:tx-order}
+    :match {:scenario (disj late-schema :unique-toggle) :aref? false :path :build
+            :sort? false :history? false :eids :allocate}}
+   {:id "A3" :outcome :fails :parts #{:tx-order}
+    :match {:scenario :card-widen :aref? false :path :build :sort? false :history? true :eids :allocate}}
+   {:id "A3+F6" :outcome :fails :parts #{:tx-order :current}
+    :match {:scenario :card-narrow :aref? false :path :build :sort? false :history? true :eids :allocate}}
+   {:id "A3+A6" :outcome :fails :parts #{:tx-order :schema :avet :history-avet}
+    :note "a superseded :db/index true is installed as the final schema"
+    :match {:scenario :index-toggle :aref? false :path :build :sort? false :history? true :eids :allocate}}
+   {:id "A3+A6" :outcome :fails :parts #{:tx-order :history-avet}
+    :match {:scenario :unique-toggle :aref? false :path :build :sort? false :history? true :eids :allocate}}
+   {:id "A3+A8" :outcome :fails :parts #{:tx-order :schema :current}
+    :note "a superseded :db/noHistory true is installed as the final schema"
+    :match {:scenario :no-history :aref? false :path :build :sort? false :history? true :eids :allocate}}
+   {:id "A3" :outcome :throws :error :retract/schema :message "Schema with entity id"
+    :match {:scenario :schema-with-data :aref? false :path :build :sort? false :history? true
+            :eids :allocate}}
+
+   ;; refs to transactions
+   {:id "D1" :outcome :fails :parts tx-refs-history
     :note "the bulk remapper shifts a ref to a transaction under a mapping"
-    :match {:scenario :tx-refs :aref? false :path :build :eids #{:fn :lookup}}}
-   {:id "D1" :outcome :fails
+    :match {:scenario :tx-refs :aref? false :path :build :eids #{:fn :lookup} :history? true}}
+   {:id "D1" :outcome :fails :parts tx-refs-current
+    :match {:scenario :tx-refs :aref? false :path :build :eids #{:fn :lookup} :history? false}}
+   {:id "D1" :outcome :fails :parts tx-refs-history
     :note "a ref to a transaction that appears later gets an entity id"
-    :match {:scenario :tx-refs :aref? false :path :build :sort? true :eids :allocate}}
-   {:id "D1" :outcome :fails
-    :note "the same on replay; an unsorted current-only dump writes transactions first"
-    :match {:scenario :tx-refs :aref? false :path :stream :eids #{:allocate :fn :lookup}}
-    :unless {:sort? false :history? false}}
-   {:id "D1" :outcome :fails
-    :note "the same; :offset is not the identity under attribute refs"
-    :match {:scenario :tx-refs :aref? true :path :stream :eids #{:allocate :offset :fn}}
-    :unless {:sort? false :history? false}}
-   {:id "A9" :outcome :fails
+    :match {:scenario :tx-refs :aref? false :path :build :sort? true :eids :allocate :history? true}}
+   {:id "D1" :outcome :fails :parts tx-refs-current
+    :match {:scenario :tx-refs :aref? false :path :build :sort? true :eids :allocate :history? false}}
+   {:id "D1" :outcome :fails :parts tx-refs-history
+    :note "the same on replay"
+    :match {:scenario :tx-refs :aref? false :path :stream :eids #{:allocate :fn :lookup} :history? true}}
+   {:id "D1" :outcome :fails :parts tx-refs-current
+    :note "an unsorted current-only dump writes the transactions first and passes"
+    :match {:scenario :tx-refs :aref? false :path :stream :eids #{:allocate :fn :lookup}
+            :history? false :sort? true}}
+   {:id "D1" :outcome :fails :parts tx-refs-history
+    :note ":offset is not the identity under attribute refs"
+    :match {:scenario :tx-refs :aref? true :path :stream :eids #{:allocate :offset :fn} :history? true}}
+   {:id "D1" :outcome :fails :parts tx-refs-current
+    :match {:scenario :tx-refs :aref? true :path :stream :eids #{:allocate :offset :fn}
+            :history? false :sort? true}}
+
+   ;; history the source's own history view does not hold
+   {:id "F6" :outcome :fails :parts #{:current}
+    :note "after many->one the source's history omits values its current state holds"
     :match {:scenario :card-narrow :aref? false :path :build :history? true}}
-   {:id "A9" :outcome :throws
+   {:id "F6" :outcome :throws :error :import/verify-failed :message "20 datom(s) were expected and 19"
     :match {:scenario :card-narrow :path :stream :history? true}}
-   {:id "B2" :outcome :fails
-    :note "the source keeps the intermediate ident as a pair in one transaction; the dump nets it away"
-    :match {:scenario :double-rename :path :stream :history? true}}
-   {:id "A6" :outcome :fails
-    :note "bulk import builds historical AVET from the final schema only"
-    :match {:scenario #{:index-toggle :unique-toggle} :aref? false :path :build :history? true}}
-   {:id "A7" :outcome :fails
-    :note "the replay drops a retraction with nothing current to remove (source: A8)"
+   {:id "A7" :outcome :fails :parts #{:history}
+    :note "the replay drops a retraction with nothing current to remove (source side: A8)"
     :match {:scenario :no-history :path :stream :history? true}}
-   {:id "A8" :outcome :fails
+   {:id "A8" :outcome :fails :parts #{:current}
     :note "the source's history keeps an assertion without its retraction; the build trusts it"
     :match {:scenario :no-history :aref? false :path :build :history? true}}
-   {:id "B1" :outcome :fails
-    :note "current-only, renamed then re-bound ident: the value lands under the new attribute"
+   {:id "A6" :outcome :fails :parts #{:history-avet}
+    :note "the index build writes historical AVET by the final schema only"
+    :match {:scenario #{:index-toggle :unique-toggle} :aref? false :path :build :history? true}}
+
+   ;; renames
+   {:id "B2" :outcome :fails :parts #{:history}
+    :note "the source keeps the intermediate ident as a pair in one transaction; the dump nets it away"
+    :match {:scenario :double-rename :path :stream :history? true}}
+   {:id "B1+A10" :outcome :fails :parts #{:current :data-history :tx-order}
+    :note "the value written under the old, re-bound name lands under the new attribute"
     :match {:scenario :rename :path :stream :history? false :sort? false}}
-   {:id "B1" :outcome :throws
+   {:id "B1" :outcome :throws :error :import/corrupt-datom :message "Attribute :p/name is not installed"
     :match {:scenario :rename :path :stream :history? false :sort? true}}
-   {:id "B3" :outcome :throws
-    :note "the composite names its renamed component by the old ident"
+   {:id "B1" :outcome :throws :error :import/corrupt-datom :message "Attribute :pal is not installed"
     :match {:scenario :rename-tuple-component :path :stream :history? false}}
-   {:id "A4" :outcome :throws
-    :note "cardinality widening (plain) / first use of an attribute (refs) in one transaction"
-    :match {:scenario :schema-with-data :path :stream}
+
+   ;; one transaction
+   {:id "A4" :outcome :throws :error :import/verify-failed :message "Post-import verification failed"
+    :note "cardinality widened and used in one transaction"
+    :match {:scenario :schema-with-data :aref? false :path :stream}
     :unless {:sort? false :history? false}}
-   {:id "A5" :outcome :throws
+   {:id "A4" :outcome :throws :error :import/corrupt-datom :message "Attribute :late is not installed"
+    :note "an attribute installed and used in one transaction"
+    :match {:scenario :schema-with-data :aref? true :path :stream}
+    :unless {:sort? false :history? false}}
+   {:id "A5" :outcome :throws :error :import/corrupt-datom :message "because of unique constraint"
     :match {:scenario :unique-handoff :path :stream :history? true}}])
 
 (defn- matches? [m cell]
   (and m (every? (fn [[k v]] (if (set? v) (contains? v (cell k)) (= v (cell k)))) m)))
 
 (defn- rule-for [cell]
-  (when-not (refusal-expected? cell)
+  (when-not (refusal-expected cell)
     (first (filter (fn [{:keys [match unless]}] (and (matches? match cell) (not (matches? unless cell))))
                    known-failures))))
 
-(defn- expected-outcome [cell]
-  (if-let [rule (rule-for cell)]
-    (:outcome rule)
-    (if (refusal-expected? cell) :refused :pass)))
+(defn- as-expected?
+  "Whether `row` came out as its rule records, or else passed or refused as
+   it should."
+  [{:keys [rule outcome problems error message] :as row}]
+  (if rule
+    (and (= (:outcome rule) outcome)
+         (case outcome
+           :fails (= (:parts rule) (set (keys problems)))
+           :throws (and (= (:error rule) error) (str/includes? (str message) (:message rule)))))
+    (= outcome (if (refusal-expected row) :refused :pass))))
 
 (defn classify
   "The full matrix as rows, for reading at the REPL:
-   `(run! prn (classify))`."
+   `(run! prn (remove #(= :pass (:outcome %)) (classify)))`."
   []
   (for [[cell result] (run-matrix)]
-    (merge cell result {:expected (expected-outcome cell) :rule (rule-for cell)})))
+    (merge cell result {:rule (rule-for cell)})))
 
 (deftest round-trip-matrix
-  (let [rows (classify)
-        counts (frequencies (map :outcome rows))]
-    (println "round-trip matrix:" (count rows) "cells" counts)
-    (doseq [{:keys [outcome expected rule] :as row} rows]
+  (let [rows (classify)]
+    (println "round-trip matrix:" (count rows) "cells" (frequencies (map :outcome rows)))
+    (doseq [{:keys [rule] :as row} rows]
       (testing (pr-str (select-keys row [:scenario :sort? :history? :aref? :path :eids]))
-        (is (= expected outcome)
-            (str (when rule (str "known failure " (:id rule) " no longer fails as recorded; "))
+        (is (as-expected? row)
+            (str (if rule
+                   (str "known failure " (:id rule) " no longer fails as recorded (" (pr-str (dissoc rule :match :unless)) "): ")
+                   "unexpected outcome: ")
                  (pr-str (dissoc row :rule))))))
     (testing "every known-failure rule matches a cell"
       (doseq [rule known-failures]
