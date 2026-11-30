@@ -11,7 +11,7 @@ When something is added, it's typically marked *Experimental*. When the API cont
   entities in front of the caller's mapping. A mapping that implements only
   `ILookup` (not a map, not a function) was merged into them and failed with a
   `ClassCastException`. It is now consulted after them, as a function is.
-  (0.8, [#TODO])
+  (0.8, [#1215])
 - **An unsorted current-only dump restores its transactions in order.** An
   export with `{:history? false :sort? false}` wrote the current schema first,
   so an attribute changed in a later transaction reached the import before the
@@ -1292,6 +1292,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 
 [#1210]: https://github.com/replikativ/datahike/pull/1210
 [#1214]: https://github.com/replikativ/datahike/pull/1214
+[#1215]: https://github.com/replikativ/datahike/pull/1215
 [#1208]: https://github.com/replikativ/datahike/pull/1208
 [#1207]: https://github.com/replikativ/datahike/pull/1207
 [#1131]: https://github.com/replikativ/datahike/pull/1131
