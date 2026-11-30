@@ -95,16 +95,17 @@
         (finally (teardown conn))))))
 
 (deftest odd-values-are-cleaned-too
-  (testing "a vector under :db.type/any and false: the cleanup reads the
+  (testing "a tuple (a vector) and false: the cleanup reads the
             entity's history and matches the value, it does not search by it"
-    (doseq [[type v1 v2] [[:db.type/any [1 2 3] [4 5 6]]
-                          [:db.type/boolean true false]]]
+    (doseq [[type v1 v2] [[{:db/valueType :db.type/tuple
+                            :db/tupleTypes [:db.type/long :db.type/long :db.type/long]}
+                           [1 2 3] [4 5 6]]
+                          [{:db/valueType :db.type/boolean} true false]]]
       (let [conn (fresh)]
         (try
           (d/transact conn [{:db/ident :k :db/valueType :db.type/string
                              :db/cardinality :db.cardinality/one :db/unique :db.unique/identity}
-                            {:db/ident :secret :db/valueType type
-                             :db/cardinality :db.cardinality/one}])
+                            (merge {:db/ident :secret :db/cardinality :db.cardinality/one} type)])
           (d/transact conn [{:k "a" :secret v1}])
           (d/transact conn [{:k "a" :secret v2}])
           (d/transact conn [{:db/id [:db/ident :secret] :db/noHistory true}])
