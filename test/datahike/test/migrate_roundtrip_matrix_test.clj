@@ -355,11 +355,11 @@
 (defn- avet
   "{attribute -> its AVET rows} for the user attributes and `:db/ident` (the
    lookup of an attribute by name), system entities left out."
-  [db r attrs with-tx?]
+  [db r attrs]
   (into {} (for [a (cons :db/ident attrs)]
              [a (try (set (for [d (d/datoms db {:index :avet :components [a]})
                                 :when (user-datom? r db d)]
-                            ((:datom r) d with-tx?)))
+                            ((:datom r) d true)))
                      (catch Exception e [:throws (ex-message e)]))])))
 
 (defn- picture
@@ -388,20 +388,34 @@
      :aevt-agrees? (let [raw (fn [ds] (set (map (juxt :e :a :v :tx :added) ds)))]
                      (and (= (raw (d/datoms db :eavt)) (raw (d/datoms db :aevt)))
                           (= (raw (d/datoms hdb :eavt)) (raw (d/datoms hdb :aevt)))))
+     ;; a transaction's instant is dated by that transaction
+     :tx-stamps-own? (every? #(= (:e %) (:tx %))
+                             (filter #(= :db/txInstant (attr-ident db (:a %)))
+                                     (d/datoms hdb :eavt)))
+     ;; attribute refs keep the instants in AVET too; they agree with EAVT
+     :tx-avet-agrees? (or (not (:attribute-refs? (:config db)))
+                          (let [raw (fn [ds] (set (for [d ds :when (= :db/txInstant (attr-ident db (:a d)))]
+                                                    [(:e d) (:v d) (:tx d) (:added d)])))]
+                            (and (= (raw (d/datoms db :eavt))
+                                    (raw (d/datoms db {:index :avet :components [:db/txInstant]})))
+                                 (= (raw (d/datoms hdb :eavt))
+                                    (raw (d/datoms hdb {:index :avet :components [:db/txInstant]}))))))
      ;; {key -> eid} of every entity that ever had a key, and of the current ones
      :eids (into {} (for [d (d/datoms hdb :eavt) :when (= :k (attr-ident db (:a d)))]
                       [(:v d) (:e d)]))
      :current-eids (into {} (for [d (d/datoms db :eavt) :when (= :k (attr-ident db (:a d)))]
                               [(:v d) (:e d)]))
      :schema (into {} (for [a attrs] [a (dissoc (get (d/schema db) a) :db/id)]))
-     :avet (avet db r attrs false)
-     :history-avet (avet hdb r attrs true)
+     :avet (avet db r attrs)
+     :history-avet (avet hdb r attrs)
      ;; the next write must not reuse an id the database holds
      :max-ids-cover? (let [ds (d/datoms hdb :eavt)
                            txs (set (map :tx ds))]
                        (and (>= (long (:max-tx db)) (long (reduce max 0 txs)))
                             (>= (long (:max-eid db))
-                                (long (reduce max 0 (remove txs (map :e ds)))))))}))
+                                (long (reduce max 0 (remove txs (map :e ds)))))
+                            ;; the next entity id is not one the database holds
+                            (not (contains? (into txs (map :e ds)) (inc (long (:max-eid db)))))))}))
 
 (defn- diff [x y]
   (cond
@@ -445,6 +459,10 @@
       (assoc :tx-order {:expected order :actual (:tx-order dst)})
       (not (:aevt-agrees? dst))
       (assoc :aevt :disagrees-with-eavt)
+      (not (:tx-stamps-own? dst))
+      (assoc :tx-stamps :not-their-own-transaction)
+      (not (:tx-avet-agrees? dst))
+      (assoc :tx-avet :disagrees-with-eavt)
       (not (:max-ids-cover? dst))
       (assoc :max-ids [(:max-eid dst) (:max-tx dst)])
       (and promised-eids (not= promised-eids (ids dst)))
