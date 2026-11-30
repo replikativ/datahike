@@ -15,7 +15,7 @@ When something is added, it's typically marked *Experimental*. When the API cont
   the flag off now copies the attribute's current values into history, with
   their own transactions, inside that transaction: on a large attribute it is a
   large one. A database switched off before this fix is repaired by switching
-  the flag on and off again. (0.8, [#TODO])
+  the flag on and off again. (0.8, [#1217])
 - **`:db/noHistory` keeps no past value it once kept.** A cardinality-one value
   written while its attribute still kept history has its assertion in the
   history index. When the attribute was then switched to `:db/noHistory true`
@@ -1307,6 +1307,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1210]: https://github.com/replikativ/datahike/pull/1210
 [#1214]: https://github.com/replikativ/datahike/pull/1214
 [#1216]: https://github.com/replikativ/datahike/pull/1216
+[#1217]: https://github.com/replikativ/datahike/pull/1217
 [#1208]: https://github.com/replikativ/datahike/pull/1208
 [#1207]: https://github.com/replikativ/datahike/pull/1207
 [#1131]: https://github.com/replikativ/datahike/pull/1131
