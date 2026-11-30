@@ -6,6 +6,18 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **Overwriting a `:db/noHistory` value no longer searches history.** Since
+  [#1216] every overwrite or retraction of a `:db/noHistory` attribute in a
+  database that keeps history searched the history index for the old value's
+  records; on a fresh connection that read history-index nodes from storage
+  and made such writes up to 2.6x slower. The cleanup now happens once, when
+  the flag is switched on: the attribute's current values leave the history
+  index, and earlier periods of those values stay. A database
+  switched on before this change is cleaned by switching the flag off and on
+  again. An import does the same at the flag, so a dump from a database
+  switched on and then overwritten before [#1216] now fails verification by
+  the stale assertions it carries; `{:verify? false}` imports it with them
+  removed. (0.8, [#1219])
 - **A history export leaves out a retraction of a value its history never
   asserted.** Narrowing an attribute from cardinality many to one leaves its
   earlier values' assertions out of history, and so did switching
@@ -1363,6 +1375,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1215]: https://github.com/replikativ/datahike/pull/1215
 [#1216]: https://github.com/replikativ/datahike/pull/1216
 [#1217]: https://github.com/replikativ/datahike/pull/1217
+[#1219]: https://github.com/replikativ/datahike/pull/1219
 [#1220]: https://github.com/replikativ/datahike/pull/1220
 [#1221]: https://github.com/replikativ/datahike/pull/1221
 [#1208]: https://github.com/replikativ/datahike/pull/1208
