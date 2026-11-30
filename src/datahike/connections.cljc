@@ -172,7 +172,10 @@
     (try
       (reset! conn :released)
       ;; A throwing observation watch must not strand an already-removed owner.
-      (finally (when retire! (retire!))))))
+      (finally
+        ;; nor keep the refresh `datahike.connector/deref-conn` remembers
+        (when-let [a (:wrapped-atom conn)] (alter-meta! a dissoc :datahike.connector/reloaded))
+        (when retire! (retire!))))))
 
 (defn- released?
   "Is `conn` marked released? Reads its atom directly: dereferencing a

@@ -68,6 +68,39 @@
        (.write w "#datahike/Connection")
        (.write w (pr-str [(ds/store-identity (:store config)) (:branch config)])))))
 
+(defn- released! []
+  (throw (ex-info "Connection has been released."
+                  {:type :connection-has-been-released})))
+
+(defn- refreshed
+  "Publish `reloaded`, re-read from `current`, as the connection's remembered
+   refresh and return it, but only while the connection still holds `current`.
+   A local commit, writer swap or release that finished meanwhile wins: its
+   value is returned and nothing is remembered."
+  [wrapped-atom current reloaded]
+  ;; The memo and the atom cannot change together. A deref never returns a db
+  ;; older than the connection held when it began. A commit racing it can make
+  ;; an obsolete memo the comparison base of a read whose result is then
+  ;; discarded; a release racing it can leave a memo on the retired connection;
+  ;; two derefs racing each other can drop a newer memo (a rebuild next time).
+  (let [now @wrapped-atom]
+    (cond
+      (= now :released) (do (alter-meta! wrapped-atom dissoc ::reloaded) (released!))
+      (not (identical? now current)) (do (alter-meta! wrapped-atom dissoc ::reloaded) now)
+      (identical? reloaded current) (do (alter-meta! wrapped-atom dissoc ::reloaded) reloaded)
+      :else (do (alter-meta! wrapped-atom
+                             (fn [m] (if (identical? @wrapped-atom current)
+                                       (assoc m ::reloaded {:base current :db reloaded})
+                                       (dissoc m ::reloaded))))
+                reloaded))))
+
+(defn- refresh-base
+  "The db to compare the stored head against: the remembered refresh while it
+   was derived from `current`, else `current`."
+  [wrapped-atom current]
+  (let [{:keys [base db]} (::reloaded (meta wrapped-atom))]
+    (if (identical? base current) db current)))
+
 (defn deref-conn [^Connection conn]
   (let [wrapped-atom (.-wrapped-atom conn)]
     (when (= @wrapped-atom :released)
@@ -90,7 +123,16 @@
         ;; would re-run the secondary index restore on EVERY deref, contend with
         ;; a live writer's lock (scriptum) and drop the index. The connection's
         ;; :writer is carried over either way.
-        (dsi/reload-branch-head @wrapped-atom))
+        ;;
+        ;; When another process moved the head, the rebuilt db is not put into
+        ;; the connection (that would notify watchers from inside a deref), so
+        ;; it is remembered beside it: the next deref compares the stored head
+        ;; with THAT db and, if unmoved, returns it again instead of rebuilding
+        ;; it, with its query cache. The memo is used only while the connection
+        ;; still holds the value it was derived from (see `refreshed`).
+        (let [current @wrapped-atom]
+          (refreshed wrapped-atom current
+                     (dsi/reload-branch-head (refresh-base wrapped-atom current)))))
       @wrapped-atom)))
 
 (defn db-async
@@ -112,7 +154,9 @@
        (throw (ex-info "Connection has been released."
                        {:type :connection-has-been-released})))
      (if (w/refresh-on-deref? (:writer current))
-       (<?- (dsi/reload-branch-head current false))
+       ;; the same memo as `deref-conn`
+       (refreshed wrapped-atom current
+                  (<?- (dsi/reload-branch-head (refresh-base wrapped-atom current) false)))
        current))))
 
 (defn conn-from-db

@@ -6,6 +6,12 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **A connection does not rebuild a head another process moved on every
+  deref.** Under the default shared writer ownership, each deref re-reads the
+  branch head; once another process had committed, every deref rebuilt the
+  database from that head again (and so started with an empty query cache)
+  until this connection committed itself. The rebuilt database is now
+  remembered and returned while the head stays where it is. (0.8, [#1208])
 - **A lookup ref written as a list resolves on the base query engine too.**
   `(d/q '[:find ?a :in $ ?e :where [?e :age ?a]] db (list :name "Ivan"))`
   returned nothing (logging "Invalid entid") when the planner was off, while
@@ -1246,6 +1252,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 - generalize interface to indices
 - integration factui/reactive?
 
+[#1208]: https://github.com/replikativ/datahike/pull/1208
 [#1207]: https://github.com/replikativ/datahike/pull/1207
 [#1131]: https://github.com/replikativ/datahike/pull/1131
 [#1206]: https://github.com/replikativ/datahike/pull/1206
