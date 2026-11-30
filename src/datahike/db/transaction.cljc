@@ -2269,58 +2269,60 @@
                 db-after (schema-attr-current-datoms db-after ident)))
       db-after)))
 
-(defn- drop-open-assertion
-  "`db` without the temporal assertion of current datom `d`: the record a
-   cardinality-one write put there, with `d`'s transaction. Earlier, closed
-   periods of the same value stay.
+(defn- drop-open-assertions
+  "`db` without the temporal assertions of `current`, the current datoms of
+   attribute `a-ident`: the records a cardinality-one write put there, each
+   with its datom's transaction. Earlier, closed periods of the same values
+   stay. One pass over the attribute's temporal records.
 
-   Read by `[e a]` and matched by value here, not looked up by value: a search
-   pattern validates its value (a vector reads as a lookup ref) and a `false`
-   value bounds a range differently on the hitchhiker tree. AVET too, whatever
-   the attribute's index setting now, as purge does."
-  [db ^Datom d a-ident]
-  (let [v (.-v d)
-        t (datom-tx d)
-        open? (fn [^Datom r]
-                (and (datom-added r) (== t (datom-tx r))
-                     (try (zero? (dd/compare-value (.-v r) v))
-                          ;; values a comparator cannot order (hash-equal maps
-                          ;; under `:db.type/any`) are not this value
-                          (catch #?(:clj Exception :cljs :default) _ false))))
-        op-count (:op-count db)]
-    (reduce (fn [db ^Datom r]
-              (cond-> db
-                true (update-in [:temporal-eavt] #(di/-remove % r :eavt op-count))
-                (effects/enabled? db) (effects/emit a-ident :temporal :remove r nil)
-                true (update-in [:temporal-aevt] #(di/-remove % r :aevt op-count))
-                true (update-in [:temporal-avet] #(di/-remove % r :avet op-count))))
-            db (into [] (filter open?) (dbs/search-temporal-indices db [(.-e d) (.-a d)])))))
+   Matched by value here, not looked up by value: a search pattern validates
+   its value (a vector reads as a lookup ref) and a `false` value bounds a
+   range differently on the hitchhiker tree. AVET too, whatever the
+   attribute's index setting now, as purge does."
+  [db a-ident current]
+  (if-some [^Datom d0 (first current)]
+    (let [open (group-by (fn [^Datom d] [(.-e d) (datom-tx d)]) current)
+          open? (fn [^Datom r]
+                  (and (datom-added r)
+                       (some (fn [^Datom d]
+                               (try (zero? (dd/compare-value (.-v r) (.-v d)))
+                                    ;; values a comparator cannot order
+                                    ;; (hash-equal maps under `:db.type/any`)
+                                    ;; are not this value
+                                    (catch #?(:clj Exception :cljs :default) _ false)))
+                             (get open [(.-e r) (datom-tx r)]))))
+          op-count (:op-count db)]
+      (reduce (fn [db ^Datom r]
+                (cond-> db
+                  true (update-in [:temporal-eavt] #(di/-remove % r :eavt op-count))
+                  (effects/enabled? db) (effects/emit a-ident :temporal :remove r nil)
+                  true (update-in [:temporal-aevt] #(di/-remove % r :aevt op-count))
+                  true (update-in [:temporal-avet] #(di/-remove % r :avet op-count))))
+              db (into [] (filter open?) (dbs/search-temporal-indices db [nil (.-a d0)]))))
+    db))
 
 (defn- drop-history-setting
-  "After a `:db/noHistory` datom on attribute entity `e`: when a
-   cardinality-one attribute became `:db/noHistory`, remove its current values'
-   assertions from the temporal indexes. `db-before` is the database before
-   that datom.
+  "After a `:db/noHistory` datom on attribute entity `e`: when the attribute
+   became `:db/noHistory`, remove its current values' assertions from the
+   temporal indexes. `db-before` is the database before that datom.
 
    `:db/noHistory` keeps no past values, and a write under it puts nothing in
    the temporal indexes. A cardinality-one value written while the attribute
-   still kept history has its assertion there, and an overwrite or retraction
-   under `:db/noHistory` records no retraction: history held that value
-   asserted and never retracted. The history view reads a `:db/noHistory`
-   attribute's current values from the current index, so they stay visible.
-   Done once here rather than at every later write, which would search the
-   temporal index each time. A cardinality-many value's assertion is in the
-   current index until it is retracted, so there is nothing to remove.
+   still kept history has its assertion there (also after the attribute
+   became cardinality many), and an overwrite or retraction under
+   `:db/noHistory` records no retraction: history held that value asserted
+   and never retracted. The history view reads a `:db/noHistory` attribute's
+   current values from the current index, so they stay visible. Done once
+   here rather than at every later write, which would search the temporal
+   index each time.
 
    The migration replay calls it too: a dump writes the value before the flag,
    so the replay stores its assertion as a write under kept history does."
   [db-after db-before e]
   (let [ident (let [x (get (dbi/-schema db-after) e)] (when (keyword? x) x))]
     (if (and ident (dbi/-keep-history? db-after)
-             (not (dbu/no-history? db-before ident)) (dbu/no-history? db-after ident)
-             (not (dbu/multival? db-after ident)))
-      (reduce (fn [db ^Datom d] (drop-open-assertion db d ident))
-              db-after (schema-attr-current-datoms db-after ident))
+             (not (dbu/no-history? db-before ident)) (dbu/no-history? db-after ident))
+      (drop-open-assertions db-after ident (schema-attr-current-datoms db-after ident))
       db-after)))
 
 (defn- follow-index-setting

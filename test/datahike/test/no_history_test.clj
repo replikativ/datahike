@@ -131,6 +131,22 @@
           (teardown src) (teardown dst)
           (run! io/delete-file (reverse (file-seq (.getParentFile (io/file dir))))))))))
 
+(deftest a-value-written-under-cardinality-one-leaves-after-widening
+  (testing "a value written while the attribute was cardinality one has its
+            assertion in history after the attribute became cardinality many"
+    (let [conn (fresh)]
+      (try
+        (d/transact conn [{:db/ident :k :db/valueType :db.type/string
+                           :db/cardinality :db.cardinality/one :db/unique :db.unique/identity}
+                          {:db/ident :secret :db/valueType :db.type/string
+                           :db/cardinality :db.cardinality/one}])
+        (d/transact conn [{:k "a" :secret "s1"}])
+        (d/transact conn [{:db/id [:db/ident :secret] :db/cardinality :db.cardinality/many}])
+        (d/transact conn [{:db/id [:db/ident :secret] :db/noHistory true}])
+        (d/transact conn [[:db/retract [:k "a"] :secret "s1"]])
+        (is (empty? (secrets (d/history @conn))))
+        (finally (teardown conn))))))
+
 (deftest values-written-with-history-on-keep-their-history
   (testing "without :db/noHistory nothing changes: the superseded value stays
             in history with its retraction"
