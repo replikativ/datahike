@@ -1,0 +1,118 @@
+(ns datahike.test.no-history-test
+  "`:db/noHistory` keeps no past values. A cardinality-one value written while
+   its attribute still kept history has its assertion in the temporal index. When
+   the attribute then turned `:db/noHistory` and the value was overwritten or
+   retracted, no retraction was written and the assertion stayed: history held
+   the old value as asserted and never retracted, so `d/history`, a history export
+   and the index-build import took it for current."
+  (:require [clojure.test :refer [deftest testing is]]
+            [datahike.api :as d]
+            [datahike.constants :as c]
+            [datahike.migrate :as m]))
+
+(defn- fresh []
+  (let [cfg {:store {:backend :memory :id (random-uuid)}
+             :keep-history? true :schema-flexibility :write}]
+    (d/create-database cfg)
+    (d/connect cfg)))
+
+(defn- teardown [conn]
+  (let [cfg (:config @conn)] (d/release conn) (d/delete-database cfg)))
+
+(defn- secrets
+  "[value added?] of every `:secret` datom in `db`."
+  [db]
+  (set (d/q '[:find ?v ?op :where [_ :secret ?v _ ?op]] db)))
+
+(defn- setup! [conn card]
+  (d/transact conn [{:db/ident :k :db/valueType :db.type/string
+                     :db/cardinality :db.cardinality/one :db/unique :db.unique/identity}
+                    {:db/ident :secret :db/valueType :db.type/string :db/index true
+                     :db/cardinality card}])
+  (d/transact conn [{:k "a" :secret "s1"}])
+  (d/transact conn [{:db/id [:db/ident :secret] :db/noHistory true}]))
+
+(deftest an-overwritten-value-leaves-history
+  (let [conn (fresh)]
+    (try
+      (setup! conn :db.cardinality/one)
+      (d/transact conn [{:k "a" :secret "s2"}])
+      (is (= #{["s2" true]} (secrets (d/history @conn))))
+      (is (= #{["s2" true]} (secrets @conn)))
+      (is (empty? (d/datoms (d/history @conn) :avet :secret "s1")))
+      (finally (teardown conn)))))
+
+(deftest a-retracted-value-leaves-history
+  (doseq [card [:db.cardinality/one :db.cardinality/many]]
+    (testing (str card)
+      (let [conn (fresh)]
+        (try
+          (setup! conn card)
+          (d/transact conn [[:db/retract [:k "a"] :secret "s1"]])
+          (is (empty? (secrets (d/history @conn))))
+          (is (empty? (secrets @conn)))
+          (finally (teardown conn)))))))
+
+(deftest values-written-with-history-on-keep-their-history
+  (testing "without :db/noHistory nothing changes: the superseded value stays
+            in history with its retraction"
+    (let [conn (fresh)]
+      (try
+        (d/transact conn [{:db/ident :k :db/valueType :db.type/string
+                           :db/cardinality :db.cardinality/one :db/unique :db.unique/identity}
+                          {:db/ident :secret :db/valueType :db.type/string
+                           :db/cardinality :db.cardinality/one}])
+        (d/transact conn [{:k "a" :secret "s1"}])
+        (d/transact conn [{:k "a" :secret "s2"}])
+        (is (= #{["s1" true] ["s1" false] ["s2" true]} (secrets (d/history @conn))))
+        (finally (teardown conn))))))
+
+(deftest an-import-keeps-what-the-dump-carries
+  (testing "the replay stores the records as given: a dump written before this
+            fix carries the old value's assertion without a retraction, and
+            importing it keeps that record"
+    (let [conn (fresh)
+          t1 (inc c/tx0) t2 (+ 2 c/tx0) t3 (+ 3 c/tx0) t4 (+ 4 c/tx0)
+          records [[t1 :db/txInstant #inst "2021-01-01" t1 true]
+                   [100 :db/ident :k t1 true]
+                   [100 :db/valueType :db.type/string t1 true]
+                   [100 :db/cardinality :db.cardinality/one t1 true]
+                   [100 :db/unique :db.unique/identity t1 true]
+                   [101 :db/ident :secret t1 true]
+                   [101 :db/valueType :db.type/string t1 true]
+                   [101 :db/cardinality :db.cardinality/one t1 true]
+                   [t2 :db/txInstant #inst "2021-01-02" t2 true]
+                   [200 :k "a" t2 true]
+                   [200 :secret "s1" t2 true]
+                   [t3 :db/txInstant #inst "2021-01-03" t3 true]
+                   [101 :db/noHistory true t3 true]
+                   [t4 :db/txInstant #inst "2021-01-04" t4 true]
+                   [200 :secret "s2" t4 true]]]
+      (try
+        (m/import-source conn (m/records->chunk-src records 100)
+                         {:source-meta {:history? true} :verify? false})
+        (is (contains? (secrets (d/history @conn)) ["s1" true]))
+        (finally (teardown conn))))))
+
+(deftest odd-values-are-cleaned-too
+  (testing "a tuple (a vector) and false, values a search by value handles
+            differently on some paths, are cleaned too: the cleanup reads the
+            entity's history and matches the value, it does not search by it"
+    (doseq [[type v1 v2] [[{:db/valueType :db.type/tuple
+                            :db/tupleTypes [:db.type/long :db.type/long :db.type/long]}
+                           [1 2 3] [4 5 6]]
+                          [{:db/valueType :db.type/boolean} true false]]]
+      (let [conn (fresh)]
+        (try
+          (d/transact conn [{:db/ident :k :db/valueType :db.type/string
+                             :db/cardinality :db.cardinality/one :db/unique :db.unique/identity}
+                            (merge {:db/ident :secret :db/cardinality :db.cardinality/one} type)])
+          (d/transact conn [{:k "a" :secret v1}])
+          (d/transact conn [{:k "a" :secret v2}])
+          (d/transact conn [{:db/id [:db/ident :secret] :db/noHistory true}])
+          (d/transact conn [[:db/retract [:k "a"] :secret v2]])
+          (is (not (contains? (secrets (d/history @conn)) [v2 true]))
+              (str type ": the retracted value is gone from history"))
+          (is (contains? (secrets (d/history @conn)) [v1 false])
+              (str type ": the other value's history is untouched"))
+          (finally (teardown conn)))))))
