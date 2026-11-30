@@ -6,6 +6,15 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **A current-only dump restores a renamed attribute.** Under
+  `:attribute-refs?`, a dump names each datom's attribute as of its own
+  transaction. A current-only dump (`{:history? false}`) holds only the
+  attribute's current `:db/ident`, so the import met a name it never installed
+  and failed, and when a later attribute had taken the old name, it restored
+  the value under that attribute and verified. A current-only dump now names
+  a renamed attribute by its final name, installed from the transaction that
+  first named it: the restore is the current database, with that `:db/ident`
+  datom's transaction moved earlier. (0.8, [#TODO])
 - **A value written under `:db/noHistory` is in history once the flag is off.**
   The history view reads a cardinality-one attribute's values from the history
   index, where each write puts its assertion, and a `:db/noHistory` write puts
