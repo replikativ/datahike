@@ -14,6 +14,19 @@ When something is added, it's typically marked *Experimental*. When the API cont
   failed verification. The export now leaves it out, so a database holding
   such retractions round-trips; the restored history lacks only those
   retractions. (0.8, [#1220])
+- **A current-only dump restores a renamed attribute.** Under
+  `:attribute-refs?`, a history dump names each datom's attribute as of its
+  own transaction. A current-only dump (`{:history? false}`) holds only the
+  attribute's current `:db/ident`, written in the rename's transaction, so
+  the import met a name before it was installed and failed; and when a later
+  attribute had taken the old name, it restored the value under that
+  attribute and verified. A current-only dump now names every attribute by
+  its current ident, installed in the transaction of its `:db/valueType`: the
+  restore is the current database with a renamed attribute's `:db/ident`
+  datom dated to its installation. A current-only dump written by an earlier
+  version is resolved by the final names too, so it no longer restores a
+  value under the wrong attribute; a sorted one still fails, and needs
+  re-exporting. (0.8, [#1221])
 - **A value written under `:db/noHistory` is in history once the flag is off.**
   The history view reads a cardinality-one attribute's values from the history
   index, where each write puts its assertion, and a `:db/noHistory` write puts
@@ -1317,6 +1330,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1216]: https://github.com/replikativ/datahike/pull/1216
 [#1217]: https://github.com/replikativ/datahike/pull/1217
 [#1220]: https://github.com/replikativ/datahike/pull/1220
+[#1221]: https://github.com/replikativ/datahike/pull/1221
 [#1208]: https://github.com/replikativ/datahike/pull/1208
 [#1207]: https://github.com/replikativ/datahike/pull/1207
 [#1131]: https://github.com/replikativ/datahike/pull/1131
