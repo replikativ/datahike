@@ -276,8 +276,8 @@
   [db]
   (let [hist (d/datoms (d/history db) :eavt)
         by-attr (fn [ident] (filter #(= ident (attr-ident db (:a %))) hist))
-        txs (->> (by-attr :db/txInstant)
-                 (filter :added)
+        txs (->> (d/datoms db :eavt)
+                 (filter #(= :db/txInstant (attr-ident db (:a %))))
                  (map (fn [d] [(:e d) (.getTime ^java.util.Date (:v d))]))
                  (sort-by first))
         tx-keys (into {} (for [[ms es] (group-by second txs)
@@ -352,10 +352,14 @@
 (defn- user-attrs [db]
   (sort (filter #(and (keyword? %) (not (system-ident? %))) (keys (d/schema db)))))
 
-(defn- avet [db r attrs with-tx?]
-  (into {} (for [a attrs]
-             [a (try (set (map #((:datom r) % with-tx?)
-                               (d/datoms db {:index :avet :components [a]})))
+(defn- avet
+  "{attribute -> its AVET rows} for the user attributes and `:db/ident` (the
+   lookup of an attribute by name), system entities left out."
+  [db r attrs with-tx?]
+  (into {} (for [a (cons :db/ident attrs)]
+             [a (try (set (for [d (d/datoms db {:index :avet :components [a]})
+                                :when (user-datom? r db d)]
+                            ((:datom r) d with-tx?)))
                      (catch Exception e [:throws (ex-message e)]))])))
 
 (defn- picture
@@ -369,13 +373,16 @@
                   ((:datom r) d true))]
     {;; the current data with the transaction that asserted each datom
      :current (frequencies current)
+     ;; the same for the schema entities
+     :current-schema (frequencies (for [d (d/datoms db :eavt)
+                                        :when (and (user-datom? r db d) (not (data-datom? db d)))]
+                                    ((:datom r) d true)))
      :history (set (for [d (d/datoms hdb :eavt) :when (user-datom? r db d)]
                      ((:datom r) d true)))
      :data-history (frequencies (for [d (d/datoms hdb :eavt)
                                       :when (and (user-datom? r db d) (data-datom? db d))]
                                   ((:datom r) d true)))
      :tx-order (:tx-order (entity-keys db))
-     ;; the same datoms read through AEVT, which nothing else here reads
      ;; every datom, transactions and schema included, read through AEVT as
      ;; through EAVT; nothing else here reads AEVT
      :aevt-agrees? (let [raw (fn [ds] (set (map (juxt :e :a :v :tx :added) ds)))]
@@ -388,7 +395,13 @@
                               [(:v d) (:e d)]))
      :schema (into {} (for [a attrs] [a (dissoc (get (d/schema db) a) :db/id)]))
      :avet (avet db r attrs false)
-     :history-avet (avet hdb r attrs true)}))
+     :history-avet (avet hdb r attrs true)
+     ;; the next write must not reuse an id the database holds
+     :max-ids-cover? (let [ds (d/datoms hdb :eavt)
+                           txs (set (map :tx ds))]
+                       (and (>= (long (:max-tx db)) (long (reduce max 0 txs)))
+                            (>= (long (:max-eid db))
+                                (long (reduce max 0 (remove txs (map :e ds)))))))}))
 
 (defn- diff [x y]
   (cond
@@ -415,8 +428,8 @@
                       the mapped ones under a function or lookup"
   [src dst {:keys [history? path eids]} report]
   (let [expected (if history?
-                   (select-keys src [:current :history :schema :avet :history-avet])
-                   (assoc (select-keys src [:current :schema :avet])
+                   (select-keys src [:current :current-schema :history :schema :avet :history-avet])
+                   (assoc (select-keys src [:current :current-schema :schema :avet])
                           :data-history (:current src)))
         actual (select-keys dst (keys expected))
         order (:tx-order src)
@@ -432,6 +445,8 @@
       (assoc :tx-order {:expected order :actual (:tx-order dst)})
       (not (:aevt-agrees? dst))
       (assoc :aevt :disagrees-with-eavt)
+      (not (:max-ids-cover? dst))
+      (assoc :max-ids [(:max-eid dst) (:max-tx dst)])
       (and promised-eids (not= promised-eids (ids dst)))
       (assoc :eids {:expected promised-eids :actual (ids dst)})
       (not (true? (:verified? report)))
@@ -580,12 +595,12 @@
      :match {:scenario :card-widen :aref? false :path :build :sort? false :history? true :eids :allocate}}
     {:id "A3+F6" :outcome :fails :parts #{:tx-order :current}
      :match {:scenario :card-narrow :aref? false :path :build :sort? false :history? true :eids :allocate}}
-    {:id "A3+A6" :outcome :fails :parts #{:tx-order :schema :avet :history-avet}
+    {:id "A3+A6" :outcome :fails :parts #{:tx-order :schema :current-schema :avet :history-avet}
      :note "a superseded :db/index true is installed as the final schema"
      :match {:scenario :index-toggle :aref? false :path :build :sort? false :history? true :eids :allocate}}
     {:id "A3+A6" :outcome :fails :parts #{:tx-order :history-avet}
      :match {:scenario :unique-toggle :aref? false :path :build :sort? false :history? true :eids :allocate}}
-    {:id "A3+A8" :outcome :fails :parts #{:tx-order :schema :current}
+    {:id "A3+A8" :outcome :fails :parts #{:tx-order :schema :current-schema :current}
      :note "a superseded :db/noHistory true is installed as the final schema"
      :match {:scenario :no-history :aref? false :path :build :sort? false :history? true :eids :allocate}}
     {:id "A3" :outcome :throws :error :retract/schema :message "Schema with entity id"
@@ -612,7 +627,7 @@
      :match {:scenario #{:index-toggle :unique-toggle} :aref? false :path :build :history? true}}
 
    ;; renames
-    {:id "B2" :outcome :fails :parts #{:history}
+    {:id "B2" :outcome :fails :parts #{:history :history-avet}
      :note "the source keeps the intermediate ident as a pair in one transaction; the dump nets it away"
      :match {:scenario :double-rename :path :stream :history? true}}
     {:id "B1+A9" :outcome :fails :parts #{:current :data-history :tx-order}
