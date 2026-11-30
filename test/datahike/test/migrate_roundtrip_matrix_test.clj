@@ -426,6 +426,19 @@
      :extra (take 4 (remove #(contains? x %) (keys y)))}
     :else {:expected x :actual y}))
 
+(defn- undate-idents
+  "`picture` with the transaction of every `:db/ident` row left out. A
+   current-only dump writes an attribute's current `:db/ident` in the
+   transaction of its `:db/valueType` (#1221): a renamed attribute's comes back
+   dated to its installation, not to the rename."
+  [p]
+  (let [undate (fn [[e a v tx added :as row]]
+                 (if (= :db/ident a) [e a v :ident-tx added] row))]
+    (cond-> p
+      (:current-schema p) (update :current-schema #(update-keys % undate))
+      (get-in p [:avet :db/ident]) (update-in [:avet :db/ident]
+                                              #(if (set? %) (set (map undate %)) %)))))
+
 (defn- judge
   "{part -> difference} for every part of the target that does not match what
    this cell is supposed to give.
@@ -434,14 +447,16 @@
                       historical AVET
      current export   current state, schema, current AVET, and a data history
                       of exactly the source's current datoms, each asserted once
-                      in the transaction that asserted it
+                      in the transaction that asserted it; a `:db/ident` is
+                      compared without its transaction (`undate-idents`)
      both             the source's transactions in their order (a streaming
                       import may add transactions after them, the index build
                       none), EAVT and AEVT agreeing, `:verified? true`, and the
                       ids the policy promises: the source's under `:preserve`,
                       the mapped ones under a function or lookup"
   [src dst {:keys [history? path eids]} report]
-  (let [expected (if history?
+  (let [[src dst] (if history? [src dst] [(undate-idents src) (undate-idents dst)])
+        expected (if history?
                    (select-keys src [:current :current-schema :history :schema :avet :history-avet])
                    (assoc (select-keys src [:current :current-schema :schema :avet])
                           :data-history (:current src)))
@@ -612,13 +627,9 @@
     {:id "B2" :outcome :fails :parts #{:history :history-avet}
      :note "the source keeps the intermediate ident as a pair in one transaction; the dump nets it away"
      :match {:scenario :double-rename :path :stream :history? true}}
-    {:id "B1" :outcome :fails :parts #{:current :data-history}
-     :note "the value written under the old, re-bound name lands under the new attribute"
-     :match {:scenario :rename :path :stream :history? false :sort? false}}
-    {:id "B1" :outcome :throws :error :import/corrupt-datom :message "Attribute :p/name is not installed"
-     :match {:scenario :rename :path :stream :history? false :sort? true}}
-    {:id "B1" :outcome :throws :error :import/corrupt-datom :message "Attribute :pal is not installed"
-     :match {:scenario :rename-tuple-component :path :stream :history? false}}
+    {:id "B3" :outcome :fails :parts #{:current :data-history}
+     :note "the composite still names its renamed ref component by the old name, so the slot is not remapped"
+     :match {:scenario :rename-tuple-component :aref? true :path :stream :history? false}}
 
    ;; one transaction
     {:id "A4" :outcome :throws :error :import/verify-failed :message "Post-import verification failed"
