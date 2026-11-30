@@ -202,9 +202,9 @@ writes the transaction's instant first, then the data retractions, then the
 schema datoms, then the data assertions, so the import replays each record
 under the schema it was written with. A transaction that installs or widens an
 attribute and writes to it restores correctly. So does a unique value moved
-from one entity to another in one transaction. Dumps written by earlier
-versions order a transaction's records by entity id instead. They replay as
-before, and such a transaction can fail to import from them.
+from one entity to another in one transaction. Sorted dumps written by
+earlier versions order a transaction's records by entity id instead. They
+replay as before, and such a transaction can fail to import from them.
 
 ### Transforming on the way out: `export-transformed`
 
