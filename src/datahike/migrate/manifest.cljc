@@ -456,7 +456,8 @@
 
 (defn- net-run
   "One `[e a v]`'s history records, in transaction order, with every
-   same-transaction pair replaced by its net effect. See `net-same-tx-pairs`."
+   same-transaction pair replaced by its net effect and every retraction of an
+   absent value left out. See `net-same-tx-pairs`."
   [db run]
   (let [events (partition-by d/datom-tx run)
         pair?  (fn [event] (and (some d/datom-added event) (some (complement d/datom-added) event)))
@@ -481,8 +482,21 @@
                      (and after (not present?)) (conj out (first (filter d/datom-added event)))
                      (and present? (not after)) (conj out (first (remove d/datom-added event)))
                      :else out)))
-          (recur (rest events) (boolean (d/datom-added (last event))) (into out event)))
+          (if (and (not present?) (not (d/datom-added (first event))))
+            (recur (rest events) present? out)
+            (recur (rest events) (boolean (d/datom-added (last event))) (into out event))))
         out))))
+
+(defn- same-eav?
+  "Whether datoms `p` and `dm` are records of one `[e a v]`, as the index
+   orders them."
+  [^datahike.datom.Datom p ^datahike.datom.Datom dm]
+  (and (== (.-e p) (.-e dm))
+       (= (.-a p) (.-a dm))
+       (try (zero? (d/compare-value (.-v p) (.-v dm)))
+            ;; values a comparator cannot order (hash-equal maps under
+            ;; `:db.type/any`) are not the same value
+            (catch #?(:clj Exception :cljs :default) _ false))))
 
 (defn net-same-tx-pairs
   "A transducer over a history in `:eavt` order: every value that one
@@ -502,19 +516,30 @@
    Only a pair followed directly by another pair is a guess, taken as having
    left the value as it found it.
 
+   A retraction of a value that is absent at that point is left out too. A
+   history can hold one without the assertion before it: an attribute narrowed
+   from cardinality many to one keeps its earlier values' assertions only in
+   the current index, a value written under `:db/noHistory` before #1217 had
+   none, and `:db.history.purge/before` removes an assertion older than its
+   cutoff while keeping a later retraction. An import cannot store a
+   retraction of nothing, so the dump would declare a record its restore
+   never holds.
+
    ONE pass, holding the records of one `[e a v]` at a time: they are adjacent
-   in `:eavt`, and `=` on datoms compares exactly `[e a v]`. A value without a
-   pair is passed on as it came, so a history without any costs one comparison
-   per datom, and one with a few pays for those few."
+   in `:eavt`. They are told apart as the index does (`same-eav?`), not with
+   `=`: a `##NaN`, or a tuple holding bytes, read back from a store is not `=`
+   to itself, and its retraction would start a group of its own. A value without a
+   pair or absent retraction is passed on as it came, so a history without any
+   costs one comparison per datom, and one with a few pays for those few."
   [db]
   (fn [rf]
     (let [run   #?(:clj (java.util.ArrayList.) :cljs (array))
-          pair? (volatile! false)
+          odd?  (volatile! false)
           size  (fn [] #?(:clj (.size ^java.util.ArrayList run) :cljs (alength run)))
           at    (fn [i] #?(:clj (.get ^java.util.ArrayList run (int i)) :cljs (aget run i)))
           flush (fn [acc]
                   (let [n (size)
-                        records (if @pair? (net-run db (mapv at (range n))) nil)
+                        records (if @odd? (net-run db (mapv at (range n))) nil)
                         acc (if records
                               (reduce (fn [acc dm] (let [r (rf acc dm)] (if (reduced? r) (reduced r) r)))
                                       acc records)
@@ -523,7 +548,7 @@
                                   (recur (inc i) (rf acc (at i)))
                                   acc)))]
                     #?(:clj (.clear ^java.util.ArrayList run) :cljs (set! (.-length run) 0))
-                    (vreset! pair? false)
+                    (vreset! odd? false)
                     acc))]
       (fn
         ([] (rf))
@@ -531,15 +556,20 @@
         ([acc dm]
          (let [n (size)]
            (if (zero? n)
-             (do #?(:clj (.add ^java.util.ArrayList run dm) :cljs (.push run dm)) acc)
+             (do (when-not (d/datom-added dm) (vreset! odd? true))
+                 #?(:clj (.add ^java.util.ArrayList run dm) :cljs (.push run dm)) acc)
              (let [p (at (dec n))]
-               (if (= p dm)
-                 (do (when (and (== (d/datom-tx p) (d/datom-tx dm))
-                                (not= (d/datom-added p) (d/datom-added dm)))
-                       (vreset! pair? true))
+               (if (same-eav? p dm)
+                 (do (when (if (== (d/datom-tx p) (d/datom-tx dm))
+                             ;; a same-transaction pair
+                             (not= (d/datom-added p) (d/datom-added dm))
+                             ;; a retraction after a retraction
+                             (not (or (d/datom-added p) (d/datom-added dm))))
+                       (vreset! odd? true))
                      #?(:clj (.add ^java.util.ArrayList run dm) :cljs (.push run dm))
                      acc)
                  (let [acc (flush acc)]
+                   (when-not (d/datom-added dm) (vreset! odd? true))
                    #?(:clj (.add ^java.util.ArrayList run dm) :cljs (.push run dm))
                    acc))))))))))
 
