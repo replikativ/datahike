@@ -59,6 +59,41 @@
           (is (empty? (secrets @conn)))
           (finally (teardown conn)))))))
 
+(deftest a-current-value-stays-in-history-after-the-switch
+  (testing "the switch takes the value's records out of the temporal indexes;
+            the history view reads a :db/noHistory value from the current
+            index, so history and as-of still show it"
+    (let [conn (fresh)]
+      (try
+        (setup! conn :db.cardinality/one)
+        (let [t (:tx (first (d/datoms @conn :aevt :secret)))]
+          (is (= #{["s1" true]} (secrets (d/history @conn))))
+          (is (= #{["s1" true]} (secrets (d/as-of @conn t)))))
+        (finally (teardown conn))))))
+
+(deftest the-switch-and-an-overwrite-in-one-transaction
+  (let [written! (fn [conn]
+                   (d/transact conn [{:db/ident :k :db/valueType :db.type/string
+                                      :db/cardinality :db.cardinality/one :db/unique :db.unique/identity}
+                                     {:db/ident :secret :db/valueType :db.type/string
+                                      :db/cardinality :db.cardinality/one}])
+                   (d/transact conn [{:k "a" :secret "s1"}]))
+        flag-on {:db/id [:db/ident :secret] :db/noHistory true}]
+    (testing "switched on first: the overwrite falls under :db/noHistory"
+      (let [conn (fresh)]
+        (try
+          (written! conn)
+          (d/transact conn [flag-on {:k "a" :secret "s2"}])
+          (is (= #{["s2" true]} (secrets (d/history @conn))))
+          (finally (teardown conn)))))
+    (testing "overwritten first: history still kept, so s1 keeps its records"
+      (let [conn (fresh)]
+        (try
+          (written! conn)
+          (d/transact conn [{:k "a" :secret "s2"} flag-on])
+          (is (= #{["s1" true] ["s1" false] ["s2" true]} (secrets (d/history @conn))))
+          (finally (teardown conn)))))))
+
 (deftest values-written-with-history-on-keep-their-history
   (testing "without :db/noHistory nothing changes: the superseded value stays
             in history with its retraction"
