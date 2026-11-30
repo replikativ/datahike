@@ -23,6 +23,12 @@ When something is added, it's typically marked *Experimental*. When the API cont
   A dump does not record the order a transaction's operations were written in,
   so a transaction that writes a value and turns `:db/index` or `:db/noHistory`
   on or off at once restores as if the setting changed first. (0.8, [#1212])
+- **An import with a lookup-only `:eids` mapping works on an attribute-refs
+  target.** With `:attribute-refs? true`, the import puts the target's system
+  entities in front of the caller's mapping. A mapping that implements only
+  `ILookup` (not a map, not a function) was merged into them and failed with a
+  `ClassCastException`. It is now consulted after them, as a function is.
+  (0.8, [#1215])
 - **A current-only dump restores a renamed attribute.** Under
   `:attribute-refs?`, a history dump names each datom's attribute as of its
   own transaction. A current-only dump (`{:history? false}`) holds only the
@@ -1337,6 +1343,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1210]: https://github.com/replikativ/datahike/pull/1210
 [#1212]: https://github.com/replikativ/datahike/pull/1212
 [#1214]: https://github.com/replikativ/datahike/pull/1214
+[#1215]: https://github.com/replikativ/datahike/pull/1215
 [#1216]: https://github.com/replikativ/datahike/pull/1216
 [#1217]: https://github.com/replikativ/datahike/pull/1217
 [#1221]: https://github.com/replikativ/datahike/pull/1221
