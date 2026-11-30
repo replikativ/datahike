@@ -17,7 +17,8 @@ When something is added, it's typically marked *Experimental*. When the API cont
   restore is the current database with a renamed attribute's `:db/ident`
   datom dated to its installation. A current-only dump written by an earlier
   version is resolved by the final names too, so it no longer restores a
-  value under the wrong attribute. (0.8, [#TODO])
+  value under the wrong attribute; a sorted one still fails, and needs
+  re-exporting. (0.8, [#TODO])
 - **A value written under `:db/noHistory` is in history once the flag is off.**
   The history view reads a cardinality-one attribute's values from the history
   index, where each write puts its assertion, and a `:db/noHistory` write puts

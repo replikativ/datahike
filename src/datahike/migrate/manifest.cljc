@@ -235,8 +235,10 @@
    current `:db/ident` datom moved to the transaction of its `:db/valueType`,
    which cannot change and so dates the attribute's installation. A renamed
    attribute's final name is then installed before any datom written under an
-   earlier one; an attribute never renamed got both in one transaction and is
-   unchanged. The restore is the current database with that one datom's
+   earlier one. An attribute installed the usual way got both in one
+   transaction and is unchanged; one named after its `:db/valueType` (or
+   whose ident was retracted and asserted again) is dated to its installation
+   too, which restores the same. The restore is the current database with that one datom's
    transaction moved: a projection, as a current-only dump is. Identity for
    anything else, and for keyword databases, whose datoms hold the name."
   [db]
