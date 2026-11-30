@@ -6,6 +6,16 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **`:db/noHistory` keeps no past value it once kept.** A cardinality-one value
+  written while its attribute still kept history has its assertion in the
+  history index. When the attribute was then switched to `:db/noHistory true`
+  and the value was overwritten or retracted, no retraction was written and
+  the assertion stayed. `d/history` showed the old value as asserted and never
+  retracted, and history exports and the index-build import took it for
+  current. The assertion now leaves the history index with the value, as
+  `:db/noHistory` promises ("past values are not retained"). An `as-of` from
+  before the change no longer shows it. An import replays what its dump
+  carries, unchanged. (0.8, [#TODO])
 - **An unsorted current-only dump restores its transactions in order.** An
   export with `{:history? false :sort? false}` wrote the current schema first,
   so an attribute changed in a later transaction reached the import before the
