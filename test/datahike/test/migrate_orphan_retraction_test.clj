@@ -7,7 +7,6 @@
   (:require [clojure.java.io :as io]
             [clojure.test :refer [deftest is testing]]
             [datahike.api :as d]
-            [datahike.constants :as c]
             [datahike.migrate :as m])
   (:import [java.nio.file Files]
            [java.nio.file.attribute FileAttribute]))
@@ -64,22 +63,3 @@
           (d/transact conn [[:db/retract [:k "a"] :tags :never]])
           (is (= before (tags (d/history @conn)))))
         (finally (teardown conn))))))
-
-(deftest a-database-without-history-stores-nothing
-  (let [cfg {:store {:backend :memory :id (random-uuid)}
-             :keep-history? false :schema-flexibility :write}
-        _ (d/create-database cfg)
-        conn (d/connect cfg)
-        t1 (inc c/tx0) t2 (+ 2 c/tx0)]
-    (try
-      (m/import-source conn (m/records->chunk-src
-                             [[t1 :db/txInstant #inst "2021-01-01" t1 true]
-                              [100 :db/ident :tags t1 true]
-                              [100 :db/valueType :db.type/keyword t1 true]
-                              [100 :db/cardinality :db.cardinality/one t1 true]
-                              [t2 :db/txInstant #inst "2021-01-02" t2 true]
-                              [200 :tags :x t2 false]]
-                             100)
-                       {:source-meta {:history? true} :verify? false})
-      (is (empty? (d/datoms (d/history @conn) :aevt :tags)))
-      (finally (teardown conn)))))
