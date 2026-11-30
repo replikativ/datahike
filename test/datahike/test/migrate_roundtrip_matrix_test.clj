@@ -513,7 +513,7 @@
     :match {:aref? true :path :stream :eids :lookup}}
 
    ;; unsorted dumps: ids, transactions included, are handed out in dump order
-   {:id "A10" :outcome :fails :parts #{:tx-order}
+   {:id "A9" :outcome :fails :parts #{:tx-order}
     :note "the schema pass carries later transactions first, and they get the lower ids"
     :match {:scenario late-schema :path :stream :sort? false :history? false}
     ;; without attribute refs its later schema datom is retracted again (F11 keeps it)
@@ -582,7 +582,7 @@
    {:id "B2" :outcome :fails :parts #{:history}
     :note "the source keeps the intermediate ident as a pair in one transaction; the dump nets it away"
     :match {:scenario :double-rename :path :stream :history? true}}
-   {:id "B1+A10" :outcome :fails :parts #{:current :data-history :tx-order}
+   {:id "B1+A9" :outcome :fails :parts #{:current :data-history :tx-order}
     :note "the value written under the old, re-bound name lands under the new attribute"
     :match {:scenario :rename :path :stream :history? false :sort? false}}
    {:id "B1" :outcome :throws :error :import/corrupt-datom :message "Attribute :p/name is not installed"
