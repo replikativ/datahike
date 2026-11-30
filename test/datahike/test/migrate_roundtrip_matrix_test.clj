@@ -607,12 +607,9 @@
    [;; refs to transactions: `d1-rules`, concatenated below
 
    ;; history the source's own history view does not hold
-    {:id "F6" :outcome :fails :parts #{:current}
-     :note "after many->one the source's history omits values its current state holds"
-     :match {:scenario :card-narrow :aref? false :path :build :history? true}}
-    {:id "F6+A7" :outcome :throws :error :import/verify-failed :message "20 datom(s) were expected and 19"
-     :note "the dump lacks b's current value (F6); the replay drops a's orphan retraction (A7)"
-     :match {:scenario :card-narrow :path :stream :history? true}}
+    {:id "F6" :outcome :fails :parts #{:current :history}
+     :note "after many->one the source's history omits values its current state holds; the export leaves out the orphan retraction that follows (A7)"
+     :match {:scenario :card-narrow :history? true}}
     {:id "A6" :outcome :fails :parts #{:history-avet}
      :note "the index build writes historical AVET by the final schema only"
      :match {:scenario #{:index-toggle :unique-toggle} :aref? false :path :build :history? true}}
