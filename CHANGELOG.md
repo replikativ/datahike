@@ -12,7 +12,7 @@ When something is added, it's typically marked *Experimental*. When the API cont
   `:db/noHistory` off before [#1217]. A later overwrite then records only the
   retraction. The import dropped such a retraction, since nothing current
   matched it, and failed verification. The replay now stores it in history as
-  the dump gives it. (0.8, [#TODO])
+  the dump gives it. (0.8, [#1218])
 - **A value written under `:db/noHistory` is in history once the flag is off.**
   The history view reads a cardinality-one attribute's values from the history
   index, where each write puts its assertion, and a `:db/noHistory` write puts
@@ -1315,6 +1315,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1214]: https://github.com/replikativ/datahike/pull/1214
 [#1216]: https://github.com/replikativ/datahike/pull/1216
 [#1217]: https://github.com/replikativ/datahike/pull/1217
+[#1218]: https://github.com/replikativ/datahike/pull/1218
 [#1208]: https://github.com/replikativ/datahike/pull/1208
 [#1207]: https://github.com/replikativ/datahike/pull/1207
 [#1131]: https://github.com/replikativ/datahike/pull/1131
