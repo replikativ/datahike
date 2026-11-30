@@ -1967,7 +1967,11 @@
    ;; Present only for a dump that renamed an attribute; see
    ;; `manifest/ident-timeline`. A source that is not a dump has none, and
    ;; `resolve-attr-refs` is then a type check that never fires.
-   :ident-timeline (:ident-timeline manifest)
+   ;; A current-only dump written before `manifest/dump-timeline` carries one
+   ;; too, though it installs only the final names: resolved by those.
+   :ident-timeline (cond-> (:ident-timeline manifest)
+                     (and (:ident-timeline manifest) (not (:history? manifest)))
+                     mman/final-names)
    ;; {source eid -> ident} for the source's system entities, so a #sysref
    ;; resolves within the source's own id space; see `system-ids`.
    :system-idents  (:system-idents manifest)})
