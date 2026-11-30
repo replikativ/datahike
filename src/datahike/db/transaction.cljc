@@ -742,7 +742,7 @@
            db))))))
 
 (defn- orphan-key [^Datom datom]
-  [(.-e datom) (.-a datom) (.-v datom) (.-tx datom)])
+  [(.-e datom) (.-a datom) (.-v datom) (datom-tx datom)])
 
 (defn- withdraw-orphan
   "Undo what `with-datom` stored for the replay's retraction `datom` that
@@ -1183,7 +1183,7 @@
                             (or (= :db/ident a-ident) (ds/secondary-index-attr? a-ident)))
                        (assoc ::as-written true)
                        paired? (-> (update :db-after withdraw-orphan
-                                           (dd/datom (.-e datom) (.-a datom) (.-v datom) (.-tx datom) false))
+                                           (dd/datom (.-e datom) (.-a datom) (.-v datom) (datom-tx datom) false))
                                    (update ::orphans disj (orphan-key datom)))
                        true (update-in [:db-after] write)
                        orphan? (update ::orphans (fnil conj #{}) (orphan-key datom))
