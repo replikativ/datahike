@@ -18,7 +18,7 @@ When something is added, it's typically marked *Experimental*. When the API cont
   datom dated to its installation. A current-only dump written by an earlier
   version is resolved by the final names too, so it no longer restores a
   value under the wrong attribute; a sorted one still fails, and needs
-  re-exporting. (0.8, [#TODO])
+  re-exporting. (0.8, [#1221])
 - **A value written under `:db/noHistory` is in history once the flag is off.**
   The history view reads a cardinality-one attribute's values from the history
   index, where each write puts its assertion, and a `:db/noHistory` write puts
@@ -1321,6 +1321,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1214]: https://github.com/replikativ/datahike/pull/1214
 [#1216]: https://github.com/replikativ/datahike/pull/1216
 [#1217]: https://github.com/replikativ/datahike/pull/1217
+[#1221]: https://github.com/replikativ/datahike/pull/1221
 [#1208]: https://github.com/replikativ/datahike/pull/1208
 [#1207]: https://github.com/replikativ/datahike/pull/1207
 [#1131]: https://github.com/replikativ/datahike/pull/1131
