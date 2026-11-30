@@ -717,7 +717,7 @@
    ## What a sink gets, and what it does NOT get
 
    It gets the same `[e a v t op]` records `export-db` writes, in the same
-   `(t, txInstant-first, e, a, op)` order, transformed by the same `:xform`.
+   `(t, kind, e, a, op)` order, transformed by the same `:xform`.
 
    It does NOT get what makes a dump a dump: no manifest, no per-chunk SHA-256,
    no semantic digest, nothing `verify` can later read back. Those are properties
@@ -1251,7 +1251,9 @@
                               was written. The target resolves that ident to its
                               own attribute entity, and it is installed by then
                               BY CONSTRUCTION: the name a datom carries is the one
-                              asserted at the latest t0 <= t, and that assertion
+                              asserted at the latest t0 <= t (t0 < t for a
+                              retraction, which is replayed before the schema
+                              records of its transaction), and that assertion
                               is replayed first. Naming it with the FINAL ident is
                               exactly the bug — the importer meets a datom before
                               its name exists.
@@ -1273,16 +1275,23 @@
       record
       (let [e (:eid a)
             entries (get timeline e)
+            t (nth record 3)
             ident (if (:attribute-refs? (dbi/-config db))
-                    (mman/ident-at timeline e (nth record 3))
+                    ;; a retraction removes a value written before its
+                    ;; transaction, and is replayed before that transaction's
+                    ;; schema records (`sort/sort-key`): it carries the name in
+                    ;; force before a rename in the same transaction
+                    (or (when (and (false? (nth record 4)) (number? t))
+                          (mman/ident-at timeline e (dec t)))
+                        (mman/ident-at timeline e t))
                     (second (last entries)))]
         (when (nil? ident)
           (throw (ex-info (str "The dump names attribute entity " e
                                " by reference, but its ident timeline does not cover"
-                               " transaction " (nth record 3) ". The dump is inconsistent"
+                               " transaction " t ". The dump is inconsistent"
                                " with its own manifest.")
                           {:error :import/unresolvable-attr-ref
-                           :attribute-entity e :t (nth record 3)
+                           :attribute-entity e :t t
                            :timeline entries})))
         (assoc record 1 ident)))))
 
@@ -3418,9 +3427,13 @@
 
    1. Records are `[e a v t op]`: `a` a keyword ident, `v` a real value (`nil` is
       not storable), `t` the source's transaction id, `op` a boolean.
-   2. ORDER is `(t, txInstant-first, e, a, op)` — the same order `export-db` writes
-      and `datahike.migrate.sort/sort-key` documents. Schema before the data that
-      uses it, the tx entity before its own datoms, causally ordered.
+   2. ORDER is `(t, kind, e, a, op)` — the same order `export-db` writes and
+      `datahike.migrate.sort/sort-key` documents. Inside a transaction, `kind`
+      is: its `:db/txInstant`, then data retractions, then schema records, then
+      data assertions, so each record meets the schema it was written under.
+      Records are applied one at a time; a source in plain `(t, e, a, op)`
+      order can fail a transaction that changes the schema and writes data, or
+      hands a unique value to an entity with a lower id.
 
       `op` LAST but REQUIRED, retraction before assertion. It used to be missing
       from this list, which made it missing from every source written against

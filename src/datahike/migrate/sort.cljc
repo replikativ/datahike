@@ -4,19 +4,45 @@
    cap. File IO is synchronous on both JVM and Node."
   (:require [clojure.string :as str]
             [datahike.sort :as sorter]
+            [datahike.schema :as ds]
             [datahike.migrate.cbor :as mcbor]
             [datahike.migrate.fs :as fs]))
 
+(defn- schema-record?
+  "A record that changes the schema: an attribute's definition, an entity spec
+   or a secondary index. Only `:db` namespaces hold these, which keeps the spec
+   checks off the data records."
+  [a]
+  (and (keyword? a)
+       (some-> (namespace a) (str/starts-with? "db"))
+       (or (ds/schema-attr? a) (ds/entity-spec-attr? a) (ds/secondary-index-attr? a))))
+
 (defn sort-key
-  "Export order: transaction, txInstant first, entity, attribute, retract before
-   assert, then value. Arrays are normalized by content and type on both runtimes."
+  "Export order: transaction; inside it the transaction's instant, then the
+   retractions of data, then the schema records, then the assertions of data;
+   then entity, attribute, retraction before assertion, value. Arrays are
+   normalized by content and type on both runtimes.
+
+   A transaction records its net effect: a retraction removes a value written
+   under the schema from before the transaction, an assertion writes one under
+   the schema after it. The importer applies records one at a time, so this is
+   the order that gives each record the schema it was written under: data in
+   the transaction that installs or widens its attribute comes after the schema
+   change, a retraction comes before the `:db/index` or `:db/noHistory` change
+   that would hide it, and a unique value moving to another entity is released
+   before it is taken."
   [record]
-  [(nth record 3)
-   (if (= (nth record 1) :db/txInstant) 0 1)
-   (nth record 0)
-   (str (nth record 1))
-   (if (nth record 4) 1 0)
-   (str (mcbor/norm-val (nth record 2)))])
+  (let [a (nth record 1)
+        added? (nth record 4)]
+    [(nth record 3)
+     (cond (= a :db/txInstant) 0
+           (schema-record? a) 2
+           added? 3
+           :else 1)
+     (nth record 0)
+     (str a)
+     (if added? 1 0)
+     (str (mcbor/norm-val (nth record 2)))]))
 
 (def by-sort-key
   "Comparator implementing export order. Prefer export-order to cache keys."
