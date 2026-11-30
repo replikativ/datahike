@@ -6,6 +6,13 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **A history dump restores a retraction its source holds without the
+  assertion.** Narrowing an attribute from cardinality many to one leaves its
+  earlier values' assertions out of history, and so did switching
+  `:db/noHistory` off before [#1217]. A later overwrite then records only the
+  retraction. The import dropped such a retraction, since nothing current
+  matched it, and failed verification. The replay now stores it in history as
+  the dump gives it. (0.8, [#TODO])
 - **A value written under `:db/noHistory` is in history once the flag is off.**
   The history view reads a cardinality-one attribute's values from the history
   index, where each write puts its assertion, and a `:db/noHistory` write puts
