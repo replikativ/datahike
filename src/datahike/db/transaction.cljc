@@ -1058,7 +1058,7 @@
       report)
     report))
 
-(declare sync-new-attribute-index)
+(declare sync-new-attribute-index follow-history-setting)
 
 (defn- transact-report
   ([report datom] (transact-report report datom false))
@@ -1143,6 +1143,8 @@
                        true (update-in [:db-after] write)
                        (and db-attr? (#{:db/ident :db/index :db/unique :db/valueType} a-ident))
                        (sync-new-attribute-index db (.-e datom))
+                       (and db-attr? (= :db/noHistory a-ident))
+                       (update :db-after follow-history-setting db (.-e datom))
                        collision? (update-in [:db-after :hash] + (hash old))
                        true (update-in [:tx-data] conj datom))]
          ;; ONE resolving lookup, not a resolving predicate plus a raw lookup.
@@ -2277,6 +2279,35 @@
           (update ::new-unique-checks (fnil conj #{}) ident)))
       report)))
 
+(defn- follow-history-setting
+  "After a `:db/noHistory` datom on attribute entity `e`: when the attribute
+   stopped being `:db/noHistory`, put its current values into the temporal
+   indexes. `db-before` is the database before that datom.
+
+   The history view reads a `:db/noHistory` attribute's values from the
+   current index, and a cardinality-one attribute's from the temporal one,
+   where each write puts its assertion. A value written while the flag was on
+   has no such assertion, so once the flag was off it was missing from
+   history, and an overwrite then recorded only its retraction. A history
+   export dropped a current value. Copied here, with their own transactions,
+   at the datom, so writes later in the same transaction find them."
+  [db-after db-before e]
+  (let [ident (let [x (get (dbi/-schema db-after) e)] (when (keyword? x) x))]
+    (if (and ident (dbi/-keep-history? db-after)
+             (dbu/no-history? db-before ident) (not (dbu/no-history? db-after ident))
+             (not (dbu/multival? db-after ident)))
+      (let [indexing? (dbu/indexing? db-after ident)]
+        (reduce (fn [db ^Datom d]
+                  (let [n (:op-count db)]
+                    (cond-> db
+                      true (update :temporal-eavt #(di/-temporal-insert % d :eavt n))
+                      (effects/enabled? db) (effects/emit ident :temporal :temporal-insert d nil)
+                      true (update :temporal-aevt #(di/-temporal-insert % d :aevt n))
+                      indexing? (update :temporal-avet #(di/-temporal-insert % d :avet n))
+                      true (update :op-count inc))))
+                db-after (schema-attr-current-datoms db-after ident)))
+      db-after)))
+
 (defn- follow-index-setting
   "Migration replay: after a `:db/index`, `:db/unique` or `:db/valueType` datom
    on attribute entity `e`, bring AVET in line with whether that attribute is
@@ -2963,7 +2994,9 @@
             ;; source entity.
             (recur (cond-> (transact-report report new-datom upsert?)
                      (contains? #{:db/index :db/unique :db/valueType} a-ident)
-                     (update :db-after follow-index-setting (:db-after report) (.-e new-datom)))
+                     (update :db-after follow-index-setting (:db-after report) (.-e new-datom))
+                     (= :db/noHistory a-ident)
+                     (update :db-after follow-history-setting (:db-after report) (.-e new-datom)))
                    entities
                    (if mapped
                      migration-state
