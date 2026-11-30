@@ -623,19 +623,7 @@
      :match {:scenario :double-rename :path :stream :history? true}}
     {:id "B3" :outcome :fails :parts #{:current :data-history}
      :note "the composite still names its renamed ref component by the old name, so the slot is not remapped"
-     :match {:scenario :rename-tuple-component :aref? true :path :stream :history? false}}
-
-   ;; one transaction
-    {:id "A4" :outcome :throws :error :import/verify-failed :message "Post-import verification failed"
-     :note "cardinality widened and used in one transaction"
-     :match {:scenario :schema-with-data :aref? false :path :stream}
-     :unless {:sort? false :history? false}}
-    {:id "A4" :outcome :throws :error :import/corrupt-datom :message "Attribute :late is not installed"
-     :note "an attribute installed and used in one transaction"
-     :match {:scenario :schema-with-data :aref? true :path :stream}
-     :unless {:sort? false :history? false}}
-    {:id "A5" :outcome :throws :error :import/corrupt-datom :message "because of unique constraint"
-     :match {:scenario :unique-handoff :path :stream :history? true}}]
+     :match {:scenario :rename-tuple-component :aref? true :path :stream :history? false}}]
    (d1-rules :tx-refs #{:current :history :avet :history-avet} #{:current :data-history :avet})
    (d1-rules :tx-ref-tuples #{:current :history} #{:current :data-history})))
 
