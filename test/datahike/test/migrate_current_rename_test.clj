@@ -8,15 +8,18 @@
   (:require [clojure.java.io :as io]
             [clojure.test :refer [deftest is testing]]
             [datahike.api :as d]
-            [datahike.migrate :as m])
+            [datahike.migrate :as m]
+            [datahike.migrate.manifest :as mman])
   (:import [java.nio.file Files]
            [java.nio.file.attribute FileAttribute]))
 
-(defn- fresh []
-  (let [cfg {:store {:backend :memory :id (random-uuid)} :keep-history? true
-             :attribute-refs? true :schema-flexibility :write}]
-    (d/create-database cfg)
-    (d/connect cfg)))
+(defn- fresh
+  ([] (fresh true))
+  ([keep-history?]
+   (let [cfg {:store {:backend :memory :id (random-uuid)} :keep-history? keep-history?
+              :attribute-refs? true :schema-flexibility :write}]
+     (d/create-database cfg)
+     (d/connect cfg))))
 
 (defn- teardown [conn]
   (let [cfg (:config @conn)] (d/release conn) (d/delete-database cfg)))
@@ -36,7 +39,7 @@
             db)))
 
 (defn- round-trip [src opts]
-  (let [dst (fresh)
+  (let [dst (fresh (:keep-history? (:config @src)))
         dir (dump-dir)]
     (try
       (m/export-db @src dir (merge {:history? false} (select-keys opts [:sort?])))
@@ -50,19 +53,42 @@
   ;; `:build-indexes? true` does not take `:attribute-refs?` databases
   [{} {:sort? false}])
 
+(defn- renamed!
+  "`:p/name` written, renamed to `:p/renamed`, and, with `rebind?`, the old
+   name taken by a new attribute of another type."
+  [src rebind?]
+  (d/transact src [{:db/ident :p/name :db/valueType :db.type/string
+                    :db/cardinality :db.cardinality/one}])
+  (d/transact src [{:db/id 5000 :p/name "Ann"}])
+  (d/transact src [{:db/id [:db/ident :p/name] :db/ident :p/renamed}])
+  (when rebind?
+    (d/transact src [{:db/ident :p/name :db/valueType :db.type/long
+                      :db/cardinality :db.cardinality/one}])
+    (d/transact src [{:db/id 5001 :p/name 7}])))
+
 (deftest a-renamed-attribute-restores-under-its-final-name
-  (doseq [rebind? [false true]
+  (doseq [keep-history? [true false]
+          rebind? [false true]
           opts exports]
-    (testing (str (when rebind? "the old name taken by a new attribute, ") (pr-str opts))
-      (let [src (fresh)]
+    (testing (str (when-not keep-history? "without history, ")
+                  (when rebind? "the old name taken by a new attribute, ") (pr-str opts))
+      (let [src (fresh keep-history?)]
         (try
-          (d/transact src [{:db/ident :p/name :db/valueType :db.type/string
-                            :db/cardinality :db.cardinality/one}])
-          (d/transact src [{:db/id 5000 :p/name "Ann"}])
-          (d/transact src [{:db/id [:db/ident :p/name] :db/ident :p/renamed}])
-          (when rebind?
-            (d/transact src [{:db/ident :p/name :db/valueType :db.type/long
-                              :db/cardinality :db.cardinality/one}])
-            (d/transact src [{:db/id 5001 :p/name 7}]))
+          (renamed! src rebind?)
           (is (= [true (named-values @src)] (round-trip src opts)))
           (finally (teardown src)))))))
+
+(deftest a-current-only-dump-written-before-this-fix
+  (testing "it carries the timeline and names the old name before the rename;
+            the import resolves by the final names, the only ones it
+            installs: the unsorted dump restores right, the sorted one fails
+            loudly, neither restores the value under the attribute that took
+            the old name"
+    (let [src (fresh)]
+      (try
+        (renamed! src true)
+        (with-redefs [mman/dump-timeline (fn [db _] (mman/ident-timeline db))
+                      datahike.migrate.manifest/name-from-the-start (fn [_] identity)]
+          (is (= [true (named-values @src)] (round-trip src {:sort? false})))
+          (is (thrown? Exception (round-trip src {}))))
+        (finally (teardown src))))))

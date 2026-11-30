@@ -223,21 +223,32 @@
   [db history?]
   (if history? (ident-timeline db) {}))
 
+(defn final-names
+  "`timeline` naming each attribute by its final ident at every `t`. A
+   current-only dump written before `dump-timeline` carries a timeline; its
+   import resolves by this one, the only names that dump installs."
+  [timeline]
+  (into {} (map (fn [[e entries]] [e [[0 (second (last entries))]]])) timeline))
+
 (defn- name-from-the-start
-  "For a current-only dump: the current `:db/ident` datom of every renamed
-   attribute, moved to the transaction that first named the attribute, so the
-   final name is installed before any datom written under an earlier one. The
-   restore is the current database with that one datom's transaction changed:
-   a projection, as a current-only dump is. Identity for anything else."
+  "For a current-only dump of an `:attribute-refs?` database: an attribute's
+   current `:db/ident` datom moved to the transaction of its `:db/valueType`,
+   which cannot change and so dates the attribute's installation. A renamed
+   attribute's final name is then installed before any datom written under an
+   earlier one; an attribute never renamed got both in one transaction and is
+   unchanged. The restore is the current database with that one datom's
+   transaction moved: a projection, as a current-only dump is. Identity for
+   anything else, and for keyword databases, whose datoms hold the name."
   [db]
-  (let [first-t (into {} (map (fn [[e entries]] [e (first (first entries))]))
-                      (ident-timeline db))]
-    (if (empty? first-t)
-      identity
-      (fn [dm]
-        (if-let [t (and (= :db/ident (a-ident db (nth dm 1))) (get first-t (nth dm 0)))]
-          (d/datom (nth dm 0) (nth dm 1) (nth dm 2) t true)
-          dm)))))
+  (if-not (attribute-refs? db)
+    identity
+    (fn [dm]
+      (if (= :db/ident (a-ident db (nth dm 1)))
+        (let [vt (first (api/datoms db :eavt (nth dm 0) :db/valueType))]
+          (if (and vt (< (long (d/datom-tx vt)) (long (d/datom-tx dm))))
+            (d/datom (nth dm 0) (nth dm 1) (nth dm 2) (d/datom-tx vt) true)
+            dm))
+        dm))))
 
 (defn ident-at
   "The ident attribute-entity `e` carried at time `t`, or nil when `timeline` does
