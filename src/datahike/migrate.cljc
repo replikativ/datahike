@@ -1295,6 +1295,17 @@
    ;; not carry is not a record it lost
    (count (filter #(> (d/datom-tx %) c/tx0) (mman/export-datoms db history?)))))
 
+(defn- imported-datom-count
+  "Count user-transaction datoms (tx > tx0) as the database holds them, for an
+   import to compare with the records its source declares. NOT netted like
+   `user-datom-count`: replay writes one datom per record, a same-transaction
+   pair included, and a source may carry such pairs — a record source, or a dump
+   written before the export netted them. Netting only this side counted fewer
+   datoms than records and failed a complete import."
+  [db history?]
+  (let [src (if history? (api/history db) db)]
+    (count (filter #(> (d/datom-tx %) c/tx0) (api/datoms src :eavt)))))
+
 (defn- with-source-count
   "Add an INDEPENDENT witness of how much the source held.
 
@@ -1773,7 +1784,13 @@
 
 (defn- config-compat! [manifest conn]
   (let [tgt (dbi/-config @conn)
-        src (:source-config manifest)]
+        src (:source-config manifest)
+        ;; A history dump needs a target that keeps history, whatever its
+        ;; config says. A manifest without `:keep-history?` (or with a false
+        ;; one) passed the check below, and the import committed into a
+        ;; historyless target before failing on the history it could not
+        ;; count.
+        src (cond-> src (:history? manifest) (assoc :keep-history? true))]
     (doseq [k config-must-match]
       (when (and (contains? src k) (not= (get src k) (get tgt k)))
         (throw (ex-info (str "Config mismatch on " k
@@ -2185,7 +2202,7 @@
           ;; but on a populated one it is a full index read and paying for it
           ;; when `:verify? false` would be waste.
             live-before (if (and (:merge? opts) (:verify? opts))
-                          (long (user-datom-count db (boolean (:history? source-meta))))
+                          (long (imported-datom-count db (boolean (:history? source-meta))))
                           0)
             max-eid-before (:max-eid db)
           ;; system entities are TRANSLATED, never re-allocated (#508), and
@@ -2429,7 +2446,7 @@
               hist?  (boolean (:history? source-meta))
           ;; What this import ADDED. Identical to the whole-database count for
           ;; the ordinary empty-target import, where `live-before` is 0.
-              live   (- (long (user-datom-count @conn hist?)) live-before)
+              live   (- (long (imported-datom-count @conn hist?)) live-before)
               dropped (long (+ (long (:dropped final)) (long @removed)))
           ;; A translator that DROPS records makes the dump's own count the wrong
           ;; expectation — the mismatch is the transformation working, not a
@@ -2860,6 +2877,11 @@
         config     (:config db0)
         keep-hist? (boolean (:keep-history? config))
         store      (:store db0)
+        ;; The build's nodes go through a pending buffer of its own. The
+        ;; connection's is shared with every transaction committing on it
+        ;; meanwhile, and a flush draining it wrote (or, failing, lost) nodes
+        ;; of a commit that was not the build's.
+        own-store (dwriting/with-own-pending-writes store)
         store-id   (dh-store/canonical-store-id store (:store config))
         ;; 200k, not the export path's 1,000,000.
         ;;
@@ -3099,7 +3121,7 @@
                     index-config (assoc (:index-config config)
                                         :indexed (:db/index rschema)
                                         :sync? build-sync?
-                                        :flush-fn (dwriting/bulk-flush-fn store build-sync?)
+                                        :flush-fn (dwriting/bulk-flush-fn own-store build-sync?)
                                         ;; Grow the checkpoint root as families
                                         ;; complete. Non-parking, synchronous —
                                         ;; the seam's contract in init.cljc.
@@ -3137,11 +3159,19 @@
                     ;; `index-config` above. Passing `build-sync?` here meant a
                     ;; JVM `:sync? false` import awaited a plain map — "No
                     ;; implementation of method: :take! of protocol: ReadPort".
-                    indexes  (<?- (init/build-indexes! store (:index config) index-config rschema
+                    indexes  (<?- (init/build-indexes! own-store (:index config) index-config rschema
                                                        keep-hist?
                                                        #(init/spool-records spool-files spool-codec)
                                                        run-size tmp (:sync? opts)))
-                    fields   (merge sfields indexes
+                    fields   (merge sfields
+                                    ;; Rebound from the build's storage to the
+                                    ;; connection's: a transaction on the
+                                    ;; published database writes its nodes
+                                    ;; through the tree's storage, and only the
+                                    ;; connection's buffer is drained by a commit.
+                                    (into {} (map (fn [[k idx]]
+                                                    [k (di/with-storage (:index config) idx (:storage store))]))
+                                          indexes)
                                     ;; The running maxima from pass 2, for EVERY
                                     ;; mapping. They are folded over the records
                                     ;; AFTER remapping and already count ref values,
@@ -3165,6 +3195,31 @@
                                      ;; hitchhiker-tree — the only index that
                                      ;; reads it — is refused above.
                                      :op-count (:n state)})
+                    ;; ---- verified BEFORE the publish ----
+                    ;; The database the publish would commit, counted while
+                    ;; nothing names it yet: a failed check throws here and
+                    ;; publishes nothing, and the unnamed trees are left to the GC
+                    ;; like those of any other failed build. It used to be
+                    ;; counted after the publish, so a failure left the import
+                    ;; committed behind the exception. Reading it needs the
+                    ;; build's last nodes written first: the cache may have
+                    ;; evicted them, and the commit has not written them yet.
+                    _        (<?- (dwriting/flush-pending-nodes! own-store (:sync? opts)))
+                    live (long (imported-datom-count (merge db0 fields)
+                                                     (boolean (:history? source-meta))))
+                    ;; NET removed by the transducer, exactly as `run-import`
+                    ;; counts it — a transducer may expand as well as filter, so
+                    ;; an input becoming three makes this negative, which RAISES
+                    ;; the expectation. Subtracting it keeps the check meaningful
+                    ;; (records that should have landed and did not are still
+                    ;; caught) rather than either failing spuriously on a working
+                    ;; transformation or being switched off.
+                    dropped (- (long @raw-n) (long (:n state)))
+                    vres (verification-result {:verify? (:verify? opts)
+                                               :source-count (:expected-count source-meta)
+                                               :dropped dropped :live live
+                                               :on-error (:on-error opts)})
+                    verified? (:verified? vres)
                     ;; Awaited the way `flush-batch!` awaits the writer, and for
                     ;; the same reason: `throwable-promise` is derefable AND
                     ;; parkable on the JVM, while ClojureScript has only the
@@ -3178,7 +3233,7 @@
                                            (warn! (str "[datahike.migrate] a checkpoint update failed during this "
                                                        "build (" why "); a collector in another process may have "
                                                        "swept unpublished nodes older than its sweep floor. "
-                                                       "If verification fails below, re-run the import."))))
+                                                       "If the imported database reads back wrong, re-run the import."))))
                                 :cljs nil)
                     p        (dwriter/publish-built-db! conn fields)
                     ;; Captured and rethrown outside the handler (core.async
@@ -3214,20 +3269,6 @@
                                                 :op :publish-built-db})))
                     _        (when (instance? #?(:clj Throwable :cljs js/Error) report)
                                (throw #?(:clj (dt/error->ex-info report) :cljs report)))
-                    live (long (user-datom-count @conn (boolean (:history? source-meta))))
-                    ;; NET removed by the transducer, exactly as `run-import`
-                    ;; counts it — a transducer may expand as well as filter, so
-                    ;; an input becoming three makes this negative, which RAISES
-                    ;; the expectation. Subtracting it keeps the check meaningful
-                    ;; (records that should have landed and did not are still
-                    ;; caught) rather than either failing spuriously on a working
-                    ;; transformation or being switched off.
-                    dropped (- (long @raw-n) (long (:n state)))
-                    vres (verification-result {:verify? (:verify? opts)
-                                               :source-count (:expected-count source-meta)
-                                               :dropped dropped :live live
-                                               :on-error (:on-error opts)})
-                    verified? (:verified? vres)
                     refs (when (:check-refs? opts)
                            (dangling-refs @conn (get opts :dangling-sample 10)))]
                 (when (and refs (pos? (long (:count refs))))
@@ -3702,6 +3743,14 @@
                ;; source — a pooled backend handle leaks otherwise.
                [manifest mem] (try
                                 (let [manifest (<?- (mstore/read-manifest m opts))]
+                                  ;; The SAME guard the filesystem arm gets from
+                                  ;; `open-dump`, and the target's refusals — all
+                                  ;; before the GC root below, so a refused dump
+                                  ;; writes nothing.
+                                  (mman/assert-dump-manifest! manifest source opts)
+                                  (refuse-incomplete-dump! manifest opts)
+                                  (check-capabilities! manifest)
+                                  (check-target! conn manifest opts)
                                   [manifest (estimate-from-manifest manifest (manifest-total-bytes manifest nil) batch-size)])
                                 (catch #?(:clj Throwable :cljs :default) e
                                   (<?- (mstore/close m opts))
@@ -3732,12 +3781,6 @@
                               "import-db carried blobs")
                  [nil nil nil])
                res (try
-                     ;; The SAME guard the filesystem arm gets from `open-dump`.
-                     ;; Inside the `try` so a refused dump still closes the store.
-                     (mman/assert-dump-manifest! manifest source opts)
-                     (refuse-incomplete-dump! manifest opts)
-                     (check-capabilities! manifest)
-                     (check-target! conn manifest opts)
                      (<?- (restore-blobs! conn manifest source opts))
                      (<?- (import-via conn manifest mem
                                       {:chunks (:chunks manifest)
@@ -3760,17 +3803,22 @@
            ;; (the lost atom only hears renewals), and a root we released would
            ;; trivially be gone. Then release inside the guard, like every
            ;; other write this import makes.
-           (when-not (instance? #?(:clj Throwable :cljs js/Error) res)
-             (assert-root-kept! blob-lost "import")
-             (when blob-root (roots/assert-live! @conn blob-root nil {:sync? true})))
-           ;; Deferred past a timed-out write that may still land and name a
-           ;; carried blob (`release-when-landed!`).
-           (let [db root-db]
-             (release-when-landed! opts (fn []
-                                          (try (quiet-release-root! db blob-root stop-blob-renewal!)
-                                               (finally (guard/done! gc-sid gc-token))))))
-           (<?- (mstore/close m opts))
-           (if (instance? #?(:clj Throwable :cljs js/Error) res) (throw res) res))
+           ;; A gate failure becomes the result rather than escaping, so the
+           ;; release and the close below still run.
+           (let [res (if (instance? #?(:clj Throwable :cljs js/Error) res)
+                       res
+                       (try (assert-root-kept! blob-lost "import")
+                            (when blob-root (roots/assert-live! @conn blob-root nil {:sync? true}))
+                            res
+                            (catch #?(:clj Throwable :cljs js/Error) e e)))]
+             ;; Deferred past a timed-out write that may still land and name a
+             ;; carried blob (`release-when-landed!`).
+             (let [db root-db]
+               (release-when-landed! opts (fn []
+                                            (try (quiet-release-root! db blob-root stop-blob-renewal!)
+                                                 (finally (guard/done! gc-sid gc-token))))))
+             (<?- (mstore/close m opts))
+             (if (instance? #?(:clj Throwable :cljs js/Error) res) (throw res) res)))
          (let [dump (open-dump source opts)]
            (if (:legacy? dump)
              ;; `*import-batch-size*` read HERE, so the value is the caller's
@@ -3814,14 +3862,18 @@
                                                       {:op :read-chunk :chunk f}))}
                                             opts))
                            (catch #?(:clj Throwable :cljs :default) e e))]
-                 (when-not (instance? #?(:clj Throwable :cljs js/Error) res)
-                   (assert-root-kept! blob-lost "import")
-                   (when blob-root (roots/assert-live! @conn blob-root nil {:sync? true})))
-                 (let [db root-db]
-                   (release-when-landed! opts (fn []
-                                                (try (quiet-release-root! db blob-root stop-blob-renewal!)
-                                                     (finally (guard/done! gc-sid gc-token))))))
-                 (if (instance? #?(:clj Throwable :cljs js/Error) res) (throw res) res)))))))))))
+                 ;; as on the store arm: a gate failure still releases
+                 (let [res (if (instance? #?(:clj Throwable :cljs js/Error) res)
+                             res
+                             (try (assert-root-kept! blob-lost "import")
+                                  (when blob-root (roots/assert-live! @conn blob-root nil {:sync? true}))
+                                  res
+                                  (catch #?(:clj Throwable :cljs js/Error) e e)))]
+                   (let [db root-db]
+                     (release-when-landed! opts (fn []
+                                                  (try (quiet-release-root! db blob-root stop-blob-renewal!)
+                                                       (finally (guard/done! gc-sid gc-token))))))
+                   (if (instance? #?(:clj Throwable :cljs js/Error) res) (throw res) res))))))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; verify

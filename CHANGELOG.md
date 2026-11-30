@@ -6,6 +6,22 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **An import's verification counts a same-transaction pair, and a failed index build publishes nothing ([#1209]).**
+  A history source holding a value asserted and retracted in one transaction
+  (a record source, or a dump written before #1188 netted such pairs) was
+  imported in full and then failed `:import/verify-failed`, because the target
+  was counted netted and the source was not. Both sides now count every
+  record. A history dump whose manifest lacks `:keep-history?` (or says false) is refused
+  with `:import/config-mismatch` before anything is written, instead of
+  committing into a target without history and failing afterwards. The index
+  build (`:build-indexes? true`) verifies the built database before publishing
+  it, so a failed verification leaves the target empty (under `:on-error
+  :collect`, which reports instead of throwing, it is still published). The
+  build also writes its nodes through a buffer of its own, so a transaction
+  committing on the same connection meanwhile keeps its nodes. A failed streaming
+  import can still leave the batches it committed: delete the target and import
+  again. Not covered: a dump written before #1188 cannot say how a pair ended
+  and is restored as if it ended present; re-export it. (0.8, [#1209])
 - **A connection does not rebuild a head another process moved on every
   deref.** Under the default shared writer ownership, each deref re-reads the
   branch head; once another process had committed, every deref rebuilt the
@@ -1394,6 +1410,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#980]: https://github.com/replikativ/datahike/pull/980
 [#1092]: https://github.com/replikativ/datahike/pull/1092
 [#1090]: https://github.com/replikativ/datahike/pull/1090
+[#1209]: https://github.com/replikativ/datahike/pull/1209
 [#1193]: https://github.com/replikativ/datahike/pull/1193
 [#1194]: https://github.com/replikativ/datahike/pull/1194
 [#1201]: https://github.com/replikativ/datahike/pull/1201

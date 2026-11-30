@@ -1062,7 +1062,19 @@
     (doseq [[k v] kvs]
       (k/assoc store k v {:immutable? true} {:sync? true}))
     (let [pending-ops (mapv (fn [[k v]] (k/assoc store k v {:immutable? true} {:sync? false})) kvs)]
-      (go-try- (doseq [op pending-ops] (<?- op))))))
+      ;; Every started write is awaited before the first failure is rethrown:
+      ;; stopping at the first one let a caller release its GC guard while the
+      ;; later writes were still landing.
+      (go-try-
+       (when-let [e (loop [ops pending-ops, err nil]
+                      (if-let [op (first ops)]
+                        (let [r (async/<! op)]
+                          (recur (rest ops)
+                                 (or err (when (instance? #?(:clj Throwable :cljs js/Error) r) r))))
+                        err))]
+         ;; an Error rethrown by hand is not caught by `go-try-`: the block
+         ;; would die and its channel close empty, which reads as success
+         (throw #?(:clj (dt/error->ex-info e) :cljs e)))))))
 
 (defn- as-awaitable
   "Hand `x` back in the shape the streaming index builder's `await` expects.
@@ -1134,6 +1146,37 @@
            ;; Nothing to do — but the builder AWAITS this, so the async arm still
            ;; has to hand back something awaitable.
            (when-not sync? (as-awaitable nil))))))))
+
+(defn flush-pending-nodes!
+  "Write every node waiting in `store`'s `pending-writes` now rather than at
+   the commit.
+
+   A bulk build calls this to read its database back before publishing it: a
+   pending node the cache has evicted is in neither the cache nor the store,
+   and reading it fails with `:node-not-found`. The build passes a store with
+   its OWN buffer (see `with-own-pending-writes`): the connection's buffer
+   holds the nodes of a transaction committing beside it, which only that
+   commit may write. Same guard contract as `bulk-flush-fn`. Under root fusion
+   the commit would have inlined the roots rather than written them; written
+   here, they are also separate objects that nothing names, which the GC
+   reclaims. Written as one ordered batch on a store that takes one, the way
+   the commit would have written them."
+  [store sync?]
+  (let [kvs (get-and-clear-pending-kvs! store)]
+    ;; one ordered batch where the store takes one, as the commit writes them
+    (if (and (seq kvs) (multi-key-capable? store))
+      (k/multi-assoc store kvs (into {} (map (fn [[k _]] [k {:immutable? true}])) kvs)
+                     {:sync? sync?})
+      (write-pending-kvs! store kvs sync?))))
+
+(defn with-own-pending-writes
+  "`store` with an index storage whose `pending-writes` buffer is a fresh one,
+   everything else shared. A bulk build writes its nodes through it, so its
+   flushes drain only what it built; a tree it built must be rebound to the
+   connection's storage (`di/with-storage`) before it is published."
+  [store]
+  (cond-> store
+    (:storage store) (update :storage assoc :pending-writes (atom []))))
 
 (defn ^:private fencing-required?
   "Did the caller demand fencing for this connection?
