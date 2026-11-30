@@ -17,7 +17,7 @@ When something is added, it's typically marked *Experimental*. When the API cont
   again. An import does the same at the flag, so a dump from a database
   switched on and then overwritten before [#1216] now fails verification by
   the stale assertions it carries; `{:verify? false}` imports it with them
-  removed. (0.8, [#TODO])
+  removed. (0.8, [#1219])
 - **A value written under `:db/noHistory` is in history once the flag is off.**
   The history view reads a cardinality-one attribute's values from the history
   index, where each write puts its assertion, and a `:db/noHistory` write puts
@@ -1320,6 +1320,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1214]: https://github.com/replikativ/datahike/pull/1214
 [#1216]: https://github.com/replikativ/datahike/pull/1216
 [#1217]: https://github.com/replikativ/datahike/pull/1217
+[#1219]: https://github.com/replikativ/datahike/pull/1219
 [#1208]: https://github.com/replikativ/datahike/pull/1208
 [#1207]: https://github.com/replikativ/datahike/pull/1207
 [#1131]: https://github.com/replikativ/datahike/pull/1131
