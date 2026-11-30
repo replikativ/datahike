@@ -6,6 +6,14 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **An unsorted current-only dump restores its transactions in order.** An
+  export with `{:history? false :sort? false}` wrote the current schema first,
+  so an attribute changed in a later transaction reached the import before the
+  earlier transactions, and the import handed out transaction ids in the order
+  it met them. The data was right; `as-of` and `since` on the restore were not.
+  The unsorted export now writes each transaction's own `:db/txInstant` first,
+  in transaction-id order. Dumps written by earlier versions still restore
+  their transactions in dump order. (0.8, [#1214])
 - **The bundled pg-datahike is 0.1.464.** It brings the transactional work since
   0.1.428: faster READ COMMITTED command views and prepared point reads,
   command snapshots with locking reads rechecked on peer commits, failed
@@ -1277,6 +1285,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 - integration factui/reactive?
 
 [#1210]: https://github.com/replikativ/datahike/pull/1210
+[#1214]: https://github.com/replikativ/datahike/pull/1214
 [#1208]: https://github.com/replikativ/datahike/pull/1208
 [#1207]: https://github.com/replikativ/datahike/pull/1207
 [#1131]: https://github.com/replikativ/datahike/pull/1131
