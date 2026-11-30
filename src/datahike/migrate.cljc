@@ -2784,6 +2784,15 @@
      :cljs (.add counter t))
   nil)
 
+(defn- tx-seen?
+  "Has the fold marked `x` as a transaction? Any value: a tuple's ref slot can
+   hold any integer, so the range is checked before anything is subtracted."
+  [counter x]
+  (and (integer? x)
+       #?(:clj (and (<= (long c/tx0) x (+ (long c/tx0) Integer/MAX_VALUE))
+                    (.get ^java.util.BitSet counter (int (- (long x) (long c/tx0)))))
+          :cljs (.has counter x))))
+
 (defn- tx-cardinality [counter]
   #?(:clj (.cardinality ^java.util.BitSet counter)
      :cljs (.-size counter)))
@@ -3027,8 +3036,13 @@
                     ;; owes that in the records themselves.
                     caller-mapping (let [m (:eids opts)]
                                      (when-not (keyword? m) m))
+                    txs      (tx-counter)
                     mapping  (cond
-                               caller-mapping {:eids caller-mapping :tids nil}
+                               ;; a ref to a transaction the dump has reached keeps
+                               ;; its id, as the transaction does; the caller's
+                               ;; mapping is for entities
+                               caller-mapping {:eids caller-mapping
+                                               :tids (fn [x] (when (tx-seen? txs x) x))}
                                (= :allocate (:eids opts))
                                (<?- (ids/build-mapping
                                      {:schema source-schema
@@ -3051,7 +3065,6 @@
                                             (or (ds/schema-attr? a) (ds/entity-spec-attr? a))))
                     ref?     (fn [a] (= :db.type/ref (:db/valueType (get source-schema a))))
                     tuple-slots (memoize #(ids/tuple-ref-slots source-schema %))
-                    txs      (tx-counter)
                     ;; No `try/finally` around the fold to close the spool. In
                     ;; async mode the fold IS a channel, so a `finally` would
                     ;; flush the spool before a record had been read; and there
@@ -3061,6 +3074,11 @@
                     state    (<?- (reduce-source-records
                                    db0 chunk-src opts raw-n
                                    (fn [acc record]
+                                     ;; seen before its records are mapped, so a ref
+                                     ;; to its own transaction is recognised
+                                     (let [t0 (nth record 3)]
+                                       (when (and caller-mapping (integer? t0) (>= t0 (long c/tx0)))
+                                         (tx-seen! txs t0)))
                                      (let [r (if mapping
                                                (ids/apply-mapping mapping source-schema record)
                                                record)
