@@ -6,6 +6,19 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **A dump restores a transaction that changes the schema and writes data under
+  it.** An export now writes a transaction's records in the order their net
+  effect needs: data retractions, then schema, then data assertions. Before,
+  records were ordered by entity id. Data on an entity older than its attribute
+  was then replayed before the schema change it depended on. The import failed,
+  or restored a wrong value and reported a verification failure, when one
+  transaction installed an attribute and used it, or widened a cardinality and
+  added a value. A unique value moved to an older entity in one transaction was
+  refused. A value retracted in the transaction that turned its attribute's
+  `:db/index` off also lost that retraction from the historical index. The
+  import sorts unsorted history dumps into the same order, including ones
+  written by earlier versions. Sorted dumps written by earlier versions keep
+  their order and restore as before. (0.8, [#TODO])
 - **The bundled pg-datahike is 0.1.464.** It brings the transactional work since
   0.1.428: faster READ COMMITTED command views and prepared point reads,
   command snapshots with locking reads rechecked on peer commits, failed
