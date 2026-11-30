@@ -4,8 +4,14 @@
    the attribute then turned `:db/noHistory` and the value was overwritten or
    retracted, no retraction was written and the assertion stayed: history held
    the old value as asserted and never retracted, so `d/history`, a history export
-   and the index-build import took it for current."
-  (:require [clojure.test :refer [deftest testing is]]
+   and the index-build import took it for current.
+
+   The other way round: a value written while the attribute was `:db/noHistory`
+   has no assertion in the temporal index. When the flag was then switched off,
+   history lacked a current value until it was overwritten, and after that held
+   only its retraction."
+  (:require [clojure.java.io :as io]
+            [clojure.test :refer [deftest testing is]]
             [datahike.api :as d]
             [datahike.constants :as c]
             [datahike.migrate :as m]))
@@ -116,3 +122,78 @@
           (is (contains? (secrets (d/history @conn)) [v1 false])
               (str type ": the other value's history is untouched"))
           (finally (teardown conn)))))))
+
+(defn- written-under-no-history! [conn]
+  (d/transact conn [{:db/ident :k :db/valueType :db.type/string
+                     :db/cardinality :db.cardinality/one :db/unique :db.unique/identity}
+                    {:db/ident :secret :db/valueType :db.type/string :db/index true
+                     :db/cardinality :db.cardinality/one :db/noHistory true}])
+  (d/transact conn [{:k "a" :secret "s1"}]))
+
+(def ^:private flag-off {:db/id [:db/ident :secret] :db/noHistory false})
+
+(deftest a-value-written-under-no-history-is-in-history-once-it-is-off
+  (let [conn (fresh)]
+    (try
+      (written-under-no-history! conn)
+      (d/transact conn [flag-off])
+      (is (= #{["s1" true]} (secrets (d/history @conn))))
+      (is (seq (d/datoms (d/history @conn) :avet :secret "s1")))
+      (is (= (:tx (first (d/datoms @conn :aevt :secret)))
+             (:tx (first (d/datoms (d/history @conn) :aevt :secret))))
+          "the value keeps the transaction that wrote it")
+      (testing "an overwrite then records the value's whole history"
+        (d/transact conn [{:k "a" :secret "s2"}])
+        (is (= #{["s1" true] ["s1" false] ["s2" true]} (secrets (d/history @conn))))
+        (is (= #{["s2" true]} (secrets @conn))))
+      (finally (teardown conn)))))
+
+(deftest the-flag-and-an-overwrite-in-one-transaction
+  (testing "switched off first: the value it finds current is kept, then overwritten"
+    (let [conn (fresh)]
+      (try
+        (written-under-no-history! conn)
+        (d/transact conn [flag-off {:k "a" :secret "s2"}])
+        (is (= #{["s1" true] ["s1" false] ["s2" true]} (secrets (d/history @conn))))
+        (finally (teardown conn)))))
+  (testing "overwritten first: the overwrite still falls under :db/noHistory"
+    (let [conn (fresh)]
+      (try
+        (written-under-no-history! conn)
+        (d/transact conn [{:k "a" :secret "s2"} flag-off])
+        (is (= #{["s2" true]} (secrets (d/history @conn))))
+        (finally (teardown conn))))))
+
+(deftest a-history-dump-restores-such-a-value
+  (doseq [overwrite? [false true]]
+    (testing (if overwrite? "overwritten after the flag went off" "still current")
+      (let [src (fresh)
+            dst (fresh)
+            dir (str (java.nio.file.Files/createTempDirectory
+                      "dh-no-history" (make-array java.nio.file.attribute.FileAttribute 0))
+                     "/dump")]
+        (try
+          (written-under-no-history! src)
+          (d/transact src [flag-off])
+          (when overwrite? (d/transact src [{:k "a" :secret "s2"}]))
+          (m/export-db @src dir {:history? true})
+          (is (true? (:verified? (m/import-db dst dir))))
+          (is (= (secrets @src) (secrets @dst)))
+          (is (= (secrets (d/history @src)) (secrets (d/history @dst))))
+          (finally
+            (teardown src) (teardown dst)
+            (run! io/delete-file (reverse (file-seq (.getParentFile (io/file dir)))))))))))
+
+(deftest switching-it-on-and-off-again-repairs-an-older-database
+  (testing "a database switched off before this fix lacks the value in history;
+            switching the flag on and off again copies it"
+    (let [conn (fresh)]
+      (try
+        (written-under-no-history! conn)
+        (with-redefs [datahike.db.transaction/follow-history-setting (fn [db-after _ _] db-after)]
+          (d/transact conn [flag-off]))
+        (is (empty? (secrets (d/history @conn))) "as before this fix")
+        (d/transact conn [{:db/id [:db/ident :secret] :db/noHistory true}])
+        (d/transact conn [flag-off])
+        (is (= #{["s1" true]} (secrets (d/history @conn))))
+        (finally (teardown conn))))))
