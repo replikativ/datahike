@@ -630,11 +630,15 @@
    when it was written while its attribute kept history. AVET too, whatever the
    attribute's index setting now, as purge does."
   [db ^Datom datom a-ident op-count]
-  (cond-> db
-    true (update-in [:temporal-eavt] #(di/-remove % datom :eavt op-count))
-    (effects/enabled? db) (effects/emit a-ident :temporal :remove datom nil)
-    true (update-in [:temporal-aevt] #(di/-remove % datom :aevt op-count))
-    true (update-in [:temporal-avet] #(di/-remove % datom :avet op-count))))
+  (if-some [past ^Datom (some #(when (datom-added %) %)
+                              (dbs/search-temporal-indices
+                               db [(.-e datom) (.-a datom) (.-v datom) (.-tx datom)]))]
+    (cond-> db
+      true (update-in [:temporal-eavt] #(di/-remove % past :eavt op-count))
+      (effects/enabled? db) (effects/emit a-ident :temporal :remove past nil)
+      true (update-in [:temporal-aevt] #(di/-remove % past :aevt op-count))
+      true (update-in [:temporal-avet] #(di/-remove % past :avet op-count)))
+    db))
 
 (defn- with-datom
   "`removing`, for a retraction, is the current datom it removes when the
