@@ -11,9 +11,9 @@ When something is added, it's typically marked *Experimental*. When the API cont
   so an attribute changed in a later transaction reached the import before the
   earlier transactions, and the import handed out transaction ids in the order
   it met them. The data was right; `as-of` and `since` on the restore were not.
-  The unsorted export now writes every transaction's `:db/txInstant` first, in
-  transaction order. Dumps written by earlier versions still restore their
-  transactions in dump order. (0.8, [#TODO])
+  The unsorted export now writes each transaction's own `:db/txInstant` first,
+  in transaction-id order. Dumps written by earlier versions still restore
+  their transactions in dump order. (0.8, [#TODO])
 - **The bundled pg-datahike is 0.1.464.** It brings the transactional work since
   0.1.428: faster READ COMMITTED command views and prepared point reads,
   command snapshots with locking reads rechecked on peer commits, failed

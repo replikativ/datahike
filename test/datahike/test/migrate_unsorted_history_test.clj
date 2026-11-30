@@ -8,7 +8,8 @@
             [clojure.java.io :as io]
             [clojure.test :refer [deftest testing is]]
             [datahike.api :as d]
-            [datahike.migrate :as m])
+            [datahike.migrate :as m]
+            [datahike.migrate.manifest :as mman])
   (:import [java.nio.file Files]
            [java.nio.file.attribute FileAttribute]))
 
@@ -243,3 +244,17 @@
           ;; the instants in transaction-id order: ids follow the source's order
           (is (= (tx-instants @src) (tx-instants @dst)))
           (finally (d/release src) (d/release dst)))))))
+
+(deftest both-export-orders-write-the-same-records
+  (testing "the unsorted export reorders, it does not add or drop: a
+            :db/txInstant written on an ordinary entity is a data record"
+    (doseq [attribute-refs? [false true]
+            history? [false true]]
+      (let [src (fresh attribute-refs?)]
+        (try
+          (populate! src)
+          (d/transact src [{:name "d" :db/txInstant #inst "2001-01-01"}])
+          (is (= (frequencies (mman/export-records @src {:history? history?}))
+                 (frequencies (mman/export-records-streaming @src {:history? history?})))
+              (str "attribute-refs " attribute-refs? ", history " history?))
+          (finally (d/release src)))))))

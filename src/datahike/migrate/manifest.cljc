@@ -532,7 +532,8 @@
    export needs no scratch space — for hard read-only / diskless targets). Three
    lazy reads of `:eavt`, all user-transaction datoms only (tx > tx0):
 
-     1. every transaction's `:db/txInstant`, in transaction order. The replay
+     1. every transaction's own `:db/txInstant` (on the transaction entity), in
+        transaction-id order. The replay
         hands out target transaction ids in the order it first meets a
         transaction, so meeting them all here, oldest first, keeps the restored
         transactions in the source's order. These sit at the end of `:eavt`
@@ -553,7 +554,10 @@
   (let [sys-ents (if (attribute-refs? db) (dbi/-system-entities db) #{})
         sidents  (system-idents db)
         user?    (fn [dm] (> (d/datom-tx dm) c/tx0))
-        instant? (fn [dm] (= :db/txInstant (a-ident db (nth dm 1))))
+        ;; a transaction's own instant; a `:db/txInstant` written on any other
+        ;; entity stays where it was, in the second pass
+        own-instant? (fn [dm] (and (= (nth dm 0) (d/datom-tx dm))
+                                   (= :db/txInstant (a-ident db (nth dm 1)))))
         schema-or-meta? (fn [dm]
                           (let [a (a-ident db (nth dm 1))]
                             (or (ds/schema-attr? a) (ds/meta-attr? a))))
@@ -561,10 +565,14 @@
         renamed  (not-empty (set (keys (ident-timeline db))))
         make     (fn [dm] (datom->record db sys-ents sidents sec-read renamed dm))
         datoms   (fn [] (export-datoms db history?))
-        tx-datoms (fn [] (api/seek-datoms (if history? (api/history db) db) :eavt (inc (long c/tx0))))]
+        ;; the transaction entities, from the end of `:eavt`, netted like `datoms`
+        tx-datoms (fn [] (if history?
+                           (sequence (net-same-tx-pairs db)
+                                     (api/seek-datoms (api/history db) :eavt (inc (long c/tx0))))
+                           (api/seek-datoms db :eavt (inc (long c/tx0)))))]
     (concat
-     (->> (tx-datoms) (filter user?) (filter instant?) (map make))
-     (->> (datoms) (filter user?) (filter schema-or-meta?) (remove instant?) (map make))
+     (->> (tx-datoms) (filter user?) (filter own-instant?) (map make))
+     (->> (datoms) (filter user?) (filter schema-or-meta?) (remove own-instant?) (map make))
      (->> (datoms) (filter user?) (remove schema-or-meta?) (map make)))))
 
 (defn ident-schema
