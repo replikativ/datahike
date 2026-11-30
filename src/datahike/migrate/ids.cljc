@@ -204,8 +204,13 @@
   (let [[e a v t op] record
         ;; structural, matching `build-mapping`: e names the transaction iff e = t
         e' (if (= e t) (lookup-id tids e e) (lookup-id eids e e))
-        ;; a ref may point at a transaction, so :tids is consulted as a fallback
-        ref' (fn [x] (if (number? x) (lookup-id eids x (lookup-id tids x x)) x))
+        ;; a ref may point at a transaction. :tids answers first: an id is a
+        ;; transaction or an entity, never both, and an :eids that is a function
+        ;; answers for every number, transactions included
+        ref' (fn [x] (if (number? x)
+                       (let [t (lookup-id tids x nil)]
+                         (if (some? t) t (lookup-id eids x x)))
+                       x))
         v' (if (and (ref-attr? schema a) (number? v))
              (ref' v)
              (if-let [slots (tuple-ref-slots schema a)]
