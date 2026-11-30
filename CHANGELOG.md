@@ -6,6 +6,14 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **Overwriting a `:db/noHistory` value no longer searches history.** Since
+  [#1216] every overwrite or retraction of a `:db/noHistory` attribute in a
+  database that keeps history searched the history index for the old value's
+  records; on a fresh connection that read history-index nodes from storage
+  and made such writes up to 2.6x slower. The cleanup now happens once, when
+  the flag is switched on, for the attribute's current values. A database
+  switched on before this change is cleaned by switching the flag off and on
+  again. (0.8, [#TODO])
 - **A value written under `:db/noHistory` is in history once the flag is off.**
   The history view reads a cardinality-one attribute's values from the history
   index, where each write puts its assertion, and a `:db/noHistory` write puts

@@ -232,3 +232,18 @@
         (d/transact conn [flag-off])
         (is (= #{["s1" true]} (secrets (d/history @conn))))
         (finally (teardown conn))))))
+
+(deftest switching-it-off-and-on-again-cleans-an-older-database
+  (doseq [card [:db.cardinality/one :db.cardinality/many]]
+    (testing (str card ": a database switched on before the cleanup moved to the
+              switch keeps the value's records; switching the flag off and on
+              again removes them, and a later overwrite leaves history clean")
+      (let [conn (fresh)]
+        (try
+          (with-redefs [datahike.db.transaction/drop-history-setting (fn [db-after _ _] db-after)]
+            (setup! conn card))
+          (d/transact conn [flag-off])
+          (d/transact conn [{:db/id [:db/ident :secret] :db/noHistory true}])
+          (d/transact conn [[:db/retract [:k "a"] :secret "s1"]])
+          (is (empty? (secrets (d/history @conn))))
+          (finally (teardown conn)))))))
