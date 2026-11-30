@@ -95,7 +95,8 @@
         (finally (teardown conn))))))
 
 (deftest odd-values-are-cleaned-too
-  (testing "a tuple (a vector) and false: the cleanup reads the
+  (testing "a tuple (a vector) and false, values a search by value handles
+            differently on some paths, are cleaned too: the cleanup reads the
             entity's history and matches the value, it does not search by it"
     (doseq [[type v1 v2] [[{:db/valueType :db.type/tuple
                             :db/tupleTypes [:db.type/long :db.type/long :db.type/long]}
