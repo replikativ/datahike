@@ -18,6 +18,23 @@ When something is added, it's typically marked *Experimental*. When the API cont
   switched on and then overwritten before [#1216] now fails verification by
   the stale assertions it carries; `{:verify? false}` imports it with them
   removed. (0.8, [#1219])
+- **A dump restores a transaction that changes the schema and writes data under
+  it.** An export now writes a transaction's records in the order their net
+  effect needs: data retractions, then schema, then data assertions. Before,
+  records were ordered by entity id. Data on an entity older than its attribute
+  was then replayed before the schema change it depended on. The import failed,
+  or restored a wrong value and reported a verification failure, when one
+  transaction installed an attribute and used it, or widened a cardinality and
+  added a value. A unique value moved to an older entity in one transaction was
+  refused. A value retracted in the transaction that turned its attribute's
+  `:db/index` off also lost that retraction from the historical index. The
+  import sorts unsorted history dumps into the same order, including ones
+  written by earlier versions. Sorted dumps written by earlier versions keep
+  their order. Under `:attribute-refs? true`, a retraction of an attribute renamed
+  in the same transaction no longer imports from such a dump; export it again.
+  A dump does not record the order a transaction's operations were written in,
+  so a transaction that writes a value and turns `:db/index` or `:db/noHistory`
+  on or off at once restores as if the setting changed first. (0.8, [#1212])
 - **The index build keeps a ref to a transaction on that transaction.** With
   `:build-indexes? true`, a ref naming a transaction (such as `:db/current-tx`
   stored in a ref attribute or a ref element of a tuple) was sent through an
@@ -1344,6 +1361,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 - integration factui/reactive?
 
 [#1210]: https://github.com/replikativ/datahike/pull/1210
+[#1212]: https://github.com/replikativ/datahike/pull/1212
 [#1213]: https://github.com/replikativ/datahike/pull/1213
 [#1214]: https://github.com/replikativ/datahike/pull/1214
 [#1215]: https://github.com/replikativ/datahike/pull/1215
