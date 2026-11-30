@@ -590,10 +590,8 @@
   "D1 for one scenario: the parts its history and its current-only cells get
    wrong. Scalar refs are AVET-indexed, tuple refs are not."
   [scenario history-parts current-parts]
-  (for [[note match] [["the bulk remapper shifts a ref to a transaction under a mapping"
-                       {:aref? false :path :build :eids #{:fn :lookup}}]
-                      ["a ref to a transaction that appears later gets an entity id"
-                       {:aref? false :path :build :sort? true :eids :allocate}]
+  (for [[note match] [["under a caller's mapping, a ref to a transaction that appears later gets an entity id"
+                       {:aref? false :path :build :sort? true :eids #{:fn :lookup}}]
                       ["the same on replay; an unsorted current-only dump writes the transactions first"
                        {:aref? false :path :stream :eids #{:allocate :fn :lookup}}]
                       [":offset is not the identity under attribute refs"
