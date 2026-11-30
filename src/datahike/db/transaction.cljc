@@ -726,7 +726,20 @@
            (and keep-history? indexing?) (update-in [:temporal-avet] #(di/-temporal-insert % removing :avet op-count))
            (and keep-history? indexing?) (update-in [:temporal-avet] #(di/-temporal-insert % prim :avet (inc op-count)))
            true (update :op-count + (if (or keep-history? indexing?) 2 1)))
-         db)))))
+         ;; The replay stores a retraction its dump carries even when nothing
+         ;; current matches it: the source's history held it, without its
+         ;; assertion (a value written under `:db/noHistory`), and dropping
+         ;; it lost a record the dump declares
+         (if (and as-given? keep-history?)
+           (cond-> db
+             true (tracking/changed a-ident schema?)
+             true (update-in [:temporal-eavt] #(di/-temporal-insert % prim :eavt op-count))
+             (effects/enabled? db) (effects/emit a-ident :temporal :temporal-insert prim nil)
+             true (update-in [:temporal-aevt] #(di/-temporal-insert % prim :aevt op-count))
+             indexing? (update-in [:temporal-avet] #(di/-temporal-insert % prim :avet op-count))
+             true (update :hash + (hash prim))
+             true (update :op-count inc))
+           db))))))
 
 (defn- with-temporal-datom
   "Purge `datom` from history and, when `purge-current?`, the current datom
