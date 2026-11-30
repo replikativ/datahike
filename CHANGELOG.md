@@ -6,6 +6,14 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **The index build keeps a ref to a transaction on that transaction.** With
+  `:build-indexes? true`, a ref naming a transaction (such as `:db/current-tx`
+  stored in a ref attribute or a ref element of a tuple) was sent through an
+  `:eids` function or lookup mapping and moved onto an entity id. Under
+  `:allocate`, a ref to a transaction later in the dump got an entity id of its
+  own. Both now name the transaction. Still open: on the streaming import and
+  under a caller's mapping, a ref to a transaction that only appears later in
+  the dump gets an entity id. (0.8, [#TODO])
 - **The bundled pg-datahike is 0.1.464.** It brings the transactional work since
   0.1.428: faster READ COMMITTED command views and prepared point reads,
   command snapshots with locking reads rechecked on peer commits, failed
