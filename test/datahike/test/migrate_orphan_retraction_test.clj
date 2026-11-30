@@ -47,7 +47,8 @@
       (is (contains? (tags (d/history @src)) ["a" :x false]))
       (is (not (contains? (tags (d/history @src)) ["a" :x true])) "the source's own gap (F6)")
       (m/export-db @src dir {:history? true})
-      (is (true? (:verified? (m/import-db dst dir))))
+      (is (true? (:verified? (m/import-db dst dir {:eids :preserve}))))
+      (is (= (:hash @src) (:hash @dst)) "the content hash counts the value as the source does")
       (is (= (tags @src) (tags @dst)))
       (is (= (tags (d/history @src)) (tags (d/history @dst))))
       (finally
