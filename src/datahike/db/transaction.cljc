@@ -625,6 +625,17 @@
     (dd/datom (.-e datom) (.-a datom) (secondary-only-hash (.-v datom)) (.-tx datom) (datom-added datom))
     datom))
 
+(defn- drop-past-value
+  "`db` without `datom`'s assertion in the temporal indexes, where it is only
+   when it was written while its attribute kept history. AVET too, whatever the
+   attribute's index setting now, as purge does."
+  [db ^Datom datom a-ident op-count]
+  (cond-> db
+    true (update-in [:temporal-eavt] #(di/-remove % datom :eavt op-count))
+    (effects/enabled? db) (effects/emit a-ident :temporal :remove datom nil)
+    true (update-in [:temporal-aevt] #(di/-remove % datom :aevt op-count))
+    true (update-in [:temporal-avet] #(di/-remove % datom :avet op-count))))
+
 (defn- with-datom
   "`removing`, for a retraction, is the current datom it removes when the
    caller has already looked it up (see `transact-report`).
@@ -644,6 +655,7 @@
                      (ds/secondary-index-attr? a-ident))
          keep-history? (and (dbi/-keep-history? db)
                             (or as-given? (not (dbu/no-history? db a-ident))))
+         drop-past? (and (dbi/-keep-history? db) (not keep-history?))
          op-count (:op-count db)
          has-secondary? (seq (get-in db [:rschema :db.secondary/index a-ident]))
          secondary-only? (dbu/secondary-only? db a-ident)
@@ -684,6 +696,11 @@
            schema? (apply-schema-datom datom remove-schema)
            keep-history? (update-in [:temporal-eavt] #(di/-temporal-insert % removing :eavt op-count))
            keep-history? (update-in [:temporal-eavt] #(di/-temporal-insert % prim :eavt (inc op-count)))
+           ;; `:db/noHistory` keeps no past values. One written while the
+           ;; attribute still kept history has its assertion in the temporal
+           ;; index (a cardinality-one write puts it there); it goes with it,
+           ;; or history would hold that value asserted and never retracted
+           drop-past? (drop-past-value removing a-ident op-count)
            (and keep-history? (effects/enabled? db)) (effects/emit a-ident :temporal :temporal-insert removing nil)
            (and keep-history? (effects/enabled? db)) (effects/emit a-ident :temporal :temporal-insert prim nil)
            keep-history? (update-in [:temporal-aevt] #(di/-temporal-insert % removing :aevt op-count))
@@ -781,6 +798,10 @@
                            (ds/secondary-index-attr? a-ident))
          keep-history? (and (dbi/-keep-history? db) (not (dbu/no-history? db a-ident))
                             (not= :db/txInstant a-ident))
+         ;; as in `with-datom`: a superseded `:db/noHistory` value leaves the
+         ;; temporal index too, where a write under kept history put it
+         drop-past?    (and old-datom (dbi/-keep-history? db) (dbu/no-history? db a-ident)
+                            (not= :db/txInstant a-ident))
          op-count      (:op-count db)
          has-secondary? (seq (get-in db [:rschema :db.secondary/index a-ident]))
          secondary-only? (dbu/secondary-only? db a-ident)
@@ -803,6 +824,7 @@
 
        true (tracking/changed a-ident (or schema? (ds/entity-spec-attr? a-ident)))
 
+       drop-past?    (drop-past-value old-datom a-ident op-count)
        keep-history? (update-in [:temporal-eavt] #(di/-temporal-upsert % prim :eavt op-count old-datom))
        (and keep-history? (effects/enabled? db)) (effects/emit a-ident :temporal :temporal-upsert prim old-datom)
        true          (update-in [:eavt] #(di/-upsert % prim :eavt op-count old-datom))
