@@ -11,9 +11,13 @@ When something is added, it's typically marked *Experimental*. When the API cont
   database that keeps history searched the history index for the old value's
   records; on a fresh connection that read history-index nodes from storage
   and made such writes up to 2.6x slower. The cleanup now happens once, when
-  the flag is switched on, for the attribute's current values. A database
+  the flag is switched on: a cardinality-one attribute's current values leave
+  the history index, and earlier periods of those values stay. A database
   switched on before this change is cleaned by switching the flag off and on
-  again. (0.8, [#TODO])
+  again. An import does the same at the flag, so a dump from a database
+  switched on and then overwritten before [#1216] now fails verification by
+  the stale assertions it carries; `{:verify? false}` imports it with them
+  removed. (0.8, [#TODO])
 - **A value written under `:db/noHistory` is in history once the flag is off.**
   The history view reads a cardinality-one attribute's values from the history
   index, where each write puts its assertion, and a `:db/noHistory` write puts
