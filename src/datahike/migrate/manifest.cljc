@@ -211,6 +211,34 @@
                         [e sorted]))))
             by-e))))
 
+(defn dump-timeline
+  "The ident timeline a dump of `db` carries: `ident-timeline` for a history
+   dump, none for a current-only one.
+
+   A current-only dump holds an attribute's current `:db/ident` only, so the
+   names a timeline would resolve to before a rename are never installed by
+   its import (and, when a later attribute took an old name, they resolve to
+   that one instead). It names a renamed attribute by its final name
+   throughout, installed from its first transaction: see `name-from-the-start`."
+  [db history?]
+  (if history? (ident-timeline db) {}))
+
+(defn- name-from-the-start
+  "For a current-only dump: the current `:db/ident` datom of every renamed
+   attribute, moved to the transaction that first named the attribute, so the
+   final name is installed before any datom written under an earlier one. The
+   restore is the current database with that one datom's transaction changed:
+   a projection, as a current-only dump is. Identity for anything else."
+  [db]
+  (let [first-t (into {} (map (fn [[e entries]] [e (first (first entries))]))
+                      (ident-timeline db))]
+    (if (empty? first-t)
+      identity
+      (fn [dm]
+        (if-let [t (and (= :db/ident (a-ident db (nth dm 1))) (get first-t (nth dm 0)))]
+          (d/datom (nth dm 0) (nth dm 1) (nth dm 2) t true)
+          dm)))))
+
 (defn ident-at
   "The ident attribute-entity `e` carried at time `t`, or nil when `timeline` does
    not cover `e` (which means the name never changed — the caller`s current
@@ -522,10 +550,11 @@
   (let [sys-ents (if (attribute-refs? db) (dbi/-system-entities db) #{})
         sidents  (system-idents db)
         sec-read (secondary-only-reader db)
-        renamed  (not-empty (set (keys (ident-timeline db))))]
+        renamed  (not-empty (set (keys (dump-timeline db history?))))
+        named    (if history? identity (name-from-the-start db))]
     (->> (export-datoms db history?)
          (filter (fn [dm] (> (d/datom-tx dm) c/tx0)))
-         (map (fn [dm] (datom->record db sys-ents sidents sec-read renamed dm))))))
+         (map (fn [dm] (datom->record db sys-ents sidents sec-read renamed (named dm)))))))
 
 (defn export-records-streaming
   "Lazy seq of encoded records for `db` in a load-safe order WITHOUT sorting (so
@@ -562,8 +591,9 @@
                           (let [a (a-ident db (nth dm 1))]
                             (or (ds/schema-attr? a) (ds/meta-attr? a))))
         sec-read (secondary-only-reader db)
-        renamed  (not-empty (set (keys (ident-timeline db))))
-        make     (fn [dm] (datom->record db sys-ents sidents sec-read renamed dm))
+        renamed  (not-empty (set (keys (dump-timeline db history?))))
+        named    (if history? identity (name-from-the-start db))
+        make     (fn [dm] (datom->record db sys-ents sidents sec-read renamed (named dm)))
         datoms   (fn [] (export-datoms db history?))
         ;; the transaction entities, from the end of `:eavt`, netted like `datoms`
         tx-datoms (fn [] (if history?
@@ -617,7 +647,7 @@
          ;; name and meet one before it is installed, so refusing by name beats
          ;; failing mid-import — and a dump with no rename never declares it, so
          ;; older readers keep reading everything they can read today.
-         (when (seq (ident-timeline db)) [:datahike.migrate/ident-timeline])
+         (when (seq (dump-timeline db history?)) [:datahike.migrate/ident-timeline])
          ;; every declared value type in play
          (into #{}
                (keep (fn [[_ attr]] (:db/valueType attr)))
@@ -722,7 +752,7 @@
     ;; the change invisible to the overwhelmingly common case (and to every
     ;; keyword-attribute dump, where `ident-timeline` is empty by construction —
     ;; see its docstring on why applying one there would be wrong).
-     (let [tl (ident-timeline db)]
+     (let [tl (dump-timeline db history?)]
        (cond-> {} (seq tl) (assoc :ident-timeline tl))))))
 
 ;; ---------------------------------------------------------------------------
