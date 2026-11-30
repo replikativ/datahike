@@ -571,11 +571,6 @@
 ;; unnoticed until the part is right. A cell the index build refuses is never
 ;; a known failure: the refusal comes before anything a rule could describe.
 
-(def ^:private late-schema
-  "The scenarios whose schema is not all installed in their first transaction."
-  #{:card-narrow :card-widen :index-toggle :no-history :schema-with-data :unique-toggle
-    :double-rename})
-
 (defn- d1-rules
   "D1 for one scenario: the parts its history and its current-only cells get
    wrong. Scalar refs are AVET-indexed, tuple refs are not."
@@ -600,31 +595,6 @@
      :note "a lookup-only ILookup mapping is merged into the system-id map"
      :match {:aref? true :path :stream :eids :lookup}}
 
-   ;; unsorted dumps: ids, transactions included, are handed out in dump order
-    {:id "A9" :outcome :fails :parts #{:tx-order}
-     :note "the schema pass carries later transactions first, and they get the lower ids"
-     :match {:scenario late-schema :path :stream :sort? false :history? false}
-    ;; without attribute refs its later schema datom is retracted again (F11 keeps it)
-     :unless {:scenario :unique-toggle :aref? false}}
-    {:id "A3" :outcome :fails :parts #{:tx-order}
-     :match {:scenario (disj late-schema :unique-toggle) :aref? false :path :build
-             :sort? false :history? false :eids :allocate}}
-    {:id "A3" :outcome :fails :parts #{:tx-order}
-     :match {:scenario :card-widen :aref? false :path :build :sort? false :history? true :eids :allocate}}
-    {:id "A3+F6" :outcome :fails :parts #{:tx-order :current}
-     :match {:scenario :card-narrow :aref? false :path :build :sort? false :history? true :eids :allocate}}
-    {:id "A3+A6" :outcome :fails :parts #{:tx-order :schema :current-schema :avet :history-avet}
-     :note "a superseded :db/index true is installed as the final schema"
-     :match {:scenario :index-toggle :aref? false :path :build :sort? false :history? true :eids :allocate}}
-    {:id "A3+A6" :outcome :fails :parts #{:tx-order :history-avet}
-     :match {:scenario :unique-toggle :aref? false :path :build :sort? false :history? true :eids :allocate}}
-    {:id "A3+A8" :outcome :fails :parts #{:tx-order :schema :current-schema :current}
-     :note "a superseded :db/noHistory true is installed as the final schema"
-     :match {:scenario :no-history :aref? false :path :build :sort? false :history? true :eids :allocate}}
-    {:id "A3" :outcome :throws :error :retract/schema :message "Schema with entity id"
-     :match {:scenario :schema-with-data :aref? false :path :build :sort? false :history? true
-             :eids :allocate}}
-
    ;; refs to transactions: `d1-rules`, concatenated below
 
    ;; history the source's own history view does not hold
@@ -634,12 +604,10 @@
     {:id "F6+A7" :outcome :throws :error :import/verify-failed :message "20 datom(s) were expected and 19"
      :note "the dump lacks b's current value (F6); the replay drops a's orphan retraction (A7)"
      :match {:scenario :card-narrow :path :stream :history? true}}
-    {:id "A7" :outcome :fails :parts #{:history}
-     :note "the replay drops a retraction with nothing current to remove (source side: A8)"
+    {:id "A8+A7" :outcome :throws :error :import/verify-failed :message "20 datom(s) were expected and 19"
+     :note (str "a value written under :db/noHistory, then switched off, has no assertion in the source's"
+                " history, only the retraction its overwrite wrote (A8); the replay drops that orphan (A7)")
      :match {:scenario :no-history :path :stream :history? true}}
-    {:id "A8" :outcome :fails :parts #{:current}
-     :note "the source's history keeps an assertion without its retraction; the build trusts it"
-     :match {:scenario :no-history :aref? false :path :build :history? true}}
     {:id "A6" :outcome :fails :parts #{:history-avet}
      :note "the index build writes historical AVET by the final schema only"
      :match {:scenario #{:index-toggle :unique-toggle} :aref? false :path :build :history? true}}
@@ -648,7 +616,7 @@
     {:id "B2" :outcome :fails :parts #{:history :history-avet}
      :note "the source keeps the intermediate ident as a pair in one transaction; the dump nets it away"
      :match {:scenario :double-rename :path :stream :history? true}}
-    {:id "B1+A9" :outcome :fails :parts #{:current :data-history :tx-order}
+    {:id "B1" :outcome :fails :parts #{:current :data-history}
      :note "the value written under the old, re-bound name lands under the new attribute"
      :match {:scenario :rename :path :stream :history? false :sort? false}}
     {:id "B1" :outcome :throws :error :import/corrupt-datom :message "Attribute :p/name is not installed"
