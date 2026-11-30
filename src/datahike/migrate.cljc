@@ -473,8 +473,8 @@
    By default ordering uses an external merge sort, so peak memory is bounded by
    :sort-buffer, independent of database size — but it spills sorted runs to local
    temp files. With `:sort? false` the export uses **no scratch at all** (for hard
-   read-only / diskless targets): it streams schema/tx-entity datoms then data in
-   `:eavt` order straight to the target. The dump is then not in replay order and
+   read-only / diskless targets): it streams the transactions' instants, then
+   schema/tx-entity datoms, then data, in `:eavt` order straight to the target. The dump is then not in replay order and
    its manifest says so (`:sorted? false`); `import-db` sorts a history dump like
    that before replaying it, which needs scratch space on the importing side for
    a dump larger than one `:sort-buffer` window.
