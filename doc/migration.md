@@ -197,6 +197,15 @@ and is the commit marker — a dump directory without a `manifest.edn` is
 incomplete. Export holds an immutable db value, so it is
 consistent even under concurrent writes.
 
+A sorted dump holds the records in transaction order. Inside a transaction it
+writes the transaction's instant first, then the data retractions, then the
+schema datoms, then the data assertions, so the import replays each record
+under the schema it was written with. A transaction that installs or widens an
+attribute and writes to it restores correctly. So does a unique value moved
+from one entity to another in one transaction. Dumps written by earlier
+versions order a transaction's records by entity id instead. They replay as
+before, and such a transaction can fail to import from them.
+
 ### Transforming on the way out: `export-transformed`
 
 `export-db` produces a **faithful** dump and does not take a transform. To
@@ -281,9 +290,7 @@ sorted one, not in transaction order, and its manifest says so
 The sort an unsorted **history** dump skipped happens on import instead:
 `import-db` puts the records into transaction order before replaying them.
 Inside a transaction, records take the order a sorted export writes, so the
-restore is the same as from a sorted dump, including its one known gap: data
-written in the transaction that installs its attribute, on an entity older
-than the attribute, is replayed before the attribute exists. A dump that fits in one `:sort-buffer` window (200 000 records
+restore is the same as from a sorted dump. A dump that fits in one `:sort-buffer` window (200 000 records
 by default) is sorted in memory; a larger one is spooled to scratch files in
 the system temp directory and merge-sorted there. The sorted runs are not
 compressed, so allow scratch space of several times the dump's size. Memory is
@@ -761,8 +768,11 @@ anywhere in between.
 
 1. **Records are `[e a v t op]`** — `a` a keyword ident, `v` a real value (`nil`
    is not storable), `t` the source's transaction id, `op` a boolean.
-2. **Order is `(t, txInstant-first, e, a, op)`** — schema before the data using it,
-   the transaction entity before its own datoms.
+2. **Order is `(t, kind, e, a, op)`.** Inside a transaction, `kind` is: its
+   `:db/txInstant`, then data retractions, then schema datoms, then data
+   assertions. Records are applied one at a time, so this gives each one the
+   schema it was written under. A data retraction sees the schema from before
+   the transaction, a data assertion the schema after it.
 3. **`t` must vary.** The batcher flushes when `t` changes; a source stamping
    every record with one `t` never flushes and buffers the whole stream.
 4. **The source emits its own schema datoms.** The installed schema is derived
