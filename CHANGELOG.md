@@ -6,6 +6,14 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **A history export leaves out a retraction of a value its history never
+  asserted.** Narrowing an attribute from cardinality many to one leaves its
+  earlier values' assertions out of history, and so did switching
+  `:db/noHistory` off before [#1217]; a later overwrite then records only the
+  retraction. The export wrote it, the import had nothing to retract, and
+  failed verification. The export now leaves it out, so a database holding
+  such retractions round-trips; the restored history lacks only those
+  retractions. (0.8, [#TODO])
 - **A value written under `:db/noHistory` is in history once the flag is off.**
   The history view reads a cardinality-one attribute's values from the history
   index, where each write puts its assertion, and a `:db/noHistory` write puts
