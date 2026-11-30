@@ -8,7 +8,8 @@
             [clojure.java.io :as io]
             [clojure.test :refer [deftest testing is]]
             [datahike.api :as d]
-            [datahike.migrate :as m])
+            [datahike.migrate :as m]
+            [datahike.migrate.manifest :as mman])
   (:import [java.nio.file Files]
            [java.nio.file.attribute FileAttribute]))
 
@@ -208,3 +209,52 @@
           (is (true? (:verified? report)))
           (is (zero? (or (:max-tx-drift report) 0)) (str "drift " (:max-tx-drift report))))
         (finally (d/release src) (d/release dst))))))
+
+(defn- by-instant
+  "Each current [key attribute value] with the instant of the transaction that
+   asserted it."
+  [db]
+  (set (d/q '[:find ?n ?a ?v ?inst
+              :where [?e :name ?n] [?e ?a ?v ?tx] [?tx :db/txInstant ?inst]]
+            db)))
+
+(defn- tx-instants [db]
+  (mapv second (sort-by first (d/q '[:find ?tx ?inst :where [?tx :db/txInstant ?inst]] db))))
+
+(deftest an-unsorted-current-only-dump-keeps-transaction-order
+  (testing "the unsorted exporter writes the current schema first, so an
+            attribute changed in a later transaction came before the earlier
+            transactions and got the lower target transaction id"
+    (doseq [attribute-refs? [false true]]
+      (let [src (fresh attribute-refs?)
+            dst (fresh attribute-refs?)
+            dir (dump-dir)]
+        (try
+          (d/transact src [{:db/ident :name :db/valueType :db.type/string
+                            :db/cardinality :db.cardinality/one :db/unique :db.unique/identity}
+                           {:db/ident :tags :db/valueType :db.type/keyword
+                            :db/cardinality :db.cardinality/one}])
+          (d/transact src [{:name "a" :tags :x}])
+          (d/transact src [{:name "b" :tags :y}])
+          (d/transact src [{:db/id [:db/ident :tags] :db/cardinality :db.cardinality/many}])
+          (d/transact src [{:name "a" :tags :z}])
+          (m/export-db @src dir {:history? false :sort? false})
+          (is (true? (:verified? (m/import-db dst dir))))
+          (is (= (by-instant @src) (by-instant @dst)))
+          ;; the instants in transaction-id order: ids follow the source's order
+          (is (= (tx-instants @src) (tx-instants @dst)))
+          (finally (d/release src) (d/release dst)))))))
+
+(deftest both-export-orders-write-the-same-records
+  (testing "the unsorted export reorders, it does not add or drop: a
+            :db/txInstant written on an ordinary entity is a data record"
+    (doseq [attribute-refs? [false true]
+            history? [false true]]
+      (let [src (fresh attribute-refs?)]
+        (try
+          (populate! src)
+          (d/transact src [{:name "d" :db/txInstant #inst "2001-01-01"}])
+          (is (= (frequencies (mman/export-records @src {:history? history?}))
+                 (frequencies (mman/export-records-streaming @src {:history? history?})))
+              (str "attribute-refs " attribute-refs? ", history " history?))
+          (finally (d/release src)))))))
