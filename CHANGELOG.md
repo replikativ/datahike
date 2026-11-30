@@ -13,7 +13,9 @@ When something is added, it's typically marked *Experimental*. When the API cont
   missing from `d/history` and from a history export, which then restored
   without it, until an overwrite, which recorded only its retraction. Switching
   the flag off now copies the attribute's current values into history, with
-  their own transactions. (0.8, [#TODO])
+  their own transactions, inside that transaction: on a large attribute it is a
+  large one. A database switched off before this fix is repaired by switching
+  the flag on and off again. (0.8, [#TODO])
 - **`:db/noHistory` keeps no past value it once kept.** A cardinality-one value
   written while its attribute still kept history has its assertion in the
   history index. When the attribute was then switched to `:db/noHistory true`

@@ -139,6 +139,9 @@
       (d/transact conn [flag-off])
       (is (= #{["s1" true]} (secrets (d/history @conn))))
       (is (seq (d/datoms (d/history @conn) :avet :secret "s1")))
+      (is (= (:tx (first (d/datoms @conn :aevt :secret)))
+             (:tx (first (d/datoms (d/history @conn) :aevt :secret))))
+          "the value keeps the transaction that wrote it")
       (testing "an overwrite then records the value's whole history"
         (d/transact conn [{:k "a" :secret "s2"}])
         (is (= #{["s1" true] ["s1" false] ["s2" true]} (secrets (d/history @conn))))
@@ -180,3 +183,17 @@
           (finally
             (teardown src) (teardown dst)
             (run! io/delete-file (reverse (file-seq (.getParentFile (io/file dir)))))))))))
+
+(deftest switching-it-on-and-off-again-repairs-an-older-database
+  (testing "a database switched off before this fix lacks the value in history;
+            switching the flag on and off again copies it"
+    (let [conn (fresh)]
+      (try
+        (written-under-no-history! conn)
+        (with-redefs [datahike.db.transaction/follow-history-setting (fn [db-after _ _] db-after)]
+          (d/transact conn [flag-off]))
+        (is (empty? (secrets (d/history @conn))) "as before this fix")
+        (d/transact conn [{:db/id [:db/ident :secret] :db/noHistory true}])
+        (d/transact conn [flag-off])
+        (is (= #{["s1" true]} (secrets (d/history @conn))))
+        (finally (teardown conn))))))
