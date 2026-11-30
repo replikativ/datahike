@@ -626,25 +626,32 @@
     datom))
 
 (defn- drop-past-value
-  "`db` without the temporal assertion of `datom`'s `[e a v]` that no retraction
-   follows: the record history kept of the value while its attribute kept
-   history. Found by `[e a v]`, not by `tx`: an equal-value re-assertion moves
-   the current datom's `tx` while the temporal index keeps the earlier one. AVET
-   too, whatever the attribute's index setting now, as purge does."
+  "`db` without any temporal record of `datom`'s `[e a v]`, assertions and
+   retractions alike: `:db/noHistory` keeps no past values, and records of this
+   value exist only from a time the attribute kept history. A cardinality-one
+   write puts its assertion in the temporal index at once, so without this a
+   value overwritten or retracted under `:db/noHistory` stayed in history as
+   asserted and never retracted.
+
+   Read by `[e a]` and matched by value here, not looked up by value: a search
+   pattern validates its value (a vector reads as a lookup ref) and a `false`
+   value bounds a range differently on the hitchhiker tree. AVET too, whatever
+   the attribute's index setting now, as purge does."
   [db ^Datom datom a-ident op-count]
-  (let [past (dbs/search-temporal-indices db [(.-e datom) (.-a datom) (.-v datom)])
-        latest ^Datom (reduce (fn [^Datom m ^Datom d]
-                                (if (or (nil? m) (> (datom-tx d) (datom-tx m))
-                                        (and (= (datom-tx d) (datom-tx m)) (not (datom-added d))))
-                                  d m))
-                              nil past)]
-    (if (and latest (datom-added latest))
-      (cond-> db
-        true (update-in [:temporal-eavt] #(di/-remove % latest :eavt op-count))
-        (effects/enabled? db) (effects/emit a-ident :temporal :remove latest nil)
-        true (update-in [:temporal-aevt] #(di/-remove % latest :aevt op-count))
-        true (update-in [:temporal-avet] #(di/-remove % latest :avet op-count)))
-      db)))
+  (let [v (.-v datom)
+        same? (fn [^Datom d]
+                (try (zero? (dd/compare-value (.-v d) v))
+                     ;; values a comparator cannot order (hash-equal maps under
+                     ;; `:db.type/any`) are not this value
+                     (catch #?(:clj Exception :cljs :default) _ false)))
+        past (into [] (filter same?) (dbs/search-temporal-indices db [(.-e datom) (.-a datom)]))]
+    (reduce (fn [db ^Datom d]
+              (cond-> db
+                true (update-in [:temporal-eavt] #(di/-remove % d :eavt op-count))
+                (effects/enabled? db) (effects/emit a-ident :temporal :remove d nil)
+                true (update-in [:temporal-aevt] #(di/-remove % d :aevt op-count))
+                true (update-in [:temporal-avet] #(di/-remove % d :avet op-count))))
+            db past)))
 
 (defn- with-datom
   "`removing`, for a retraction, is the current datom it removes when the

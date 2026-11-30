@@ -93,3 +93,24 @@
                          {:source-meta {:history? true} :verify? false})
         (is (contains? (secrets (d/history @conn)) ["s1" true]))
         (finally (teardown conn))))))
+
+(deftest odd-values-are-cleaned-too
+  (testing "a vector under :db.type/any and false: the cleanup reads the
+            entity's history and matches the value, it does not search by it"
+    (doseq [[type v1 v2] [[:db.type/any [1 2 3] [4 5 6]]
+                          [:db.type/boolean true false]]]
+      (let [conn (fresh)]
+        (try
+          (d/transact conn [{:db/ident :k :db/valueType :db.type/string
+                             :db/cardinality :db.cardinality/one :db/unique :db.unique/identity}
+                            {:db/ident :secret :db/valueType type
+                             :db/cardinality :db.cardinality/one}])
+          (d/transact conn [{:k "a" :secret v1}])
+          (d/transact conn [{:k "a" :secret v2}])
+          (d/transact conn [{:db/id [:db/ident :secret] :db/noHistory true}])
+          (d/transact conn [[:db/retract [:k "a"] :secret v2]])
+          (is (not (contains? (secrets (d/history @conn)) [v2 true]))
+              (str type ": the retracted value is gone from history"))
+          (is (contains? (secrets (d/history @conn)) [v1 false])
+              (str type ": the other value's history is untouched"))
+          (finally (teardown conn)))))))
