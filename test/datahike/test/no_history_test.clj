@@ -6,7 +6,9 @@
    the old value as asserted and never retracted, so `d/history`, a history export
    and the index-build import took it for current."
   (:require [clojure.test :refer [deftest testing is]]
-            [datahike.api :as d]))
+            [datahike.api :as d]
+            [datahike.constants :as c]
+            [datahike.migrate :as m]))
 
 (defn- fresh []
   (let [cfg {:store {:backend :memory :id (random-uuid)}
@@ -63,4 +65,31 @@
         (d/transact conn [{:k "a" :secret "s1"}])
         (d/transact conn [{:k "a" :secret "s2"}])
         (is (= #{["s1" true] ["s1" false] ["s2" true]} (secrets (d/history @conn))))
+        (finally (teardown conn))))))
+
+(deftest an-import-keeps-what-the-dump-carries
+  (testing "the replay stores the records as given: a dump written before this
+            fix carries the old value's assertion without a retraction, and
+            importing it keeps that record"
+    (let [conn (fresh)
+          t1 (inc c/tx0) t2 (+ 2 c/tx0) t3 (+ 3 c/tx0) t4 (+ 4 c/tx0)
+          records [[t1 :db/txInstant #inst "2021-01-01" t1 true]
+                   [100 :db/ident :k t1 true]
+                   [100 :db/valueType :db.type/string t1 true]
+                   [100 :db/cardinality :db.cardinality/one t1 true]
+                   [100 :db/unique :db.unique/identity t1 true]
+                   [101 :db/ident :secret t1 true]
+                   [101 :db/valueType :db.type/string t1 true]
+                   [101 :db/cardinality :db.cardinality/one t1 true]
+                   [t2 :db/txInstant #inst "2021-01-02" t2 true]
+                   [200 :k "a" t2 true]
+                   [200 :secret "s1" t2 true]
+                   [t3 :db/txInstant #inst "2021-01-03" t3 true]
+                   [101 :db/noHistory true t3 true]
+                   [t4 :db/txInstant #inst "2021-01-04" t4 true]
+                   [200 :secret "s2" t4 true]]]
+      (try
+        (m/import-source conn (m/records->chunk-src records 100)
+                         {:source-meta {:history? true} :verify? false})
+        (is (contains? (secrets (d/history @conn)) ["s1" true]))
         (finally (teardown conn))))))

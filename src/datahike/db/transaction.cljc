@@ -626,19 +626,25 @@
     datom))
 
 (defn- drop-past-value
-  "`db` without `datom`'s assertion in the temporal indexes, where it is only
-   when it was written while its attribute kept history. AVET too, whatever the
-   attribute's index setting now, as purge does."
+  "`db` without the temporal assertion of `datom`'s `[e a v]` that no retraction
+   follows: the record history kept of the value while its attribute kept
+   history. Found by `[e a v]`, not by `tx`: an equal-value re-assertion moves
+   the current datom's `tx` while the temporal index keeps the earlier one. AVET
+   too, whatever the attribute's index setting now, as purge does."
   [db ^Datom datom a-ident op-count]
-  (if-some [past ^Datom (some #(when (datom-added %) %)
-                              (dbs/search-temporal-indices
-                               db [(.-e datom) (.-a datom) (.-v datom) (.-tx datom)]))]
-    (cond-> db
-      true (update-in [:temporal-eavt] #(di/-remove % past :eavt op-count))
-      (effects/enabled? db) (effects/emit a-ident :temporal :remove past nil)
-      true (update-in [:temporal-aevt] #(di/-remove % past :aevt op-count))
-      true (update-in [:temporal-avet] #(di/-remove % past :avet op-count)))
-    db))
+  (let [past (dbs/search-temporal-indices db [(.-e datom) (.-a datom) (.-v datom)])
+        latest ^Datom (reduce (fn [^Datom m ^Datom d]
+                                (if (or (nil? m) (> (datom-tx d) (datom-tx m))
+                                        (and (= (datom-tx d) (datom-tx m)) (not (datom-added d))))
+                                  d m))
+                              nil past)]
+    (if (and latest (datom-added latest))
+      (cond-> db
+        true (update-in [:temporal-eavt] #(di/-remove % latest :eavt op-count))
+        (effects/enabled? db) (effects/emit a-ident :temporal :remove latest nil)
+        true (update-in [:temporal-aevt] #(di/-remove % latest :aevt op-count))
+        true (update-in [:temporal-avet] #(di/-remove % latest :avet op-count)))
+      db)))
 
 (defn- with-datom
   "`removing`, for a retraction, is the current datom it removes when the
@@ -794,7 +800,8 @@
    (with-datom-upsert db datom
      (current-datom-for-ea db (.-e datom) (.-a datom))
      nil))
-  ([db ^Datom datom old-datom tx-meta]
+  ([db ^Datom datom old-datom tx-meta] (with-datom-upsert db datom old-datom tx-meta false))
+  ([db ^Datom datom old-datom tx-meta as-given?]
    (validate-datom-upsert db datom)
    (let [indexing?     (dbu/indexing? db (.-a datom))
          {a-ident :ident} (dbu/attr-info db (.-a datom) :error-on-missing)
@@ -804,8 +811,8 @@
                             (not= :db/txInstant a-ident))
          ;; as in `with-datom`: a superseded `:db/noHistory` value leaves the
          ;; temporal index too, where a write under kept history put it
-         drop-past?    (and old-datom (dbi/-keep-history? db) (dbu/no-history? db a-ident)
-                            (not= :db/txInstant a-ident))
+         drop-past?    (and old-datom (not as-given?) (dbi/-keep-history? db)
+                            (dbu/no-history? db a-ident) (not= :db/txInstant a-ident))
          op-count      (:op-count db)
          has-secondary? (seq (get-in db [:rschema :db.secondary/index a-ident]))
          secondary-only? (dbu/secondary-only? db a-ident)
@@ -1099,7 +1106,7 @@
                              (str/starts-with? n "db")))
              write   (fn [db]
                        (cond
-                         upsert?  (with-datom-upsert db datom old tx-meta)
+                         upsert?  (with-datom-upsert db datom old tx-meta as-given?)
                          as-given? (with-datom db datom tx-meta ::not-looked-up true)
                          added?   (with-datom db datom tx-meta)
                          :else    (with-datom db datom tx-meta removing)))
