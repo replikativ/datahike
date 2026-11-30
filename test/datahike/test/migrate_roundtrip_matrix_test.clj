@@ -604,10 +604,6 @@
     {:id "F6+A7" :outcome :throws :error :import/verify-failed :message "20 datom(s) were expected and 19"
      :note "the dump lacks b's current value (F6); the replay drops a's orphan retraction (A7)"
      :match {:scenario :card-narrow :path :stream :history? true}}
-    {:id "A8+A7" :outcome :throws :error :import/verify-failed :message "20 datom(s) were expected and 19"
-     :note (str "a value written under :db/noHistory, then switched off, has no assertion in the source's"
-                " history, only the retraction its overwrite wrote (A8); the replay drops that orphan (A7)")
-     :match {:scenario :no-history :path :stream :history? true}}
     {:id "A6" :outcome :fails :parts #{:history-avet}
      :note "the index build writes historical AVET by the final schema only"
      :match {:scenario #{:index-toggle :unique-toggle} :aref? false :path :build :history? true}}
