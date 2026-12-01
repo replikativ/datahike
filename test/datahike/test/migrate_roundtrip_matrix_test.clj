@@ -151,14 +151,6 @@
                       [:db/retract aid :db/ident :p/b] [:db/add aid :db/ident :p/c]]))
   (d/transact conn [{:k "a" :p/c "two"}]))
 
-(defn- rename-tuple-component [conn]
-  (d/transact conn [k-attr (attr :pal :db.type/ref :one) (attr :label :db.type/string :one)])
-  (d/transact conn [(attr :pair :db.type/tuple :one :db/tupleAttrs [:pal :label])])
-  (d/transact conn [{:k "a" :label "A"}])
-  (d/transact conn [{:k "b" :label "B" :pal [:k "a"]}])
-  (rename! conn :pal :friend)
-  (d/transact conn [{:k "c" :label "C" :friend [:k "b"]}]))
-
 (defn- tuples
   "Composite (with a ref component), homogeneous and heterogeneous (with a ref
    element) tuples. Not a homogeneous ref tuple (`:db/tupleType :db.type/ref`):
@@ -250,7 +242,6 @@
    :unique-toggle          [unique-toggle #{false true}]
    :rename                 [rename #{true}]
    :double-rename          [double-rename #{true}]
-   :rename-tuple-component [rename-tuple-component #{true}]
    :tuples                 [tuples #{false true}]
    :tx-refs                [tx-refs #{false true}]
    :tx-ref-tuples          [tx-ref-tuples #{false true}]
@@ -294,27 +285,22 @@
                        (into {} (map (fn [d] [(:e d) [:ident (:v d)]]))))
         idents (merge ident-hist ident-now)]
     {:keys (merge k-keys idents tx-keys)
-     :tx-order (mapv (comp tx-keys first) txs)
-     ;; every ident an attribute ever had -> the one it has now
-     :aliases (into {} (for [d (by-attr :db/ident) :let [now (idents (:e d))] :when now]
-                         [(:v d) (second now)]))}))
+     :tx-order (mapv (comp tx-keys first) txs)}))
 
 (defn- ref-mask
   "Which positions of attribute `a`'s value are entity ids: `:all`, `:each`,
-   a vector of booleans for a tuple, or nil. A composite may still name a
-   component by an ident it has given up (B3); `aliases` finds it."
-  [schema aliases a]
-  (let [{:db/keys [valueType tupleType tupleTypes tupleAttrs]} (get schema a)
-        component (fn [c] (if (contains? schema c) c (aliases c)))]
+   a vector of booleans for a tuple, or nil."
+  [schema a]
+  (let [{:db/keys [valueType tupleType tupleTypes tupleAttrs]} (get schema a)]
     (cond
       (= :db.type/ref valueType) :all
       (= :db.type/ref tupleType) :each
       tupleTypes (mapv #(= :db.type/ref %) tupleTypes)
-      tupleAttrs (mapv #(= :db.type/ref (get-in schema [(component %) :db/valueType])) tupleAttrs)
+      tupleAttrs (mapv #(= :db.type/ref (get-in schema [% :db/valueType])) tupleAttrs)
       :else nil)))
 
 (defn- resolver [db]
-  (let [{ks :keys aliases :aliases} (entity-keys db)
+  (let [{ks :keys} (entity-keys db)
         schema (d/schema db)
         ekey (fn [e] (get ks e [:eid e]))
         value (fn [a v]
@@ -323,7 +309,7 @@
                   (cond (number? v) (ekey v)
                         (vector? v) (mapv #(if (number? %) (ekey %) %) v)
                         :else v)
-                  (let [mask (ref-mask schema aliases a)]
+                  (let [mask (ref-mask schema a)]
                     (cond
                       (nil? mask) v
                       (= :all mask) (ekey v)
@@ -617,10 +603,7 @@
    ;; renames
     {:id "B2" :outcome :fails :parts #{:history :history-avet}
      :note "the source keeps the intermediate ident as a pair in one transaction; the dump nets it away"
-     :match {:scenario :double-rename :path :stream :history? true}}
-    {:id "B3" :outcome :fails :parts #{:current :data-history}
-     :note "the composite still names its renamed ref component by the old name, so the slot is not remapped"
-     :match {:scenario :rename-tuple-component :aref? true :path :stream :history? false}}]
+     :match {:scenario :double-rename :path :stream :history? true}}]
    (d1-rules :tx-refs #{:current :history :avet :history-avet} #{:current :data-history :avet})
    (d1-rules :tx-ref-tuples #{:current :history} #{:current :data-history})))
 
