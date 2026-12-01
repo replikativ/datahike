@@ -6,6 +6,14 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **Renaming an attribute that a composite tuple names is refused.** A
+  composite names its components by ident in `:db/tupleAttrs`, which cannot
+  change. Renaming a component under `:attribute-refs? true` stopped the
+  composite from being derived: writes left it unset or stale, silently, and a
+  current-only dump restored the component's references as source ids. The
+  rename now fails with an error naming the composite. Datomic keeps such a
+  composite derived through the old name; Datahike's rule for old names is
+  undecided, so the rename is refused until it is. (0.8, [#TODO])
 - **Overwriting a `:db/noHistory` value no longer searches history.** Since
   [#1216] every overwrite or retraction of a `:db/noHistory` attribute in a
   database that keeps history searched the history index for the old value's
@@ -1378,6 +1386,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1219]: https://github.com/replikativ/datahike/pull/1219
 [#1220]: https://github.com/replikativ/datahike/pull/1220
 [#1221]: https://github.com/replikativ/datahike/pull/1221
+[#TODO]: https://github.com/replikativ/datahike/pull/TODO
 [#1208]: https://github.com/replikativ/datahike/pull/1208
 [#1207]: https://github.com/replikativ/datahike/pull/1207
 [#1131]: https://github.com/replikativ/datahike/pull/1131
