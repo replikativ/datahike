@@ -288,12 +288,11 @@
       (persistent! acc))))
 
 (defn mark [pset]
-  ;; The flushed root address is `_address` on the JVM PersistentSortedSet but
-  ;; `address` on the cljs BTSet (see -merkle-root below) — reading the bare
-  ;; JVM field on cljs always saw nil and wrongly threw here, so GC never ran
-  ;; on ClojureScript.
-  (let [address #?(:jolt (.-address pset) :clj (.-_address ^PersistentSortedSet pset) :cljs (.-address pset))
-        storage #?(:jolt (.-storage pset) :clj (.-_storage ^PersistentSortedSet pset) :cljs (.-storage pset))]
+  ;; The flushed root address and the storage are fields whose names differ per
+  ;; runtime; reading the bare JVM field on cljs always saw nil and wrongly
+  ;; threw here, so GC never ran on ClojureScript. PSS's accessors name them.
+  (let [address (psset/root-address pset)
+        storage (psset/storage pset)]
     (when-not address
       (throw (ex-info "Index needs to be properly flushed before marking."
                       {:type :flush-before-marking})))
@@ -969,10 +968,7 @@
              (-slice [s lo hi order] (psset/slice s lo hi (slice-comparator-constructor order lo hi)))
              (-seed-root! [s n] (set! (.-root s) n) s)
              (-mark [s] (mark s))
-             ;; persistent-sorted-set's warm walk has JVM and ClojureScript
-             ;; arms only.
-             (-warm! [_ _] (throw (ex-info "Warming an index is not supported on Jolt yet."
-                                           {:type :datahike/unsupported-on-jolt :operation :warm}))))
+             (-warm! [s opts] (warm/warm! s opts)))
            (defmethod di/empty-index :datahike.index/persistent-set [_ store order _]
              (let [settings (node/node-settings {:branching-factor (get store :datahike/branching-factor 512)})]
                (psset/sorted-set* (assoc settings :comparator (index-type->cmp-quick order false)

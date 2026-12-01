@@ -55,8 +55,9 @@
         ;; so the reflective lookup was paid per node on every cache miss. These
         ;; were the last two reflection warnings left in datahike's native build.
         ;; 0.5.150 carries the portable nodes Datahike's Jolt build uses
-        ;; (persistent-sorted-set#41).
-        org.replikativ/persistent-sorted-set        {:mvn/version "0.5.150"}
+        ;; (persistent-sorted-set#41); 0.5.151 warms them and makes
+        ;; `root-address` and `storage` public on every runtime (#42).
+        org.replikativ/persistent-sorted-set        {:mvn/version "0.5.151"}
         ;; MAIN deps, not a test alias. `datahike.cbor` is src/, so boring is a
         ;; real runtime dependency: the dump codec and the kabel wire format
         ;; both go through it. It used to be declared only under :test, which

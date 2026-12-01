@@ -9,7 +9,7 @@ Datahike runs on [Jolt 0.8.32](https://github.com/jolt-lang/jolt/releases/tag/v0
 - `export-db` and `import-db`. A dump written on either runtime imports on the other, and doubles, floats, bigdecs with their scale, bigints, instants and refs keep their type and value.
 - The Kabel writer: a Jolt process can connect to a JVM Datahike server with `:writer {:backend :kabel}`, transact through it, and sync a local replica.
 
-Jolt uses persistent-sorted-set's portable nodes for its indices, so the JVM-only fast paths (the mutable forward cursor and the probe-driven query paths) are not used there. Not available on Jolt: the hitchhiker-tree index, the HTTP writer and server, the Java API, JSON through jsonista, and backends other than memory and file. `warm-db`, `warm-index` and `warm-datoms` throw until persistent-sorted-set's warm walk supports Jolt.
+Jolt uses persistent-sorted-set's portable nodes for its indices, so the JVM-only fast paths (the mutable forward cursor and the probe-driven query paths) are not used there. Not available on Jolt: the hitchhiker-tree index, the HTTP writer and server, the Java API, JSON through jsonista, and backends other than memory and file.
 
 ## Known gaps
 
@@ -21,6 +21,7 @@ Jolt uses persistent-sorted-set's portable nodes for its indices, so the JVM-onl
 - `query-scan-resource-test`, `query-lookup-resource-test`: two resource-bound assertions that count the JVM's cursor seeks or chunked consumption.
 - `audit-verify-test`: deep verification of a persistent-sorted-set index.
 - `background-gc-test`, `backfill-effects-portable-test`, `store-test` (needs `count-slice` from persistent-sorted-set).
+- `stress-test`: 10 000 concurrent `transact!` calls. Each pending call holds a thread on Jolt; on a loaded machine the process stalls with thousands of threads.
 
 A bigint in the long range is a `Long` on Jolt, so a `:db.type/bigint` value such as `5N` reads back as `5`.
 

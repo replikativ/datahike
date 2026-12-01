@@ -96,7 +96,6 @@
     datahike.test.specification-test
     datahike.test.store-ref-test
     datahike.test.store-registry-test
-    datahike.test.stress-test
     datahike.test.temporal-insert-test
     datahike.test.time-variance-test
     datahike.test.transact-test
