@@ -153,9 +153,11 @@ path. `{:build-indexes? true}` instead sorts the records and builds the index
 trees from sorted input, writing each node once:
 
 ```clojure
-(dtm/import-from-datomic! dh-conn dtm-conn {:build-indexes? true
-                                            :scratch-dir "/data/scratch"})
+(dtm/import-from-datomic! dh-conn dtm-conn {:build-indexes? true})
 ```
+
+The spool and the sorted files go to `java.io.tmpdir`; for a large database
+that is tens of gigabytes, so point `-Djava.io.tmpdir` at a disk with room.
 
 That path needs final entity ids before it sorts. `import-from-datomic!`
 supplies them by default with `dtm/partition-mapping`, a computed mapping that
@@ -232,16 +234,19 @@ would turn ref remapping off. The derived schema carries tuple declarations
 An id in the transaction partition follows its transaction on both paths: a
 ref to a transaction (an attribute pointing at a tx entity) names it, and a
 fact written later about a past transaction (`[:db/add old-tx :tx/note "x"]`)
-lands on it. Both used to name a phantom entity, and the bulk path aborted on
-the second.
+lands on it, and so does a tuple's ref slot that names a transaction. They
+used to name a phantom entity, and the bulk path aborted on the second and the
+third.
 
 Ref **elements** inside tuples (a ref component of a composite
 `:db/tupleAttrs`, a `:db.type/ref` slot of `:db/tupleTypes`) are remapped by
-datahike's importer once [#1125] is in, on both paths: the streaming path reads
-the tuple declarations from the target's schema, the bulk path from the derived
-`:schema` above. Without it they are imported as raw Datomic ids.
+datahike's importer on both paths: the streaming path reads the tuple
+declarations from the target's schema, the bulk path from the derived
+`:schema` above.
 
-[#1125]: https://github.com/replikativ/datahike/pull/1125
+A Datomic database whose entity counter has passed 536 870 912 (`tx0`) is
+refused on this path (`:datomic/partition-0-reaches-tx0`): its partition-0 ids
+from there on look like datahike transaction ids.
 
 ## Memory
 

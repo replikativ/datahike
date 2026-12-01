@@ -114,6 +114,7 @@
   (:require [datomic.api :as dt]
             [datahike.migrate :as m]
             [datahike.migrate.cbor :as mcbor]
+            [datahike.migrate.ids :as ids]
             [datahike.constants :as const]
             [replikativ.logging :as log])
   (:import [datomic Datom]))
@@ -572,6 +573,15 @@
                        (or (not= :range kind) (= (long count) (inc (- (long max) (long min))))))
           (refuse-params! "a region's :min/:max/:count do not describe an id set in its partition"
                           params {:region r}))
+        ;; partition 0's ids are its raw counter. From tx0 on they look like
+        ;; datahike transaction ids, which the mapping leaves to the import's
+        ;; own :tids, so such an id would land on a transaction
+        (when (and (zero? (long partition)) (>= (long max) (long const/tx0)))
+          (throw (ex-info (str "The Datomic database's partition 0 holds ids up to " max
+                               ", at or above tx0 (" const/tx0 "), where datahike's transaction"
+                               " ids begin. A partition-mapping cannot tell them from transaction"
+                               " ids.")
+                          {:error :datomic/partition-0-reaches-tx0 :max max :tx0 const/tx0})))
         (when-not (= (long start) next-start)
           (refuse-params! (str "region of partition " partition " starts at " start
                                ", not right after the previous one (" next-start ")")
@@ -834,8 +844,10 @@
    transaction, which is the shape datahike expects and `export-db` writes; a
    fact written later about a past transaction lands on that transaction; and a
    ref to a transaction names it. The importer then maps those through its
-   `:tids` like any other transaction id."
-  [{:keys [t data]} idents refs dropped {:keys [provenance? extra renamed-attrs]}]
+   `:tids` like any other transaction id. A tuple's ref slot (`tuple-slots`,
+   from `ids/tuple-ref-slots`) is an id like a ref value and is rewritten the
+   same way."
+  [{:keys [t data]} idents refs dropped {:keys [provenance? extra renamed-attrs tuple-slots]}]
   (let [dh-t   (datomic-t->dh-t t)
         tx-eid (dt/t->tx t)
         ;; tx-META: `e` equal to `t` makes these datoms ABOUT the transaction.
@@ -866,6 +878,11 @@
                                ;; (`partition-mapping`).
                                (and (refs a) (tx-eid? v))
                                (datomic-t->dh-t (dt/tx->t v))
+                               ;; the same in a tuple's ref slot
+                               (and (tuple-slots a) (sequential? v))
+                               (mapv (fn [slot x]
+                                       (if (and slot (tx-eid? x)) (datomic-t->dh-t (dt/tx->t x)) x))
+                                     (tuple-slots a) v)
                                ;; :db.type/uri has no datahike type; carry the string
                                (instance? java.net.URI v) (str v)
                                :else v)
@@ -1016,6 +1033,10 @@
    (let [[db basis] (source-db conn basis-t)
          idents  (ident-map db)
          refs    (ref-attr-idents db)
+         ;; ident -> which slots of its tuple hold ids
+         tuple-slots (let [schema (attribute-schema db)]
+                       (into {} (keep (fn [a] (when-let [s (ids/tuple-ref-slots schema a)] [a s])))
+                             (keys schema)))
          ;; The attributes the SNAPSHOT above cannot name correctly. Read once,
          ;; like the snapshot, and exposed on the chunk-src so `import-source`
          ;; can be handed it as `:source-meta`.
@@ -1038,6 +1059,7 @@
                                          (tx->records tx idents refs dropped
                                                       {:provenance? provenance?
                                                        :renamed-attrs renamed
+                                                       :tuple-slots tuple-slots
                                                        ;; only with the log's FIRST
                                                        ;; transaction, whichever chunk
                                                        ;; that turns out to be in

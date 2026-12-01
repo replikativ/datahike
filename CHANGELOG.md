@@ -6,7 +6,7 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
-- **`import-from-datomic!` builds indexes directly (experimental) ([#1129]).**
+- **`import-from-datomic!` builds indexes directly** — *Experimental.*
   `{:build-indexes? true}` now works for a Datomic source end to end: the
   ident-keyed `:schema` is derived from Datomic, and the entity ids default to
   the new `dtm/partition-mapping`. It packs every source id exactly (the k-th id
@@ -16,12 +16,14 @@ When something is added, it's typically marked *Experimental*. When the API cont
   source at one basis-t (`{:basis-t t}` for an earlier one), and a mapping
   passed in is checked against it, against the source's id bounds and against
   the target's ids before anything is scanned or written. A caller mapping that
-  leaves a negative id unnamed is refused on that path
-  (`:import/eid-below-e0`) instead of being written as is.
-- **Datomic transaction ids follow their transaction ([#1129]).** A ref to a
-  transaction, and a fact written later about a past transaction, used to land
-  on a phantom entity on import (the bulk path aborted on the second). The
-  generic index-build `:allocate` mapping also put such facts on a new entity.
+  leaves a negative id unnamed is refused on that path (`:import/eid-below-e0`)
+  instead of being written as is. Not resumable yet. (0.8, [#1129])
+- **Datomic transaction ids follow their transaction** — a ref to a
+  transaction, a tuple's ref slot naming one, and a fact written later about a
+  past transaction used to land on a phantom entity on import, and the
+  streaming path still verified; the bulk path aborted. They now name the
+  transaction on every path. The generic index-build `:allocate` mapping also
+  put such facts on a new entity. (0.8, [#1129])
 - **A composite tuple's components keep their names.** A composite names its
   components by ident in `:db/tupleAttrs`, which cannot change, and derives
   its value through those names. Renaming a component, retracting its ident,

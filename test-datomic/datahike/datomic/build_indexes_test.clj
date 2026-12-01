@@ -195,6 +195,37 @@
                 (is (< (:max-eid db) const/tx0)))
               (finally (teardown conn)))))))))
 
+(deftest a-transaction-in-a-tuple-ref-slot
+  (testing "a tuple's ref slot naming a transaction names that transaction, on
+            every path. The bulk path aborted with :datomic/eid-outside-mapping;
+            the streaming path wrote a phantom entity and verified."
+    (with-datomic
+      (fn [c]
+        (tx! c #inst "2021-01-01" [{:db/ident :p/name :db/valueType :db.type/string
+                                    :db/cardinality :db.cardinality/one}
+                                   {:db/ident :p/seen :db/valueType :db.type/tuple
+                                    :db/tupleTypes [:db.type/ref :db.type/long]
+                                    :db/cardinality :db.cardinality/one}])
+        (let [r (tx! c #inst "2021-01-02" [{:p/name "Ann"}])
+              old-tx (dt/t->tx (dt/basis-t (:db-after r)))]
+          (tx! c #inst "2021-01-03" [{:p/name "Bob" :p/seen [old-tx 1]}])
+          (dt/tx->t old-tx)))
+      (fn [c old-t]
+        (doseq [opts [{} {:build-indexes? true} {:build-indexes? true :eids :allocate}]]
+          (let [conn (fresh)]
+            (try
+              (let [r (dtm/import-from-datomic! conn c opts)
+                    db @conn]
+                (is (true? (:verified? r)) (pr-str opts))
+                (is (= #{["Bob" old-t "Ann" 1]}
+                       (d/q '[:find ?n ?t ?a ?k
+                              :where [?e :p/seen ?s] [?e :p/name ?n]
+                              [(untuple ?s) [?tx ?k]] [?tx :datomic/t ?t]
+                              [?ae :p/name ?a ?tx]]
+                            db))
+                    (str "the slot names the transaction that wrote Ann " (pr-str opts))))
+              (finally (teardown conn)))))))))
+
 (deftest refs-to-ids-with-no-datoms-of-their-own
   (testing "A ref may name an id that never had a datom: never minted, excised, or
             in a partition nothing else uses. It needs a target id too. History
@@ -400,4 +431,13 @@
            (err #(dtm/params->mapping (assoc-in params [:regions 1 :start]
                                                 (get-in params [:regions 0 :start]))
                                       *dtm*)))
-        "overlapping")))
+        "overlapping")
+    (let [r0 (first regions)
+          n (:count r0)]
+      (is (zero? (:partition r0)))
+      (is (= :datomic/partition-0-reaches-tx0
+             (err #(dtm/params->mapping (assoc-in params [:regions 0]
+                                                  (assoc r0 :kind :range :min const/tx0
+                                                         :max (+ const/tx0 (dec n))))
+                                        *dtm*)))
+          "partition 0 ids from tx0 on look like transaction ids"))))
