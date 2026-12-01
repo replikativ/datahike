@@ -31,6 +31,7 @@
    [datahike.query.resolve :as qr]
    #?(:clj [datahike.query.logical :as logical])
    #?(:clj [datahike.query.lower :as lower])
+   [datahike.db :as ddb]
    #?(:cljs [datahike.db :refer [DB AsOfDB SinceDB HistoricalDB]])
    #?(:cljs [datahike.query.execute :as execute])
    #?(:cljs [datahike.query.logical :as logical])
@@ -1184,7 +1185,8 @@
 
 (defn lookup-ref? [form]
   ;; Using looks-like? here is quite inefficient.
-  (and (vector? form)
+  ;; A list is a lookup ref too, as in Datomic and `dbu/entid`.
+  (and (sequential? form)
        (= 2 (count form))
        (attr? (first form))))
 
@@ -3858,13 +3860,29 @@
   n)
 
 (defn- db-cache-key
-  "Compute the cache identity key for a DB snapshot."
+  "Key of a DB snapshot in the result cache. The snapshot mark decides (see
+   `datahike.db/new-snapshot`): the content cannot name a value, since the
+   additive `:hash` omits the tx and collides, and the commit id derives from
+   it. A value without a mark (a transaction's value in progress) is not
+   cached. Store, branch, the counters, the schema and the ident map only
+   guard the mark. All are cheap: the maps are persistent, cache their hash,
+   and are the same instance across data transactions."
   [db]
-  [(:hash db) (:max-tx db) (:max-eid db)])
+  (let [config (:config db)]
+    [(ddb/snapshot-id db) (:store config) (:branch config)
+     (:hash db) (:max-tx db) (:max-eid db) (:schema db) (:ident-ref-map db)]))
+
+(defn- src-var? [x]
+  (and (symbol? x) (clojure.string/starts-with? (name x) "$")))
 
 (defn- extract-query-attr-deps
-  "Extract the set of attributes referenced in where-clauses.
-   Returns a set of keywords/symbols, or :all if deps cannot be determined.
+  "The attributes the where clauses read, or :all when that is not known.
+   Known: a data pattern on the default source with a keyword (or, under
+   `:attribute-refs?`, entity id) attribute; a predicate or function call that
+   is not handed a source and binds nothing; and not/or/and over those.
+   Anything else (a variable or missing attribute, another source, a rule,
+   `missing?`, `get-else`, a function given `$`, a function binding an output,
+   which may build a lookup ref) is :all. See `query-attr-deps` for the rest.
    Uses a work-queue loop so :all short-circuits cleanly without nested reduces."
   [where-clauses]
   (loop [clauses where-clauses
@@ -3873,62 +3891,48 @@
       attrs
       (let [[clause & rest-clauses] clauses]
         (cond
-          ;; Data pattern: [?e :attr ?v] or with src-var [$ ?e :attr ?v]
-          (and (vector? clause) (not (vector? (first clause))))
-          (let [f (first clause)
-                src? (and (symbol? f) (clojure.string/starts-with? (name f) "$"))
-                a (if src? (nth clause 2 nil) (second clause))]
-            (if (symbol? a)
-              ;; Variable in attribute position — query touches all attributes
-              :all
-              (recur rest-clauses
-                     (if (some? a)
-                       (conj attrs a)
-                       attrs))))
+          ;; Predicate [(f arg …)]; a function call binding an output is not
+          ;; on the list
+          (and (vector? clause) (seq? (first clause)))
+          (if (or (next clause) (some src-var? (rest (first clause))))
+            :all
+            (recur rest-clauses attrs))
 
-          ;; Predicate/function clause [(> ?a 50)] — deps come from binding
-          ;; pattern clauses, safe to skip.
-          (and (sequential? clause) (vector? (first clause)))
-          (recur rest-clauses attrs)
-
-          ;; or / not / and / or-join / not-join — add sub-clauses to work queue
-          (and (sequential? clause) (symbol? (first clause)))
-          (let [op-name (name (first clause))]
-            (case op-name
-              ("or" "and" "not")
-              (recur (into rest-clauses (rest clause)) attrs)
-
-              ("or-join" "not-join")
-              ;; Skip the binding-var vector (second element)
-              (recur (into rest-clauses (rest (rest clause))) attrs)
-
-              ;; Unknown: rule call, get-else, etc. — cannot determine attr deps
+          ;; Data pattern: [?e :attr ?v …], [[:id 1] :attr ?v], [$ ?e :attr …]
+          (vector? clause)
+          (let [pattern (if (src-var? (first clause))
+                          (when (= '$ (first clause)) (rest clause))
+                          clause)
+                a (second pattern)]
+            (if (or (keyword? a) (number? a))
+              (recur rest-clauses (conj attrs a))
               :all))
 
-          ;; Unknown shape — skip
-          :else (recur rest-clauses attrs))))))
+          ;; or / not / and / or-join / not-join — add sub-clauses to work queue
+          (and (seq? clause) (symbol? (first clause)))
+          ;; Only the unqualified special forms: `demo/or-join` is a rule.
+          (case (first clause)
+            (or and not)
+            (recur (into rest-clauses (rest clause)) attrs)
 
-(defn- extract-find-pull-attr-deps
-  "Extract the set of attributes referenced in pull patterns within :find.
-   Returns a set of keywords, or :all for wildcard pulls or unresolvable patterns."
-  [find-clause]
-  (let [find-elements (dpip/find-elements find-clause)]
-    (reduce
-     (fn [attrs el]
-       (if (= attrs :all)
-         (reduced :all)
-         (if (instance? Pull el)
-           (let [pattern (:pattern el)]
-             (if-not (sequential? pattern)
-                ;; Pattern is a variable bound via :in — cannot determine attrs
-               (reduced :all)
-               (let [spec (dpp/parse-pull pattern)]
-                 (if (:wildcard? spec)
-                   (reduced :all)
-                   (into attrs (keys (:attrs spec)))))))
-           attrs)))
-     #{}
-     find-elements)))
+            (or-join not-join)
+            ;; Skip the binding-var vector (second element)
+            (recur (into rest-clauses (rest (rest clause))) attrs)
+
+            ;; A rule call, or a clause on another source
+            :all)
+
+          :else :all)))))
+
+(defn- extract-find-attr-deps
+  "What the :find elements read beyond the where clauses: nothing, or :all for
+   a pull (its pattern reaches here as a parsed constant, so it is not read)
+   or an element given a source, such as `(aggregate ?f $ ?x)`."
+  [find-form find-clause]
+  (if (or (some #(instance? Pull %) (dpip/find-elements find-clause))
+          (some src-var? (tree-seq coll? seq find-form)))
+    :all
+    #{}))
 
 (defn- merge-attr-deps
   "Merge two attr-dep sets. :all dominates."
@@ -3937,6 +3941,97 @@
     (= a :all) :all
     (= b :all) :all
     :else (into a b)))
+
+(defn- data-patterns
+  "The data patterns of where clauses, nested ones included, without a `$`
+   source prefix. Shapes `extract-query-attr-deps` does not know make the
+   query read everything, so they need not be found here."
+  [clauses]
+  (mapcat (fn [c]
+            (cond
+              (and (vector? c) (seq? (first c))) nil
+              (vector? c) [(if (src-var? (first c)) (vec (rest c)) c)]
+              (seq? c) (data-patterns (case (first c)
+                                        (or-join not-join) (drop 2 c)
+                                        (rest c)))
+              :else nil))
+          clauses))
+
+(defn- may-resolve-lookup-ref?
+  "Whether a query may resolve a lookup ref: the only way the datoms of a unique
+   attribute it does not name reach its answer (`dbu/entid` on `[attr value]`;
+   everything else consults only the `:db/unique` flag, a schema change). True
+   when its clauses or inputs hold a two-element collection that does not
+   start with a variable, or a variable bound in a value position also stands
+   in an entity, value or transaction position of another pattern (a stored value, of any
+   declared type since the direct load path does not check it, is resolved
+   there). A function binding an output, a pull and rules count as reading
+   everything already."
+  [where-clauses inputs]
+  (boolean
+   (or (some #(and (sequential? %) (= 2 (count %)) (not (symbol? (first %))))
+             ;; each clause and each input a root: the lists holding them
+             ;; are not values
+             (mapcat #(tree-seq coll? seq %) (concat where-clauses inputs)))
+       (let [patterns (data-patterns where-clauses)
+             var? #(and (symbol? %) (not= '_ %))
+             uses (frequencies (mapcat (fn [[e _ v tx]] (filter var? [e v tx])) patterns))]
+         (some (fn [[_ _ v]] (and (var? v) (< 1 (uses v)))) patterns)))))
+
+(defn- query-attr-deps
+  "The attributes a query reads, or :all. Beyond the where clauses and :find:
+   `:db/ident`, since a keyword in entity or value position resolves through
+   it, and every unique attribute when the query may resolve a lookup ref
+   (`may-resolve-lookup-ref?`). :all when the database is bound to anything
+   but `$`, or the query takes rules (they may shadow `or`, `not`, …)."
+  [db query inputs]
+  (let [in (:in query)
+        where-attrs (extract-query-attr-deps (:where query))]
+    (if (or (and (seq in) (not= '$ (first in)))
+            (some #(and (symbol? %) (clojure.string/starts-with? (name %) "%")) in)
+            (= :all where-attrs))
+      :all
+      (-> where-attrs
+          (merge-attr-deps (extract-find-attr-deps
+                            (:find query) (:qfind (memoized-parse-query query))))
+          (merge-attr-deps (cond-> #{:db/ident}
+                             (may-resolve-lookup-ref? (:where query) inputs)
+                             (into (dbi/-attrs-by db :db/unique))))))))
+
+(defn- plain-input?
+  "Whether an input can be part of the cache key: a scalar, a function, or a
+   persistent vector, list, set or map of those, metadata included. Anything
+   else (a database, a Datom, whose equality ignores the tx, a record, a host
+   or mutable object) makes the query uncached."
+  [x]
+  (cond
+    (or (nil? x) (string? x) (number? x) (keyword? x) (symbol? x)
+        (boolean? x) (char? x) (uuid? x) (inst? x) (fn? x))
+    true
+
+    (and (or (vector? x) (seq? x) (set? x) (map? x))
+         (not (record? x)) (not (dbu/db? x)))
+    (and (every? plain-input? x) (plain-input? (meta x)))
+
+    :else false))
+
+(defn- canonical-attr-deps
+  "The attributes a query depends on, by current ident. Under
+   `:attribute-refs?` a query may name an attribute by an alias (the old ident
+   kept after a rename) or by its entity id, while a write's modified
+   attributes are named by current ident (see `propagate-query-cache`
+   callers); without this a write through the new name would not invalidate
+   a query through the old one."
+  [db deps]
+  (let [ident-ref-map (:ident-ref-map db)
+        ref-ident-map (:ref-ident-map db)]
+    (if (or (= :all deps) (not (:attribute-refs? (:config db))))
+      deps
+      (into #{}
+            (map (fn [a]
+                   (let [ref (if (number? a) a (get ident-ref-map a))]
+                     (get ref-ident-map ref a))))
+            deps))))
 
 (defn- result-cache-get
   "Look up a cached query result for the given DB."
@@ -3983,17 +4078,37 @@
                                 (vary-meta assoc ::weight (+ (- old-total replaced) w)))]
                  (assoc lru dk bucket)))))))
 
+(def ^:private purge-ops
+  #{:db/purge :db.purge/entity :db.purge/attribute :db.history.purge/before})
+
 (defn propagate-query-cache
   "Propagate query result cache from parent DB to child DB after a transaction.
-   Entries whose attribute deps overlap with modified-attrs are evicted.
+   Entries whose attribute deps overlap with the attributes the transaction's
+   `:tx-data` names are evicted.
    Uses dissoc for structural sharing — child cache shares most of parent's
    persistent map when few entries are invalidated.
    Parent cache is NOT removed — parent DB may still be queried (e.g. d/with).
    Called from datahike.writing/complete-db-update and datahike.core/with."
-  [parent-db child-db modified-attrs]
+  [parent-db child-db {:keys [tx-data] :as tx-report}]
   (let [parent-key (db-cache-key parent-db)
-        child-key  (db-cache-key child-db)]
-    (when-not (= parent-key child-key)
+        child-key  (db-cache-key child-db)
+        rim (:ref-ident-map child-db)
+        modified-attrs (into #{}
+                             (comp (map :a)
+                                   (filter some?)
+                                   (map (fn [a] (if (and rim (number? a)) (get rim a a) a))))
+                             tx-data)]
+    (when (and (first child-key)
+               (not= parent-key child-key)
+               ;; A purge removes datoms without naming them in :tx-data.
+               (not (some purge-ops (:datahike/tx-ops tx-report)))
+               ;; A schema change (an ident that now names another attribute,
+               ;; a rename, an old name reused, a cardinality change) changes
+               ;; what a query MEANS without a datom of the queried attribute
+               ;; changing, so selective invalidation cannot see it. Rare
+               ;; (schema transactions only): start cold.
+               (= (:schema parent-db) (:schema child-db))
+               (= (:ident-ref-map parent-db) (:ident-ref-map child-db)))
       ;; Only propagate if we have user-visible modified attrs for selective invalidation.
       ;; If modified-attrs is empty or only has system attrs (e.g. purge ops where
       ;; tx-data doesn't list affected user attrs), skip propagation entirely —
@@ -4016,7 +4131,7 @@
                     child-entries (reduce-kv
                                    (fn [m k {:keys [attrs weight]}]
                                      (if (or (= attrs :all)
-                                             (some user-attrs attrs))
+                                             (some modified-attrs attrs))
                                        (do (vswap! removed + (or weight 0))
                                            (dissoc m k))
                                        m))
@@ -6544,7 +6659,10 @@
       (recorded :bypass uncached)
       ;; Try result cache
       (let [db (first args)
-            cacheable? (and (dbu/db? db) (instance? DB db))]
+            ;; One database input only: the key names that one by its mark,
+            ;; and propagation follows writes to it alone.
+            cacheable? (and (dbu/db? db) (instance? DB db) (ddb/snapshot-id db)
+                            (every? plain-input? (rest args)))]
         (if-not cacheable?
           (recorded :bypass uncached)
           (let [non-db-args (vec (rest args))
@@ -6586,10 +6704,7 @@
                        ;; This closes the window for whatever neither
                        ;; reaches.
                        _ (qcancel/check!)
-                       where-deps (extract-query-attr-deps (:where query))
-                       find-deps  (extract-find-pull-attr-deps
-                                   (:qfind (memoized-parse-query query)))
-                       attr-deps  (merge-attr-deps where-deps find-deps)]
+                       attr-deps  (canonical-attr-deps db (query-attr-deps db query non-db-args))]
                    (result-cache-put! db cache-key result attr-deps)
                    result))))))))))
 

@@ -729,40 +729,43 @@
         attach (fn [idx root]
                  (cond-> (di/with-storage (:index config) idx (:storage store))
                    root (di/-seed-root! root)))]
-    (merge
-     (assoc empty
-            :max-tx max-tx
-            :max-eid max-eid
-            :config config
-            :meta meta
-            :schema runtime-schema
-            :hash hash
-            :op-count op-count
-            :eavt (attach eavt-key eavt-root)
-            :aevt (attach aevt-key aevt-root)
-            :avet (attach avet-key avet-root)
-            :temporal-eavt (attach temporal-eavt-key temporal-eavt-root)
-            :temporal-aevt (attach temporal-aevt-key temporal-aevt-root)
-            :temporal-avet (attach temporal-avet-key temporal-avet-root)
-            :rschema rschema
-            :system-entities system-entities
-            :ident-ref-map ident-ref-map
-            :ref-ident-map ref-ident-map
-            :store store)
+    ;; A value of its own for the query result cache: what was stored cannot
+    ;; name it (`db->stored` keeps a `with` result's parent commit id).
+    (db/new-snapshot
+     (merge
+      (assoc empty
+             :max-tx max-tx
+             :max-eid max-eid
+             :config config
+             :meta meta
+             :schema runtime-schema
+             :hash hash
+             :op-count op-count
+             :eavt (attach eavt-key eavt-root)
+             :aevt (attach aevt-key aevt-root)
+             :avet (attach avet-key avet-root)
+             :temporal-eavt (attach temporal-eavt-key temporal-eavt-root)
+             :temporal-aevt (attach temporal-aevt-key temporal-aevt-root)
+             :temporal-avet (attach temporal-avet-key temporal-avet-root)
+             :rschema rschema
+             :system-entities system-entities
+             :ident-ref-map ident-ref-map
+             :ref-ident-map ref-ident-map
+             :store store)
      ;; Kept on the db so the next db->stored can carry forward the pointer of
      ;; an index whose restore failed (see there). Only when there is one: an
      ;; explicit nil would make every db built from storage unequal to the
      ;; same db built in memory.
-     (select-keys stored-db [:avet-build :avet-build-result])
-     (when (seq secondary-index-keys)
-       {:secondary-index-keys secondary-index-keys})
-     (when (seq sec-indices)
-       {:secondary-indices sec-indices})
+      (select-keys stored-db [:avet-build :avet-build-result])
+      (when (seq secondary-index-keys)
+        {:secondary-index-keys secondary-index-keys})
+      (when (seq sec-indices)
+        {:secondary-indices sec-indices})
      ;; Runtime-only identity for cid-less legacy heads. db->stored deliberately
      ;; does not include this field.
-     (when-not (get-in stored-db [:meta :datahike/commit-id])
-       {::stored-head-identity (stored-head-identity stored-db)})
-     runtime-schema-meta)))
+      (when-not (get-in stored-db [:meta :datahike/commit-id])
+        {::stored-head-identity (stored-head-identity stored-db)})
+      runtime-schema-meta))))
 
 (defn stored->db-read-only
   "`stored->db` for a db that can never be written back — a historical commit, a
@@ -821,8 +824,11 @@
          ;; compare-and-set on. Kept as an internal top-level field so it travels
          ;; with the db through the writer loop, but never enters db->stored,
          ;; public database metadata, or the content-derived commit id.
-         stamp (fn [db] (cond-> db head-revision
-                                (assoc ::head-revision head-revision)))]
+         ;; Re-stamp only a changed revision: an unmoved head then comes back as
+         ;; the very db the caller holds, not an equal copy.
+         stamp (fn [db] (cond-> db
+                          (and head-revision (not= head-revision (::head-revision db)))
+                          (assoc ::head-revision head-revision)))]
      (if same-head?
        ;; Unmoved head: the db is unchanged, but the revision may not be — the blob
        ;; can have been rewritten with identical content. Take the fresh one.
@@ -945,7 +951,13 @@
                                       (get-in old [:config :index])))
                             (<?- (hydrate-moved-head old stored store sync?))
                             (do
-                              (<?- (ds/refresh-tiered-frontend store {:sync? sync?}))
+                              ;; A frontend that is a read-through cache
+                              ;; (`:populate-on-connect? false`, JVM only) must
+                              ;; not be filled with the whole backend here
+                              ;; either: the new head's nodes read through on
+                              ;; demand, like every other miss.
+                              (when (ds/tiered-populate-on-connect? (get-in old [:config :store]))
+                                (<?- (ds/refresh-tiered-frontend store {:sync? sync?})))
                               (stored->db (assoc stored :config (:config old)) store))))]
                     (reload-head old stored store revision materialized)))))))
 
@@ -1050,7 +1062,19 @@
     (doseq [[k v] kvs]
       (k/assoc store k v {:immutable? true} {:sync? true}))
     (let [pending-ops (mapv (fn [[k v]] (k/assoc store k v {:immutable? true} {:sync? false})) kvs)]
-      (go-try- (doseq [op pending-ops] (<?- op))))))
+      ;; Every started write is awaited before the first failure is rethrown:
+      ;; stopping at the first one let a caller release its GC guard while the
+      ;; later writes were still landing.
+      (go-try-
+       (when-let [e (loop [ops pending-ops, err nil]
+                      (if-let [op (first ops)]
+                        (let [r (async/<! op)]
+                          (recur (rest ops)
+                                 (or err (when (instance? #?(:clj Throwable :cljs js/Error) r) r))))
+                        err))]
+         ;; an Error rethrown by hand is not caught by `go-try-`: the block
+         ;; would die and its channel close empty, which reads as success
+         (throw #?(:clj (dt/error->ex-info e) :cljs e)))))))
 
 (defn- as-awaitable
   "Hand `x` back in the shape the streaming index builder's `await` expects.
@@ -1122,6 +1146,37 @@
            ;; Nothing to do — but the builder AWAITS this, so the async arm still
            ;; has to hand back something awaitable.
            (when-not sync? (as-awaitable nil))))))))
+
+(defn flush-pending-nodes!
+  "Write every node waiting in `store`'s `pending-writes` now rather than at
+   the commit.
+
+   A bulk build calls this to read its database back before publishing it: a
+   pending node the cache has evicted is in neither the cache nor the store,
+   and reading it fails with `:node-not-found`. The build passes a store with
+   its OWN buffer (see `with-own-pending-writes`): the connection's buffer
+   holds the nodes of a transaction committing beside it, which only that
+   commit may write. Same guard contract as `bulk-flush-fn`. Under root fusion
+   the commit would have inlined the roots rather than written them; written
+   here, they are also separate objects that nothing names, which the GC
+   reclaims. Written as one ordered batch on a store that takes one, the way
+   the commit would have written them."
+  [store sync?]
+  (let [kvs (get-and-clear-pending-kvs! store)]
+    ;; one ordered batch where the store takes one, as the commit writes them
+    (if (and (seq kvs) (multi-key-capable? store))
+      (k/multi-assoc store kvs (into {} (map (fn [[k _]] [k {:immutable? true}])) kvs)
+                     {:sync? sync?})
+      (write-pending-kvs! store kvs sync?))))
+
+(defn with-own-pending-writes
+  "`store` with an index storage whose `pending-writes` buffer is a fresh one,
+   everything else shared. A bulk build writes its nodes through it, so its
+   flushes drain only what it built; a tree it built must be rebound to the
+   connection's storage (`di/with-storage`) before it is published."
+  [store]
+  (cond-> store
+    (:storage store) (update :storage assoc :pending-writes (atom []))))
 
 (defn ^:private fencing-required?
   "Did the caller demand fencing for this connection?
@@ -1471,19 +1526,12 @@
 
 (defn complete-db-update [old tx-report]
   (let [{:keys [writer]} old
-        {:keys [db-after tx-data]
+        {:keys [db-after]
          {:keys [db/txInstant]} :tx-meta} tx-report
         new-meta  (assoc (:meta db-after) :datahike/updated-at txInstant)
         db        (tracking/schema-transition old (assoc db-after :meta new-meta :writer writer))
         ;; Propagate query result cache from old DB to new DB
-        ;; Extract modified attributes from tx-data for selective invalidation
-        rim (:ref-ident-map db)
-        modified-attrs (into #{}
-                             (comp (map :a)
-                                   (filter some?)
-                                   (map (fn [a] (if (and rim (number? a)) (get rim a a) a))))
-                             tx-data)
-        _ (dq/propagate-query-cache old db modified-attrs)
+        _ (dq/propagate-query-cache old db tx-report)
         tx-report (assoc tx-report :db-after db)]
     tx-report))
 

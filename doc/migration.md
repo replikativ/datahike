@@ -83,7 +83,7 @@ flowchart TD
     I3{"guards"}
     I4["✗ import/format-version · config-mismatch ·<br/>non-empty-target · checksum-failed"]
     I5{":attribute-refs?"}
-    I6["seed :migration system identity<br/>(#508 translate, not insert)"]
+    I6["seed :migration system ids, source to target by ident<br/>(#508, #1122: translate, not insert)"]
     I7["stream records → resolve #sysref →<br/>tx-aligned batcher"]
     I8["@load-entities(batch)<br/>remap e/tx ids; id-map O(entities)"]
     I9{":verify?"}
@@ -159,14 +159,14 @@ flowchart TD
         │  fail ─► throw :import/{format-version,config-mismatch,
         │                         non-empty-target,checksum-failed}
         ▼ ok
-  attribute-refs? ─ yes ─► seed :migration system identity  (#508 translate)
+  attribute-refs? ─ yes ─► seed :migration source→target system ids by ident (#508, #1122)
         │
         ▼
   STREAM record lines  (fs: scoped readers │ store: whole-chunk values)
-        │   resolve #datahike/sysref → target system eid
+        │   resolve #datahike/sysref → source system id (the seed translates it)
         ▼
   tx-aligned batcher ─► @(load-entities conn batch)   remap e/tx ids; max-tx
-        │   ▲   (tx never split; a tx spanning chunks stays whole)
+        │   ▲   (tx-aligned unless a batch reaches :max-pending)
         │   └── next batch      id-remap map O(entities), held for the import
         ▼ done
   :verify?  ─► dump count == live count   else ► throw :import/verify-failed
@@ -196,6 +196,22 @@ still READ on import, but nothing produces them. The manifest is written last
 and is the commit marker — a dump directory without a `manifest.edn` is
 incomplete. Export holds an immutable db value, so it is
 consistent even under concurrent writes.
+
+A sorted dump holds the records in transaction order. Inside a transaction it
+writes the transaction's instant first, then the data retractions, then the
+schema datoms, then the data assertions. A retraction is replayed under the
+schema from before the transaction and an assertion under the schema after it.
+A transaction that installs or widens an attribute and writes to it restores
+correctly, and so does a unique value moved from one entity to another in one
+transaction. A dump does not record the order a transaction's operations were
+written in. A transaction that asserts a value and turns `:db/index` or
+`:db/noHistory` on or off at once restores as if the setting changed first.
+
+Sorted dumps written by earlier versions order a transaction's records by
+entity id instead. They replay as before, so a transaction of the kind above
+can fail to import from them. One case that imported from them before no
+longer does: under `:attribute-refs? true`, a retraction of an attribute
+renamed in the same transaction. Export such a database again.
 
 ### Transforming on the way out: `export-transformed`
 
@@ -273,12 +289,37 @@ mount if needed). For a container with **no writable filesystem at all**, pass
 (m/export-db @conn {:store my-store :prefix "backup"} {:history? true :sort? false})
 ```
 
-It streams schema/tx-entity datoms then data in `:eavt` order straight to the
-target — no temp files, bounded memory. This relaxes the global transaction
-ordering; it is safe for the common case (`load-entities` remaps ids and allocates
-forward refs on sight), but does **not** preserve a *same-transaction* card-one
-replacement (retract + re-assert of the same `[e a]` in one tx). If your history
-has those, keep the default sorted export and give it a writable scratch path.
+It streams each transaction's own `:db/txInstant` in transaction-id order, then
+the schema and the other transaction-entity datoms, then the data, each in
+`:eavt` order, straight to the target — no temp files, bounded memory. The dump
+holds the same records as a sorted one, not in transaction order, and its
+manifest says so (`:sorted? false`). Meeting the transactions first is what
+keeps a current-only restore's transactions in the source's order. That covers
+transactions whose instant the source keeps (`:keep-history? false` keeps
+none). A current-only dump written by an earlier version restores them in dump
+order, which leaves `as-of` and `since` on the restore wrong although its data
+is right. An export `:xform` sees the records in this order.
+
+The sort an unsorted **history** dump skipped happens on import instead:
+`import-db` puts the records into transaction order before replaying them.
+Inside a transaction, records take the order a sorted export writes, so the
+restore is the same as from a sorted dump. A dump that fits in one `:sort-buffer` window (200 000 records
+by default) is sorted in memory; a larger one is spooled to scratch files in
+the system temp directory and merge-sorted there. The sorted runs are not
+compressed, so allow scratch space of several times the dump's size. Memory is
+about one window, plus one chunk and one batch. Things to know:
+
+- An `:xform` on such an import sees the records in transaction order, not in
+  the order the dump holds them, with any record that has no readable
+  transaction or entity first. (`:build-indexes?` still passes dump order.)
+- An import with no writable filesystem (a browser) can only handle a dump that
+  fits in one window.
+- A history dump written before the manifest recorded its order is checked on
+  the way in. If its transactions are already in order, as in every sorted
+  dump, it is replayed exactly as it was written; one larger than a window is
+  still spooled first, so it needs scratch space too.
+
+A current-only dump (`:history? false`) is replayed as written.
 
 > **Do not run datahike GC during a long export** on a lazy-loading backend. GC
 > marks reachability from branch heads only and does not pin a reader-held
@@ -380,27 +421,37 @@ the dump's `:source-config` (the manifest records it). Import:
 - **refuses a dump that holds fewer records than its source did, with nothing to
   explain the gap** (`:import/incomplete-dump`, carrying `:missing`) — see
   [Detecting an incomplete dump](#detecting-an-incomplete-dump) below;
-- verifies itself against the manifest by default (`:verify? true`).
+- verifies itself against the manifest by default (`:verify? true`). The
+  streaming import commits batch by batch and verifies at the end, so a failed
+  import, a failed verification included, can leave a **partially written
+  target**: delete it and import again. The index build (`:build-indexes? true`)
+  verifies the built database before publishing it, so a verification failure
+  that throws publishes nothing (under `:on-error :collect` it does not throw:
+  the database is published and the report says `:failed`). On ClojureScript
+  the count reads the built database synchronously, so on a store that can
+  only be read asynchronously a node missing from the cache fails the import
+  before the publish.
 
 Options:
 
 | option | default | what it does |
 |---|---|---|
-| `:verify?` | `true` | check the imported datom count against the manifest's |
+| `:verify?` | `true` | check the imported datom count against the manifest's. A history import counts every assertion and retraction, a value asserted and retracted in one transaction as two, on both sides. A count cannot tell how such a pair ended: a dump written before export netted them (#1188) is read as if each ended present, so re-export it |
 | `:on-error` | `:abort` | `:abort` or `:collect` — never silently skips |
-| `:batch-size` | 100k | datoms per `load-entities` call (default path; tx-aligned, never split) |
+| `:batch-size` | 100k | datoms per `load-entities` call (default path; a batch is cut at a transaction boundary once it reaches this size, and cut wherever it reaches `:max-pending`, which can split a transaction) |
 | `:xform` | — | a transducer over `[e a v t op]` records |
 | `:check-refs?` | `false` | report ref values naming an entity that holds no datoms |
 | `:merge?` | `false` | add this dump to a non-empty target (append-only) |
 | `:eids` | `:allocate` | how source ids bind to target ids (`:preserve` by default under `:build-indexes?`) |
 | `:build-indexes?` | `false` | build a fresh database from sorted input — see below |
 | `:checksums` | `:require` | `:skip` imports **without** verifying chunk hashes, and warns |
-| `:sort-buffer` | 200k | records held in memory per sort run (`:build-indexes?`) |
+| `:sort-buffer` | 200k | records held in memory per sort run (`:build-indexes?`, and the sort of an unsorted history dump) |
 | `:spool-codec` | `:gzip` | compression for the index-build scratch spool; `:none` to disable |
 | `:spool-chunk-size` | 100k | records per spool file |
 | `:dangling-sample` | 10 | how many dangling refs `:check-refs?` includes in its report |
 | `:allow-partial?` | `false` | import a dump with an unexplained shortfall anyway |
 | `:progress-fn` | — | called with `{:phase … :datoms …}` (see below) |
+| `:writer-timeout-ms` | — (unbounded) | fail with `:import/apply-failed` / `:writer/timeout` when the writer does not answer a batch (or the index build's publish) in time, instead of waiting forever. The clock includes time queued behind other transactions on the connection. The write in flight may still land, and releasing the connection does not stop it: stop the writer that owns the database first (restart this process for a local writer; stop or drain the server's writer for kabel), then retry. Batches already committed stay (part of a source transaction, if it was split), and there is no resume cursor, so a restore into a fresh target starts over. Not applied to a legacy single-file dump, which is imported with blocking transactions |
 
 `:progress-fn` receives `{:phase … :datoms …}`, where `:datoms` means one of two
 things and `:phase` tells you which:
@@ -730,8 +781,11 @@ anywhere in between.
 
 1. **Records are `[e a v t op]`** — `a` a keyword ident, `v` a real value (`nil`
    is not storable), `t` the source's transaction id, `op` a boolean.
-2. **Order is `(t, txInstant-first, e, a, op)`** — schema before the data using it,
-   the transaction entity before its own datoms.
+2. **Order is `(t, kind, e, a, op)`.** Inside a transaction, `kind` is: its
+   `:db/txInstant`, then data retractions, then schema datoms, then data
+   assertions. Records are applied one at a time, so this gives each one the
+   schema it was written under. A data retraction sees the schema from before
+   the transaction, a data assertion the schema after it.
 3. **`t` must vary.** The batcher flushes when `t` changes; a source stamping
    every record with one `t` never flushes and buffers the whole stream.
 4. **The source emits its own schema datoms.** The installed schema is derived

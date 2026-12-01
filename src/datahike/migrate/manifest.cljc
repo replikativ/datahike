@@ -211,6 +211,47 @@
                         [e sorted]))))
             by-e))))
 
+(defn dump-timeline
+  "The ident timeline a dump of `db` carries: `ident-timeline` for a history
+   dump, none for a current-only one.
+
+   A current-only dump holds an attribute's current `:db/ident` only, so the
+   names a timeline would resolve to before a rename are never installed by
+   its import (and, when a later attribute took an old name, they resolve to
+   that one instead). It names a renamed attribute by its final name
+   throughout, installed from its first transaction: see `name-from-the-start`."
+  [db history?]
+  (if history? (ident-timeline db) {}))
+
+(defn final-names
+  "`timeline` naming each attribute by its final ident at every `t`. A
+   current-only dump written before `dump-timeline` carries a timeline; its
+   import resolves by this one, the only names that dump installs."
+  [timeline]
+  (into {} (map (fn [[e entries]] [e [[0 (second (last entries))]]])) timeline))
+
+(defn- name-from-the-start
+  "For a current-only dump of an `:attribute-refs?` database: an attribute's
+   current `:db/ident` datom moved to the transaction of its `:db/valueType`,
+   which cannot change and so dates the attribute's installation. A renamed
+   attribute's final name is then installed before any datom written under an
+   earlier one. An attribute installed the usual way got both in one
+   transaction and is unchanged; one named after its `:db/valueType` (or
+   whose ident was retracted and asserted again) is dated to its installation
+   too, which restores the same. The restore is the current database with that one datom's
+   transaction moved: a projection, as a current-only dump is. Identity for
+   anything else, and for keyword databases, whose datoms hold the name."
+  [db]
+  (if-not (attribute-refs? db)
+    identity
+    (fn [dm]
+      (if (= :db/ident (a-ident db (nth dm 1)))
+        (let [vt (first (api/datoms db :eavt (nth dm 0) :db/valueType))]
+          (if (and vt (< (long (d/datom-tx vt)) (long (d/datom-tx dm))))
+            (d/datom (nth dm 0) (nth dm 1) (nth dm 2) (d/datom-tx vt) true)
+            dm))
+        dm))))
+
 (defn ident-at
   "The ident attribute-entity `e` carried at time `t`, or nil when `timeline` does
    not cover `e` (which means the name never changed — the caller`s current
@@ -415,7 +456,8 @@
 
 (defn- net-run
   "One `[e a v]`'s history records, in transaction order, with every
-   same-transaction pair replaced by its net effect. See `net-same-tx-pairs`."
+   same-transaction pair replaced by its net effect and every retraction of an
+   absent value left out. See `net-same-tx-pairs`."
   [db run]
   (let [events (partition-by d/datom-tx run)
         pair?  (fn [event] (and (some d/datom-added event) (some (complement d/datom-added) event)))
@@ -440,8 +482,21 @@
                      (and after (not present?)) (conj out (first (filter d/datom-added event)))
                      (and present? (not after)) (conj out (first (remove d/datom-added event)))
                      :else out)))
-          (recur (rest events) (boolean (d/datom-added (last event))) (into out event)))
+          (if (and (not present?) (not (d/datom-added (first event))))
+            (recur (rest events) present? out)
+            (recur (rest events) (boolean (d/datom-added (last event))) (into out event))))
         out))))
+
+(defn- same-eav?
+  "Whether datoms `p` and `dm` are records of one `[e a v]`, as the index
+   orders them."
+  [^datahike.datom.Datom p ^datahike.datom.Datom dm]
+  (and (== (.-e p) (.-e dm))
+       (= (.-a p) (.-a dm))
+       (try (zero? (d/compare-value (.-v p) (.-v dm)))
+            ;; values a comparator cannot order (hash-equal maps under
+            ;; `:db.type/any`) are not the same value
+            (catch #?(:clj Exception :cljs :default) _ false))))
 
 (defn net-same-tx-pairs
   "A transducer over a history in `:eavt` order: every value that one
@@ -461,19 +516,30 @@
    Only a pair followed directly by another pair is a guess, taken as having
    left the value as it found it.
 
+   A retraction of a value that is absent at that point is left out too. A
+   history can hold one without the assertion before it: an attribute narrowed
+   from cardinality many to one keeps its earlier values' assertions only in
+   the current index, a value written under `:db/noHistory` before #1217 had
+   none, and `:db.history.purge/before` removes an assertion older than its
+   cutoff while keeping a later retraction. An import cannot store a
+   retraction of nothing, so the dump would declare a record its restore
+   never holds.
+
    ONE pass, holding the records of one `[e a v]` at a time: they are adjacent
-   in `:eavt`, and `=` on datoms compares exactly `[e a v]`. A value without a
-   pair is passed on as it came, so a history without any costs one comparison
-   per datom, and one with a few pays for those few."
+   in `:eavt`. They are told apart as the index does (`same-eav?`), not with
+   `=`: a `##NaN`, or a tuple holding bytes, read back from a store is not `=`
+   to itself, and its retraction would start a group of its own. A value without a
+   pair or absent retraction is passed on as it came, so a history without any
+   costs one comparison per datom, and one with a few pays for those few."
   [db]
   (fn [rf]
     (let [run   #?(:clj (java.util.ArrayList.) :cljs (array))
-          pair? (volatile! false)
+          odd?  (volatile! false)
           size  (fn [] #?(:clj (.size ^java.util.ArrayList run) :cljs (alength run)))
           at    (fn [i] #?(:clj (.get ^java.util.ArrayList run (int i)) :cljs (aget run i)))
           flush (fn [acc]
                   (let [n (size)
-                        records (if @pair? (net-run db (mapv at (range n))) nil)
+                        records (if @odd? (net-run db (mapv at (range n))) nil)
                         acc (if records
                               (reduce (fn [acc dm] (let [r (rf acc dm)] (if (reduced? r) (reduced r) r)))
                                       acc records)
@@ -482,7 +548,7 @@
                                   (recur (inc i) (rf acc (at i)))
                                   acc)))]
                     #?(:clj (.clear ^java.util.ArrayList run) :cljs (set! (.-length run) 0))
-                    (vreset! pair? false)
+                    (vreset! odd? false)
                     acc))]
       (fn
         ([] (rf))
@@ -490,15 +556,20 @@
         ([acc dm]
          (let [n (size)]
            (if (zero? n)
-             (do #?(:clj (.add ^java.util.ArrayList run dm) :cljs (.push run dm)) acc)
+             (do (when-not (d/datom-added dm) (vreset! odd? true))
+                 #?(:clj (.add ^java.util.ArrayList run dm) :cljs (.push run dm)) acc)
              (let [p (at (dec n))]
-               (if (= p dm)
-                 (do (when (and (== (d/datom-tx p) (d/datom-tx dm))
-                                (not= (d/datom-added p) (d/datom-added dm)))
-                       (vreset! pair? true))
+               (if (same-eav? p dm)
+                 (do (when (if (== (d/datom-tx p) (d/datom-tx dm))
+                             ;; a same-transaction pair
+                             (not= (d/datom-added p) (d/datom-added dm))
+                             ;; a retraction after a retraction
+                             (not (or (d/datom-added p) (d/datom-added dm))))
+                       (vreset! odd? true))
                      #?(:clj (.add ^java.util.ArrayList run dm) :cljs (.push run dm))
                      acc)
                  (let [acc (flush acc)]
+                   (when-not (d/datom-added dm) (vreset! odd? true))
                    #?(:clj (.add ^java.util.ArrayList run dm) :cljs (.push run dm))
                    acc))))))))))
 
@@ -513,7 +584,7 @@
 
 (defn export-records
   "Lazy seq of encoded record vectors for `db` (UNSORTED — the external merge sort
-   in `export-db` imposes the `(t, txInstant-first, e, a, op)` order). Emits only
+   in `export-db` imposes the `(t, kind, e, a, op)` order). Emits only
    user-transaction datoms (tx > tx0): this drops the bootstrap in attribute-refs
    dbs — system entities are already present in the target, so refs to them are
    translated (#508/#531) rather than re-inserted — and is a no-op for plain dbs,
@@ -522,18 +593,29 @@
   (let [sys-ents (if (attribute-refs? db) (dbi/-system-entities db) #{})
         sidents  (system-idents db)
         sec-read (secondary-only-reader db)
-        renamed  (not-empty (set (keys (ident-timeline db))))]
+        renamed  (not-empty (set (keys (dump-timeline db history?))))
+        named    (if history? identity (name-from-the-start db))]
     (->> (export-datoms db history?)
          (filter (fn [dm] (> (d/datom-tx dm) c/tx0)))
-         (map (fn [dm] (datom->record db sys-ents sidents sec-read renamed dm))))))
+         (map (fn [dm] (datom->record db sys-ents sidents sec-read renamed (named dm)))))))
 
 (defn export-records-streaming
   "Lazy seq of encoded records for `db` in a load-safe order WITHOUT sorting (so
-   export needs no scratch space — for hard read-only / diskless targets). Two lazy
-   passes over `:eavt`: first schema/ident and tx-entity (`meta-attr?`) datoms — so
-   schema precedes the data that uses it (#262) and every tx entity (with its
-   `:db/txInstant`) exists before any data datom — then the data datoms. Emits only
-   user-transaction datoms (tx > tx0).
+   export needs no scratch space — for hard read-only / diskless targets). Three
+   lazy reads of `:eavt`, all user-transaction datoms only (tx > tx0):
+
+     1. every transaction's own `:db/txInstant` (on the transaction entity), in
+        transaction-id order. The replay
+        hands out target transaction ids in the order it first meets a
+        transaction, so meeting them all here, oldest first, keeps the restored
+        transactions in the source's order. These sit at the end of `:eavt`
+        (transaction ids start at tx0) and are read from there.
+     2. the schema/ident and the other tx-entity (`meta-attr?`) datoms, so
+        schema precedes the data that uses it (#262). A schema datom carries
+        the transaction that last changed it, which can be later than data
+        written under it; that is why the schema is not interleaved by
+        transaction here.
+     3. the data datoms.
 
    Load-entities tolerates the remaining EAVT ordering: cross-tx and intra-tx
    forward refs allocate on first sight, and ids remap consistently. The one shape
@@ -544,15 +626,26 @@
   (let [sys-ents (if (attribute-refs? db) (dbi/-system-entities db) #{})
         sidents  (system-idents db)
         user?    (fn [dm] (> (d/datom-tx dm) c/tx0))
+        ;; a transaction's own instant; a `:db/txInstant` written on any other
+        ;; entity stays where it was, in the second pass
+        own-instant? (fn [dm] (and (= (nth dm 0) (d/datom-tx dm))
+                                   (= :db/txInstant (a-ident db (nth dm 1)))))
         schema-or-meta? (fn [dm]
                           (let [a (a-ident db (nth dm 1))]
                             (or (ds/schema-attr? a) (ds/meta-attr? a))))
         sec-read (secondary-only-reader db)
-        renamed  (not-empty (set (keys (ident-timeline db))))
-        make     (fn [dm] (datom->record db sys-ents sidents sec-read renamed dm))
-        datoms   (fn [] (export-datoms db history?))]
+        renamed  (not-empty (set (keys (dump-timeline db history?))))
+        named    (if history? identity (name-from-the-start db))
+        make     (fn [dm] (datom->record db sys-ents sidents sec-read renamed (named dm)))
+        datoms   (fn [] (export-datoms db history?))
+        ;; the transaction entities, from the end of `:eavt`, netted like `datoms`
+        tx-datoms (fn [] (if history?
+                           (sequence (net-same-tx-pairs db)
+                                     (api/seek-datoms (api/history db) :eavt (inc (long c/tx0))))
+                           (api/seek-datoms db :eavt (inc (long c/tx0)))))]
     (concat
-     (->> (datoms) (filter user?) (filter schema-or-meta?) (map make))
+     (->> (tx-datoms) (filter user?) (filter own-instant?) (map make))
+     (->> (datoms) (filter user?) (filter schema-or-meta?) (remove own-instant?) (map make))
      (->> (datoms) (filter user?) (remove schema-or-meta?) (map make)))))
 
 (defn ident-schema
@@ -597,7 +690,7 @@
          ;; name and meet one before it is installed, so refusing by name beats
          ;; failing mid-import — and a dump with no rename never declares it, so
          ;; older readers keep reading everything they can read today.
-         (when (seq (ident-timeline db)) [:datahike.migrate/ident-timeline])
+         (when (seq (dump-timeline db history?)) [:datahike.migrate/ident-timeline])
          ;; every declared value type in play
          (into #{}
                (keep (fn [[_ attr]] (:db/valueType attr)))
@@ -683,6 +776,9 @@
                                        :transformed?       (boolean (:xform opts))
                                        :max-eid            (:max-eid db)
                                        :max-tx             (:max-tx db)}
+      ;; Whether this exporter sorted the records (`:sort?`). An importer sorts
+      ;; a history written without it before replaying it.
+      :sorted?                        (boolean (:sort? opts))
       :semantic-digest                digest
      ;; Which `:db.type/store-ref` blobs this dump carries, and which it could
      ;; not. A store-ref names an object without saying where the bytes live, so
@@ -699,7 +795,7 @@
     ;; the change invisible to the overwhelmingly common case (and to every
     ;; keyword-attribute dump, where `ident-timeline` is empty by construction —
     ;; see its docstring on why applying one there would be wrong).
-     (let [tl (ident-timeline db)]
+     (let [tl (dump-timeline db history?)]
        (cond-> {} (seq tl) (assoc :ident-timeline tl))))))
 
 ;; ---------------------------------------------------------------------------

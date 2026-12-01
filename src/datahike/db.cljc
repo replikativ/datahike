@@ -287,6 +287,28 @@
 ;; collection — Clojure 1.13's `merge` goes through `into1`, so
 ;; `(merge db {...})` raised a ClassCastException (#1157). The transaction
 ;; path calls db-transient / db-persistent! by name instead.
+(defn new-snapshot
+  "Mark `db` as a finished database value of its own: one a transaction
+   produced (`with`, the writer, an import batch) or one read from storage.
+   Caches keyed on a snapshot (`datahike.query/db-cache-key`) need it because
+   nothing on the value identifies it: the additive `:hash` omits the tx and
+   collides (\"Aa\" and \"BB\" hash alike), and the commit id is derived from
+   that hash and is carried unchanged by a `with` result. Runtime only: record
+   metadata is never stored, is not part of equality, and is kept by `assoc`."
+  [db]
+  (vary-meta db assoc ::snapshot (random-uuid)))
+
+(defn without-snapshot
+  "`db` with no mark: a value a transaction is still changing."
+  [db]
+  (vary-meta db dissoc ::snapshot))
+
+(defn snapshot-id
+  "The mark `new-snapshot` gave `db`, or nil for a value that has none (a
+   transaction's value in progress, an empty db not yet transacted to)."
+  [db]
+  (::snapshot (meta db)))
+
 (defn db-transient [db]
   (-> db
       (update :eavt di/-transient)

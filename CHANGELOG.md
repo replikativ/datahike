@@ -22,6 +22,299 @@ When something is added, it's typically marked *Experimental*. When the API cont
   transaction, and a fact written later about a past transaction, used to land
   on a phantom entity on import (the bulk path aborted on the second). The
   generic index-build `:allocate` mapping also put such facts on a new entity.
+- **A composite tuple's components keep their names.** A composite names its
+  components by ident in `:db/tupleAttrs`, which cannot change, and derives
+  its value through those names. Renaming a component, retracting its ident,
+  or handing its name to another attribute left the composite silently unset,
+  stale or derived from the wrong attribute; a dump then restored a ref
+  component's references as source ids. Each is now refused while the
+  composite exists, as is a composite naming the old name a rename left
+  behind. Datomic keeps such a composite derived through a rename; Datahike's
+  rule for old names is undecided, so it refuses until it is. A database that
+  renamed a component before this change keeps its broken composite.
+  (0.8, [#1223])
+- **Overwriting a `:db/noHistory` value no longer searches history.** Since
+  [#1216] every overwrite or retraction of a `:db/noHistory` attribute in a
+  database that keeps history searched the history index for the old value's
+  records; on a fresh connection that read history-index nodes from storage
+  and made such writes up to 2.6x slower. The cleanup now happens once, when
+  the flag is switched on: the attribute's current values leave the history
+  index, and earlier periods of those values stay. A database
+  switched on before this change is cleaned by switching the flag off and on
+  again. An import does the same at the flag, so a dump from a database
+  switched on and then overwritten before [#1216] now fails verification by
+  the stale assertions it carries; `{:verify? false}` imports it with them
+  removed. (0.8, [#1219])
+- **A history export leaves out a retraction of a value its history never
+  asserted.** Narrowing an attribute from cardinality many to one leaves its
+  earlier values' assertions out of history, and so did switching
+  `:db/noHistory` off before [#1217]; a later overwrite then records only the
+  retraction. `:db.history.purge/before` can leave one too. The export wrote it, the import had nothing to retract, and
+  failed verification. The export now leaves it out, so a database holding
+  such retractions round-trips; the restored history lacks only those
+  retractions. (0.8, [#1220])
+- **A dump restores a transaction that changes the schema and writes data under
+  it.** An export now writes a transaction's records in the order their net
+  effect needs: data retractions, then schema, then data assertions. Before,
+  records were ordered by entity id. Data on an entity older than its attribute
+  was then replayed before the schema change it depended on. The import failed,
+  or restored a wrong value and reported a verification failure, when one
+  transaction installed an attribute and used it, or widened a cardinality and
+  added a value. A unique value moved to an older entity in one transaction was
+  refused. A value retracted in the transaction that turned its attribute's
+  `:db/index` off also lost that retraction from the historical index. The
+  import sorts unsorted history dumps into the same order, including ones
+  written by earlier versions. Sorted dumps written by earlier versions keep
+  their order. Under `:attribute-refs? true`, a retraction of an attribute renamed
+  in the same transaction no longer imports from such a dump; export it again.
+  A dump does not record the order a transaction's operations were written in,
+  so a transaction that writes a value and turns `:db/index` or `:db/noHistory`
+  on or off at once restores as if the setting changed first. (0.8, [#1212])
+- **The index build keeps a ref to a transaction on that transaction.** With
+  `:build-indexes? true`, a ref naming a transaction (such as `:db/current-tx`
+  stored in a ref attribute or a ref element of a tuple) was sent through an
+  `:eids` function or lookup mapping and moved onto an entity id. Under
+  `:allocate`, a ref to a transaction later in the dump got an entity id of its
+  own. Both now name the transaction. Still open: on the streaming import and
+  under a caller's mapping, a ref to a transaction that only appears later in
+  the dump gets an entity id. (0.8, [#1213])
+- **An import with a lookup-only `:eids` mapping works on an attribute-refs
+  target.** With `:attribute-refs? true`, the import puts the target's system
+  entities in front of the caller's mapping. A mapping that implements only
+  `ILookup` (not a map, not a function) was merged into them and failed with a
+  `ClassCastException`. It is now consulted after them, as a function is.
+  (0.8, [#1215])
+- **A current-only dump restores a renamed attribute.** Under
+  `:attribute-refs?`, a history dump names each datom's attribute as of its
+  own transaction. A current-only dump (`{:history? false}`) holds only the
+  attribute's current `:db/ident`, written in the rename's transaction, so
+  the import met a name before it was installed and failed; and when a later
+  attribute had taken the old name, it restored the value under that
+  attribute and verified. A current-only dump now names every attribute by
+  its current ident, installed in the transaction of its `:db/valueType`: the
+  restore is the current database with a renamed attribute's `:db/ident`
+  datom dated to its installation. A current-only dump written by an earlier
+  version is resolved by the final names too, so it no longer restores a
+  value under the wrong attribute; a sorted one still fails, and needs
+  re-exporting. (0.8, [#1221])
+- **A value written under `:db/noHistory` is in history once the flag is off.**
+  The history view reads a cardinality-one attribute's values from the history
+  index, where each write puts its assertion, and a `:db/noHistory` write puts
+  none. When the flag was switched off, a value written while it was on was
+  missing from `d/history` and from a history export, which then restored
+  without it, until an overwrite, which recorded only its retraction. Switching
+  the flag off now copies the attribute's current values into history, with
+  their own transactions, inside that transaction: on a large attribute it is a
+  large one. A database switched off before this fix is repaired by switching
+  the flag on and off again. (0.8, [#1217])
+- **`:db/noHistory` keeps no past value it once kept.** A cardinality-one value
+  written while its attribute still kept history has its assertion in the
+  history index. When the attribute was then switched to `:db/noHistory true`
+  and the value was overwritten or retracted, no retraction was written and
+  the assertion stayed. `d/history` showed the old value as asserted and never
+  retracted, and history exports and the index-build import took it for
+  current. The assertion now leaves the history index with the value, as
+  `:db/noHistory` promises ("past values are not retained"). An `as-of` from
+  before the change no longer shows it. An import replays what its dump
+  carries, unchanged. (0.8, [#1216])
+- **An unsorted current-only dump restores its transactions in order.** An
+  export with `{:history? false :sort? false}` wrote the current schema first,
+  so an attribute changed in a later transaction reached the import before the
+  earlier transactions, and the import handed out transaction ids in the order
+  it met them. The data was right; `as-of` and `since` on the restore were not.
+  The unsorted export now writes each transaction's own `:db/txInstant` first,
+  in transaction-id order. Dumps written by earlier versions still restore
+  their transactions in dump order. (0.8, [#1214])
+- **The bundled pg-datahike is 0.1.464.** It brings the transactional work since
+  0.1.428: faster READ COMMITTED command views and prepared point reads,
+  command snapshots with locking reads rechecked on peer commits, failed
+  transactions releasing their locks, and stale repeatable-read writes
+  rejected. Upserts lock their physical targets and avoid repeated key-range
+  scans. Migration and ORM compatibility improved as well: identity and
+  sequence options, domain defaults, partial and expression indexes, and
+  foreign-key semantics. (0.8, [#1210])
+- **An import's verification counts a same-transaction pair, and a failed index build publishes nothing ([#1209]).**
+  A history source holding a value asserted and retracted in one transaction
+  (a record source, or a dump written before #1188 netted such pairs) was
+  imported in full and then failed `:import/verify-failed`, because the target
+  was counted netted and the source was not. Both sides now count every
+  record. A history dump whose manifest lacks `:keep-history?` (or says false) is refused
+  with `:import/config-mismatch` before anything is written, instead of
+  committing into a target without history and failing afterwards. The index
+  build (`:build-indexes? true`) verifies the built database before publishing
+  it, so a failed verification leaves the target empty (under `:on-error
+  :collect`, which reports instead of throwing, it is still published). The
+  build also writes its nodes through a buffer of its own, so a transaction
+  committing on the same connection meanwhile keeps its nodes. A failed streaming
+  import can still leave the batches it committed: delete the target and import
+  again. Not covered: a dump written before #1188 cannot say how a pair ended
+  and is restored as if it ended present; re-export it. (0.8, [#1209])
+- **A connection does not rebuild a head another process moved on every
+  deref.** Under the default shared writer ownership, each deref re-reads the
+  branch head; once another process had committed, every deref rebuilt the
+  database from that head again (and so started with an empty query cache)
+  until this connection committed itself. The rebuilt database is now
+  remembered and returned while the head stays where it is. (0.8, [#1208])
+- **A lookup ref written as a list resolves on the base query engine too.**
+  `(d/q '[:find ?a :in $ ?e :where [?e :age ?a]] db (list :name "Ivan"))`
+  returned nothing (logging "Invalid entid") when the planner was off, while
+  the planner, `entity`, `pull` and transactions accepted the list, as Datomic
+  does. Because the query cache treats equal list and vector inputs as the
+  same input, the empty answer was then also returned for the vector form.
+  (0.8, [#1207])
+- **The query result cache no longer serves one database value's answer for
+  another.** It was keyed on the additive datom hash and counters, which omit
+  the tx and collide, so two `db-with` snapshots, two heads of a branch, a
+  restored database and its source, or a transaction function's view before
+  and after a write could share results. Each value a transaction produces or
+  a read from storage materializes now carries a runtime mark the cache is
+  keyed on; a transaction's value in progress is not cached, nor is a query
+  with an input other than plain values and persistent collections of them
+  (a second database, a Datom, a Java or JS collection). A cached result is
+  carried to the next transaction only when the attributes it reads are known
+  and none was written. `:db/ident` always counts as read; the unique
+  attributes count when the query may resolve a lookup ref (a two-element
+  collection in its clauses or inputs, or a value it joins into an entity,
+  value or transaction position). A pull, a purge, rules, a variable
+  attribute, a database bound to a name other than `$`, or a function given a
+  source (`missing?`, `get-else`, an aggregate) or binding an output drops it
+  on every write. Query functions are taken to be pure.
+  Under `:attribute-refs?` a write through a renamed attribute's new name
+  drops results read through its old one (0.8, [#1206]).
+- **`:db.history.purge/before` keeps a current datom whose value was retracted
+  and asserted again.** Purging the old assertion matched the current
+  index on `[e a v]` alone, so it also deleted the current reassertion. When
+  that datom was a `:db.entity/attrs` requirement, `:db/ensure` stopped
+  enforcing it; when it was a component link, the old link purged the live
+  child entity. The cutoff purge no longer removes current datoms itself, and
+  does not cascade through a component link that is current again. (0.8, [#1204])
+- **`import-db` sorts an unsorted history dump before replaying it ([#1193]).**
+  A history exported with `{:sort? false}` holds the schema records first and
+  each attribute's values in value order. Replayed as written, a later value
+  could be applied before an earlier one: a cardinality-one value set back to
+  an earlier or smaller value came out missing, and an attribute widened to
+  cardinality-many lost values, sometimes with `:verified? true`. Such a dump
+  is now put into transaction order first, in memory when it fits one
+  `:sort-buffer` window and through scratch files otherwise, in the order a
+  sorted export writes. Needs #1194: index changes now reach the replay at
+  their own transaction rather than up front. The manifest records whether the exporter sorted as
+  `:sorted?`. A dump without the mark whose transactions are already in order
+  is replayed as written. An `:xform` on a sorted streaming import sees transaction
+  order. Not covered, as with a sorted dump: data in the transaction that
+  installs its attribute, on an entity older than the attribute (a ref
+  attribute installed and used there keeps the source id, or under
+  `:attribute-refs?` the import stops); and dumps written before
+  same-transaction pairs were netted at export (#1188). (0.8, [#1193])
+- **A streaming restore keeps the current value index right across `:db/index` and `:db/unique` changes ([#1194]).**
+  The import replay skipped the AVET step of an index change: an attribute
+  indexed after its data came back with an empty AVET (range reads and lookup
+  refs missed its values), and one that stopped being indexed kept stale
+  entries, both with `:verified? true`. The replay now brings current AVET in
+  line after each such change, and checks that values written before an
+  attribute became unique are unique. A retraction the replay applies is kept
+  in history even under `:db/noHistory`, since the dump decides what history
+  holds. Historical AVET is not rebuilt. (0.8, [#1194])
+- **An import's waits on the writer can be bounded, and an `Error` from the
+  writer fails it ([#1131]).** `:writer-timeout-ms` turns a writer that never
+  answers into `:writer/timeout` (under `:import/apply-failed`), for each batch
+  and for the index build's publish. Before, the import waited forever. The
+  write in flight may still land, so the import keeps its GC protection until
+  it resolves; releasing the connection does not stop that write, so stop the
+  writer that owns the database (restart this process, or the server's writer
+  under kabel) before retrying. The bound does not apply to legacy single-file
+  dumps. A writer that answers with nothing is a failure too, not an empty
+  success. Separately, an `Error`
+  the writer *did* deliver passed through the async import as a batch report
+  and ended in a successful-looking report (#971); it now fails the import as
+  `:import/apply-failed` on both paths.
+- **An `Error` delivered to a datahike promise is raised by `<?` ([#1131]).**
+  Taken from the channel side (`<?`/`<?-` on `transact!`, `load-entities` …),
+  a JVM `Error` came back as a value, because superv.async rethrows only
+  `Exception`s. It now arrives as an `ex-info` (`:error :async/error`) with the
+  `Error` as its cause. `deref` still throws the `Error` itself.
+- **A tiered store can skip the connect-time copy (JVM).**
+  `:populate-on-connect? false` skips the full backend-to-frontend copy at
+  connect; misses read through under `:read-policy :frontend-first`. It needs
+  `:write-through` and `:frontend-first` on every tier, and does not bound the
+  frontend's size. With konserve 0.9.409, a tiered store's write-through
+  `multi-assoc`, `multi-dissoc` and `dissoc` are no longer undone by an older
+  cache fill, which could write a superseded branch head back into the
+  frontend. (0.8, [#1201])
+- **konserve 0.9.408 and the storage backends.** A tiered store no longer
+  caches part of a value as the whole: a cold nested read (GC reads a branch
+  head's commit id that way) cached only that path, so the next read of the
+  branch could load a stripped database. Also: GC sweeps read keys a page at a
+  time and delete in native batches on the S3, JDBC, DynamoDB, Redis, GCS and
+  Azure Blob backends (the file and tiered stores still list every key; online GC still
+  deletes with `multi-dissoc`); `konserve-gcs` connects under current konserve
+  again (the standalone server could not create a `:gcs` database) and retries
+  transient Google errors; `konserve-sync` replicates a nested `assoc-in` as the
+  operation, where subscribers stored the leaf as the key's value. (0.8, [#1203])
+- **Indexing an attribute created earlier in the same transaction includes
+  its earlier values.** Transaction functions, lookup refs and subsequent
+  indexed reads can see values written before the index declaration.
+  Adding uniqueness also checks those values for duplicates at commit.
+  The fix applies to new transactions. (0.8)
+- **Creating and altering ordinary attributes costs less on large schemas.**
+  The transactor updates reverse-schema memberships for the changed attribute
+  at each operation. Later operations in the same transaction see the update.
+  Composite tuples and secondary-index declarations retain the full rebuild.
+  (0.8, [#1196])
+- **`:attribute-refs?` databases accept entity specs, map-form renames and long schema values** —
+  `:db.entity/attrs` / `:db.entity/preds` had no system entity, so a spec could
+  not be transacted (attribute `nil`) and `:db/ensure` checked nothing; they are
+  now system attributes 55/56 of *new* databases, and an older database says so
+  and points at export/import. A long such as `:db/maxLength 50` that equals a
+  system entity id was read as that system entity ("Bad entity value
+  :dh.ref/temporal"); a value is a system ref only for `:db/valueType`,
+  `:db/cardinality` and `:db/unique`. The map form `{:db/id aid :db/ident :new}`
+  is accepted as a rename, like the vector form; a rename may not change the
+  attribute's schema in the same transaction (adding `:db/unique` along with it
+  skipped validation and the index backfill), so rename first and change it in
+  a second transaction. A query result cached before an ident was renamed or
+  reused is no longer served to databases derived from that one afterwards. A
+  record source that declares no `:system-idents` and holds data on one of the
+  target's system entities (its own numbering differs) is refused (`:import/system-entity-collision`)
+  instead of having that data attached to the system entity. (0.8, [#1126])
+- **`:db/ensure` checks the entity, and retracting one spec value keeps the rest** —
+  `:db.entity/attrs` was checked against the transaction's own datoms, so an
+  existing entity updating one attribute failed for attributes it already had,
+  and a retraction counted as present; it is now checked against the entity
+  as the whole transaction leaves it, as in Datomic. An attribute that a spec
+  requires cannot be renamed until the spec is changed.
+  Retracting or purging one value of
+  `:db.entity/attrs` / `:db.entity/preds` dropped the whole list from the
+  schema, so a later `:db/ensure` passed with a required attribute missing.
+  Both modes. (0.8, [#1126])
+- **Imports of older attribute-refs databases keep their entities ([#1122]).**
+  A dump from an attribute-refs database created before the system schema
+  last grew numbers its user entities where the current system schema now
+  runs. Importing it mapped those entities onto system entities and aborted
+  with "System schema entity cannot be changed". The import now translates
+  system entities from the dump's own numbering, and `:eids :preserve` refuses
+  such a dump instead of colliding. A legacy single-file dump cannot record
+  its numbering: one whose entities overlap the system schema now fails with
+  an error that says to export the source again, and one that does not
+  overlap imports as before.
+- **A computed `:eids` mapping no longer keeps one entry per imported entity
+  ([#1127]).** Under `:offset`, `:preserve`, a caller's `ILookup` or a caller's
+  function, `import-db`/`import-source` remembered every id the mapping had
+  already answered for — one entry per source entity, and a second one per
+  transaction — rebuilding the O(entities) table these mappings exist to
+  avoid. Only ids the importer allocates itself (those a partial mapping
+  leaves unnamed) are remembered now. The import still keeps one entry per
+  transaction. Regression from #970.
+- **The JDBC backend connects again ([#1133]).** konserve-jdbc 0.2.101,
+  as pinned, did not implement the `-store-exists?` probe konserve 0.9.385+
+  makes on every connect, so creating or connecting a `:backend :jdbc` database
+  failed with `AbstractMethodError: JDBCTable._store_exists_QMARK_`. Bumped to
+  konserve-jdbc 0.2.102 (replikativ/konserve-jdbc#43).
+- **`import-source` refuses a history source into a target without history up front ([#1134]).**
+  `:source-meta {:history? true}` into a `:keep-history? false` database
+  committed the replayed data and only then threw "history is only allowed on temporal
+  indexed databases", and the report was lost. It is now
+  refused before anything is written (`:import/config-mismatch` on
+  `:keep-history?`), as `import-db` already refuses such a dump.
 - **An exclusive writer gives every queued transaction its own transaction id** — with `:writer-ownership :exclusive`, a transaction that was applied while the one before it was still being committed reused that transaction's id: the writer took the transaction counter from the published connection, which only moves when a commit lands. Twenty `transact!` calls submitted without waiting came back with as few as one distinct id, so their datoms shared a transaction and `as-of`, `since` and history could not tell the versions apart. The writer now keeps its own counter and adopts the connection's only when that is higher, which is what the legacy CBOR import relies on. The default `:shared` ownership was not affected. (0.8.1946, [#1189])
 - **`transact!` calls from one caller reach the local writer in call order** — each call used to hand its transaction to the writer from a separate go block, so consecutive calls could be applied in another order than they were made. A local writer now receives the transaction before `transact!` returns its promise; a caller can submit a transaction that depends on an earlier one without waiting for it. Durability and listener delivery are asynchronous as before, and a remote writer gives no such ordering. (0.8.1946, [#1189])
 
@@ -321,6 +614,8 @@ When something is added, it's typically marked *Experimental*. When the API cont
   `:db.fn/retractEntity` failed with "Bad format for value in pattern"
   unless the vector had exactly two elements, because the pattern check
   read every other vector as a malformed lookup ref.
+- **Import moves a tuple's ref elements with their entities** — a ref inside a tuple (`:db/tupleTypes [:db.type/ref …]`, or a composite `:db/tupleAttrs` with a ref component) was imported verbatim, so a restore that renumbered entities (`:eids :allocate` into a populated target, `:offset`, a mapping) left the tuple naming whatever entity held the source's number, and a lookup by the composite found nothing. Both import paths (streaming and `:build-indexes?`) now allocate and remap them like any ref value. (0.8, [#1125])
+- **`verify-against` passes on `:attribute-refs?` restores** — tier 3 compared the raw system-entity ids a dump stores for `:db/valueType`, `:db/cardinality` and `:db/unique` with what `pull` returns, so every schema entity was a `:field-mismatch` and no attribute-refs import could verify. Those values are now compared by ident, through the dump's own `:system-idents`. Tiers 2 and 3 also leave a tuple's ref elements out of the value comparison (the ids a restore may move) and count them structurally instead, as for plain refs. Tier 3 now nets assertions against retractions when it picks unique values to sample, so a replaced value is no longer reported as `:missing-in-live` (byte-array values are still compared by identity there and can be), and `:sampled` is the number of entities actually compared — it used to count picks it then skipped, and could pass having compared nothing. (0.8, [#1125])
 - **Existing Kabel replicas can resubscribe (experimental).** After an
   authenticated transport reconnect, `datahike.kabel.connector/resubscribe!`
   catches up the existing connection without discarding its store, listeners
@@ -1101,6 +1396,22 @@ Thanks to all the contributors and the community for helping on this release. Sp
 - integration factui/reactive?
 
 [#1129]: https://github.com/replikativ/datahike/pull/1129
+[#1210]: https://github.com/replikativ/datahike/pull/1210
+[#1212]: https://github.com/replikativ/datahike/pull/1212
+[#1213]: https://github.com/replikativ/datahike/pull/1213
+[#1214]: https://github.com/replikativ/datahike/pull/1214
+[#1215]: https://github.com/replikativ/datahike/pull/1215
+[#1216]: https://github.com/replikativ/datahike/pull/1216
+[#1217]: https://github.com/replikativ/datahike/pull/1217
+[#1219]: https://github.com/replikativ/datahike/pull/1219
+[#1220]: https://github.com/replikativ/datahike/pull/1220
+[#1221]: https://github.com/replikativ/datahike/pull/1221
+[#1223]: https://github.com/replikativ/datahike/pull/1223
+[#1208]: https://github.com/replikativ/datahike/pull/1208
+[#1207]: https://github.com/replikativ/datahike/pull/1207
+[#1131]: https://github.com/replikativ/datahike/pull/1131
+[#1206]: https://github.com/replikativ/datahike/pull/1206
+[#1204]: https://github.com/replikativ/datahike/pull/1204
 [#232]: https://github.com/replikativ/datahike/pull/232
 [#337]: https://github.com/replikativ/datahike/pull/337
 [#566]: https://github.com/replikativ/datahike/pull/566
@@ -1238,6 +1549,11 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#980]: https://github.com/replikativ/datahike/pull/980
 [#1092]: https://github.com/replikativ/datahike/pull/1092
 [#1090]: https://github.com/replikativ/datahike/pull/1090
+[#1209]: https://github.com/replikativ/datahike/pull/1209
+[#1193]: https://github.com/replikativ/datahike/pull/1193
+[#1194]: https://github.com/replikativ/datahike/pull/1194
+[#1201]: https://github.com/replikativ/datahike/pull/1201
+[#1122]: https://github.com/replikativ/datahike/pull/1122
 [#1154]: https://github.com/replikativ/datahike/pull/1154
 [#1153]: https://github.com/replikativ/datahike/issues/1153
 [#1141]: https://github.com/replikativ/datahike/pull/1141
@@ -1249,6 +1565,12 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1123]: https://github.com/replikativ/datahike/pull/1123
 [#1112]: https://github.com/replikativ/datahike/issues/1112
 [#1105]: https://github.com/replikativ/datahike/issues/1105
+[#1196]: https://github.com/replikativ/datahike/pull/1196
+[#1126]: https://github.com/replikativ/datahike/pull/1126
+[#1125]: https://github.com/replikativ/datahike/pull/1125
+[#1127]: https://github.com/replikativ/datahike/pull/1127
+[#1133]: https://github.com/replikativ/datahike/pull/1133
+[#1134]: https://github.com/replikativ/datahike/pull/1134
 [#1151]: https://github.com/replikativ/datahike/pull/1151
 [#1150]: https://github.com/replikativ/datahike/issues/1150
 [#1149]: https://github.com/replikativ/datahike/pull/1149
@@ -1284,3 +1606,4 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1108]: https://github.com/replikativ/datahike/issues/1108
 [#1164]: https://github.com/replikativ/datahike/pull/1164
 [#1166]: https://github.com/replikativ/datahike/pull/1166
+[#1203]: https://github.com/replikativ/datahike/pull/1203

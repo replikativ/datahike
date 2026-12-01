@@ -473,11 +473,11 @@
    By default ordering uses an external merge sort, so peak memory is bounded by
    :sort-buffer, independent of database size — but it spills sorted runs to local
    temp files. With `:sort? false` the export uses **no scratch at all** (for hard
-   read-only / diskless targets): it streams schema/tx-entity datoms then data in
-   `:eavt` order straight to the target. This relaxes the global tx ordering — it is
-   safe for the common case (load-entities remaps ids and allocates forward refs),
-   but does not preserve a *same-transaction* card-one replacement; keep the default
-   sort if your history has those.
+   read-only / diskless targets): it streams the transactions' instants, then
+   schema/tx-entity datoms, then data, in `:eavt` order straight to the target. The dump is then not in replay order and
+   its manifest says so (`:sorted? false`); `import-db` sorts a history dump like
+   that before replaying it, which needs scratch space on the importing side for
+   a dump larger than one `:sort-buffer` window.
 
    The manifest is written LAST as the commit marker.
 
@@ -717,7 +717,7 @@
    ## What a sink gets, and what it does NOT get
 
    It gets the same `[e a v t op]` records `export-db` writes, in the same
-   `(t, txInstant-first, e, a, op)` order, transformed by the same `:xform`.
+   `(t, kind, e, a, op)` order, transformed by the same `:xform`.
 
    It does NOT get what makes a dump a dump: no manifest, no per-chunk SHA-256,
    no semantic digest, nothing `verify` can later read back. Those are properties
@@ -1160,13 +1160,84 @@
 ;; ---------------------------------------------------------------------------
 ;; import
 
+(defn- system-ids
+  "How this import names system entities: `{:resolve :seed :renumbered?}`.
+
+   A record's ids are SOURCE ids until the id mapping translates them, so a
+   `#datahike/sysref` has to become a source id too. It used to become the
+   TARGET's eid, seeded `{eid eid}` into the mapping — which put target ids into
+   the source id space. Wherever the two databases number their system entities
+   differently, a source USER entity that shares a number with a target system
+   entity was then mapped onto it. Every attribute-refs database created before
+   the system schema last grew is such a source: its user ids start where the
+   current system schema still runs.
+
+     :resolve    ident -> the id a record carries for that system entity
+     :seed       {that id -> the target's eid}, merged into the id mapping
+     :strict?    the seed is the source's own numbering, so a system id it does
+                 not cover is an error rather than a target id
+     :overlaps?  some target system entity is not a system entity in the source,
+                 i.e. its id may be a source USER id; preserving source ids would
+                 then collide with it. Conservative: a source that numbers the
+                 same system ids differently is still safe, and is not flagged.
+
+   A source that does not declare its numbering (`:system-idents`) keeps the old
+   behaviour: target ids, seeded to themselves."
+  [db source-idents]
+  (when-not (every? integer? (keys source-idents))
+    (throw (ex-info ":system-idents must map integer source ids to idents."
+                    {:error :import/bad-system-idents
+                     :keys (vec (remove integer? (keys source-idents)))})))
+  (cond
+    (not (attribute-refs? db))
+    {:resolve #(dbi/-ref-for db %) :seed nil :strict? false :overlaps? false}
+
+    (empty? source-idents)
+    {:resolve #(dbi/-ref-for db %)
+     :seed (into {} (map (fn [e] [e e])) (dbi/-system-entities db))
+     :strict? false
+     :overlaps? false}
+
+    :else
+    (let [source (into {} (map (fn [[e i]] [(long e) i])) source-idents)
+          by-ident (into {} (map (fn [[e i]] [i e])) source)]
+      {:resolve (fn [ident]
+                  (let [e (get by-ident ident)]
+                    (when (or (nil? e) (nil? (dbi/-ref-for db ident)))
+                      (throw (ex-info (str "The dump refers to system entity " ident
+                                           ", which "
+                                           (if (nil? e)
+                                             "its manifest's :system-idents does not list."
+                                             "this database does not have."))
+                                      {:error :import/unknown-system-entity
+                                       :ident ident})))
+                    e))
+       ;; idents only, not `-ref-for`: that warns for each ident this target
+       ;; lacks, and a newer source naming one is only an error if a record
+       ;; actually uses it
+       :seed (let [target (into {} (map (fn [[e i]] [i e])) (system-idents db))]
+               (into {} (keep (fn [[e i]] (when-let [t (get target i)] [e t]))) source))
+       :strict? true
+       :overlaps? (not-every? #(contains? source %) (keys (system-idents db)))})))
+
 (defn- resolve-sysrefs
-  "Replace any SysRef value in a record with the target's system-entity eid."
-  [db record]
+  "Replace any SysRef value in a record with the id `system-ids` gives it."
+  [sids record]
   (let [v (nth record 2)]
     (if (mcbor/sysref? v)
-      (assoc record 2 (dbi/-ref-for db (:ident v)))
+      (assoc record 2 ((:resolve sids) (:ident v)))
       record)))
+
+(defn- refuse-preserve-renumbered!
+  "`:eids :preserve` keeps source ids, so it cannot be right for a source whose
+   system entities are numbered differently: its user ids overlap the target's
+   system entities."
+  [sids]
+  (when (:overlaps? sids)
+    (throw (ex-info (str ":eids :preserve cannot import this dump: it numbers its system"
+                         " entities differently from this database, so its entity ids"
+                         " overlap this database's system entities. Use :eids :allocate.")
+                    {:error :import/preserve-renumbered-system}))))
 
 (defn- resolve-attr-refs
   "Replace an `AttrRef` in a record's attribute slot with the ident this TARGET
@@ -1180,7 +1251,9 @@
                               was written. The target resolves that ident to its
                               own attribute entity, and it is installed by then
                               BY CONSTRUCTION: the name a datom carries is the one
-                              asserted at the latest t0 <= t, and that assertion
+                              asserted at the latest t0 <= t (t0 < t for a
+                              retraction, which is replayed before the schema
+                              records of its transaction), and that assertion
                               is replayed first. Naming it with the FINAL ident is
                               exactly the bug — the importer meets a datom before
                               its name exists.
@@ -1202,24 +1275,25 @@
       record
       (let [e (:eid a)
             entries (get timeline e)
+            t (nth record 3)
             ident (if (:attribute-refs? (dbi/-config db))
-                    (mman/ident-at timeline e (nth record 3))
+                    ;; a retraction removes a value written before its
+                    ;; transaction, and is replayed before that transaction's
+                    ;; schema records (`sort/sort-key`): it carries the name in
+                    ;; force before a rename in the same transaction
+                    (or (when (and (false? (nth record 4)) (number? t))
+                          (mman/ident-at timeline e (dec t)))
+                        (mman/ident-at timeline e t))
                     (second (last entries)))]
         (when (nil? ident)
           (throw (ex-info (str "The dump names attribute entity " e
                                " by reference, but its ident timeline does not cover"
-                               " transaction " (nth record 3) ". The dump is inconsistent"
+                               " transaction " t ". The dump is inconsistent"
                                " with its own manifest.")
                           {:error :import/unresolvable-attr-ref
-                           :attribute-entity e :t (nth record 3)
+                           :attribute-entity e :t t
                            :timeline entries})))
         (assoc record 1 ident)))))
-
-(defn- system-eid-seed
-  "Identity seed {eid eid} for every target system entity, so refs resolved to a
-   system entity are not re-allocated by load-entities (#508)."
-  [db]
-  (into {} (map (fn [e] [e e])) (dbi/-system-entities db)))
 
 (defn- user-datom-count
   "Count user-transaction datoms (tx > tx0), i.e. everything an export writes. With
@@ -1229,6 +1303,17 @@
    ;; netted like the export itself: a same-transaction pair the dump does
    ;; not carry is not a record it lost
    (count (filter #(> (d/datom-tx %) c/tx0) (mman/export-datoms db history?)))))
+
+(defn- imported-datom-count
+  "Count user-transaction datoms (tx > tx0) as the database holds them, for an
+   import to compare with the records its source declares. NOT netted like
+   `user-datom-count`: replay writes one datom per record, a same-transaction
+   pair included, and a source may carry such pairs — a record source, or a dump
+   written before the export netted them. Netting only this side counted fewer
+   datoms than records and failed a complete import."
+  [db history?]
+  (let [src (if history? (api/history db) db)]
+    (count (filter #(> (d/datom-tx %) c/tx0) (api/datoms src :eavt)))))
 
 (defn- with-source-count
   "Add an INDEPENDENT witness of how much the source held.
@@ -1283,6 +1368,84 @@
   [db]
   (boolean (some #(> (d/datom-tx %) c/tx0) (api/datoms db :eavt))))
 
+(defn- await-writer
+  "Wait for writer promise `p` — sync or async per `opts`, bounded by
+   `:writer-timeout-ms` when given. `async+sync`.
+
+   The bound exists because a writer can fail without answering — a JVM `Error`
+   lost inside the commit pipeline's go blocks never reaches the callback, and
+   the caller's wait then never returns. An import that runs for hours should
+   fail loudly instead, with `:writer/timeout`. The clock covers the whole
+   wait, INCLUDING time queued behind other transactions on the same
+   connection; size it for that.
+
+   A timeout does NOT mean the write was dropped: it may still be queued, and
+   land later. So the promise is recorded in `opts`'s `::pending-write` atom,
+   and the callers' cleanups (`release-when-landed!`) keep their GC protection
+   until it resolves. Nothing in this process can make that write safe to
+   ignore: `release` does not wait for a commit in flight, so a reconnect can
+   be overwritten by it. The error says what is safe — wait for the write, or
+   restart the process.
+
+   A JVM `Error` from the writer is raised wrapped (`dt/error->ex-info`) on
+   both paths, so the import classifies it as `:import/apply-failed` instead of
+   letting a bare `Error` escape every `Exception` handler on the way out.
+
+   Unbounded by default — a slow but healthy commit must not be cut off by a
+   guess."
+  [p opts what]
+  (let [ms (:writer-timeout-ms opts)
+        timeout! (fn []
+                   (when-let [a (::pending-write opts)] (reset! a p))
+                   (throw (ex-info (str "The writer did not answer within " ms " ms (" (name (:op what))
+                                        "; the wait includes queueing behind other transactions). "
+                                        "It may have died on an Error, or still be working: the write "
+                                        "in flight may yet land. The import is stopped. Do not write "
+                                        "to this database again until the writer that owns it has "
+                                        "stopped: releasing the connection does not stop a commit in "
+                                        "flight, and a late one can replace newer commits. With a local "
+                                        "writer, restart this process; with a remote one (kabel), the "
+                                        "server's writer holds the batch and must be stopped or drained "
+                                        "there. Then retry into a fresh target.")
+                                   (merge {:error :writer/timeout :timeout-ms ms} what))))]
+    (async+sync
+     (:sync? opts) *default-sync-translation*
+     (go-try-
+      #?(:clj (if (:sync? opts)
+                (try
+                  (if ms
+                    (let [v (deref p ms ::timeout)]
+                      (if (= ::timeout v) (timeout!) v))
+                    @p)
+                  ;; `deref` rethrows a delivered `Error` as itself; wrap it so
+                  ;; it is classified like the channel side's (see
+                  ;; `dt/throwable-promise`).
+                  (catch Error e (throw (dt/error->ex-info e))))
+                (if ms
+                  (let [[v port] (async/alts! [p (async/timeout ms)])]
+                    (if (= port p) v (timeout!)))
+                  (async/<! p)))
+         ;; ClojureScript has no blocking deref, and `:sync? true` is refused
+         ;; there by `assert-sync-supported!` at the entry points.
+         :cljs (if ms
+                 (let [[v port] (async/alts! [p (async/timeout ms)])]
+                   (if (= port p) v (timeout!)))
+                 (async/<! p)))))))
+
+(defn- release-when-landed!
+  "Run `release!` — the cleanup that drops an import's GC protection — now, or,
+   if a wait on the writer timed out (`await-writer`), once that write resolves.
+
+   A timed-out write may still be queued. Releasing the guard and the root while
+   it can land lets a concurrent collector delete what it is about to name: the
+   late commit then points the head at swept nodes. If the writer never answers
+   at all, the protection stays until the process ends (the guard) or the lease
+   lapses after the connection is released (the root)."
+  [opts release!]
+  (if-let [p (some-> (::pending-write opts) deref)]
+    (async/take! p (fn [_] #?(:clj (future (release!)) :cljs (release!))))
+    (release!)))
+
 (defn- load-batch!
   "One `load-entities` call, awaited. `async+sync`: yields the tx-report in sync
    mode, a channel of it otherwise.
@@ -1306,11 +1469,23 @@
     ;; the sake of an internal one. The tx-report carries the UPDATED mapping
     ;; back out; see `transact-entities-directly` for why it does not live on
     ;; the database value.
-    (let [p (dwriter/load-entities-migrating conn batch migration)]
-      ;; ClojureScript has no blocking deref, and `:sync? true` is refused there
-      ;; by `assert-sync-supported!` at the entry points.
-      #?(:clj (if (:sync? opts) @p (<?- p))
-         :cljs (<?- p))))))
+    (let [p (dwriter/load-entities-migrating conn batch migration)
+          r (<?- (await-writer p opts {:op :load-entities :batch-size (count batch)}))]
+      ;; A JVM `Error` the writer delivered used to arrive here as a VALUE:
+      ;; superv.async rethrows only `Exception`s (#971). `throwable-promise`
+      ;; now wraps it on the channel side and `await-writer` on the deref side,
+      ;; so this is a backstop. It throws an `ex-info`, never the raw `Error`:
+      ;; `go-try-` catches only `Exception`, and a raw `Error` thrown here would
+      ;; kill the go block and close its channel empty.
+      (when (instance? #?(:clj Throwable :cljs js/Error) r)
+        (throw #?(:clj (dt/error->ex-info r) :cljs r)))
+      ;; nil is left to the callers' `delivered!`; anything else without the
+      ;; `:db-after` and `:migration` a batch report carries (a `false`, an
+      ;; empty map) is not a batch that applied either
+      (when (and (some? r) (not (and (map? r) (contains? r :db-after) (contains? r :migration))))
+        (throw (ex-info (str "The writer answered a batch with " (pr-str r) " instead of a report.")
+                        {:error :writer/malformed-reply :reply r})))
+      r))))
 
 (defn- verification-result
   "Decide, ONCE, whether an import verified — for both import paths.
@@ -1532,7 +1707,12 @@
           (if (nil? groups)
             {:errors errs :migration m}
             (let [tx-group (vec (first groups))
-                  rt (try {:rep (<?- (load-batch! conn tx-group m opts))}
+                  ;; `delivered!` here and below as on the first attempt: a
+                  ;; retry the writer answers with nothing is not a retry that
+                  ;; applied, and it is not a bad record either.
+                  rt (try {:rep (dt/delivered! (<?- (load-batch! conn tx-group m opts))
+                                               {:op :load-entities :tx-size (count tx-group)}
+                                               "a batch was applied but the writer returned no report")}
                           (catch #?(:clj Exception :cljs :default) e {:ex e}))
                   tx-rep (:rep rt)]
               (when (and (:ex rt) (not (record-fault? (:ex rt))))
@@ -1544,7 +1724,10 @@
                                    (if (nil? ds)
                                      [errs m]
                                      (let [d (first ds)
-                                           r (try {:rep (<?- (load-batch! conn [d] m opts))}
+                                           r (try {:rep (dt/delivered!
+                                                         (<?- (load-batch! conn [d] m opts))
+                                                         {:op :load-entities :datom d}
+                                                         "a batch was applied but the writer returned no report")}
                                                   (catch #?(:clj Exception :cljs :default) e {:ex e}))]
                                        (when (and (:ex r) (not (record-fault? (:ex r))))
                                          (abort-not-a-record-fault! (:ex r) {:datom d}))
@@ -1610,7 +1793,13 @@
 
 (defn- config-compat! [manifest conn]
   (let [tgt (dbi/-config @conn)
-        src (:source-config manifest)]
+        src (:source-config manifest)
+        ;; A history dump needs a target that keeps history, whatever its
+        ;; config says. A manifest without `:keep-history?` (or with a false
+        ;; one) passed the check below, and the import committed into a
+        ;; historyless target before failing on the history it could not
+        ;; count.
+        src (cond-> src (:history? manifest) (assoc :keep-history? true))]
     (doseq [k config-must-match]
       (when (and (contains? src k) (not= (get src k) (get tgt k)))
         (throw (ex-info (str "Config mismatch on " k
@@ -1634,6 +1823,28 @@
       (throw (ex-info (str "Unsupported dump format-version " fv)
                       {:error :import/format-version :version fv}))))
   (config-compat! manifest conn)
+  (when (= :preserve (:eids opts))
+    (refuse-preserve-renumbered! (system-ids @conn (:system-idents manifest))))
+  ;; ---- a history source into a target that keeps none ----
+  ;; A dump says this through `config-compat!` (`:keep-history?` is in
+  ;; `config-must-match`); a record source has no manifest and says it only as
+  ;; `:source-meta {:history? true}`. Unchecked, the import wrote every record —
+  ;; retractions applied, so the current state even came out right — and then
+  ;; threw "history is only allowed on temporal indexed databases" from the
+  ;; report's count, which reads the history the target does not have. The data
+  ;; was committed and the report lost. Refused here, before anything is
+  ;; written, the same way the dump path refuses it.
+  ;; Manifest-less only: a dump answers this through `config-compat!` above, and
+  ;; a stray `:source-meta` passed to `import-db` must not refuse it.
+  (when (and (nil? manifest)
+             (:history? (:source-meta opts))
+             (not (dbi/-keep-history? @conn)))
+    (throw (ex-info (str "The source carries history (:source-meta {:history? true}) but the target"
+                         " database does not keep history (:keep-history? false). Import into a"
+                         " database created with :keep-history? true, or supply a source of"
+                         " current datoms only.")
+                    {:error :import/config-mismatch :key :keep-history?
+                     :expected true :actual false})))
   ;; ---- machine-local paths inside a portable dump ----
   ;; Secondary indexes ARE recreated automatically on import: their declaration
   ;; lives in the schema, the schema datoms are replayed like any others, and
@@ -1747,12 +1958,23 @@
    which is right for any source that has no retractions."
   [manifest]
   {:history?       (boolean (:history? manifest))
+   ;; Whether the exporter sorted the records (`:sort?`). `:unknown` for a dump
+   ;; written before the manifest recorded it: its order is checked on the way
+   ;; in. See `open-import-sorter`.
+   :sorted?        (if (contains? manifest :sorted?) (true? (:sorted? manifest)) :unknown)
    :expected-count (:count (:semantic-digest manifest))
    :max-tx         (:max-tx (:stats manifest))
    ;; Present only for a dump that renamed an attribute; see
    ;; `manifest/ident-timeline`. A source that is not a dump has none, and
    ;; `resolve-attr-refs` is then a type check that never fires.
-   :ident-timeline (:ident-timeline manifest)})
+   ;; A current-only dump written before `manifest/dump-timeline` carries one
+   ;; too, though it installs only the final names: resolved by those.
+   :ident-timeline (cond-> (:ident-timeline manifest)
+                     (and (:ident-timeline manifest) (not (:history? manifest)))
+                     mman/final-names)
+   ;; {source eid -> ident} for the source's system entities, so a #sysref
+   ;; resolves within the source's own id space; see `system-ids`.
+   :system-idents  (:system-idents manifest)})
 
 (defn- dangling-refs
   "Ref values in `db` that name an entity holding no datoms.
@@ -1797,7 +2019,119 @@
             {:count 0 :sample []}
             ref-attrs)))
 
-(defn- run-import
+(def ^:private malformed-key-t
+  "Transaction position of a record the replay key cannot be read from: before
+   every real transaction."
+  #?(:clj Long/MIN_VALUE :cljs js/Number.MIN_SAFE_INTEGER))
+
+(defn- replay-order-key
+  "Replay order for one record: the order a sorted export writes
+   (`sort/sort-key`), so an unsorted dump restores exactly as a sorted one
+   does. The importer does not choose an order inside a transaction of its own;
+   a dump does not record the order a transaction applied its datoms in.
+
+   A record whose transaction or entity is not a number has no key to read; it
+   sorts before everything else, for the importer's validation and `:on-error`
+   to judge."
+  [record]
+  (if (and (vector? record) (<= 5 (count record))
+           (number? (nth record 3)) (number? (nth record 0)))
+    (msort/sort-key record)
+    [malformed-key-t 0 0 "" 0 ""]))
+
+(defn- open-import-sorter
+  "Put a history source into replay order before it is replayed.
+
+   A history written with `{:sort? false}` holds the schema records first and
+   then the data in index order, so one attribute's values arrive by value
+   rather than by transaction. Replayed as written, a later value can be
+   applied before an earlier one and the retraction of the earlier one then
+   removes it: the restore loses a current value, and the count can still
+   match. The records are all there; only their order is wrong, so they are
+   sorted here (`replay-order-key`).
+
+   `:force?` false is for a dump that does not say whether it is sorted
+   (written before the manifest recorded it). If its transactions arrive in
+   order, as in every sorted dump, it is handed on exactly as it came.
+
+   Memory is one window of `:sort-buffer` records. A source that fits in one is
+   sorted in memory; a larger one is spooled to scratch files and merge-sorted
+   there, as the index-building import does.
+
+   Returns `{:add! (fn [records]) :finish! (fn [] -> chunk-src) :close! (fn [])}`.
+   The chunk source reads the records in order, once. `:close!` releases the
+   scratch, never throws, and may be called at any point, more than once."
+  [opts force?]
+  (let [window (long (get opts :sort-buffer 200000))
+        size   (max 1000 (long (get opts :batch-size default-batch-size)))
+        buf    (volatile! [])
+        scratch (volatile! nil)
+        merged (volatile! nil)
+        n      (volatile! 0)
+        last-t (volatile! nil)
+        in-order? (volatile! (not force?))
+        spill! (fn []
+                 (when (nil? @scratch)
+                   (let [tmp (fs/temp-dir! "dh-import-sort")]
+                     (vreset! scratch
+                              {:tmp tmp
+                               :spool (init/open-spool!
+                                       tmp mz/default-codec
+                                       (max 1000 (min window (long init/default-spool-chunk-size))))})))
+                 (run! (:add! (:spool @scratch)) @buf)
+                 (vreset! buf []))]
+    {:add! (fn [records]
+             (doseq [r records]
+               (vswap! n inc)
+               (when @in-order?
+                 (let [t (when (and (vector? r) (<= 4 (count r))) (nth r 3))]
+                   (if (number? t)
+                     (do (when (and @last-t (< t @last-t)) (vreset! in-order? false))
+                         (vreset! last-t t))
+                     (vreset! in-order? false))))
+               (when (>= (count @buf) window) (spill!))
+               (vswap! buf conj r)))
+     :finish!
+     (fn []
+       (let [order {:datahike.migrate.sort/key-fn replay-order-key}
+             spooled (when-let [{:keys [spool]} @scratch]
+                       (spill!)
+                       (init/spool-records ((:close! spool)) mz/default-codec))
+             {:keys [records close!]}
+             (cond
+               @in-order? {:records (or spooled @buf) :close! (fn [])}
+               spooled    (msort/open-sorted-records! spooled window (:tmp @scratch) order)
+               :else      (msort/open-sorted-records! @buf (max 1 (count @buf)) nil order))
+             remaining (volatile! records)]
+         (vreset! buf nil)
+         (vreset! merged {:close! close! :remaining remaining})
+         {:chunks (range (quot (+ (long @n) size -1) size))
+          :read (fn [_ o]
+                  (let [chunk (into [] (take size) @remaining)]
+                    (vswap! remaining #(drop size %))
+                    (async+sync (get o :sync? default-sync?)
+                                *default-sync-translation*
+                                (go-try- chunk))))}))
+     :close! (fn []
+               (try
+                 (when-let [{:keys [close! remaining]} @merged]
+                   (vreset! merged nil)
+                   (vreset! remaining nil)
+                   (close!))
+                 (catch #?(:clj Throwable :cljs :default) e
+                   (log/warn :datahike/import-sort-close-failed {:error (ex-message e)})))
+               (when-let [{:keys [tmp]} @scratch]
+                 (vreset! scratch nil)
+                 (try
+                   (doseq [nm (or (fs/list-names tmp) [])]
+                     (when (false? (fs/delete! (fs/join tmp nm)))
+                       (log/warn :datahike/import-sort-scratch-left {:file (fs/join tmp nm)})))
+                   (when (false? (fs/delete! tmp))
+                     (log/warn :datahike/import-sort-scratch-left {:dir tmp}))
+                   (catch #?(:clj Throwable :cljs :default) e
+                     (log/warn :datahike/import-sort-scratch-left {:dir tmp :error (ex-message e)})))))}))
+
+(defn- run-import*
   "Medium-agnostic import core.
    `chunk-src` yields the dump's records a CHUNK at a time:
    `{:chunks [descriptor…] :read (fn [descriptor opts] -> records)}`, supplied by
@@ -1835,7 +2169,7 @@
    The dump-specific checks stay with the CALLER — `check-capabilities!`,
    `config-compat!` and `restore-blobs!` each already no-op on an absent
    manifest, so a non-dump caller simply does not call them."
-  [conn source-meta mem chunk-src opts]
+  [conn source-meta mem chunk-src opts sorter-cell]
   (let [opts     (merge {:batch-size default-batch-size :verify? true
                          :on-error :abort :sync? true} opts)
         progress (or (:progress-fn opts) (constantly nil))
@@ -1881,20 +2215,25 @@
           ;; but on a populated one it is a full index read and paying for it
           ;; when `:verify? false` would be waste.
             live-before (if (and (:merge? opts) (:verify? opts))
-                          (long (user-datom-count db (boolean (:history? source-meta))))
+                          (long (imported-datom-count db (boolean (:history? source-meta))))
                           0)
             max-eid-before (:max-eid db)
-          ;; system-entity identity, so refs to a system entity are TRANSLATED
-          ;; rather than re-allocated (#508)
-            sys (when (attribute-refs? db) (system-eid-seed db))
+          ;; system entities are TRANSLATED, never re-allocated (#508), and
+          ;; from the source's own numbering — see `system-ids`
+            sids (system-ids db (:system-idents source-meta))
+            sys (:seed sids)
+            _ (when (= :preserve (:eids opts)) (refuse-preserve-renumbered! sids))
             policy (eid-policy (:eids opts) db)
             eids (cond
                  ;; A policy is about the caller's OWN entities. System entities
-                 ;; keep their identity regardless, or `:offset` would shift the
+                 ;; are translated regardless, or `:offset` would shift the
                  ;; targets of system refs and break them.
-                   (and (fn? policy) (seq sys)) (fn [e] (if (contains? sys e) e (policy e)))
+                   (and (fn? policy) (seq sys)) (fn [e] (if-some [t (get sys e)] t (policy e)))
                    (fn? policy) policy
-                   (and policy (seq sys)) (merge sys policy)
+                   ;; the seed wins here too, as in the function case above
+                   (and (map? policy) (seq sys)) (merge policy sys)
+                   ;; a lookup-only `ILookup` cannot be merged into
+                   (and policy (seq sys)) (fn [e] (if-some [t (get sys e)] t (ids/lookup-id policy e nil)))
                    policy policy
                    (seq sys) sys)
           ;; THE id mapping for this import, owned here and threaded through the
@@ -1905,7 +2244,8 @@
           ;; the writer's own loop), and putting it there cost three bugs.
           ;; Owning it here also means it needs no clearing: it goes out of
           ;; scope when this function returns.
-            migration0 (if eids {:eids eids} {})]
+            migration0 (cond-> (if eids {:eids eids} {})
+                         (:strict? sids) (assoc :system-seed sys))]
     ;; ---- stream records through a tx-aligned batcher (bounded memory) ----
     ;; System-entity idents are stable across the import, so resolve #sysref
     ;; against a captured db value.
@@ -1966,10 +2306,48 @@
                                                     true))))
                                        rs)
                         :else (do (run! mman/validate-record! rs) rs)))
+              ;; A source that declared no system numbering is taken to share the
+              ;; target's. If it does not — an :attribute-refs? database older than
+              ;; the system schema's last addition, read without a manifest — one
+              ;; of its own entities sits on a target system id, and its data would
+              ;; be attached to that system entity. A system entity only ever holds
+              ;; system attributes, so anything else there is such an entity.
+              ;; Only the undeclared case: a declared numbering, an `:eids` mapping
+              ;; or an `:xform` that puts an entity there says so on purpose.
+              sys-attrs (when (and (:seed sids) (not (:strict? sids)))
+                          (set (vals (mman/system-idents sref-db))))
+              undeclared-system-entity!
+              (fn [r]
+                (let [e (nth r 0) a (nth r 1)]
+                  (when (and sys-attrs (contains? (:seed sids) e) (keyword? a)
+                             (not (contains? sys-attrs a)))
+                    (throw (ex-info (str "The source holds " a " on entity " e ", which is a system"
+                                         " entity of this database. Its system entities are numbered"
+                                         " differently: supply the source's numbering as"
+                                         " :source-meta {:system-idents {id ident}}.")
+                                    {:error :import/system-entity-collision
+                                     :entity-id e :attribute a :datom r})))
+                  r))
               prepare (fn [records]
                         (let [tl (:ident-timeline source-meta)
-                              rs (mapv #(->> % (resolve-sysrefs sref-db)
-                                             (resolve-attr-refs sref-db tl))
+                              ;; a record naming a system entity the source
+                                    ;; did not declare is a bad RECORD: under
+                                    ;; `:collect` it is reported like any other
+                              rs (into []
+                                       (keep (fn [r]
+                                               (try (->> r (resolve-sysrefs sids)
+                                                         (resolve-attr-refs sref-db tl)
+                                                         undeclared-system-entity!)
+                                                    (catch #?(:clj Exception :cljs :default) e
+                                                      (if (and collect?
+                                                               (= :import/unknown-system-entity
+                                                                  (:error (ex-data e))))
+                                                        (do (vswap! bad conj
+                                                                    {:error :import/unknown-system-entity
+                                                                     :datom r
+                                                                     :message (ex-message e)})
+                                                            nil)
+                                                        (throw e))))))
                                        records)]
                           (if step
                             (let [out (into [] (mapcat (fn [r]
@@ -1989,6 +2367,23 @@
           ;;
           ;; Memory is unchanged: one chunk (bounded by `:chunk-size`) plus one
           ;; batch (bounded by `:batch-size`), exactly as before.
+              ;; A history that is not in replay order is sorted first; see
+              ;; `open-import-sorter`. Only when the source says so: a record
+              ;; source that states nothing is taken to be in order, as before.
+              sorted (when (and (:history? source-meta)
+                                (contains? #{false :unknown} (:sorted? source-meta)))
+                       (let [sorter (open-import-sorter opts (false? (:sorted? source-meta)))]
+                         (vreset! sorter-cell (:close! sorter))
+                         (loop [cs (seq (:chunks chunk-src))]
+                           (when cs
+                             ((:add! sorter)
+                              (dt/delivered!
+                               (<?- ((:read chunk-src) (first cs) opts))
+                               {:op :read-chunk :chunk (first cs)}
+                               "a dump chunk could not be read"))
+                             (recur (next cs))))
+                         ((:finish! sorter))))
+              chunk-src (or sorted chunk-src)
               final (loop [cs (seq (:chunks chunk-src))
                            acc {:batch [] :n 0 :last-t ::start :errors [] :dropped 0
                                 :migration migration0}]
@@ -2004,7 +2399,7 @@
                              (if (nil? rs)
                                acc
                            ;; Already resolved and transformed by `prepare`. The
-                           ;; xform sees a plain [e a v t op] with real ids and
+                           ;; xform sees a plain [e a v t op] with source ids and
                            ;; never an internal SysRef; dropping is expressed by
                            ;; emitting nothing.
                                (let [rec (first rs)]
@@ -2066,7 +2461,7 @@
               hist?  (boolean (:history? source-meta))
           ;; What this import ADDED. Identical to the whole-database count for
           ;; the ordinary empty-target import, where `live-before` is 0.
-              live   (- (long (user-datom-count @conn hist?)) live-before)
+              live   (- (long (imported-datom-count @conn hist?)) live-before)
               dropped (long (+ (long (:dropped final)) (long @removed)))
           ;; A translator that DROPS records makes the dump's own count the wrong
           ;; expectation — the mismatch is the transformation working, not a
@@ -2154,6 +2549,22 @@
                      :recommended-heap (:recommended-heap mem)
                      :errors      errors}
               refs (assoc :dangling-refs refs)))))))))
+
+(defn- run-import
+  "`run-import*`, releasing the scratch of a pre-replay sort on both the success
+   and the failure path. Here rather than in a `finally`, for the reason
+   `run-index-build` gives."
+  [conn source-meta mem chunk-src opts]
+  (let [sorter-cell (volatile! nil)]
+    (async+sync
+     (get opts :sync? true) *default-sync-translation*
+     (go-try-
+      (let [res (try (dt/delivered!
+                      (<?- (run-import* conn source-meta mem chunk-src opts sorter-cell))
+                      {:op :import} "the import ended without a result")
+                     (catch #?(:clj Throwable :cljs :default) e e))]
+        (when-let [close! @sorter-cell] (close!))
+        (if (instance? #?(:clj Throwable :cljs js/Error) res) (throw res) res))))))
 
 ;; ---------------------------------------------------------------------------
 ;; the index-build path (opt-in, `:build-indexes? true`)
@@ -2317,6 +2728,9 @@
    (:sync? opts) *default-sync-translation*
    (go-try-
     (let [read-chunk (:read chunk-src)
+          ;; the index-build path refuses :attribute-refs?, so this resolves
+          ;; against the target exactly as before
+          sids (system-ids sref-db nil)
           step (when-let [xf (:xform opts)] (xf conj))
           ;; wrapped ONCE, around `rf` — so it covers the transducer's output and
           ;; the completion arity's residue without a second call site to forget
@@ -2335,7 +2749,7 @@
                                        "a dump chunk could not be read")]
             (recur (next cs)
                    (reduce (fn [a record]
-                             (let [r (->> record (resolve-sysrefs sref-db)
+                             (let [r (->> record (resolve-sysrefs sids)
                                           (resolve-attr-refs sref-db (:ident-timeline opts)))]
                                (when counter (vswap! counter inc))
                                (if step
@@ -2370,10 +2784,14 @@
      :cljs (.add counter t))
   nil)
 
-(defn- tx-seen? [counter t]
-  #?(:clj (and (<= (long c/tx0) (long t) (long c/txmax))
-               (.get ^java.util.BitSet counter (int (- (long t) (long c/tx0)))))
-     :cljs (.has counter t)))
+(defn- tx-seen?
+  "Has the fold marked `x` as a transaction? Any value: a tuple's ref slot can
+   hold any integer, so the range is checked before anything is subtracted."
+  [counter x]
+  (and (integer? x)
+       #?(:clj (and (<= (long c/tx0) x (+ (long c/tx0) Integer/MAX_VALUE))
+                    (.get ^java.util.BitSet counter (int (- (long x) (long c/tx0)))))
+          :cljs (.has counter x))))
 
 (defn- tx-cardinality [counter]
   #?(:clj (.cardinality ^java.util.BitSet counter)
@@ -2468,7 +2886,10 @@
   ;; restore that reproduces its source's ids exactly. `:allocate` remains
   ;; available for a caller who wants the dump renumbered densely.
   (let [opts       (merge {:verify? true :on-error :abort :sync? true
-                           :eids :preserve}
+                           :eids :preserve
+                           ;; see `await-writer` / `release-when-landed!`;
+                           ;; `import-db` passes its own
+                           ::pending-write (atom nil)}
                           opts)
         opts       (update opts :eids #(or % :preserve))
         ;; `reduce-source-records` reads the timeline from `opts`; it arrives in
@@ -2480,6 +2901,11 @@
         config     (:config db0)
         keep-hist? (boolean (:keep-history? config))
         store      (:store db0)
+        ;; The build's nodes go through a pending buffer of its own. The
+        ;; connection's is shared with every transaction committing on it
+        ;; meanwhile, and a flush draining it wrote (or, failing, lost) nodes
+        ;; of a commit that was not the build's.
+        own-store (dwriting/with-own-pending-writes store)
         store-id   (dh-store/canonical-store-id store (:store config))
         ;; 200k, not the export path's 1,000,000.
         ;;
@@ -2527,8 +2953,13 @@
             ;; floor (others).
             checkpoint-record (atom {:meta {:datahike/commit-id (random-uuid)}
                                      :config (:config @conn)})
+            ;; The database the root is taken on is also the one it is released
+            ;; on. A cleanup can run after a writer timeout, when dereferencing
+            ;; the connection may reload the head from the storage that is
+            ;; failing, or after the connection was released, when it throws.
+            root-db @conn
             [build-root stop-build-renewal! build-lost]
-            (quiet-root! @conn :checkpoint @checkpoint-record "index build")
+            (quiet-root! root-db :checkpoint @checkpoint-record "index build")
             ;; The family IN FLIGHT flushes nodes for possibly longer than any
             ;; sweep floor. Capture every key the build writes (a konserve
             ;; write hook) and fold them into the checkpoint's
@@ -2553,6 +2984,9 @@
                                                    (log/warn :datahike/gc-root-checkpoint-failed
                                                              {:error (.getMessage ^Throwable e)}))))))
                                  :cljs (fn [] nil))
+            ;; held here: the hook is removed by a cleanup that can run after
+            ;; the connection is released
+            build-store (:store @conn)
             hook-id #?(:clj (when build-root
                               (let [store (:store @conn)
                                     id (keyword "datahike.migrate" (str "build-capture-" (random-uuid)))]
@@ -2575,7 +3009,7 @@
                                             (recur))))
                                       (fn []
                                         (async/close! stop)
-                                        (when hook-id (k/remove-write-hook! (:store @conn) hook-id)))))
+                                        (when hook-id (k/remove-write-hook! build-store hook-id)))))
                              :cljs nil)
             res
             (try
@@ -2602,8 +3036,13 @@
                     ;; owes that in the records themselves.
                     caller-mapping (let [m (:eids opts)]
                                      (when-not (keyword? m) m))
+                    txs      (tx-counter)
                     mapping  (cond
-                               caller-mapping {:eids caller-mapping :tids nil}
+                               ;; a ref to a transaction the dump has reached keeps
+                               ;; its id, as the transaction does; the caller's
+                               ;; mapping is for entities
+                               caller-mapping {:eids caller-mapping
+                                               :tids (fn [x] (when (tx-seen? txs x) x))}
                                (= :allocate (:eids opts))
                                (<?- (ids/build-mapping
                                      {:schema source-schema
@@ -2625,7 +3064,7 @@
                     schema?  (fn [record] (let [a (nth record 1)]
                                             (or (ds/schema-attr? a) (ds/entity-spec-attr? a))))
                     ref?     (fn [a] (= :db.type/ref (:db/valueType (get source-schema a))))
-                    txs      (tx-counter)
+                    tuple-slots (memoize #(ids/tuple-ref-slots source-schema %))
                     ;; No `try/finally` around the fold to close the spool. In
                     ;; async mode the fold IS a channel, so a `finally` would
                     ;; flush the spool before a record had been read; and there
@@ -2635,6 +3074,11 @@
                     state    (<?- (reduce-source-records
                                    db0 chunk-src opts raw-n
                                    (fn [acc record]
+                                     ;; seen before its records are mapped, so a ref
+                                     ;; to its own transaction is recognised
+                                     (let [t0 (nth record 3)]
+                                       (when (and caller-mapping (integer? t0) (>= t0 (long c/tx0)))
+                                         (tx-seen! txs t0)))
                                      (let [r (if mapping
                                                (ids/apply-mapping mapping source-schema record)
                                                record)
@@ -2718,10 +3162,14 @@
                                            ;; later allocation landing on that id
                                            ;; would silently resurrect the
                                            ;; reference.
+                                           ;; A tuple's ref elements the same.
                                            (update :max-eid max
                                                    (if (< (long e) c/tx0) (long e) 0)
                                                    (if (and (ref? a) (number? v) (< (long v) c/tx0))
-                                                     (long v) 0))
+                                                     (long v) 0)
+                                                   (reduce (fn [m x] (if (< (long x) c/tx0) (max m (long x)) m))
+                                                           0
+                                                           (some-> (tuple-slots a) (ids/tuple-refs v))))
                                            (update :max-tx max (long t))
                                            (cond-> (schema? r) (update :schema-recs conj r)))))
                                    {:n 0 :hash 0 :schema-recs []
@@ -2734,7 +3182,7 @@
                     index-config (assoc (:index-config config)
                                         :indexed (:db/index rschema)
                                         :sync? build-sync?
-                                        :flush-fn (dwriting/bulk-flush-fn store build-sync?)
+                                        :flush-fn (dwriting/bulk-flush-fn own-store build-sync?)
                                         ;; Grow the checkpoint root as families
                                         ;; complete. Non-parking, synchronous —
                                         ;; the seam's contract in init.cljc.
@@ -2772,11 +3220,19 @@
                     ;; `index-config` above. Passing `build-sync?` here meant a
                     ;; JVM `:sync? false` import awaited a plain map — "No
                     ;; implementation of method: :take! of protocol: ReadPort".
-                    indexes  (<?- (init/build-indexes! store (:index config) index-config rschema
+                    indexes  (<?- (init/build-indexes! own-store (:index config) index-config rschema
                                                        keep-hist?
                                                        #(init/spool-records spool-files spool-codec)
                                                        run-size tmp (:sync? opts)))
-                    fields   (merge sfields indexes
+                    fields   (merge sfields
+                                    ;; Rebound from the build's storage to the
+                                    ;; connection's: a transaction on the
+                                    ;; published database writes its nodes
+                                    ;; through the tree's storage, and only the
+                                    ;; connection's buffer is drained by a commit.
+                                    (into {} (map (fn [[k idx]]
+                                                    [k (di/with-storage (:index config) idx (:storage store))]))
+                                          indexes)
                                     ;; The running maxima from pass 2, for EVERY
                                     ;; mapping. They are folded over the records
                                     ;; AFTER remapping and already count ref values,
@@ -2800,27 +3256,18 @@
                                      ;; hitchhiker-tree — the only index that
                                      ;; reads it — is refused above.
                                      :op-count (:n state)})
-                    ;; Awaited the way `flush-batch!` awaits the writer, and for
-                    ;; the same reason: `throwable-promise` is derefable AND
-                    ;; parkable on the JVM, while ClojureScript has only the
-                    ;; promise-chan. A bare `deref` here would not compile there.
-                    _        #?(:clj (do (assert-root-kept! build-lost "index build")
-                                          ;; The atom only hears renewals; read the
-                                          ;; registry itself at the gate.
-                                         (when build-root
-                                           (roots/assert-live! @conn build-root nil {:sync? true}))
-                                         (when-let [why @checkpoint-degraded]
-                                           (warn! (str "[datahike.migrate] a checkpoint update failed during this "
-                                                       "build (" why "); a collector in another process may have "
-                                                       "swept unpublished nodes older than its sweep floor. "
-                                                       "If verification fails below, re-run the import."))))
-                                :cljs nil)
-                    p        (dwriter/publish-built-db! conn fields)
-                    report   #?(:clj (if (:sync? opts) @p (<?- p))
-                                :cljs (<?- p))
-                    _        (when (instance? #?(:clj Throwable :cljs js/Error) report)
-                               (throw report))
-                    live (long (user-datom-count @conn (boolean (:history? source-meta))))
+                    ;; ---- verified BEFORE the publish ----
+                    ;; The database the publish would commit, counted while
+                    ;; nothing names it yet: a failed check throws here and
+                    ;; publishes nothing, and the unnamed trees are left to the GC
+                    ;; like those of any other failed build. It used to be
+                    ;; counted after the publish, so a failure left the import
+                    ;; committed behind the exception. Reading it needs the
+                    ;; build's last nodes written first: the cache may have
+                    ;; evicted them, and the commit has not written them yet.
+                    _        (<?- (dwriting/flush-pending-nodes! own-store (:sync? opts)))
+                    live (long (imported-datom-count (merge db0 fields)
+                                                     (boolean (:history? source-meta))))
                     ;; NET removed by the transducer, exactly as `run-import`
                     ;; counts it — a transducer may expand as well as filter, so
                     ;; an input becoming three makes this negative, which RAISES
@@ -2834,6 +3281,55 @@
                                                :dropped dropped :live live
                                                :on-error (:on-error opts)})
                     verified? (:verified? vres)
+                    ;; Awaited the way `flush-batch!` awaits the writer, and for
+                    ;; the same reason: `throwable-promise` is derefable AND
+                    ;; parkable on the JVM, while ClojureScript has only the
+                    ;; promise-chan. A bare `deref` here would not compile there.
+                    _        #?(:clj (do (assert-root-kept! build-lost "index build")
+                                          ;; The atom only hears renewals; read the
+                                          ;; registry itself at the gate.
+                                         (when build-root
+                                           (roots/assert-live! @conn build-root nil {:sync? true}))
+                                         (when-let [why @checkpoint-degraded]
+                                           (warn! (str "[datahike.migrate] a checkpoint update failed during this "
+                                                       "build (" why "); a collector in another process may have "
+                                                       "swept unpublished nodes older than its sweep floor. "
+                                                       "If the imported database reads back wrong, re-run the import."))))
+                                :cljs nil)
+                    p        (dwriter/publish-built-db! conn fields)
+                    ;; Captured and rethrown outside the handler (core.async
+                    ;; cannot park inside a `catch`). Every publish failure is
+                    ;; the store's or the writer's, never a record's, so it is
+                    ;; `:import/apply-failed` — a timeout included.
+                    pub      (try {:rep (dt/delivered!
+                                         (<?- (await-writer p opts {:op :publish-built-db}))
+                                         {:op :publish-built-db}
+                                         "the writer answered the publish without a report")}
+                                  (catch #?(:clj Exception :cljs :default) e {:ex e}))
+                    _        (when-let [e (:ex pub)]
+                               (throw (ex-info (str "Import aborted: publishing the built indexes failed — "
+                                                    (ex-message e)
+                                                    (when (= :writer/timeout (dt/ex-error e))
+                                                      (str " This import keeps its GC guard and renews its "
+                                                           "GC root until the publish resolves. A collector "
+                                                           "in another process spares the built trees only "
+                                                           "while that root's lease holds; if this process "
+                                                           "stalls past it, a late publish can name swept "
+                                                           "nodes.")))
+                                               {:error :import/apply-failed
+                                                :cause-error (dt/ex-error e)
+                                                :op :publish-built-db}
+                                               e)))
+                    report   (:rep pub)
+                    _        (when-not (or (and (map? report) (contains? report :db-after))
+                                           (instance? #?(:clj Throwable :cljs js/Error) report))
+                               (throw (ex-info (str "Import aborted: the writer answered the publish with "
+                                                    (pr-str report) " instead of a report.")
+                                               {:error :import/apply-failed
+                                                :cause-error :writer/malformed-reply
+                                                :op :publish-built-db})))
+                    _        (when (instance? #?(:clj Throwable :cljs js/Error) report)
+                               (throw #?(:clj (dt/error->ex-info report) :cljs report)))
                     refs (when (:check-refs? opts)
                            (dangling-refs @conn (get opts :dangling-sample 10)))]
                 (when (and refs (pos? (long (:count refs))))
@@ -2873,12 +3369,20 @@
               ;; the guard and the scratch — same posture as import's cleanup.
               (catch #?(:clj Throwable :cljs :default) e e))]
         ;; The guard closes and the scratch goes away on BOTH paths, here rather
-        ;; than in a `finally` — see the docstring. The guard must outlive the
-        ;; publish, and it does: `publish-built-db!`'s promise resolves only after
-        ;; the writer has committed and `reset!` the connection.
-        #?(:clj (when stop-capture! (stop-capture!)) :cljs nil)
-        (quiet-release-root! @conn build-root stop-build-renewal!)
-        (guard/done! store-id token)
+        ;; than in a `finally` — see the docstring. The guard and the root must
+        ;; outlive the publish. Awaited, they do: `publish-built-db!`'s promise
+        ;; resolves only after the writer has committed and `reset!` the
+        ;; connection. A publish that TIMED OUT has not resolved and may still
+        ;; land, so `release-when-landed!` defers the release until it does.
+        ;; The spool is local scratch the publish never reads; it goes now.
+        (let [db root-db]
+          (release-when-landed!
+           opts
+           (fn []
+             (try
+               #?(:clj (when stop-capture! (stop-capture!)) :cljs nil)
+               (quiet-release-root! db build-root stop-build-renewal!)
+               (finally (guard/done! store-id token))))))
         (doseq [n (or (fs/list-names tmp) [])] (fs/delete! (fs/join tmp n)))
         (fs/delete! tmp)
         (if (instance? #?(:clj Throwable :cljs js/Error) res) (throw res) res))))))
@@ -2951,9 +3455,13 @@
 
    1. Records are `[e a v t op]`: `a` a keyword ident, `v` a real value (`nil` is
       not storable), `t` the source's transaction id, `op` a boolean.
-   2. ORDER is `(t, txInstant-first, e, a, op)` — the same order `export-db` writes
-      and `datahike.migrate.sort/sort-key` documents. Schema before the data that
-      uses it, the tx entity before its own datoms, causally ordered.
+   2. ORDER is `(t, kind, e, a, op)` — the same order `export-db` writes and
+      `datahike.migrate.sort/sort-key` documents. Inside a transaction, `kind`
+      is: its `:db/txInstant`, then data retractions, then schema records, then
+      data assertions, so each record meets the schema it was written under.
+      Records are applied one at a time; a source in plain `(t, e, a, op)`
+      order can fail a transaction that changes the schema and writes data, or
+      hands a unique value to an entity with a lower id.
 
       `op` LAST but REQUIRED, retraction before assertion. It used to be missing
       from this list, which made it missing from every source written against
@@ -3009,8 +3517,12 @@
    Everything `import-db` takes (`:batch-size` `:xform` `:eids` `:merge?`
    `:build-indexes?` `:on-error` `:sync?` …) plus:
 
-     :source-meta  {:history? :expected-count :max-tx :ident-timeline}, all
-                   OPTIONAL. Absent `:expected-count` only means the count check
+     :source-meta  {:history? :sorted? :expected-count :max-tx :ident-timeline
+                    :system-idents}, all
+                   OPTIONAL. `:sorted? false` with `:history? true` says the
+                   records are not in transaction order; they are then sorted
+                   before the replay (see `open-import-sorter`). Saying nothing
+                   means they are in order. Absent `:expected-count` only means the count check
                    has nothing to compare against; absent `:max-tx` only means no
                    drift warning. A source that knows none of them passes none.
 
@@ -3021,6 +3533,12 @@
                    `manifest/ident-timeline`; `resolve-attr-refs` then picks the
                    name this target needs, which differs by `:attribute-refs?`.
                    A source that names attributes by keyword needs none of it.
+
+                   `:system-idents` is `{source-eid ident}` for the source's
+                   system entities, as a dump's manifest carries it. With it, a
+                   SysRef and a schema value name system entities in the
+                   source's own numbering, and the import translates them by
+                   ident. Without it, they must already be the target's ids.
      :schema       source schema map, index-build path only (ref detection).
 
    ## Verification is DECLINED, not defaulted away
@@ -3121,8 +3639,9 @@
                              database that came out of it.
      :on-error     :abort    :abort | :collect  (never silently skip)
      :xform        nil       a TRANSDUCER over records. Each record is
-                             `[e a v t op]` with real ids — it runs after
-                             sysref resolution, so a user function never sees an
+                             `[e a v t op]` with the SOURCE's ids, system
+                             entities included — it runs after sysref
+                             resolution, so a user function never sees an
                              internal SysRef. One input may produce zero or more
                              outputs; producing none drops it.
 
@@ -3254,7 +3773,11 @@
    (assert-sync-supported! opts)
    (assert-sizes-positive! opts)
    (msch/validate-opts! msch/ImportOpts opts "import-db")
-   (let [opts (merge {:sync? default-sync?} opts)
+   (let [opts (merge {:sync? default-sync?
+                      ;; A write that timed out (`await-writer`) is recorded
+                      ;; here, so the blob root and guard below outlive it.
+                      ::pending-write (atom nil)}
+                     opts)
          batch-size (get opts :batch-size default-batch-size)]
      (async+sync
       (:sync? opts) *default-sync-translation*
@@ -3285,6 +3808,14 @@
                ;; source — a pooled backend handle leaks otherwise.
                [manifest mem] (try
                                 (let [manifest (<?- (mstore/read-manifest m opts))]
+                                  ;; The SAME guard the filesystem arm gets from
+                                  ;; `open-dump`, and the target's refusals — all
+                                  ;; before the GC root below, so a refused dump
+                                  ;; writes nothing.
+                                  (mman/assert-dump-manifest! manifest source opts)
+                                  (refuse-incomplete-dump! manifest opts)
+                                  (check-capabilities! manifest)
+                                  (check-target! conn manifest opts)
                                   [manifest (estimate-from-manifest manifest (manifest-total-bytes manifest nil) batch-size)])
                                 (catch #?(:clj Throwable :cljs :default) e
                                   (<?- (mstore/close m opts))
@@ -3304,20 +3835,17 @@
                ;; until a datom names them, possibly in the LAST batch. The
                ;; in-process guard above covers this process; the root covers
                ;; every other collector.
+               ;; taken once and used to release the root too; see the index
+               ;; build's `root-db`
+               root-db @conn
                [blob-root stop-blob-renewal! blob-lost]
                (if-let [carried (seq (get-in manifest [:store-refs :carried]))]
-                 (quiet-root! @conn :checkpoint
+                 (quiet-root! root-db :checkpoint
                               {:meta {:datahike/commit-id (random-uuid)}
                                :datahike.gc/keys (set carried)}
                               "import-db carried blobs")
                  [nil nil nil])
                res (try
-                     ;; The SAME guard the filesystem arm gets from `open-dump`.
-                     ;; Inside the `try` so a refused dump still closes the store.
-                     (mman/assert-dump-manifest! manifest source opts)
-                     (refuse-incomplete-dump! manifest opts)
-                     (check-capabilities! manifest)
-                     (check-target! conn manifest opts)
                      (<?- (restore-blobs! conn manifest source opts))
                      (<?- (import-via conn manifest mem
                                       {:chunks (:chunks manifest)
@@ -3340,13 +3868,22 @@
            ;; (the lost atom only hears renewals), and a root we released would
            ;; trivially be gone. Then release inside the guard, like every
            ;; other write this import makes.
-           (when-not (instance? #?(:clj Throwable :cljs js/Error) res)
-             (assert-root-kept! blob-lost "import")
-             (when blob-root (roots/assert-live! @conn blob-root nil {:sync? true})))
-           (quiet-release-root! @conn blob-root stop-blob-renewal!)
-           (guard/done! gc-sid gc-token)
-           (<?- (mstore/close m opts))
-           (if (instance? #?(:clj Throwable :cljs js/Error) res) (throw res) res))
+           ;; A gate failure becomes the result rather than escaping, so the
+           ;; release and the close below still run.
+           (let [res (if (instance? #?(:clj Throwable :cljs js/Error) res)
+                       res
+                       (try (assert-root-kept! blob-lost "import")
+                            (when blob-root (roots/assert-live! @conn blob-root nil {:sync? true}))
+                            res
+                            (catch #?(:clj Throwable :cljs js/Error) e e)))]
+             ;; Deferred past a timed-out write that may still land and name a
+             ;; carried blob (`release-when-landed!`).
+             (let [db root-db]
+               (release-when-landed! opts (fn []
+                                            (try (quiet-release-root! db blob-root stop-blob-renewal!)
+                                                 (finally (guard/done! gc-sid gc-token))))))
+             (<?- (mstore/close m opts))
+             (if (instance? #?(:clj Throwable :cljs js/Error) res) (throw res) res)))
          (let [dump (open-dump source opts)]
            (if (:legacy? dump)
              ;; `*import-batch-size*` read HERE, so the value is the caller's
@@ -3372,9 +3909,10 @@
                (let [gc-sid (dh-store/canonical-store-id
                              (:store @conn) (get-in @conn [:config :store]))
                      gc-token (guard/writing! gc-sid)
+                     root-db @conn
                      [blob-root stop-blob-renewal! blob-lost]
                      (if-let [carried (seq (get-in manifest [:store-refs :carried]))]
-                       (quiet-root! @conn :checkpoint
+                       (quiet-root! root-db :checkpoint
                                     {:meta {:datahike/commit-id (random-uuid)}
                                      :datahike.gc/keys (set carried)}
                                     "import-db carried blobs")
@@ -3389,26 +3927,77 @@
                                                       {:op :read-chunk :chunk f}))}
                                             opts))
                            (catch #?(:clj Throwable :cljs :default) e e))]
-                 (when-not (instance? #?(:clj Throwable :cljs js/Error) res)
-                   (assert-root-kept! blob-lost "import")
-                   (when blob-root (roots/assert-live! @conn blob-root nil {:sync? true})))
-                 (quiet-release-root! @conn blob-root stop-blob-renewal!)
-                 (guard/done! gc-sid gc-token)
-                 (if (instance? #?(:clj Throwable :cljs js/Error) res) (throw res) res)))))))))))
+                 ;; as on the store arm: a gate failure still releases
+                 (let [res (if (instance? #?(:clj Throwable :cljs js/Error) res)
+                             res
+                             (try (assert-root-kept! blob-lost "import")
+                                  (when blob-root (roots/assert-live! @conn blob-root nil {:sync? true}))
+                                  res
+                                  (catch #?(:clj Throwable :cljs js/Error) e e)))]
+                   (let [db root-db]
+                     (release-when-landed! opts (fn []
+                                                  (try (quiet-release-root! db blob-root stop-blob-renewal!)
+                                                       (finally (guard/done! gc-sid gc-token))))))
+                   (if (instance? #?(:clj Throwable :cljs js/Error) res) (throw res) res))))))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; verify
 
+(defn- id-free-value
+  "`(fn [a v] -> v')`: a value as verify compares it, with the ids that may
+   legitimately differ between a dump and its restore taken out. Two kinds:
+
+     a schema value naming a system entity — `:db/valueType`, `:db/cardinality`,
+       `:db/unique` under `:attribute-refs?` hold that entity's id, and a dump
+       holds the SOURCE's, while `pull` answers `{:db/id … :db/ident …}`.
+       `sys-ident` turns an id into the ident: for the dump
+       side through the dump's own `:system-idents` (never the target's — a
+       database created before #828 numbers them differently), for the live
+       side through the live db. Compared raw, every schema entity was a tier-3
+       `:field-mismatch` against `pull`'s keyword.
+     a tuple's ref elements — ids, which a restore is free to move exactly like
+       a ref attribute's value (which verify already leaves out of the value
+       comparison). Masked, so the rest of the tuple is still compared."
+  [schema sys-ident]
+  (fn [a v]
+    (let [vt (:db/valueType (get schema a))]
+      (cond
+        (#{:db.type/valueType :db.type/cardinality :db.type/unique} vt)
+        (cond (number? v) (or (sys-ident v) v)
+              ;; how `pull` answers it under attribute-refs
+              (map? v)    (or (:db/ident v) v)
+              :else       v)
+
+        (= :db.type/tuple vt)
+        (if-let [slots (ids/tuple-ref-slots schema a)]
+          (ids/map-tuple-refs slots (constantly ::ref) v)
+          v)
+
+        :else v))))
+
 (defn- fp-init [] {:acc (dig/accumulator) :refc {} :outd {}})
-(defn- fp-step [fp [e a v op] ref?]
+(defn- fp-ref [fp k e]
+  (-> fp (update-in [:refc k] (fnil inc 0)) (update-in [:outd e] (fnil inc 0))))
+(defn- fp-step
+  "`norm` is the side's `id-free-value`; `slots-of` answers an attribute's
+   tuple ref slots (`ids/tuple-ref-slots`) or nil."
+  [fp [e a v op] ref? norm slots-of]
   (if (ref? a)
-    (-> fp (update-in [:refc a] (fnil inc 0)) (update-in [:outd e] (fnil inc 0)))
+    (fp-ref fp a e)
     ;; Hash the CBOR encoding of the normalised tuple rather than its `pr-str`.
     ;; This fingerprint compares a DUMP against a LIVE database, so it must be a
     ;; function of the values alone — and `:archival` gives that by construction,
     ;; where `pr-str` does not: it renders a Double and a Float identically and
     ;; differs between JVM and ClojureScript for several types.
-    (update fp :acc dig/add-record (mcbor/encode-record [a (norm-val v) op]))))
+    (let [fp (update fp :acc dig/add-record (mcbor/encode-record [a (norm-val (norm a v)) op]))]
+      ;; A tuple's ref elements are masked out of the digest, so they get the
+      ;; structural check a plain ref gets instead: counted per [attribute
+      ;; slot], and into the entity's out-degree.
+      (if-let [slots (and (vector? v) (slots-of a))]
+        (reduce (fn [fp i] (fp-ref fp [a i] e))
+                fp
+                (keep-indexed (fn [i x] (when (and (get slots i) (number? x)) i)) v))
+        fp))))
 (defn- fp-final [fp]
   {:digest (dig/finalize (:acc fp))
    :ref-counts (:refc fp)
@@ -3441,52 +4030,79 @@
 
 (defn- verify-sample
   "Tier 3 — sampled structural diff. Pick up to `n` entities by a `:db.unique`
-   attribute, reconstruct their non-ref attributes from the dump, and diff against
-   `pull '[*]'` on the live db."
-  [manifest reduce-source db ref? n]
+   attribute value that is CURRENT in the dump, reconstruct their non-ref
+   attributes from the dump, and diff against `pull '[*]'` on the live db.
+   `dump-v`/`live-v` are each side's `id-free-value`.
+
+   `:sampled` is the number of entities actually compared. A history dump holds
+   unique values that later transactions replaced or retracted; those name
+   nothing live, so they are not candidates. Candidates are the first `8n`
+   distinct asserted `[a v e]`, netted (asserts minus retracts) over the whole
+   dump — bounded memory, and order-independent within the dump."
+  [manifest reduce-source db ref? dump-v live-v n]
   (let [schema (:schema manifest)
+        ;; Not a ref (recon leaves refs out, so it could never compare one), and
+        ;; not a tuple with ref elements (its value holds source ids, so it
+        ;; cannot be looked up in a restore that moved them).
         uniq   (set (for [[a m] schema
-                          :when (#{:db.unique/identity :db.unique/value} (:db/unique m))] a))]
+                          :when (and (#{:db.unique/identity :db.unique/value} (:db/unique m))
+                                     (not (ref? a))
+                                     (not (ids/tuple-ref-slots schema a)))] a))
+        budget (* 8 n)]
     (if (empty? uniq)
       {:sampled 0 :ok? true :note "no :db.unique attrs — content covered by tiers 1–2"}
-      (let [picks (reduce-source
-                   (fn [acc record]
-                     (let [[e a v _t op] record]
-                       (if (and op (uniq a) (< (count acc) n) (not (contains? acc [a v])))
-                         (assoc acc [a v] e) acc)))
-                   {})
-            pick-es (set (vals picks))
-            ;; net *current* state per picked entity: asserts add, retracts remove,
-            ;; so a fully-retracted entity nets to empty (and is not compared).
+      (let [cands (reduce-source
+                   (fn [{:keys [net] :as acc} record]
+                     (let [[e a v _t op] record
+                           k [a v e]]
+                       (cond
+                         (not (uniq a)) acc
+                         (contains? net k) (update-in acc [:net k] (if op inc dec))
+                         (and op (< (count net) budget))
+                         (-> acc (assoc-in [:net k] 1) (update :order conj k))
+                         :else acc)))
+                   {:net {} :order []})
+            picks (->> (:order cands)
+                       (filter #(pos? (long (get-in cands [:net %]))))
+                       (reduce (fn [acc [a v e]]
+                                 (if (or (>= (count acc) n) (some #(= e (second %)) acc))
+                                   acc
+                                   (conj acc [[a v] e])))
+                               []))
+            pick-es (set (map second picks))
+            ;; net *current* state per picked entity: asserts add, retracts remove
             recon (reduce-source
                    (fn [acc record]
                      (let [[e a v _t op] record]
                        (if (and (contains? pick-es e) (not (ref? a)))
+                         ;; the values as the dump holds them: with ids
+                         ;; masked first, two values of a card-many tuple can
+                         ;; look the same, and retracting one would remove the
+                         ;; other
                          (update-in acc [e a] (fnil (if op conj disj) #{}) (norm-val v))
                          acc)))
                    {})
             recon (into {} (for [[e am] recon
-                                 :let [am (into {} (remove (comp empty? val) am))]
+                                 :let [am (into {} (for [[a vs] am :when (seq vs)]
+                                                     [a (into #{} (map #(norm-val (dump-v a %))) vs)]))]
                                  :when (seq am)] [e am]))
+            many? (fn [la] (= :db.cardinality/many (:db/cardinality (get schema la))))
             diffs (reduce
                    (fn [ds [[a v] e]]
-                     (if-let [cur (get recon e)]
-                       (let [live (api/q '[:find (pull ?e [*]) . :in $ ?a ?v :where [?e ?a ?v]] db a v)]
-                         (if (nil? live)
-                           (conj ds {:unique [a v] :error :missing-in-live})
-                           ;; pull returns a vector for card-many AND for a tuple
-                           ;; value — disambiguate by declared cardinality, never
-                           ;; by value shape (a tuple is ONE value).
-                           (let [many? (fn [la] (= :db.cardinality/many
-                                                   (:db/cardinality (get schema la))))
-                                 live-attrs (into {} (for [[la lv] (dissoc live :db/id)
-                                                           :when (not (ref? la))]
-                                                       [la (if (many? la)
-                                                             (set (map norm-val lv))
-                                                             #{(norm-val lv)})]))]
-                             (if (= live-attrs cur) ds
-                                 (conj ds {:unique [a v] :error :field-mismatch})))))
-                       ds)) ;; entity net-retracted — not current, not a failure
+                     (let [cur  (get recon e)
+                           live (api/q '[:find (pull ?e [*]) . :in $ ?a ?v :where [?e ?a ?v]] db a v)]
+                       (if (nil? live)
+                         (conj ds {:unique [a v] :error :missing-in-live})
+                         ;; pull returns a vector for card-many AND for a tuple
+                         ;; value — disambiguate by declared cardinality, never
+                         ;; by value shape (a tuple is ONE value).
+                         (let [live-attrs (into {} (for [[la lv] (dissoc live :db/id)
+                                                         :when (not (ref? la))]
+                                                     [la (if (many? la)
+                                                           (set (map #(norm-val (live-v la %)) lv))
+                                                           #{(norm-val (live-v la lv))})]))]
+                           (if (= live-attrs cur) ds
+                               (conj ds {:unique [a v] :error :field-mismatch}))))))
                    [] picks)]
         {:sampled (count picks) :ok? (empty? diffs) :diffs (vec (take 5 diffs))}))))
 
@@ -3864,6 +4480,24 @@
        (let [schema (:schema manifest)
              ref?   (fn [a] (= :db.type/ref (:db/valueType (get schema a))))
              hist?  (boolean (:history? manifest))
+             sidents (:system-idents manifest)
+             dump-v (id-free-value schema #(get sidents %))
+             live-v (id-free-value schema #(dbi/-ident-for db %))
+             slots-of (memoize #(ids/tuple-ref-slots schema %))
+             ;; A renamed attribute's records name it by entity (`AttrRef`); the
+             ;; live side and the manifest schema use its CURRENT ident, which
+             ;; is the timeline's last entry.
+             timeline (:ident-timeline manifest)
+             reduce-source (if (empty? timeline)
+                             reduce-source
+                             (fn [rf init]
+                               (reduce-source
+                                (fn [acc record]
+                                  (let [a (nth record 1)]
+                                    (rf acc (if (mcbor/attr-ref? a)
+                                              (assoc record 1 (or (second (last (get timeline (:eid a)))) a))
+                                              record))))
+                                init)))
                ;; tier 1 — counts
              dump-count (long (or (:count (:semantic-digest manifest)) 0))
              live-count (long (user-datom-count db hist?))
@@ -3883,11 +4517,12 @@
                                         v (if (and op (sec-only? a))
                                             (dbt/secondary-only-hash v)
                                             v)]
-                                    (fp-step fp [e a v op] ref?)))
+                                    (fp-step fp [e a v op] ref? dump-v slots-of)))
                                 (fp-init)))
              live-fp (fp-final (reduce (fn [fp dm]
                                          (if (> (d/datom-tx dm) c/tx0)
-                                           (fp-step fp [(nth dm 0) (a-ident db (nth dm 1)) (nth dm 2) (nth dm 4)] ref?)
+                                           (let [a (a-ident db (nth dm 1))]
+                                             (fp-step fp [(nth dm 0) a (nth dm 2) (nth dm 4)] ref? live-v slots-of))
                                            fp))
                                        (fp-init)
                                        (mman/export-datoms db hist?)))
@@ -3895,7 +4530,7 @@
                          (= (:ref-counts dump-fp) (:ref-counts live-fp))
                          (= (:out-degree dump-fp) (:out-degree live-fp)))
                ;; tier 3 — sampled structural diff
-             t3     (verify-sample manifest reduce-source db ref? 25)
+             t3     (verify-sample manifest reduce-source db ref? dump-v live-v 25)
                ;; blobs — same tier as the chunks, and part of :ok?
              blobs  (verify-blobs manifest source)]
          {:ok? (and (= dump-count live-count) t2-ok (:ok? t3) (:ok? blobs))
