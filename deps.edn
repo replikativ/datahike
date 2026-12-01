@@ -54,7 +54,9 @@
         ;; `blob->branch` (persistent-sorted-set#27) — the deserialization path,
         ;; so the reflective lookup was paid per node on every cache miss. These
         ;; were the last two reflection warnings left in datahike's native build.
-        org.replikativ/persistent-sorted-set        {:mvn/version "0.5.149"}
+        ;; 0.5.150 carries the portable nodes Datahike's Jolt build uses
+        ;; (persistent-sorted-set#41).
+        org.replikativ/persistent-sorted-set        {:mvn/version "0.5.150"}
         ;; MAIN deps, not a test alias. `datahike.cbor` is src/, so boring is a
         ;; real runtime dependency: the dump codec and the kabel wire format
         ;; both go through it. It used to be declared only under :test, which
@@ -77,7 +79,10 @@
         ;; know that name: the remote CBOR codec refuses it (`:on-unknown-record
         ;; :error`), kabel and dump imports decode it SILENTLY as a tagged
         ;; literal. Both ends of a CBOR wire must be on 0.1.31+.
-        org.replikativ/boring                      {:mvn/version "0.1.31"}
+        ;; 0.1.41 is the first release whose Jolt codec writes and reads dumps:
+        ;; sequences, :archival, floats, bigints, bigdecs, ratios and typed
+        ;; arrays, byte for byte as the JVM writes them (boring#38, #39).
+        org.replikativ/boring                      {:mvn/version "0.1.41"}
         ;; partial-cps moved to org.replikativ (namespaces unchanged:
         ;; is.simm.partial-cps.*).
         org.replikativ/partial-cps                  {:mvn/version "0.1.68"}
