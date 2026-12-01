@@ -156,6 +156,13 @@
 
 (defn- resolve-method [#?(:clj method-sym :cljs _)]
   #?(:cljs nil
+     ;; Jolt has no java.lang.reflect.Method; Clojure's Reflector dispatches.
+     :jolt (when (symbol? method-sym)
+             (let [method-str (name method-sym)]
+               (when (= \. (.charAt method-str 0))
+                 (let [method-name (subs method-str 1)]
+                   (fn [this & args]
+                     (Reflector/invokeInstanceMethod this method-name (to-array args)))))))
      :clj (when (symbol? method-sym)
             (let [method-str (name method-sym)]
               (when (= \. (.charAt method-str 0))

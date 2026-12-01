@@ -11,7 +11,8 @@
    [datahike.test.async #?(:clj :refer :cljs :refer-macros) [deftest-async]])
   #?(:clj (:import [java.util Date])))
 
-(set! *print-namespace-maps* false)
+;; Jolt does not bind *print-namespace-maps*, so it cannot be set! here.
+#?(:jolt nil :default (set! *print-namespace-maps* false))
 
 (def schema [{:db/ident       :name
               :db/valueType   :db.type/string

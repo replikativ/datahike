@@ -296,8 +296,8 @@
        (when props
          #?(:jolt (some (fn [line] (second (re-matches #"version=(.*)" line))) (str/split-lines (slurp props)))
             :clj (with-open [stream (io/input-stream props)]
-           (let [props (doto (Properties.) (.load stream))]
-             (.getProperty props "version"))))))))
+                   (let [props (doto (Properties.) (.load stream))]
+                     (.getProperty props "version"))))))))
 
 #?(:clj
    (defn- build-resource

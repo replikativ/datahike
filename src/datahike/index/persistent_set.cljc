@@ -1,6 +1,6 @@
 (ns ^:no-doc datahike.index.persistent-set
   (:require #?@(:jolt [[org.replikativ.persistent-sorted-set.impl.node :as node]
-                      [org.replikativ.persistent-sorted-set.leaf :as leaf]])
+                       [org.replikativ.persistent-sorted-set.leaf :as leaf]])
             #?(:jolt [org.replikativ.persistent-sorted-set.impl.storage :refer [IStorage]])
             #?(:jolt [fress.api :as fress])
             [clojure.string]
@@ -254,13 +254,13 @@
    in-memory versions (#1112). Throws on anything that is not a settled node."
   [node address]
   (cond
-    (instance? Branch node)
-    (let [children #?(:clj (vec (.addresses ^Branch node)) :cljs (vec (.-addresses ^Branch node)))]
+    (instance? #?(:jolt org.replikativ.persistent_sorted_set.branch.Branch :default Branch) node)
+    (let [children #?(:jolt (vec (.-addresses node)) :clj (vec (.addresses ^Branch node)) :cljs (vec (.-addresses ^Branch node)))]
       (when-not (and (seq children) (every? some? children))
         (throw (ex-info "Stored branch names an unsettled child; refusing to mark."
                         {:type :datahike/gc-invalid-node-edges :address address})))
-      {:level #?(:clj (.level ^Branch node) :cljs (.-level ^Branch node)) :children children})
-    (instance? Leaf node) {:level 0 :children []}
+      {:level #?(:jolt (.-level node) :clj (.level ^Branch node) :cljs (.-level ^Branch node)) :children children})
+    (instance? #?(:jolt org.replikativ.persistent_sorted_set.leaf.Leaf :default Leaf) node) {:level 0 :children []}
     :else (throw (ex-info "Node not found in storage; refusing to mark."
                           {:type :node-not-found :address address}))))
 
@@ -292,66 +292,66 @@
   ;; `address` on the cljs BTSet (see -merkle-root below) — reading the bare
   ;; JVM field on cljs always saw nil and wrongly threw here, so GC never ran
   ;; on ClojureScript.
-  (let [address #?(:clj (.-_address ^PersistentSortedSet pset) :cljs (.-address pset))
-        storage #?(:clj (.-_storage ^PersistentSortedSet pset) :cljs (.-storage pset))]
+  (let [address #?(:jolt (.-address pset) :clj (.-_address ^PersistentSortedSet pset) :cljs (.-address pset))
+        storage #?(:jolt (.-storage pset) :clj (.-_storage ^PersistentSortedSet pset) :cljs (.-storage pset))]
     (when-not address
       (throw (ex-info "Index needs to be properly flushed before marking."
                       {:type :flush-before-marking})))
     (if-let [store (durable-store storage)]
-      (durable-walk store address #?(:clj #(.root ^PersistentSortedSet pset) :cljs #(.-root pset)))
+      (durable-walk store address #?(:jolt #(.-root pset) :clj #(.root ^PersistentSortedSet pset) :cljs #(.-root pset)))
       (let [addresses (atom #{})]
         (psset/walk-addresses pset (fn [address] (swap! addresses conj address)))
         @addresses))))
 
 #?(:jolt nil :default (extend-type #?(:clj PersistentSortedSet :cljs BTSet)
-  IIndex
-  (-slice [^PersistentSortedSet pset from to index-type]
-    (psset/slice pset from to (slice-comparator-constructor index-type from to)))
-  (-rslice [^PersistentSortedSet pset from to index-type]
+                        IIndex
+                        (-slice [^PersistentSortedSet pset from to index-type]
+                          (psset/slice pset from to (slice-comparator-constructor index-type from to)))
+                        (-rslice [^PersistentSortedSet pset from to index-type]
     ;; rslice iterates DESCENDING from `from` down to `to` (from = upper
     ;; bound). Lazy: only the seek path + consumed range restore nodes.
     ;; The generated comparator inspects nil components of both bounds
     ;; symmetrically, so the same constructor serves both directions.
-    (psset/rslice pset from to (slice-comparator-constructor index-type from to)))
-  (-lookup [^PersistentSortedSet pset key cmp]
-    #?(:clj  (.lookup pset key cmp)
-       :cljs (psset/lookup pset key cmp)))
-  (-count-slice [^PersistentSortedSet pset from to cmp]
-    (psset/count-slice pset from to cmp))
-  (-has-subtree-counts? [^PersistentSortedSet pset]
-    #?(:clj  (psset/has-subtree-counts? pset)
-       :cljs true))
-  (-all [pset]
-    (identity pset))
-  (-seq [^PersistentSortedSet pset]
-    (seq pset))
-  (-count [^PersistentSortedSet pset]
-    (count pset))
-  (-insert [^PersistentSortedSet pset datom index-type _op-count]
-    (insert pset datom index-type))
-  (-temporal-insert [^PersistentSortedSet pset datom index-type _op-count]
-    (temporal-insert pset datom index-type))
-  (-upsert [^PersistentSortedSet pset datom index-type _op-count old-datom]
-    (upsert pset datom index-type old-datom))
-  (-temporal-upsert [^PersistentSortedSet pset datom index-type _op-count old-val]
-    (temporal-upsert pset datom index-type old-val))
-  (-remove [^PersistentSortedSet pset datom index-type _op-count]
-    (remove-datom pset datom index-type))
-  (-flush [^PersistentSortedSet pset _]
-    (psset/store pset)
-    pset)
-  (-transient [^PersistentSortedSet pset]
-    (transient pset))
-  (-persistent! [^PersistentSortedSet pset]
-    (persistent! pset))
-  (-mark [^PersistentSortedSet pset]
-    (mark pset))
-  (-warm! [^PersistentSortedSet pset opts]
+                          (psset/rslice pset from to (slice-comparator-constructor index-type from to)))
+                        (-lookup [^PersistentSortedSet pset key cmp]
+                          #?(:clj  (.lookup pset key cmp)
+                             :cljs (psset/lookup pset key cmp)))
+                        (-count-slice [^PersistentSortedSet pset from to cmp]
+                          (psset/count-slice pset from to cmp))
+                        (-has-subtree-counts? [^PersistentSortedSet pset]
+                          #?(:clj  (psset/has-subtree-counts? pset)
+                             :cljs true))
+                        (-all [pset]
+                          (identity pset))
+                        (-seq [^PersistentSortedSet pset]
+                          (seq pset))
+                        (-count [^PersistentSortedSet pset]
+                          (count pset))
+                        (-insert [^PersistentSortedSet pset datom index-type _op-count]
+                          (insert pset datom index-type))
+                        (-temporal-insert [^PersistentSortedSet pset datom index-type _op-count]
+                          (temporal-insert pset datom index-type))
+                        (-upsert [^PersistentSortedSet pset datom index-type _op-count old-datom]
+                          (upsert pset datom index-type old-datom))
+                        (-temporal-upsert [^PersistentSortedSet pset datom index-type _op-count old-val]
+                          (temporal-upsert pset datom index-type old-val))
+                        (-remove [^PersistentSortedSet pset datom index-type _op-count]
+                          (remove-datom pset datom index-type))
+                        (-flush [^PersistentSortedSet pset _]
+                          (psset/store pset)
+                          pset)
+                        (-transient [^PersistentSortedSet pset]
+                          (transient pset))
+                        (-persistent! [^PersistentSortedSet pset]
+                          (persistent! pset))
+                        (-mark [^PersistentSortedSet pset]
+                          (mark pset))
+                        (-warm! [^PersistentSortedSet pset opts]
     ;; EXPERIMENTAL. Breadth-first, budget-bounded prefetch — see
     ;; datahike.index.persistent-set.warm for why this exists at all, and for
     ;; the ClojureScript arm, which is a marked TODO rather than a rewrite.
-    (warm/warm! pset opts))
-  (-root-node [^PersistentSortedSet pset]
+                          (warm/warm! pset opts))
+                        (-root-node [^PersistentSortedSet pset]
     ;; In-memory top node; populated after -flush set the root/address.
     ;;
     ;; The two arms are NOT equivalent, and the difference is now reachable.
@@ -368,16 +368,14 @@
     ;; restoring here: on ClojureScript a sync restore can raise
     ;; :storage/sync-read-unavailable, which would turn a graceful loss of an
     ;; optimisation into a failed commit.
-    #?(:clj  (.root pset)
-       :cljs (.-root pset)))
-  (-seed-root! [^PersistentSortedSet pset root-node]
+                          #?(:clj  (.root pset)
+                             :cljs (.-root pset)))
+                        (-seed-root! [^PersistentSortedSet pset root-node]
     ;; Install an inlined (fused) root so root() returns it without a
     ;; storage round-trip; deeper children stay lazy via the set's storage.
-    #?(:clj  (set! (.-_root pset) root-node)
-       :cljs (set! (.-root pset) root-node))
-    pset))
-
-)
+                          #?(:clj  (set! (.-_root pset) root-node)
+                             :cljs (set! (.-root pset) root-node))
+                          pset)))
 (defn- canon
   "Normalize a value for content hashing: Datoms become [e a v tx added] vectors,
    recursively through maps and sequences. Keeps the hash input plain data so a
@@ -494,14 +492,14 @@
           (swap! verified conj address))))))
 
 #?(:jolt nil :default (extend-type #?(:clj PersistentSortedSet :cljs BTSet)
-  IAuditable
-  (-merkle-root [pset]
+                        IAuditable
+                        (-merkle-root [pset]
     ;; gen-address (above) makes every node UUID a recursive content
     ;; hash of its datoms under :crypto-hash?, so the root address
     ;; captures the whole tree. Set by psset/store during -flush.
     ;; Returns nil when unflushed; never throws.
-    #?(:clj (.-_address ^PersistentSortedSet pset) :cljs (.-address pset)))
-  (-recompute-merkle-root [pset]
+                          #?(:clj (.-_address ^PersistentSortedSet pset) :cljs (.-address pset)))
+                        (-recompute-merkle-root [pset]
     ;; Walk the tree from konserve, deserialize each node, and confirm
     ;; its bytes hash back to its address. Konserve does NOT verify
     ;; content on read, so without this walk a tampered .ksv file would
@@ -509,33 +507,31 @@
     ;; look correct. Returns a result map; never throws on mismatch.
     ;; Cross-platform: the walk/recompute (branch-content-uuid + canon +
     ;; uuid) is shared, so hashes match cross-host.
-    (let [address #?(:clj (.-_address ^PersistentSortedSet pset) :cljs (.-address pset))
-          storage #?(:clj (.-_storage ^PersistentSortedSet pset) :cljs (.-storage pset))
-          store   (some-> storage :store)]
-      (cond
-        (nil? address)
-        {:status :unsupported :reason :unflushed}
-        (nil? store)
-        {:status :unsupported :reason :no-store}
-        :else
-        (let [verified  (atom #{})
-              errors    (atom [])
+                          (let [address #?(:clj (.-_address ^PersistentSortedSet pset) :cljs (.-address pset))
+                                storage #?(:clj (.-_storage ^PersistentSortedSet pset) :cljs (.-storage pset))
+                                store   (some-> storage :store)]
+                            (cond
+                              (nil? address)
+                              {:status :unsupported :reason :unflushed}
+                              (nil? store)
+                              {:status :unsupported :reason :no-store}
+                              :else
+                              (let [verified  (atom #{})
+                                    errors    (atom [])
               ;; Fused root (root fusion): inlined in the db-record, not a
               ;; separate konserve object — a direct store read returns nil.
               ;; Verify the seeded in-memory root instead (recomputing its
               ;; content hash still detects db-record tampering of the root
               ;; on a cold connection), then recurse children (separate
               ;; objects) as usual.
-              root-node (or (k/get store address nil {:sync? true})
-                            #?(:clj (.root ^PersistentSortedSet pset) :cljs (.-root pset)))]
-          (if (nil? root-node)
-            (swap! errors conj {:type :audit/node-missing :address address})
-            (walk-pss-node! store root-node address verified errors))
-          (if (seq @errors)
-            {:status :mismatch :root nil :errors @errors}
-            {:status :ok :root address}))))))
-
-)
+                                    root-node (or (k/get store address nil {:sync? true})
+                                                  #?(:clj (.root ^PersistentSortedSet pset) :cljs (.-root pset)))]
+                                (if (nil? root-node)
+                                  (swap! errors conj {:type :audit/node-missing :address address})
+                                  (walk-pss-node! store root-node address verified errors))
+                                (if (seq @errors)
+                                  {:status :mismatch :root nil :errors @errors}
+                                  {:status :ok :root address})))))))
 (defn- freelist-pop!
   "Atomically pop an address from the freelist. Returns nil if empty."
   [freelist-atom]
@@ -883,11 +879,11 @@
                                     "datahike.index.PersistentSortedSet.Branch" (get node-rh pss-fress/branch-tag)})
             write-handlers* (merge pss-fress/write-handlers pss-fress/root-write-handlers datom-write-handler)
             store   (k/assoc-serializers store {:BoringSerializer (boring-serializer
-                               (elements/install-element-handlers
-                                (pss-cbor/registry {:default-bf bf
-                                      :resolve-storage (fn [_] @storage-cell)
-                                      :resolve-cmp (fn [m] (index-type->cmp-quick (:index-type m) false))})))
-                            :FressianSerializer (fressian-serializer read-handlers* write-handlers*)})
+                                                                   (elements/install-element-handlers
+                                                                    (pss-cbor/registry {:default-bf bf
+                                                                                        :resolve-storage (fn [_] @storage-cell)
+                                                                                        :resolve-cmp (fn [m] (index-type->cmp-quick (:index-type m) false))})))
+                                                :FressianSerializer (fressian-serializer read-handlers* write-handlers*)})
             storage (or (:storage store) (create-storage store config))]
         (reset! storage-cell storage)
         (assoc store :storage storage :datahike/store-id store-id
@@ -952,32 +948,37 @@
   {})
 
 #?(:jolt (do
-(extend-type org.replikativ.persistent_sorted_set.BTSet
-  IIndex
-  (-insert [s d order _] (insert s d order))
-  (-temporal-insert [s d order _] (temporal-insert s d order))
-  (-upsert [s d order _ old] (upsert s d order old))
-  (-temporal-upsert [s d order _ old] (temporal-upsert s d order old))
-  (-remove [s d order _] (remove-datom s d order))
-  (-flush [s _] (psset/store s) s)
-  (-root-node [s] (.-root s))
-  (-transient [s] s)
-  (-persistent! [s] s)
-  (-all [s] (seq s))
-  (-seq [s] (seq s))
-  (-count-slice [s lo hi cmp] (count (psset/slice s lo hi cmp)))
-  (-count [s] (count s))
-  (-has-subtree-counts? [s] (when-let [r (.-root s)] (not (neg? (node/subtree-count r)))))
-  (-lookup [s k cmp] (psset/lookup s k cmp))
-  (-rslice [s hi lo order] (psset/rslice s hi lo (slice-comparator-constructor order hi lo)))
-  (-slice [s lo hi order] (psset/slice s lo hi (slice-comparator-constructor order lo hi)))
-  (-seed-root! [s n] (set! (.-root s) n) s))
-(defmethod di/empty-index :datahike.index/persistent-set [_ store order _]
-  (let [settings (node/node-settings {:branching-factor (get store :datahike/branching-factor 512)})]
-    (psset/sorted-set* (assoc settings :comparator (index-type->cmp-quick order false)
-                                      :meta {:index-type order :pss/storage-id (:datahike/store-id store)}
-                                      :storage (:storage store)))))
-(defmethod di/with-storage :datahike.index/persistent-set [_ s storage]
-  (when s (psset/->BTSet (.-root s) (.-comparator s) (.-settings s) (meta s) storage (.-address s) (.-cnt s))))))
+           (extend-type org.replikativ.persistent_sorted_set.BTSet
+             IIndex
+             (-insert [s d order _] (insert s d order))
+             (-temporal-insert [s d order _] (temporal-insert s d order))
+             (-upsert [s d order _ old] (upsert s d order old))
+             (-temporal-upsert [s d order _ old] (temporal-upsert s d order old))
+             (-remove [s d order _] (remove-datom s d order))
+             (-flush [s _] (psset/store s) s)
+             (-root-node [s] (.-root s))
+             (-transient [s] s)
+             (-persistent! [s] s)
+             (-all [s] (seq s))
+             (-seq [s] (seq s))
+             (-count-slice [s lo hi cmp] (count (psset/slice s lo hi cmp)))
+             (-count [s] (count s))
+             (-has-subtree-counts? [s] (when-let [r (.-root s)] (not (neg? (node/subtree-count r)))))
+             (-lookup [s k cmp] (psset/lookup s k cmp))
+             (-rslice [s hi lo order] (psset/rslice s hi lo (slice-comparator-constructor order hi lo)))
+             (-slice [s lo hi order] (psset/slice s lo hi (slice-comparator-constructor order lo hi)))
+             (-seed-root! [s n] (set! (.-root s) n) s)
+             (-mark [s] (mark s))
+             ;; persistent-sorted-set's warm walk has JVM and ClojureScript
+             ;; arms only.
+             (-warm! [_ _] (throw (ex-info "Warming an index is not supported on Jolt yet."
+                                           {:type :datahike/unsupported-on-jolt :operation :warm}))))
+           (defmethod di/empty-index :datahike.index/persistent-set [_ store order _]
+             (let [settings (node/node-settings {:branching-factor (get store :datahike/branching-factor 512)})]
+               (psset/sorted-set* (assoc settings :comparator (index-type->cmp-quick order false)
+                                         :meta {:index-type order :pss/storage-id (:datahike/store-id store)}
+                                         :storage (:storage store)))))
+           (defmethod di/with-storage :datahike.index/persistent-set [_ s storage]
+             (when s (psset/->BTSet (.-root s) (.-comparator s) (.-settings s) (meta s) storage (.-address s) (.-cnt s))))))
 
 #?(:jolt (extend-type org.replikativ.persistent_sorted_set.BTSet IAuditable (-merkle-root [s] (.-address s))))

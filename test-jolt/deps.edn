@@ -1,0 +1,20 @@
+{:paths ["." "../test"]
+ :deps {org.replikativ/datahike {:local/root ".."
+                                 :exclusions [crisptrutski/boot-cljs-test org.clojure/clojurescript org.clojure/core.async]}
+        ;; The JVM gets core.cache through core.async, which Jolt provides itself.
+        org.clojure/core.cache {:mvn/version "1.1.234"}
+        jolt-lang/time {:git/url "https://github.com/jolt-lang/time"
+                        :git/sha "8948149534722ac791ca1d5db9ff9ca941410012"}
+        jolt-lang/crypto {:git/url "https://github.com/jolt-lang/crypto"
+                          :git/sha "94b981cd0ece72d959140d105f4964065f27a4c7"}
+        jolt-lang/fressian {:git/url "https://github.com/jolt-lang/jolt-fressian"
+                            :git/sha "2cae99751bd6a0a2e32dd54e9af8f5c93cef0519"}}
+ :aliases {:test {:main-opts ["-m" "jolt-runner"]}
+           ;; The Kabel writer: Kabel 0.3.144 is the first release with a Jolt
+           ;; WebSocket client, which Jolt's http-client provides.
+           :kabel {:extra-deps {org.replikativ/kabel {:mvn/version "0.3.144"
+                                                      :exclusions [org.clojure/core.async org.clojure/clojurescript]}
+                                org.replikativ/konserve-sync {:mvn/version "0.1.42"
+                                                              :exclusions [org.clojure/core.async org.clojure/clojurescript]}
+                                jolt-lang/http-client {:git/url "https://github.com/jolt-lang/http-client"
+                                                       :git/sha "abd09192607fa5867e6bf5aae0dc50a39f0e790e"}}}}}
