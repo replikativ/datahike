@@ -2495,14 +2495,18 @@
             new-schema (dbi/-schema db-after)
             old-irm (:ident-ref-map db-before)
             entry-of (fn [e] (let [x (get old-schema e)] (if (keyword? x) (get old-schema x) x)))
-            ;; the composites before this transaction, by entity id (a name
-            ;; only for one without an entity, from a schema passed at creation)
-            composites (into {}
-                             (keep (fn [[k v]]
-                                     (let [id (if (number? k) k (get old-irm k k))
-                                           entry (if (number? k) (entry-of k) v)]
-                                       (when (and (map? entry) (:db/tupleAttrs entry))
-                                         [id (:db/tupleAttrs entry)]))))
+            composite? (fn [entry] (and (map? entry) (:db/tupleAttrs entry)
+                                        (= :db.type/tuple (:db/valueType entry))))
+            ;; the composites before this transaction, by entity id through
+            ;; the entity's own entry; by name only for one without an entity
+            ;; (a schema passed at creation). A name a rename left behind is
+            ;; not the composite.
+            composites (keep (fn [[k v]]
+                               (if (number? k)
+                                 (let [entry (entry-of k)]
+                                   (when (composite? entry) [k (:db/tupleAttrs entry)]))
+                                 (when (and (nil? (get old-irm k)) (composite? v))
+                                   [k (:db/tupleAttrs v)])))
                              old-schema)]
         (doseq [[id tuple-attrs] composites
                 ;; it still exists: dropped with its components is fine

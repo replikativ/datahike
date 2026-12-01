@@ -277,3 +277,22 @@
             (d/transact conn [[:db/add aid :db/ident :test/renamed]]))
           (is (nil? (rename-error-tx conn [[:db/add (:db/id (d/entity @conn :test/pair))
                                             :db/ident :test/pp]]))))))))
+
+(deftest an-old-name-of-a-dropped-composite-is-not-a-composite
+  (testing "the entity of a renamed and dropped composite reused for another
+            composite: its components are held, the old ones are free"
+    (doseq [refs? [true false]]
+      (with-conn refs?
+        (fn [conn]
+          (let [aid (with-composite! conn)
+                pid (:db/id (d/entity @conn :test/pair))]
+            (d/transact conn [{:db/ident :test/other :db/valueType :db.type/string
+                               :db/cardinality :db.cardinality/one}])
+            (d/transact conn [[:db/add pid :db/ident :test/pp]])
+            (d/transact conn [[:db/retractEntity pid]])
+            (d/transact conn [{:db/id pid :db/ident :test/q :db/valueType :db.type/tuple
+                               :db/cardinality :db.cardinality/one
+                               :db/tupleAttrs [:test/other :test/n]}])
+            (is (= :test/q (:tuple (rename-error conn (:db/id (d/entity @conn :test/other)) :add)))
+                (str "attribute-refs? " refs?))
+            (is (nil? (rename-error conn aid :add)) (str "attribute-refs? " refs?))))))))
