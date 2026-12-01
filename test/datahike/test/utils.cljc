@@ -1,6 +1,7 @@
 (ns datahike.test.utils
   (:require ;; Load hitchhiker-tree FIRST before datahike.api which loads datahike.index
-   #?(:clj [datahike.index.hitchhiker-tree])
+   ;; The hitchhiker-tree index is JVM-only; Jolt reads :clj branches too.
+   #?@(:jolt [] :clj [[datahike.index.hitchhiker-tree]])
    [clojure.core.async :refer [<!]]
    [datahike.api :as d]
    [datahike.tools :as tools])

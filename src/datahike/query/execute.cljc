@@ -3,6 +3,7 @@
    Supports fused scan+merge for entity groups, hash-probe value joins,
    anti-merge NOT, and direct-to-HashSet output."
   (:require
+   #?(:jolt [org.replikativ.persistent-sorted-set :as public-pss])
    [clojure.set :as set]
    [datahike.constants :refer [e0 tx0 emax txmax]]
    [datahike.array :as da]
@@ -83,13 +84,15 @@
 (defn- pss-instance?
   "Check if x is a PersistentSortedSet (CLJ) or BTSet (CLJS)."
   [x]
-  #?(:clj  (instance? PersistentSortedSet x)
+  #?(:jolt (instance? org.replikativ.persistent_sorted_set.BTSet x)
+     :clj  (instance? PersistentSortedSet x)
      :cljs (instance? BTSet x)))
 
 (defn- pss-lookup-ge
   "Cross-platform lookupGE: first element >= key."
   [pss key]
-  #?(:clj  (.lookupGE ^PersistentSortedSet pss key)
+  #?(:jolt (first (public-pss/slice pss key nil))
+     :clj  (.lookupGE ^PersistentSortedSet pss key)
      :cljs (btset/lookup-ge pss key nil {:sync? true})))
 
 (defn- make-result-list
@@ -801,6 +804,8 @@
            ;; cases the index-agnostic filter regime below is correct instead.
              (if (and (:seekable? probe)
                       (some? resolved-a)
+                      ;; The ForwardCursor is the Java set's; Jolt filters below.
+                      #?(:jolt false :default true)
                       (pss-instance? seek-index)
                       (< (* (long k) (long probe-driven-threshold)) scan-n))
                (bounded (probe-driven-iterable seek-index resolved-a (:values probe) field))
@@ -1347,7 +1352,7 @@
                                        ^Datom d (if merge-cursors
                                                   (.seekGE ^PersistentSortedSet$ForwardCursor
                                                    (aget merge-cursors mi) probe)
-                                                  (.lookupGE ^PersistentSortedSet eavt-pss probe))
+                                                  (pss-lookup-ge eavt-pss probe))
                                        found? (and d (merge-datom-match? d eid ra vg? vgv eq-v eq-tx scan-d merge-datoms))
                                        present? (and single? d
                                                      (== (.-e d) eid)
@@ -1597,7 +1602,7 @@
                                    ^Datom d (if merge-cursors
                                               (.seekGE ^PersistentSortedSet$ForwardCursor
                                                (aget merge-cursors mi) probe)
-                                              (.lookupGE ^PersistentSortedSet eavt-pss probe))
+                                              (pss-lookup-ge eavt-pss probe))
                                    found? (and d
                                                (== (.-e d) eid)
                                                (= (.-a d) ra)
@@ -2166,7 +2171,7 @@
                                ;; Card-one merge
                                  (if (nil? temporal-type)
                                    (let [probe (datom eid ra vgv tx0)
-                                         ^Datom d (.lookupGE ^PersistentSortedSet eavt-pss probe)
+                                         ^Datom d (pss-lookup-ge eavt-pss probe)
                                          eq-v (aget merge-eq-v mi)
                                          eq-tx (aget merge-eq-tx mi)
                                          found? (and d (temporal-merge-datom-match? d eid ra vg? vgv eq-v eq-tx scan-d temporal-tx-filter added-filter merge-datoms))]
@@ -2185,7 +2190,7 @@
                                          ;; satisfy the obligations.
                                          (and merge-optional (aget merge-optional mi))
                                          (let [^Datom od (if vg?
-                                                           (.lookupGE ^PersistentSortedSet eavt-pss (datom eid ra nil tx0))
+                                                           (pss-lookup-ge eavt-pss (datom eid ra nil tx0))
                                                            d)
                                                present? (and od (temporal-merge-datom-present?
                                                                  od eid ra scan-d temporal-tx-filter added-filter))
@@ -2202,7 +2207,7 @@
                                    (if (and (not= temporal-type :historical) temporal-tx-filter)
                                    ;; Fast path: lookupGE on current EAVT, check tx filter
                                      (let [probe (datom eid ra vgv tx0)
-                                           ^Datom d (.lookupGE ^PersistentSortedSet eavt-pss probe)
+                                           ^Datom d (pss-lookup-ge eavt-pss probe)
                                            eq-v (aget merge-eq-v mi)
                                            eq-tx (aget merge-eq-tx mi)
                                            found? (and d (temporal-merge-datom-match? d eid ra vg? vgv eq-v eq-tx scan-d temporal-tx-filter added-filter merge-datoms))]
@@ -2229,8 +2234,8 @@
                                              ;; the attribute IS there, the row is excluded rather
                                              ;; than defaulted.
                                              (and merge-optional (aget merge-optional mi))
-                                             (let [^Datom od (.lookupGE ^PersistentSortedSet eavt-pss
-                                                                        (datom eid ra nil tx0))
+                                             (let [^Datom od (pss-lookup-ge eavt-pss
+                                                                            (datom eid ra nil tx0))
                                                    present-now? (and od (temporal-merge-datom-present?
                                                                          od eid ra scan-d temporal-tx-filter added-filter))
                                                    present-t? (and (not present-now?)
@@ -2587,7 +2592,8 @@
                                                                                (resolve-attr index-db ma)))))))
                                               merge-ops)))
         temporal-cursors
-        #?(:clj (when (and temporal-eavt-pss merge-temporal-only (some true? (seq merge-temporal-only)))
+        #?(:jolt nil
+           :clj (when (and temporal-eavt-pss merge-temporal-only (some true? (seq merge-temporal-only)))
                   (let [cursors (object-array n-merges)]
                     (dotimes [i n-merges]
                       (when (aget merge-temporal-only i)
@@ -2596,7 +2602,7 @@
                                               ^java.util.Comparator fast-cmp-ea))))
                     cursors))
            :cljs nil)
-        merge-cursor-cache (when temporal
+        merge-cursor-cache (when temporal-cursors
                              #?(:clj (let [cache (object-array n-merges)]
                                        (dotimes [i n-merges] (aset cache i (long-array 1 -1)))
                                        cache)
@@ -2604,7 +2610,7 @@
 
         ;; Non-temporal pipeline annotation
         _ (when-not temporal (assert pipeline "Plans must have :pipeline annotation"))
-        use-cursors? (when pipeline (:use-cursors? pipeline))
+        use-cursors? #?(:jolt false :default (when pipeline (:use-cursors? pipeline)))
         attr-refs? (when pipeline (:attr-refs? pipeline))
         fused-path (when pipeline (:fused-path pipeline))
         ;; `execute-sorted-merge` walks the merges in ATTRIBUTE order, so a
@@ -2633,10 +2639,10 @@
         ;; Probe-driven AVET optimization: when the probe-set is small relative
         ;; to the scan size and the probed field is the value position, use targeted
         ;; AVET seeks instead of scanning all datoms and filtering.
-        use-probe-driven? #?(:clj (let [probe-field (int probe-datom-field)]
-                                    (and probe-set
-                                         resolved-a
-                                         (or (= probe-field 0) (= probe-field 2)) ;; entity or value position
+        use-probe-driven? #?(:jolt false :clj (let [probe-field (int probe-datom-field)]
+                                                (and probe-set
+                                                     resolved-a
+                                                     (or (= probe-field 0) (= probe-field 2)) ;; entity or value position
                                          ;; No array guard here any more: a ProbeSet hands the
                                          ;; seek its RAW values and the filter its content keys,
                                          ;; so both roles are served without either declining.
@@ -2646,20 +2652,20 @@
                                          ;; non-indexed attr the AVET slice is empty, so gate on
                                          ;; indexing? (matching scan-datoms' :seekable?) — otherwise
                                          ;; fall through to the db-index scan + probe-set filter.
-                                         (if (= probe-field 2)
-                                           (and (some? (:avet index-db)) (dbu/indexing? index-db resolved-a))
-                                           true) ;; entity position always has EAVT
+                                                     (if (= probe-field 2)
+                                                       (and (some? (:avet index-db)) (dbu/indexing? index-db resolved-a))
+                                                       true) ;; entity position always has EAVT
                                          ;; For a TEMPORAL scan the non-probe path materializes the
                                          ;; whole current+temporal history of the attribute — far
                                          ;; costlier than per-value seeks — so prefer probe-driven
                                          ;; whenever the probe set is smaller than the attribute, not
                                          ;; just below the seek break-even for cheap current-DB slices.
-                                         (let [est (long (or scan-estimate (di/estimated-count (:index (dbi/-config index-db)) db-index)))]
-                                           (and (pos? est)
-                                                (if temporal
-                                                  (< (long (probe-set-size probe-set)) est)
-                                                  (< (* (long (probe-set-size probe-set)) (long probe-driven-threshold))
-                                                     est))))))
+                                                     (let [est (long (or scan-estimate (di/estimated-count (:index (dbi/-config index-db)) db-index)))]
+                                                       (and (pos? est)
+                                                            (if temporal
+                                                              (< (long (probe-set-size probe-set)) est)
+                                                              (< (* (long (probe-set-size probe-set)) (long probe-driven-threshold))
+                                                                 est))))))
                              :cljs false)
         ;; A forward merge cursor is only usable when the scan visits entities in
         ;; INCREASING `e`. A value-position probe-driven scan does not: it turns
@@ -3682,7 +3688,7 @@
    dedup strategy (:hash, :adjacent, or nil for the no-duplicates fast path)."
   [result-list dedup-strategy]
   #?(:clj
-     (case dedup-strategy
+     (case #?(:jolt :hash :clj dedup-strategy)
        :hash
        (let [n (result-list-size result-list)]
          (persistent!

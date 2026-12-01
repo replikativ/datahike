@@ -1,7 +1,7 @@
 (ns datahike.test.api-test
   (:require
    ;; Load hitchhiker-tree FIRST before anything that loads datahike.index
-   #?(:clj [datahike.index.hitchhiker-tree])
+   #?@(:jolt [] :clj [[datahike.index.hitchhiker-tree]])
    #?(:cljs [cljs.test :as t :refer-macros [is are deftest testing]]
       :clj  [clojure.test :as t :refer [is are deftest testing]])
    [datahike.test.utils :as utils]
@@ -891,9 +891,12 @@
                     (:attribute-refs? (.-config @conn)) update-for-attr-refs))
     (d/release conn)))
 
-(deftest test-metrics-hht
-  (test-metrics (assoc metrics-base-cfg :index :datahike.index/hitchhiker-tree
-                       :index-config (di/default-index-config :datahike.index/hitchhiker-tree))))
+;; The hitchhiker-tree index is not available on Jolt.
+#?(:jolt nil
+   :default
+   (deftest test-metrics-hht
+     (test-metrics (assoc metrics-base-cfg :index :datahike.index/hitchhiker-tree
+                          :index-config (di/default-index-config :datahike.index/hitchhiker-tree)))))
 
 (deftest test-metrics-pset
   (test-metrics metrics-base-cfg))

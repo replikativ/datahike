@@ -160,7 +160,8 @@
   (let [sample-every (max 1 *query-metrics-sample-every*)]
     (and *query-metrics?*
          (or (= 1 sample-every)
-             #?(:clj (zero? (.nextInt (java.util.concurrent.ThreadLocalRandom/current)
+             #?(:jolt (zero? (rand-int sample-every))
+                :clj (zero? (.nextInt (java.util.concurrent.ThreadLocalRandom/current)
                                       (int sample-every)))
                 :cljs (zero? (rand-int sample-every)))))))
 

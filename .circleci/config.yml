@@ -158,6 +158,17 @@ jobs:
           paths:
             - /home/circleci/.m2
             - /home/circleci/.deps.clj
+  # Datahike's tests on Jolt 0.8.32, then stores and dumps moved both ways between Jolt
+  # and the JVM, and the Kabel writer (test-jolt/check.sh downloads Jolt).
+  jolt-test:
+    executor: tools/clojurecli
+    steps:
+      - attach_workspace:
+          at: /home/circleci
+      - run:
+          name: Run Datahike on Jolt
+          command: test-jolt/check.sh
+          no_output_timeout: 30m
   planner-regression:
     executor: tools/clojurecli
     steps:
@@ -511,6 +522,10 @@ workflows:
           context: ghcr-read-package
           requires:
             - build
+      - jolt-test:
+          context: ghcr-read-package
+          requires:
+            - setup
       - hitchhiker-tree-test:
           context: ghcr-read-package
           requires:

@@ -4,7 +4,7 @@
    client) can read and write datoms without loading the index code."
   (:require [boring.core :as boring]
             [datahike.datom :as dd])
-  #?(:clj (:import [datahike.datom Datom])))
+  #?@(:jolt [] :clj [(:import [datahike.datom Datom])]))
 
 (def ^:const datom-name "datahike.datom/Datom")
 
@@ -18,7 +18,7 @@
   tag-27 dispatch wholesale, and that dispatch is what looks the name up."
   [reg]
   (-> reg
-      (boring/register-tag 27 #?(:clj Datom :cljs dd/Datom)
+      (boring/register-tag 27 #?(:jolt datahike.datom.Datom :clj Datom :cljs dd/Datom)
                            (fn [d] [datom-name (vec (seq d))])
                            nil)
       (boring/register-record datom-name dd/datom-from-reader)))
