@@ -227,3 +227,53 @@
                                             :db/tupleAttrs [:test/name :test/n]}])]
             (is (= :transact/schema (:error err)))
             (is (= :test/renamed (:current err)))))))))
+
+(deftest the-guard-follows-composites-by-entity
+  (doseq [refs? [true false]]
+    (testing (str "attribute-refs? " refs? ": dropped and declared again in one transaction")
+      (with-conn refs?
+        (fn [conn]
+          (let [aid (with-composite! conn)
+                pid (:db/id (d/entity @conn :test/pair))]
+            (is (nil? (rename-error-tx conn [[:db/retractEntity pid] [:db/retractEntity aid]
+                                             {:db/ident :test/name :db/valueType :db.type/string
+                                              :db/cardinality :db.cardinality/one}
+                                             {:db/ident :test/pair2 :db/valueType :db.type/tuple
+                                              :db/cardinality :db.cardinality/one
+                                              :db/tupleAttrs [:test/name :test/n]}])))
+            (d/transact conn [{:db/id 1000 :test/name "x" :test/n 1}])
+            (is (= ["x" 1] (:test/pair2 (d/entity @conn 1000))))))))
+    (testing (str "attribute-refs? " refs? ": a composite that was renamed and then dropped
+                  no longer holds its components")
+      (with-conn refs?
+        (fn [conn]
+          (let [aid (with-composite! conn)
+                pid (:db/id (d/entity @conn :test/pair))]
+            (d/transact conn [[:db/add pid :db/ident :test/pp]])
+            (d/transact conn [[:db/retractEntity pid]])
+            (is (nil? (rename-error conn aid :add))))))))
+  (testing "a composite whose own ident was retracted still holds its components"
+    (with-conn true
+      (fn [conn]
+        (let [aid (with-composite! conn)
+              pid (:db/id (d/entity @conn :test/pair))]
+          (d/transact conn [[:db/retract pid :db/ident :test/pair]])
+          (let [err (rename-error conn aid :ret-add)]
+            (is (= :transact/schema (:error err)))
+            (is (= pid (:tuple err)))))))))
+
+(deftest a-composite-over-an-old-name-can-still-be-renamed
+  (testing "one installed before the guard: renaming it is no new definition"
+    (with-conn true
+      (fn [conn]
+        (let [aid (declare-attr! conn)]
+          (d/transact conn [{:db/ident :test/n :db/valueType :db.type/long
+                             :db/cardinality :db.cardinality/one}
+                            {:db/ident :test/pair :db/valueType :db.type/tuple
+                             :db/cardinality :db.cardinality/one
+                             :db/tupleAttrs [:test/name :test/n]}])
+          ;; the state a database renamed before this guard holds
+          (with-redefs [datahike.db.transaction/validate-ident-renames! (fn [& _])]
+            (d/transact conn [[:db/add aid :db/ident :test/renamed]]))
+          (is (nil? (rename-error-tx conn [[:db/add (:db/id (d/entity @conn :test/pair))
+                                            :db/ident :test/pp]]))))))))

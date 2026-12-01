@@ -2491,25 +2491,35 @@
       ;; written, and a restore from a dump never keeps it. Datomic keeps the
       ;; composite derived; the rule for old names that needs is undecided
       ;; here, so a component keeps its name while its composite exists.
-      (let [schema (dbi/-schema db-after)
-            irm (:ident-ref-map db-after)
-            current? (fn [k] (let [e (get irm k)] (or (nil? e) (= k (get new-rim e)))))]
-        (doseq [[e old-ident] old-rim]
-          (let [new-ident (get new-rim e)]
-            (when (not= old-ident new-ident)
-              (when-let [tuples (seq (keep (fn [[k m]]
-                                             (when (and (keyword? k) (map? m)
-                                                        (some #{old-ident} (:db/tupleAttrs m)))
-                                               k))
-                                           schema))]
-                (let [tuple (or (first (filter current? tuples)) (first tuples))]
-                  (log/raise (str "Cannot " (if new-ident (str "rename " old-ident " to " new-ident)
-                                                (str "retract the ident " old-ident))
-                                  ": composite tuple " tuple " names it in :db/tupleAttrs, which"
-                                  " cannot change. A component keeps its name while its composite"
-                                  " exists.")
-                             {:error :transact/schema :attribute old-ident
-                              :new-attribute new-ident :tuple tuple :entity-id e})))))))
+      (let [old-schema (dbi/-schema db-before)
+            new-schema (dbi/-schema db-after)
+            old-irm (:ident-ref-map db-before)
+            entry-of (fn [e] (let [x (get old-schema e)] (if (keyword? x) (get old-schema x) x)))
+            ;; the composites before this transaction, by entity id (a name
+            ;; only for one without an entity, from a schema passed at creation)
+            composites (into {}
+                             (keep (fn [[k v]]
+                                     (let [id (if (number? k) k (get old-irm k k))
+                                           entry (if (number? k) (entry-of k) v)]
+                                       (when (and (map? entry) (:db/tupleAttrs entry))
+                                         [id (:db/tupleAttrs entry)]))))
+                             old-schema)]
+        (doseq [[id tuple-attrs] composites
+                ;; it still exists: dropped with its components is fine
+                :when (if (number? id) (some? (get new-schema id)) (contains? new-schema id))
+                n tuple-attrs
+                :let [holder (get old-irm n)]
+                ;; the attribute that held the name gives it up in this transaction
+                :when (and holder (= n (get old-rim holder)) (not= n (get new-rim holder)))]
+          (let [new-ident (get new-rim holder)
+                tuple (if (number? id) (let [x (get new-schema id)] (if (keyword? x) x id)) id)]
+            (log/raise (str "Cannot " (if new-ident (str "rename " n " to " new-ident)
+                                          (str "retract the ident " n))
+                            ": composite tuple " tuple " names it in :db/tupleAttrs, which"
+                            " cannot change. A component keeps its name while its composite"
+                            " exists.")
+                       {:error :transact/schema :attribute n :new-attribute new-ident
+                        :tuple tuple :entity-id holder}))))
       ;; A rename is all a transaction may do to that attribute. The schema
       ;; validators and the index backfill match entries by ident, so anything
       ;; else changed along with it (`:db/unique`, `:db/index`, …) would be
@@ -2651,10 +2661,16 @@
                   (doseq [ta tuple-attrs]
                     (let [entry (get new-schema ta)
                           holder (get (:ident-ref-map db-after) ta)
-                          current (get (:ref-ident-map db-after) holder)]
-                      ;; an old name a rename left behind: the composite
+                          current (get (:ref-ident-map db-after) holder)
+                          ;; the composite's entry before, by entity: a
+                          ;; renamed composite is not a new definition
+                          prior (let [e (get (:ident-ref-map db-after) ident)
+                                      x (when e (get old-schema e))]
+                                  (if (keyword? x) (get old-schema x) x))]
+                      ;; an old name a rename left behind: a new composite
                       ;; would never be derived through it
-                      (when (and holder current (not= ta current))
+                      (when (and holder current (not= ta current)
+                                 (not= tuple-attrs (:db/tupleAttrs prior)))
                         (log/raise (str ":db/tupleAttrs of " ident " references " ta
                                         ", an old name of " current ". Name it " current ".")
                                    {:error :transact/schema :attribute ident :tuple-attr ta
