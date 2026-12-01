@@ -6,14 +6,17 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
-- **Renaming an attribute that a composite tuple names is refused.** A
-  composite names its components by ident in `:db/tupleAttrs`, which cannot
-  change. Renaming a component under `:attribute-refs? true` stopped the
-  composite from being derived: writes left it unset or stale, silently, and a
-  current-only dump restored the component's references as source ids. The
-  rename now fails with an error naming the composite. Datomic keeps such a
-  composite derived through the old name; Datahike's rule for old names is
-  undecided, so the rename is refused until it is. (0.8, [#TODO])
+- **A composite tuple's components keep their names.** A composite names its
+  components by ident in `:db/tupleAttrs`, which cannot change, and derives
+  its value through those names. Renaming a component, retracting its ident,
+  or handing its name to another attribute left the composite silently unset,
+  stale or derived from the wrong attribute; a dump then restored a ref
+  component's references as source ids. Each is now refused while the
+  composite exists, as is a composite naming the old name a rename left
+  behind. Datomic keeps such a composite derived through a rename; Datahike's
+  rule for old names is undecided, so it refuses until it is. A database that
+  renamed a component before this change keeps its broken composite.
+  (0.8, [#TODO])
 - **Overwriting a `:db/noHistory` value no longer searches history.** Since
   [#1216] every overwrite or retraction of a `:db/noHistory` attribute in a
   database that keeps history searched the history index for the old value's

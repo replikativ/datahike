@@ -71,6 +71,13 @@
        (catch #?(:clj Exception :cljs :default) e
          (or (root-ex-data e) {:error :unknown}))))
 
+(defn- rename-error-tx
+  "nil when `tx` succeeded, else the ex-data of the refusal."
+  [conn tx]
+  (try (d/transact conn tx) nil
+       (catch #?(:clj Exception :cljs :default) e
+         (or (root-ex-data e) {:error :unknown}))))
+
 (deftest rename-always-reaches-a-decision
   (testing "every datom order either succeeds or REFUSES; none fails incidentally"
     (doseq [refs? [false true]
@@ -160,3 +167,63 @@
           (is (nil? (rename-error conn (:db/id (d/entity @conn :test/pair)) :add)))
           (d/transact conn [{:db/id 1000 :test/name "hello" :test/n 1}])
           (is (= ["hello" 1] (:test/renamed (d/entity @conn 1000))) "renamed to :test/renamed"))))))
+
+(defn- with-composite!
+  "`:test/name` and `:test/n` with the composite `:test/pair` over them. The
+   attribute id of `:test/name`."
+  [conn]
+  (let [aid (declare-attr! conn)]
+    (d/transact conn [{:db/ident :test/n :db/valueType :db.type/long
+                       :db/cardinality :db.cardinality/one}
+                      {:db/ident :test/pair :db/valueType :db.type/tuple
+                       :db/cardinality :db.cardinality/one
+                       :db/tupleAttrs [:test/name :test/n]}])
+    aid))
+
+(deftest a-component-keeps-its-name-while-its-composite-exists
+  (doseq [refs? [true false]]
+    (testing (str "attribute-refs? " refs? ": its ident retracted, to be named later")
+      (with-conn refs?
+        (fn [conn]
+          (let [aid (with-composite! conn)]
+            (is (= :test/pair (:tuple (rename-error-tx conn [[:db/retract aid :db/ident :test/name]]))))))))
+    (testing (str "attribute-refs? " refs? ": its name handed to another attribute")
+      (with-conn refs?
+        (fn [conn]
+          (let [aid (with-composite! conn)]
+            (d/transact conn [{:db/ident :test/other :db/valueType :db.type/string
+                               :db/cardinality :db.cardinality/one}])
+            (let [oid (:db/id (d/entity @conn :test/other))]
+              (is (= :test/pair (:tuple (rename-error-tx conn [[:db/retract aid :db/ident :test/name]
+                                                               [:db/retract oid :db/ident :test/other]
+                                                               [:db/add oid :db/ident :test/name]])))))))))
+    (testing (str "attribute-refs? " refs? ": dropped together with its composite")
+      (with-conn refs?
+        (fn [conn]
+          (let [aid (with-composite! conn)
+                pid (:db/id (d/entity @conn :test/pair))]
+            (is (nil? (rename-error-tx conn [[:db/retractEntity pid] [:db/retractEntity aid]])))))))))
+
+(deftest the-refusal-names-the-composite-by-its-current-name
+  (with-conn true
+    (fn [conn]
+      (let [aid (with-composite! conn)]
+        (d/transact conn [[:db/add (:db/id (d/entity @conn :test/pair)) :db/ident :test/pp]])
+        (let [err (rename-error conn aid :add)]
+          (is (= :test/pp (:tuple err)))
+          (is (= aid (:entity-id err))))))))
+
+(deftest a-composite-cannot-name-an-old-name
+  (testing "a rename by assertion leaves the old name behind; a composite
+            naming it would never be derived"
+    (with-conn true
+      (fn [conn]
+        (let [aid (declare-attr! conn)]
+          (d/transact conn [[:db/add aid :db/ident :test/renamed]])
+          (let [err (rename-error-tx conn [{:db/ident :test/n :db/valueType :db.type/long
+                                            :db/cardinality :db.cardinality/one}
+                                           {:db/ident :test/pair :db/valueType :db.type/tuple
+                                            :db/cardinality :db.cardinality/one
+                                            :db/tupleAttrs [:test/name :test/n]}])]
+            (is (= :transact/schema (:error err)))
+            (is (= :test/renamed (:current err)))))))))
