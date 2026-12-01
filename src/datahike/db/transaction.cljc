@@ -2482,6 +2482,24 @@
   (let [old-rim (:ref-ident-map db-before)
         new-rim (:ref-ident-map db-after)]
     (when-not (identical? old-rim new-rim)
+      ;; A composite names its components by ident in :db/tupleAttrs, which
+      ;; cannot change, and derives its value through those names. Whether a
+      ;; renamed attribute keeps its old name depends on how the rename was
+      ;; written, and a restore from a dump never keeps it, so a composite
+      ;; would silently stop being derived. Datomic keeps it derived; the
+      ;; alias rule that needs is undecided here.
+      (doseq [[e new-ident] new-rim]
+        (let [old-ident (get old-rim e)]
+          (when (and old-ident (not= old-ident new-ident))
+            (when-let [tuple (some (fn [[k m]]
+                                     (when (and (keyword? k) (map? m)
+                                                (some #{old-ident} (:db/tupleAttrs m)))
+                                       k))
+                                   (dbi/-schema db-after))]
+              (log/raise (str "Cannot rename " old-ident " to " new-ident ": composite tuple "
+                              tuple " names it in :db/tupleAttrs, which cannot change.")
+                         {:error :transact/schema :attribute old-ident
+                          :new-attribute new-ident :tuple tuple})))))
       ;; A rename is all a transaction may do to that attribute. The schema
       ;; validators and the index backfill match entries by ident, so anything
       ;; else changed along with it (`:db/unique`, `:db/index`, …) would be

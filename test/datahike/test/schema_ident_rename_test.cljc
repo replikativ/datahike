@@ -127,3 +127,36 @@
                 (str "order " order " — existing data must answer to the new name"))
             ;; the attribute entity is unchanged; only its name moved
             (is (= aid (:db/id (d/entity @conn :test/renamed))))))))))
+
+(deftest renaming-a-composite-s-component-is-refused
+  (testing "a composite names its components by ident and cannot change; it
+            would stop being derived, so the rename is refused in every order
+            and the composite keeps working under the old name"
+    (doseq [refs? [true false]
+            order [:add :ret-add :add-ret]]
+      (with-conn refs?
+        (fn [conn]
+          (let [aid (declare-attr! conn)
+                ctx (str "attribute-refs? " refs? ", order " order)]
+            (d/transact conn [{:db/ident :test/n :db/valueType :db.type/long
+                               :db/cardinality :db.cardinality/one}
+                              {:db/ident :test/pair :db/valueType :db.type/tuple
+                               :db/cardinality :db.cardinality/one
+                               :db/tupleAttrs [:test/name :test/n]}])
+            (let [err (rename-error conn aid order)]
+              (is (= :transact/schema (:error err)) ctx)
+              (is (= :test/pair (:tuple err)) ctx))
+            (d/transact conn [{:db/id 1000 :test/name "hello" :test/n 1}])
+            (is (= ["hello" 1] (:test/pair (d/entity @conn 1000))) ctx)))))
+    (testing "the composite itself can still be renamed"
+      (with-conn true
+        (fn [conn]
+          (declare-attr! conn)
+          (d/transact conn [{:db/ident :test/n :db/valueType :db.type/long
+                             :db/cardinality :db.cardinality/one}
+                            {:db/ident :test/pair :db/valueType :db.type/tuple
+                             :db/cardinality :db.cardinality/one
+                             :db/tupleAttrs [:test/name :test/n]}])
+          (is (nil? (rename-error conn (:db/id (d/entity @conn :test/pair)) :add)))
+          (d/transact conn [{:db/id 1000 :test/name "hello" :test/n 1}])
+          (is (= ["hello" 1] (:test/renamed (d/entity @conn 1000))) "renamed to :test/renamed"))))))
