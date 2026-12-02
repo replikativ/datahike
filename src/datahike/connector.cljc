@@ -304,6 +304,16 @@
    create-time-fixed :index-config sub-keys."
   #{:fuse-index-roots? :commit-graph?})
 
+(defn- adopt-compressor
+  "`config` taking the compressor the database was created with, when its own
+   store config names none. A compressor the caller names wins: it decides only
+   how new values are written, every value records its own."
+  [config stored-config]
+  (let [stored (ds/configured-compressor (:store stored-config))]
+    (if (and stored (not (ds/configured-compressor (:store config))))
+      (update config :store ds/with-compressor stored)
+      config)))
+
 (defn- adopt-create-time-fixed
   "Adopt store-fixed settings from the stored config into `config`: the
    create-time-fixed :index-config sub-keys and the store-fixed-record-keys
@@ -627,10 +637,25 @@
                          ;; above) so e.g. a legacy store's non-default branching-factor
                          ;; reaches the node read handlers.
                            [config store stored-db]
-                           (let [config' (check-online-gc-compatible
-                                          (adopt-create-time-fixed config (:config stored-db)))]
-                             (if (= config' config)
+                           (let [fixed   (check-online-gc-compatible
+                                          (adopt-create-time-fixed config (:config stored-db)))
+                                 config' (adopt-compressor fixed (:config stored-db))]
+                             (cond
+                               (= config' config)
                                [config store stored-db]
+
+                               ;; Only the compressor was adopted, which is the
+                               ;; usual connect to a database created with one.
+                               ;; The handlers are rebuilt over the raw store
+                               ;; writing it, and the head re-read through them,
+                               ;; but the store is ready: `ready-store` (for a
+                               ;; tiered store, a listing of every key) ran above.
+                               (= fixed config)
+                               (let [store     (ds/add-cache-and-handlers raw-store config')
+                                     stored-db (<?- (k/get store (:branch config') nil opts))]
+                                 [config' store stored-db])
+
+                               :else
                                (let [store     (ds/add-cache-and-handlers raw-store config')
                                      _ (<?- (ds/ready-store (assoc store-config :opts opts) store))
                                      stored-db (<?- (k/get store (:branch config') nil opts))]

@@ -6,6 +6,19 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **New databases compress with zstd.** A database created on a store that can
+  compress (file, JDBC, S3 and the other backends built on konserve's default
+  store, and tiered stores over them) records `{:type :zstd}` in its store
+  config and writes zstd from then on; connects adopt it, so configs need no
+  change. In the measurements behind this, a 1M-datom store took 55 MB instead
+  of 204 MB. Existing databases, memory and LMDB stores stay uncompressed, and
+  a compressor named in the store config (`:none` included) wins. zstd now
+  comes from the pure-Java zstd-java, on Jolt from the system libzstd and, in
+  ClojureScript, from the npm package `@replikativ/zstd`, so the npm package
+  now depends on it and needs Node
+  20.19 or 22.12 or newer. Older Datahike versions refuse a database created
+  by a newer one. See [storage backends](doc/storage-backends.md#compression).
+  (0.8, [#1224])
 - **`import-from-datomic!` builds indexes directly** — *Experimental.*
   `{:build-indexes? true}` now works for a Datomic source end to end: the
   ident-keyed `:schema` is derived from Datomic, and the entity ids default to
@@ -1397,6 +1410,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 - generalize interface to indices
 - integration factui/reactive?
 
+[#1224]: https://github.com/replikativ/datahike/pull/1224
 [#1129]: https://github.com/replikativ/datahike/pull/1129
 [#1210]: https://github.com/replikativ/datahike/pull/1210
 [#1212]: https://github.com/replikativ/datahike/pull/1212

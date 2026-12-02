@@ -261,6 +261,16 @@
                    (is (:db-after tx-report) "Data transacted")
                    (is (pos? (count (:tx-data tx-report))) "Datoms were added"))
 
+            ;; A new file database compresses with zstd: recorded with the
+            ;; database, and byte 2 in the header of what it wrote
+                 (is (= {:type :zstd} (get-in @conn [:config :store :config :encoding :compressor]))
+                     "zstd recorded for the new database")
+                 (let [fs (js/require "fs")
+                       blobs (filter #(.endsWith % ".ksv") (js->clj (.readdirSync fs dir)))]
+                   (is (seq blobs) "blobs written")
+                   (is (= #{2} (set (map #(aget (.readFileSync fs (str dir "/" %)) 2) blobs)))
+                       "every blob is zstd"))
+
             ;; Verify data via datoms API
                  (let [all-datoms (vec (d/datoms @conn :eavt))
                        name-datoms (filter #(= :name (:a %)) all-datoms)

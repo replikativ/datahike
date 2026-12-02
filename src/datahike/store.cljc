@@ -8,6 +8,7 @@
    - store-identity: Returns store UUID from config
    - ready-store: Tiered-specific initialization (populate cache from backend)"
   (:require [konserve.tiered :as kt]
+            [konserve.core :as k]
             [konserve.protocols :as kp]
             [datahike.index :as di]
             [konserve.cache :as kc]
@@ -21,6 +22,69 @@
 ;; =============================================================================
 ;; Cache and Handlers
 ;; =============================================================================
+
+(def ^:private default-compressor
+  "What a new database compresses with when its store config names no
+  compressor and its store can write it."
+  :zstd)
+
+(defn- compressor-in
+  "The compressor type one store config names, in `:config :encoding` or the
+  older `:config` spelling; nil when it names none."
+  [store-config]
+  (or (get-in store-config [:config :encoding :compressor :type])
+      (get-in store-config [:config :compressor :type])))
+
+(defn- store-configs
+  "`store-config` and every store config nested in it, tiers included."
+  [store-config]
+  (when store-config
+    (cons store-config
+          (mapcat store-configs [(:frontend-config store-config)
+                                 (:backend-config store-config)]))))
+
+(defn configured-compressor
+  "The compressor type `store-config` names, nil when it names none. A tiered
+  store config names one when it, or any tier in it, does: a compressor named
+  for one tier is a choice the default must not override."
+  [store-config]
+  (some compressor-in (store-configs store-config)))
+
+(defn with-compressor
+  "`store-config` naming compressor `type` for the store as a whole."
+  [store-config type]
+  (assoc-in store-config [:config :encoding :compressor] {:type type}))
+
+(defn with-default-compressor
+  "`config` for a new database on `raw-store`: when its store config names no
+  compressor and the store can write the default one, the store config names
+  that. The store config is stored with the database, so the choice is made
+  once, at creation; `connector` adopts it on every connect. Existing
+  databases, and stores that keep values as they are (memory, LMDB), name
+  none and write uncompressed as before."
+  [config raw-store]
+  (if (or (configured-compressor (:store config))
+          (not (contains? (k/supported-compressors raw-store) default-compressor)))
+    config
+    (update config :store with-compressor default-compressor)))
+
+(defn- apply-compressor
+  "`raw-store` writing new values with the compressor `store-config` names for
+  the store as a whole. konserve applies a compressor it is connected with
+  itself; this covers one adopted from the stored config after connecting, and
+  a tiered store, whose tiers konserve connects with their own configs."
+  [raw-store store-config]
+  (if-let [type (compressor-in store-config)]
+    (try
+      (k/assoc-compressor raw-store type)
+      (catch #?(:clj Exception :cljs :default) e
+        (throw (ex-info (str "This database writes with compressor " (pr-str type)
+                             ", which this store or platform cannot write. "
+                             (ex-message e))
+                        {:type :datahike/compressor-unavailable
+                         :compressor type}
+                        e))))
+    raw-store))
 
 (defn add-cache-and-handlers
   "Wrap a raw konserve store with LRU cache and Datahike BTSet handlers.
@@ -38,7 +102,7 @@
    (di/add-konserve-handlers
     config
     (kc/ensure-cache
-     raw-store
+     (apply-compressor raw-store (:store config))
      (atom (cache/lru-cache-factory {} :threshold (:store-cache-size config)))))
    ;; The key and the cell's shape (`{:key … :at …}`, or nil) are
    ;; `datahike.schema-cache`'s; spelled out here rather than required, because

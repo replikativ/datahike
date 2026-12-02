@@ -31,7 +31,12 @@
         ;; Windows native barrier (JDK 22+ on Windows; Unix JDK 21 unchanged).
         ;; 0.9.394 brings Geheimnis 0.2.40: runtime-only CSPRNG initialization
         ;; fixes the native-image heap failure without a direct dependency pin.
-        org.replikativ/konserve                     {:mvn/version "0.9.409"}
+        ;; 0.9.411: zstd on zstd-java, readable and written from ClojureScript
+        ;; (konserve#209), and stores that say which compressors they write
+        ;; (konserve#210), which new databases use to default to zstd. 0.9.414
+        ;; adds zstd on Jolt through libzstd (konserve#211, #212) and boring
+        ;; 0.1.42.
+        org.replikativ/konserve                     {:mvn/version "0.9.414"}
 
         org.replikativ/superv.async                 {:mvn/version "0.3.51"
                                                      :exclusions [org.clojure/clojurescript]}
@@ -77,7 +82,9 @@
         ;; know that name: the remote CBOR codec refuses it (`:on-unknown-record
         ;; :error`), kabel and dump imports decode it SILENTLY as a tagged
         ;; literal. Both ends of a CBOR wire must be on 0.1.31+.
-        org.replikativ/boring                      {:mvn/version "0.1.31"}
+        ;; 0.1.42 (with konserve's) brings boring to Jolt; the JVM codec writes
+        ;; the same bytes.
+        org.replikativ/boring                      {:mvn/version "0.1.42"}
         ;; partial-cps moved to org.replikativ (namespaces unchanged:
         ;; is.simm.partial-cps.*).
         org.replikativ/partial-cps                  {:mvn/version "0.1.68"}
@@ -241,7 +248,7 @@
                          ;; to this artifact so Datahike's browser builds retain
                          ;; their normal dependency graph.
                          :override-deps {org.replikativ/konserve
-                                         {:mvn/version "0.9.409"
+                                         {:mvn/version "0.9.414"
                                           :exclusions [org.clojure/clojurescript]}
                                          com.github.pkpkpk/cljs-cache
                                          {:mvn/version "1.0.21"

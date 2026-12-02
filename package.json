@@ -3,6 +3,7 @@
   "version": "1.0.0",
   "description": "Browser testing for Datahike",
   "devDependencies": {
+    "@replikativ/zstd": "^0.1.3",
     "aws4fetch": "^1.0.20",
     "karma": "^6.4.2",
     "karma-chrome-launcher": "^3.2.0",
