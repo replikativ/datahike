@@ -14,7 +14,7 @@ When something is added, it's typically marked *Experimental*. When the API cont
   clauses. With the hatch on, a value that cannot be an entity matched as a
   wildcard (`[?x :name ?n]` with `"alice"` returned every value of every
   attribute) and `=`-equal values such as `1020` and `1020N` shared a cached
-  plan. Code that binds either var must drop the binding. (0.8, [#TODO])
+  plan. Code that binds either var must drop the binding. (0.8, [#1238])
 - **An ident passed through `:in` names its entity, as in Datomic** —
   `[:find ?e :in $ ?i :where [?e :ref-attr ?i]]` with `:an/ident` returned
   nothing, on both engines, while the literal `[?e :ref-attr :an/ident]`
@@ -1475,6 +1475,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#902]: https://github.com/replikativ/datahike/pull/902
 [#1235]: https://github.com/replikativ/datahike/pull/1235
 [#1236]: https://github.com/replikativ/datahike/pull/1236
+[#1238]: https://github.com/replikativ/datahike/pull/1238
 [#1233]: https://github.com/replikativ/datahike/pull/1233
 [#75]: https://github.com/replikativ/datahike/issues/75
 [#532]: https://github.com/replikativ/datahike/issues/532
