@@ -6,6 +6,15 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **Removed: `datahike.query/*fold-scalar-ins*` and
+  `datahike.query.execute/*prepared-execution*`** — the escape hatch kept while
+  value-free scalar inputs settled ([#1167]). A scalar `:in` value now always
+  stays a binding and is executed prepared; only a value that shapes the plan
+  (a function, a variable in attribute position) is still written into the
+  clauses. With the hatch on, a value that cannot be an entity matched as a
+  wildcard (`[?x :name ?n]` with `"alice"` returned every value of every
+  attribute) and `=`-equal values such as `1020` and `1020N` shared a cached
+  plan. Code that binds either var must drop the binding. (0.8, [#TODO])
 - **An ident passed through `:in` names its entity, as in Datomic** —
   `[:find ?e :in $ ?i :where [?e :ref-attr ?i]]` with `:an/ident` returned
   nothing, on both engines, while the literal `[?e :ref-attr :an/ident]`
