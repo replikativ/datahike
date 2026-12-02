@@ -6,6 +6,14 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **A `not` comparing its own variable with an outer one now excludes rows** —
+  in `[?e :x/lim ?l] (not [?e :x/val ?v] [(= ?v ?l)])`, the planner treated the
+  negation's local `?v` as already bound, ran the predicate before the pattern
+  that binds it, and so excluded nothing. This returned silently wrong results
+  in the default configuration whenever the outer variable came from a
+  pattern, a function or `:in`. The body is now planned with only the
+  variables bound outside it; the relational engine was already correct.
+  (0.8, [#938])
 - **Online GC is refused where it loses data, and deprecated** — online GC
   frees the nodes a commit replaced, but a database that keeps commit records
   (`:commit-graph?`, on by default) or fuses index roots
