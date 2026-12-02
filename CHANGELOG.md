@@ -6,6 +6,20 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **Online GC is refused where it loses data, and deprecated** — online GC
+  frees the nodes a commit replaced, but a database that keeps commit records
+  (`:commit-graph?`, on by default) or fuses index roots
+  (`:fuse-index-roots?`) still names them: older commits then read another
+  tree's datoms or fail, and with fused roots a later `gc-storage!` could
+  delete the live database. `create-database` and connect now refuse
+  `:online-gc {:enabled? true}` on such a database with `:online-gc-unsafe`,
+  and `online-gc!` skips it when called directly. Both settings are fixed at
+  creation, so existing databases switch online GC off — `:online-gc` is now
+  chosen per connect rather than compared with the stored config — and use
+  offline GC: `datahike.gc/start-background-gc!` with `:history-window-ms`
+  keeps the store bounded. Online GC stays available on databases created with
+  `:commit-graph? false` and without fused roots, warns that it is deprecated,
+  and is removed in 0.9. (0.8, [#1233])
 - **Purging history works on ClojureScript** — `:db.history.purge/before` called
   the JVM's `Date.before`, so on Node and in the browser it failed with a
   TypeError. It now uses the cross-platform date comparison, and the purge
@@ -1414,6 +1428,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 - generalize interface to indices
 - integration factui/reactive?
 
+[#1233]: https://github.com/replikativ/datahike/pull/1233
 [#870]: https://github.com/replikativ/datahike/pull/870
 [#1224]: https://github.com/replikativ/datahike/pull/1224
 [#1129]: https://github.com/replikativ/datahike/pull/1129
