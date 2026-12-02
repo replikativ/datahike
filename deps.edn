@@ -80,7 +80,9 @@
         ;; know that name: the remote CBOR codec refuses it (`:on-unknown-record
         ;; :error`), kabel and dump imports decode it SILENTLY as a tagged
         ;; literal. Both ends of a CBOR wire must be on 0.1.31+.
-        org.replikativ/boring                      {:mvn/version "0.1.31"}
+        ;; 0.1.42 (with konserve's) brings boring to Jolt; the JVM codec writes
+        ;; the same bytes.
+        org.replikativ/boring                      {:mvn/version "0.1.42"}
         ;; partial-cps moved to org.replikativ (namespaces unchanged:
         ;; is.simm.partial-cps.*).
         org.replikativ/partial-cps                  {:mvn/version "0.1.68"}
