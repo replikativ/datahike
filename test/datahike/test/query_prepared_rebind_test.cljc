@@ -127,4 +127,13 @@
     (is (= (same #{})
            (answers '[:find ?x :in $ ?x :where [100 :friend ?x]] db [:owner "external"])))
     (is (= (same #{[200]})
-           (answers '[:find ?x :where [100 :friend ?x]] db)))))
+           (answers '[:find ?x :where [100 :friend ?x]] db))))
+  (testing "a stored tuple joined with a ref is not resolved as a lookup ref"
+    (let [db (-> (db/empty-db {:uid {:db/unique :db.unique/identity}
+                               :payload {:db/valueType :db.type/tuple
+                                         :db/tupleTypes [:db.type/keyword :db.type/string]}
+                               :friend {:db/valueType :db.type/ref}})
+                 (d/db-with [{:db/id 100 :uid "u0" :payload [:uid "u1"] :friend 200}
+                             {:db/id 200 :uid "u1"}]))]
+      (is (= (same #{})
+             (answers '[:find ?x :where [100 :payload ?x] [100 :friend ?x]] db))))))

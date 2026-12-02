@@ -78,31 +78,35 @@
   [db]
   (if (and (dbu/db? db) (not (:attribute-refs? (dbi/-config db))))
     (let [schema (dbi/-schema db)
-          read? (= :read (:schema-flexibility (dbi/-config db)))]
+          read? (= :read (:schema-flexibility (dbi/-config db)))
+          ;; answered once per distinct keyword: under schema-on-read it is
+          ;; an index read, which a temporal db assembles over the whole
+          ;; attribute. Callers use one predicate per join or per input
+          ;; resolution, on one thread.
+          seen (volatile! {})]
       (fn [kw]
-        (boolean
-         (or (:db/valueType (get schema kw))
-             (and read? (first (dbi/datoms db :aevt [kw])))))))
+        (let [r (get @seen kw ::none)]
+          (if (identical? r ::none)
+            (let [r (boolean
+                     (or (:db/valueType (get schema kw))
+                         (and read? (first (dbi/datoms db :aevt [kw])))))]
+              (vswap! seen assoc kw r)
+              r)
+            r))))
     (constantly false)))
 
 (defn- lookup-ref-shape? [v]
-  (and (sequential? v) (= 2 (count v)) (keyword? (first v))))
+  ;; the attribute by ident, or by id under :attribute-refs?
+  (and (sequential? v) (= 2 (count v))
+       (let [a (first v)] (or (keyword? a) (number? a)))))
 
 (defn getter-fn [attrs attr]
   (let [idx (attrs attr)]
     (if (contains? *lookup-attrs* attr)
       (let [db *implicit-source*
             db? (dbu/db? db)
-            ;; read once per join, not per tuple, and answered once per
-            ;; distinct keyword: under schema-on-read the answer is an index
-            ;; read, which a temporal db assembles over the whole attribute
-            attribute-kw? (let [f (attribute-keyword-fn db)
-                                seen (volatile! {})]
-                            (fn [kw]
-                              (let [r (get @seen kw ::none)]
-                                (if (identical? r ::none)
-                                  (let [r (f kw)] (vswap! seen assoc kw r) r)
-                                  r))))]
+            ;; one predicate per join (memoized per keyword inside)
+            attribute-kw? (attribute-keyword-fn db)]
         (fn [tuple]
           (let [eid (tget tuple idx)]
             (cond
@@ -115,7 +119,14 @@
                                   ;; a value that is not a resolvable lookup
                                   ;; ref stays what it is and matches nothing
                                   (or (try (dbu/entid db eid)
-                                           (catch #?(:clj Exception :cljs :default) _ nil))
+                                           (catch #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo) e
+                                             ;; only a value that is not a resolvable
+                                             ;; lookup ref; any other failure (a missing
+                                             ;; index node, say) still propagates
+                                             (if (#{"lookup-ref" "entity-id"}
+                                                  (some-> (:error (ex-data e)) namespace))
+                                               nil
+                                               (throw e))))
                                       eid)
                                   eid)
               (da/array? eid) (dbu/entid db eid)
