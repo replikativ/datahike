@@ -14,6 +14,13 @@ When something is added, it's typically marked *Experimental*. When the API cont
   pattern, a function or `:in`. The body is now planned with only the
   variables bound outside it; the relational engine was already correct.
   (0.8, [#938], [#1234])
+- **Connect no longer refuses a store over an unknown or longer version** — a
+  dependency loaded from a git or `:local/root` checkout has no version, and
+  `nil` compared as older than any release, so such a setup could not open a
+  store written by released konserve or persistent-sorted-set. Versions were
+  also compared as strings, which would have refused a store written by
+  konserve 0.9.999 once konserve 0.9.1000 is loaded. An unknown version now
+  never reads as older, and versions compare by their numbers. (0.8, [#902])
 - **An attribute that still has data can no longer be removed under
   `:attribute-refs?`** — `[:db/retractEntity [:db/ident :name]]` (or retracting
   its `:db/ident`) succeeded on an attribute with datoms, leaving them under an
@@ -1446,6 +1453,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 - integration factui/reactive?
 
 [#1234]: https://github.com/replikativ/datahike/pull/1234
+[#902]: https://github.com/replikativ/datahike/pull/902
 [#1235]: https://github.com/replikativ/datahike/pull/1235
 [#1233]: https://github.com/replikativ/datahike/pull/1233
 [#532]: https://github.com/replikativ/datahike/issues/532
