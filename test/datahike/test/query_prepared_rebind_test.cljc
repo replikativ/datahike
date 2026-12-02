@@ -60,5 +60,22 @@
         q '[:find ?i :in $ ?x :where [?x :db/ident ?i]]
         one (:planner (answers q db 1))]
     (is (seq one) "entity 1 has an ident, for reference")
-    (doseq [x [1.0 1.50M #?(:clj 1.5)]]
+    ;; in JavaScript 1.0 and 1 are the same number
+    (doseq [x #?(:clj [1.0 1.50M 1.5] :cljs [1.5])]
       (is (= (same #{}) (answers q db x)) (pr-str x)))))
+
+(deftest an-attribute-input-beside-an-inline-lookup-ref-is-folded
+  ;; written into the clause before planning, like any scalar attribute input,
+  ;; so the plan seeks the entity's one attribute
+  (let [db (test-db)]
+    (is (= (same #{["alice"]})
+           (answers '[:find ?v :in $ ?a :where [[:uid "u0"] ?a ?v]] db :name)))))
+
+(deftest a-transaction-input-constrains-a-merge
+  ;; the merge checked the tx only while it was a variable
+  (let [db (test-db)
+        tx (d/q '[:find ?t . :where [?e :uid "u0"] [?e :nick _ ?t]] db)]
+    (is (= (same #{["al"]})
+           (answers '[:find ?v :in $ ?t :where [?e :uid "u0"] [?e :nick ?v ?t]] db tx)))
+    (is (= (same #{})
+           (answers '[:find ?v :in $ ?t :where [?e :uid "u0"] [?e :nick ?v ?t]] db (inc tx))))))

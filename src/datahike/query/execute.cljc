@@ -3537,9 +3537,14 @@
                       ;; only. An entity id is an integer: the seek coerces any
                       ;; number to a long, so `1.0` or `1.50M` found entity 1
                       ;; where the relation path (and Datomic) match nothing.
-                       (let [e (get clause 0) tx (get clause 3)]
-                         (and (or (symbol? e) (nil? e) (integer? e))
-                              (or (symbol? tx) (nil? tx) (integer? tx)))))
+                       (let [e (get clause 0) tx (get clause 3)
+                             eid? (fn [x]
+                                    (and (integer? x)
+                                         ;; a BigInt past a long overflowed in the seek
+                                         #?(:clj (<= Long/MIN_VALUE x Long/MAX_VALUE)
+                                            :cljs true)))]
+                         (and (or (symbol? e) (nil? e) (eid? e))
+                              (or (symbol? tx) (nil? tx) (eid? tx)))))
          ;; A cached plan chose its scan for the attribute it saw. A variable
          ;; attribute is planned as a scan over every attribute, and writing a
          ;; value into the clause afterwards does not re-plan it: `[?e ?a ?v]`
@@ -3549,6 +3554,13 @@
          attr-bound? (fn [op]
                        (let [a (get (:clause op) 1)]
                          (and (symbol? a) (contains? consts a))))
+         ;; A merge checks the transaction of the datom it finds only while
+         ;; the tx slot is a variable; written in as a value, it was dropped:
+         ;; `[?e :uid "u0"] [?e :nick ?v ?t]` with ?t from :in returned the
+         ;; nick whatever ?t was.
+         tx-bound? (fn [op]
+                     (let [tx (get (:clause op) 3)]
+                       (and (symbol? tx) (contains? consts tx))))
          bind-attached
          (fn [preds]
            (mapv #(assoc % :clause (subst-clause consts (:clause %))
@@ -3559,7 +3571,8 @@
            (case (:op op)
              :entity-group
              (let [_ (when (or (attr-bound? (:scan-op op))
-                               (some attr-bound? (:merge-ops op)))
+                               (some attr-bound? (:merge-ops op))
+                               (some tx-bound? (:merge-ops op)))
                        (unsound!))
                    scan-op' (bind-pattern-op consts (:scan-op op) true patterns?)
                    merge-ops' (mapv #(bind-pattern-op consts % false patterns?) (:merge-ops op))

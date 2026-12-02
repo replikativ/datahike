@@ -2021,7 +2021,10 @@
         src? (fn [x] (and (symbol? x) (= \$ (first (name x)))))]
     (letfn [(walk [form]
               (cond
-                (and (vector? form) (seq form) (not (sequential? (first form))))
+                ;; a data pattern, its entity possibly an inline lookup ref
+                (and (vector? form) (seq form)
+                     (or (not (sequential? (first form)))
+                         (and (vector? (first form)) (keyword? (ffirst form)))))
                 (let [form (if (src? (first form)) (subvec form 1) form)
                       a (second form)]
                   (when (and (symbol? a) (= \? (first (name a)))) (vswap! found conj a)))
@@ -4413,8 +4416,15 @@
               ;; e.g., [[:name "Ivan"] :age ?v]
                (and (vector? clause) (vector? (first clause))
                     (= 2 (count (first clause))))
-              ;; Inline lookup refs use strict resolution (should throw on missing entities)
-               (resolve-pattern-lookup-refs resolve-db clause)
+              ;; Inline lookup refs use strict resolution (should throw on missing
+              ;; entities). Consts are written into the rest of the pattern as in
+              ;; any other: a folded attribute input left there as a variable was
+              ;; bound by nothing, and `[[:uid "u0"] ?a ?v]` returned every attribute.
+               (resolve-pattern-lookup-refs
+                resolve-db
+                (into [(first clause)]
+                      (map (fn [x] (if (and (symbol? x) (contains? consts x)) (get consts x) x)))
+                      (rest clause)))
 
               ;; (not ...) / (not-join [...] ...)
                (and (sequential? clause) (symbol? (first clause))
