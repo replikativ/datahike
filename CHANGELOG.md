@@ -6,6 +6,15 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **Removed: `datahike.query/*fold-scalar-ins*` and
+  `datahike.query.execute/*prepared-execution*`** — the escape hatch kept while
+  value-free scalar inputs settled ([#1167]). A scalar `:in` value now always
+  stays a binding and is executed prepared; only a value that shapes the plan
+  (a function, a variable in attribute position) is still written into the
+  clauses. With the hatch on, a value that cannot be an entity matched as a
+  wildcard (`[?x :name ?n]` with `"alice"` returned every value of every
+  attribute) and `=`-equal values such as `1020` and `1020N` shared a cached
+  plan. Code that binds either var must drop the binding. (0.8, [#1238])
 - **An ident passed through `:in` names its entity, as in Datomic** —
   `[:find ?e :in $ ?i :where [?e :ref-attr ?i]]` with `:an/ident` returned
   nothing, on both engines, while the literal `[?e :ref-attr :an/ident]`
@@ -543,8 +552,9 @@ When something is added, it's typically marked *Experimental*. When the API cont
   collection input 0.72–0.98 ms → 0.26–0.43 ms. A range predicate against an
   input and a repeated value are unchanged. Inputs that shape the plan
   are still written in: a function, and a variable in attribute position.
-  `datahike.query/*fold-scalar-ins*` bound to `true` restores the old path for
-  comparison. Supersedes [#1161]; addresses [#1107].
+  `datahike.query/*fold-scalar-ins*` bound to `true` restored the old path for
+  comparison until it was removed in [#1238]. Supersedes [#1161]; addresses
+  [#1107].
 - **Breaking: a scalar input used inside `or-join` / `not-join` must be declared
   ([#1167]).** `(or-join [?e] [?e :name ?x] …)` with `?x` from `:in` used to
   see the input, because its value had been written into the clause. By the
@@ -1466,6 +1476,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#902]: https://github.com/replikativ/datahike/pull/902
 [#1235]: https://github.com/replikativ/datahike/pull/1235
 [#1236]: https://github.com/replikativ/datahike/pull/1236
+[#1238]: https://github.com/replikativ/datahike/pull/1238
 [#1233]: https://github.com/replikativ/datahike/pull/1233
 [#75]: https://github.com/replikativ/datahike/issues/75
 [#532]: https://github.com/replikativ/datahike/issues/532
