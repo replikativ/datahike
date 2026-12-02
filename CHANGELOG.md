@@ -6,6 +6,16 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **An ident passed through `:in` names its entity, as in Datomic** —
+  `[:find ?e :in $ ?i :where [?e :ref-attr ?i]]` with `:an/ident` returned
+  nothing, on both engines, while the literal `[?e :ref-attr :an/ident]`
+  matched. A keyword input now resolves to the entity it names where a pattern
+  expects an entity (entity and tx positions, a ref attribute's value), for
+  scalar, collection and relation bindings and through rules, and the variable
+  keeps the keyword in results. Elsewhere (a keyword attribute's value, a
+  predicate) it stays a keyword. Under `:attribute-refs?` the relational
+  engine now also resolves a lookup ref passed for a ref attribute's value.
+  (0.8, [#75], [#1236])
 - **A `not` comparing its own variable with an outer one now excludes rows** —
   in `[?e :x/lim ?l] (not [?e :x/val ?v] [(= ?v ?l)])`, the planner treated the
   negation's local `?v` as already bound, ran the predicate before the pattern
@@ -1455,7 +1465,9 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1234]: https://github.com/replikativ/datahike/pull/1234
 [#902]: https://github.com/replikativ/datahike/pull/902
 [#1235]: https://github.com/replikativ/datahike/pull/1235
+[#1236]: https://github.com/replikativ/datahike/pull/1236
 [#1233]: https://github.com/replikativ/datahike/pull/1233
+[#75]: https://github.com/replikativ/datahike/issues/75
 [#532]: https://github.com/replikativ/datahike/issues/532
 [#870]: https://github.com/replikativ/datahike/pull/870
 [#1224]: https://github.com/replikativ/datahike/pull/1224
