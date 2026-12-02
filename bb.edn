@@ -155,7 +155,7 @@
 
          jcompile-test {:doc "Compile the Java API's JUnit tests into target/test-classes"
                         :depends [jcompile]
-                        :task (build/compile-java (-> config :build :test-java))}
+                        :task (build/compile-java-tests (-> config :build :test-java))}
 
          javadoc {:doc "Generate Javadoc for Java API (published to javadoc.io)"
                   :task (build/javadoc {})}
