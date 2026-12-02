@@ -283,6 +283,28 @@
                                 [{:name "Alice"}])]
             (is (schema-error? #(d/transact conn [[:db/retractEntity [:name "Alice"]]
                                                   [:db/retractEntity [:db/ident :name]]])))))))
+    (testing "under :attribute-refs?, a used attribute cannot hand its ident to another entity"
+      ;; the checks by ident then saw the new, empty holder: the old entity's
+      ;; data was orphaned, and narrowing cardinality or adding uniqueness
+      ;; over it was accepted
+      (doseq [[label setup move]
+              [["same schema" [{:name "Alice"}]
+                [[:db/retract [:db/ident :name] :db/ident :name]
+                 {:db/ident :name :db/valueType :db.type/string
+                  :db/cardinality :db.cardinality/one :db/unique :db.unique/identity}]]
+               ["another type" [{:name "Alice"}]
+                [[:db/retract [:db/ident :name] :db/ident :name]
+                 {:db/ident :name :db/valueType :db.type/long
+                  :db/cardinality :db.cardinality/one}]]
+               ["onto an existing attribute"
+                [{:db/ident :spare :db/valueType :db.type/string
+                  :db/cardinality :db.cardinality/one}
+                 {:name "Alice"}]
+                [[:db/retract [:db/ident :name] :db/ident :name]
+                 {:db/id [:db/ident :spare] :db/ident :name}]]]]
+        (let [conn (conn-with {:attribute-refs? true :keep-history? false} setup)]
+          (is (schema-error? #(d/transact conn move)) label)
+          (is (= #{["Alice"]} (d/q '[:find ?n :where [_ :name ?n]] @conn)) label))))
     (testing "renaming a used attribute is not removing it"
       (let [conn (conn-with {:attribute-refs? true} [{:name "Alice"}])]
         (is (d/transact conn [{:db/id [:db/ident :name] :db/ident :person/name}]))
