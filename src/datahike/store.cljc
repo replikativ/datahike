@@ -23,8 +23,6 @@
 ;; Cache and Handlers
 ;; =============================================================================
 
-(declare tiered-configs)
-
 (def ^:private default-compressor
   "What a new database compresses with when its store config names no
   compressor and its store can write it."
@@ -37,11 +35,20 @@
   (or (get-in store-config [:config :encoding :compressor :type])
       (get-in store-config [:config :compressor :type])))
 
+(defn- store-configs
+  "`store-config` and every store config nested in it, tiers included."
+  [store-config]
+  (when store-config
+    (cons store-config
+          (mapcat store-configs [(:frontend-config store-config)
+                                 (:backend-config store-config)]))))
+
 (defn configured-compressor
   "The compressor type `store-config` names, nil when it names none. A tiered
-  store config names one when it, or any tier in it, does."
+  store config names one when it, or any tier in it, does: a compressor named
+  for one tier is a choice the default must not override."
   [store-config]
-  (some compressor-in (tiered-configs store-config)))
+  (some compressor-in (store-configs store-config)))
 
 (defn with-compressor
   "`store-config` naming compressor `type` for the store as a whole."

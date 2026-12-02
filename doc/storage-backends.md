@@ -347,10 +347,17 @@ writing uncompressed. To choose yourself, name a compressor in the store config,
          :config {:encoding {:compressor {:type :none}}}}} ; or :zstd, :lz4 (JVM)
 ```
 
-A compressor named at connect decides how new values are written; every stored
-value records its own, so a database may hold several and reads all of them.
-A zstd database cannot be opened by Datahike versions from before zstd-java
-(konserve 0.9.410), nor yet on Jolt.
+A compressor named when a connection is opened decides how new values are
+written, and from the next commit on it is the one the database records, so
+later connects that name none keep it. A connect that finds the connection
+already open gets that connection and its compressor. Every stored value
+records its own compressor, so a database may hold several and reads all of
+them. For a tiered store, a compressor named for one tier is respected and no
+default is added.
+
+Older Datahike versions refuse a database created by a newer one; their
+konserve reads zstd only with `com.github.luben/zstd-jni` on the classpath.
+Jolt does not read zstd yet.
 
 ## Choosing a Backend
 

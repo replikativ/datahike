@@ -4,7 +4,8 @@
   names wins. Assertions read the compressor byte of the blob headers on disk,
   which is what a later reader dispatches on."
   (:require [clojure.test :refer [deftest testing is]]
-            [datahike.api :as d])
+            [datahike.api :as d]
+            [datahike.store :as ds])
   (:import [java.io File FileInputStream]))
 
 (defn- fresh-dir [n]
@@ -136,3 +137,43 @@
       (is (= 40 (count (d/q '[:find ?e :where [?e :name _]] @conn))))
       (d/release conn))
     (d/delete-database cfg)))
+
+(deftest a-compressor-named-for-one-tier-wins
+  (testing "no default is added over a tier's own choice, at creation or on connect"
+    (let [dir (fresh-dir "tier-none")
+          id (random-uuid)
+          cfg {:store {:backend :tiered :id id
+                       :frontend-config {:backend :memory :id id}
+                       :backend-config {:backend :file :path dir :id id
+                                        :config {:encoding {:compressor {:type :none}}}}}
+               :schema-flexibility :read}]
+      (d/create-database cfg)
+      (is (= #{0} (set (vals (compressor-bytes dir)))))
+      (let [conn (d/connect cfg)]
+        (is (nil? (stored-compressor conn)) "nothing recorded at the top level")
+        (is (= #{0} (new-blob-bytes dir #(write-some! conn 20))))
+        (d/release conn))
+      (d/delete-database cfg))))
+
+(deftest adopting-the-compressor-readies-the-store-once
+  (testing "a connect to a database created with zstd populates a tiered
+            frontend once, not again after adopting the compressor"
+    (let [dir (fresh-dir "tiered-once")
+          id (random-uuid)
+          cfg {:store {:backend :tiered :id id
+                       :frontend-config {:backend :memory :id id}
+                       :backend-config {:backend :file :path dir :id id}}
+               :schema-flexibility :read}
+          _ (d/create-database cfg)
+          readied (atom 0)
+          ready-store ds/ready-store]
+      (with-redefs [ds/ready-store (fn [store-config store]
+                                     (when (= :tiered (:backend store-config))
+                                       (swap! readied inc))
+                                     (ready-store store-config store))]
+        (let [conn (d/connect cfg)]
+          (is (= 1 @readied))
+          (is (= {:type :zstd} (stored-compressor conn)))
+          (is (= #{2} (new-blob-bytes dir #(write-some! conn 20))))
+          (d/release conn)))
+      (d/delete-database cfg))))

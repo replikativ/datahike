@@ -15,8 +15,8 @@ When something is added, it's typically marked *Experimental*. When the API cont
   a compressor named in the store config (`:none` included) wins. zstd now
   comes from the pure-Java zstd-java and, in ClojureScript, the npm package
   `@replikativ/zstd`, so the npm package now depends on it and needs Node
-  20.19 or 22.12 or newer. Older Datahike versions cannot read a zstd
-  database. See [storage backends](doc/storage-backends.md#compression).
+  20.19 or 22.12 or newer. Older Datahike versions refuse a database created
+  by a newer one. See [storage backends](doc/storage-backends.md#compression).
   (0.8, [#1224])
 - **`import-from-datomic!` builds indexes directly** — *Experimental.*
   `{:build-indexes? true}` now works for a Datomic source end to end: the

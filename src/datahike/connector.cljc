@@ -637,12 +637,25 @@
                          ;; above) so e.g. a legacy store's non-default branching-factor
                          ;; reaches the node read handlers.
                            [config store stored-db]
-                           (let [config' (check-online-gc-compatible
-                                          (adopt-compressor
-                                           (adopt-create-time-fixed config (:config stored-db))
-                                           (:config stored-db)))]
-                             (if (= config' config)
+                           (let [fixed   (check-online-gc-compatible
+                                          (adopt-create-time-fixed config (:config stored-db)))
+                                 config' (adopt-compressor fixed (:config stored-db))]
+                             (cond
+                               (= config' config)
                                [config store stored-db]
+
+                               ;; Only the compressor was adopted, which is the
+                               ;; usual connect to a database created with one.
+                               ;; The handlers are rebuilt over the raw store
+                               ;; writing it, and the head re-read through them,
+                               ;; but the store is ready: `ready-store` (for a
+                               ;; tiered store, a listing of every key) ran above.
+                               (= fixed config)
+                               (let [store     (ds/add-cache-and-handlers raw-store config')
+                                     stored-db (<?- (k/get store (:branch config') nil opts))]
+                                 [config' store stored-db])
+
+                               :else
                                (let [store     (ds/add-cache-and-handlers raw-store config')
                                      _ (<?- (ds/ready-store (assoc store-config :opts opts) store))
                                      stored-db (<?- (k/get store (:branch config') nil opts))]
