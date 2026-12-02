@@ -13,7 +13,7 @@ When something is added, it's typically marked *Experimental*. When the API cont
   scan over all attributes, and writing the value into the clause afterwards
   did not narrow it. And a number in entity position was seeked as a long, so
   `1.0` or `1.50M` found entity 1. Both now leave the query to the relation
-  path, which answers as the relational engine and Datomic do. (0.8, [#TODO])
+  path, which answers as the relational engine and Datomic do. (0.8, [#1239])
 - **An ident passed through `:in` names its entity, as in Datomic** —
   `[:find ?e :in $ ?i :where [?e :ref-attr ?i]]` with `:an/ident` returned
   nothing, on both engines, while the literal `[?e :ref-attr :an/ident]`
@@ -1474,6 +1474,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#902]: https://github.com/replikativ/datahike/pull/902
 [#1235]: https://github.com/replikativ/datahike/pull/1235
 [#1236]: https://github.com/replikativ/datahike/pull/1236
+[#1239]: https://github.com/replikativ/datahike/pull/1239
 [#1233]: https://github.com/replikativ/datahike/pull/1233
 [#75]: https://github.com/replikativ/datahike/issues/75
 [#532]: https://github.com/replikativ/datahike/issues/532
