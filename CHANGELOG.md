@@ -6,6 +6,10 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **Purging history works on ClojureScript** — `:db.history.purge/before` called
+  the JVM's `Date.before`, so on Node and in the browser it failed with a
+  TypeError. It now uses the cross-platform date comparison, and the purge
+  tests run on Node too. (0.8, [#870])
 - **New databases compress with zstd.** A database created on a store that can
   compress (file, JDBC, S3 and the other backends built on konserve's default
   store, and tiered stores over them) records `{:type :zstd}` in its store
@@ -1410,6 +1414,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 - generalize interface to indices
 - integration factui/reactive?
 
+[#870]: https://github.com/replikativ/datahike/pull/870
 [#1224]: https://github.com/replikativ/datahike/pull/1224
 [#1129]: https://github.com/replikativ/datahike/pull/1129
 [#1210]: https://github.com/replikativ/datahike/pull/1210
