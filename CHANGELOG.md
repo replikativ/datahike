@@ -6,6 +6,14 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **A one-value input no longer widens an attribute variable, and a fraction
+  is no entity id** — two wrong answers from rebinding a cached plan with a
+  one-row input. `[?e ?a ?v]` with `?a` bound by a one-element collection,
+  tuple or relation returned every attribute of `?e`: the plan had chosen a
+  scan over all attributes, and writing the value into the clause afterwards
+  did not narrow it. And a number in entity position was seeked as a long, so
+  `1.0` or `1.50M` found entity 1. Both now leave the query to the relation
+  path, which answers as the relational engine and Datomic do. (0.8, [#TODO])
 - **An ident passed through `:in` names its entity, as in Datomic** —
   `[:find ?e :in $ ?i :where [?e :ref-attr ?i]]` with `:an/ident` returned
   nothing, on both engines, while the literal `[?e :ref-attr :an/ident]`

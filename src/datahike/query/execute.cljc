@@ -3532,11 +3532,23 @@
          total? (not patterns?)
          unsound! (fn [] (when-not total? (vreset! sound? false)))
          pattern-ok? (fn [clause]
-                      ;; e and tx slots must stay symbols or numbers — idents /
-                      ;; lookup-refs are resolved on the relation path only.
+                      ;; e and tx slots must stay symbols or entity ids —
+                      ;; idents / lookup-refs are resolved on the relation path
+                      ;; only. An entity id is an integer: the seek coerces any
+                      ;; number to a long, so `1.0` or `1.50M` found entity 1
+                      ;; where the relation path (and Datomic) match nothing.
                        (let [e (get clause 0) tx (get clause 3)]
-                         (and (or (symbol? e) (nil? e) (number? e))
-                              (or (symbol? tx) (nil? tx) (number? tx)))))
+                         (and (or (symbol? e) (nil? e) (integer? e))
+                              (or (symbol? tx) (nil? tx) (integer? tx)))))
+         ;; A cached plan chose its scan for the attribute it saw. A variable
+         ;; attribute is planned as a scan over every attribute, and writing a
+         ;; value into the clause afterwards does not re-plan it: `[?e ?a ?v]`
+         ;; with `?a` bound by a one-row `[?a ...]` returned every attribute
+         ;; of ?e. A scalar attribute input is folded before planning (see
+         ;; resolve-ins); any other leaves this binding to the relation path.
+         attr-bound? (fn [op]
+                       (let [a (get (:clause op) 1)]
+                         (and (symbol? a) (contains? consts a))))
          bind-attached
          (fn [preds]
            (mapv #(assoc % :clause (subst-clause consts (:clause %))
@@ -3546,7 +3558,10 @@
          (fn bind-op [op]
            (case (:op op)
              :entity-group
-             (let [scan-op' (bind-pattern-op consts (:scan-op op) true patterns?)
+             (let [_ (when (or (attr-bound? (:scan-op op))
+                               (some attr-bound? (:merge-ops op)))
+                       (unsound!))
+                   scan-op' (bind-pattern-op consts (:scan-op op) true patterns?)
                    merge-ops' (mapv #(bind-pattern-op consts % false patterns?) (:merge-ops op))
                    preds' (bind-attached (:attached-preds op))
                    pipeline (:pipeline op)
@@ -3564,7 +3579,7 @@
 
              :pattern-scan
              (let [op' (bind-pattern-op consts op true patterns?)]
-               (when-not (pattern-ok? (:clause op')) (unsound!))
+               (when (or (attr-bound? op) (not (pattern-ok? (:clause op')))) (unsound!))
                ;; a standalone scan carries attached predicates too
                (cond-> op'
                  (seq (:attached-preds op))
