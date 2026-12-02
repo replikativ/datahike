@@ -6,6 +6,15 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **An attribute that still has data can no longer be removed under
+  `:attribute-refs?`** — `[:db/retractEntity [:db/ident :name]]` (or retracting
+  its `:db/ident`) succeeded on an attribute with datoms, leaving them under an
+  id no schema describes: queries by the attribute found nothing and
+  `pull '[*]` threw "Attribute ref not found". The same happened when the
+  transaction handed the ident to another entity. An attribute entity that
+  loses its ident must now have no current or history datoms; retract the
+  data first (on a database without history), or migrate it to a new
+  attribute. Renaming stays allowed. (0.8, [#532], [#1235])
 - **Online GC is refused where it loses data, and deprecated** — online GC
   frees the nodes a commit replaced, but a database that keeps commit records
   (`:commit-graph?`, on by default) or fuses index roots
@@ -1428,7 +1437,9 @@ Thanks to all the contributors and the community for helping on this release. Sp
 - generalize interface to indices
 - integration factui/reactive?
 
+[#1235]: https://github.com/replikativ/datahike/pull/1235
 [#1233]: https://github.com/replikativ/datahike/pull/1233
+[#532]: https://github.com/replikativ/datahike/issues/532
 [#870]: https://github.com/replikativ/datahike/pull/870
 [#1224]: https://github.com/replikativ/datahike/pull/1224
 [#1129]: https://github.com/replikativ/datahike/pull/1129
