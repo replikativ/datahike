@@ -19,11 +19,13 @@
                          :db/cardinality :db.cardinality/one}
                         {:db/ident :tag :db/valueType :db.type/keyword
                          :db/cardinality :db.cardinality/one}
+                        {:db/ident :parent :db/valueType :db.type/ref
+                         :db/cardinality :db.cardinality/one}
                         {:db/ident :an/ident}
                         {:db/ident :other/ident}])
       (d/transact conn [{:db/id -1 :ident :an/ident :tag :an/ident}
-                        {:db/id -2 :ident :an/ident :tag :x}
-                        {:db/id -3 :ident :other/ident :tag :an/ident}])
+                        {:db/id -2 :ident :an/ident :tag :x :parent -1}
+                        {:db/id -3 :ident :other/ident :tag :an/ident :parent -2}])
       conn)))
 
 (defn- answers [query & args]
@@ -88,6 +90,42 @@
           (is (= (same by-ident)
                  (answers '[:find ?e :in $ % ?i :where (r ?e ?i)]
                           db '[[(r ?e ?i) [?e :ident ?i]]] :an/ident))))
+
+        (testing "through a recursive rule, whatever the keyword's role"
+          ;; the use analysis followed the recursion without end
+          (let [rules '[[(r ?e ?t) [?e :tag ?t]]
+                        [(r ?e ?t) [?e :parent ?x] (r ?x ?t)]
+                        [(anc ?a ?b) [?a :ident ?b]]
+                        [(anc ?a ?b) [?a :parent ?x] (anc ?x ?b)]]]
+            (is (apply = (vals (answers '[:find ?e :in $ % ?t :where (r ?e ?t)] db rules :x))))
+            ;; the third entity's parent chain reaches :an/ident (Datomic: all three)
+            (is (= (same (into by-ident (d/q '[:find ?e :where [?e :ident :other/ident]] db)))
+                   (answers '[:find ?e :in $ % ?b :where (anc ?e ?b)] db rules :an/ident)))))
+
+        (testing "an attribute the planner cannot read off the pattern"
+          (is (= (same by-ident)
+                 (answers '[:find ?e :in $ ?a ?i :where [?e ?a ?i]] db :ident :an/ident)))
+          (is (= (same (into #{} (map vector)
+                             (d/q '[:find [?e ...] :where [?e :tag :an/ident]] db)))
+                 (answers '[:find ?e :in $ ?a ?i :where [?e ?a ?i]] db :tag :an/ident)))
+          (let [aid (:db/id (d/entity db :ident))]
+            (when refs?
+              (is (= (same by-ident)
+                     (answers [:find '?e :in '$ '?i :where ['?e aid '?i]] db :an/ident))))))
+
+        (testing "on another source"
+          (is (= (same by-ident)
+                 (answers '[:find ?e :in $ $2 ?i :where [$2 ?e :ident ?i]] db db :an/ident))))
+
+        (testing "two inputs naming the same entity keep their own rows"
+          (let [aid (d/q '[:find ?a . :where [?a :db/ident :an/ident]] db)
+                rows (fn [i] (into #{} (map (fn [[e]] [i e])) by-ident))]
+            (is (= (same (into (rows :an/ident) (rows aid)))
+                   (answers '[:find ?i ?e :in $ [?i ...] :where [?e :ident ?i]]
+                            db [:an/ident aid])))
+            (is (= (same (into (rows :an/ident) (rows [:db/ident :an/ident])))
+                   (answers '[:find ?i ?e :in $ [?i ...] :where [?e :ident ?i]]
+                            db [:an/ident [:db/ident :an/ident]])))))
 
         (testing "an ident that names nothing matches nothing"
           (is (= (same #{})
