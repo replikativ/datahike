@@ -104,3 +104,20 @@
     (is (= (same #{}) (answers '[:find ?n :where [_ ?a ?n] [?a :db/ident :name]] db)))
     (is (= (same #{}) (answers '[:find ?n ?x :where [_ ?a ?n] [?a :db/ident ?x]] db)))
     (is (= (same #{}) (answers '[:find ?x :in $ ?a :where [?a :db/ident ?x]] db :name)))))
+
+(deftest a-tuple-value-in-a-ref-column-is-data
+  ;; the join resolved any vector in an entity column, and [1 2 3] made entid
+  ;; throw; only a real lookup ref is resolved
+  (let [db (-> (db/empty-db)
+               (d/db-with [{:db/ident :item/attr :db/valueType :db.type/ref
+                            :db/cardinality :db.cardinality/one}])
+               (d/db-with [{:db/id 100 :item/attr 100}]))]
+    (is (= (same #{})
+           (answers '[:find ?x :where [(ground [1 2 3]) ?x] [100 :item/attr ?x]] db)))))
+
+(deftest attributes-do-not-join-as-entities-under-schema-on-read
+  ;; no value type marks an attribute there, so one with datoms counts
+  (let [db (-> (db/empty-db nil {:schema-flexibility :read})
+               (d/db-with [{:db/id 1 :db/ident :name}])
+               (d/db-with [{:db/id 2 :name "Alice"}]))]
+    (is (= (same #{}) (answers '[:find ?n :where [_ ?a ?n] [?a :db/ident :name]] db)))))

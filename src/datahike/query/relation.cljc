@@ -65,29 +65,56 @@
     (aget ^objects tuple (int idx))
     (get tuple idx)))
 
+(defn attribute-keyword-fn
+  "A predicate: does keyword `kw` name an ATTRIBUTE of `db` under keyword
+   attributes? There the attribute position yields keywords, and they do not
+   join to the schema entities as entity ids (`[_ ?a ?n] [?a :db/ident :name]`
+   answers #{}, unlike Datomic -- attribute-refs/differences-test). An ident
+   that is only an entity, such as an enum value, also sits in the schema map,
+   so an attribute is an entry with a value type; under schema-on-read, where
+   attributes need no entry, one that has datoms. Always false under
+   :attribute-refs?, where attributes are entities. Shared by the join getter
+   below and the planner's input resolution, so both engines agree."
+  [db]
+  (if (and (dbu/db? db) (not (:attribute-refs? (dbi/-config db))))
+    (let [schema (dbi/-schema db)
+          read? (= :read (:schema-flexibility (dbi/-config db)))]
+      (fn [kw]
+        (boolean
+         (or (:db/valueType (get schema kw))
+             (and read? (first (dbi/datoms db :aevt [kw])))))))
+    (constantly false)))
+
+(defn- lookup-ref-shape? [v]
+  (and (sequential? v) (= 2 (count v)) (keyword? (first v))))
+
 (defn getter-fn [attrs attr]
   (let [idx (attrs attr)]
     (if (contains? *lookup-attrs* attr)
-      (fn [tuple]
-        (let [eid (tget tuple idx)]
-          (cond
-            (number? eid) eid                               ;; quick path to avoid fn call
-            (sequential? eid) (dbu/entid *implicit-source* eid)
-            (da/array? eid) (dbu/entid *implicit-source* eid)
-            ;; An ident names an entity where one is expected, as in Datomic:
-            ;; `:in $ ?i` with `:an/ident` joins `[?e :ref-attr ?i]` (#75).
-            ;; Not an attribute's keyword under keyword attributes: there the
-            ;; attribute position yields keywords, and `[_ ?a ?n] [?a :db/ident
-            ;; :name]` must not join them to the schema entities (unlike
-            ;; Datomic, and as the planner answers).
-            ;; (An ident-only entity such as an enum value also sits in the
-            ;; schema map, so an attribute is an entry with a value type.)
-            (keyword? eid) (if (and (dbu/db? *implicit-source*)
-                                    (not (and (not (:attribute-refs? (dbi/-config *implicit-source*)))
-                                              (:db/valueType (get (dbi/-schema *implicit-source*) eid)))))
-                             (or (dbu/entid *implicit-source* eid) eid)
-                             eid)
-            :else eid)))
+      (let [db *implicit-source*
+            db? (dbu/db? db)
+            ;; read once per join, not per tuple
+            attribute-kw? (attribute-keyword-fn db)]
+        (fn [tuple]
+          (let [eid (tget tuple idx)]
+            (cond
+              (number? eid) eid                               ;; quick path to avoid fn call
+              ;; Only a value that can be a lookup ref is resolved: a tuple
+              ;; value such as [1 2 3] in a ref column is data that matches no
+              ;; entity, and asking entid for it threw.
+              (sequential? eid) (if (and db? (lookup-ref-shape? eid)
+                                         (dbu/is-attr? db (first eid) :db/unique))
+                                  (dbu/entid db eid)
+                                  eid)
+              (da/array? eid) (dbu/entid db eid)
+              ;; An ident names an entity where one is expected, as in Datomic:
+              ;; `:in $ ?i` with `:an/ident` joins `[?e :ref-attr ?i]` (#75).
+              ;; Not an attribute's keyword under keyword attributes: see
+              ;; attribute-keyword-fn.
+              (keyword? eid) (if (and db? (not (attribute-kw? eid)))
+                               (or (dbu/entid db eid) eid)
+                               eid)
+              :else eid))))
       (fn [tuple]
         (tget tuple idx)))))
 

@@ -1983,7 +1983,9 @@
             ;; only a value that can name an attribute: anything else (nil, a
             ;; string) written into the attribute slot read as a wildcard there
             (and (contains? *structural-input-vars* (get-in binding [:variable :symbol]))
-                 (or (keyword? value) (integer? value))))
+                 (or (keyword? value) (integer? value)
+                     ;; an attribute named by lookup ref, e.g. [:db/ident :name]
+                     (and (sequential? value) (= 2 (count value)) (keyword? (first value))))))
       (assoc-in context [:consts (get-in binding [:variable :symbol])] value)
       (update context :rels conj (in->rel binding value)))
 
@@ -5024,16 +5026,11 @@
   (if (empty? vars)
     [context-in nil false]
     ;; Under keyword attributes an attribute's own keyword is not resolved to
-    ;; its schema entity, as `rel/getter-fn` does for the relational engine:
-    ;; attributes do not join as entities there (a documented difference
-    ;; from Datomic).
-    (let [kw-attrs? (not (:attribute-refs? (dbi/-config db)))
-          schema (dbi/-schema db)]
+    ;; its schema entity, as `rel/getter-fn` does for the relational engine
+    ;; (see rel/attribute-keyword-fn).
+    (let [attribute-kw? (rel/attribute-keyword-fn db)]
       (resolve-input-entities context-in vars
-                              #(when (and (keyword? %)
-                                          ;; an attribute is an entry with a value
-                                          ;; type; an enum ident sits there too
-                                          (not (and kw-attrs? (:db/valueType (get schema %)))))
+                              #(when (and (keyword? %) (not (attribute-kw? %)))
                                  (dbu/entid db %))))))
 
 (defn- resolve-lookup-ref-bindings
