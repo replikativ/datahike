@@ -122,7 +122,7 @@
                                ;; namespace, so Closure keeps S3 signing code out.
                                ;; 0.1.39+: all 45 reflective S3 calls hinted
                                ;; (konserve-s3#19).
-                               org.replikativ/konserve-s3 {:mvn/version "0.1.48"}}
+                               org.replikativ/konserve-s3 {:mvn/version "0.1.49"}}
 
                   :extra-paths ["test"]}
 
@@ -206,15 +206,11 @@
                                ;; Standalone-server backends. Keep these versions in sync with
                                ;; :http-server below: tests load the same registration namespace
                                ;; that the shipped server does.
-                               org.replikativ/konserve-s3    {:mvn/version "0.1.48"
-                                                              :exclusions [com.amazonaws/aws-xray-recorder-sdk-aws-sdk-v2]}
-                               org.replikativ/konserve-jdbc  {:mvn/version "0.2.103"}
-                               org.replikativ/konserve-dynamodb
-                               {:mvn/version "0.1.36"
-                                :exclusions [com.amazonaws/aws-xray-recorder-sdk-aws-sdk-v2]}
-                               org.replikativ/konserve-redis {:mvn/version "0.1.30"}
-                               org.replikativ/konserve-gcs
-                               {:mvn/version "0.1.23"}
+                               org.replikativ/konserve-s3    {:mvn/version "0.1.49"}
+                               org.replikativ/konserve-jdbc  {:mvn/version "0.2.104"}
+                               org.replikativ/konserve-dynamodb {:mvn/version "0.1.37"}
+                               org.replikativ/konserve-redis {:mvn/version "0.1.31"}
+                               org.replikativ/konserve-gcs   {:mvn/version "0.1.24"}
                                org.replikativ/konserve-azure-blob
                                {:mvn/version "0.1.6"}
                                org.postgresql/postgresql     {:mvn/version "42.7.13"}
@@ -287,21 +283,19 @@
                                       ;; backends remain portable JVM bytecode; RocksDB/LMDB stay
                                       ;; separate because they add native and platform constraints.
                                       org.replikativ/konserve-s3
-                                      {:mvn/version "0.1.48"
-                                       :exclusions [com.amazonaws/aws-xray-recorder-sdk-aws-sdk-v2]}
+                                      {:mvn/version "0.1.49"}
                                       org.replikativ/konserve-jdbc
-                                      {:mvn/version "0.2.103"}
+                                      {:mvn/version "0.2.104"}
                                       org.replikativ/konserve-dynamodb
-                                      {:mvn/version "0.1.36"
-                                       :exclusions [com.amazonaws/aws-xray-recorder-sdk-aws-sdk-v2]}
+                                      {:mvn/version "0.1.37"}
                                       org.replikativ/konserve-redis
-                                      {:mvn/version "0.1.30"}
+                                      {:mvn/version "0.1.31"}
                                       org.replikativ/konserve-gcs
-                                      {:mvn/version "0.1.23"}
+                                      {:mvn/version "0.1.24"}
                                       org.replikativ/konserve-azure-blob
                                       {:mvn/version "0.1.6"}
                                       org.postgresql/postgresql
-                                      {:mvn/version "42.7.13"}
+                                      {:mvn/version "42.7.15"}
                                       org.replikativ/pg-datahike
                                       {:mvn/version "0.1.464"
                                        :exclusions [org.replikativ/datahike]}}
@@ -315,12 +309,11 @@
            ;; fails to compile datahike.cli at all — which is what broke every
            ;; native leg after #1015, on a path #1015 never exercised.
            ;;
-           ;; X-Ray excluded, as in :native-cli — see the note there.
+           ;; (X-Ray: gone from konserve-s3 0.1.49 — see the note in :native-cli.)
            :libdatahike {:main-opts ["-e" "(set! *warn-on-reflection* true)"]
                          :extra-paths ["libdatahike/src"]
                          :extra-deps {org.replikativ/konserve-s3
-                                      {:mvn/version "0.1.48"
-                                       :exclusions [com.amazonaws/aws-xray-recorder-sdk-aws-sdk-v2]}}}
+                                      {:mvn/version "0.1.49"}}}
 
            ;; The dependencies the `dthk` binary ships — nothing else. The BUILD
            ;; is `bb ni-cli` (bb.edn), which AOT-compiles `config.edn`'s
@@ -342,7 +335,9 @@
                          ;; stops importing X-Ray's TracingInterceptor at namespace
                          ;; level, which is what makes the exclusion below possible.
                          ;;
-                         ;; X-Ray is EXCLUDED rather than deferred. It is opt-in
+                         ;; X-Ray: konserve-s3 0.1.49 no longer depends on it at
+                         ;; all (konserve-s3#29). Before that it was EXCLUDED here
+                         ;; rather than deferred. It is opt-in
                          ;; (`:x-ray?`), which dthk never sets, and its 2.x recorder
                          ;; reads a Jackson field this classpath no longer has —
                          ;; jsonista pulls Jackson to 2.21.x here, konserve-s3 alone
@@ -353,13 +348,12 @@
                          ;; loses differs by builder — the same source built on
                          ;; Oracle GraalVM 25.0.1 and failed on GraalVM Community in
                          ;; CI. Excluding the jar removes the question.
-                         org.replikativ/konserve-s3 {:mvn/version "0.1.48"
-                                                     :exclusions [com.amazonaws/aws-xray-recorder-sdk-aws-sdk-v2]}
-                         com.cognitect/transit-clj {:mvn/version "1.1.363"}
+                         org.replikativ/konserve-s3 {:mvn/version "0.1.49"}
+                         com.cognitect/transit-clj {:mvn/version "1.2.372"}
                          babashka/pods             {:git/url "https://github.com/babashka/pods"
                                                     :git/sha "ed5e1f3390b9dfca564f66b6e79c739c3cd82d78"}}}
 
-           :pod {:extra-deps {com.cognitect/transit-clj {:mvn/version "1.1.363"}
+           :pod {:extra-deps {com.cognitect/transit-clj {:mvn/version "1.2.372"}
                               babashka/pods             {:git/url "https://github.com/babashka/pods"
                                                          :git/sha "ed5e1f3390b9dfca564f66b6e79c739c3cd82d78"}}}
 
