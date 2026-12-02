@@ -356,8 +356,12 @@
               config
               store-fixed-record-keys))))
 
+(def ^:private online-gc-deprecation-warned? (atom false))
+
 (defn- check-online-gc-compatible
-  "Online GC and diff-buf are not compatible; refuse the combination at connect.
+  "Refuse online GC at connect where it frees nodes something else still names:
+   under diff-buf (below), with a commit graph, or with fused roots (in the body).
+   Warn once that online GC is deprecated.
 
    Online GC reclaims blobs from persistent-sorted-set's `markFreed` stream, which pss
    documents as a HINT rather than a reachability claim. Under diff-buf that hint is only
@@ -380,15 +384,41 @@
    Offline GC (`d/gc-storage`) is unaffected — it derives reachability itself instead of
    trusting the hint, and is the supported way to reclaim on a diff-buf database."
   [config]
-  (let [dbs (get-in config [:index-config :diff-buf-size] 0)]
-    (when (and (get-in config [:online-gc :enabled?])
-               (pos? dbs)
-               (not (:allow-unsafe-config config)))
+  (let [dbs (get-in config [:index-config :diff-buf-size] 0)
+        enabled? (get-in config [:online-gc :enabled?])
+        unsafe-ok? (:allow-unsafe-config config)]
+    (when (and enabled? (pos? dbs) (not unsafe-ok?))
       (log/raise "Online GC is not compatible with diff-buf; use offline GC (d/gc-storage)."
                  {:type           :online-gc-incompatible-with-diff-buf
                   :diff-buf-size  dbs
                   :remedy         "Set :online-gc {:enabled? false}, or create the database with :diff-buf-size 0, or run d/gc-storage instead."
-                  :config         config})))
+                  :config         config}))
+    ;; Online GC frees the nodes a commit replaced. That is sound only when the
+    ;; head is the one thing naming them. A commit record (:commit-graph?, on by
+    ;; default) keeps naming its whole tree, so freeing or recycling those nodes
+    ;; makes older commits unreadable or, with recycled addresses, read another
+    ;; tree's datoms; a fused root (:fuse-index-roots?) can take a recycled
+    ;; address whose stale on-disk node the GC mark then prefers, and gc-storage!
+    ;; deletes the live database. Both settings are create-time fixed, so an
+    ;; existing database cannot be made safe: it has to use offline GC.
+    (let [retainers (cond-> []
+                      (not (false? (:commit-graph? config))) (conj :commit-graph?)
+                      (:fuse-index-roots? config) (conj :fuse-index-roots?))]
+      (when (and enabled? (seq retainers) (not unsafe-ok?))
+        (log/raise (str "Online GC is not safe on this database: " (pr-str retainers)
+                        " keep naming nodes that online GC frees, so older commits read wrong"
+                        " data or fail, and gc-storage! can delete the live database.")
+                   {:type      :online-gc-unsafe
+                    :retainers retainers
+                    :remedy    (str "Set :online-gc {:enabled? false} and collect with offline GC:"
+                                    " (datahike.gc/start-background-gc! conn {:history-window-ms ...})"
+                                    " keeps the store bounded. Online GC is only safe on a database"
+                                    " created with :commit-graph? false and without :fuse-index-roots?.")
+                    :config    config})))
+    (when (and enabled? (compare-and-set! online-gc-deprecation-warned? false true))
+      (log/warn :datahike/online-gc-deprecated
+                (str "Online GC (:online-gc) is deprecated and will be removed in 0.9."
+                     " Use offline GC, e.g. datahike.gc/start-background-gc! with :history-window-ms."))))
   config)
 
 (defn- normalize-config [cfg]
