@@ -2,11 +2,13 @@
   (:refer-clojure :exclude [filter])
   (:require
    [datahike.constants :as dc]
+   #?(:clj [datahike.backfill.admission :as admission])
    [datahike.datom :as dd]
    [datahike.db :as db #?@(:cljs [:refer [FilteredDB]])]
    [datahike.db.interface :as dbi]
    [datahike.db.transaction :as dbt]
    [datahike.db.utils :as dbu]
+   [datahike.index.secondary :as sec]
    [datahike.impl.entity :as de]
    [datahike.pull-api :as dp]
    [datahike.query :as dq])
@@ -114,46 +116,72 @@
 (defn filter
   [db pred]
   {:pre [(dbu/db? db)]}
-  (if (is-filtered db)
-    (let [^FilteredDB fdb db
-          orig-pred (.-pred fdb)
-          orig-db (.-unfiltered-db fdb)]
-      (FilteredDB. orig-db #(and (orig-pred %) (pred orig-db %))))
-    (FilteredDB. db #(pred db %))))
+  (vary-meta
+   (if (is-filtered db)
+     (let [^FilteredDB fdb db
+           orig-pred (.-pred fdb)
+           orig-db (.-unfiltered-db fdb)]
+       (FilteredDB. orig-db #(and (orig-pred %) (pred orig-db %)) (volatile! nil)))
+     (FilteredDB. db #(pred db %) (volatile! nil)))
+   assoc :datahike/secondary-filter-provenance :opaque))
 
 ; Changing DB
 
+(defn- with* [db tx-data tx-meta tx-options prepared]
+  {:pre [(dbu/db? db)]}
+  (if (is-filtered db)
+    (throw (ex-info "Filtered DB cannot be modified" {:error :transaction/filtered}))
+    (let [tracker (atom [])
+          report (binding [sec/*secondary-transient-tracker* tracker]
+                   (try
+                     (dbt/transact-tx-data-internal
+                      (db/map->TxReport
+                       {:db-before db
+                        :db-after  db
+                        :tx-data   []
+                        :tempids   {}
+                        :tx-meta   tx-meta})
+                      tx-data tx-options prepared)
+                     (catch #?(:clj Throwable :cljs js/Error) failure
+                       (sec/abort-tracked-secondary-transients!)
+                       (throw failure))))
+          report (update report :db-after db/new-snapshot)
+           ;; Propagate query result cache with selective invalidation
+          _ (dq/propagate-query-cache db (:db-after report) report)]
+      report)))
+
 (defn with
   "Same as [[transact!]], but applies to an immutable database value. Returns transaction report (see [[transact!]])."
-  ([db tx-data] (with db tx-data nil))
-  ([db tx-data tx-meta]
-   {:pre [(dbu/db? db)]}
-   (if (is-filtered db)
-     (throw (ex-info "Filtered DB cannot be modified" {:error :transaction/filtered}))
-     (let [report (dbt/transact-tx-data (db/map->TxReport
-                                         {:db-before db
-                                          :db-after  db
-                                          :tx-data   []
-                                          :tempids   {}
-                                          :tx-meta   tx-meta}) tx-data)
-           ;; Propagate query result cache with selective invalidation
-           rim (:ref-ident-map (:db-after report))
-           modified-attrs (into #{}
-                                (comp (map :a)
-                                      (clojure.core/filter some?)
-                                      (map (fn [a] (if (and rim (number? a)) (get rim a a) a))))
-                                (:tx-data report))
-           _ (dq/propagate-query-cache db (:db-after report) modified-attrs)]
-       report))))
+  ([db tx-data] (with db tx-data nil nil))
+  ([db tx-data tx-meta] (with db tx-data tx-meta nil))
+  ([db tx-data tx-meta tx-options]
+   (with* db tx-data tx-meta tx-options nil)))
 
-(defn load-entities-with [db entities tx-meta]
-  (dbt/transact-entities-directly
-   (db/map->TxReport {:db-before db
-                      :db-after  db
-                      :tx-data   []
-                      :tempids   {}
-                      :tx-meta   tx-meta})
-   entities))
+#?(:clj
+   (defn ^:no-doc with-prepared-avet
+     "Internal coordinator seam. Never accepts public options or user tx data."
+     [db certificate]
+     (with* db (admission/transaction-data certificate) nil nil certificate)))
+
+(defn load-entities-with
+  ([db entities tx-meta] (load-entities-with db entities tx-meta nil))
+  ([db entities tx-meta migration]
+   (let [tracker (atom [])]
+     (binding [sec/*secondary-transient-tracker* tracker]
+       (try
+         (-> (dbt/transact-entities-directly
+              (db/map->TxReport {:db-before db
+                                 :db-after  db
+                                 :tx-data   []
+                                 :tempids   {}
+                                 :tx-meta   tx-meta
+                                 ;; The import id mapping, threaded by the CALLER.
+                                 :migration migration})
+              entities)
+             (update :db-after db/new-snapshot))
+         (catch #?(:clj Throwable :cljs js/Error) failure
+           (sec/abort-tracked-secondary-transients!)
+           (throw failure)))))))
 
 (defn db-with
   "Applies transaction to an immutable db value, returning new immutable db value. Same as `(:db-after (with db tx-data))`."
@@ -222,6 +250,50 @@
   {:pre [(conn? conn)
          (atom? (:listeners (meta conn)))]}
   (swap! (:listeners (meta conn)) dissoc key))
+
+(defn listen-commits!
+  "Listen for durable branch-head commits made by this connection's local writer.
+
+   Unlike [[listen!]], which is called once for every transaction report, this
+   callback is called exactly once for each successful writer batch after its
+   immutable commit and mutable branch head are durable. The event contains:
+
+     :type              :datahike/commit
+     :store-id          canonical Konserve store identity
+     :branch            committed branch keyword
+     :commit-id         immutable Datahike commit identifier
+     :parent-commit-ids set of parent commit identifiers
+     :max-tx            maximum transaction in the committed snapshot
+     :tx-count          transactions grouped into this durable commit
+     :db-before         database before the batch's first transaction
+     :db-after          exact durable database snapshot that was committed
+     :tx-reports        ordered finalized transaction reports in the batch
+
+   Every report in `:tx-reports` has the same durable `:db-after` and commit ID
+   delivered to its transaction caller, while retaining its own `:db-before`,
+   `:tx-data`, `:tx-meta`, and `:tempids`. The vector preserves transaction
+   boundaries; callers may flatten its `:tx-data` as an ordered change sequence,
+   but that is not necessarily a minimal net delta.
+
+   Notifications are local and post-commit: another process writing a shared
+   store does not notify this connection, and callback failure cannot undo the
+   commit. Callbacks execute on the writer's commit loop, so they must return
+   promptly and use only asynchronous writer operations.
+
+   `key` is any opaque unique value. Registering the same key again replaces its
+   callback. Returns the key; see [[unlisten-commits!]]."
+  ([conn callback] (listen-commits! conn (rand) callback))
+  ([conn key callback]
+   {:pre [(conn? conn) (atom? (:commit-listeners (meta conn)))]}
+   (swap! (:commit-listeners (meta conn)) assoc key callback)
+   key))
+
+(defn unlisten-commits!
+  "Remove a durable commit listener registered by [[listen-commits!]]."
+  [conn key]
+  {:pre [(conn? conn)
+         (atom? (:commit-listeners (meta conn)))]}
+  (swap! (:commit-listeners (meta conn)) dissoc key))
 
 ;; Datomic compatibility layer
 

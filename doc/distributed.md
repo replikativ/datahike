@@ -31,7 +31,7 @@ The DIS model provides fundamental advantages for distributed systems:
 - **Efficient sharding**: Create one database per logical unit (e.g., per customer, per project)—readers can join across databases locally
 - **Offline-first capable**: Readers can cache indices locally and sync differentially when online
 
-This architecture enables collaborative systems where multiple processes share access to evolving datasets without centralized coordination. The same design principles that enable DIS (immutability, structural sharing) also support more advanced distribution patterns including CRDT-based merge strategies (see [replikativ](https://github.com/replikativ/replikativ)) and peer-to-peer synchronization (demonstrated with [dat-sync](https://github.com/replikativ/dat-sync)).
+This architecture enables collaborative systems where multiple processes share access to evolving datasets without centralized coordination. The same design principles that enable DIS (immutability, structural sharing) also support more advanced distribution patterns including CRDT-based merge strategies (see [replikativ](https://github.com/replikativ/replikativ)) and peer-to-peer synchronization (demonstrated with [konserve-sync](https://github.com/replikativ/konserve-sync)).
 
 These capabilities are valuable even in centralized production environments: differential sync reduces bandwidth, immutable snapshots simplify caching and recovery, and the architecture naturally handles network partitions.
 
@@ -39,7 +39,7 @@ These capabilities are valuable even in centralized production environments: dif
 
 Datahike uses a **single-writer, multiple-reader** model—the same architectural choice as Datomic, Datalevin, and XTDB. While multiple readers can access indices concurrently via DIS, write operations are serialized through a single writer process to ensure strong consistency and linearizable transactions.
 
-Concretely: **all writers for a database run in one JVM.** A connection owns its branch head and serializes commits through it. Different branches may each have their own writer, but they belong in the same process — a database's writers coordinate in memory, not through the store — and writer-side maintenance such as [garbage collection](./gc.md#where-to-run-gc) runs there with them. Readers are unconstrained: any number, in any number of processes. To write from another process, give it a writer endpoint (below) rather than a second writer on the store.
+Concretely: a connection owns its branch head and serializes commits through it. With `:writer-ownership :exclusive` all of a database's writers live in one JVM and coordinate in memory. With `:writer-ownership :shared` (the default) several processes may commit to the same branch: each re-reads the head before a batch and, on a backend with conditional writes, publishes it with a fenced write so a concurrent commit is retried rather than lost — set `:require-fencing true` to refuse rather than silently write unfenced on a backend without them. `:exclusive` does not *make* a process the only writer; it is the process's assertion that it already is, and two exclusive writers on one branch overwrite each other. Writer-side maintenance such as [garbage collection](./gc.md#where-to-run-gc) still assumes it can see what is in flight — under shared ownership that requires the sweep floor described there. Readers are unconstrained: any number, in any number of processes. A writer endpoint (below) remains the way to funnel writes through one process.
 
 To provide distributed write access, you configure a writer endpoint (HTTP server or Kabel WebSocket). The writer:
 - Serializes all transactions for strong consistency guarantees
@@ -66,6 +66,10 @@ You can now use the normal `datahike.api` as usual and all operations changing a
 database, e.g. `create-database`, `delete-database` and `transact` are sent to
 the server while all other calls are executed locally.
 
+The server side is either the standalone `datahike.http.server`, or the same
+routes mounted inside your own application — see
+[Embedding the HTTP API](http-routes.md).
+
 ### AWS lambda
 
 An example setup to run Datahike distributed in AWS lambda without a server can
@@ -83,7 +87,8 @@ The Kabel writer provides **real-time reactive updates** via WebSockets, complem
 The stack consists of:
 
 - [kabel](https://github.com/replikativ/kabel) - WebSocket transport with middleware support
-- [distributed-scope](https://github.com/replikativ/distributed-scope) - Remote function invocation with Clojure semantics
+- [boring](https://github.com/replikativ/boring) - the CBOR codec on the wire
+- [kabel.remote](https://github.com/replikativ/kabel/blob/main/doc/remote-invocation.md) - Remote function invocation over the connection
 - [konserve-sync](https://github.com/replikativ/konserve-sync) - Differential store synchronization (only transmits changed data)
 
 This setup is particularly useful for browser clients where storage backends cannot be shared directly, and for applications requiring reactive UIs that update automatically when data changes on the server (see [JavaScript API](javascript-api.md)).
@@ -97,23 +102,16 @@ backend and broadcasts updates to connected clients via konserve-sync.
 (ns my-app.server
   (:require [datahike.api :as d]
             [datahike.kabel.handlers :as handlers]
-            [datahike.kabel.fressian-handlers :as fh]
+            [datahike.kabel.cbor-handlers :refer [datahike-cbor-middleware]]
             [kabel.peer :as peer]
             [kabel.http-kit :refer [create-http-kit-handler!]]
             [konserve-sync.core :as sync]
-            [is.simm.distributed-scope :refer [remote-middleware invoke-on-peer]]
+            [kabel.remote :as remote]
             [superv.async :refer [S go-try <?]]
             [clojure.core.async :refer [<!!]]))
 
 (def server-id #uuid "aaaaaaaa-0000-0000-0000-000000000001")
 (def server-url "ws://localhost:47296")
-
-;; Fressian middleware with Datahike type handlers for serialization
-(defn datahike-fressian-middleware [peer-config]
-  (kabel.middleware.fressian/fressian
-   (atom fh/read-handlers)
-   (atom fh/write-handlers)
-   peer-config))
 
 ;; Store config factory - maps client store UUID to server-side file store
 ;; Browsers use TieredStore (memory + IndexedDB), but the server uses file backend
@@ -126,18 +124,18 @@ backend and broadcasts updates to connected clients via konserve-sync.
 (defn start-server! []
   (let [;; Create kabel server peer with middleware stack:
         ;; - sync/server-middleware: handles konserve-sync replication
-        ;; - remote-middleware: handles distributed-scope RPC
-        ;; - datahike-fressian-middleware: serializes Datahike types
+        ;; - remote/middleware: carries remote function invocations
+        ;; - datahike-cbor-middleware: serializes Datahike types as CBOR
         server (peer/server-peer
                 S
                 (create-http-kit-handler! S server-url server-id)
                 server-id
-                (comp (sync/server-middleware) remote-middleware)
-                datahike-fressian-middleware)]
+                (comp (sync/server-middleware) remote/middleware)
+                datahike-cbor-middleware)]
 
     ;; Start server and enable remote function invocation
     (<!! (peer/start server))
-    (invoke-on-peer server)
+    (remote/serve server)
 
     ;; Register global Datahike handlers for create-database, delete-database, transact
     ;; The :store-config-fn translates client config to server-side store config
@@ -156,12 +154,20 @@ and konserve-sync replicates updates back to the client's store.
 fixed UUID when multiple clients need to share the same database, or generate a
 unique UUID with `(random-uuid)` for ephemeral/test databases.
 
+**Branches**: Kabel routes writes by the exact `[store-id branch]` pair and
+refuses a write when that branch is not registered on the server. Register a
+live server connection for every branch that clients may write with
+`register-store-for-remote-access!`. A single client peer currently has one
+active konserve-sync subscription per store ID, so release/unsubscribe its
+current connection before switching that peer to another branch. Use separate
+client peers when two branches must stay connected simultaneously.
+
 ```clojure
 (ns my-app.client
   (:require [cljs.core.async :refer [<! timeout alts!] :refer-macros [go]]
             [datahike.api :as d]
-            [datahike.kabel.fressian-handlers :refer [datahike-fressian-middleware]]
-            [is.simm.distributed-scope :as ds]
+            [datahike.kabel.cbor-handlers :refer [datahike-cbor-middleware]]
+            [kabel.remote :as remote]
             [kabel.peer :as peer]
             [konserve-sync.core :as sync]
             [superv.async :refer [S] :refer-macros [go-try <?]]))
@@ -174,23 +180,23 @@ unique UUID with `(random-uuid)` for ephemeral/test databases.
 
 (defn init-peer! []
   ;; Create client peer with middleware stack (innermost runs first):
-  ;; - ds/remote-middleware: handles distributed-scope RPC responses
+  ;; - remote/middleware: carries remote function invocations and their results
   ;; - sync/client-middleware: handles konserve-sync replication
   (let [peer-atom (peer/client-peer
                    S
                    client-id
-                   (comp ds/remote-middleware (sync/client-middleware))
-                   datahike-fressian-middleware)]
+                   (comp remote/middleware (sync/client-middleware))
+                   datahike-cbor-middleware)]
     ;; Start invocation loop for handling remote calls
-    (ds/invoke-on-peer peer-atom)
+    (remote/serve peer-atom)
     (reset! client-peer peer-atom)))
 
 (defn example []
   ;; go-try/<?  from superv.async propagate errors through async channels
   ;; Use go/<! if you prefer manual error handling
   (go-try S
-    ;; Connect to server via distributed-scope
-    (<? S (ds/connect-distributed-scope S @client-peer server-url))
+    ;; Connect and wait until remote invocations work
+    (<? S (remote/connect S @client-peer server-url))
 
     (let [store-id (random-uuid)
           db-name (str "db-" store-id)
@@ -207,7 +213,7 @@ unique UUID with `(random-uuid)` for ephemeral/test databases.
                   :schema-flexibility :write
                   :keep-history? false}]
 
-      ;; Create database on server (transmitted via distributed-scope RPC)
+      ;; Create database on server (a remote invocation)
       (<? S (d/create-database config))
 
       ;; Connect locally - syncs initial state from server via konserve-sync
@@ -274,6 +280,24 @@ The remote API has the same call signatures as `datahike.api` and is located in 
                       :token   "securerandompassword"}}
 ```
 
+When a gateway in front of the server wants its own credential, such as an
+identity token for a Cloud Run service behind IAM, add `:headers-fn`. It takes
+no arguments, returns a map of extra headers, and runs on every request, so a
+short-lived token is fetched fresh each time:
+
+```clojure
+:remote-peer {:backend    :datahike-server
+              :url        "https://datahike.example.com"
+              :token      "securerandompassword"
+              :headers-fn (fn [] {"X-Serverless-Authorization"
+                                  (str "Bearer " (fetch-identity-token))})}
+```
+
+The `:token` keeps the `authorization` header to itself; without a `:token`,
+`:headers-fn` may set `authorization`. A header the client sets itself, such as
+`content-type`, wins over `:headers-fn`. The function stays on the client and
+is never sent to the server.
+
 The API will return lightweight remote pointers that follow the same semantics
 as `datahike.api`, but do not support any of Datahike's local functionality,
 i.e. you can only use them with this API.
@@ -292,25 +316,315 @@ This pattern is common in production systems where internal services need high-p
 
 The HTTP server provides a **REST/RPC interface** for conventional integrations with any language or tool that speaks HTTP. Use this when you need request/response semantics rather than reactive updates (for reactive updates, see Kabel above).
 
-To build locally, clone the repository and run `bb http-server-uber` to create the jar. Run the server with:
+The batteries-included executable is attached to each GitHub release as
+`datahike-http-server-VERSION-standalone.jar`. It includes the portable
+Konserve backends (memory, file, tiered, S3, JDBC, DynamoDB, and Redis), the
+PostgreSQL driver, and the beta pg-datahike listener. Run it with:
 
 ```bash
-java -jar datahike-http-server-VERSION.jar path/to/config.edn
+java -jar datahike-http-server-VERSION-standalone.jar --config path/to/config.edn
 ```
+
+The thin `org.replikativ/datahike-http-server` artifact is also published to
+Clojars for JVM applications that want to embed the server or exclude/replace
+backends through ordinary dependency configuration. To build both artifacts
+locally, clone this repository and run `bb http-server-uber`; the results are
+written to `target-http-server/`. `bb http-server-smoke` runs the packaged
+executable against its public shell, authenticated catalog, backend inventory,
+and Prometheus endpoint. The executable uses a small Java launcher and loads
+its Clojure sources on the target JVM. This keeps it portable across ordinary
+OpenJDK and GraalVM builds instead of freezing build-JVM probes into AOT
+bytecode.
+
+The old positional `path/to/config.edn` form remains supported. Run with
+`--help` for all deployment overrides. Configuration precedence is explicit
+CLI flags, then `DATAHIKE_*` environment variables, then the EDN file. The
+supported environment variables are `DATAHIKE_PORT`, `DATAHIKE_HOST`,
+`DATAHIKE_TOKEN`, `DATAHIKE_DEV_MODE`, `DATAHIKE_LEVEL`,
+`DATAHIKE_LOG_FORMAT`, `DATAHIKE_SHUTDOWN_TIMEOUT_MS`, and
+`DATAHIKE_SYSTEM_DB_PATH`. Optional nREPL overrides are
+`DATAHIKE_NREPL_PORT`, `DATAHIKE_NREPL_BIND`, and `DATAHIKE_NREPL_SOCKET`.
+Log format is `text` by default and accepts `json`.
+`DATAHIKE_TOKEN_FILE` reads the token from a Docker or Kubernetes secret mount
+without putting it in the process environment. CLI uses the corresponding
+`--port`, `--host`, `--token`, `--dev-mode`, `--level`, `--log-format`,
+`--shutdown-timeout-ms`, `--system-db-path`, and `--token-file` options.
+The nREPL flags are `--nrepl-port`, `--nrepl-bind`, and `--nrepl-socket`.
 
 The edn configuration file looks like:
 
 ```clojure
 {:port     4444
+ :host     "127.0.0.1"
  :level    :debug
+ :log-format :json
+ :shutdown-timeout-ms 30000
  :dev-mode true
  :token    "securerandompassword"}
 ```
 
-Port sets the `port` to run the HTTP server under, `level` sets the log-level.
+Port sets the `port` to run the HTTP server under, `level` sets the log-level,
+and `log-format` selects human-readable `:text` or newline-delimited `:json`.
 `dev-mode` deactivates authentication during development and if `token` is
 provided then you need to send this token as the HTTP header "token" to
 authenticate.
+
+The standalone server refuses to bind a wildcard or non-loopback address
+without effective authentication. Configure a nonblank `:token` or a custom
+`:validator`, or use an explicit loopback host such as `:host "127.0.0.1"` for
+unauthenticated local development. `:dev-mode true` bypasses authentication and
+therefore never permits a public bind, even if a token is also present.
+
+### Browser replicas over Kabel
+
+The TypeScript view of this setup, server container to first query, is
+[browser-replicas.md](browser-replicas.md). This section is the reference for
+the server configuration and the Clojure side.
+
+The standalone server can expose an additional WebSocket listener for the
+optional `datahike/kabel` npm entry. The application or identity provider
+issues JWTs; Datahike validates them and does not manage user accounts.
+
+```clojure
+{:host "127.0.0.1"
+ :port 4444
+ :token "replace-with-an-http-token"
+ :kabel
+ {:host "127.0.0.1"
+  :port 47296
+  :peer-id #uuid "aaaaaaaa-0000-0000-0000-000000000001"
+  :jwt {:alg :HS256
+        :secret "replace-with-a-separate-jwt-secret"
+        :required-claims {:iss "my-app" :aud "datahike"}}
+  :store {:backend :file :path "/var/lib/datahike/browser-databases"}}}
+```
+
+The `:peer-id` is the value used by the browser's `writer.peer-id`; its stable
+default is the UUID shown above. `:store` is server-owned and supports `:memory`
+or `:file` in this first version. A client chooses a database UUID but cannot
+choose a server filesystem path or backend credentials. Each file database is
+stored below `:store :path` in a directory named for that UUID.
+
+Every remote call and store subscription requires a successfully validated JWT
+with a `sub` claim. Browser peers cannot publish Konserve nodes directly;
+transactions go through Datahike's Kabel writer and the resulting store changes
+replicate back. Authorization is the HTTP server's: with a `:system-db`, the
+same eacl relationships decide, and a remote call to `datahike.kabel/dispatch`
+is a `:transact` on its store, `create-database` a `:create`,
+`delete-database` a `:delete`, and a store subscription a `:read`. Without a
+permissions database every authenticated JWT may do everything, as over HTTP.
+
+#### Controlling who may do what
+
+Authentication says who the caller is; the server's `:authorize` policy says
+what they may do, for the Kabel listener and the HTTP routes alike (see
+[Authorization](http-routes.md#authorization-what-they-may-do)). Three ways
+to use it, from least to most application-specific:
+
+1. **Per-database roles, built in.** With a `:system-db` the server keeps a
+   permission graph: server `admin`s, and per database `owner`, `writer` and
+   `reader`. A transaction from a browser is a `:transact` on its database, a
+   replica subscription a `:read`. Grant through the HTTP API as an admin:
+
+   ```clojure
+   (client/request-cbor :post "permissions/relationships!" admin-peer
+                        [{:operation :touch
+                          :relationship {:subject  {:type :user :id "alice"}
+                                         :relation :writer
+                                         :resource {:type :database :id (str store-id)}}}])
+   ```
+
+   For a multi-tenant application the natural unit is one database per
+   tenant, or per user: databases are cheap, the graph keeps them apart, and
+   a subject cannot even list the databases it cannot read.
+
+2. **Your own policy.** `:authorize` in the server config sees the full
+   call, transaction data included, so it can refuse a write by its content.
+   With a `:system-db` it is composed over the built-in graph: it receives
+   `:default`, a thunk of the graph's decision, to fall back on.
+
+   ```clojure
+   {:authorize (fn [{:keys [op principal db payload fn-name default]}]
+                 (case op
+                   :transact (and (default) (tenant-may-write? principal db (tx-data payload)))
+                   :invoke   (app-function-allowed? principal fn-name)
+                   (default)))}
+   ```
+
+3. **Your own remote functions.** The pattern Simmis uses: browsers do not
+   transact directly; they call domain operations the server registered with
+   `kabel.remote/register!`, and those run the transaction after checking the
+   caller (`:kabel/principal` in the argument map). The listener asks the
+   policy about such a function as `{:op :invoke :fn-name … :db nil}`: the
+   built-in permissions allow that to server admins only, a custom policy
+   decides per function, and Datahike's own `dispatch` stays gated as a
+   `:transact`, so a client that bypasses the domain API still cannot write
+   what the graph does not grant.
+
+What is not there yet is a declarative row- or attribute-level rule language
+in the style of InstantDB's permissions; the seam for it is the `:authorize`
+function above.
+
+RS256 can use `:public-key`; deployments with multiple issuers can supply the
+same trusted `:issuers` registry accepted by Kabel authentication. Terminate TLS
+in front of the listener and use `wss://` outside a loopback development setup.
+
+The client reconnects with backoff through `kabel.peer/maintain` and
+authenticates again with a freshly read token; a store subscription made by
+`connect` is not remade after a reconnection, so reconnect the database when
+the peer reports `:connected`.
+Restoring a connection across a page reload and coordinating one replica among
+multiple tabs or Web Workers are not yet part of the supported lifecycle.
+
+### Kabel transport metrics
+
+Kabel can publish bounded transport metrics into the same
+`replikativ.metrics` registry used by Datahike. Put logical-message metrics
+inside Datahike's CBOR codec and wire-byte metrics outside it:
+
+```clojure
+(:require [kabel.metrics :as kabel-metrics])
+
+(peer/server-peer
+ S handler server-id
+ (comp application-middleware kabel-metrics/messages)
+ (comp datahike-cbor-middleware kabel-metrics/wire))
+```
+
+The counters cover message direction and type, application bytes, connection
+lifecycle, and pub/sub subscription lifecycle. Labels deliberately omit peer
+ids, URLs, and topics. When the peer shares a process with Datahike's HTTP
+routes, the counters appear automatically at `GET /prometheus`; another host
+can read the registry snapshot or choose its own exposition format.
+
+### Developer nREPL
+
+nREPL is bundled but disabled by default. It evaluates arbitrary code in the
+server JVM and does not inherit HTTP authentication. Enable either a TCP
+loopback endpoint:
+
+```clojure
+{:nrepl {:port 7888 :bind "127.0.0.1"}}
+```
+
+or, on JDK 17 and newer, an absolute Unix-domain socket:
+
+```clojure
+{:nrepl {:socket "/run/datahike-nrepl/nrepl.sock"}}
+```
+
+TCP binds are always restricted to addresses that resolve only to loopback;
+configuring an HTTP token does not relax this guard. The Unix socket's parent
+directory and filesystem permissions are deployment-owned. `:port` and
+`:socket` are mutually exclusive. A requested nREPL that cannot start aborts
+server startup, and its endpoint is stopped and its socket removed during the
+normal server shutdown lifecycle.
+
+For remote development, forward rather than expose nREPL. OpenSSH can map a
+local TCP port directly to the server's Unix socket:
+
+```bash
+ssh -N -L 7888:/run/datahike-nrepl/nrepl.sock datahike-host
+```
+
+The authenticated `GET /admin/status` response reports whether nREPL is
+enabled and its resolved transport endpoint. Inside an nREPL session,
+`datahike.http.repl/config`, `catalog`, `runtime`, and `loaded-connections`
+provide read-only conveniences for inspecting the owning server instance.
+
+### Docker and Podman
+
+Each GitHub release publishes the same standalone JAR as a non-root,
+multi-platform image for `linux/amd64` and `linux/arm64`:
+
+```bash
+docker pull ghcr.io/replikativ/datahike-server:latest
+docker volume create datahike-data
+docker run --name datahike --detach \
+  --publish 4444:4444 \
+  --stop-timeout 40 \
+  --mount type=volume,source=datahike-data,target=/var/lib/datahike \
+  --env DATAHIKE_TOKEN='replace-with-a-long-random-token' \
+  ghcr.io/replikativ/datahike-server:latest
+```
+
+Podman accepts the same image and equivalent arguments. For reproducible
+deployments, replace `latest` with the full Datahike version tag, for example
+`0.8.1856`. Stable minor tags such as `0.8` are also published. The container
+listens on port 4444, stores its system catalog under `/var/lib/datahike`, and
+runs as UID/GID `10001:10001`. A bind-mounted data directory must be writable
+by that identity. Database file paths should also live below a persistent
+mount; persisting the catalog does not implicitly persist arbitrary database
+paths from client configuration.
+
+The public container bind still requires effective authentication, so startup
+fails unless a token, token file, or custom configuration provides it. Mount a
+complete EDN file and append `--config /path/config.edn` to the image command
+when environment shorthands are insufficient. `JAVA_TOOL_OPTIONS` remains
+available for JVM sizing. The inline token above is concise for a first local
+run but remains visible in container metadata; production deployments should
+mount a secret readable by UID 10001 and set `DATAHIKE_TOKEN_FILE` to its
+in-container path.
+
+To expose the beta PostgreSQL listener, mount a complete server configuration
+and a PKCS#12 server keystore, then publish port 5432 as well:
+
+```clojure
+{:host "0.0.0.0"
+ :port 4444
+ :token "replace-with-a-long-random-token"
+ :system-db {:store {:backend :file :path "/var/lib/datahike/system"}}
+ :pg-listener
+ {:host "0.0.0.0"
+  :port 5432
+  :users {"app" "replace-with-a-separate-postgresql-password"}
+  :tls {:keystore "/run/secrets/datahike-pg.p12"
+        :keystore-password "replace-with-the-keystore-password"}}}
+```
+
+```bash
+docker run --name datahike --detach \
+  --publish 4444:4444 --publish 5432:5432 \
+  --mount type=volume,source=datahike-data,target=/var/lib/datahike \
+  --mount type=bind,source="$PWD/server.edn",target=/run/secrets/server.edn,readonly \
+  --mount type=bind,source="$PWD/datahike-pg.p12",target=/run/secrets/datahike-pg.p12,readonly \
+  ghcr.io/replikativ/datahike-server:latest \
+  --config /run/secrets/server.edn
+```
+
+Keep the configuration readable only by the deployment identity because its
+`:users` map and keystore password are secrets. PostgreSQL authentication is
+separate from the HTTP token and currently grants node-wide access to all
+catalog databases exposed by the listener. Clients should use
+`sslmode=verify-full` with the issuing CA certificate.
+
+The image has a built-in health check against `/health/live`. Its Java process is
+PID 1 and receives SIGTERM directly. Docker's default ten-second stop timeout
+is shorter than Datahike's 30-second graceful drain, hence the explicit
+`--stop-timeout 40` above; use `stop_grace_period: 40s` in Compose or an
+equivalent Kubernetes termination grace period.
+
+TCP nREPL deliberately binds only inside the container's loopback namespace,
+so publishing that TCP port does not expose it. For remote development, enable
+the Unix socket, mount `/run/datahike-nrepl` into a host directory owned by
+UID/GID 10001, and forward that socket over SSH.
+
+To build and smoke-test the image locally after cloning the repository, run:
+
+```bash
+bb http-server-container-smoke
+```
+
+Docker is used when available, with Podman as a fallback. Set
+`DATAHIKE_CONTAINER_ENGINE=podman` (or `docker`) to choose explicitly.
+
+On SIGTERM or normal JVM shutdown, the standalone launcher first stops
+accepting requests, waits up to `:shutdown-timeout-ms` (30 seconds by default)
+for active requests and transactions, and then releases its database
+connections, permissions database, and metrics lease. Set the timeout to zero
+only when an immediate stop is preferable to draining work. Container stop
+grace periods must be longer than this value so the JVM is not killed while it
+is still draining.
 
 The server exports a swagger interface on the port and can serialize requests in
 `transit-json`, `edn` and `JSON` with

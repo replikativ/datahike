@@ -12,12 +12,11 @@
    (stop-test-server!)   ; Stop server"
   (:require [datahike.api :as d]
             [datahike.kabel.handlers :as handlers]
-            [datahike.kabel.fressian-handlers :as fh]
+            [datahike.kabel.cbor-handlers :as ch]
             [kabel.peer :as peer]
             [kabel.http-kit :refer [create-http-kit-handler!]]
-            [kabel.middleware.fressian :refer [fressian]]
             [konserve-sync.core :as sync]
-            [is.simm.distributed-scope :refer [remote-middleware]]
+            [kabel.remote :as remote]
             [superv.async :refer [S go-try <?]]
             [clojure.java.io :as io]
             [clojure.core.async :refer [<!!]]
@@ -57,20 +56,18 @@
       (doseq [file (reverse (file-seq dir))]
         (.delete file)))))
 
-(defn datahike-fressian-middleware
-  "Fressian middleware with Datahike type handlers."
-  [peer-config]
-  (fressian (atom fh/read-handlers)
-            (atom fh/write-handlers)
-            peer-config))
+(def datahike-serialization-middleware
+  "CBOR middleware with Datahike type handlers -- frame 14."
+  ch/datahike-cbor-middleware)
 
 (defn server-store-config-fn
   "Create server-side store config for a given store-id.
    Uses file backend since client's TieredStore won't work on JVM.
-   IMPORTANT: Must use client's :id for sync/fressian matching to work."
+   IMPORTANT: Must use client's :id -- it is the key the index-
+   reconstruction registry resolves a synced root's storage by."
   [_scope-id client-config]
   (let [base-path (:temp-dir @server-state)
-        ;; Use client's store :id - this is required for fressian handlers
+        ;; Use client's store :id - the index-reconstruction registry keys on it
         ;; and konserve-sync to match the correct store
         store-id (-> client-config :store :id)]
     {:backend :file
@@ -95,24 +92,24 @@
   (log/info "Starting browser test server on port" test-server-port)
 
   (let [temp-dir (create-temp-dir "datahike-browser-test")
-        ;; Create server peer with distributed-scope and konserve-sync middleware
+        ;; Create server peer with kabel.remote and konserve-sync middleware
         server (peer/server-peer
                 S
                 (create-http-kit-handler! S test-server-url test-server-id)
                 test-server-id
                  ;; Middleware composition (innermost runs first):
-                 ;; 1. remote-middleware - distributed-scope for remote function invocation
+                 ;; 1. remote-middleware - kabel.remote for remote function invocation
                  ;; 2. sync/server-middleware - konserve-sync for store replication
                 (comp (sync/server-middleware)
-                      remote-middleware)
-                datahike-fressian-middleware)]
+                      remote/middleware)
+                datahike-serialization-middleware)]
 
     ;; Start the server
     (<!! (go-try S (<? S (peer/start server))))
 
-    ;; Set up distributed-scope to process remote invocations
+    ;; Set up kabel.remote to process remote invocations
     ;; This enables the server to receive and execute remote function calls
-    (is.simm.distributed-scope/invoke-on-peer server)
+    (remote/serve server)
 
     ;; Register global handlers for remote Datahike operations
     ;; This enables clients to use d/create-database, d/delete-database, and d/transact

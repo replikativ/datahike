@@ -11,7 +11,11 @@
                      [clojure.set]
                      [datahike.api :as d]
                      [datahike.gc :as gc]
-                     [datahike.gc-guard :as guard]
+                     [datahike.migrate.fs :as fs]
+                     ;; Observe the canonical store-level registry directly.
+                     ;; Datahike commits go through its compatibility facade;
+                     ;; out-of-band/index writes use this Konserve namespace.
+                     [konserve.gc-guard :as guard]
                      [datahike.versioning :as v]
                      [datahike.writing :as dw]
                      [datahike.test.async :refer [deftest-async]]
@@ -21,14 +25,14 @@
      :cljs (:require [cljs.test :refer [is testing] :include-macros true]
                      [datahike.api :as d]
                      [datahike.gc :as gc]
-                     [datahike.gc-guard :as guard]
+                     [datahike.migrate.fs :as fs]
+                     [konserve.gc-guard :as guard]
                      [datahike.test.async :refer-macros [deftest-async]]
                      ;; register the :file backend on Node (the smoke test needs a
                      ;; FLUSHING store — GC's mark walk requires stored index nodes,
                      ;; so :memory, which keeps the tree inline, does not apply).
                      [konserve.node-filestore]
                      [konserve.core :as k]
-                     [cljs.nodejs :as nodejs]
                      [clojure.core.async :as a :refer [<!] :refer-macros [go]])))
 
 (def ^:private schema
@@ -37,10 +41,7 @@
 
 (defn- now-date [] (#?(:clj java.util.Date. :cljs js/Date.)))
 
-(defn- tmp-path [id]
-  #?(:clj  (str (System/getProperty "java.io.tmpdir") "/dh-bgc-portable-" id)
-     :cljs (let [os (nodejs/require "os") p (nodejs/require "path")]
-             (.join p (.tmpdir os) (str "dh-bgc-portable-" id)))))
+(defn- tmp-path [id] (fs/temp-store-path! (str "dh-bgc-portable-" id "-")))
 
 ;; ---------------------------------------------------------------------------
 ;; Portable smoke test — JVM + Node cljs (file backend, since GC needs a
@@ -51,6 +52,7 @@
 (deftest-async background-gc-invokable-cross-platform
   (let [id   #?(:clj (java.util.UUID/randomUUID) :cljs (random-uuid))
         cfg  {:store {:backend :file :path (tmp-path id) :id id}
+              :writer {:backend :self :writer-ownership :exclusive}
               :schema-flexibility :write :keep-history? false}
         ;; create + connect (sync on JVM, async on cljs)
         _    #?(:clj  (do (when (d/database-exists? cfg) (d/delete-database cfg))
@@ -106,6 +108,7 @@
   ;; relies on (a blob written before the transaction that names it).
   (let [id   #?(:clj (java.util.UUID/randomUUID) :cljs (random-uuid))
         cfg  {:store {:backend :file :path (tmp-path id) :id id}
+              :writer {:backend :self :writer-ownership :exclusive}
               :schema-flexibility :write :keep-history? false
               ;; :commit-graph? false is LOAD-BEARING — with the graph on, every
               ;; commit record stays reachable and the sweep collects nothing, so
@@ -157,6 +160,7 @@
   ;; missing one on a fast store.
   (let [id   #?(:clj (java.util.UUID/randomUUID) :cljs (random-uuid))
         cfg  {:store {:backend :file :path (tmp-path id) :id id}
+              :writer {:backend :self :writer-ownership :exclusive}
               :schema-flexibility :write :keep-history? false}
         _    #?(:clj  (do (when (d/database-exists? cfg) (d/delete-database cfg))
                           (d/create-database cfg))
@@ -194,11 +198,38 @@
    (do
      (defn- files [store] (count (k/keys store {:sync? true})))
 
+     (defn- stress-store
+       "A file store no other test run can be touching.
+
+        These stress tests used FIXED paths — `/tmp/dh-bgc-pipe`, `/tmp/dh-bgc-branch`
+        and three more — and each one begins by DELETING the database at its path.
+        So two suite runs on one machine destroyed each other's stores mid-test,
+        and the failures that produced looked like GC bugs rather than like a
+        collision: a sweep that appeared to eat live data, a cold reopen that
+        found nothing. Diagnosed twice before the cause was believed, which is
+        the real cost of a fixed path in a test that deletes.
+
+        `dh-bgc-branch` was worse than shared-across-runs: two tests in THIS file
+        used the same path with different ids, so the second wiped the first's
+        directory even in a single sequential run — harmless only because nothing
+        outlived its own deftest.
+
+        The portable smoke test above already had this right (`tmp-path` takes a
+        fresh uuid); this is the same treatment for the JVM-only ones. The id is
+        randomised with the path rather than left fixed, so a store is identified
+        the same way it is located — `datahike.gc-guard` keys in-flight state by
+        store id, and two databases sharing an id is exactly the confusion these
+        tests exist to detect."
+       [tag]
+       (let [id (java.util.UUID/randomUUID)]
+         {:backend :file
+          :path (fs/temp-store-path! (str "dh-bgc-" tag "-"))
+          :id id}))
+
      (deftest background-gc-under-pipelined-writes
        (testing "concurrent collection cycles + pipelined writer: exact data, contained store"
-         (let [cfg {:store {:backend :file
-                            :path (str (System/getProperty "java.io.tmpdir") "/dh-bgc-pipe")
-                            :id #uuid "b6c00000-0000-0000-0000-000000000001"}
+         (let [cfg {:store (stress-store "pipe")
+                    :writer {:backend :self :writer-ownership :exclusive}
                     :schema-flexibility :write :keep-history? false}]
            (d/delete-database cfg)
            (d/create-database cfg)
@@ -241,9 +272,8 @@
 
      (deftest background-gc-with-live-branches
        (testing "collection with two diverging branches under writes keeps both exact"
-         (let [cfg {:store {:backend :file
-                            :path (str (System/getProperty "java.io.tmpdir") "/dh-bgc-branch")
-                            :id #uuid "b6c00000-0000-0000-0000-000000000002"}
+         (let [cfg {:store (stress-store "branch")
+                    :writer {:backend :self :writer-ownership :exclusive}
                     :schema-flexibility :write :keep-history? true}]
            (d/delete-database cfg)
            (d/create-database cfg)
@@ -296,9 +326,8 @@
      ;; sweep deletes nothing at all and the test is vacuous.
      (deftest sweep-spares-in-flight-commit
        (testing "a collection cycle racing a mid-flush commit leaves the store intact"
-         (let [cfg   {:store {:backend :file
-                              :path (str (System/getProperty "java.io.tmpdir") "/dh-bgc-inflight")
-                              :id #uuid "b6c00000-0000-0000-0000-000000000003"}
+         (let [cfg   {:store (stress-store "inflight")
+                      :writer {:backend :self :writer-ownership :exclusive}
                       :schema-flexibility :write :keep-history? false
                       :commit-graph? false}
                kset  (fn [store] (set (map :key (k/keys store {:sync? true}))))]
@@ -353,9 +382,8 @@
      ;; commit added. A missing NODE is loud; a missing SCHEMA is not.
      (deftest sweep-spares-in-flight-schema
        (testing "a schema added by a mid-flush commit survives a racing collection"
-         (let [cfg {:store {:backend :file
-                            :path (str (System/getProperty "java.io.tmpdir") "/dh-bgc-schema")
-                            :id #uuid "b6c00000-0000-0000-0000-000000000004"}
+         (let [cfg {:store (stress-store "schema")
+                    :writer {:backend :self :writer-ownership :exclusive}
                     :schema-flexibility :write :keep-history? false
                     :commit-graph? false}]
            (d/delete-database cfg)
@@ -383,16 +411,18 @@
                        "precondition: the cycle swept garbage (not a vacuous pass)")
                    (deliver release-head true)
                    @tx))
-               ;; NOTHING may be transacted here. gc-storage! calls
-               ;; sc/clear-write-cache, so the NEXT commit would rewrite
-               ;; schema-meta and silently repair the damage — healing the very
-               ;; thing this test exists to catch.
+               ;; NOTHING may be transacted here. gc-storage! withdraws this
+               ;; store's schema-meta durability proof, so the NEXT commit would
+               ;; rewrite schema-meta and silently repair the damage — healing
+               ;; the very thing this test exists to catch. (That self-repair is
+               ;; deliberate; it just has to stay out of this test.)
                (d/release conn))
-             ;; cold reopen: the STORED schema must still know :tag. If the raced
-             ;; sweep took schema-meta, stored->db falls back without erroring and
-             ;; the attribute is simply gone — so assert on the schema, and then
-             ;; prove it by transacting against it (:schema-flexibility :write
-             ;; rejects an unknown attribute).
+             ;; cold reopen: the STORED schema must still know :tag. A raced
+             ;; sweep that took schema-meta now raises :schema-meta-missing here
+             ;; rather than opening a schema-less db, but the guard this test
+             ;; covers is the same one: the sweep must not take it at all. Assert
+             ;; on the schema, then prove it by transacting against it
+             ;; (:schema-flexibility :write rejects an unknown attribute).
              (let [c (d/connect cfg)]
                (is (contains? (:schema @c) :tag)
                    "the attribute the raced commit added survived the collection")
@@ -411,9 +441,8 @@
      ;; serialization would cover it. The guard is in the store, so it does.
      (deftest sweep-spares-in-flight-branch
        (testing "a branch being created survives a racing collection"
-         (let [cfg {:store {:backend :file
-                            :path (str (System/getProperty "java.io.tmpdir") "/dh-bgc-branch")
-                            :id #uuid "b6c00000-0000-0000-0000-000000000005"}
+         (let [cfg {:store (stress-store "branch")
+                    :writer {:backend :self :writer-ownership :exclusive}
                     :schema-flexibility :write :keep-history? false}]
            (d/delete-database cfg)
            (d/create-database cfg)
@@ -422,13 +451,13 @@
              (doseq [b (partition-all 500 (range 2000))]
                (d/transact conn (mapv (fn [i] {:id (long i) :score (long 0)}) b)))
              (let [head-written (promise) release-branches (promise)
-                   orig         k/update]
+                   orig         k/assoc]
                ;; gate between the new branch's head record and the `:branches` publish
-               (with-redefs [k/update (fn [store key & more]
-                                        (when (= key :branches)
-                                          (deliver head-written true)
-                                          @release-branches)
-                                        (apply orig store key more))]
+               (with-redefs [k/assoc (fn [store key value & more]
+                                       (when (= key :branches)
+                                         (deliver head-written true)
+                                         @release-branches)
+                                       (apply orig store key value more))]
                  (let [br (future (d/branch! conn :db :experiment))]
                    @head-written
                    (<?? S (gc/gc-storage! @conn (java.util.Date.)))  ;; prune history => real sweeping

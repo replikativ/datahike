@@ -2,6 +2,7 @@
   (:require
    [superv.async :refer [throw-if-exception-]]
    [clojure.core.async.impl.protocols :as async-impl]
+   [clojure.string :as str]
    [hasch.core :refer [uuid]]
    [clojure.core.async :as async]
    #?(:clj [clojure.java.io :as io])
@@ -90,21 +91,74 @@
 
 ;; adapted from https://clojure.atlassian.net/browse/CLJ-2766
 #?(:clj
+   (defn- unwrap-execution
+     "The error the caller actually threw, not the CompletableFuture's wrapper.
+
+      `.completeExceptionally` + `.get` re-raises as `ExecutionException`, whose
+      message is the cause's `toString` and whose `ex-data` is NOTHING. Rethrowing
+      that hands every caller an error they can only string-match: `(ex-data e)`
+      is nil even when the original carried a perfectly good `:type`. Unwrap once
+      so a caller can dispatch on what was actually thrown."
+     [t]
+     (if (instance? java.util.concurrent.ExecutionException t)
+       (or (.getCause ^java.util.concurrent.ExecutionException t) t)
+       t)))
+
+#?(:clj
+   (defn- throw-if-throwable-
+     "Rethrow anything throwable, not just `Exception`.
+
+      `superv.async/throw-if-exception-` rethrows an `Exception` (rewrapped, so
+      `ex-data` survives) and returns everything else UNCHANGED — an `Error`
+      included. That was harmless while `.get` still handed us the
+      `ExecutionException` wrapper, because the wrapper IS an `Exception` and got
+      rethrown. Unwrapping it (see `unwrap-execution`) turned a thrown `Error`
+      into a RETURNED one: `d/transact` delivered an `AssertionError` to the
+      caller in the tx-report position, so a commit that never became durable was
+      reported as a success. An `Error` must not become a value."
+     [x]
+     (if (and (instance? Throwable x) (not (instance? Exception x)))
+       (throw x)
+       (throw-if-exception- x))))
+
+#?(:clj
+   (defn error->ex-info
+     "Wrap a JVM `Error` (any non-`Exception` Throwable) in an `ex-info` that
+      carries it as its cause; return anything else unchanged.
+
+      superv.async's `<?`/`<?-` rethrow `Exception`s only (#971). An `Error`
+      put on a channel therefore comes out of `<?-` as a VALUE, and a `go-try-`
+      block that rethrows it by hand does not catch it either — the go block
+      dies and its channel closes empty. Wrapped, it travels the channel as an
+      ordinary failure and `<?-` raises it with the `Error` as its cause."
+     [x]
+     (if (and (instance? Throwable x) (not (instance? Exception x)))
+       (ex-info (str "An Error was raised: " x)
+                {:error :async/error :class (.getName (class x))}
+                x)
+       x)))
+
+#?(:clj
    (defn throwable-promise
      "Returns a promise object that can be read with deref/@, and set, once only, with deliver. Calls to deref/@ prior to delivery will block, unless the variant of deref with timeout is used. All subsequent derefs will return the same delivered value without blocking. Exceptions delivered to the promise will throw on deref. 
    
-      Also supports core.async take! to optionally consume values without blocking the reader thread."
+      Also supports core.async take! to optionally consume values without blocking the reader thread.
+
+      A JVM `Error` delivered to it is rethrown as itself by `deref`, but put on
+      the CHANNEL side wrapped by `error->ex-info`: superv.async's `<?-` would
+      otherwise hand it to the taker as a value (#971)."
      []
      (let [cf (CompletableFuture.)
            p (async/promise-chan)]
        (reify
          clojure.lang.IDeref
-         (deref [_] (throw-if-exception- (try (.get cf) (catch Throwable t t))))
+         (deref [_] (throw-if-throwable- (try (.get cf) (catch Throwable t (unwrap-execution t)))))
          clojure.lang.IBlockingDeref
          (deref [_ timeout-ms timeout-val]
-           (if-let [v (try (.get cf timeout-ms java.util.concurrent.TimeUnit/MILLISECONDS) (catch Throwable t t))]
-             (throw-if-exception- v)
-             timeout-val))
+           (try
+             (.get cf timeout-ms java.util.concurrent.TimeUnit/MILLISECONDS)
+             (catch java.util.concurrent.TimeoutException _ timeout-val)
+             (catch Throwable t (throw-if-throwable- (unwrap-execution t)))))
          clojure.lang.IPending
          (isRealized [_] (.isDone cf))
          clojure.lang.IFn
@@ -112,7 +166,7 @@
            (if (instance? Throwable x)
              (.completeExceptionally cf x)
              (.complete cf x))
-           (if-not (nil? x) (async/put! p x) (async/close! p))
+           (if-not (nil? x) (async/put! p (error->ex-info x)) (async/close! p))
            this)
          async-impl/ReadPort
          (take! [_this handler] (async-impl/take! p handler))
@@ -121,8 +175,116 @@
            (if (instance? Throwable val)
              (.completeExceptionally cf val)
              (.complete cf val))
-           (async-impl/put! p val handler)))))
+           (async-impl/put! p (error->ex-info val) handler)))))
    :cljs (def throwable-promise async/promise-chan))
+
+(defn delivered!
+  "Guard a value taken from an async operation's channel. Returns `v`, or throws
+   if the channel closed without delivering one.
+
+   A `go-try-` block converts an escaping Exception into a channel VALUE, so
+   `(<?- ch)` rethrows it and the caller sees the failure. That covers the
+   ordinary case and is why the codebase reads as if it did. It does not cover
+   the two ways a channel closes empty:
+
+   * a **bare `go`** (or a `go-try-` whose throwable is not an Exception — a JVM
+     `Error`, or on ClojureScript anything thrown that is not a `js/Error`)
+     closes its channel instead of putting;
+   * `put!`/`>!` **refuse nil**, so an operation that legitimately produces nil
+     and forwards it to another channel throws inside the forwarding block and
+     closes that channel too.
+
+   In both cases `<?-` yields `nil` — not an error, a value. Every consumer then
+   does something plausible and wrong: `(reduce rf acc nil)` is `acc`, so a chunk
+   that failed to read becomes an EMPTY chunk and the import continues, reports
+   success, and is short by exactly that chunk. That is the shape this exists to
+   stop: the failure is not that an operation errored, it is that erroring became
+   indistinguishable from returning nothing.
+
+   `ctx` is merged into the ex-data so the site names itself — a bare
+   \"unexpected nil\" is nearly as unhelpful as the silence it replaces."
+  ([v ctx] (delivered! v ctx "an async operation delivered no result"))
+  ([v ctx msg]
+   (if (nil? v)
+     (throw (ex-info (str msg
+                          " — its channel closed without a value, which means it"
+                          " failed in a way that could not be reported.")
+                     (merge {:error :async/no-result} ctx)))
+     v)))
+
+(defn call-reporting-foreign-throws
+  "Call `f`, converting a throw that the async machinery cannot report into one
+   it can. Returns whatever `f` returns.
+
+   ClojureScript can throw ANY value — `(throw #js {…})`, `(throw \"oops\")` —
+   and `go-try-` expands to `(catch js/Error e e)` there, so such a value is not
+   caught. What happens next is worse than the silent nil this codebase spends
+   so much effort on: core.async's `run-state-machine-wrapped` catches
+   `js/Object`, closes the go block's channel, and **rethrows**, onto the
+   microtask queue where nothing is listening. Measured on Node — the whole
+   process exits, mid-import, with the bare object printed and no stack:
+
+       cljs.core.async.impl.ioc_helpers.js:99
+       throw ex;
+       { msg: 'a foreign object, not a js/Error' }
+
+   Wrapping it in an `ex-info` puts it back inside what `go-try-` and `<?-`
+   already handle correctly, with the original value preserved under
+   `:thrown`.
+
+   This can only cover a SYNCHRONOUS throw at the call site. A foreign value
+   thrown inside the callee's own go block escapes into core.async before any
+   caller can see it, and terminates the process just the same; guarding that
+   would mean widening `go-try-`'s ClojureScript catch to `:default`, which is
+   superv.async's decision, not ours. The synchronous case is the one that
+   matters most here anyway: it is where a CALLER-SUPPLIED function runs — the
+   `:read` of a record source — and a caller is exactly who might throw
+   something that is not an `Error`.
+
+   On the JVM this is a plain call: `Throwable`s that are not `Exception`s are
+   deliberately left to propagate, and there is no analogous class of
+   unreportable throw."
+  [f ctx]
+  #?(:clj (f)
+     :cljs (try (f)
+                (catch :default e
+                  (if (instance? js/Error e)
+                    (throw e)
+                    (throw (ex-info (str "A non-Error value was thrown"
+                                         (when-let [o (:op ctx)] (str " by " o))
+                                         ". ClojureScript permits this, but the async"
+                                         " machinery cannot report it — core.async would"
+                                         " close the channel and rethrow onto the microtask"
+                                         " queue, terminating the process. Throw an Error"
+                                         " (or ex-info) instead.")
+                                    (merge {:error :async/foreign-throw
+                                            :thrown e}
+                                           ctx))))))))
+
+(defn cause-chain
+  "`t` and every exception it wraps, outermost first."
+  [t]
+  (take-while some? (iterate ex-cause t)))
+
+(defn ex-error
+  "What an exception names about ITSELF — its `:error`, or failing that its
+   `:type` — found by looking THROUGH the wrappers. Returns nil when nothing in
+   the chain says.
+
+   `(:error (ex-data e))` on the exception you were handed is usually nil even
+   when the original said exactly what went wrong, because a failure crossing
+   the writer boundary is wrapped twice: `throwable-promise`'s deref calls
+   `.get` on a CompletableFuture, which raises `ExecutionException` (ex-data
+   nil), and `superv.async/throw-if-exception-` then wraps THAT, reading its
+   ex-data — so the original's keys are two levels down.
+
+   Measured consequence, before this existed: a `:transact/unique` conflict and
+   a dead writer (`:writer-shut-down`) reached the import's error handler
+   looking identical, and both were filed under the handler's fallback label,
+   `:import/corrupt-datom`. A store outage was reported as 74 corrupt datoms."
+  [t]
+  (some (fn [e] (let [d (ex-data e)] (or (:error d) (:type d))))
+        (cause-chain t)))
 
 #?(:clj
    (defn get-version
@@ -136,7 +298,20 @@
            (let [props (doto (Properties.) (.load stream))]
              (.getProperty props "version")))))))
 
-#?(:clj (def datahike-version (or (get-version 'org.replikativ/datahike) "DEVELOPMENT")))
+#?(:clj
+   (defn- build-resource
+     [resource-name]
+     (try
+       (some-> (io/resource resource-name) slurp str/trim not-empty)
+       (catch Exception _ nil))))
+
+#?(:clj (def datahike-version
+          (or (build-resource "DATAHIKE_VERSION")
+              (get-version 'org.replikativ/datahike)
+              "DEVELOPMENT")))
+
+#?(:clj (def datahike-git-sha
+          (or (build-resource "DATAHIKE_GIT_SHA") "DEVELOPMENT")))
 
 #?(:clj (def hitchhiker-tree-version
           (try (get-version 'io.replikativ/hitchhiker-tree)

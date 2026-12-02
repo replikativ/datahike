@@ -227,8 +227,10 @@
                                    :db/tupleType {:db/valueType :db.type/value
                                                   :db/cardinality :db.cardinality/one}
                                    :db/tupleTypes {:db/valueType :db.type/tuple
+                                                   :db/tupleType :db.type/keyword
                                                    :db/cardinality :db.cardinality/one}
                                    :db/tupleAttrs {:db/valueType :db.type/tuple
+                                                   :db/tupleType :db.type/keyword
                                                    :db/cardinality :db.cardinality/one}})
 (s/def :db/helpers #{:db.install/attribute :db})
 (s/def :db.part/types #{:db.part/tx :db.part/sys :db.part/user})
@@ -367,8 +369,21 @@
              (assoc m attr-def [old-value new-value]))
 
            :db/unique
-           (when (or (not (:db/unique attr-schema))
-                     (not= :db.cardinality/one (:db/cardinality attr-schema)))
+           ;; Adding :db/unique to an existing cardinality-one attribute is
+           ;; supported: the end-of-transaction backfill migration populates
+           ;; AVET for pre-existing datoms and verifies uniqueness (see
+           ;; assess-schema-transition :unique-backfill and
+           ;; transaction/backfill-enabled-indices). Only unique on a
+           ;; cardinality-many attribute stays invalid.
+           (when (not= :db.cardinality/one (:db/cardinality attr-schema))
+             (assoc m attr-def [old-value new-value]))
+
+           :db/index
+           ;; Both directions are handled by the end-of-transaction AVET
+           ;; migration. Enabling backfills existing values; disabling first
+           ;; removes the attribute's complete current AVET slice, so later
+           ;; retractions cannot strand stale entries.
+           (when-not (or (true? new-value) (false? new-value))
              (assoc m attr-def [old-value new-value]))
 
            ;; Always allow these attributes to be updated.
@@ -430,9 +445,13 @@
             :data-checks #{...}}         ;; checks the caller runs against data:
      :attr-used?       — reject when the attribute has current or history
                          datoms (valueType change, tuple-def change, entry
-                         removal, :db/index enablement)
+                         removal)
      :single-valued?   — reject when some entity has >1 current value
-                         (cardinality many→one)"
+                         (cardinality many→one)
+     :index-backfill   — :db/index enabled on an existing attribute; the
+                         caller must populate AVET for pre-existing datoms
+     :unique-backfill  — :db/unique added; the caller must verify existing
+                         values are distinct, then populate AVET"
   [old-entry new-entry write-flexibility?]
   (let [old (or old-entry {})
         new (or new-entry {})
@@ -444,6 +463,15 @@
         ;; under it. Transition rules and data checks apply only when the
         ;; entry existed before the transaction.
         transition? (some? old-entry)
+        ;; A secondary declaration names an optional derived generation, not a
+        ;; primary datom attribute. Removing the complete declaration is the
+        ;; supported DROP operation: the new Datahike root omits its generation
+        ;; address while historical roots retain theirs. Partial removal
+        ;; remains invalid below.
+        secondary-removal? (and transition?
+                                (nil? new-entry)
+                                (:db.secondary/type old)
+                                (:db.secondary/attrs old))
         invalid
         (cond-> {}
           ;; Completeness (:write): an attribute-defining entry must carry
@@ -478,7 +506,8 @@
           (assoc :db/unique [(:db/unique old) (:db/unique new)])
 
           ;; secondary-index status: monotonic transitions only
-          (and (changed? :db.secondary/status)
+          (and (not secondary-removal?)
+               (changed? :db.secondary/status)
                (contains? old :db.secondary/status)
                (not (contains? (get {:building #{:ready :disabled}
                                      :ready    #{:disabled}}
@@ -489,7 +518,7 @@
 
           ;; any other db-namespaced key change is rejected (mirrors
           ;; find-invalid-schema-updates' strict default)
-          transition?
+          (and transition? (not secondary-removal?))
           (merge (into {}
                        (keep (fn [k]
                                (when (and (keyword? k)
@@ -503,7 +532,7 @@
         data-checks
         (cond-> #{}
           ;; entry removed while the attribute may still have datoms
-          (and transition? (nil? new-entry))
+          (and transition? (nil? new-entry) (not secondary-removal?))
           (conj :attr-used?)
 
           ;; valueType CHANGE poisons existing (incl. history) datoms with
@@ -519,9 +548,11 @@
           (conj :attr-used?)
 
           ;; enabling :db/index retroactively — AVET was not populated for
-          ;; existing datoms, so the index path would return incomplete results
+          ;; existing datoms; request the end-of-transaction backfill
+          ;; migration (transaction/backfill-enabled-indices) instead of
+          ;; requiring an unused attribute.
           (and transition? (some? new-entry) (changed? :db/index) (:db/index new))
-          (conj :attr-used?)
+          (conj :index-backfill)
 
           ;; many→one with entities holding multiple values leaves state that
           ;; q/pull/entity disagree on (entity crashes). Data-checked (not
@@ -533,15 +564,15 @@
                (= (:db/cardinality new) :db.cardinality/one))
           (conj :single-valued?)
 
-          ;; unique added retroactively is UNENFORCEABLE against existing
-          ;; data: validate-datom checks uniqueness via AVET, and datoms
-          ;; inserted before the attribute was unique/indexed are not in
-          ;; AVET — duplicates of old values would be silently accepted.
-          ;; Like :db/index enablement, requires an unused attribute (until
-          ;; an index-backfill migration exists).
+          ;; unique added retroactively: validate-datom checks uniqueness via
+          ;; AVET, and datoms inserted before the attribute was unique/indexed
+          ;; are not in AVET. The end-of-transaction backfill migration closes
+          ;; that hole — it verifies existing values are distinct (raising on
+          ;; duplicates) and then populates AVET, after which uniqueness is
+          ;; enforceable exactly as for a declared-unique attribute.
           (and transition? (some? new-entry)
                (:db/unique new) (not (:db/unique old)))
-          (conj :attr-used?))]
+          (conj :unique-backfill))]
     {:invalid invalid
      :data-checks data-checks}))
 

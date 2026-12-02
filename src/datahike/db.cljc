@@ -10,7 +10,9 @@
    [datahike.db.interface :as dbi]
    [datahike.db.search :as dbs]
    [datahike.db.utils :as dbu]
+   [datahike.dependency-tracking :as tracking]
    [datahike.index :as di]
+   [datahike.index.interface :as dii]
    [datahike.index.secondary :as sec]
    [datahike.schema :as ds]
    [datahike.store :as store]
@@ -21,13 +23,13 @@
   #?(:cljs (:require-macros [datahike.db :refer [defrecord-updatable]]
                             [datahike.datom :refer [combine-cmp datom]]
                             [datahike.tools :refer [meta-data]]))
-  #?(:clj (:import [clojure.lang AMapEntry ITransientCollection IEditableCollection IPersistentCollection Seqable
+  #?(:clj (:import [clojure.lang AMapEntry IPersistentCollection Seqable
                     IHashEq Associative IKeywordLookup ILookup]
                    [datahike.datom Datom]
                    [java.io Writer]
                    [java.util Date])))
 
-(declare equiv-db empty-db)
+(declare equiv-db empty-db db-view-hash)
 #?(:cljs (declare pr-db pr-hist-db))
 
 ;; ----------------------------------------------------------------------------
@@ -151,24 +153,101 @@
   [time-point]
   (complement (as-of-pred time-point)))
 
+(defn- live-now?
+  "Is this history entry actually the LIVE datom, merged in from the current
+   tree rather than read out of a temporal one?
+
+   `distinct-datoms` unions the current datoms of card-many and `:db/noHistory`
+   attributes into the history stream, and after that merge nothing distinguishes
+   a superseded assertion from a live one — they are both `[e a v tx true]`. The
+   current tree answers it: if it holds this exact `[e a v]` at this exact `tx`,
+   this entry IS the live datom.
+
+   `=` on Datoms compares `[e a v]` only, so the tx has to be compared
+   explicitly."
+  [db ^Datom d]
+  (when-let [^Datom c (first (dbi/search db [(.-e d) (.-a d) (.-v d)]))]
+    (= (datom-tx c) (datom-tx d))))
+
 (defn assemble-datoms-xform [db]
   (mapcat
    (fn [[[_ a] datoms]]
      (if (dbu/multival? db a)
-       (->> datoms
-            (sort-by datom-tx)
-            (reduce (fn [current-datoms ^Datom datom]
-                      (if (datom-added datom)
-                        (assoc current-datoms (.-v datom) datom)
-                        (dissoc current-datoms (.-v datom))))
-                    {})
-            vals)
+       ;; Sorted so that within one transaction ASSERTIONS are folded before
+       ;; RETRACTIONS, which makes the retraction win on a tie. A temporal
+       ;; assertion and retraction sharing a tx can only mean the datom was
+       ;; created and removed inside that transaction, so absent is right.
+       ;;
+       ;; That alone would be wrong for the other order — retract-then-assert,
+       ;; where the re-assertion is live and must survive. It is not in the
+       ;; temporal tree at all; it arrives from the current tree via the merge,
+       ;; and `live-now?` is what tells the two apart. Only values the fold
+       ;; dropped are probed, so the lookup is paid on retracted values only.
+       ;; Sorted so that within one transaction ASSERTIONS fold before
+       ;; RETRACTIONS, which makes the retraction win on a tie. A temporal
+       ;; assertion and retraction sharing a tx can only mean the datom was
+       ;; created and removed inside that transaction, so absent is right.
+       ;;
+       ;; That alone would be wrong for the other order — retract-then-assert,
+       ;; where the re-assertion is live and must survive. It is not in the
+       ;; temporal tree at all; it arrives from the current tree via the merge,
+       ;; and only `live-now?` tells the two apart.
+       ;;
+       ;; The fold itself reports which values need that probe: a `dissoc` whose
+       ;; victim was asserted at the SAME tx is precisely the ambiguous case.
+       ;; Anything else the fold already resolves, so an ordinary retraction
+       ;; costs no lookup. Written with an explicit comparator and no grouping
+       ;; because both allocate per datom on a hot path — with `juxt` keys and a
+       ;; `group-by` this scan measured 30ms against a 19ms baseline.
+       (let [ordered (sort (fn [^Datom a ^Datom b]
+                             (let [c (compare (datom-tx a) (datom-tx b))]
+                               (if (zero? c)
+                                 (compare (if (datom-added a) 0 1)
+                                          (if (datom-added b) 0 1))
+                                 c)))
+                           datoms)
+             ;; a volatile rather than a tuple accumulator: the fold runs per
+             ;; datom and a `[cur amb]` pair allocated on every step, which cost
+             ;; more than the probe it was there to avoid
+             ambiguous (volatile! nil)
+             surviving (reduce (fn [cur ^Datom d]
+                                 (if (datom-added d)
+                                   (assoc cur (.-v d) d)
+                                   (let [^Datom prev (get cur (.-v d))]
+                                     (when (and prev (= (datom-tx prev) (datom-tx d)))
+                                       (vswap! ambiguous conj prev))
+                                     (dissoc cur (.-v d)))))
+                               {}
+                               ordered)
+             ambiguous @ambiguous
+             revived (when ambiguous
+                       (reduce (fn [m ^Datom d]
+                                 (if (live-now? db d) (assoc m (.-v d) d) m))
+                               {} ambiguous))]
+         (vals (if revived (merge surviving revived) surviving)))
+       ;; Cardinality-one, same rule but PER VALUE. The group is keyed by
+       ;; [e a], so a transaction that retracts one value and asserts another
+       ;; — `[[:db/retract e :aka "Tupen"] [:db/add e :aka "Devil"]]` — has both
+       ;; a retraction and an assertion at the latest tx, and only the retracted
+       ;; VALUE may be suppressed by it.
        (let [last-ea-tx (apply max (map datom-tx datoms))
-             current-ea-datom (first (filter #(and (datom-added %) (= last-ea-tx (datom-tx %)))
-                                             datoms))]
-         (if current-ea-datom
-           [current-ea-datom]
-           []))))))
+             at-last (filter #(= last-ea-tx (datom-tx %)) datoms)
+             retracted-at-last (set (map #(.-v ^Datom %) (remove datom-added at-last)))
+             added-at-last (filter datom-added at-last)
+             ;; an assertion whose own value was not retracted in the same tx
+             survivor (first (remove #(contains? retracted-at-last (.-v ^Datom %))
+                                     added-at-last))]
+         (if survivor
+           [survivor]
+           ;; No assertion survived the tx on its own, so every one of them was
+           ;; also retracted in it. Such a value is still live if the retraction
+           ;; came FIRST — retract-then-assert — and only the current indices can
+           ;; say. Deliberately inside this branch: as a `let` binding it ran on
+           ;; every cardinality-one group, one index probe per group, even though
+           ;; a survivor makes the answer irrelevant. That is the common case.
+           (if-let [live (first (filter #(live-now? db %) added-at-last))]
+             [live]
+             [])))))))
 
 (defn temporal-datom-filter [datoms pred db]
   (let [filtered-tx-ids (dbu/filter-txInstant datoms pred db)]
@@ -176,24 +255,59 @@
               (contains? filtered-tx-ids
                          (datom-tx d))))))
 
-(defn post-process-datoms [datoms db context]
-  (let [xform (dbi/context-xform context)
-        time-pred (dbi/context-time-pred context)]
-    (cond
+(defn post-process-datoms
+  "`added`, when given, keeps the datoms of an ASSEMBLED view (as-of, since)
+   whose flag equals it. It runs after assembly and before the context's own
+   transform, which may turn datoms into rows of the caller's choosing."
+  ([datoms db context] (post-process-datoms datoms db context nil))
+  ([datoms db context added]
+   (let [xform (dbi/context-xform context)
+         xform (if (some? added)
+                 (dbi/nil-comp (filter (fn [d] (= (boolean added) (boolean (datom-added d))))) xform)
+                 xform)
+         time-pred (dbi/context-time-pred context)]
+     (cond
 
-      time-pred
-      (let [time-xform (temporal-datom-filter datoms time-pred db)]
-        (if (dbi/context-historical? context)
-          (into [] (dbi/nil-comp time-xform xform) datoms)
-          (->> datoms
-               (transduce time-xform
-                          (group-by-step (fn [^Datom datom]
-                                           [(.-e datom) (.-a datom)])))
-               (into [] (dbi/nil-comp (assemble-datoms-xform db) xform)))))
+       time-pred
+       (let [time-xform (temporal-datom-filter datoms time-pred db)]
+         (if (dbi/context-historical? context)
+           (into [] (dbi/nil-comp time-xform xform) datoms)
+           (->> datoms
+                (transduce time-xform
+                           (group-by-step (fn [^Datom datom]
+                                            [(.-e datom) (.-a datom)])))
+                (into [] (dbi/nil-comp (assemble-datoms-xform db) xform)))))
 
-      xform (into [] xform datoms)
+       xform (into [] xform datoms)
 
-      :else datoms)))
+       :else datoms))))
+
+;; A DB deliberately does not implement IEditableCollection. `transient` must
+;; return an ITransientAssociative, and `into`/`merge` transient any editable
+;; collection — Clojure 1.13's `merge` goes through `into1`, so
+;; `(merge db {...})` raised a ClassCastException (#1157). The transaction
+;; path calls db-transient / db-persistent! by name instead.
+(defn new-snapshot
+  "Mark `db` as a finished database value of its own: one a transaction
+   produced (`with`, the writer, an import batch) or one read from storage.
+   Caches keyed on a snapshot (`datahike.query/db-cache-key`) need it because
+   nothing on the value identifies it: the additive `:hash` omits the tx and
+   collides (\"Aa\" and \"BB\" hash alike), and the commit id is derived from
+   that hash and is carried unchanged by a `with` result. Runtime only: record
+   metadata is never stored, is not part of equality, and is kept by `assoc`."
+  [db]
+  (vary-meta db assoc ::snapshot (random-uuid)))
+
+(defn without-snapshot
+  "`db` with no mark: a value a transaction is still changing."
+  [db]
+  (vary-meta db dissoc ::snapshot))
+
+(defn snapshot-id
+  "The mark `new-snapshot` gave `db`, or nil for a value that has none (a
+   transaction's value in progress, an empty db not yet transacted to)."
+  [db]
+  (::snapshot (meta db)))
 
 (defn db-transient [db]
   (-> db
@@ -210,7 +324,13 @@
                                              (sec/-with-db-context idx ctx)
                                              idx)]
                                    [k (if (satisfies? sec/ITransientSecondaryIndex idx)
-                                        (sec/-as-transient idx)
+                                        (if (and (sec/durable-secondary? idx)
+                                                 (= :pure
+                                                    sec/*durable-secondary-write-context*)
+                                                 (not (sec/pure-secondary-mutation? idx)))
+                                          idx
+                                          (sec/track-secondary-transient!
+                                           (sec/-as-transient idx)))
                                         idx)])))
                           indices)))))))
 
@@ -235,13 +355,30 @@
     true dbs/temporal-search
     false dbs/search-current-indices))
 
+(defn- added-after-assembly?
+  "An as-of or since view is ASSEMBLED from the temporal index: the datoms of
+   an entity's attribute are reduced to what the view holds. A pattern's
+   `added` slot has to be compared with that result. Filtering the raw datoms
+   first removed the retractions the assembly needs, so `[?e :a 9 _ true]`
+   answered with a value the view no longer contains."
+  [pattern context]
+  (and (boolean? (nth pattern 4 nil))
+       (some? (dbi/context-time-pred context))
+       (not (dbi/context-historical? context))))
+
 (defn contextual-search [db pattern context]
-  (-> ((contextual-search-fn context) db pattern)
-      (post-process-datoms db context)))
+  (if (added-after-assembly? pattern context)
+    (post-process-datoms ((contextual-search-fn context) db (assoc (vec pattern) 4 nil))
+                         db context (nth pattern 4))
+    (-> ((contextual-search-fn context) db pattern)
+        (post-process-datoms db context))))
 
 (defn contextual-batch-search [db pattern-mask batch-fn context]
-  (-> ((contextual-search-fn context) db pattern-mask batch-fn)
-      (post-process-datoms db context)))
+  (if (added-after-assembly? pattern-mask context)
+    (post-process-datoms ((contextual-search-fn context) db (assoc (vec pattern-mask) 4 nil) batch-fn)
+                         db context (nth pattern-mask 4))
+    (-> ((contextual-search-fn context) db pattern-mask batch-fn)
+        (post-process-datoms db context))))
 
 (defn contextual-datoms [db index-type cs context]
   (-> (case (dbi/context-temporal? context)
@@ -305,6 +442,8 @@
                     (dbi/context-set-current-db-if-not-set context db)))
 
 (defrecord-updatable DB [schema eavt aevt avet temporal-eavt temporal-aevt temporal-avet max-eid max-tx op-count rschema hash config system-entities ident-ref-map ref-ident-map secondary-indices meta]
+  tracking/ITrackedSnapshot
+  (-dependency-entry [db id] (tracking/state-entry db id))
   #?@(:cljs
       [IHash (-hash [db] (.-hash db))
        IEquiv (-equiv [db other] (equiv-db db other))
@@ -312,24 +451,25 @@
        IReversible (-rseq [db] (-rseq (.-eavt db)))
        ICounted (-count [db] (count (.-eavt db)))
        IEmptyableCollection (-empty [db] (empty-db (ds/get-user-schema db)))
-       IPrintWithWriter (-pr-writer [db w opts] (pr-db db w opts))
-       IEditableCollection (-as-transient [db] (db-transient db))
-       ITransientCollection (-conj! [db key] (throw (ex-info "datahike.DB/conj! is not supported" {})))
-       (-persistent! [db] (db-persistent! db))]
+       IPrintWithWriter (-pr-writer [db w opts] (pr-db db w opts))]
 
       :clj
+      ;; `equals` must be given explicitly, not inherited. defrecord's
+      ;; generated one delegates to APersistentMap/mapEquals, which walks
+      ;; `(.seq this)` casting each element to Map.Entry — but `seq` here
+      ;; yields Datoms, so it raised a ClassCastException from inside JDK
+      ;; code instead of answering false. That breaks the Object.equals
+      ;; contract and takes down any java.util collection holding a DB
+      ;; (HashMap, HashSet, Objects.equals, List.contains). Delegating to
+      ;; equiv-db also keeps `.equals` and `=` in agreement.
       [Object (hashCode [db] hash)
+       (equals [db other] (equiv-db db other))
        clojure.lang.IHashEq (hasheq [db] hash)
        Seqable (seq [db] (di/-seq eavt))
        IPersistentCollection
        (count [db] (di/-count eavt))
        (equiv [db other] (equiv-db db other))
-       (empty [db] (empty-db (ds/get-user-schema db)))
-       IEditableCollection
-       (asTransient [db] (db-transient db))
-       ITransientCollection
-       (conj [db key] (throw (ex-info "datahike.DB/conj! is not supported" {})))
-       (persistent [db] (db-persistent! db))])
+       (empty [db] (empty-db (ds/get-user-schema db)))])
 
   dbi/IDB
   (-schema [db] (.-schema db))
@@ -352,6 +492,12 @@
               (if (:attribute-refs? (.-config db))
                 (get (.-ref-ident-map db) a-ref)
                 a-ref))
+
+  dbi/ISecondaryView
+  (-secondary-view [db]
+                   {:indices (.-secondary-indices db)
+                    :system {:mode :current}
+                    :filtered-depth 0})
 
   dbi/ISearch
   (-search-context [db] dbi/base-context)
@@ -384,7 +530,7 @@
 
 ;; FilteredDB
 
-(defrecord-updatable FilteredDB [unfiltered-db pred]
+(defrecord-updatable FilteredDB [unfiltered-db pred hash-cache]
   #?@(:cljs
       [IEquiv (-equiv [db other] (equiv-db db other))
        ISeqable (-seq [db] (dbi/datoms db :eavt []))
@@ -401,7 +547,21 @@
        (-assoc [_ _ _] (throw (js/Error. "-assoc is not supported on FilteredDB")))]
 
       :clj
-      [IPersistentCollection
+      ;; Same reasoning as DB above, and here `hashCode`/`hasheq` are
+      ;; needed too: this view overrides `seq` to yield Datoms but
+      ;; declared no Object impls at all, so the INHERITED mapHash /
+      ;; mapHasheq / mapEquals all walked that seq casting to Map.Entry
+      ;; and threw. A view could not be hashed or put in a HashSet, and
+      ;; `(= view db)` threw while `(= db view)` answered true —
+      ;; asymmetric, which `equals` may never be.
+      [Object
+       (hashCode [db] (db-view-hash db (.-hash-cache db)))
+       (equals [db other] (equiv-db db other))
+
+       clojure.lang.IHashEq
+       (hasheq [db] (db-view-hash db (.-hash-cache db)))
+
+       IPersistentCollection
        (count [db] (count (dbi/datoms db :eavt [])))
        (equiv [db o] (equiv-db db o))
        (cons [db [k v]] (throw (UnsupportedOperationException. "cons is not supported on FilteredDB")))
@@ -432,6 +592,11 @@
   (-ref-for [db a-ident] (dbi/-ref-for (.-unfiltered-db db) a-ident))
   (-ident-for [db a-ref] (dbi/-ident-for (.-unfiltered-db db) a-ref))
 
+  dbi/ISecondaryView
+  (-secondary-view [db]
+                   (update (dbi/-secondary-view (.-unfiltered-db db))
+                           :filtered-depth (fnil inc 0)))
+
   dbi/ISearch
   (-search-context [db] (dbi/context-with-xform-after
                          (dbi/-search-context (.-unfiltered-db db))
@@ -460,7 +625,7 @@
 
 ;; HistoricalDB
 
-(defrecord-updatable HistoricalDB [origin-db]
+(defrecord-updatable HistoricalDB [origin-db hash-cache]
   #?@(:cljs
       [IEquiv (-equiv [db other] (equiv-db db other))
        ISeqable (-seq [db] (dbi/datoms db :eavt []))
@@ -476,7 +641,21 @@
        (-contains-key? [_ _] (throw (js/Error. "-contains-key? is not supported on HistoricalDB")))
        (-assoc [_ _ _] (throw (js/Error. "-assoc is not supported on HistoricalDB")))]
       :clj
-      [IPersistentCollection
+      ;; Same reasoning as DB above, and here `hashCode`/`hasheq` are
+      ;; needed too: this view overrides `seq` to yield Datoms but
+      ;; declared no Object impls at all, so the INHERITED mapHash /
+      ;; mapHasheq / mapEquals all walked that seq casting to Map.Entry
+      ;; and threw. A view could not be hashed or put in a HashSet, and
+      ;; `(= view db)` threw while `(= db view)` answered true —
+      ;; asymmetric, which `equals` may never be.
+      [Object
+       (hashCode [db] (db-view-hash db (.-hash-cache db)))
+       (equals [db other] (equiv-db db other))
+
+       clojure.lang.IHashEq
+       (hasheq [db] (db-view-hash db (.-hash-cache db)))
+
+       IPersistentCollection
        (count [db] (count (dbi/datoms db :eavt [])))
        (equiv [db o] (equiv-db db o))
        (cons [db [k v]] (throw (UnsupportedOperationException. "cons is not supported on HistoricalDB")))
@@ -505,6 +684,17 @@
   (-time-point [db] nil)
   (-origin [db] (.-origin-db db))
 
+  dbi/ISecondaryView
+  (-secondary-view [db]
+                   (let [view (dbi/-secondary-view (.-origin-db db))]
+                     ;; History widens only an unbounded current view. A nested
+                     ;; as-of/since bound remains authoritative; replacing it
+                     ;; with :history would let valid-time pushdown read future
+                     ;; secondary state.
+                     (if (= :current (get-in view [:system :mode]))
+                       (assoc view :system {:mode :history})
+                       (assoc view :history? true))))
+
   dbi/ISearch
   (-search-context [db]
                    (-> (.-origin-db db)
@@ -526,7 +716,7 @@
 
 ;; AsOfDB
 
-(defrecord-updatable AsOfDB [origin-db time-point]
+(defrecord-updatable AsOfDB [origin-db time-point hash-cache]
   #?@(:cljs
       [IEquiv (-equiv [db other] (equiv-db db other))
        ISeqable (-seq [db] (dbi/datoms db :eavt []))
@@ -541,7 +731,21 @@
        (-contains-key? [_ _] (throw (js/Error. "-contains-key? is not supported on AsOfDB")))
        (-assoc [_ _ _] (throw (js/Error. "-assoc is not supported on AsOfDB")))]
       :clj
-      [IPersistentCollection
+      ;; Same reasoning as DB above, and here `hashCode`/`hasheq` are
+      ;; needed too: this view overrides `seq` to yield Datoms but
+      ;; declared no Object impls at all, so the INHERITED mapHash /
+      ;; mapHasheq / mapEquals all walked that seq casting to Map.Entry
+      ;; and threw. A view could not be hashed or put in a HashSet, and
+      ;; `(= view db)` threw while `(= db view)` answered true —
+      ;; asymmetric, which `equals` may never be.
+      [Object
+       (hashCode [db] (db-view-hash db (.-hash-cache db)))
+       (equals [db other] (equiv-db db other))
+
+       clojure.lang.IHashEq
+       (hasheq [db] (db-view-hash db (.-hash-cache db)))
+
+       IPersistentCollection
        (count [db] (count (dbi/datoms db :eavt [])))
        (equiv [db o] (equiv-db db o))
        (cons [db [k v]] (throw (UnsupportedOperationException. "cons is not supported on AsOfDB")))
@@ -570,6 +774,12 @@
   (-time-point [db] (.-time-point db))
   (-origin [db] (.-origin-db db))
 
+  dbi/ISecondaryView
+  (-secondary-view [db]
+                   (assoc (dbi/-secondary-view (.-origin-db db))
+                          :system {:mode :as-of
+                                   :time-point (.-time-point db)}))
+
   dbi/ISearch
   (-search-context [db] (dbi/context-with-temporal-timepred
                          (dbi/-search-context (.-origin-db db))
@@ -592,7 +802,7 @@
   (-index-range [db attr start end context]
                 (deeper-index-range (.-origin-db db) db attr start end context)))
 
-(defrecord-updatable SinceDB [origin-db time-point]
+(defrecord-updatable SinceDB [origin-db time-point hash-cache]
   #?@(:cljs
       [IEquiv (-equiv [db other] (equiv-db db other))
        ISeqable (-seq [db] (dbi/datoms db :eavt []))
@@ -607,7 +817,21 @@
        (-contains-key? [_ _] (throw (js/Error. "-contains-key? is not supported on SinceDB")))
        (-assoc [_ _ _] (throw (js/Error. "-assoc is not supported on SinceDB")))]
       :clj
-      [IPersistentCollection
+      ;; Same reasoning as DB above, and here `hashCode`/`hasheq` are
+      ;; needed too: this view overrides `seq` to yield Datoms but
+      ;; declared no Object impls at all, so the INHERITED mapHash /
+      ;; mapHasheq / mapEquals all walked that seq casting to Map.Entry
+      ;; and threw. A view could not be hashed or put in a HashSet, and
+      ;; `(= view db)` threw while `(= db view)` answered true —
+      ;; asymmetric, which `equals` may never be.
+      [Object
+       (hashCode [db] (db-view-hash db (.-hash-cache db)))
+       (equals [db other] (equiv-db db other))
+
+       clojure.lang.IHashEq
+       (hasheq [db] (db-view-hash db (.-hash-cache db)))
+
+       IPersistentCollection
        (count [db] (count (dbi/datoms db :eavt [])))
        (equiv [db o] (equiv-db db o))
        (cons [db [k v]] (throw (UnsupportedOperationException. "cons is not supported on SinceDB")))
@@ -635,6 +859,12 @@
   dbi/IHistory
   (-time-point [db] (.-time-point db))
   (-origin [db] (.-origin-db db))
+
+  dbi/ISecondaryView
+  (-secondary-view [db]
+                   (assoc (dbi/-secondary-view (.-origin-db db))
+                          :system {:mode :since
+                                   :time-point (.-time-point db)}))
 
   dbi/ISearch
   (-search-context [db] (dbi/context-with-temporal-timepred
@@ -671,10 +901,47 @@
       :else false)))
 
 (defn- equiv-db [db other]
-  (and (or (instance? DB other) (instance? FilteredDB other))
-       (or (not (instance? DB other)) (= (hash db) (hash other)))
-       (= (dbi/-schema db) (dbi/-schema other))
-       (equiv-db-index (dbi/datoms db :eavt []) (dbi/datoms other :eavt []))))
+  ;; The identity case has to come first. Only DB and FilteredDB are
+  ;; comparable by content below, so without it a HistoricalDB / AsOfDB /
+  ;; SinceDB was not even equal to itself — and `equals` is required to
+  ;; be reflexive.
+  (or (identical? db other)
+      ;; BOTH sides must be content-comparable kinds, not just `other`. Testing
+      ;; only `other` let a view reach the content branch as the LEFT argument,
+      ;; so `(= (d/history db) db)` answered true while `(= db (d/history db))`
+      ;; answered false — `Object.equals` is required to be symmetric, and a
+      ;; java.util.HashSet holding both then contains two entries for what one
+      ;; side calls the same value. Same one-way asymmetry for AsOfDB and SinceDB.
+      (and (or (instance? DB db) (instance? FilteredDB db))
+           (or (instance? DB other) (instance? FilteredDB other))
+           (or (not (instance? DB other)) (= (hash db) (hash other)))
+           (= (dbi/-schema db) (dbi/-schema other))
+           (equiv-db-index (dbi/datoms db :eavt []) (dbi/datoms other :eavt [])))))
+
+(defn- db-view-hash
+  "Content hash for the DB views (FilteredDB / HistoricalDB / AsOfDB /
+   SinceDB), which carry no precomputed `:hash` field of their own.
+
+   Deliberately the SAME additive datom-sum DB maintains incrementally
+   (see `:hash` in `new-db`), so a view and a DB holding the same datoms
+   hash alike — `equiv-db` reports those equal, so their hashes must
+   agree.
+
+   The sum is O(n) to compute — there is no running sum to read off, the
+   same reason `count` on a view is O(n) — so it is memoized per instance
+   in the view's `hash-cache` volatile: the first hasheq/hashCode scans,
+   later calls read the cached value. Views are immutable once constructed
+   (only ever assoc'd with non-content keys), so the cache never goes stale.
+
+   `cache` (the view's `hash-cache` volatile) is read by each caller from its
+   own typed record and passed in, so this shared fn carries no polymorphic
+   field access — which ClojureScript would reject as an un-inferable target."
+  [db cache]
+  (if-let [h (and cache @cache)]
+    h
+    (let [h (reduce #(+ %1 (hash %2)) 0 (dbi/datoms db :eavt []))]
+      (some-> cache (vreset! h))
+      h)))
 
 #?(:cljs
    (do
@@ -915,7 +1182,7 @@
         :system-entities system-entities
         :ref-ident-map ref-ident-map
         :ident-ref-map ident-ref-map
-        :meta (meta-data)
+        :meta (dii/mark-counts-complete (meta-data) index)
         :op-count (if attribute-refs? (count ref-datoms) 0)}
        (when keep-history?                                  ;; no difference for attribute references since no update possible
          {:temporal-eavt eavt
@@ -964,7 +1231,7 @@
                       :op-count op-count
                       :hash (reduce #(+ %1 (hash %2)) 0 datoms)
                       :system-entities system-entities
-                      :meta (meta-data)
+                      :meta (dii/mark-counts-complete (meta-data) index)
                       :ref-ident-map ref-ident-map
                       :ident-ref-map ident-ref-map}
                      (when keep-history?
@@ -972,27 +1239,58 @@
                         :temporal-aevt (di/empty-index index store :aevt index-config)
                         :temporal-avet (di/empty-index index store :avet index-config)}))))))
 
-(defn metrics [^DB db]
-  (let [update-count-in (fn [m ks] (update-in m ks #(if % (inc %) 1)))
-        counts-map (->> (di/-seq (.-eavt db))
-                        (reduce (fn [m ^Datom datom]
-                                  (-> m
-                                      (update-count-in [:per-attr-counts (dbi/ident-for db (.-a datom) :error-on-missing)])
-                                      (update-count-in [:per-entity-counts (.-e datom)])))
-                                {:per-attr-counts    {}
-                                 :per-entity-counts  {}}))
-        sum-indexed-attr-counts (fn [attr-counts] (->> attr-counts
-                                                       (m/filter-keys #(contains? (:db/index (.-rschema db)) %))
-                                                       vals
-                                                       (reduce + 0)))]
-    (cond-> (merge counts-map
-                   {:count (di/-count (.-eavt db))
-                    :avet-count (->> (:per-attr-counts counts-map)
-                                     sum-indexed-attr-counts)})
-      (dbi/-keep-history? db)
-      (merge {:temporal-count (di/-count (.-temporal-eavt db))
-              :temporal-avet-count (->> (di/-seq (.-temporal-eavt db))
-                                        (reduce (fn [m ^Datom datom] (update-count-in m [(dbi/ident-for db (.-a datom) :error-on-missing)]))
-                                                {})
-                                        sum-indexed-attr-counts)}))))
+(defn- attributes-of
+  "The attributes that have datoms in an AEVT-ordered `index`, found by
+   seeking past each one — O(#attributes · log n), no scan."
+  [index]
+  (loop [d   (first (di/-seq index))
+         acc (transient [])]
+    (if d
+      (let [a (.-a ^Datom d)]
+        (recur (first (di/-slice index (datom emax a nil txmax) nil :aevt))
+               (conj! acc a)))
+      (persistent! acc))))
 
+(defn- attr-counts
+  "Datoms per attribute: one O(log n) `count-slice` per attribute on the
+   AEVT-ordered `aevt` when it carries subtree counts, else a scan of `eavt`
+   (the hitchhiker tree's `-seq` assumes EAVT order)."
+  [db aevt eavt temporal?]
+  (if (di/-has-subtree-counts? aevt)
+    (let [cmp (dd/index-type->cmp-quick :aevt (not temporal?))]
+      (into {}
+            (map (fn [a]
+                   [(dbi/ident-for db a :error-on-missing)
+                    (di/-count-slice aevt (datom e0 a nil tx0) (datom emax a nil txmax) cmp)]))
+            (attributes-of aevt)))
+    (reduce (fn [m ^Datom d]
+              (update m (dbi/ident-for db (.-a d) :error-on-missing) (fnil inc 0)))
+            {}
+            (di/-seq eavt))))
+
+(defn metrics
+  "Datom counts: `:count`, `:avet-count`, `:per-attr-counts`, and with history
+   `:temporal-count` and `:temporal-avet-count` — from the indices' subtree
+   counts, so a large database answers in O(#attributes · log n). Pass
+   `{:per-entity-counts? true}` for `:per-entity-counts` as well; that one is a
+   walk over every datom, with a map entry per entity, and is off by default."
+  ([^DB db] (metrics db {}))
+  ([^DB db {:keys [per-entity-counts?]}]
+   (let [rschema  (.-rschema db)
+         indexed  (fn [counts]
+                    (->> counts
+                         (m/filter-keys #(contains? (:db/index rschema) %))
+                         vals
+                         (reduce + 0)))
+         per-attr (attr-counts db (.-aevt db) (.-eavt db) false)]
+     (cond-> {:count           (di/-count (.-eavt db))
+              :avet-count      (indexed per-attr)
+              :per-attr-counts per-attr}
+       per-entity-counts?
+       (assoc :per-entity-counts
+              (reduce (fn [m ^Datom d] (update m (.-e d) (fnil inc 0))) {} (di/-seq (.-eavt db))))
+
+       (dbi/-keep-history? db)
+       (merge (let [temporal (attr-counts db (.-temporal-aevt db) (.-temporal-eavt db) true)]
+                {:temporal-count      (di/-count (.-temporal-eavt db))
+                 :temporal-avet-count (indexed temporal)}))))))

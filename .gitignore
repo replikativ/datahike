@@ -22,8 +22,13 @@ npm-package/*.js.map
 npm-package/*.d.ts
 npm-package/package.json
 npm-package/browser/
+npm-package/s3/
+npm-package/kabel/
+npm-package/remote/
+npm-package/LICENSE
 npm-package/karma.conf.js
 !npm-package/test.js
+!npm-package/test-log-level-env.js
 !npm-package/test-browser.js
 !npm-package/typescript-test.ts
 !npm-package/test-isomorphic.ts
@@ -57,25 +62,29 @@ repl-mcp.log
 npm-package/output.txt
 /.internal/
 resources/DATAHIKE_VERSION
+resources/DATAHIKE_GIT_SHA
 
 # Auto-generated code (regenerate with bb codegen-*)
 java/src-generated/
 libdatahike/src/datahike/impl/LibDatahike.java
 pydatahike/src/datahike/generated.py
-.clj-kondo/datahike/
 
 # clj-kondo: ignore external library imports (keep config.edn and babashka)
 .clj-kondo/*
 !.clj-kondo/config.edn
 !.clj-kondo/babashka/
 
-# Development symlinks (not needed in repo)
-distributed-scope
-fress
-kabel
-konserve
-konserve-sync
-persistent-sorted-set
+# Development symlinks (not needed in repo).
+# ANCHORED with a leading slash: unanchored, `kabel` matches any directory
+# component with that name, so src-kabel/datahike/kabel/ was ignored too and a
+# new file there vanished from `git add` without a word. The existing files in
+# that directory only survive because they predate the rule.
+/distributed-scope
+/fress
+/kabel
+/konserve
+/konserve-sync
+/persistent-sorted-set
 /.agent-shell/
 
 # Local-only tooling/scratch artefacts
@@ -83,3 +92,6 @@ persistent-sorted-set
 **/.settings/
 /plugins/
 /test/integration/
+
+# Owned test/build scratch (separate from target, which builds clean).
+/.scratch/

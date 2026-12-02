@@ -1,14 +1,14 @@
 (ns ^:no-doc datahike.kabel.handlers
   "Server-side handlers for remote datahike operations via kabel.
 
-   This namespace provides GLOBAL handlers that are registered with distributed-scope
+   This namespace provides GLOBAL handlers that are registered with kabel.remote
    to handle remote transaction requests. The handlers look up the local
-   connection by store-id (passed in the request) and forward operations to its writer.
+   connection by store-id and branch and forward operations to its writer.
 
    Design:
    - Three global handlers: dispatch, create-database, delete-database
-   - Scope-id is passed in the request payload, not in the handler name
-   - The store-registry maps store-id -> {:conn connection :peer peer-atom}
+   - Store-id and branch are passed in the request payload, not in the handler name
+   - The store-registry maps [store-id branch] -> {:conn connection :peer peer-atom}
 
    Usage (server-side):
    ```clojure
@@ -21,9 +21,10 @@
    ;; Now clients can send transactions to this store via KabelWriter
    ```"
   (:require [datahike.api :as d]
+            #?(:cljs [datahike.db :refer [TxReport]])
             [datahike.writer :as writer]
             [datahike.writing :as w]
-            [is.simm.distributed-scope :as ds]
+            [kabel.remote :as remote]
             [datahike.kabel.tx-broadcast :as tx-broadcast]
             [konserve-sync.core :as sync]
             ;; datahike's own walker — follows :db.type/store-ref values so referenced
@@ -32,80 +33,114 @@
             [kabel.peer :as peer]
             #?(:clj [superv.async :refer [go-try S <?]]
                :cljs [superv.async :refer [<?] :refer-macros [go-try]])
-            #?(:clj [clojure.core.async :refer [go <! put!]]
+            #?(:clj [clojure.core.async :as async :refer [go <! put!]]
                :cljs [clojure.core.async :refer [put!] :include-macros true])
             #?(:clj [replikativ.logging :as log]
                :cljs [replikativ.logging :as log :include-macros true]))
-  #?(:cljs (:require-macros [clojure.core.async.macros :refer [go]])))
+  #?(:cljs (:require-macros [clojure.core.async.macros :refer [go]]))
+  #?(:clj (:import [datahike.db TxReport])))
 
 ;; =============================================================================
 ;; Connection Registry
 ;; =============================================================================
 
-;; Registry mapping store-id -> {:conn connection :peer peer-atom}
+;; Registry mapping [store-id branch] -> {:conn connection :peer peer-atom}.
+;; A store can have several independently advancing branch heads; using only
+;; store-id here can route a fork write to the trunk writer and leave its client
+;; waiting forever for a watermark that never appears on the subscribed branch.
 ;; Populated when stores are registered for remote access
 (defonce store-registry (atom {}))
 
+(defn- registry-key [store-id branch]
+  [store-id (or branch :db)])
+
+(defn- connection-branch [conn]
+  (or (some-> conn :wrapped-atom deref :config :branch) :db))
+
 (defn register-connection-for-store!
-  "Register a connection for a store-id.
+  "Register a connection for a store-id and branch.
 
    Parameters:
    - store-id: UUID identifying the store
    - conn: The datahike connection
    - peer: The kabel peer atom (for tx-report publishing)"
-  [store-id conn peer]
-  (swap! store-registry assoc store-id {:conn conn :peer peer}))
+  ([store-id conn peer]
+   (register-connection-for-store! store-id (connection-branch conn) conn peer))
+  ([store-id branch conn peer]
+   (swap! store-registry assoc (registry-key store-id branch)
+          {:conn conn :peer peer})))
 
 (defn unregister-connection-for-store!
-  "Unregister a connection for a store-id."
-  [store-id]
-  (swap! store-registry dissoc store-id))
+  "Unregister one branch, or every registered branch for a store-id."
+  ([store-id]
+   (swap! store-registry
+          (fn [registry]
+            (into {} (remove (fn [[[registered-store-id _] _]]
+                               (= store-id registered-store-id)))
+                  registry))))
+  ([store-id branch]
+   (swap! store-registry dissoc (registry-key store-id branch))))
 
 (defn get-connection-for-store
-  "Get the connection for a store-id, or nil if not registered."
-  [store-id]
-  (get-in @store-registry [store-id :conn]))
+  "Get the connection for a store-id and branch, or nil if not registered."
+  ([store-id] (get-connection-for-store store-id :db))
+  ([store-id branch]
+   (get-in @store-registry [(registry-key store-id branch) :conn])))
 
 (defn get-peer-for-store
-  "Get the peer for a store-id, or nil if not registered."
-  [store-id]
-  (get-in @store-registry [store-id :peer]))
+  "Get the peer for a store-id and branch, or nil if not registered."
+  ([store-id] (get-peer-for-store store-id :db))
+  ([store-id branch]
+   (get-in @store-registry [(registry-key store-id branch) :peer])))
+
+(defn- store-registrations [store-id]
+  (keep (fn [[[registered-store-id _] registration]]
+          (when (= store-id registered-store-id) registration))
+        @store-registry))
 
 ;; =============================================================================
 ;; Global Dispatch Handler
 ;; =============================================================================
 
-(defn global-dispatch-handler
-  "Global dispatch handler that routes transactions by store-id.
-
-   The handler:
-   1. Extracts store-id from the request
-   2. Looks up the connection by store-id
-   3. Forwards the operation to the connection's writer
-   4. Publishes tx-report to subscribers
-   5. Returns the tx-report
-
-   Request format:
-   {:store-id UUID :arg-map {:op 'transact! :args [...]}}"
-  [{:keys [store-id arg-map request-id]}]
+(defn- dispatch-handler
+  [{:keys [store-id branch arg-map request-id]
+    :or {branch :db}}
+   on-report]
+  #_{:clj-kondo/ignore [:unresolved-symbol]}
   (go-try S
-          (log/trace "Global dispatch handler" {:store-id store-id :op (:op arg-map)})
-          (if-let [conn (get-connection-for-store store-id)]
-            (let [;; Get writer from connection
-                  writer (:writer @(:wrapped-atom conn))
-            ;; Dispatch to local writer
+          ;; The request id is echoed to every tx-report subscriber; a client
+          ;; does not get to choose its shape. (Older callers omit it.)
+          (when (and (some? request-id) (not (uuid? request-id)))
+            (throw (ex-info "request-id must be a UUID"
+                            {:type :datahike.kabel/invalid-request-id})))
+          (log/trace "Global dispatch handler" {:store-id store-id
+                                                :branch branch
+                                                :op (:op arg-map)})
+          (if-let [conn (get-connection-for-store store-id branch)]
+            (let [writer (:writer @(:wrapped-atom conn))
                   tx-report (<? S (writer/dispatch! writer arg-map))]
-
-        ;; Publish tx-report to subscribers (if peer registered)
-              (when-let [peer (get-peer-for-store store-id)]
+              (when-let [peer (get-peer-for-store store-id branch)]
                 (tx-broadcast/publish-tx-report! peer store-id tx-report request-id))
-
-        ;; Return tx-report - Fressian handlers handle serialization
+              (when (and on-report (instance? TxReport tx-report))
+                (on-report store-id tx-report))
+              ;; Return the op's result unchanged. The codec projects live DBs
+              ;; only when this value really is a TxReport.
               tx-report)
-
-            (throw (ex-info "Store not found for store-id"
+            (throw (ex-info "Store branch is not registered for remote writes"
                             {:store-id store-id
-                             :registered-stores (keys @store-registry)})))))
+                             :branch branch
+                             :registered-branches
+                             (->> (keys @store-registry)
+                                  (keep (fn [[registered-store-id registered-branch]]
+                                          (when (= store-id registered-store-id)
+                                            registered-branch)))
+                                  set)})))))
+
+(defn global-dispatch-handler
+  "Route a writer operation by store and branch. Old clients that omit branch
+   address `:db`; the optional report callback is installed at registration."
+  [arg-map]
+  (dispatch-handler arg-map nil))
 
 ;; =============================================================================
 ;; Global Create/Delete Database Handlers
@@ -143,16 +178,14 @@
 
    The client sends logical config (schema-flexibility, keep-history?, etc.)
    and the store-id. The server uses store-config-fn to determine the actual store backend."
-  [peer store-config-fn]
+  [peer store-config-fn on-connect]
   (fn [{:keys [config]}]
     (go-try S
-            #?(:clj (println "[SERVER] create-database handler invoked!" config)
-               :cljs (.log js/console "[SERVER] create-database handler invoked!" config))
             (let [store-id (-> config :store :id)  ;; Extract UUID from store config
-                  _ (do
-                      #?(:clj (println "[SERVER] Processing store-id:" store-id)
-                         :cljs (.log js/console "[SERVER] Processing store-id:" store-id))
-                      (log/info "Global create-database request" {:store-id store-id}))
+                  _ (when-not (uuid? store-id)
+                      (throw (ex-info "A browser database is identified by a UUID"
+                                      {:type :datahike.kabel/invalid-store-id :store-id store-id})))
+                  _ (log/info "Global create-database request" {:store-id store-id})
 
             ;; Build server-side config using store-config-fn
             ;; Client's store config is ignored - server controls the backend
@@ -165,10 +198,12 @@
                   _ (<? S (w/create-database server-config))
                   _ (log/trace "Database created" {:store-id store-id})
 
-            ;; Connect and register for remote access
-            ;; Note: d/connect is synchronous in JVM Clojure
-                  conn (d/connect server-config)
+            ;; Connect and register for remote access. Asynchronously: this
+            ;; handler runs inside a go block on some servers, and a blocking
+            ;; connect there holds one of the dispatch pool's few threads.
+                  conn (<? S (d/connect server-config {:sync? false}))
                   _ (log/trace "Connected" {:store-id store-id})
+                  _ (when on-connect (on-connect conn))
 
             ;; Register connection in store registry (use UUID directly)
                   _ (register-connection-for-store! store-id conn peer)
@@ -202,28 +237,39 @@
 
    The client sends store-id. The server uses store-config-fn to determine
    which store to delete."
-  [_peer store-config-fn]  ;; peer looked up from store-registry
+  [_peer store-config-fn on-delete]  ;; peer looked up from store-registry
   (fn [{:keys [config]}]
     (go-try S
             (let [store-id (-> config :store :id)  ;; Extract UUID from store config
+                  _ (when-not (uuid? store-id)
+                      (throw (ex-info "A browser database is identified by a UUID"
+                                      {:type :datahike.kabel/invalid-store-id :store-id store-id})))
                   _ (log/info "Global delete-database request" {:store-id store-id})
-                  {:keys [conn peer]} (get @store-registry store-id)
+                  registrations (vec (store-registrations store-id))
+                  peer (:peer (first registrations))
+                  conns (distinct (keep :conn registrations))
             ;; Build server-side config using store-config-fn
                   store-config (store-config-fn store-id config)
                   server-config {:store store-config}]
 
-              (when conn
+              (if on-delete
+                #?(:clj  (<? S (async/thread (on-delete store-id)))
+                   :cljs (on-delete store-id))
+                (when (seq registrations)
           ;; Unregister from sync (use UUID directly)
-                (when peer
-                  (sync/unregister-store! peer store-id)
-                  (tx-broadcast/unregister-tx-report-topic! peer store-id))
+                  (when peer
+                    (sync/unregister-store! peer store-id)
+                    (tx-broadcast/unregister-tx-report-topic! peer store-id))
 
           ;; Remove from registry (use UUID directly)
-                (unregister-connection-for-store! store-id)
+                  (unregister-connection-for-store! store-id)
 
-          ;; Release connection
-                (d/release conn)
-                (log/trace "Connection released" {:store-id store-id}))
+          ;; Release every branch connection registered for this store.
+          ;; Releasing closes stores and index writers, blocking work that must
+          ;; not run on a go dispatch thread: on the JVM it runs on its own.
+                  #?(:clj  (<? S (async/thread (doseq [conn conns] (d/release conn)) true))
+                     :cljs (doseq [conn conns] (d/release conn)))
+                  (log/trace "Connection released" {:store-id store-id})))
 
         ;; Delete database using server-side config
               (<? S (w/delete-database server-config))
@@ -249,6 +295,14 @@
    Parameters:
    - peer: The kabel peer atom that will handle requests
    - opts: (optional) Options map
+     - :wrap-handler - (fn [handler] -> handler) applied to each handler as it
+       is registered; the server wraps them in the dynamic bindings a client
+       request runs under (e.g. the query function resolver).
+     - :on-report - (fn [store-id tx-report]) called after a TxReport is
+       published to the Kabel topic.
+     - :on-connect - (fn [conn]) called before a new connection is registered.
+     - :on-delete - (fn [store-id]) tears down a database's registrations
+       before its storage is deleted.
      - :store-config-fn - (fn [store-id client-config] -> store-config)
        Function that returns the server-side store config for a given store-id.
        Default: `default-store-config-fn` which uses the client's store config
@@ -264,15 +318,19 @@
    ```"
   ([peer] (register-global-handlers! peer {}))
   ([peer opts]
-   (let [store-config-fn (or (:store-config-fn opts) default-store-config-fn)]
+   (let [store-config-fn (or (:store-config-fn opts) default-store-config-fn)
+         wrap            (or (:wrap-handler opts) identity)
+         on-report       (:on-report opts)
+         on-connect      (:on-connect opts)
+         on-delete       (:on-delete opts)]
      (log/trace "Registering global datahike.kabel handlers" {:peer-id (some-> @peer :id)})
-     #?(:clj (println "[SERVER] Registering handlers...")
-        :cljs (.log js/console "[SERVER] Registering handlers..."))
-     (ds/register-remote-fn! 'datahike.kabel/dispatch global-dispatch-handler)
-     (ds/register-remote-fn! 'datahike.kabel/create-database (make-create-database-handler peer store-config-fn))
-     (ds/register-remote-fn! 'datahike.kabel/delete-database (make-delete-database-handler peer store-config-fn))
-     #?(:clj (println "[SERVER] Handlers registered: dispatch, create-database, delete-database")
-        :cljs (.log js/console "[SERVER] Handlers registered: dispatch, create-database, delete-database")))))
+     (remote/register! 'datahike.kabel/dispatch
+                       (wrap #(dispatch-handler % on-report)))
+     (remote/register! 'datahike.kabel/create-database
+                       (wrap (make-create-database-handler peer store-config-fn on-connect)))
+     (remote/register! 'datahike.kabel/delete-database
+                       (wrap (make-delete-database-handler peer store-config-fn on-delete)))
+     (log/info "Registered global datahike.kabel handlers" {:peer-id (some-> @peer :id)}))))
 
 ;; =============================================================================
 ;; Legacy Scope-Specific Handler Registration (Deprecated)
@@ -326,7 +384,10 @@
   ([store-id conn peer]
    (register-store-for-remote-access! store-id conn peer nil))
   ([store-id conn peer {:keys [branches]}]
-   (log/info "Registering store for remote access" {:store-id store-id :branches branches})
+   (let [branch (connection-branch conn)]
+     (log/info "Registering store for remote access" {:store-id store-id
+                                                      :branch branch
+                                                      :branches branches}))
 
   ;; Register connection lookup
    (register-connection-for-store! store-id conn peer)

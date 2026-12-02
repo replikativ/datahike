@@ -18,13 +18,23 @@
   (b/create-basis (cond-> {:project deps-file}
                     aliases (assoc :aliases aliases))))
 
+(defn artifact-basis
+  "The resolved basis after removing dependencies deliberately omitted from a
+   published artifact. Compilation still uses the full basis."
+  [{:keys [basis-exclusions] :as project-config}]
+  (cond-> (basis project-config)
+    (seq basis-exclusions) (update :libs #(apply dissoc % basis-exclusions))))
+
 (defn write-version-resource
-  "Writes version string to resources/DATAHIKE_VERSION for embedding in builds"
+  "Writes version and commit resources for embedding in builds."
   [repo-config]
-  (print "Writing version resource file...")
-  (fs/create-dirs "resources")
-  (spit "resources/DATAHIKE_VERSION" (version/string repo-config))
-  (println "Done. Version:" (version/string repo-config)))
+  (let [version (version/string repo-config)
+        git-sha (version/current-commit)]
+    (print "Writing build metadata resources...")
+    (fs/create-dirs "resources")
+    (spit "resources/DATAHIKE_VERSION" version)
+    (spit "resources/DATAHIKE_GIT_SHA" git-sha)
+    (println "Done. Version:" version "Git SHA:" git-sha)))
 
 (defn compile-java
   ([] (compile-java (read-edn-file "config.edn")))
@@ -37,12 +47,30 @@
                           "-Xlint:deprecation"]})
    (println "Done.")))
 
-(defn compile-clojure [{:keys [class-dir src-dirs] :as project-config}]
+(defn compile-clojure [{:keys [class-dir src-dirs compile-opts] :as project-config}]
   (print (str "Compiling Clojure namespaces saving them to '" class-dir "'..."))
-  (b/compile-clj {:src-dirs src-dirs
-                  :class-dir class-dir
-                  :basis (basis project-config)})
+  (b/compile-clj (cond-> {:src-dirs src-dirs
+                          :class-dir class-dir
+                          :basis (basis project-config)}
+                   compile-opts (assoc :compile-opts compile-opts)))
   (println "Done."))
+
+(defn native-image-bin
+  "The `native-image` program the build will run, or nil.
+
+   GRAALVM_HOME first, then PATH, and `native-image.cmd` on Windows. `ni-check`
+   and `ni-cli` both resolve it through here: checking for the program one way
+   and running it another is how a check once passed on a runner that then could
+   not build."
+  []
+  (let [windows? (str/starts-with? (System/getProperty "os.name") "Windows")
+        filename (if windows? "native-image.cmd" "native-image")
+        home (System/getenv "GRAALVM_HOME")
+        candidates (concat (when home
+                             [(fs/path home "bin" filename)
+                              (fs/path home filename)])
+                           (when-let [w (fs/which filename)] [w]))]
+    (some-> (first (filter fs/exists? candidates)) str)))
 
 (defn pom-path [{:keys [class-dir lib] :as _project-config}]
   (b/pom-path {:lib lib
@@ -56,7 +84,7 @@
                 :class-dir class-dir
                 :lib lib
                 :version (version/string repo-config)
-                :basis (basis project-config)
+                :basis (artifact-basis project-config)
                 :scm (assoc scm :tag (version/sha))})
   (println "Done." "Saved to" (pom-path project-config)))
 
@@ -72,8 +100,18 @@
 
 (defn jar
   "Builds jar file"
-  [repo-config {:keys [class-dir target-dir src-dirs resource-dir] :as project-config}]
+  [repo-config {:keys [class-dir target-dir src-dirs resource-dir class-exclusions vendored-deps]
+                :as project-config}]
   (print (str "Packaging jar at '" target-dir "'..."))
+  (doseq [path class-exclusions]
+    (fs/delete-if-exists (fs/path class-dir path)))
+  (let [resolved (basis project-config)]
+    (doseq [coordinate vendored-deps
+            :let [paths (get-in resolved [:libs coordinate :paths])]]
+      (when-not (seq paths)
+        (throw (ex-info (str "Vendored dependency has no resolved paths: " coordinate)
+                        {:coordinate coordinate})))
+      (b/copy-dir {:src-dirs paths :target-dir class-dir})))
   (b/copy-dir {:src-dirs (filter identity (conj src-dirs resource-dir))
                :target-dir class-dir})
   (b/jar {:class-dir class-dir
@@ -88,22 +126,33 @@
                :target-dir class-dir})
   (b/uber {:class-dir class-dir
            :uber-file (jar-path repo-config project-config)
-           :basis (basis project-config)
+           :basis (artifact-basis project-config)
            :main main})
   (println "Done."))
+
+(def ^:private windows?
+  (str/starts-with? (System/getProperty "os.name") "Windows"))
 
 (defn native-compile [repo-config {:keys [project-target-dir class-path project-name java-interface] :as project-config}]
   (if-let [graalvm-dir (System/getenv "GRAALVM_HOME")]
     (let [native-jar (jar-path repo-config project-config)
           svm-jar (str graalvm-dir "/lib/svm/builder/svm.jar")
+          ;; ":" is the POSIX classpath separator; Windows uses ";". Getting this
+          ;; wrong makes javac read the whole string as one bogus entry, which
+          ;; surfaces as "package clojure.lang does not exist".
+          cp-sep (java.io.File/pathSeparator)
+          javac (str graalvm-dir "/bin/javac" (when windows? ".exe"))
+          native-image (str graalvm-dir "/bin/native-image" (when windows? ".cmd"))
           java-base-file (str/replace java-interface #"LibDatahike\.java$" "LibDatahikeBase.java")]
       (println "Compiling native bindings Java classes.")
-      (p/shell (str graalvm-dir "/bin/javac")
-               "-cp" (str native-jar ":" svm-jar)
+      (p/shell javac
+               "-cp" (str native-jar cp-sep svm-jar)
                "-d" class-path
                java-base-file java-interface)
       (println "Compiling shared library through native image.")
-      (p/shell (str graalvm-dir "/bin/native-image")
+      (apply p/shell
+             (concat
+              [native-image
                "-jar" native-jar
                "-cp" class-path
                (str "-o " project-name)
@@ -114,11 +163,23 @@
                "-J-Dclojure.compiler.direct-linking=true"
                (str "-H:IncludeResources=" (version/string repo-config))
                "--initialize-at-build-time"
+               ;; Same reason as :native-cli in deps.edn: the S3 endpoint rules
+               ;; engine resolves through `RuleUrl.parse`, which calls
+               ;; `new java.net.URL(..)`, and a native image registers no URL
+               ;; protocol handlers by default.
+               "--enable-url-protocols=http,https"
                "-H:Log=registerResource:"
                "--verbose"
-               "--no-fallback"
-               "--no-server"
-               "-J-Xmx5g")
+               "--no-fallback"]
+              ;; --no-server is not supported by native-image on Windows.
+              (when-not windows? ["--no-server"])
+              ;; 6g, not 5g: at 5g the Apple Silicon build filled the heap
+              ;; while building the universe (74-76% of that stage in GC even
+              ;; when it passed), and about half the time the watchdog saw no
+              ;; progress and aborted with exit 30. Fewer workers
+              ;; (--parallelism=2) barely moved the peak and cost a third more
+              ;; build time; the heap is the image, not the threads.
+              ["-J-Xmx6g"]))
       (fs/delete-tree project-target-dir)
       (fs/create-dir project-target-dir)
       (->> (slurp "build-artifacts.json")

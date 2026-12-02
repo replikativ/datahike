@@ -1,5 +1,5 @@
 (ns datahike.readers
-  (:require [datahike.connections :refer [get-connection *connections*]]
+  (:require [datahike.connections :refer [lookup-connection *connections*]]
             [datahike.writing :as dw]
             [datahike.datom :refer [datom] :as dd]
             #?(:cljs [datahike.db :refer [HistoricalDB AsOfDB SinceDB]])
@@ -20,23 +20,30 @@
     #?(:cljs (throw (ex-info "Reader not supported." {:type   :reader-not-supported
                                                       :raw-db raw-db}))
        :clj
-       (if-let [conn (get-connection store-id)]
-         (let [store (:store @conn)]
-           (when-let [raw-db (k/get store commit-id nil {:sync? true})]
-             (dw/stored->db raw-db store)))
+       (if-let [conn (lookup-connection store-id)]
+         ;; A commit id is a content address. When it is the connection's
+         ;; head, hand back the db we already hold, as `deref-conn` does for an
+         ;; unmoved head: rebuilding it would restore every secondary index on
+         ;; each request.
+         (let [db @conn]
+           (if (= commit-id (get-in db [:meta :datahike/commit-id]))
+             db
+             (let [store (:store db)]
+               (when-let [raw-db (k/get store commit-id nil {:sync? true})]
+                 (dw/stored->db-read-only raw-db store)))))
          (log/raise (ex-info "Could not find active connection. Did you connect already?"
                              {:type :no-connection-for-db
                               :raw-db raw-db}))))
     (init-db (map (fn [[e a v tx]] (datom e a v tx)) datoms) schema)))
 
 (defn history-from-reader [{:keys [origin]}]
-  (HistoricalDB. origin))
+  (HistoricalDB. origin (volatile! nil)))
 
 (defn since-from-reader [{:keys [origin time-point]}]
-  (SinceDB. origin time-point))
+  (SinceDB. origin time-point (volatile! nil)))
 
 (defn as-of-from-reader [{:keys [origin time-point]}]
-  (AsOfDB. origin time-point))
+  (AsOfDB. origin time-point (volatile! nil)))
 
 (defn connection-from-reader [conn-id]
   (:conn (@*connections* conn-id)))

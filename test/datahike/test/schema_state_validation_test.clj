@@ -14,13 +14,20 @@
    over both paths and any datom order, with data-backed checks."
   (:require
    [clojure.test :refer [deftest is testing]]
-   [datahike.api :as d]))
+   [datahike.api :as d]
+   [datahike.db.transaction :as tx]
+   [datahike.index.interface :as di]))
 
-(defn- fresh-conn []
-  (let [cfg {:store {:backend :memory :id (random-uuid)}
-             :schema-flexibility :write}]
-    (d/create-database cfg)
-    (d/connect cfg)))
+(defn- fresh-conn
+  ([] (fresh-conn {}))
+  ([extra-cfg]
+   (let [cfg (merge {:store {:backend :memory :id (random-uuid)}
+                     :schema-flexibility :write
+                     ;; most tests here exercise the backfill contract
+                     :allow-index-backfill? true}
+                    extra-cfg)]
+     (d/create-database cfg)
+     (d/connect cfg))))
 
 (defn- schema-error? [f]
   (try (f) false
@@ -33,6 +40,132 @@
                       (= :transact/schema (:error (ex-data ex))) true
                       :else (recur (ex-cause ex))))
               (re-find #":transact/schema" (str (.getMessage e))))))))
+
+(defn- avet-values [db attr]
+  (->> (di/-seq (:avet db))
+       (keep (fn [^datahike.datom.Datom datom]
+               (when (= attr (.-a datom)) (.-v datom))))
+       sort
+       vec))
+
+(deftest index-enabled-after-creating-and-populating-an-attribute
+  (doseq [refs? [false true] history? [false true]]
+    (let [conn (fresh-conn {:attribute-refs? refs? :keep-history? history?})
+          seen (atom nil)
+          observations (fn [db]
+                         (mapv (fn [order] (set (map :v (d/datoms db order :item/key))))
+                               [:aevt :avet]))
+          tx [{:db/ident :item/key :db/valueType :db.type/string
+               :db/cardinality :db.cardinality/one}
+              {:db/id "one" :item/key "former"}
+              [:db/add "one" :item/key "early"]
+              [:db/add :item/key :db/index true]
+              [:db.fn/call (fn [db] (reset! seen (observations db)) [])]
+              {:db/id "two" :item/key "late"}]]
+      (try
+        (let [report (d/transact conn tx)
+              db (:db-after report)]
+          (is (= [#{"early"} #{"early"}] @seen))
+          (is (= [#{"early" "late"} #{"early" "late"}] (observations db)))
+          (when history?
+            (is (= (set (map (juxt :e :a :v :tx :added) (d/datoms (d/history db) :aevt :item/key)))
+                   (set (map (juxt :e :a :v :tx :added) (d/datoms (d/history db) :avet :item/key)))))))
+        (finally (d/release conn))))))
+
+(deftest rename-of-an-indexed-attribute-ref-reuses-its-index
+  (let [conn (fresh-conn {:attribute-refs? true :keep-history? true})]
+    (try
+      (d/transact conn [{:db/ident :item/old :db/valueType :db.type/string
+                         :db/cardinality :db.cardinality/one :db/unique :db.unique/value}])
+      (d/transact conn [{:db/id "one" :item/old "visible"}])
+      (let [eid (:db/id (d/entity @conn :item/old))
+            backfilled (atom [])
+            backfill @#'tx/backfill-attribute]
+        (with-redefs-fn {#'tx/backfill-attribute
+                         (fn [db ident] (swap! backfilled conj ident) (backfill db ident))}
+          #(d/transact conn [[:db/add eid :db/ident :item/renamed]]))
+        (is (empty? @backfilled))
+        (is (= ["visible"] (mapv :v (d/datoms @conn :avet :item/renamed)))))
+      (finally (d/release conn)))))
+
+(deftest toggling-an-index-on-a-new-attribute
+  (let [conn (fresh-conn)
+        schema {:db/ident :item/key :db/valueType :db.type/string
+                :db/cardinality :db.cardinality/one :db/index true}]
+    (try
+      (let [db (:db-after
+                (d/transact conn [schema {:db/id "one" :item/key "removed"}
+                                  [:db/retract :item/key :db/index true]
+                                  [:db/add "one" :item/key "kept"]
+                                  [:db/add :item/key :db/index true]]))]
+        (is (= ["kept"] (mapv :v (d/datoms db :avet :item/key)))))
+      (finally (d/release conn)))))
+
+(deftest unique-enabled-after-creating-and-populating-an-attribute
+  (let [conn (fresh-conn)
+        spec {:db/ident :item/key :db/valueType :db.type/string
+              :db/cardinality :db.cardinality/one}
+        unique [:db/add :item/key :db/unique :db.unique/value]
+        rows [spec {:db/id "one" :item/key "duplicate"} {:db/id "two" :item/key "duplicate"}]]
+    (try
+      (is (schema-error? #(d/transact conn (conj rows unique))))
+      (is (nil? (get-in @conn [:schema :item/key])))
+      (let [report (d/transact conn [spec {:db/id "one" :item/key "first"} unique
+                                     [:db/add [:item/key "first"] :item/key "second"]])]
+        (is (= ["second"] (mapv :v (d/datoms (:db-after report) :avet :item/key)))))
+      (finally (d/release conn)))))
+
+(deftest db-index-can-be-disabled-without-stranding-avet
+  (let [conn (fresh-conn)
+        _ (d/transact conn [{:db/ident :age
+                             :db/valueType :db.type/long
+                             :db/cardinality :db.cardinality/one}])
+        _ (d/transact conn [{:db/id 1 :age 10} {:db/id 2 :age 20}])
+        _ (d/transact conn [[:db/add :age :db/index true]])
+        indexed-db (d/db conn)]
+    (is (= [10 20] (avet-values indexed-db :age)))
+
+    (d/transact conn [[:db/retract :age :db/index true]])
+    (let [disabled-db (d/db conn)]
+      (is (false? (boolean (get-in disabled-db [:schema :age :db/index]))))
+      (is (empty? (avet-values disabled-db :age))
+          "the disabling root contains no stale current AVET entries")
+      (is (= [10 20] (avet-values indexed-db :age))
+          "the immutable database value from before the transition is unchanged"))
+
+    (d/transact conn [[:db/retract 1 :age 10]
+                      [:db/add 1 :age 30]
+                      [:db/add 3 :age 40]])
+    (is (empty? (avet-values (d/db conn) :age))
+        "later writes do not repopulate a disabled index")
+
+    (d/transact conn [[:db/add :age :db/index true]])
+    (is (= [20 30 40] (avet-values (d/db conn) :age))
+        "re-enabling uses the existing backfill and sees every current value")))
+
+(deftest disabling-explicit-index-preserves-intrinsic-avet-indices
+  (let [conn (fresh-conn)
+        _ (d/transact
+           conn
+           [{:db/ident :email
+             :db/valueType :db.type/string
+             :db/cardinality :db.cardinality/one
+             :db/unique :db.unique/identity
+             :db/index true}
+            {:db/ident :friend
+             :db/valueType :db.type/ref
+             :db/cardinality :db.cardinality/one
+             :db/index true}])
+        _ (d/transact conn [{:db/id 1 :email "one@example.com" :friend 2}
+                            {:db/id 2 :email "two@example.com"}])]
+    (d/transact conn [[:db/retract :email :db/index true]
+                      [:db/retract :friend :db/index true]])
+    (let [db (d/db conn)]
+      (is (= ["one@example.com" "two@example.com"]
+             (avet-values db :email))
+          "unique attributes remain indexed after their redundant flag is removed")
+      (is (= [2] (avet-values db :friend))
+          "reference attributes retain the AVET required by ref semantics"))))
 
 (deftest raw-vector-unique-over-duplicates-rejected
   (let [conn (fresh-conn)]
@@ -52,15 +185,20 @@
       (d/transact conn [{:email "a@y.z"}])
       ;; raw add — an entity map would UPSERT rather than violate uniqueness
       (is (thrown? Exception (d/transact conn [[:db/add 999 :email "a@y.z"]])))))
-  (testing "unique on a USED attribute is rejected even without duplicates:
-            pre-existing datoms are absent from AVET, so validate-datom could
-            never see them — the constraint would be silently unenforceable
-            against old values"
+  (testing "unique on a USED attribute (no duplicates) is accepted and the
+            index-backfill migration makes it enforceable against the
+            PRE-EXISTING values: validate-datom consults AVET, which the
+            backfill populated"
     (let [conn (fresh-conn)]
       (d/transact conn [{:db/ident :email :db/valueType :db.type/string
                          :db/cardinality :db.cardinality/one}])
       (d/transact conn [{:email "a@y.z"} {:email "b@y.z"}])
-      (is (schema-error? #(d/transact conn [[:db/add :email :db/unique :db.unique/identity]]))))))
+      (is (d/transact conn [[:db/add :email :db/unique :db.unique/identity]]))
+      ;; old value is now visible to uniqueness enforcement (raw add — an
+      ;; entity map would UPSERT rather than violate)
+      (is (thrown? Exception (d/transact conn [[:db/add 999 :email "a@y.z"]])))
+      ;; and lookup refs resolve through the backfilled AVET
+      (is (some? (d/entity (d/db conn) [:email "b@y.z"]))))))
 
 (deftest raw-vector-valuetype-change-with-data-rejected
   (let [conn (fresh-conn)]
@@ -144,3 +282,18 @@
                             {:db/ident :t3 :db/valueType :db.type/tuple
                              :db/cardinality :db.cardinality/one
                              :db/tupleAttrs [:a :b]}])))))
+
+(deftest backfill-is-opt-in
+  (testing "without :allow-index-backfill? the historical rejection holds:
+            enabling :db/index or :db/unique on a USED attribute is refused;
+            an unused attribute is accepted as before"
+    (let [conn (fresh-conn {:allow-index-backfill? false})]
+      (d/transact conn [{:db/ident :email :db/valueType :db.type/string
+                         :db/cardinality :db.cardinality/one}
+                        {:db/ident :spare :db/valueType :db.type/string
+                         :db/cardinality :db.cardinality/one}])
+      (d/transact conn [{:db/id 1 :email "a@y.z"}])
+      (is (schema-error? #(d/transact conn [[:db/add :email :db/index true]])))
+      (is (schema-error? #(d/transact conn [[:db/add :email :db/unique :db.unique/identity]])))
+      ;; unused attribute: no migration needed, accepted without the flag
+      (is (d/transact conn [[:db/add :spare :db/unique :db.unique/identity]])))))

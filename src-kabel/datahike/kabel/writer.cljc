@@ -1,5 +1,5 @@
 (ns ^:no-doc datahike.kabel.writer
-  "KabelWriter for remote transactions via kabel/distributed-scope.
+  "KabelWriter for remote transactions via kabel.remote.
 
    The KabelWriter sends transactions to a remote peer that owns the database,
    waits for the transaction to complete, and coordinates with konserve-sync
@@ -14,13 +14,15 @@
    ```"
   (:require [datahike.writer :as writer :refer [PWriter]]
             [datahike.writing :as dw]
-            [datahike.query :as dq]
-            [datahike.kabel.fressian-handlers :as fh]
+            [datahike.connections :refer [invalidate-store-connections!]]
+            [datahike.store :as dstore]
             [datahike.tools :refer [throwable-promise]]
-            [is.simm.distributed-scope :as ds]
+            [kabel.pubsub :as pubsub]
+            [kabel.remote :as remote]
+            [konserve-sync.transport.kabel-pubsub :as kp]
             [superv.async :refer [<?-]]
-            #?(:clj [clojure.core.async :refer [go put! promise-chan close!]]
-               :cljs [clojure.core.async :refer [go put! promise-chan close!]])
+            #?(:clj [clojure.core.async :refer [go put! promise-chan timeout]]
+               :cljs [clojure.core.async :refer [go put! promise-chan timeout]])
             #?(:clj [replikativ.logging :as log]
                :cljs [replikativ.logging :as log :include-macros true])))
 
@@ -66,89 +68,149 @@
 ;; KabelWriter Implementation
 ;; =============================================================================
 
+(defn await-topic-release!
+  "Yield true once the subscription `peer` holds on `topic` right now is gone.
+   Kabel's unsubscribe is idempotent (a cancellation already in flight is
+   joined, not repeated), so this only has to be pinned to the subscription's
+   generation: a newer subscription made meanwhile on the same topic is left
+   alone. Yields an exception after `timeout-ms` or on a refused unsubscribe."
+  ([peer topic timeout-ms] (await-topic-release! peer topic timeout-ms nil))
+  ([peer topic timeout-ms expected-strategy]
+   (let [generation (:generation (pubsub/subscription peer topic))
+         ;; The expected owner is checked by Kabel in the SAME transition that
+         ;; claims cancellation, not by an asynchronous read before unsubscribe.
+         result (when generation
+                  (if expected-strategy
+                    (pubsub/unsubscribe! peer #{topic} {:expected-strategies {topic expected-strategy}})
+                    (kp/unsubscribe-store! peer topic)))]
+     (go
+       (if (nil? generation)
+         true
+         (let [[v _] (clojure.core.async/alts! [result
+                                                (timeout timeout-ms)])]
+           (cond
+             (and (map? v) (:error v)) (let [e (:error v)]
+                                         (if (instance? #?(:clj Throwable :cljs js/Error) e)
+                                           e
+                                           (ex-info "Store unsubscribe refused"
+                                                    {:type :datahike.kabel/unsubscribe-failed :topic topic :error e})))
+             (not= generation (:generation (pubsub/subscription peer topic))) true
+             :else (ex-info "Store subscription did not release in time"
+                            {:type :datahike.kabel/unsubscribe-timeout :topic topic}))))))))
+
+(def default-sync-timeout-ms
+  "How long a write waits for its own effect to replicate back before it
+   fails; a lost sync must not park a caller forever."
+  120000)
+
 (defrecord KabelWriter
            [peer-id        ; UUID of the remote peer that owns the database
+            local-peer     ; the local kabel peer connected to it, or nil
             store-id       ; UUID identifying the store/database (from store :id)
-            store-config   ; Store config for fressian handler registry cleanup
-            pending-txs    ; atom: {expected-max-tx -> {:tx-report ... :ch promise-chan}}
+            branch         ; branch whose head this writer advances
+            store-config   ; Store identity/configuration; registry lifetime is branch-shared
+            pending-txs    ; atom: {request-id -> {:expected-max-tx ... :tx-report ... :ch promise-chan}}
             current-max-tx ; atom: current synced max-tx from konserve-sync
             listeners      ; atom: set of listen! callbacks to fire on tx completion
             conn-atom]     ; atom: reference to the connection (set after connect)
 
   PWriter
 
-  (-dispatch! [_ {:keys [op args] :as arg-map}]
+  (-dispatch! [_ arg-map]
     (let [result-ch (promise-chan)
+          request-id (random-uuid)
           ;; Global dispatch handler - store-id is passed in the request
-          remote-fn 'datahike.kabel/dispatch]
+          remote-fn 'datahike.kabel/dispatch
+          finalize! (fn [remote-result]
+                      (swap! pending-txs dissoc request-id)
+                      ;; Reconstruct tx-report with live DBs from connection's store
+                      (let [conn @conn-atom
+                            store (:store @(:wrapped-atom conn))
+                            final-tx-report (reconstruct-tx-report remote-result store)]
+                        ;; Fire listeners for this transaction
+                        (doseq [callback @listeners]
+                          (try
+                            (callback final-tx-report)
+                            (catch #?(:clj Exception :cljs js/Error) e
+                              (log/error "Error in listen! callback" e))))
+                        (put! result-ch final-tx-report)))]
       (go
         (try
-          ;; 1. Send to remote peer via distributed-scope
-          (let [remote-result (<?- (ds/invoke-remote peer-id
-                                                     remote-fn
-                                                     {:store-id store-id
-                                                      :arg-map arg-map}))]
-            (if (instance? #?(:clj Throwable :cljs js/Error) remote-result)
+          ;; 1. Send to remote peer
+          ;; kabel resolves a nil local peer through its route registry
+          (let [remote-result (<?- (remote/invoke local-peer peer-id
+                                                  remote-fn
+                                                  {:store-id store-id
+                                                   :branch branch
+                                                   :request-id request-id
+                                                   :arg-map arg-map}))
+                expected-max-tx (get-in remote-result [:db-after :max-tx])]
+            (cond
               ;; Remote error - return immediately
+              (instance? #?(:clj Throwable :cljs js/Error) remote-result)
               (put! result-ch remote-result)
 
-              ;; 2. Wait for sync to catch up before returning
-              ;; Keep full tx-report from remote, release when synced
-              (let [expected-max-tx (get-in remote-result [:db-after :max-tx])
-                    wait-ch (promise-chan)]
+              ;; Not a transaction report: gc-storage! returns a set, the
+              ;; secondary-index ops a status map. Nothing to wait for.
+              (not (number? expected-max-tx))
+              (put! result-ch remote-result)
 
-                ;; Register waiter with full tx-report
-                (swap! pending-txs assoc expected-max-tx
-                       {:tx-report remote-result :ch wait-ch})
+              ;; 2. Wait for sync to catch up before returning; keep the full
+              ;; tx-report from the remote and release it once synced.
+              :else
+              (let [wait-ch (promise-chan)]
+                (swap! pending-txs assoc request-id
+                       {:expected-max-tx expected-max-tx
+                        :tx-report remote-result
+                        :ch wait-ch})
+                (if (>= @current-max-tx expected-max-tx)
+                  ;; Already synced: the sync may have arrived before the RPC returned
+                  (finalize! remote-result)
+                  ;; Bounded: the server applied the write, and a caller parked
+                  ;; forever could never learn that.
+                  (let [[v port] (clojure.core.async/alts! [wait-ch (timeout default-sync-timeout-ms)])]
+                    (cond
+                      ;; shutdown delivers its error on the wait channel
+                      (and (= port wait-ch) (instance? #?(:clj Throwable :cljs js/Error) v))
+                      (do (swap! pending-txs dissoc request-id)
+                          (put! result-ch v))
 
-                ;; Helper to finalize and return tx-report
-                (let [finalize-and-return!
-                      (fn []
-                        (swap! pending-txs dissoc expected-max-tx)
-                        ;; Reconstruct tx-report with live DBs from connection's store
-                        (let [conn @conn-atom
-                              store (:store @(:wrapped-atom conn))
-                              final-tx-report (reconstruct-tx-report remote-result store)]
-                          ;; Fire listeners for this transaction
-                          (doseq [callback @listeners]
-                            (try
-                              (callback final-tx-report)
-                              (catch #?(:clj Exception :cljs js/Error) e
-                                (log/error "Error in listen! callback" e))))
-                          ;; Return reconstructed tx-report
-                          (put! result-ch final-tx-report)))]
+                      (= port wait-ch)
+                      (finalize! remote-result)
 
-                  ;; Check if already synced (sync may have arrived before RPC returned)
-                  (if (>= @current-max-tx expected-max-tx)
-                    (finalize-and-return!)
-
-                    ;; Wait indefinitely for sync (no timeout)
-                    ;; Cleanup happens on shutdown or connection close
-                    (do
-                      (<?- wait-ch)
-                      (finalize-and-return!)))))))
-          (catch #?(:clj Exception :cljs js/Error) e
+                      :else
+                      (do (swap! pending-txs dissoc request-id)
+                          (put! result-ch
+                                (ex-info "Transaction applied on the server but its sync did not arrive in time"
+                                         {:type :kabel/sync-timeout
+                                          :request-id request-id
+                                          :expected-max-tx expected-max-tx
+                                          :timeout-ms default-sync-timeout-ms})))))))))
+          (catch #?(:clj Throwable :cljs :default) e
             (log/error "Error in KabelWriter dispatch" e)
-            (put! result-ch e))))
+            (put! result-ch (if (instance? #?(:clj Throwable :cljs js/Error) e)
+                              e
+                              (ex-info "KabelWriter dispatch failed" {:error e}))))))
       result-ch))
 
   (-streaming? [_]
     ;; KabelWriter streams updates via konserve-sync
     true)
 
-  (-shutdown [_]
-    ;; Cancel all pending waiters with shutdown error
-    (let [shutdown-error (ex-info "Writer shutdown" {:type :writer-shutdown})]
-      (doseq [[max-tx {:keys [ch]}] @pending-txs]
-        (put! ch shutdown-error))
+  (-shutdown [this]
+    ;; Publication is fenced synchronously. Only the attached subscription
+    ;; controller owns physical cleanup; a manually constructed writer has no
+    ;; authority to unsubscribe somebody else's current strategy on this topic.
+    (let [subscription-close (when-let [close! (:sync-close! this)] (close!))
+          shutdown-error (ex-info "Writer shutdown" {:type :writer-shutdown})]
+      (doseq [[_ {:keys [ch]}] @pending-txs] (put! ch shutdown-error))
       (reset! pending-txs {})
-      ;; Unregister store from fressian handlers
-      (when store-config
-        (fh/unregister-store! store-config))
-      ;; Return closed channel to signal completion
-      (let [ch (promise-chan)]
-        (put! ch true)
-        ch))))
+      ;; Connection retirement owns the reconstruction lease and native store.
+      ;; A standalone writer cannot unregister by UUID: that could remove a
+      ;; sibling or replacement. Shutdown alone joins only its subscription.
+      (if subscription-close
+        subscription-close
+        (doto (promise-chan) (put! true))))))
 
 ;; =============================================================================
 ;; Connection Reference
@@ -181,7 +243,7 @@
     (reset! current-max-tx new-max-tx)
 
     ;; Resolve any pending transactions that are now synced
-    (doseq [[expected-max-tx {:keys [ch]}] @pending-txs]
+    (doseq [[_ {:keys [expected-max-tx ch]}] @pending-txs]
       (when (>= new-max-tx expected-max-tx)
         (put! ch :synced)))))
 
@@ -201,36 +263,32 @@
    - stored-db: The stored db value from konserve-sync (may be nil for deletes)"
   [conn stored-db]
   (when stored-db
-    (let [wrapped-atom (:wrapped-atom conn)
-          current-state @wrapped-atom
-          writer (:writer current-state)
+    (let [wrapped-atom (:wrapped-atom conn)]
+      (loop []
+        (let [current-state @wrapped-atom]
+          (when-not (= :released current-state)
+            (let [writer (:writer current-state)
           ;; Get the prepared store and storage from the connection
-          conn-store (:store current-state)
+                  conn-store (:store current-state)
           ;; Convert stored format to live DB (roots already EAGER from the canonical read handler)
-          live-db (dw/stored->db stored-db conn-store)
-          ;; Propagate query cache from old DB to new DB
-          ;; Get modified attrs from pending tx-report if available
-          max-tx (:max-tx live-db)
-          pending-entry (when writer
-                          (get @(:pending-txs writer) max-tx))
-          tx-data (get-in pending-entry [:tx-report :tx-data])
-          _ (when tx-data
-              ;; Known tx: selective invalidation
-              (let [rim (:ref-ident-map live-db)
-                    modified-attrs (into #{} (comp (map :a) (filter some?)
-                                                   (map (fn [a] (if (and rim (number? a)) (get rim a a) a)))) tx-data)]
-                (dq/propagate-query-cache current-state live-db modified-attrs)))
+                  live-db (dw/stored->db stored-db conn-store)
+          ;; Do not propagate the old query-cache bucket. A synchronized
+          ;; snapshot may combine our pending reports with foreign writes, so
+          ;; their tx-data is not a complete old->new change set. Selective
+          ;; propagation with an incomplete set can retain stale results; the
+          ;; new DB key safely starts cold instead.
           ;; Merge new db with connection state (preserve writer, store, etc.)
-          new-state (assoc live-db
-                           :store conn-store
-                           :writer writer)]
+                  new-state (assoc live-db
+                                   :store conn-store
+                                   :writer writer)]
       ;; Update connection
-      (reset! wrapped-atom new-state)
-      (log/trace "Updated connection db via sync" {:max-tx (:max-tx live-db)})
-
-      ;; Notify writer of sync (resolves pending transactions)
-      (when writer
-        (on-sync-update! writer (:max-tx live-db))))))
+          ;; release may fence this connection while reconstructing the head.
+          ;; Never reset a released connection back to a live DB.
+              (if (compare-and-set! wrapped-atom current-state new-state)
+                (do
+                  (log/trace "Updated connection db via sync" {:max-tx (:max-tx live-db)})
+                  (when writer (on-sync-update! writer (:max-tx live-db))))
+                (recur)))))))))
 
 ;; =============================================================================
 ;; Listener Management
@@ -257,27 +315,37 @@
    Parameters:
    - peer-id: UUID of the remote peer that owns the database
    - store-id: UUID identifying the store/database (extracted from store :id)
-   - store-config: Store config for fressian handler registry cleanup on shutdown
+   - branch: branch whose head the remote writer must advance (default :db)
+   - store-config: Store identity/configuration (registry lifetime is branch-shared)
 
    Returns a KabelWriter instance."
-  [peer-id store-id store-config]
-  (->KabelWriter peer-id
-                 store-id
-                 store-config
-                 (atom {})   ; pending-txs
-                 (atom 0)    ; current-max-tx
-                 (atom #{})  ; listeners
-                 (atom nil))) ; conn-atom - set via set-connection! after d/connect
+  ([peer-id store-id store-config]
+   (kabel-writer peer-id store-id :db store-config))
+  ([peer-id store-id branch store-config]
+   (kabel-writer peer-id nil store-id branch store-config))
+  ([peer-id local-peer store-id branch store-config]
+   (->KabelWriter peer-id
+                  local-peer
+                  store-id
+                  branch
+                  store-config
+                  (atom {})   ; pending-txs
+                  (atom 0)    ; current-max-tx
+                  (atom #{})  ; listeners
+                  (atom nil)))) ; conn-atom - set via set-connection! after d/connect
 
 ;; =============================================================================
 ;; Multimethod Extensions
 ;; =============================================================================
 
 (defmethod writer/create-writer :kabel
-  [{:keys [peer-id store-config]} _connection]
+  [{:keys [peer-id local-peer store-config branch]} connection]
   ;; Extract store-id from store config :id
-  (let [store-id (:id store-config)]
-    (kabel-writer peer-id store-id store-config)))
+  (let [store-id (:id store-config)
+        branch (or branch
+                   (some-> connection :wrapped-atom deref :config :branch)
+                   :db)]
+    (kabel-writer peer-id local-peer store-id branch store-config)))
 
 (defmethod writer/create-database :kabel
   [config & _args]
@@ -289,9 +357,9 @@
     (go
       (try
         ;; Global create-database handler - config contains store-id
-        (let [result (<?- (ds/invoke-remote peer-id
-                                            'datahike.kabel/create-database
-                                            {:config remote-config}))]
+        (let [result (<?- (remote/invoke (get-in config [:writer :local-peer]) peer-id
+                                         'datahike.kabel/create-database
+                                         {:config remote-config}))]
           (#?(:clj deliver :cljs put!) p result))
         (catch #?(:clj Exception :cljs js/Error) e
           (log/error "Error in create-database :kabel" e)
@@ -307,9 +375,21 @@
     (go
       (try
         ;; Global delete-database handler - config contains store-id
-        (let [result (<?- (ds/invoke-remote peer-id
-                                            'datahike.kabel/delete-database
-                                            {:config remote-config}))]
+        (let [result (<?- (remote/invoke (get-in config [:writer :local-peer]) peer-id
+                                         'datahike.kabel/delete-database
+                                         {:config remote-config}))]
+          ;; Same reason as the :datahike-server backend: the delete happened on
+          ;; the remote peer, so nothing here has touched THIS process's
+          ;; connection registry. Left alone, a later `d/connect` with the same
+          ;; config hands back a connection whose head belongs to the deleted
+          ;; database. Only on success -- a failed delete must leave the
+          ;; connection usable.
+          ;;
+          ;; The server side needs no equivalent: its handler already releases
+          ;; every registered branch connection before deleting
+          ;; (kabel/handlers.cljc), and the delete itself goes through
+          ;; `-delete-database*`, which invalidates.
+          (invalidate-store-connections! (dstore/store-identity (:store config)))
           (#?(:clj deliver :cljs put!) p result))
         (catch #?(:clj Exception :cljs js/Error) e
           (log/error "Error in delete-database :kabel" e)

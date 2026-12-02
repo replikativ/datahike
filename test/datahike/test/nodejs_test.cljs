@@ -1,10 +1,12 @@
 (ns datahike.test.nodejs-test
-  (:require [cljs.test :refer [deftest is async] :as t]
+  (:require [cljs.test :refer [deftest is async testing] :as t]
             [cljs.reader]
             [datahike.api :as d]
             [datahike.index.audit :as ia]
             [datahike.audit :as audit]
             [datahike.online-gc :as online-gc]
+            [datahike.writing :as dw]
+            [taoensso.trove :as trove]
             [konserve.core :as k]
             [fress.impl.bigdec :as fbd] ;; cljs BigDecimal — :db.type/bigdec value type
             [konserve.node-filestore :as nfs] ;; Register :file backend for Node.js
@@ -17,7 +19,10 @@
             [datahike.test.cljs-pattern-scan-test]
             [datahike.test.optimistic-test]
             [datahike.test.reference-test]
+            [datahike.test.purge-reference-test]
+            [datahike.test.dependency-tracking-test]
             [datahike.test.valid-time-test]
+            [datahike.test.backfill-effects-portable-test]
             ;; Portable query suites — exercise the query-engine paths that were
             ;; JVM-only (NOT-JOIN, OR, aggregates, recursive rules) on cljs too.
             [datahike.test.time-variance-test]
@@ -25,11 +30,29 @@
             [datahike.test.query-or-test]
             [datahike.test.query-aggregates-test]
             [datahike.test.query-rules-test]
+            [datahike.test.query-language-test]
+            ;; The binding-seam law. It is .cljc, but a .cljc test only runs on
+            ;; cljs if it is listed HERE — and that gap is exactly why a CLJS
+            ;; merge kernel kept the pre-law behaviour while every JVM run was
+            ;; green. Same shape as #917: the twin nobody executed.
+            [datahike.test.array-test]
+            [datahike.test.query-binding-seam-test]
+            [datahike.test.query-collection-binding-test]
+            [datahike.test.query-resource-test]
+            [datahike.test.query-join-resource-test]
+            [datahike.test.query-resource-integration-test]
+            [datahike.test.query-resource-additional-test]
+            [datahike.test.query-probe-value-test]
+            [datahike.test.query-scan-resource-test]
+            [datahike.test.query-lookup-resource-test]
             ;; Background GC (start-background-gc! / gc-storage!) — portable smoke.
             [datahike.test.background-gc-test]
+            [datahike.test.metrics-test]
             ;; :db.type/store-ref — blob GC contract, content-addressing, external
             ;; blobs (mark-without-sweep). Exercises with-unreferenced-writes on cljs.
             [datahike.test.store-ref-test]
+            [datahike.test.store-registry-test]
+            [datahike.kabel.cleanup-async-test]
             [datahike.test.async-storage-test]
             ;; konserve-sync reachability walker — follows store-ref values so a
             ;; referenced blob replicates (a browser subscriber walks the same way).
@@ -38,13 +61,56 @@
             [datahike.test.experimental.graph-util-test]
             [datahike.test.experimental.graph-test]
             [datahike.test.experimental.anomaly-test]
+            ;; datahike.experimental.diff — the async arm of diff/tx-range, which
+            ;; only cljs executes.
+            [datahike.test.experimental-diff-portable-test]
+            ;; import-source on Node in the mode Node actually uses (no :sync?).
+            ;; `default-sync?` is FALSE here, so the async path is the DEFAULT —
+            ;; and it is the one that broke while being written.
+            ;; NOTE: requiring is NOT enough — `-main` below enumerates the
+            ;; namespaces it runs, so a namespace added here and not there
+            ;; compiles, reports nothing, and leaves the suite total unchanged.
+            [datahike.test.migrate-import-source-node-test]
             ;; Weighted LRU query-cache — the cljs WeightedLRU deftype has its
             ;; own implementation, so cover it (unit + test.check property) here.
             [datahike.test.lru-weighted-test]
             [datahike.test.lru-weighted-property-test]
             ;; Attribute-value constraints — registry resolution (pure, here)
             ;; and an async enforcement test below.
-            [datahike.test.attr-preds-test]))
+            [datahike.test.attr-preds-test]
+            [datahike.test.tx-preds-test]
+            [datahike.test.listener-ack-test]
+            ;; Dump digests. A dump written on the JVM is verified here, so the
+            ;; SHA-256 and the xor64+sum64 semantic digest must come out
+            ;; bit-identical — and 64-bit arithmetic is exactly what cljs does
+            ;; not have. Pinned against literal constants on both platforms.
+            [datahike.test.migrate-digest-test]
+            ;; The konserve-store dump medium, async — the only mode that exists
+            ;; here, and the branch the JVM suite never exercises.
+            [datahike.test.migrate-store-test]
+            ;; The filesystem seam. A dump directory is a FORMAT — plain files,
+            ;; byte-identical whoever wrote them — so Node has to produce the
+            ;; same bytes the JVM does, through entirely different code.
+            [datahike.test.migrate-fs-test]
+            ;; The portable half of `migrate` — capabilities, the memory
+            ;; estimate, norm-val's typed arrays. Nothing on cljs REQUIRED
+            ;; `migrate.manifest`, so none of its cljs branches were even
+            ;; compiled until this.
+            [datahike.test.migrate-manifest-test]
+            ;; Blob content ids must be IDENTICAL across platforms — the id is
+            ;; the datom value, the konserve key AND the dump filename.
+            [datahike.test.blob-identity-test]
+            ;; the external merge sort, which runs here now that it no longer
+            ;; speaks java.io.File and java.util.PriorityQueue.
+            [datahike.test.migrate-sort-test]
+            [datahike.test.sort-test]
+            [datahike.test.value-comparison-test]
+            ;; the streaming bulk index build, which runs here now that
+            ;; persistent-sorted-set has a cljs `from-sorted-seq`.
+            [datahike.test.bulk-build-node-test]
+            ;; export/import ON NODE — the point of the whole conversion.
+            [datahike.test.migrate-node-test]
+            [datahike.test.migrate-fault-node-test]))
 
 ;; Hook cljs.test's end-of-run callback so the Node process exits with
 ;; status 0 only when all tests pass. The previous setup always exited
@@ -53,13 +119,85 @@
 (defmethod t/report [::t/default :end-run-tests] [m]
   (.exit js/process (if (t/successful? m) 0 1)))
 
-(def fs (nodejs/require "fs"))
-(def path (nodejs/require "path"))
-(def os (nodejs/require "os"))
+(def ^js fs (nodejs/require "fs"))
+(def ^js path (nodejs/require "path"))
+(def ^js os (nodejs/require "os"))
 
 (defn tmp-dir []
   (let [dir (path.join (os.tmpdir) (str "datahike-node-test-" (rand-int 100000)))]
     dir))
+
+(defn tmp-path
+  "`nm` under the platform's temp directory.
+
+   The paths built with this are deliberately FIXED, unlike everything reached
+   through `tmp-dir` above: each one is either an artifact a JVM script drops
+   for a probe test to pick up, or a store left behind on purpose so the
+   buffering can be inspected afterwards. A fresh unique directory would defeat
+   both. Only the ROOT stops being assumed to be a POSIX `/tmp`."
+  [nm]
+  (path.join (os.tmpdir) nm))
+
+(deftest transaction-backfill-option-is-local-in-cljs
+  (async done
+         (go
+           (let [cfg {:store {:backend :memory :id (random-uuid)}
+                      :schema-flexibility :write :allow-index-backfill? false}]
+             (<! (d/create-database cfg))
+             (let [conn (d/connect cfg)]
+               (try
+                 (<! (d/transact! conn
+                                  (mapv (fn [ident]
+                                          {:db/ident ident :db/valueType :db.type/string
+                                           :db/cardinality :db.cardinality/one})
+                                        [:option/left :option/right])))
+                 (<! (d/transact! conn [{:option/left "left" :option/right "right"}]))
+                 (let [report (<! (d/transact!
+                                   conn {:tx-data [{:db/ident :option/left :db/index true}]
+                                         :tx-options {:allow-index-backfill? true}}))]
+                   (is (some? (:db-after report)))
+                   (is (= 1 (count (d/datoms (d/db conn) :avet :option/left "left"))))
+                   (is (false? (get-in (d/db conn) [:config :allow-index-backfill?]))))
+                 (is (instance? js/Error
+                                (<! (d/transact! conn [{:db/ident :option/right :db/index true}]))))
+                 (catch :default e (is false (str e)))
+                 (finally
+                   (d/release conn)
+                   (<! (d/delete-database cfg))
+                   (done))))))))
+
+(deftest ordered-unique-upgrade-in-cljs
+  (async done
+         (go
+           (let [cfg {:store {:backend :memory :id (random-uuid)}
+                      :schema-flexibility :write}]
+             (<! (d/create-database cfg))
+             (let [conn (d/connect cfg)]
+               (try
+                 (doseq [indexed? [false true]]
+                   (let [attr (if indexed? :ordered/indexed :ordered/unindexed)
+                         upgrade {:tx-data [[:db/add attr :db/unique :db.unique/value]]
+                                  :tx-options {:allow-index-backfill? true}}]
+                     (<! (d/transact! conn [{:db/ident attr :db/valueType :db.type/string
+                                             :db/cardinality :db.cardinality/one
+                                             :db/index indexed?}]))
+                     (<! (d/transact! conn [[:db/add 100 attr "z"]
+                                            [:db/add 101 attr "a"]
+                                            [:db/add 102 attr "z"]]))
+                     (let [before (d/db conn)]
+                       (is (instance? js/Error (<! (d/transact! conn upgrade))))
+                       (is (= (:max-tx before) (:max-tx (d/db conn)))))
+                     (let [report (<! (d/transact! conn
+                                                   (update upgrade :tx-data
+                                                           #(into [[:db/add 102 attr "b"]] %))))]
+                       (is (some? (:db-after report)))
+                       (is (= ["a" "b" "z"]
+                              (mapv :v (d/datoms (d/db conn) :avet attr)))))))
+                 (catch :default e (is false (str e)))
+                 (finally
+                   (d/release conn)
+                   (<! (d/delete-database cfg))
+                   (done))))))))
 
 (deftest bigdec-roundtrip-test
   ;; :db.type/bigdec must accept a fress `Bigdec` (unscaled js/BigInt + scale) in
@@ -122,6 +260,16 @@
                                                         {:name "Bob" :age 25}]))]
                    (is (:db-after tx-report) "Data transacted")
                    (is (pos? (count (:tx-data tx-report))) "Datoms were added"))
+
+            ;; A new file database compresses with zstd: recorded with the
+            ;; database, and byte 2 in the header of what it wrote
+                 (is (= {:type :zstd} (get-in @conn [:config :store :config :encoding :compressor]))
+                     "zstd recorded for the new database")
+                 (let [fs (js/require "fs")
+                       blobs (filter #(.endsWith % ".ksv") (js->clj (.readdirSync fs dir)))]
+                   (is (seq blobs) "blobs written")
+                   (is (= #{2} (set (map #(aget (.readFileSync fs (str dir "/" %)) 2) blobs)))
+                       "every blob is zstd"))
 
             ;; Verify data via datoms API
                  (let [all-datoms (vec (d/datoms @conn :eavt))
@@ -305,6 +453,57 @@
                (finally
                  (done)))))))
 
+(deftest opaque-secondary-generation-roots-survive-cljs-test
+  (testing "CLJS preserves JVM-owned immutable secondary addresses without loading their adapters"
+    (async done
+           (go
+             (let [dir (tmp-dir)
+                   cfg {:store {:backend :file :path dir :id (random-uuid)}
+                        :keep-history? false
+                        :schema-flexibility :write}
+                   key-map {:type :scriptum
+                            :format-version 2
+                            :storage-owner :datahike
+                            :snapshot-address (random-uuid)}
+                   roots {:idx/opaque key-map}]
+               (try
+                 (<! (d/create-database cfg))
+                 (let [conn (d/connect cfg)
+                       db-with-opaque-root
+                       (-> @conn
+                           (assoc-in [:schema :idx/opaque]
+                                     {:db.secondary/type :scriptum
+                                      :db.secondary/attrs [:doc/body]
+                                      :db.secondary/status :ready})
+                           (assoc :secondary-index-keys roots))
+                       write-error (try
+                                     (dw/db->stored db-with-opaque-root true {})
+                                     nil
+                                     (catch js/Error failure failure))
+                       store (:store @conn)
+                       source-head (<! (k/get store :db nil {:sync? false}))]
+                   (is (= :secondary/unavailable-durable-generations
+                          (:type (ex-data write-error)))
+                       "a runtime without the adapter cannot publish stale ready state")
+
+                   ;; Model a JVM-written head. Branch creation reads the stored
+                   ;; record and must copy its immutable addresses even though
+                   ;; this CLJS process cannot instantiate Scriptum.
+                   (<! (k/assoc store :db
+                                (assoc source-head :secondary-index-keys roots)
+                                {:sync? false}))
+                   (<! (d/branch! conn :db :opaque-copy))
+                   (is (= roots
+                          (:secondary-index-keys
+                           (<! (k/get store :opaque-copy nil {:sync? false}))))
+                       "branching copies opaque generation addresses exactly")
+                   (d/release conn))
+                 (catch js/Error e
+                   (is false (str "opaque secondary root error: " (.-message e))))
+                 (finally
+                   (<! (d/delete-database cfg))
+                   (done))))))))
+
 (deftest online-gc-basic-test
   (async done
          (go
@@ -419,7 +618,7 @@
 ;; buffered-leaf projection (Branch.child) reconstructs identical datoms cross-host.
 ;; The store + reference datoms are produced by /tmp/dh_exchange_build.clj on the JVM;
 ;; this test is a no-op (passes) when that artifact is absent (e.g. normal CI).
-(def ^:private exchange-expected-file "/tmp/dh-exchange-expected.edn")
+(def ^:private exchange-expected-file (tmp-path "dh-exchange-expected.edn"))
 
 (deftest jvm-opbuf-exchange-test
   (async done
@@ -457,7 +656,7 @@
 ;; avoiding the pre-existing cross-host connect bug). Incremental commits make leaves
 ;; content-only dirty → buffered leaf slots in the root → on cold reopen they project back.
 ;; Writes to a FIXED dir (not deleted) so buffering can be confirmed externally (grep slots).
-(def ^:private cljs-opbuf-dir "/tmp/dh-cljs-opbuf")
+(def ^:private cljs-opbuf-dir (tmp-path "dh-cljs-opbuf"))
 
 (deftest cljs-opbuf-write-roundtrip-test
   (let [sid #uuid "00000000-0000-0000-0000-00000000c1c5"
@@ -500,7 +699,7 @@
 ;; diff-buf phase-2 gate: cljs $remove path (retractions → leaf underflow → merge/borrow,
 ;; exercising the rotate/merge/merge-split slot-carry). Insert 2000, retract the even ones,
 ;; cold-reopen and verify the surviving odd set exactly.
-(def ^:private cljs-opbuf-rm-dir "/tmp/dh-cljs-opbuf-rm")
+(def ^:private cljs-opbuf-rm-dir (tmp-path "dh-cljs-opbuf-rm"))
 
 (deftest cljs-opbuf-remove-roundtrip-test
   (let [sid #uuid "00000000-0000-0000-0000-0000000c1c5b"
@@ -547,7 +746,7 @@
 ;; diff-buf phase-2 gate: cljs $replace path. A cardinality-one re-assertion (upsert with an
 ;; old value) routes through psset/replace → Branch.$replace for eavt/aevt. Insert 1000 ids
 ;; with :n 0, then update each :n to its id in small commits, cold-reopen and verify :n == id.
-(def ^:private cljs-opbuf-rep-dir "/tmp/dh-cljs-opbuf-rep")
+(def ^:private cljs-opbuf-rep-dir (tmp-path "dh-cljs-opbuf-rep"))
 
 (deftest cljs-opbuf-replace-roundtrip-test
   (let [sid #uuid "00000000-0000-0000-0000-0000000c1c5c"
@@ -594,7 +793,7 @@
 ;; diff-buf phase-2 soundness gate: randomized insert/retract churn under a SMALL diff-buf
 ;; budget (more frequent buffer/write decisions, merges, borrows, splits) with periodic cold
 ;; reopens, compared against a reference set. Seeded LCG ⇒ deterministic/reproducible.
-(def ^:private cljs-opbuf-gen-dir "/tmp/dh-cljs-opbuf-gen")
+(def ^:private cljs-opbuf-gen-dir (tmp-path "dh-cljs-opbuf-gen"))
 
 (deftest cljs-opbuf-generative-test
   (let [sid  #uuid "00000000-0000-0000-0000-0000000c1c5d"
@@ -704,9 +903,9 @@
   (async done
          (go
            (try
-             (if-not (fs.existsSync "/tmp/kons-probe")
+             (if-not (fs.existsSync (tmp-path "kons-probe"))
                (is true "kons-probe artifact absent — skipped")
-               (let [store (<! (nfs/connect-fs-store "/tmp/kons-probe" :opts {:sync? false}))
+               (let [store (<! (nfs/connect-fs-store (tmp-path "kons-probe") :opts {:sync? false}))
                      v     (<! (k/get store :probe nil {:sync? false}))]
                  (is (= :datahike.index/persistent-set (:ns-kw v)) (str ":ns-kw = " (pr-str (:ns-kw v))))
                  (is (= :db.type/long (:ns-kw2 v)) (str ":ns-kw2 = " (pr-str (:ns-kw2 v))))
@@ -719,25 +918,62 @@
                (done))))))
 
 (defn -main []
-  (t/run-tests 'datahike.test.nodejs-test
+  ;; Most test namespaces use the Clojure API directly, so the npm wrapper's
+  ;; normal logging initializer is not loaded. Trove otherwise defaults to
+  ;; TRACE on ClojureScript and a single property test emits megabytes. The
+  ;; test reporter already surfaces thrown failures, so product logs add noise.
+  (trove/set-log-fn! nil)
+  (t/run-tests 'datahike.test.migrate-digest-test
+               'datahike.test.migrate-store-test
+               'datahike.test.migrate-fs-test
+               'datahike.test.migrate-manifest-test
+               'datahike.test.blob-identity-test
+               'datahike.test.migrate-sort-test
+               'datahike.test.sort-test
+               'datahike.test.value-comparison-test
+               'datahike.test.bulk-build-node-test
+               'datahike.test.migrate-node-test
+               'datahike.test.migrate-fault-node-test
+               'datahike.test.migrate-import-source-node-test
+               'datahike.test.nodejs-test
                'datahike.test.index-test
                'datahike.test.cljs-tiered-storage-test
                'datahike.test.cljs-pattern-scan-test
                'datahike.test.optimistic-test
                'datahike.test.reference-test
+               'datahike.test.purge-reference-test
+               'datahike.test.dependency-tracking-test
                'datahike.test.valid-time-test
+               'datahike.test.backfill-effects-portable-test
                'datahike.test.time-variance-test
                'datahike.test.query-not-test
                'datahike.test.query-or-test
                'datahike.test.query-aggregates-test
                'datahike.test.query-rules-test
+               'datahike.test.query-language-test
+               'datahike.test.array-test
+               'datahike.test.query-binding-seam-test
+               'datahike.test.query-collection-binding-test
+               'datahike.test.query-resource-test
+               'datahike.test.query-join-resource-test
+               'datahike.test.query-resource-integration-test
+               'datahike.test.query-resource-additional-test
+               'datahike.test.query-probe-value-test
+               'datahike.test.query-scan-resource-test
+               'datahike.test.query-lookup-resource-test
                'datahike.test.background-gc-test
+               'datahike.test.metrics-test
                'datahike.test.store-ref-test
+               'datahike.test.store-registry-test
+               'datahike.kabel.cleanup-async-test
                'datahike.test.async-storage-test
                'datahike.kabel.walker-test
+               'datahike.test.experimental-diff-portable-test
                'datahike.test.experimental.graph-util-test
                'datahike.test.experimental.graph-test
                'datahike.test.experimental.anomaly-test
                'datahike.test.lru-weighted-test
                'datahike.test.lru-weighted-property-test
-               'datahike.test.attr-preds-test))
+               'datahike.test.attr-preds-test
+               'datahike.test.tx-preds-test
+               'datahike.test.listener-ack-test))

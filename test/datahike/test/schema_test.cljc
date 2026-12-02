@@ -1,14 +1,17 @@
 (ns datahike.test.schema-test
+  (:refer-clojure :exclude [random-uuid])
   (:require
    #?(:cljs [cljs.test :as t :refer-macros [is deftest testing]]
       :clj  [clojure.test :as t :refer [is deftest testing]])
    [datahike.api :as d]
+   [datahike.db :as db]
    [datahike.db.interface :as dbi]
+   [datahike.db.utils :as dbu]
    [datahike.db.transaction :as dbt]
    [datahike.datom :as da]
-   [datahike.constants :as const])
-  (:import [java.lang System]
-           [java.util UUID]))
+   [datahike.constants :as const]
+   [datahike.migrate.fs :as fs])
+  (:import [java.util UUID]))
 
 #?(:cljs (def Throwable js/Error))
 
@@ -298,10 +301,7 @@
 
 (deftest test-schema-persistence
   (testing "test file persistence"
-    (let [os (System/getProperty "os.name")
-          path (case os
-                 "Windows 10"  (str (System/getProperty "java.io.tmpdir") "dh-test-persistence")
-                 "/tmp/dh-test-persistence")
+    (let [path (fs/temp-store-path! "dh-test-persistence")
           cfg {:store {:backend :file
                        :path path
                        :id #uuid "5c6e0000-0000-0000-0000-000000000001"}
@@ -384,6 +384,66 @@
       (is (d/transact conn [name-schema])))
     (d/release conn)))
 
+(deftest retracted-attributes-leave-no-schema-entries
+  ;; Retracting an attribute entity used to leave `eid -> {}` in the schema
+  ;; map, one per retraction, forever -- so creating and dropping attributes
+  ;; grew the schema map (and every scan of it) without bound.
+  (let [cfg {:store {:backend :memory
+                     :id #uuid "5c100000-0000-0000-0000-00000000000c"}
+             :schema-flexibility :write}
+        _ (d/delete-database cfg)
+        _ (d/create-database cfg)
+        conn (d/connect cfg)
+        schema-size #(count (dbi/-schema (d/db conn)))
+        cycle! (fn []
+                 (d/transact conn [{:db/ident :churn/a
+                                    :db/valueType :db.type/long
+                                    :db/cardinality :db.cardinality/one}])
+                 (let [e (ffirst (d/q '[:find ?e :where [?e :db/ident :churn/a]] (d/db conn)))]
+                   (d/transact conn [[:db/retractEntity e]])))]
+    (cycle!)
+    (let [baseline (schema-size)]
+      (dotimes [_ 10] (cycle!))
+      (is (= baseline (schema-size)))
+      (is (empty? (filter (fn [[k v]] (and (number? k) (= {} v)))
+                          (dbi/-schema (d/db conn))))))
+    (testing "the attribute can be created and used again"
+      (d/transact conn [{:db/ident :churn/a
+                         :db/valueType :db.type/long
+                         :db/cardinality :db.cardinality/one}])
+      (d/transact conn [{:churn/a 7}])
+      (is (= #{[7]} (d/q '[:find ?v :where [_ :churn/a ?v]] (d/db conn)))))
+    (d/release conn)))
+
+(deftest ordinary-schema-changes-maintain-the-reverse-index
+  (doseq [refs? [false true]]
+    (let [initial (db/empty-db nil {:schema-flexibility :write :attribute-refs? refs?})
+          rebuild dbu/rschema
+          scans (atom 0)
+          change (fn [snapshot tx]
+                   (let [next-db (with-redefs [dbu/rschema (fn [schema]
+                                                             (swap! scans inc)
+                                                             (rebuild schema))]
+                                   (:db-after (d/with snapshot tx)))]
+                     (is (= (rebuild (:schema next-db)) (:rschema next-db)))
+                     next-db))
+          declared (change initial [{:db/ident :sample/code :db/index true
+                                     :db/valueType :db.type/string
+                                     :db/cardinality :db.cardinality/one}
+                                    {:db/ident :sample/ref :db/index true
+                                     :db/valueType :db.type/ref
+                                     :db/cardinality :db.cardinality/one}])
+          ;; A ref contributes :db/index independently of the explicit flag.
+          toggled (change declared [[:db/retract :sample/ref :db/index true]
+                                    [:db/retract :sample/code :db/index true]])
+          aid (:db/id (d/entity toggled :sample/code))
+          renamed (change toggled [[:db/retract aid :db/ident :sample/code]
+                                   [:db/add aid :db/ident :sample/renamed]])]
+      (is (contains? (get-in toggled [:rschema :db/index]) :sample/ref))
+      (is (not (contains? (get-in toggled [:rschema :db/index]) :sample/code)))
+      (change renamed [[:db/retractEntity aid]])
+      (is (zero? @scans)))))
+
 (deftest test-update-schema
   (let [cfg {:store {:backend :memory
                      :id #uuid "5c100000-0000-0000-0000-000000000008"}
@@ -405,11 +465,18 @@
       (is (update-name-attr :db/isComponent true) "It should be allowed to enable :db/isComponent.")
       (is (update-name-attr :db/isComponent false) "It should be allowed to disable :db/isComponent."))
 
-    (testing "Allow to update :db/unique only if it already exists"
-      (is (thrown-with-msg? Throwable
-                            #"Update not supported for these schema attributes"
-                            (d/transact conn {:tx-data [(assoc name-schema :db/unique :db.unique/value)]}))
-          "It shouldn't be allowed to update :db/unique if it doesn't exist already.")
+    (testing "Allow to add or update :db/unique on a cardinality-one attribute"
+      ;; Adding :db/unique to an existing attribute is supported via the
+      ;; end-of-transaction index-backfill migration (a fresh attribute here
+      ;; so :name stays non-unique for the cardinality tests below).
+      (is (d/transact conn {:tx-data [{:db/ident :nickname
+                                       :db/valueType :db.type/string
+                                       :db/cardinality :db.cardinality/one}]}))
+      (is (d/transact conn {:tx-data [{:db/ident :nickname
+                                       :db/valueType :db.type/string
+                                       :db/cardinality :db.cardinality/one
+                                       :db/unique :db.unique/value}]})
+          "It should be allowed to add :db/unique to a cardinality-one attribute.")
       (is (d/transact conn {:tx-data [(assoc personal-id-schema :db/unique :db.unique/value)]})
           "It should be allowed to update :db/unique if it exists already."))
 

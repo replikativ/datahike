@@ -19,12 +19,15 @@
    The secondary index path is preferred when available — it avoids the
    PSS scan + column extraction overhead entirely."
   (:require
+   [clojure.core.async :as async]
    [datahike.index.audit :as audit]
    [datahike.index.secondary :as sec]
    [datahike.index.entity-set :as es]
    [datahike.db.interface :as dbi]
+   [datalog.parser.type]
    [stratum.api :as st]
    [stratum.dataset :as sd]
+   [stratum.warm :as stratum-warm]
    [stratum.index :as sidx]
    [stratum.storage :as ss])
   (:import
@@ -134,10 +137,19 @@
 
 (def stratum-agg-ops
   "Map from datahike built-in aggregate symbols to stratum agg op keywords.
-   Since stratum 0.1.45, min/max on int64 columns return Long (type-preserving)."
+   Since stratum 0.1.45, min/max on int64 columns return Long (type-preserving).
+
+   A fast path may only claim an aggregate it provably computes to datahike's
+   contract (see `built-in-aggregates`). Mapping by NAME alone is what let the
+   columnar path answer 82.667 where the reference answers 62, and ##NaN for a
+   one-element group: stratum's `:variance`/`:stddev` are the SAMPLE estimator
+   (÷n−1), and passing `{:sample? false}` in the agg spec has no effect. Its
+   `:variance-pop`/`:stddev-pop` ops are the population form datahike specifies,
+   and they are total — a one-element group gives 0.0, not NaN. Same name,
+   different statistic, so the mapping must be explicit rather than identity."
   {:avg :avg, :sum :sum, :count :count, :min :min, :max :max,
-   :variance :variance, :stddev :stddev, :count-distinct :count-distinct,
-   :median :median})
+   :variance :variance-pop, :stddev :stddev-pop,
+   :count-distinct :count-distinct, :median :median})
 
 (defn stratum-compatible-aggs?
   "Check if all aggregate specs can be handled by stratum."
@@ -171,6 +183,8 @@
                               agg-specs stratum-aggs)]
     ;; Stratum returns Doubles for numeric aggregates. For min/max/sum on Long
     ;; columns, coerce back to Long to preserve type semantics.
+    ;; min/max/sum preserve the column's type; the central-tendency aggregates
+    ;; (avg, median, variance, stddev) are real-valued and stay doubles.
     (let [long-coerce-agg? #{:min :max :sum}
           coerce-fns (mapv (fn [spec]
                              (let [agg-op (first spec)
@@ -365,11 +379,10 @@
    Scans AEVT per attribute to collect entity+value pairs, then joins by entity.
    When db is nil (during empty-db creation), returns an empty dataset.
 
-   In vt-mode, pre-existing rows are seeded with `_valid_from = MIN_VALUE`
-   and `_valid_to = MAX_VALUE` — they're treated as valid for any
-   `valid-at` query. Retroactive vt accuracy for pre-existing data is
-   not reconstructed here; that requires walking history and is a
-   future enhancement."
+   Valid-time mode refuses a populated current AEVT snapshot. Inventing
+   `[MIN, MAX)` windows makes the generation look complete while discarding
+   real valid/system history; a future online builder must reconstruct rows
+   from tx history under the normal GC fence."
   [db attrs config]
   (if (nil? db)
     ;; No DB yet — return empty dataset with typed columns
@@ -392,7 +405,16 @@
           _ (doseq [[_a ^java.util.LinkedHashMap pairs] attr->eid-vals]
               (.addAll all-eids (.keySet pairs)))
           n (.size all-eids)]
-      (if (zero? n)
+      (cond
+        (and (vt-mode? config) (pos? n))
+        (throw
+         (ex-info
+          "A valid-time Stratum index cannot be seeded from a current AEVT snapshot. Build it while empty or reconstruct it from transaction history."
+          {:type :secondary/stratum-valid-time-backfill-required
+           :row-count n
+           :attrs attrs}))
+
+        (zero? n)
       ;; Empty dataset — use long-array 0 for all columns since we don't know
       ;; actual value types yet. persist-transient-stratum-index will determine
       ;; real types from values via col-types pre-scan on first insert.
@@ -401,6 +423,8 @@
                                 attrs)
                           (with-vt-cols config 0))]
           (sd/ensure-indexed (make-vt-dataset col-map config)))
+
+        :else
       ;; Build column arrays
         (let [entity-ids (long-array n)
               _ (let [i (volatile! 0)]
@@ -472,25 +496,214 @@
 (declare make-transient-stratum-index)
 (declare persist-transient-stratum-index)
 
+(defn- unsupported-vt-view!
+  [operation temporal-request reason]
+  (throw (ex-info
+          "This Stratum generation cannot preserve the requested temporal view."
+          {:type :secondary/stratum-temporal-view-unsupported
+           :operation operation
+           :temporal-request temporal-request
+           :reason reason})))
+
+(defn- temporal-where
+  [operation temporal-request]
+  (when-not (= :current (get-in temporal-request [:system :mode]))
+    (unsupported-vt-view! operation temporal-request :system-time-view))
+  (let [{:keys [mode at from to]} (:valid temporal-request)]
+    (case mode
+      :at [[:= sys-to-col vt-open-sentinel]
+           [:<= vt-from-col (date->micros at)]
+           [:> vt-to-col (date->micros at)]]
+      :between [[:= sys-to-col vt-open-sentinel]
+                [:< vt-from-col (date->micros to)]
+                [:> vt-to-col (date->micros from)]]
+      :during [[:= sys-to-col vt-open-sentinel]
+               [:>= vt-from-col (date->micros from)]
+               [:<= vt-to-col (date->micros to)]]
+      (unsupported-vt-view! operation temporal-request
+                            :missing-valid-time-selector))))
+
+(defn- require-ordinary-view!
+  [config operation]
+  (when (vt-mode? config)
+    ;; System-open SCD rows include the current belief ABOUT historical valid
+    ;; intervals. They are not necessarily the current Datahike value. Until
+    ;; the representation carries an explicit primary-current marker, using
+    ;; this generation for an unqualified query can return a retracted value.
+    (unsupported-vt-view! operation nil :primary-current-row-not-represented)))
+
+(defn- search-dataset
+  [dataset query-spec entity-filter extra-where]
+  (if (nil? dataset)
+    (es/entity-bitset)
+    (let [eid-pred (when entity-filter
+                     (fn [^long eid]
+                       (es/entity-bitset-contains? entity-filter eid)))
+          where (cond-> (into (vec (:where query-spec)) extra-where)
+                  eid-pred (conj [:fn :eid eid-pred]))
+          result-maps (st/q (cond-> {:from dataset :select [:eid]}
+                              (seq where) (assoc :where where)))
+          bs (es/entity-bitset)]
+      (doseq [m result-maps]
+        (es/entity-bitset-add! bs (long (:eid m))))
+      bs)))
+
+(defn- slice-dataset
+  [dataset query-spec entity-filter attr direction limit extra-where]
+  (if (nil? dataset)
+    []
+    (let [col-key (attr-col-key attr)
+          eid-pred (when entity-filter
+                     (fn [^long eid]
+                       (es/entity-bitset-contains? entity-filter eid)))
+          where (cond-> (into (vec (:where query-spec)) extra-where)
+                  eid-pred (conj [:fn :eid eid-pred]))
+          result-maps (st/q (cond-> {:from dataset
+                                     :select [:eid col-key]
+                                     :order [[col-key direction] [:eid :asc]]}
+                              limit (assoc :limit limit)
+                              (seq where) (assoc :where where)))]
+      (mapv (fn [m] {:entity-id (long (:eid m)) :value (get m col-key)})
+            result-maps))))
+
+(defn- candidate-page*
+  [dataset attrs scan-id query-spec entity-filter page-request temporal-request]
+  (let [{:keys [attribute direction where]} query-spec
+        direction (or direction :asc)
+        limit (long (:limit page-request))
+        entity-ids (when entity-filter
+                     (vec (es/entity-bitset-seq entity-filter)))
+        extra-where (if temporal-request
+                      (do
+                        (when-not (= :at (get-in temporal-request [:valid :mode]))
+                          (unsupported-vt-view! :candidate-page temporal-request
+                                                :interval-candidate-identity))
+                        (temporal-where :candidate-page temporal-request))
+                      [])
+        scan-identity
+        {:version 2
+         :generation (if-let [generation-id (and dataset
+                                                 (not (sd/dirty? dataset))
+                                                 (sd/generation-id dataset))]
+                       [:dataset generation-id]
+                       [:instance scan-id])
+         :attribute attribute
+         :direction direction
+         :where (vec where)
+         :temporal-request temporal-request
+         ;; Exact rather than hashed: a collision must never change which
+         ;; rows an OFFSET continuation denotes.
+         :entity-ids entity-ids}
+        continuation (:continuation page-request)
+        _ (when (and continuation
+                     (or (not (map? continuation))
+                         (not= 2 (:version continuation))
+                         (not= scan-identity (:scan-identity continuation))
+                         (not (and (integer? (:offset continuation))
+                                   (not (neg? (:offset continuation)))))))
+            (throw
+             (ex-info
+              "Stratum candidate continuation does not belong to this generation/query."
+              {:type :secondary/stratum-continuation-mismatch
+               :expected scan-identity
+               :continuation continuation})))
+        offset (long (or (:offset continuation) 0))]
+    (if (or (nil? dataset) (not (contains? attrs attribute)))
+      {:candidates []
+       :precision :exact
+       :recall :complete
+       :ordering :exact
+       :exhausted? true
+       :continuation nil
+       :stop-reason :source-exhausted}
+      (let [col-key (attr-col-key attribute)
+            eid-pred (when entity-filter
+                       (fn [^long eid]
+                         (es/entity-bitset-contains? entity-filter eid)))
+            where (cond-> (into (vec where) extra-where)
+                    eid-pred (conj [:fn :eid eid-pred]))
+            rows (st/q (cond-> {:from dataset
+                                :select [:eid col-key]
+                                :order [[col-key direction] [:eid :asc]]
+                                :limit (inc limit)
+                                :offset offset}
+                         (seq where) (assoc :where where)))
+            more? (> (count rows) limit)
+            page-rows (take limit rows)
+            candidates (mapv (fn [row]
+                               {:entity-id (long (:eid row))
+                                :attribute attribute
+                                :value (get row col-key)})
+                             page-rows)]
+        {:candidates candidates
+         :precision :exact
+         :recall :complete
+         :ordering :exact
+         :exhausted? (not more?)
+         :continuation (when more?
+                         {:version 2
+                          :scan-identity scan-identity
+                          :offset (+ offset limit)})
+         :stop-reason (when-not more? :source-exhausted)}))))
+
+(defn- delivered [value]
+  (let [ch (async/promise-chan)]
+    (async/put! ch value)
+    ch))
+
+(defrecord StratumPreparation [prepared-index]
+  sec/IPreparedSecondaryGeneration
+  (-sec-generation-index [_] prepared-index)
+  ;; Datahike's root is the only publication point. Stratum generations need
+  ;; no post-head native ref movement; unreachable attempts are ordinary GC.
+  (-sec-release [_ _outcome] (delivered true)))
+
+(defn- stratum-key-map-failure-reason [key-map]
+  (cond
+    (not= :stratum (:type key-map)) :wrong-type
+    (not= 1 (:format-version key-map)) :unsupported-format-version
+    (not= :datahike (:storage-owner key-map)) :wrong-storage-owner
+    (not (uuid? (:dataset-commit-id key-map))) :invalid-dataset-commit-id
+    :else nil))
+
+(defn- validate-stratum-generation-key-map [key-map]
+  (let [;; The released adapter already stored an exact immutable dataset UUID
+        ;; in Datahike's own Konserve store. Its type therefore determines both
+        ;; format and ownership without consulting a mutable native pointer.
+        ;; Normalize that safe legacy envelope in memory; the next successful
+        ;; transaction republishes it in the explicit v1 shape.
+        key-map (if (and (= :stratum (:type key-map))
+                         (not (contains? key-map :format-version))
+                         (uuid? (:dataset-commit-id key-map)))
+                  (-> key-map
+                      (assoc :format-version 1
+                             :storage-owner :datahike)
+                      (dissoc :branch :merkle-root))
+                  key-map)]
+    (when-let [reason (stratum-key-map-failure-reason key-map)]
+    (throw (ex-info
+            "Invalid Stratum generation key-map."
+            {:type :secondary/invalid-stratum-generation
+             :reason reason
+             :key-map key-map
+             :expected {:type :stratum
+                        :format-version 1
+                        :storage-owner :datahike
+                        :dataset-commit-id :uuid}})))
+    key-map))
+
 (deftype StratumIndex [dataset    ;; StratumDataset or nil
                        attrs      ;; set of datahike attribute idents being indexed
                        attr-refs  ;; set of numeric refs (for attr-refs mode) or nil
-                       config]    ;; user config map
+                       config     ;; user config map
+                       scan-id]   ;; exact identity for unsealed in-memory generations
 
   sec/ISecondaryIndex
   (-search [_ query-spec entity-filter]
     ;; query-spec: {:where [[op col val] ...]}
     ;; Returns EntityBitSet of matching entity IDs
-    (if (nil? dataset)
-      (es/entity-bitset)
-      (let [result-maps (st/q (cond-> {:from dataset :select [:eid]}
-                                (:where query-spec) (assoc :where (:where query-spec))))
-            bs (es/entity-bitset)]
-        (doseq [m result-maps]
-          (es/entity-bitset-add! bs (long (:eid m))))
-        (if entity-filter
-          (es/entity-bitset-and bs entity-filter)
-          bs))))
+    (require-ordinary-view! config :search)
+    (search-dataset dataset query-spec entity-filter []))
 
   (-estimate [_ query-spec]
     (if (nil? dataset)
@@ -501,20 +714,66 @@
     true)
 
   (-slice-ordered [_ query-spec entity-filter attr direction limit]
-    (if (nil? dataset)
-      []
-      (let [col-key (attr-col-key attr)
-            result-maps (st/q (cond-> {:from dataset
-                                       :select [:eid col-key]
-                                       :order [[col-key direction]]}
-                                limit (assoc :limit limit)
-                                (:where query-spec) (assoc :where (:where query-spec))))]
-        (cond->> (mapv (fn [m] {:entity-id (long (:eid m)) :value (get m col-key)})
-                       result-maps)
-          entity-filter (filterv (fn [{:keys [entity-id]}]
-                                   (es/entity-bitset-contains? entity-filter entity-id)))))))
+    (require-ordinary-view! config :slice-ordered)
+    (slice-dataset dataset query-spec entity-filter attr direction limit []))
+
+  sec/ISecondaryCandidateScan
+  (-candidate-page [_ query-spec entity-filter page-request]
+    (require-ordinary-view! config :candidate-page)
+    (candidate-page* dataset attrs scan-id query-spec entity-filter
+                     page-request nil))
+
+  sec/IValidTimeCandidateScan
+  (-candidate-page-at-vt [_ query-spec entity-filter page-request temporal-request]
+    (when-not (vt-mode? config)
+      (unsupported-vt-view! :candidate-page temporal-request
+                            :valid-time-mode-disabled))
+    (candidate-page* dataset attrs scan-id query-spec entity-filter
+                     page-request temporal-request))
 
   (-indexed-attrs [_] attrs)
+
+  sec/ISecondaryScannable
+  (-sec-value [_ attr eid]
+    ;; Stratum keeps the real column values, so a backup can read them back —
+    ;; which matters only for `:db.secondary/only` attributes, whose value is
+    ;; NOT in the primary indexes (those hold a content hash) and would
+    ;; otherwise be absent from the dump entirely.
+    ;;
+    ;; A point query, not a column scan: the caller streams a dump and must stay
+    ;; bounded. `:where` takes `[[op col val] ...]` — see `-slice-ordered`.
+    (when dataset
+      (let [col-key (attr-col-key attr)
+            rows (st/q (cond-> {:from dataset
+                                :select (cond-> [:eid col-key]
+                                          (vt-mode? config)
+                                          (into [sys-from-col vt-from-col]))
+                                :where (cond-> [[:= :eid (long eid)]]
+                                         (vt-mode? config)
+                                         (conj [:= sys-to-col vt-open-sentinel]))}
+                         (not (vt-mode? config)) (assoc :limit 1)))
+            row (if (vt-mode? config)
+                  ;; A correction can leave several current-system-belief rows
+                  ;; for one eid: bounded corrected history plus the latest
+                  ;; primary value. Pick the newest system version, then the
+                  ;; latest valid start within that correction transaction.
+                  ;; Requiring `_valid_to = MAX` is wrong for a current primary
+                  ;; value that was asserted with a finite valid window.
+                  (reduce (fn [best candidate]
+                            (if (or (nil? best)
+                                    (pos? (compare [(get candidate sys-from-col)
+                                                    (get candidate vt-from-col)]
+                                                   [(get best sys-from-col)
+                                                    (get best vt-from-col)])))
+                              candidate
+                              best))
+                          nil rows)
+                  (first rows))]
+        (get row col-key))))
+
+  sec/ISecondaryBackfillPolicy
+  (-backfill-policy [_]
+    (if (vt-mode? config) :transaction-history :current-values))
 
   (-transact [this tx-report]
     (let [t (sec/-as-transient this)]
@@ -530,6 +789,9 @@
 
   (-persistent! [this] this)
 
+  sec/IPureSecondaryMutation
+  (-pure-secondary-mutation? [_] true)
+
   sec/IDbContextAware
   (-with-db-context [this context]
     (let [irm (:ident-ref-map context)
@@ -540,73 +802,62 @@
                        config)]
       (if (and (= new-attr-refs attr-refs) (= new-config config))
         this
-        (StratumIndex. dataset attrs new-attr-refs new-config))))
+        (StratumIndex. dataset attrs new-attr-refs new-config scan-id))))
 
-  sec/IVersionedSecondaryIndex
-  (-sec-flush [_ store branch]
-    ;; Persist dataset to konserve via stratum's sync!. The dataset
-    ;; commit-id IS a content-addressed hash of the persisted state,
-    ;; so we surface it under both :dataset-commit-id (existing)
-    ;; and the standardized :merkle-root that datahike's audit-chain
-    ;; folds into the commit-id.
+  sec/ISecondaryWarmable
+  (-sec-warm! [_ opts]
+    ;; One shared budget across every column tree, in NODES — stratum's unit.
+    ;; See stratum.warm for depth semantics: leaves there are FAT (a leaf
+    ;; carries its chunks), so :with-leaves is materializing the column data.
     (if dataset
-      (let [synced-ds (sd/sync! dataset store (name branch))
-            commit-id (get-in synced-ds [:commit-info :id])]
-        {:type :stratum
-         :branch (name branch)
-         :dataset-commit-id commit-id
-         :merkle-root commit-id})
-      {:type :stratum :branch (name branch) :dataset-commit-id nil}))
+      (stratum-warm/warm! dataset opts)
+      {:fetched 0 :ms 0.0 :budget-exhausted? false}))
+
+  sec/IDurableSecondaryIndex
+  (-sec-generation-key-map [_]
+    {:type :stratum
+     :format-version 1
+     :storage-owner :datahike
+     :dataset-commit-id (some-> dataset sd/generation-id)})
+
+  (-sec-prepare [_ {:keys [store]}]
+    (let [;; Reuse an already sealed clean generation. Besides avoiding one
+          ;; metadata commit per unrelated Datahike transaction, this is what
+          ;; makes Datahike branch creation a genuine O(1) root copy.
+          sealed-ds (cond
+                      (nil? dataset) nil
+                      (and (sd/generation-id dataset)
+                           (not (sd/dirty? dataset))) dataset
+                      :else (sd/seal-generation! dataset store))
+          prepared-index (StratumIndex. sealed-ds attrs attr-refs config scan-id)]
+      (delivered (->StratumPreparation prepared-index))))
 
   (-sec-restore [_ store key-map]
-    ;; Restore dataset from konserve
-    (if-let [commit-id (:dataset-commit-id key-map)]
-      (let [restored-ds (sd/load store commit-id)]
-        (StratumIndex. restored-ds attrs attr-refs config))
-      (StratumIndex. nil attrs attr-refs config)))
-
-  (-sec-branch [_ store _from-branch new-branch]
-    ;; Fork dataset (O(1) structural sharing) and sync to new branch
-    (if dataset
-      (let [forked-ds (sd/fork dataset)
-            synced-ds (sd/sync! forked-ds store (name new-branch))]
-        (StratumIndex. synced-ds attrs attr-refs config))
-      (StratumIndex. nil attrs attr-refs config)))
-
-  (-sec-mark [_]
-    ;; Stratum shares datahike's store but -sec-mark on a live instance
-    ;; doesn't have access to the store. GC uses mark-from-key-map instead,
-    ;; which gets the key-map + store from the stored commit.
-    #{})
+    ;; A stored ready index always names an exact generation. Absence is not an
+    ;; empty dataset: treating it that way loses the only authoritative value
+    ;; for :db.secondary/only attributes.
+    (let [{:keys [dataset-commit-id]}
+          (validate-stratum-generation-key-map key-map)
+          restored-ds (sd/open-generation store dataset-commit-id)]
+      (StratumIndex. restored-ds attrs attr-refs config (random-uuid))))
 
   audit/IAuditable
-  ;; The live instance's `dataset` field is immutable; the synced
-  ;; commit-id is only available locally inside -sec-flush. The
-  ;; flush-time merkle-root is captured via the :merkle-root key in
-  ;; -sec-flush's return map, and writing.cljc folds it into the cid.
   (-merkle-root [_]
-    ;; Returns nil when unsynced; never throws.
-    (some-> dataset :commit-info :id))
+    ;; A Stratum generation ID is immutable, but its default UUID is opaque,
+    ;; not a content hash. Advertising it as a Merkle root would make an
+    ;; audit-grade Datahike commit claim more than it can verify.
+    nil)
   (-recompute-merkle-root [_]
-    ;; Stratum's audit ns ships the same IAuditable shape, so when it's
-    ;; on the classpath we delegate the deep walk to it. Older stratum
-    ;; versions (pre-audit) make this resolve nil and we degrade to
-    ;; :unsupported. Resolved lazily so this bridge keeps loading
-    ;; against any stratum version.
-    (cond
-      (nil? dataset)
-      {:status :unsupported :reason :unsynced}
-
-      :else
-      (if-let [recompute (try (requiring-resolve 'stratum.audit/-recompute-merkle-root)
-                              (catch Throwable _ nil))]
-        (recompute dataset)
-        {:status :unsupported :reason :stratum-audit-unavailable})))
+    {:status :unsupported
+     :reason (if dataset
+               :stratum-generation-id-not-content-addressed
+               :unsynced)})
 
   sec/IColumnarAggregate
   (-columnar-aggregate [this query-spec]
     (sec/-columnar-aggregate this query-spec nil))
   (-columnar-aggregate [_ query-spec entity-filter]
+    (require-ordinary-view! config :columnar-aggregate)
     (when dataset
       (if entity-filter
         ;; Push entity-filter as a :fn predicate on the :eid column.
@@ -624,30 +875,34 @@
   ;; (`_valid_to = Long/MAX_VALUE`) participate normally because the
   ;; predicate uses strict-greater.
   ;;
-  ;; Index NOT in vt-mode falls back to plain `-search` — i.e. ignores
-  ;; the valid-at argument. Such indices stay correct via the post-hoc
-  ;; AVET filter described in `secondary.cljc`'s IValidTimeAware
-  ;; docstring; this `-search-at-vt` just returns the unfiltered set,
-  ;; which the call site composes with its own filter.
-  (-search-at-vt [this query-spec entity-filter valid-at-window]
+  ;; `-native-valid-time?` is deliberately per instance: an ordinary Stratum
+  ;; generation uses the generic post-hoc fallback and must never route here.
+  (-native-valid-time? [_]
+    (boolean (vt-mode? config)))
+  (-search-at-vt [_ query-spec entity-filter temporal-request]
     (if (and (vt-mode? config) dataset)
-      (let [at-micros (cond
-                        (vector? valid-at-window)
-                        (date->micros (first valid-at-window))
-                        :else
-                        (date->micros valid-at-window))
-            window-end (when (vector? valid-at-window)
-                         (date->micros (second valid-at-window)))
-            extra (if window-end
-                    ;; valid-between (interval overlap)
-                    [[:< vt-from-col window-end]
-                     [:> vt-to-col   at-micros]]
-                    ;; valid-at (point membership)
-                    [[:<= vt-from-col at-micros]
-                     [:> vt-to-col   at-micros]])
-            augmented (update query-spec :where (fnil into []) extra)]
-        (sec/-search this augmented entity-filter))
-      (sec/-search this query-spec entity-filter))))
+      (do
+        (when-not (= :at (get-in temporal-request [:valid :mode]))
+          (unsupported-vt-view! :search temporal-request
+                                :transaction-event-interval-semantics))
+        (search-dataset dataset query-spec entity-filter
+                        (temporal-where :search temporal-request)))
+      (if (vt-mode? config)
+        (es/entity-bitset)
+        (unsupported-vt-view! :search temporal-request
+                              :valid-time-mode-disabled))))
+
+  sec/IValidTimeOrdered
+  (-slice-ordered-at-vt [_ query-spec entity-filter attr direction limit
+                         temporal-request]
+    (when-not (vt-mode? config)
+      (unsupported-vt-view! :slice-ordered temporal-request
+                            :valid-time-mode-disabled))
+    (when-not (= :at (get-in temporal-request [:valid :mode]))
+      (unsupported-vt-view! :slice-ordered temporal-request
+                            :interval-candidate-identity))
+    (slice-dataset dataset query-spec entity-filter attr direction limit
+                   (temporal-where :slice-ordered temporal-request))))
 
 ;; ---------------------------------------------------------------------------
 ;; Transient stratum index — mutable batch mode
@@ -658,7 +913,9 @@
                                 ref->col-key   ;; map of numeric ref → keyword col-key (or nil)
                                 config
                                 ^java.util.HashMap pending-adds
-                                ^java.util.HashSet pending-retracts
+                                ;; eid -> #{col-key}: a retraction names an
+                                ;; ATTRIBUTE of an entity, not the entity.
+                                ^java.util.HashMap pending-retracts
                                 ^"[Ljava.lang.Object;" tx-meta-ref] ;; 1-slot mutable cell
   sec/ITransientSecondaryIndex
   (-as-transient [this] this)
@@ -681,14 +938,26 @@
         (if added?
           (let [entity-map (or (.get pending-adds eid) {})]
             (.put pending-adds eid (assoc entity-map col-key (.-v datom)))
-            ;; Remove from pending-retracts: re-add after retract in same TX
-            (.remove pending-retracts eid))
-          (.add pending-retracts eid)))))
+            ;; Re-assert after retract in the same tx cancels the retraction —
+            ;; for THIS COLUMN. It used to cancel the entity's whole retraction,
+            ;; which was the granularity bug: a card-one update is retract+add
+            ;; in one tx, so the cancel kept the old row alive and the new
+            ;; partial row was appended beside it.
+            (when-let [cols (.get pending-retracts eid)]
+              (let [cols' (disj cols col-key)]
+                (if (seq cols')
+                  (.put pending-retracts eid cols')
+                  (.remove pending-retracts eid)))))
+          ;; A retraction names one [entity, attribute] — never the entity.
+          (.put pending-retracts eid (conj (or (.get pending-retracts eid) #{}) col-key))))))
 
   (-persistent! [this]
     (persist-transient-stratum-index dataset attrs attr-refs config
                                      pending-adds pending-retracts
-                                     (aget tx-meta-ref 0))))
+                                     (aget tx-meta-ref 0)))
+
+  sec/IDurableSecondaryTransient
+  (-durable-persistent-result? [_] true))
 
 (defn- make-transient-stratum-index [dataset attrs attr-refs config]
   (let [;; Build ref→col-key map from ident-ref-map in config
@@ -700,188 +969,10 @@
                              attrs))]
     (TransientStratumIndex. dataset attrs attr-refs ref->col-key config
                             (java.util.HashMap.)
-                            (java.util.HashSet.)
+                            (java.util.HashMap.)
                             (object-array 1))))
 
-(declare vt-persist-transient-stratum-index)
-(declare persist-current-state-stratum-index)
-
-(defn- persist-transient-stratum-index
-  [dataset attrs attr-refs config ^java.util.HashMap pending-adds
-   ^java.util.HashSet pending-retracts tx-meta]
-  (if (vt-mode? config)
-    (vt-persist-transient-stratum-index dataset attrs attr-refs config
-                                        pending-adds pending-retracts tx-meta)
-    (persist-current-state-stratum-index dataset attrs attr-refs config
-                                         pending-adds pending-retracts)))
-
-(defn- persist-current-state-stratum-index
-  [dataset attrs attr-refs config ^java.util.HashMap pending-adds ^java.util.HashSet pending-retracts]
-  (let [current-ds dataset
-        has-retracts? (pos? (.size pending-retracts))
-        has-adds? (pos? (.size pending-adds))
-        current-cols (when current-ds (st/columns current-ds))
-        current-n (if current-ds (st/row-count current-ds) 0)
-        surviving-eids (when (and has-retracts? (pos? current-n))
-                         (let [eid-col-info (get current-cols :eid)
-                               eid-col (or (:data eid-col-info)
-                                           (sidx/idx-materialize-to-array (:index eid-col-info)))
-                               survivors (java.util.ArrayList.)]
-                           (dotimes [i current-n]
-                             (let [eid (aget ^longs eid-col i)]
-                               (when-not (.contains pending-retracts eid)
-                                 (.add survivors (int i)))))
-                           survivors))
-        new-entity-count (.size pending-adds)
-        keep-n (if has-retracts?
-                 (if surviving-eids (.size ^java.util.ArrayList surviving-eids) 0)
-                 current-n)
-        total-n (+ keep-n new-entity-count)]
-    (if (and (zero? total-n) (not has-adds?) (not has-retracts?))
-      ;; No changes — return as-is
-      (StratumIndex. current-ds attrs attr-refs config)
-      (if (zero? total-n)
-        (StratumIndex. nil attrs attr-refs config)
-        (let [col-keys (into [:eid] (map attr-col-key) attrs)
-              ;; Pre-compute column types: scan pending values once to determine types for new columns
-              col-types (when has-adds?
-                          (reduce (fn [types [_eid em]]
-                                    (reduce-kv (fn [t k v]
-                                                 (if (or (contains? t k) (nil? v))
-                                                   t
-                                                   (assoc t k (cond (or (string? v) (keyword? v)) :string
-                                                                    (double? v) :double
-                                                                    :else :long))))
-                                               types em))
-                                  {} pending-adds))
-              col-map
-              (into {}
-                    (map (fn [col-key]
-                           (let [current-col-info (when current-cols (get current-cols col-key))
-                                 current-col-data (when current-col-info
-                                                    (or (:data current-col-info)
-                                                        (when-let [idx (:index current-col-info)]
-                                                          (sidx/idx-materialize-to-array idx))))
-                                 has-dict? (:dict current-col-info)
-                                 ;; String col: raw String[], OR dict-encoded (data=long[] + dict=String[]),
-                                 ;; OR new column with string values in pending
-                                 is-string? (or (and current-col-data
-                                                     (instance? (Class/forName "[Ljava.lang.String;") current-col-data))
-                                                (some? has-dict?)
-                                                (= :string (get col-types col-key)))
-                                 is-double? (or (and current-col-data (not has-dict?)
-                                                     (instance? (Class/forName "[D") current-col-data))
-                                                (and (nil? current-col-data) (= :double (get col-types col-key))))
-                                 is-long? (or (= col-key :eid)
-                                              (and current-col-data (not has-dict?) (not is-double?)
-                                                   (instance? (Class/forName "[J") current-col-data))
-                                              (and (nil? current-col-data) (not is-string?) (not is-double?)))]
-                             [col-key
-                              (cond
-                                ;; String column — always produce String[] for make-dataset to re-encode
-                                is-string?
-                                (let [str-arr ^"[Ljava.lang.String;" (make-array String total-n)]
-                                  (when (and current-col-data (pos? keep-n))
-                                    (if has-dict?
-                                      ;; Dict-encoded: decode codes → strings
-                                      (let [^"[Ljava.lang.String;" dict has-dict?]
-                                        (if has-retracts?
-                                          (dotimes [j keep-n]
-                                            (let [code (aget ^longs current-col-data
-                                                             (int (.get ^java.util.ArrayList surviving-eids j)))]
-                                              (when-not (= code Long/MIN_VALUE)
-                                                (aset str-arr j (aget dict (int code))))))
-                                          (dotimes [i keep-n]
-                                            (let [code (aget ^longs current-col-data i)]
-                                              (when-not (= code Long/MIN_VALUE)
-                                                (aset str-arr i (aget dict (int code))))))))
-                                      ;; Raw String[]
-                                      (if has-retracts?
-                                        (dotimes [j keep-n]
-                                          (aset str-arr j (aget ^"[Ljava.lang.String;" current-col-data
-                                                                (int (.get ^java.util.ArrayList surviving-eids j)))))
-                                        (System/arraycopy current-col-data 0 str-arr 0 keep-n))))
-                                  (when has-adds?
-                                    (let [idx (volatile! keep-n)]
-                                      (doseq [[_eid entity-map] pending-adds]
-                                        (let [v (get entity-map col-key)]
-                                          (when v
-                                            (aset str-arr @idx (str v))))
-                                        (vswap! idx unchecked-inc))))
-                                  str-arr)
-
-                                ;; Long column
-                                is-long?
-                                (let [arr (long-array total-n)]
-                                  (when (and current-col-data (pos? keep-n))
-                                    (if has-retracts?
-                                      (dotimes [j keep-n]
-                                        (aset arr j (aget ^longs current-col-data
-                                                          (int (.get ^java.util.ArrayList surviving-eids j)))))
-                                      (System/arraycopy current-col-data 0 arr 0 keep-n)))
-                                  (when has-adds?
-                                    (let [idx (volatile! keep-n)]
-                                      (doseq [[_eid entity-map] pending-adds]
-                                        (let [v (if (= col-key :eid)
-                                                  _eid
-                                                  (get entity-map col-key))]
-                                          (when v
-                                            (aset arr @idx (long v))))
-                                        (vswap! idx unchecked-inc))))
-                                  arr)
-
-                                ;; Double column
-                                is-double?
-                                (let [arr (double-array total-n)]
-                                  (when (and current-col-data (pos? keep-n))
-                                    (if has-retracts?
-                                      (dotimes [j keep-n]
-                                        (aset arr j (aget ^doubles current-col-data
-                                                          (int (.get ^java.util.ArrayList surviving-eids j)))))
-                                      (System/arraycopy current-col-data 0 arr 0 keep-n)))
-                                  (when has-adds?
-                                    (let [idx (volatile! keep-n)]
-                                      (doseq [[_eid entity-map] pending-adds]
-                                        (let [v (get entity-map col-key)]
-                                          (when v
-                                            (aset arr @idx (double v))))
-                                        (vswap! idx unchecked-inc))))
-                                  arr)
-
-                                :else
-                                (long-array total-n))])))
-                    col-keys)]
-          ;; ensure-indexed converts array-backed columns to index-backed (PSS)
-          ;; columns, which is required before sync! can persist.
-          (StratumIndex. (sd/ensure-indexed (st/make-dataset col-map)) attrs attr-refs config))))))
-
-;; ---------------------------------------------------------------------------
-;; Valid-time (SCD2) persist path
-;;
-;; In vt-mode every batch:
-;;   - Existing rows are NEVER physically removed; they accumulate.
-;;   - For every entity touched (in pending-adds or pending-retracts), the
-;;     current OPEN row (`_valid_to = MAX_VALUE`) — if any — has its
-;;     `_valid_to` closed to the tx's `:db.valid/from`.
-;;   - For every entity in pending-adds, a new row is appended carrying
-;;     the merged-with-previous attribute values plus the new vt-window.
-;;
-;; The intermediate is a vector of row-maps (one per row): correct and
-;; readable. Hot-path optimisation can move to typed arrays later — for
-;; the first cut, correctness over speed.
-
-(defn- materialize-col-value ^Object [col-info ^long i]
-  (let [{:keys [data dict index]} col-info
-        arr (or data (when index (sidx/idx-materialize-to-array index)))]
-    (cond
-      (nil? arr) nil
-      dict (let [code (aget ^longs arr i)]
-             (when-not (= code Long/MIN_VALUE)
-               (aget ^"[Ljava.lang.String;" dict (int code))))
-      (instance? (Class/forName "[D") arr) (aget ^doubles arr i)
-      (instance? (Class/forName "[Ljava.lang.String;") arr)
-      (aget ^"[Ljava.lang.String;" arr i)
-      :else (aget ^longs arr i))))
+(declare persist-transient-stratum-index)
 
 (defn- row->col-map
   "Pivot a row-vector of maps to a column map of arrays. Type per column
@@ -918,185 +1009,141 @@
                                   arr))])))
           col-keys)))
 
-(defn- materialize-existing-rows
-  "Walk every row in the current dataset and produce a vec of row-maps.
-   Rows whose `:eid` is in `close-eids` AND whose `_valid_to` is still
-   open (= `Long/MAX_VALUE`) get their `_valid_to` closed to `vt-close`
-   AND their `_system_to` closed to `sys-now`. Closing both axes in
-   the same step is what gives us the audit guarantee that a
-   `FOR SYSTEM_TIME AS OF <pre-correction>` query still sees the old
-   row as 'open at that instant'."
-  [current-cols current-n col-keys
-   ^java.util.HashSet close-eids vt-close sys-now]
-  (if (or (zero? (long current-n)) (nil? current-cols))
-    []
-    (let [eid-col (get current-cols :eid)
-          vto-col (get current-cols vt-to-col)
-          rows    (transient [])]
-      (dotimes [i current-n]
-        (let [row (transient {})]
-          (doseq [k col-keys]
-            (let [v (materialize-col-value (get current-cols k) i)]
-              (when (some? v) (assoc! row k v))))
-          (let [eid       (long (or (materialize-col-value eid-col i) 0))
-                vto       (long (or (materialize-col-value vto-col i)
-                                    vt-open-sentinel))
-                closing?  (and (.contains close-eids eid)
-                               (= vto vt-open-sentinel))]
-            (conj! rows
-                   (cond-> (persistent! row)
-                     closing? (assoc vt-to-col  vt-close
-                                     sys-to-col sys-now))))))
-      (persistent! rows))))
+(defn- stratum-tx-meta
+  "datahike's tx-meta translated to the keys stratum's `upsert!`/`retract!`
+   stamp axis columns from. Nil outside vt-mode, where there are no axes."
+  [config tx-meta]
+  (when (vt-mode? config)
+    {:valid-from (tx-meta->vf tx-meta)
+     :valid-to   (tx-meta->vt tx-meta)
+     :system-from (tx-meta->sf tx-meta)}))
 
-(defn- snapshot-prev-open-attrs
-  "For each eid in `pending-adds`, find its currently-open row in the
-   dataset and capture the attribute values. Used to merge partial
-   updates into the new row so unchanged attributes carry over."
-  [current-cols ^long current-n ^java.util.HashMap pending-adds attr-col-keys]
-  (let [m (java.util.HashMap.)]
-    (when (and (pos? current-n) current-cols)
-      (let [eid-col (get current-cols :eid)
-            vto-col (get current-cols vt-to-col)]
-        (dotimes [i current-n]
-          (let [eid (long (materialize-col-value eid-col i))
-                vto (long (or (materialize-col-value vto-col i) vt-open-sentinel))]
-            (when (and (= vto vt-open-sentinel)
-                       (.containsKey pending-adds eid))
-              (let [prev (into {}
-                               (keep (fn [k]
-                                       (when-let [v (materialize-col-value
-                                                     (get current-cols k) i)]
-                                         [k v])))
-                               attr-col-keys)]
-                (.put m eid prev)))))))
-    m))
+(defn- pending->specs
+  "One `eid -> {col-key value}` map for the whole batch, which is what
+   `upsert!` takes as `:rows`.
 
-(defn- build-new-rows
-  "For each `[eid attr-map]` in `pending-adds`, build the row to append:
-   merge `attr-map` over the prev-open snapshot (so partial updates
-   inherit unchanged attrs), then stamp the four temporal columns.
-   `sys-now` is the batch's system-time event; every new row gets
-   `_system_from = sys-now` so AS-OF queries at past system-times do
-   not see it."
-  [^java.util.HashMap pending-adds ^java.util.HashMap eid->prev-open
-   vt-from vt-to sys-now]
-  (mapv (fn [[eid em]]
-          (let [prev (.get eid->prev-open eid)]
-            (-> (merge (or prev {}) em)
-                (assoc :eid         eid
-                       vt-from-col  vt-from
-                       vt-to-col    vt-to
-                       sys-from-col sys-now
-                       sys-to-col   vt-open-sentinel))))
-        (seq pending-adds)))
+   A RETRACTED column becomes an explicit nil rather than an absent key: absent
+   means \"leave this column alone\" (that is what makes partial updates work),
+   and a retraction must say the opposite. `-transact!` has already removed a
+   column from the entity's retract set if the same transaction re-asserts it,
+   so the two cannot disagree here."
+  [^java.util.HashMap pending-adds ^java.util.HashMap pending-retracts]
+  (persistent!
+   (reduce (fn [acc [eid cols]]
+             (assoc! acc eid (merge (get acc eid) (zipmap cols (repeat nil)))))
+           (reduce (fn [acc [eid m]] (assoc! acc eid m))
+                   (transient {}) pending-adds)
+           pending-retracts)))
 
-(defn- vt-persist-transient-stratum-index
-  "SCD2 surgery for vt-mode: materialize every current row,
-   close-on-supersession (both axes), append the new rows, and
-   rebuild the dataset. The rebuild pattern is what lets us derive
-   column types from values on first insert; subsequent txes still
-   go through the same path for consistency.
+(defn- create-dataset-from-specs
+  "The first batch, where there is no dataset to upsert into. `upsert!` cannot
+   create columns from nothing — it needs a table to name rows in — so the
+   initial one is built here from the same specs.
 
-   System-time symmetry: every batch shares one `sys-now`; closing
-   rows close their `_system_to` to it and new rows stamp their
-   `_system_from` with it, preserving the
-   `FOR SYSTEM_TIME AS OF <pre-correction>` audit semantic."
-  [dataset attrs attr-refs config
-   ^java.util.HashMap pending-adds ^java.util.HashSet pending-retracts tx-meta]
-  (let [has-adds?      (pos? (.size pending-adds))
-        has-retracts?  (pos? (.size pending-retracts))
-        nothing-to-do? (and (not has-adds?) (not has-retracts?))]
-    (if nothing-to-do?
-      (StratumIndex. dataset attrs attr-refs config)
-      (let [vt-from       (tx-meta->vf tx-meta)
-            vt-to         (tx-meta->vt tx-meta)
-            sys-now       (tx-meta->sf tx-meta)
-            attr-col-keys (mapv attr-col-key attrs)
-            col-keys      (into [:eid vt-from-col vt-to-col sys-from-col sys-to-col]
-                                attr-col-keys)
-            current-cols  (when dataset (st/columns dataset))
-            current-n     (if dataset (st/row-count dataset) 0)
-            close-eids    (let [s (java.util.HashSet.)]
-                            (when has-adds?     (.addAll s (.keySet pending-adds)))
-                            (when has-retracts? (.addAll s pending-retracts))
-                            s)
-            existing-rows (materialize-existing-rows
-                            current-cols current-n col-keys
-                            close-eids vt-from sys-now)
-            new-rows      (when has-adds?
-                            (let [prev-open (snapshot-prev-open-attrs
-                                              current-cols current-n
-                                              pending-adds attr-col-keys)]
-                              (build-new-rows pending-adds prev-open
-                                              vt-from vt-to sys-now)))
-            all-rows      (into existing-rows (or new-rows []))]
-        (if (empty? all-rows)
-          (StratumIndex. nil attrs attr-refs config)
-          (let [col-map (row->col-map all-rows col-keys)
-                ds      (sd/ensure-indexed (make-vt-dataset col-map config))]
-            (StratumIndex. ds attrs attr-refs config)))))))
+   This is the ONLY row-building left in the adapter. Everything else about
+   updating rows now belongs to stratum: what used to be here was a
+   reimplementation of SCD2 (close the open row, carry unchanged columns
+   forward, rebuild the column map) that `upsert!` already performs, and the
+   four data-loss defects this change fixes all lived in that copy."
+  [specs attrs config tx-meta]
+  (let [vt?      (vt-mode? config)
+        attr-cols (mapv attr-col-key attrs)
+        col-keys (if vt?
+                   (into [:eid vt-from-col vt-to-col sys-from-col sys-to-col] attr-cols)
+                   (into [:eid] attr-cols))
+        stamp    (when vt?
+                   ;; `:db.valid/to` via `tx-meta->vt`, NOT the open sentinel.
+                   ;; A first transaction may declare a bounded validity window,
+                   ;; and hardcoding MAX here left it open — so the next write
+                   ;; OVERLAPPED it and triggered SCD2 surgery where the two
+                   ;; windows should simply have abutted. The system axis is
+                   ;; open by construction: a row just written is current.
+                   {vt-from-col (tx-meta->vf tx-meta)
+                    vt-to-col   (tx-meta->vt tx-meta)
+                    sys-from-col (tx-meta->sf tx-meta)
+                    sys-to-col  vt-open-sentinel})
+        rows     (mapv (fn [[eid cols]] (merge {:eid eid} stamp cols)) specs)
+        col-map  (row->col-map rows col-keys)]
+    (sd/ensure-indexed (if vt? (make-vt-dataset col-map config) (st/make-dataset col-map)))))
+
+(defn- prune-valueless-rows
+  "Remove entities left holding no value at all.
+
+   A retraction clears CELLS, which is what keeps an entity's other attributes
+   (the defect this replaces dropped the whole row). But an entity whose last
+   attribute is retracted should leave the index rather than linger as a row of
+   nils — so those keys are retracted, which physically removes the row on a
+   plain table and closes the open row in vt-mode."
+  [ds attrs config]
+  (if (nil? ds)
+    ds
+    (let [attr-cols (mapv attr-col-key attrs)
+          vt?       (vt-mode? config)
+          live      (st/q (cond-> {:from ds :select (into [:eid] attr-cols)}
+                            vt? (assoc :where [[:= vt-to-col vt-open-sentinel]])))
+          empties   (into [] (comp (filter (fn [r] (every? #(nil? (get r %)) attr-cols)))
+                                   (map :eid))
+                          live)]
+      (if (seq empties)
+        (-> ds transient (sd/retract! {:by :eid :keys empties}) persistent!)
+        ds))))
+
+(defn- persist-transient-stratum-index
+  "Apply one transaction's pending cells to the dataset.
+
+   ONE path for both modes. `upsert!` branches on the dataset's own axis
+   configuration — SCD2 close-and-reopen where there is a `:valid` axis,
+   overwrite in place where there is not — and with a `:valid` axis it inherits
+   unchanged columns from the previous open row, which is exactly what makes a
+   partial spec correct. The adapter used to carry two persist functions and a
+   private SCD2 implementation to say the same thing; it said it wrongly.
+
+   `{:by :eid}` rather than a `:where` per entity: `:where` is evaluated per
+   row, so N entities would mean N passes over the index. Keyed, the whole
+   batch is one pass (stratum 0.3.78, replikativ/stratum#36)."
+  [dataset attrs attr-refs config ^java.util.HashMap pending-adds
+   ^java.util.HashMap pending-retracts tx-meta]
+  (let [specs (pending->specs pending-adds pending-retracts)]
+    (if (empty? specs)
+      (StratumIndex. dataset attrs attr-refs config (random-uuid))
+      (let [;; An EMPTY dataset is built too, not upserted into. `build-initial-dataset`
+            ;; makes one at index declaration whose columns are typed before any
+            ;; value has been seen, so appending a string into a column guessed
+            ;; long is a ClassCastException out of `idx-append!`. Zero rows is
+            ;; exactly the boundary at which types are still inferable from the
+            ;; data, which is what `row->col-map` does.
+            fresh? (or (nil? dataset) (zero? (long (st/row-count dataset))))
+            ds (if fresh?
+                 (create-dataset-from-specs specs attrs config tx-meta)
+                 (-> dataset transient
+                     (sd/upsert! {:by :eid :rows specs} (stratum-tx-meta config tx-meta))
+                     persistent!))]
+        (StratumIndex. (prune-valueless-rows ds attrs config) attrs attr-refs config
+                       (random-uuid))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Registration
 
-(let [factory (fn [config db]
-                (let [attrs (set (:attrs config))
-                      ident-ref-map (:ident-ref-map config)
-                      attr-refs (when ident-ref-map
-                                  (not-empty (set (keep ident-ref-map attrs))))]
-                  (StratumIndex. (build-initial-dataset db attrs config)
-                                 attrs
-                                 attr-refs
-                                 config)))]
-  (sec/register-index-type! :stratum factory)
-  (sec/register-index-type! :datahike.index.secondary/stratum factory))
+(let [descriptor
+      {:create
+       (fn [config db]
+         (let [attrs (set (:attrs config))
+               ident-ref-map (:ident-ref-map config)
+               attr-refs (when ident-ref-map
+                           (not-empty (set (keep ident-ref-map attrs))))]
+           (StratumIndex. (build-initial-dataset db attrs config)
+                          attrs
+                          attr-refs
+                          config
+                          (random-uuid))))
+       :storage-owner :datahike
+       :validate-generation validate-stratum-generation-key-map
+       :mark-generation
+       (fn [key-map store]
+         (ss/generation-reachable-keys store (:dataset-commit-id key-map)))}]
+  (sec/register-index-type! :stratum descriptor)
+  (sec/register-index-type! :datahike.index.secondary/stratum descriptor))
 
-;; GC: stratum writes to datahike's konserve store, so datahike's GC must
-;; preserve stratum's keys. Walk the dataset commit chain to collect all
-;; reachable keys: dataset commits, index commits, PSS node addresses,
-;; plus branch metadata keys.
-(defmethod sec/mark-from-key-map :stratum [key-map store]
-  (if-let [commit-id (:dataset-commit-id key-map)]
-    (let [;; Walk parent chain from this commit to collect all reachable dataset commits
-          reachable-ds-commits
-          (loop [queue [commit-id]
-                 visited #{}]
-            (if (empty? queue)
-              visited
-              (let [[current & rest] queue]
-                (if (or (nil? current) (visited current))
-                  (recur (vec rest) visited)
-                  (let [snapshot (ss/load-dataset-commit store current)
-                        parents (when snapshot (seq (:parents snapshot)))]
-                    (recur (into (vec rest) parents)
-                           (conj visited current)))))))
-          ;; Collect reachable index commits from dataset snapshots
-          reachable-idx-commits (ss/collect-live-index-commits store reachable-ds-commits)
-          ;; Collect reachable PSS node addresses from index snapshots
-          reachable-pss-addrs (ss/collect-live-pss-addresses store reachable-idx-commits)]
-      ;; Return the union of all reachable keys in datahike's store format
-      (into #{}
-            (concat
-             ;; PSS node addresses (flat UUIDs)
-             reachable-pss-addrs
-             ;; Index commit keys
-             (map (fn [id] [:indices :commits id]) reachable-idx-commits)
-             ;; Dataset commit keys
-             (map (fn [id] [:datasets :commits id]) reachable-ds-commits)
-             ;; Branch metadata keys
-             (when-let [branch (:branch key-map)]
-               [[:datasets :heads branch]
-                [:datasets :branches]]))))
-    #{}))
-
-;; Branch: fork dataset and sync to new branch
-(defmethod sec/branch-from-key-map :stratum [key-map store _from-branch new-branch]
-  (if-let [commit-id (:dataset-commit-id key-map)]
-    (let [ds (sd/load store commit-id)
-          forked (sd/fork ds)
-          synced (sd/sync! forked store (name new-branch))]
-      (assoc key-map
-             :branch (name new-branch)
-             :dataset-commit-id (get-in synced [:commit-info :id])))
-    (assoc key-map :branch (name new-branch))))
+;; Stratum writes into Datahike's konserve store. The owning Datahike commit
+;; marks exactly the immutable generation it names; Stratum parent history and
+;; mutable standalone branch refs are separate retention policies.
