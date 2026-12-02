@@ -4,7 +4,7 @@ setup: true
 
 orbs:
   tools: replikativ/clj-tools@0
-  continuation: circleci/continuation@2.0
+  continuation: circleci/continuation@2.0.1
 
 jobs:
   setup:
@@ -438,7 +438,7 @@ jobs:
           command: bb http-server-clojars
   npm-publish:
     docker:
-      - image: cimg/node:22.14
+      - image: cimg/node:22.23.5
     working_directory: /home/circleci/replikativ
     steps:
       - attach_workspace:

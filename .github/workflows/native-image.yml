@@ -53,13 +53,13 @@ jobs:
       DTHK_ARCH: ${{ matrix.arch }}
     steps:
       - name: Git checkout
-        uses: actions/checkout@v2
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
           submodules: 'true'
 
       - name: Restore cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         id: restore-cache
         with:
           path: ~/.m2/repository
@@ -74,10 +74,10 @@ jobs:
           set-java-home: true
 
       - name: Install clojure tools
-        uses: DeLaGuardo/setup-clojure@13.4
+        uses: DeLaGuardo/setup-clojure@13.7.0
         with:
-          cli: 1.12.2.1565
-          bb: 1.12.208
+          cli: 1.12.7.1681
+          bb: 1.13.230
 
       - name: Test scratch lifecycle
         run: bb --config bb/scratch.edn -m tools.scratch-test
@@ -129,7 +129,7 @@ jobs:
           exit 1
 
       - name: Save cache
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         id: save-cache
         with:
           path: ~/.m2/repository

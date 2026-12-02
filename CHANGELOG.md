@@ -6,6 +6,16 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **The search cache works with core.cache 1.2** — core.cache 1.2's
+  `lookup-or-miss` caches a delay and hands it to the cache's `miss`, and
+  datahike's LRU search cache counted that delay: every cached search failed
+  with "count not supported on this type: Delay" once core.cache 1.2 was on
+  the classpath (as it can be, transitively). It now counts what the delay
+  delivers. (0.8, [#1237])
+- **Dependency security round** — the HTTP server (`datahike-http-server`
+  and the `:http-server` alias) moves to ring 1.15.6, which brings Jetty
+  12.1.14 (CVE-2026-10050 and three moderate advisories), and logback 1.5.38;
+  jsonista 1.0.2 moves Jackson to 2.22.3 for every consumer. (0.8, [#1237])
 - **Removed: `datahike.query/*fold-scalar-ins*` and
   `datahike.query.execute/*prepared-execution*`** — the escape hatch kept while
   value-free scalar inputs settled ([#1167]). A scalar `:in` value now always
@@ -1472,6 +1482,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 - generalize interface to indices
 - integration factui/reactive?
 
+[#1237]: https://github.com/replikativ/datahike/pull/1237
 [#1234]: https://github.com/replikativ/datahike/pull/1234
 [#902]: https://github.com/replikativ/datahike/pull/902
 [#1235]: https://github.com/replikativ/datahike/pull/1235
