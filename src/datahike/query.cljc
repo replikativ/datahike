@@ -3443,11 +3443,8 @@
                              :clj [(.-e ^Datom d) a0 v0 (.-tx ^Datom d) true])]))
                  [])
         new-rel (rel/->Relation var-map tuples)]
-    ;; As in lookup-pattern: the join must know which columns hold entities,
-    ;; so an ident or lookup-ref input joins the entity it names (#75).
-    (binding [rel/*lookup-attrs* (dynamic-lookup-attrs source pattern1)]
-      (cond-> (update context :rels collapse-rels new-rel)
-        (:stats context) (assoc :tmp-stats {:type :lookup})))))
+    (cond-> (update context :rels collapse-rels new-rel)
+      (:stats context) (assoc :tmp-stats {:type :lookup}))))
 
 (defn lookup-batch-search [source context orig-pattern pattern1]
   (let [new-rel (if (dbu/db? source)
@@ -4930,10 +4927,8 @@
             (uses [clause v]
               (cond
                 (not (mentions? clause v)) #{}
-                ;; data pattern, its entity possibly an inline lookup ref
-                (and (vector? clause)
-                     (or (not (sequential? (first clause)))
-                         (and (vector? (first clause)) (keyword? (ffirst clause)))))
+                ;; data pattern
+                (and (vector? clause) (not (sequential? (first clause))))
                 (if (and (symbol? (first clause)) (source? (first clause)))
                   (if (= '$ (first clause))
                     (pattern-uses (vec (rest clause)) v)

@@ -93,8 +93,16 @@
     (if (contains? *lookup-attrs* attr)
       (let [db *implicit-source*
             db? (dbu/db? db)
-            ;; read once per join, not per tuple
-            attribute-kw? (attribute-keyword-fn db)]
+            ;; read once per join, not per tuple, and answered once per
+            ;; distinct keyword: under schema-on-read the answer is an index
+            ;; read, which a temporal db assembles over the whole attribute
+            attribute-kw? (let [f (attribute-keyword-fn db)
+                                seen (volatile! {})]
+                            (fn [kw]
+                              (let [r (get @seen kw ::none)]
+                                (if (identical? r ::none)
+                                  (let [r (f kw)] (vswap! seen assoc kw r) r)
+                                  r))))]
         (fn [tuple]
           (let [eid (tget tuple idx)]
             (cond
@@ -104,7 +112,11 @@
               ;; entity, and asking entid for it threw.
               (sequential? eid) (if (and db? (lookup-ref-shape? eid)
                                          (dbu/is-attr? db (first eid) :db/unique))
-                                  (dbu/entid db eid)
+                                  ;; a value that is not a resolvable lookup
+                                  ;; ref stays what it is and matches nothing
+                                  (or (try (dbu/entid db eid)
+                                           (catch #?(:clj Exception :cljs :default) _ nil))
+                                      eid)
                                   eid)
               (da/array? eid) (dbu/entid db eid)
               ;; An ident names an entity where one is expected, as in Datomic:

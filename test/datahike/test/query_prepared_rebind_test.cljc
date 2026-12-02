@@ -85,13 +85,6 @@
     (is (= (same #{[1]}) (answers q db 30)))
     (is (= (same #{[2]}) (answers q db 40)))))
 
-(deftest an-ident-input-on-an-inline-lookup-ref-pattern
-  ;; the ident is resolved for the ref value as in any other pattern
-  (let [db (test-db)]
-    (is (= (same #{[1]})
-           (answers '[:find ?e :in $ ?f :where [?e :uid "u0"] [[:uid "u0"] :friend ?f]]
-                    db :person/carol)))))
-
 (deftest attributes-do-not-join-as-entities-under-keyword-attributes
   ;; Under keyword attributes the attribute position yields keywords, and they
   ;; do not join to the schema entities (attribute-refs/differences-test). The
@@ -121,3 +114,17 @@
                (d/db-with [{:db/id 1 :db/ident :name}])
                (d/db-with [{:db/id 2 :name "Alice"}]))]
     (is (= (same #{}) (answers '[:find ?n :where [_ ?a ?n] [?a :db/ident :name]] db)))))
+
+(deftest stored-values-are-not-reinterpreted-as-lookup-refs
+  ;; a tuple stored as data is no lookup ref of the ref attribute it is
+  ;; compared with, and one that does not resolve must not throw
+  (let [db (-> (db/empty-db {:uid {:db/unique :db.unique/identity}
+                             :owner {:db/valueType :db.type/ref
+                                     :db/unique :db.unique/identity}
+                             :friend {:db/valueType :db.type/ref}})
+               (d/db-with [{:db/id 100 :uid "u0" :friend 200}
+                           {:db/id 200 :uid "u1"}]))]
+    (is (= (same #{})
+           (answers '[:find ?x :in $ ?x :where [100 :friend ?x]] db [:owner "external"])))
+    (is (= (same #{[200]})
+           (answers '[:find ?x :where [100 :friend ?x]] db)))))
