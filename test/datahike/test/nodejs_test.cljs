@@ -18,6 +18,7 @@
             [datahike.test.cljs-tiered-storage-test]
             [datahike.test.cljs-pattern-scan-test]
             [datahike.test.optimistic-test]
+            [datahike.test.purge-test]
             [datahike.test.reference-test]
             [datahike.test.purge-reference-test]
             [datahike.test.dependency-tracking-test]
@@ -944,6 +945,7 @@
                'datahike.test.cljs-tiered-storage-test
                'datahike.test.cljs-pattern-scan-test
                'datahike.test.optimistic-test
+               'datahike.test.purge-test
                'datahike.test.reference-test
                'datahike.test.purge-reference-test
                'datahike.test.dependency-tracking-test
