@@ -33,8 +33,10 @@
         ;; fixes the native-image heap failure without a direct dependency pin.
         ;; 0.9.411: zstd on zstd-java, readable and written from ClojureScript
         ;; (konserve#209), and stores that say which compressors they write
-        ;; (konserve#210), which new databases use to default to zstd.
-        org.replikativ/konserve                     {:mvn/version "0.9.411"}
+        ;; (konserve#210), which new databases use to default to zstd. 0.9.414
+        ;; adds zstd on Jolt through libzstd (konserve#211, #212) and boring
+        ;; 0.1.42.
+        org.replikativ/konserve                     {:mvn/version "0.9.414"}
 
         org.replikativ/superv.async                 {:mvn/version "0.3.51"
                                                      :exclusions [org.clojure/clojurescript]}
@@ -246,7 +248,7 @@
                          ;; to this artifact so Datahike's browser builds retain
                          ;; their normal dependency graph.
                          :override-deps {org.replikativ/konserve
-                                         {:mvn/version "0.9.411"
+                                         {:mvn/version "0.9.414"
                                           :exclusions [org.clojure/clojurescript]}
                                          com.github.pkpkpk/cljs-cache
                                          {:mvn/version "1.0.21"

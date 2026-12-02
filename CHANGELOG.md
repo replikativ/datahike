@@ -13,8 +13,9 @@ When something is added, it's typically marked *Experimental*. When the API cont
   change. In the measurements behind this, a 1M-datom store took 55 MB instead
   of 204 MB. Existing databases, memory and LMDB stores stay uncompressed, and
   a compressor named in the store config (`:none` included) wins. zstd now
-  comes from the pure-Java zstd-java and, in ClojureScript, the npm package
-  `@replikativ/zstd`, so the npm package now depends on it and needs Node
+  comes from the pure-Java zstd-java, on Jolt from the system libzstd and, in
+  ClojureScript, from the npm package `@replikativ/zstd`, so the npm package
+  now depends on it and needs Node
   20.19 or 22.12 or newer. Older Datahike versions refuse a database created
   by a newer one. See [storage backends](doc/storage-backends.md#compression).
   (0.8, [#1224])

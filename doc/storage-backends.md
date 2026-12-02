@@ -333,7 +333,9 @@ when its store can: every backend built on konserve's default store (file, JDBC,
 S3, GCS, Azure, DynamoDB, Redis, RocksDB, IndexedDB, and a tiered store over
 one of them). The memory store and LMDB keep values as they are and stay
 uncompressed. On the JVM this needs no native library; in ClojureScript it uses
-the npm package `@replikativ/zstd`.
+the npm package `@replikativ/zstd`; on Jolt it needs the system libzstd (1.4.0
+or newer), without which new databases stay uncompressed and zstd databases
+cannot be opened.
 
 The choice is made once, when the database is created, and recorded with it, so
 later connects need not repeat it. Databases created before this default keep
@@ -357,7 +359,6 @@ default is added.
 
 Older Datahike versions refuse a database created by a newer one; their
 konserve reads zstd only with `com.github.luben/zstd-jni` on the classpath.
-Jolt does not read zstd yet.
 
 ## Choosing a Backend
 
