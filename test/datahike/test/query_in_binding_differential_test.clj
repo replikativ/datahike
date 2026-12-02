@@ -128,9 +128,12 @@
 
 (defn- build-env* [cfg]
   (let [conn (new-conn cfg)
-        _ (d/transact conn (into schema blob-schema))
+        ;; :db.type/bytes has no ident entity under :attribute-refs? (a
+        ;; schema transaction naming it stores nil), so that mode has no :blob
+        blob? (not (:attribute-refs? cfg))
+        _ (d/transact conn (cond-> schema blob? (into blob-schema)))
         txs (mapv (fn [b] (tx-id (d/transact conn b))) tx-batches)
-        _ (d/transact conn blob-tx)
+        _ (when blob? (d/transact conn blob-tx))
         db (d/db conn)
         conn2 (new-conn {})
         _ (d/transact conn2 schema)
@@ -486,8 +489,11 @@
         form (pick rng [:scalar :scalar :scalar :tuple :tuple-blank :coll :coll :rel :rel-blank :bitset])
         db (if (:src2? t) :plain (pick rng [:plain :plain :plain :attr-refs :no-history :history :as-of :since]))
         opts (when (and (= 0 (.nextInt rng 8)) (every? symbol? (:find t)) (not (:with t)))
-               (pick rng [{:limit 2} {:offset 1} {:order-by [(first (:find t)) :desc]}
-                          {:order-by [(first (:find t)) :asc] :limit 1}]))
+               ;; :limit/:offset only under a TOTAL order: without one the row
+               ;; set at a cut-off is ambiguous and a difference is no bug
+               (let [o (vec (mapcat (fn [v] [v :asc]) (:find t)))]
+                 (pick rng [{:order-by o} {:order-by o :limit 2} {:order-by o :offset 1}
+                            {:order-by o :offset 1 :limit 1}])))
         rows (fn [] (let [n (pick rng [0 1 2 3 3 4])
                           base (vec (repeatedly n #(rand-row rng nvars)))]
                       ;; duplicates within a collection
