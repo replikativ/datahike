@@ -13,7 +13,7 @@ When something is added, it's typically marked *Experimental*. When the API cont
   `pull '[*]` threw "Attribute ref not found". It is now refused as it already
   was for keyword attributes; retract the data first (on a database without
   history), or migrate it to a new attribute. Renaming stays allowed.
-  (0.8, [#532])
+  (0.8, [#532], [#1235])
 - **Online GC is refused where it loses data, and deprecated** — online GC
   frees the nodes a commit replaced, but a database that keeps commit records
   (`:commit-graph?`, on by default) or fuses index roots
@@ -1436,7 +1436,9 @@ Thanks to all the contributors and the community for helping on this release. Sp
 - generalize interface to indices
 - integration factui/reactive?
 
+[#1235]: https://github.com/replikativ/datahike/pull/1235
 [#1233]: https://github.com/replikativ/datahike/pull/1233
+[#532]: https://github.com/replikativ/datahike/issues/532
 [#870]: https://github.com/replikativ/datahike/pull/870
 [#1224]: https://github.com/replikativ/datahike/pull/1224
 [#1129]: https://github.com/replikativ/datahike/pull/1129
