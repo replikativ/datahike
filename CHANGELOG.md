@@ -17,7 +17,7 @@ When something is added, it's typically marked *Experimental*. When the API cont
   `com.github.pkpkpk/cljs-cache`, `com.github.pkpkpk/cljs-node-io` (for the
   Node file store) and `com.cognitect/transit-cljs`. JVM code that writes or
   reads transit's `:msgpack` format adds `org.msgpack/msgpack-core`. The npm
-  package is unchanged. (0.8, [#TODO])
+  package is unchanged. (0.8, [#1095], [#1240])
 - **The search cache works with core.cache 1.2** — core.cache 1.2's
   `lookup-or-miss` caches a delay and hands it to the cache's `miss`, and
   datahike's LRU search cache counted that delay: every cached search failed
@@ -1495,6 +1495,8 @@ Thanks to all the contributors and the community for helping on this release. Sp
 - integration factui/reactive?
 
 [#1237]: https://github.com/replikativ/datahike/pull/1237
+[#1095]: https://github.com/replikativ/datahike/issues/1095
+[#1240]: https://github.com/replikativ/datahike/pull/1240
 [#1234]: https://github.com/replikativ/datahike/pull/1234
 [#902]: https://github.com/replikativ/datahike/pull/902
 [#1235]: https://github.com/replikativ/datahike/pull/1235
