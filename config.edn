@@ -17,6 +17,12 @@
                :deps-file "deps.edn"
                :jar-pattern "{{repo.lib}}-{{version-str}}.jar"
                :lib org.replikativ/datahike}
+         ;; The Java API's JUnit tests. They live outside java/ so that no
+         ;; artifact compiles them and JUnit stays a test-only dependency.
+         :test-java {:java-src-dirs ["test-java"]
+                     :class-dir "target/test-classes"
+                     :deps-file "deps.edn"
+                     :aliases [:test]}
          :http-server-clj {:src-dirs      ["src" "src-kabel" "http-server" "resources"]
                            :java-src-dirs ["java" "http-server-java"]
                            :target-dir    "target-http-server"
@@ -24,21 +30,17 @@
                            :deps-file     "deps.edn"
                            :jar-pattern   "{{repo.lib}}-http-server-{{version-str}}.jar"
                            :aliases       [:http-server]
-                           :basis-exclusions [junit/junit org.hamcrest/hamcrest-core]
                            ;; tools.build cannot put the pinned source-only eacl
                            ;; git/local coordinates in a Maven POM. Package those
                            ;; two source modules; their ordinary Maven deps are
                            ;; declared directly in the :http-server alias.
                            :vendored-deps [io.github.whilo/eacl cloudafrica/eacl]
-                           :class-exclusions ["datahike/java/DatahikeGeneratedTest.class"
-                                              "datahike/java/DatahikeTest.class"]
                            :lib           org.replikativ/datahike-http-server}
          :http-server-standalone {:target-dir  "target-http-server"
                                   :class-dir   "target-http-server/classes"
                                   :deps-file   "deps.edn"
                                   :jar-pattern "{{repo.lib}}-http-server-{{version-str}}-standalone.jar"
                                   :aliases     [:http-server]
-                                  :basis-exclusions [junit/junit org.hamcrest/hamcrest-core]
                                   ;; A tiny Java launcher avoids AOT-freezing
                                   ;; build-JVM probes into the portable JAR.
                                   :main        datahike.http.Launcher

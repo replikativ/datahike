@@ -6,6 +6,18 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **A much smaller JVM classpath** — the default classpath a library user
+  resolves drops from 66 jars (36.8 MB) to 52 (11.1 MB). The ClojureScript
+  compiler and Closure (~25 MB), which konserve's geheimnis and fress
+  dependencies declared at run time, are excluded, as are the
+  ClojureScript-only `cljs-cache`, `cljs-node-io`, `transit-cljs` and
+  `transit-js`, transit's msgpack codec, and JUnit (now test-only; the jar no
+  longer ships the Java API's test classes). ClojureScript consumers of the
+  library now declare what the `:cljs` alias lists: `org.clojure/clojurescript`,
+  `com.github.pkpkpk/cljs-cache`, `com.github.pkpkpk/cljs-node-io` (for the
+  Node file store) and `com.cognitect/transit-cljs`. JVM code that writes or
+  reads transit's `:msgpack` format adds `org.msgpack/msgpack-core`. The npm
+  package is unchanged. (0.8, [#TODO])
 - **The search cache works with core.cache 1.2** — core.cache 1.2's
   `lookup-or-miss` caches a delay and hands it to the cache's `miss`, and
   datahike's LRU search cache counted that delay: every cached search failed
