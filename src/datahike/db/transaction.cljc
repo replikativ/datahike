@@ -2598,12 +2598,28 @@
         new-schema (dbi/-schema db-after)]
     (when-not (identical? old-schema new-schema)
       (let [write? (= :write (:schema-flexibility (dbi/-config db-after)))
+            attr-refs? (:attribute-refs? (dbi/-config db-after))
             idents (into #{}
                          (filter keyword?)
                          (concat (keys old-schema) (keys new-schema)))]
         (doseq [ident idents]
           (let [old-entry (let [e (get old-schema ident)] (when (map? e) e))
-                new-entry (let [e (get new-schema ident)] (when (map? e) e))]
+                new-entry (let [e (get new-schema ident)] (when (map? e) e))
+                ;; What the datoms of `ident` are stored under. Under
+                ;; :attribute-refs? that is the attribute's entity id, which
+                ;; db-after no longer maps the ident to once the transaction
+                ;; retracted the attribute: looked up by name, the "used?"
+                ;; checks below found nothing, and `[:db/retractEntity
+                ;; [:db/ident :name]]` on an attribute with data succeeded,
+                ;; leaving datoms under an id no schema describes (#532). A
+                ;; renamed attribute keeps its entity, so it is not taken for
+                ;; a removed one.
+                attr (if attr-refs?
+                       (or (get (:ident-ref-map db-after) ident)
+                           (when-let [id (get (:ident-ref-map db-before) ident)]
+                             (when-not (contains? (:ref-ident-map db-after) id) id))
+                           ident)
+                       ident)]
             (when (and (or old-entry new-entry)
                        (not= old-entry new-entry))
               (let [{:keys [invalid data-checks]}
@@ -2621,8 +2637,8 @@
                 ;; databases keep their protection; and a valueType change
                 ;; with surviving datoms is still rejected.
                 (when (and (contains? data-checks :attr-used?)
-                           (or (seq (schema-attr-current-datoms db-after ident))
-                               (seq (schema-attr-history-datoms db-after ident))))
+                           (or (seq (schema-attr-current-datoms db-after attr))
+                               (seq (schema-attr-history-datoms db-after attr))))
                   (log/raise (str "Schema change on " ident " requires the attribute to be unused,"
                                   " but it has existing (or history) datoms. Migrate the data to a"
                                   " new attribute instead.")
