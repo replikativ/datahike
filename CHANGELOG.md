@@ -6,6 +6,12 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **The search cache works with core.cache 1.2** — core.cache 1.2's
+  `lookup-or-miss` caches a delay and hands it to the cache's `miss`, and
+  datahike's LRU search cache counted that delay: every cached search failed
+  with "count not supported on this type: Delay" once core.cache 1.2 was on
+  the classpath (as it can be, transitively). It now counts what the delay
+  delivers. (0.8, [#1237])
 - **Dependency security round** — the HTTP server (`datahike-http-server`
   and the `:http-server` alias) moves to ring 1.15.6, which brings Jetty
   12.1.14 (CVE-2026-10050 and three moderate advisories), and logback 1.5.38;
