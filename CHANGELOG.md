@@ -10,6 +10,40 @@ When something is added, it's typically marked *Experimental*. When the API cont
   and the `:http-server` alias) moves to ring 1.15.6, which brings Jetty
   12.1.14 (CVE-2026-10050 and three moderate advisories), and logback 1.5.38;
   jsonista 1.0.2 moves Jackson to 2.22.3 for every consumer. (0.8, [#1237])
+- **Removed: `datahike.query/*fold-scalar-ins*` and
+  `datahike.query.execute/*prepared-execution*`** — the escape hatch kept while
+  value-free scalar inputs settled ([#1167]). A scalar `:in` value now always
+  stays a binding and is executed prepared; only a value that shapes the plan
+  (a function, a variable in attribute position) is still written into the
+  clauses. With the hatch on, a value that cannot be an entity matched as a
+  wildcard (`[?x :name ?n]` with `"alice"` returned every value of every
+  attribute) and `=`-equal values such as `1020` and `1020N` shared a cached
+  plan. Code that binds either var must drop the binding. (0.8, [#1238])
+- **An ident passed through `:in` names its entity, as in Datomic** —
+  `[:find ?e :in $ ?i :where [?e :ref-attr ?i]]` with `:an/ident` returned
+  nothing, on both engines, while the literal `[?e :ref-attr :an/ident]`
+  matched. A keyword input now resolves to the entity it names where a pattern
+  expects an entity (entity and tx positions, a ref attribute's value), for
+  scalar, collection and relation bindings and through rules, and the variable
+  keeps the keyword in results. Elsewhere (a keyword attribute's value, a
+  predicate) it stays a keyword. Under `:attribute-refs?` the relational
+  engine now also resolves a lookup ref passed for a ref attribute's value.
+  (0.8, [#75], [#1236])
+- **A `not` comparing its own variable with an outer one now excludes rows** —
+  in `[?e :x/lim ?l] (not [?e :x/val ?v] [(= ?v ?l)])`, the planner treated the
+  negation's local `?v` as already bound, ran the predicate before the pattern
+  that binds it, and so excluded nothing. This returned silently wrong results
+  in the default configuration whenever the outer variable came from a
+  pattern, a function or `:in`. The body is now planned with only the
+  variables bound outside it; the relational engine was already correct.
+  (0.8, [#938], [#1234])
+- **Connect no longer refuses a store over an unknown or longer version** — a
+  dependency loaded from a git or `:local/root` checkout has no version, and
+  `nil` compared as older than any release, so such a setup could not open a
+  store written by released konserve or persistent-sorted-set. Versions were
+  also compared as strings, which would have refused a store written by
+  konserve 0.9.999 once konserve 0.9.1000 is loaded. An unknown version now
+  never reads as older, and versions compare by their numbers. (0.8, [#902])
 - **An attribute that still has data can no longer be removed under
   `:attribute-refs?`** — `[:db/retractEntity [:db/ident :name]]` (or retracting
   its `:db/ident`) succeeded on an attribute with datoms, leaving them under an
@@ -522,8 +556,9 @@ When something is added, it's typically marked *Experimental*. When the API cont
   collection input 0.72–0.98 ms → 0.26–0.43 ms. A range predicate against an
   input and a repeated value are unchanged. Inputs that shape the plan
   are still written in: a function, and a variable in attribute position.
-  `datahike.query/*fold-scalar-ins*` bound to `true` restores the old path for
-  comparison. Supersedes [#1161]; addresses [#1107].
+  `datahike.query/*fold-scalar-ins*` bound to `true` restored the old path for
+  comparison until it was removed in [#1238]. Supersedes [#1161]; addresses
+  [#1107].
 - **Breaking: a scalar input used inside `or-join` / `not-join` must be declared
   ([#1167]).** `(or-join [?e] [?e :name ?x] …)` with `?x` from `:in` used to
   see the input, because its value had been written into the clause. By the
@@ -1442,8 +1477,13 @@ Thanks to all the contributors and the community for helping on this release. Sp
 - integration factui/reactive?
 
 [#1237]: https://github.com/replikativ/datahike/pull/1237
+[#1234]: https://github.com/replikativ/datahike/pull/1234
+[#902]: https://github.com/replikativ/datahike/pull/902
 [#1235]: https://github.com/replikativ/datahike/pull/1235
+[#1236]: https://github.com/replikativ/datahike/pull/1236
+[#1238]: https://github.com/replikativ/datahike/pull/1238
 [#1233]: https://github.com/replikativ/datahike/pull/1233
+[#75]: https://github.com/replikativ/datahike/issues/75
 [#532]: https://github.com/replikativ/datahike/issues/532
 [#870]: https://github.com/replikativ/datahike/pull/870
 [#1224]: https://github.com/replikativ/datahike/pull/1224

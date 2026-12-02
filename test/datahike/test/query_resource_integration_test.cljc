@@ -5,7 +5,6 @@
    [datahike.api :as d]
    [datahike.db :as db]
    [datahike.query :as q]
-   [datahike.query.execute :as execute]
    [datahike.query.resource :as resource]))
 
 (defn- failure-data [f]
@@ -67,16 +66,15 @@
 (deftest prepared-reexecution-uses-fresh-builders
   (let [db (fixture)
         query '[:find ?a ?b :in $ ?k :where [?a :bucket ?k] [?b :bucket ?k]]]
-    (binding [q/*fold-scalar-ins* false execute/*prepared-execution* true]
-      (is (= 400 (count (d/q query db :same))))
-      (dotimes [_ 2]
-        (is (= :query/intermediate-limit
-               (:error (binding [resource/*max-intermediate-slots* 200]
-                         (failure-data #(d/q query db :same)))))))
-      (is (= #{} (binding [resource/*max-intermediate-slots* 200]
-                   (d/q query db :absent))))
-      (is (= 400 (count (binding [resource/*max-intermediate-slots* 5000]
-                          (d/q query db :same))))))))
+    (is (= 400 (count (d/q query db :same))))
+    (dotimes [_ 2]
+      (is (= :query/intermediate-limit
+             (:error (binding [resource/*max-intermediate-slots* 200]
+                       (failure-data #(d/q query db :same)))))))
+    (is (= #{} (binding [resource/*max-intermediate-slots* 200]
+                 (d/q query db :absent))))
+    (is (= 400 (count (binding [resource/*max-intermediate-slots* 5000]
+                        (d/q query db :same)))))))
 
 (deftest nested-predicate-resource-errors-escape
   (let [db (fixture)

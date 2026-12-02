@@ -3426,18 +3426,6 @@
     (vec (or (:output-vars group) (:vars group)))
     target-vars))
 
-(def ^:dynamic *prepared-execution*
-  "The execution side of value-free scalar inputs (datahike.query/*fold-scalar-ins*
-   false): a scalar/tuple :in binding kept as a one-row relation is absorbed as a
-   per-call constant — per-call plan rebinding, compiled point programs, the point fast
-   path inside the fused executor. Default TRUE, together with value-free inputs.
-
-   The two belong together. A value-free plan executed WITHOUT this rebinding leaves a
-   pushed-down predicate holding the input's symbol where its value belongs, and
-   `[?e :age ?v] [(= ?v ?in)]` answers nothing. Bind false only alongside
-   *fold-scalar-ins* true, to compare with the folded path."
-  true)
-
 ;; ---------------------------------------------------------------------------
 ;; Prepared-plan rebinding: plans are cached value-free (scalar :in vars stay
 ;; symbols in the clauses so one plan serves every parameter value). The fused
@@ -3922,10 +3910,9 @@
             ;; post-filtering/deduplication.  Narrow it to the proven-safe
             ;; single-group subset rather than silently under-filling results.
             max-results (safe-direct-demand max-results groups ops find-vars temporal)
-            ;; Prepared mode: ArrayList grows amortized-O(1), so a small
-            ;; initial capacity avoids a 4000-slot backing array per point
-            ;; query. Stock mode keeps the historical pre-sizing.
-            result-list (make-result-list (if *prepared-execution* 64 4000))]
+            ;; ArrayList grows amortized-O(1), so a small initial capacity
+            ;; avoids a 4000-slot backing array per point query.
+            result-list (make-result-list 64)]
 
         (if (= 1 n-groups)
           ;; Single group — fused scan+merge
@@ -3936,8 +3923,7 @@
                 g-emit (if (seq g-attached)
                          (group-emit-vars g emit-vars)
                          emit-vars)]
-            (when-not (and *prepared-execution*
-                           (nil? temporal)
+            (when-not (and (nil? temporal)
                            (try-point-group db g g-emit consts result-list max-results cancel))
               (execute-group-direct db scan-op merge-ops g-emit consts
                                     result-list nil 0 nil 0 -1

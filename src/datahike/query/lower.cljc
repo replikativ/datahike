@@ -222,6 +222,33 @@
               :estimated-card (max 1 total-est)}
        join-vars? (assoc :join-vars join-vars)))))
 
+(defn- outer-visible-vars
+  "The vars a clause makes visible to the rest of its query. A negation makes
+   none: a var that occurs only inside a `not` is local to it. An `or-join`
+   exposes only its join vars; `or`, `and` and a source prefix expose what
+   their parts do."
+  [ci]
+  (case (:type ci)
+    (:not :not-join) #{}
+    :or-join (analyze/extract-vars (:join-vars ci))
+    :or (into #{} (mapcat #(outer-visible-vars (analyze/classify-clause %)))
+              (:branches ci))
+    :and (into #{} (mapcat #(outer-visible-vars (analyze/classify-clause %)))
+               (:sub-clauses ci))
+    :source-prefix (outer-visible-vars (analyze/classify-clause (:inner-clause ci)))
+    (:vars ci)))
+
+(defn- negation-bound-vars
+  "The vars bound when a plain `not` runs: the query's inputs and what its
+   other clauses expose — not every var the query mentions. Planning the body
+   with its own locals counted as bound let `(not [?e :a ?x] [(= ?x ?l)])` run
+   the predicate before the scan that binds ?x; the predicate saw no ?x column,
+   the body came out empty, and the negation excluded nothing."
+  [bound-vars classified]
+  (into (if (map? bound-vars) (set (keys bound-vars)) (set bound-vars))
+        (mapcat outer-visible-vars)
+        classified))
+
 (defn plan-not-op
   "Plan a NOT or NOT-JOIN clause. When join-vars? is true, scopes the
    sub-plan to only the join-vars (NOT-JOIN semantics)."
@@ -1083,6 +1110,7 @@
         bound-vars (.-bound_vars ^datahike.query.ir.LogicalPlan logical-plan)
         classified (.-classified ^datahike.query.ir.LogicalPlan logical-plan)
         all-clause-vars (into bound-vars (mapcat :vars) classified)
+        not-bound-vars (negation-bound-vars bound-vars classified)
         ;; :in vars seed at card 1 (placeholder), overridden by `in-cards` for
         ;; collection/relation bindings. Besides join costing, the scalar card
         ;; lets pushdown analysis retain a value-free prepared parameter as a
@@ -1293,7 +1321,7 @@
                (instance? datahike.query.ir.LAntiJoin node)
                (let [ci (anti-join->classified node)
                      join-vars? (= :not-join (.-type ^datahike.query.ir.LAntiJoin node))
-                     op (plan-not-op db ci all-clause-vars rules join-vars?)]
+                     op (plan-not-op db ci not-bound-vars rules join-vars?)]
                  (if join-vars?
                    (update acc :ops conj op)
                    (update acc :not-ops conj op)))
@@ -1327,14 +1355,14 @@
                          inner-ci (analyze/classify-clause inner-clause)
                          inner-ci (assoc inner-ci :source source-sym)]
                      (case (:type inner-ci)
-                       :not (let [op (plan-not-op db inner-ci all-clause-vars rules)]
+                       :not (let [op (plan-not-op db inner-ci not-bound-vars rules)]
                               (update acc :ops conj (assoc op :source source-sym)))
                        :not-join (let [op (plan-not-op db inner-ci all-clause-vars rules true)]
                                    (update acc :ops conj (assoc op :source source-sym)))
                        :or (update acc :ops conj
-                                   (assoc (plan-or-op db inner-ci all-clause-vars rules) :source source-sym))
+                                   (assoc (plan-or-op db inner-ci bvc rules) :source source-sym))
                        :or-join (update acc :ops conj
-                                        (assoc (plan-or-op db inner-ci all-clause-vars rules true) :source source-sym))
+                                        (assoc (plan-or-op db inner-ci bvc rules true) :source source-sym))
                        (update acc :ops conj (plan/plan-passthrough-op ci))))
                  ;; Regular passthrough
                    (update acc :ops conj (plan/plan-passthrough-op ci))))
