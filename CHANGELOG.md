@@ -13,7 +13,7 @@ When something is added, it's typically marked *Experimental*. When the API cont
   in the default configuration whenever the outer variable came from a
   pattern, a function or `:in`. The body is now planned with only the
   variables bound outside it; the relational engine was already correct.
-  (0.8, [#938])
+  (0.8, [#938], [#1234])
 - **Online GC is refused where it loses data, and deprecated** — online GC
   frees the nodes a commit replaced, but a database that keeps commit records
   (`:commit-graph?`, on by default) or fuses index roots
@@ -1436,6 +1436,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 - generalize interface to indices
 - integration factui/reactive?
 
+[#1234]: https://github.com/replikativ/datahike/pull/1234
 [#1233]: https://github.com/replikativ/datahike/pull/1233
 [#870]: https://github.com/replikativ/datahike/pull/870
 [#1224]: https://github.com/replikativ/datahike/pull/1224
