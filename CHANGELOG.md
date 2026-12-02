@@ -6,6 +6,14 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **A `not` comparing its own variable with an outer one now excludes rows** —
+  in `[?e :x/lim ?l] (not [?e :x/val ?v] [(= ?v ?l)])`, the planner treated the
+  negation's local `?v` as already bound, ran the predicate before the pattern
+  that binds it, and so excluded nothing. This returned silently wrong results
+  in the default configuration whenever the outer variable came from a
+  pattern, a function or `:in`. The body is now planned with only the
+  variables bound outside it; the relational engine was already correct.
+  (0.8, [#938], [#1234])
 - **Connect no longer refuses a store over an unknown or longer version** — a
   dependency loaded from a git or `:local/root` checkout has no version, and
   `nil` compared as older than any release, so such a setup could not open a
@@ -1444,6 +1452,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 - generalize interface to indices
 - integration factui/reactive?
 
+[#1234]: https://github.com/replikativ/datahike/pull/1234
 [#902]: https://github.com/replikativ/datahike/pull/902
 [#1235]: https://github.com/replikativ/datahike/pull/1235
 [#1233]: https://github.com/replikativ/datahike/pull/1233
