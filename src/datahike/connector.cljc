@@ -304,6 +304,16 @@
    create-time-fixed :index-config sub-keys."
   #{:fuse-index-roots? :commit-graph?})
 
+(defn- adopt-compressor
+  "`config` taking the compressor the database was created with, when its own
+   store config names none. A compressor the caller names wins: it decides only
+   how new values are written, every value records its own."
+  [config stored-config]
+  (let [stored (ds/configured-compressor (:store stored-config))]
+    (if (and stored (not (ds/configured-compressor (:store config))))
+      (update config :store ds/with-compressor stored)
+      config)))
+
 (defn- adopt-create-time-fixed
   "Adopt store-fixed settings from the stored config into `config`: the
    create-time-fixed :index-config sub-keys and the store-fixed-record-keys
@@ -628,7 +638,9 @@
                          ;; reaches the node read handlers.
                            [config store stored-db]
                            (let [config' (check-online-gc-compatible
-                                          (adopt-create-time-fixed config (:config stored-db)))]
+                                          (adopt-compressor
+                                           (adopt-create-time-fixed config (:config stored-db))
+                                           (:config stored-db)))]
                              (if (= config' config)
                                [config store stored-db]
                                (let [store     (ds/add-cache-and-handlers raw-store config')

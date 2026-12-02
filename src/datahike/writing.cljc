@@ -1579,7 +1579,9 @@
                             "them, or :max-string-length 0 to stay unbounded and silence this.")))
          {:keys [keep-history?] :as config} (dc/apply-default-value-caps loaded-config)
          store-config (:store config)
-         store (ds/add-cache-and-handlers (<?- (ks/create-store store-config opts)) config)
+         raw-store (<?- (ks/create-store store-config opts))
+         config (ds/with-default-compressor config raw-store)
+         store (ds/add-cache-and-handlers raw-store config)
          stored-db (<?- (k/get store :db nil opts))
          _ (when stored-db
              (log/raise "Database already exists."
