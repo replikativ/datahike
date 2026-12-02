@@ -2884,7 +2884,9 @@
           (dbi/ref-for source pattern-value :no-match)
           pattern-value)
       2 (if (and pattern-value
-                 (attr? a)
+                 ;; under :attribute-refs? the clean pattern names the
+                 ;; attribute by its entity id
+                 (or (attr? a) (number? a))
                  (dbu/ref? source a)
                  (or (lookup-ref? pattern-value) (attr? pattern-value)))
           (dbu/entid-strict source pattern-value error-code)
@@ -4840,6 +4842,132 @@
                   (mapcat (fn [c] (filter free-var? (parts c)))))
             where-clauses))))
 
+;; ---------------------------------------------------------------------------
+;; Idents passed as inputs (#75)
+;;
+;; Datomic resolves a keyword input to the entity it names wherever a pattern
+;; expects an entity: the entity and tx positions, and the value position of a
+;; ref attribute. Anywhere else — a keyword attribute's value, a predicate, an
+;; attribute position — the keyword stays a keyword. The relational engine does
+;; this per pattern at match time (`rel/getter-fn`). The planner fixes its plan
+;; before it sees a row, so it resolves the input up front when every use of the
+;; variable expects an entity, and leaves a variable used both ways to the
+;; relational engine.
+
+(defn- keyword-input-vars
+  "The :in variables bound to at least one keyword."
+  [context-in]
+  (into #{}
+        (mapcat (fn [rel]
+                  (let [tuples (:tuples rel)]
+                    (keep (fn [[sym idx]]
+                            (when (some #(keyword? (rel/tget % idx)) tuples) sym))
+                          (:attrs rel)))))
+        (:rels context-in)))
+
+(defn- ident-uses
+  "How `clauses` use variable `v`: :entity where a pattern expects an entity
+   (so an ident names one), :raw anywhere else. Rule calls are followed into
+   the rule's branches through the argument's position."
+  [db rules clauses v]
+  (let [seen (volatile! #{})]
+    (letfn [(mentions? [form] (some #(= v %) (tree-seq coll? seq form)))
+            (pattern-uses [[e a val tx]]
+              (cond-> #{}
+                (= e v) (conj :entity)
+                (= tx v) (conj :entity)
+                (= a v) (conj :raw)
+                (= val v) (conj (if (and (keyword? a) (dbu/ref? db a)) :entity :raw))))
+            (rule-uses [clause]
+              (let [rule-name (first clause)
+                    args (vec (rest clause))]
+                (if-let [branches (get rules rule-name)]
+                  (into #{}
+                        (mapcat
+                         (fn [i]
+                           (when (= v (nth args i))
+                             (when-not (contains? @seen [rule-name i])
+                               (vswap! seen conj [rule-name i])
+                               (mapcat (fn [[head & body]]
+                                         (let [params (vec (mapcat #(if (vector? %) % [%])
+                                                                   (rest head)))]
+                                           (when (< i (count params))
+                                             (ident-uses db rules body (nth params i)))))
+                                       branches)))))
+                        (range (count args)))
+                  (if (mentions? clause) #{:raw} #{}))))
+            (uses [clause]
+              (cond
+                (not (mentions? clause)) #{}
+                ;; data pattern on the default source
+                (and (vector? clause) (not (sequential? (first clause))))
+                (if (and (symbol? (first clause)) (source? (first clause)))
+                  (if (= '$ (first clause)) (pattern-uses (vec (rest clause))) #{:raw})
+                  (pattern-uses clause))
+                (and (seq? clause) ('#{not or and} (first clause)))
+                (into #{} (mapcat clause-or-branch-uses) (rest clause))
+                (and (seq? clause) ('#{not-join or-join} (first clause)))
+                (into #{} (mapcat clause-or-branch-uses) (drop 2 clause))
+                (and (seq? clause) (symbol? (first clause)) (not (source? (first clause))))
+                (rule-uses clause)
+                :else #{:raw}))
+            (clause-or-branch-uses [c]
+              ;; an `or` branch may be a vector of clauses; a pattern whose
+              ;; entity is a lookup ref also starts with a vector, of a keyword
+              (if (and (vector? c) (vector? (first c)) (not (keyword? (ffirst c))))
+                (into #{} (mapcat uses) c)
+                (uses c)))]
+      (into #{} (mapcat uses) clauses))))
+
+(defn- ident-input-plan
+  "Which keyword-valued :in variables the planner resolves to entities up
+   front (`:resolve`), and whether some variable is used both as an entity and
+   as a plain value (`:mixed?`), which only the relational engine can serve."
+  [db context-in where-clauses skip-vars]
+  (let [kw-vars (keyword-input-vars context-in)]
+    (if (empty? kw-vars)
+      {:resolve #{} :mixed? false}
+      (reduce (fn [acc v]
+                (let [u (ident-uses db (:rules context-in) where-clauses v)]
+                  (cond
+                    (not (contains? u :entity)) acc
+                    ;; an entity use the planner cannot resolve up front
+                    (or (contains? u :raw) (= :all skip-vars) (contains? skip-vars v))
+                    (assoc acc :mixed? true)
+                    :else (update acc :resolve conj v))))
+              {:resolve #{} :mixed? false}
+              kw-vars))))
+
+(defn- resolve-ident-bindings
+  "Replace keywords in the columns of `vars` by the entities they name. Returns
+   [context-in' reverse-map], the reverse map restoring the keyword in results
+   as `resolve-lookup-ref-bindings` does for lookup refs. A keyword that names
+   no entity is left as it is and matches nothing."
+  [db context-in vars]
+  (if (empty? vars)
+    [context-in nil]
+    (let [reverse-map (volatile! {})
+          context-in'
+          (update context-in :rels
+                  (fn [rels]
+                    (mapv (fn [rel]
+                            (let [cols (filterv (fn [[sym _]] (contains? vars sym)) (:attrs rel))]
+                              (if (empty? cols)
+                                rel
+                                (assoc rel :tuples
+                                       (mapv (fn [tuple]
+                                               (reduce
+                                                (fn [t [sym idx]]
+                                                  (let [x (tuple-val t idx)]
+                                                    (if-let [eid (when (keyword? x) (dbu/entid db x))]
+                                                      (do (vswap! reverse-map update sym assoc eid x)
+                                                          (assoc-tuple t idx eid))
+                                                      t)))
+                                                tuple cols))
+                                             (:tuples rel))))))
+                          rels)))]
+      [context-in' (not-empty @reverse-map)])))
+
 (defn- resolve-lookup-ref-bindings
   "Resolve lookup-ref values in :in binding relations to entity IDs for joining.
    Returns [context-in' reverse-map] where reverse-map is
@@ -5207,7 +5335,13 @@
                     (some (fn [[_k v]] (when (and (dbu/db? v) (planner-eligible-db? v)) v))
                           sources)))
            use-planner? (and (some? db) (dbu/db? db) (planner-eligible-db? db)
-                             (some? (planner-origin-db db)))
+                             (some? (planner-origin-db db))
+                             ;; as in raw-q*: an ident input used both as an
+                             ;; entity and as a value goes to the relational engine
+                             (not (:mixed? (ident-input-plan
+                                            db context-in (:where query)
+                                            (when (> (count (:sources context-in)) 1)
+                                              (foreign-source-vars (:where query) (:in query)))))))
            find-vars (mapv #(.-symbol ^Variable %) (filter #(instance? Variable %) (dpip/find-elements qfind)))
            bound-vars (context-bound-vars context-in)
            ;; Mirror the execution dispatch: explain must fail where d/q fails.
@@ -6291,30 +6425,37 @@
                          (some (fn [[_k v]] (when (and (dbu/db? v) (planner-eligible-db? v)) v))
                                sources)))
         multi-source? (> (count (:sources context-in)) 1)
-        use-planner? (and (not *disable-planner*)
-                          (not stats?)
+        planner-eligible? (and (not *disable-planner*)
+                               (not stats?)
                           ;; A symbol passed as DATA (a :db.type/symbol value) is
                           ;; left to the reference engine. The planner writes
                           ;; input values into clauses when it rebinds a plan, and
                           ;; in a clause a symbol is a variable or a blank: `_x`
                           ;; as a value matched everything, `?q` became a
                           ;; variable.
-                          (not (symbol-valued-input? args))
-                          (some? primary-db)
-                          (dbu/db? primary-db)
-                          (planner-eligible-db? primary-db))
+                               (not (symbol-valued-input? args))
+                               (some? primary-db)
+                               (dbu/db? primary-db)
+                               (planner-eligible-db? primary-db))
+        ;; Resolve against the primary db every :in var except those a FOREIGN
+        ;; source reads — a lookup ref means a different entity in a different
+        ;; database, so those are left for per-source resolution at match time.
+        ;; Scoping this per var rather than per query matters: any second
+        ;; source, used or not, used to disable resolution wholesale.
+        skip (when (and planner-eligible? multi-source?)
+               (foreign-source-vars (:where query) (:in query)))
+        ident-plan (when planner-eligible?
+                     (ident-input-plan primary-db context-in (:where query) skip))
+        ;; an ident input used both as an entity and as a plain value is
+        ;; resolved per pattern, which only the relational engine does
+        use-planner? (and planner-eligible? (not (:mixed? ident-plan)))
         [context-in lookup-ref-reverse-map]
         (if use-planner?
-          ;; Resolve against the primary db every :in var except those a FOREIGN
-          ;; source reads — a lookup ref means a different entity in a different
-          ;; database, so those are left for per-source resolution at match time.
-          ;; Scoping this per var rather than per query matters: any second
-          ;; source, used or not, used to disable resolution wholesale.
-          (let [skip (when multi-source?
-                       (foreign-source-vars (:where query) (:in query)))]
-            (if (= :all skip)
-              [context-in nil]
-              (resolve-lookup-ref-bindings primary-db context-in skip)))
+          (let [[ctx lookup-refs] (if (= :all skip)
+                                    [context-in nil]
+                                    (resolve-lookup-ref-bindings primary-db context-in skip))
+                [ctx idents] (resolve-ident-bindings primary-db ctx (:resolve ident-plan))]
+            [ctx (merge-with merge lookup-refs idents)])
           [context-in nil])
         ;; Before the const fold and before the Cartesian split, so the whole
         ;; query is judged once with the bindings the user supplied.
