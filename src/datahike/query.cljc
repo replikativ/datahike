@@ -1956,24 +1956,9 @@
         (reduce prod-rel
                 (map #(in->rel %1 %2) bindings values))))))
 
-(def ^:dynamic *fold-scalar-ins*
-  "When FALSE (the default), a scalar :in binding stays a binding: it becomes a one-row
-   relation, the where clauses keep the variable, and one cached plan serves every
-   value. The executor seeks and prices the pattern through that variable, from the
-   value actually bound.
-
-   When true, the value is written into the where clauses before planning, as it was
-   by default before. The plan cache key then contains the value, so every distinct
-   value plans again (0.6-1.0 ms measured, against 0.1-0.2 ms), and a pattern carrying
-   a literal is invisible to the execute-time choice of an entity group's driver.
-   Kept as an escape hatch while the default settles; bind it only to compare.
-
-   Function-valued bindings always fold: they are called in clause position and cannot
-   live in a relation."
-  false)
-
 (def ^:dynamic ^:private *structural-input-vars*
-  "Scalar :in vars that must be folded whatever *fold-scalar-ins* says; see resolve-ins."
+  "Scalar :in vars whose value is written into the clauses because it shapes the
+   plan (a variable in attribute position); see resolve-ins."
   #{})
 
 (defn resolve-in [context [binding value]]
@@ -1988,7 +1973,13 @@
     (update context :rules merge (parse-rules value))
     (and (instance? BindScalar binding)
          (instance? Variable (:variable binding)))
-    (if (or *fold-scalar-ins* (fn? value)
+    ;; A scalar input stays a binding: a one-row relation, the clauses keep the
+    ;; variable, and one cached plan serves every value; the executor seeks and
+    ;; prices the pattern through the bound value (see
+    ;; execute/execute-plan-prepared). Only a value that shapes the plan is
+    ;; written into the clauses: a function, called in clause position, and a
+    ;; variable in attribute position.
+    (if (or (fn? value)
             (contains? *structural-input-vars* (get-in binding [:variable :symbol])))
       (assoc-in context [:consts (get-in binding [:variable :symbol])] value)
       (update context :rels conj (in->rel binding value)))
@@ -4300,22 +4291,6 @@
 
 (declare substitute-consts-with-lookup-refs*)
 
-#?(:clj
-   (def ^:private prepared-execution-var
-     (delay (requiring-resolve 'datahike.query.execute/*prepared-execution*))))
-
-(defn- prepared-execution?
-  "Current value of datahike.query.execute/*prepared-execution* (see its
-   docstring). Resolved lazily on the JVM to keep the load order the rest
-   of this namespace uses for the execute namespace."
-  []
-  ;; Value-free inputs are ALWAYS executed prepared: without the per-call rebinding a
-  ;; pushed-down predicate keeps the input's symbol where its value belongs and the
-  ;; query answers wrongly, so that combination is not selectable.
-  (or (not *fold-scalar-ins*)
-      #?(:clj (deref (deref prepared-execution-var))
-         :cljs execute/*prepared-execution*)))
-
 (defn- clauses-have-lookup-candidates?
   "Structure-only pre-scan: could `resolve-pattern-lookup-refs` change anything
    in these clauses? True when any data-pattern e/v/tx slot holds a keyword or
@@ -4366,8 +4341,7 @@
    against its own db."
   ([db where-clauses consts] (substitute-consts-with-lookup-refs db where-clauses consts nil))
   ([db where-clauses consts sources]
-   (if (and (prepared-execution?)
-            (empty? consts) (nil? sources)
+   (if (and (empty? consts) (nil? sources)
             (not (and (dbu/db? db) (:attribute-refs? (dbi/-config db))))
             (not (form-memo [::lookup-candidates where-clauses]
                             #(clauses-have-lookup-candidates? where-clauses))))
@@ -4696,7 +4670,7 @@
                                       undeclared))]
             (raise-undeclared-scoped-input! u)))
         ;; the fold resolves these itself, and raises
-        (when (and (not *fold-scalar-ins*) (seq entity-sources))
+        (when (seq entity-sources)
           (doseq [[i sym] scalars
                   :let [v (nth args i nil)]
                   :when (lookup-ref-value? v)
@@ -5187,12 +5161,7 @@
                      ;; metadata, not a map key: plans are VALUES (compared,
                      ;; printed, potentially serialized) and the compiled-
                      ;; program cache is an identity-scoped accelerator.
-                     ;; Attached only in prepared mode so stock plans stay
-                     ;; bit-identical (an atom in meta is not serializable);
-                     ;; a plan cached while OFF simply compiles uncached if
-                     ;; the flag flips later.
-                       (cond-> (prepared-execution?)
-                         (vary-meta assoc :datahike.query.execute/program-cache (atom {}))))]
+                       (vary-meta assoc :datahike.query.execute/program-cache (atom {})))]
           (vswap! plan-cache assoc cache-key plan)
           (dhm/query-planning! started :miss :success)
           plan)
@@ -6276,8 +6245,7 @@
   "Direct HashSet path: write tuples directly, no Relations.
    Returns result set or nil if not eligible."
   [plan db qfind find-elements context-in query stats? qreturnmaps max-results]
-  (let [prepared? (prepared-execution?)
-        direct-eligible? (and (nil? resource/*max-intermediate-slots*)
+  (let [direct-eligible? (and (nil? resource/*max-intermediate-slots*)
                               (instance? FindRel qfind)
                               (not stats?)
                               ;; the fused HashSet path applies fns via post-apply-fns,
@@ -6287,30 +6255,20 @@
                               (not qreturnmaps)
                               (not (:with query))
                               (not-any? #(instance? Aggregate %) find-elements)
-                              (not-any? #(instance? Pull %) find-elements)
-                              ;; Stock mode: input relations disqualify the
-                              ;; direct path (they need the relation engine's
-                              ;; joins). Prepared mode absorbs single-tuple
-                              ;; rels as per-call consts instead.
-                              (or prepared? (empty? (:rels context-in))))]
+                              (not-any? #(instance? Pull %) find-elements))]
     (when direct-eligible?
       ;; requiring-resolve is cheap after first call: just a ns-map lookup via resolve,
       ;; since the namespace is already loaded. No need to cache the resolved var.
       (let [find-var-syms (mapv (fn [^Variable el] (.-symbol el)) (:elements qfind))]
-        (if prepared?
-          ;; Scalar/tuple :in bindings kept as single-tuple rels (so the plan
-          ;; cache key stays value-free) are absorbed as per-call consts inside
-          ;; execute-plan-prepared — the prepared-query path: one cached plan
-          ;; (and one compiled program), any parameter value, still direct.
-          (let [exec-prepared #?(:clj (requiring-resolve 'datahike.query.execute/execute-plan-prepared)
-                                 :cljs execute/execute-plan-prepared)]
-            ;; pass the context so a NOT-JOIN sub-plan keeps its sources and cancel flag
-            (exec-prepared plan db find-var-syms (:rels context-in) (:consts context-in)
-                           max-results (:cancel context-in) context-in))
-          (let [exec-direct #?(:clj (requiring-resolve 'datahike.query.execute/execute-plan-direct)
-                               :cljs execute/execute-plan-direct)]
-            (exec-direct plan db find-var-syms max-results (:consts context-in) (:cancel context-in)
-                         context-in)))))))
+        ;; Scalar/tuple :in bindings kept as single-tuple rels (so the plan
+        ;; cache key stays value-free) are absorbed as per-call consts inside
+        ;; execute-plan-prepared: one cached plan (and one compiled program),
+        ;; any parameter value, still direct.
+        (let [exec-prepared #?(:clj (requiring-resolve 'datahike.query.execute/execute-plan-prepared)
+                               :cljs execute/execute-plan-prepared)]
+          ;; pass the context so a NOT-JOIN sub-plan keeps its sources and cancel flag
+          (exec-prepared plan db find-var-syms (:rels context-in) (:consts context-in)
+                         max-results (:cancel context-in) context-in))))))
 
 (defn- post-process-result
   "Shared post-processing pipeline for both planned-relation and legacy paths.
@@ -6358,7 +6316,7 @@
         ;; aggregate, pull, or another unsupported shape routes that plan to
         ;; the relation executor. Keep the input relation in the context — it
         ;; still supplies ordinary joins and projected input variables.
-        rel-consts (when (and (prepared-execution?) (seq (:rels context-in)))
+        rel-consts (when (seq (:rels context-in))
                      (#?(:clj (requiring-resolve
                                'datahike.query.execute/singleton-rel-consts)
                          :cljs execute/singleton-rel-consts)
