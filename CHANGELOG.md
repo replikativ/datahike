@@ -552,8 +552,9 @@ When something is added, it's typically marked *Experimental*. When the API cont
   collection input 0.72–0.98 ms → 0.26–0.43 ms. A range predicate against an
   input and a repeated value are unchanged. Inputs that shape the plan
   are still written in: a function, and a variable in attribute position.
-  `datahike.query/*fold-scalar-ins*` bound to `true` restores the old path for
-  comparison. Supersedes [#1161]; addresses [#1107].
+  `datahike.query/*fold-scalar-ins*` bound to `true` restored the old path for
+  comparison until it was removed in [#1238]. Supersedes [#1161]; addresses
+  [#1107].
 - **Breaking: a scalar input used inside `or-join` / `not-join` must be declared
   ([#1167]).** `(or-join [?e] [?e :name ?x] …)` with `?x` from `:in` used to
   see the input, because its value had been written into the clause. By the
