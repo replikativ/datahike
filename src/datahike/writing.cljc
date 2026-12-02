@@ -12,6 +12,7 @@
             [datahike.db.utils :as dbu]
             [datahike.db.interface :as dbi]
             [datahike.index :as di]
+            [datahike.index.interface :as dii]
             [datahike.index.persistent-set :as dip]
             [datahike.index.audit :as audit]
             [datahike.index.secondary :as sec]
@@ -728,40 +729,43 @@
         attach (fn [idx root]
                  (cond-> (di/with-storage (:index config) idx (:storage store))
                    root (di/-seed-root! root)))]
-    (merge
-     (assoc empty
-            :max-tx max-tx
-            :max-eid max-eid
-            :config config
-            :meta meta
-            :schema runtime-schema
-            :hash hash
-            :op-count op-count
-            :eavt (attach eavt-key eavt-root)
-            :aevt (attach aevt-key aevt-root)
-            :avet (attach avet-key avet-root)
-            :temporal-eavt (attach temporal-eavt-key temporal-eavt-root)
-            :temporal-aevt (attach temporal-aevt-key temporal-aevt-root)
-            :temporal-avet (attach temporal-avet-key temporal-avet-root)
-            :rschema rschema
-            :system-entities system-entities
-            :ident-ref-map ident-ref-map
-            :ref-ident-map ref-ident-map
-            :store store)
+    ;; A value of its own for the query result cache: what was stored cannot
+    ;; name it (`db->stored` keeps a `with` result's parent commit id).
+    (db/new-snapshot
+     (merge
+      (assoc empty
+             :max-tx max-tx
+             :max-eid max-eid
+             :config config
+             :meta meta
+             :schema runtime-schema
+             :hash hash
+             :op-count op-count
+             :eavt (attach eavt-key eavt-root)
+             :aevt (attach aevt-key aevt-root)
+             :avet (attach avet-key avet-root)
+             :temporal-eavt (attach temporal-eavt-key temporal-eavt-root)
+             :temporal-aevt (attach temporal-aevt-key temporal-aevt-root)
+             :temporal-avet (attach temporal-avet-key temporal-avet-root)
+             :rschema rschema
+             :system-entities system-entities
+             :ident-ref-map ident-ref-map
+             :ref-ident-map ref-ident-map
+             :store store)
      ;; Kept on the db so the next db->stored can carry forward the pointer of
      ;; an index whose restore failed (see there). Only when there is one: an
      ;; explicit nil would make every db built from storage unequal to the
      ;; same db built in memory.
-     (select-keys stored-db [:avet-build :avet-build-result])
-     (when (seq secondary-index-keys)
-       {:secondary-index-keys secondary-index-keys})
-     (when (seq sec-indices)
-       {:secondary-indices sec-indices})
+      (select-keys stored-db [:avet-build :avet-build-result])
+      (when (seq secondary-index-keys)
+        {:secondary-index-keys secondary-index-keys})
+      (when (seq sec-indices)
+        {:secondary-indices sec-indices})
      ;; Runtime-only identity for cid-less legacy heads. db->stored deliberately
      ;; does not include this field.
-     (when-not (get-in stored-db [:meta :datahike/commit-id])
-       {::stored-head-identity (stored-head-identity stored-db)})
-     runtime-schema-meta)))
+      (when-not (get-in stored-db [:meta :datahike/commit-id])
+        {::stored-head-identity (stored-head-identity stored-db)})
+      runtime-schema-meta))))
 
 (defn stored->db-read-only
   "`stored->db` for a db that can never be written back — a historical commit, a
@@ -820,8 +824,11 @@
          ;; compare-and-set on. Kept as an internal top-level field so it travels
          ;; with the db through the writer loop, but never enters db->stored,
          ;; public database metadata, or the content-derived commit id.
-         stamp (fn [db] (cond-> db head-revision
-                                (assoc ::head-revision head-revision)))]
+         ;; Re-stamp only a changed revision: an unmoved head then comes back as
+         ;; the very db the caller holds, not an equal copy.
+         stamp (fn [db] (cond-> db
+                          (and head-revision (not= head-revision (::head-revision db)))
+                          (assoc ::head-revision head-revision)))]
      (if same-head?
        ;; Unmoved head: the db is unchanged, but the revision may not be — the blob
        ;; can have been rewritten with identical content. Take the fresh one.
@@ -944,7 +951,13 @@
                                       (get-in old [:config :index])))
                             (<?- (hydrate-moved-head old stored store sync?))
                             (do
-                              (<?- (ds/refresh-tiered-frontend store {:sync? sync?}))
+                              ;; A frontend that is a read-through cache
+                              ;; (`:populate-on-connect? false`, JVM only) must
+                              ;; not be filled with the whole backend here
+                              ;; either: the new head's nodes read through on
+                              ;; demand, like every other miss.
+                              (when (ds/tiered-populate-on-connect? (get-in old [:config :store]))
+                                (<?- (ds/refresh-tiered-frontend store {:sync? sync?})))
                               (stored->db (assoc stored :config (:config old)) store))))]
                     (reload-head old stored store revision materialized)))))))
 
@@ -1049,7 +1062,19 @@
     (doseq [[k v] kvs]
       (k/assoc store k v {:immutable? true} {:sync? true}))
     (let [pending-ops (mapv (fn [[k v]] (k/assoc store k v {:immutable? true} {:sync? false})) kvs)]
-      (go-try- (doseq [op pending-ops] (<?- op))))))
+      ;; Every started write is awaited before the first failure is rethrown:
+      ;; stopping at the first one let a caller release its GC guard while the
+      ;; later writes were still landing.
+      (go-try-
+       (when-let [e (loop [ops pending-ops, err nil]
+                      (if-let [op (first ops)]
+                        (let [r (async/<! op)]
+                          (recur (rest ops)
+                                 (or err (when (instance? #?(:clj Throwable :cljs js/Error) r) r))))
+                        err))]
+         ;; an Error rethrown by hand is not caught by `go-try-`: the block
+         ;; would die and its channel close empty, which reads as success
+         (throw #?(:clj (dt/error->ex-info e) :cljs e)))))))
 
 (defn- as-awaitable
   "Hand `x` back in the shape the streaming index builder's `await` expects.
@@ -1121,6 +1146,37 @@
            ;; Nothing to do — but the builder AWAITS this, so the async arm still
            ;; has to hand back something awaitable.
            (when-not sync? (as-awaitable nil))))))))
+
+(defn flush-pending-nodes!
+  "Write every node waiting in `store`'s `pending-writes` now rather than at
+   the commit.
+
+   A bulk build calls this to read its database back before publishing it: a
+   pending node the cache has evicted is in neither the cache nor the store,
+   and reading it fails with `:node-not-found`. The build passes a store with
+   its OWN buffer (see `with-own-pending-writes`): the connection's buffer
+   holds the nodes of a transaction committing beside it, which only that
+   commit may write. Same guard contract as `bulk-flush-fn`. Under root fusion
+   the commit would have inlined the roots rather than written them; written
+   here, they are also separate objects that nothing names, which the GC
+   reclaims. Written as one ordered batch on a store that takes one, the way
+   the commit would have written them."
+  [store sync?]
+  (let [kvs (get-and-clear-pending-kvs! store)]
+    ;; one ordered batch where the store takes one, as the commit writes them
+    (if (and (seq kvs) (multi-key-capable? store))
+      (k/multi-assoc store kvs (into {} (map (fn [[k _]] [k {:immutable? true}])) kvs)
+                     {:sync? sync?})
+      (write-pending-kvs! store kvs sync?))))
+
+(defn with-own-pending-writes
+  "`store` with an index storage whose `pending-writes` buffer is a fresh one,
+   everything else shared. A bulk build writes its nodes through it, so its
+   flushes drain only what it built; a tree it built must be rebound to the
+   connection's storage (`di/with-storage`) before it is published."
+  [store]
+  (cond-> store
+    (:storage store) (update :storage assoc :pending-writes (atom []))))
 
 (defn ^:private fencing-required?
   "Did the caller demand fencing for this connection?
@@ -1470,19 +1526,12 @@
 
 (defn complete-db-update [old tx-report]
   (let [{:keys [writer]} old
-        {:keys [db-after tx-data]
+        {:keys [db-after]
          {:keys [db/txInstant]} :tx-meta} tx-report
         new-meta  (assoc (:meta db-after) :datahike/updated-at txInstant)
         db        (tracking/schema-transition old (assoc db-after :meta new-meta :writer writer))
         ;; Propagate query result cache from old DB to new DB
-        ;; Extract modified attributes from tx-data for selective invalidation
-        rim (:ref-ident-map db)
-        modified-attrs (into #{}
-                             (comp (map :a)
-                                   (filter some?)
-                                   (map (fn [a] (if (and rim (number? a)) (get rim a a) a))))
-                             tx-data)
-        _ (dq/propagate-query-cache old db modified-attrs)
+        _ (dq/propagate-query-cache old db tx-report)
         tx-report (assoc tx-report :db-after db)]
     tx-report))
 
@@ -2055,13 +2104,16 @@
            :idx-idents (set new-building)
            :writer writer-config})))))
 
-(defn transact! [old {:keys [tx-data tx-meta tx-options]}]
-  (log/debug :datahike/transact {:tx-count (count tx-data)})
-  (log/trace :datahike/transact-detail {:tx-data tx-data :tx-meta tx-meta})
-  (let [tx-report (binding [sec/*durable-secondary-write-context* :commit]
-                    (core/with old tx-data tx-meta tx-options))]
-    #?(:clj (validate-secondary-backfill-writer! old tx-report))
-    (complete-db-update old tx-report)))
+(defn transact! [old {:keys [tx-data tx-meta tx-options] :as args}]
+  (let [tx-data (if-let [prepare (:datahike.writer/prepare-tx-data args)]
+                  (prepare old)
+                  tx-data)]
+    (log/debug :datahike/transact {:tx-count (count tx-data)})
+    (log/trace :datahike/transact-detail {:tx-data tx-data :tx-meta tx-meta})
+    (let [tx-report (binding [sec/*durable-secondary-write-context* :commit]
+                      (core/with old tx-data tx-meta tx-options))]
+      #?(:clj (validate-secondary-backfill-writer! old tx-report))
+      (complete-db-update old tx-report))))
 
 #?(:clj
    (defn ^:no-doc begin-avet-build!
@@ -2203,6 +2255,91 @@
              :migration migration}))]
     (complete-db-update old report)))
 
+(def ^:private index-keys
+  [:eavt :aevt :avet :temporal-eavt :temporal-aevt :temporal-avet])
+
+#?(:clj
+   (defn- counts-complete-meta
+     "`meta` for a persistent-set database whose every index branch is stored with
+      its count: the mark, and `:persistent.set/version` raised to this runtime's so
+      that `connector/version-check` refuses the database to a runtime with an older
+      persistent-sorted-set -- one whose writes would store branches without counts
+      under the mark."
+     [meta]
+     (cond-> (assoc meta :datahike/index-counts dii/counts-complete)
+       (neg? (compare (str (:persistent.set/version meta)) (str dt/persistent-set-version)))
+       (assoc :persistent.set/version dt/persistent-set-version))))
+
+(defn ^:no-doc recount-indices!
+  "Writer operation: store every branch of every index of `old` with its element
+   count, mark the database `dii/counts-complete`, and commit. The front door is
+   `datahike.index.recount/recount!`.
+
+   Runs on the writer so that the database it recounts is the one it commits.
+
+   The commit carries NO transaction, like `publish-built-db!`: the database is the
+   same one, datom for datom, with the uncounted branches (and the path above each)
+   made dirty so that they are written with their counts. No tx entity, no :max-tx
+   step, nothing for a transaction predicate or a listener to see.
+
+   It raises `:persistent.set/version` in the database's meta to this runtime's.
+   `connector/version-check` then refuses the database to a runtime with an older
+   persistent-sorted-set -- one whose writes would store branches without counts
+   under the mark.
+
+   On a :crypto-hash? store a node's address is the hash of its content, and the
+   count is not part of that content: a rewritten branch has the address it had,
+   and its blob is overwritten in place with the same content plus the count. The
+   hints taken back below matter doubly there -- the freed addresses are the
+   very ones just rewritten. A replica that already holds a blob keeps its copy,
+   which is correct and merely uncounted."
+  [old]
+  #?(:cljs
+     (throw (ex-info "Index counts can only be rewritten from the JVM."
+                     {:type :recount/unsupported-platform}))
+     :clj
+     (let [index (get-in old [:config :index])]
+       (when-not (= :datahike.index/persistent-set index)
+         (throw (ex-info "Only persistent-set indices keep counts; there is nothing to recount."
+                         {:type :recount/unsupported-index :index index})))
+       ;; The writer treats any operation it does not know as one a running AVET
+       ;; build cannot survive, and fails the build.
+       (when (:avet-build old)
+         (throw (ex-info "Index counts cannot be rewritten while an AVET build is running; wait for it to finish."
+                         {:type :recount/avet-build-active})))
+       (let [storage (get-in old [:store :storage])
+             freed-set (:freed-set storage)
+             freed-before (if freed-set @freed-set #{})
+             unhint! (fn []
+                       (when freed-set
+                         (let [mine (reduce disj @freed-set freed-before)]
+                           (when (seq mine)
+                             (swap! freed-set #(reduce disj % mine))
+                             (swap! (:freed-addresses storage) #(filterv (fn [[a _]] (not (contains? mine a))) %))
+                             (when-let [stacks (:freed-stacks storage)]
+                               (swap! stacks #(reduce dissoc % mine)))))))
+             counted (try
+                       (reduce (fn [db k]
+                                 (if-let [ix (get db k)]
+                                   (assoc db k (dii/recount index ix))
+                                   db))
+                               old index-keys)
+                       (finally (unhint!)))]
+         ;; Rewriting reports each replaced node as freed. Take those hints back.
+         ;; If this commit loses a head race, the winning head still names the
+         ;; nodes, and online GC -- on this connection or a background collector on
+         ;; this storage -- would recycle addresses that are live. A rejected
+         ;; transaction has that exposure; a maintenance step need not. The
+         ;; replaced nodes are left to offline GC (`d/gc-storage`), which decides by
+         ;; reachability.
+         (complete-db-update
+          old
+          {:db-before old
+           :db-after  (update counted :meta counts-complete-meta)
+           :tx-data   []
+           :tempids   {}
+           :tx-meta   {:db/txInstant (dt/get-date)}})))))
+
 (defn publish-built-db!
   "Replace `old`'s indexes and derived fields wholesale with ones built OUTSIDE
    the writer, and hand the result to the ordinary commit path.
@@ -2235,7 +2372,11 @@
   (complete-db-update
    old
    {:db-before old
-    :db-after  (tracking/forget (merge old fields))
+    ;; Every index is replaced by one built whole, so every branch has its count
+    ;; whatever the (empty) target looked like before.
+    :db-after  (cond-> (tracking/forget (merge old fields))
+                 #?(:clj (= :datahike.index/persistent-set (get-in old [:config :index])) :cljs false)
+                 (update :meta #?(:clj counts-complete-meta :cljs identity)))
     :tx-data   []
     :tempids   {}
     :tx-meta   {:db/txInstant (dt/get-date)}}))

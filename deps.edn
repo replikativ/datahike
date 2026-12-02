@@ -31,11 +31,11 @@
         ;; Windows native barrier (JDK 22+ on Windows; Unix JDK 21 unchanged).
         ;; 0.9.394 brings Geheimnis 0.2.40: runtime-only CSPRNG initialization
         ;; fixes the native-image heap failure without a direct dependency pin.
-        org.replikativ/konserve                     {:mvn/version "0.9.394"}
+        org.replikativ/konserve                     {:mvn/version "0.9.409"}
 
         org.replikativ/superv.async                 {:mvn/version "0.3.51"
                                                      :exclusions [org.clojure/clojurescript]}
-        org.replikativ/datalog-parser               {:mvn/version "0.2.42"}
+        org.replikativ/datalog-parser               {:mvn/version "0.2.43"}
         ;; canonical fressian node+root handlers + MST boundary (0.4.126); diff-buf write-buffering
         ;; (opt-in, Settings diffBufSize); 0.4.132 serializes the CACHED root count (may be -1) so
         ;; writing a storage-detached root never forces a recompute (cures the cljs side too);
@@ -54,7 +54,7 @@
         ;; `blob->branch` (persistent-sorted-set#27) — the deserialization path,
         ;; so the reflective lookup was paid per node on every cache miss. These
         ;; were the last two reflection warnings left in datahike's native build.
-        org.replikativ/persistent-sorted-set        {:mvn/version "0.5.144"}
+        org.replikativ/persistent-sorted-set        {:mvn/version "0.5.149"}
         ;; MAIN deps, not a test alias. `datahike.cbor` is src/, so boring is a
         ;; real runtime dependency: the dump codec and the kabel wire format
         ;; both go through it. It used to be declared only under :test, which
@@ -72,21 +72,30 @@
         ;; output was never affected — it writes tag 0 — so no round trip could
         ;; show it; `migrate-legacy-golden-test` reads bytes from the real old
         ;; writer, which is what caught it. replikativ/boring#18.
-        org.replikativ/boring                       {:mvn/version "0.1.28"}
-        is.simm/partial-cps                         {:mvn/version "0.1.60"}
+        ;; 0.1.31 writes a seq as the tag-27 marker `clojure/seq` under the
+        ;; default and `:archival` profiles. A reader older than 0.1.31 does not
+        ;; know that name: the remote CBOR codec refuses it (`:on-unknown-record
+        ;; :error`), kabel and dump imports decode it SILENTLY as a tagged
+        ;; literal. Both ends of a CBOR wire must be on 0.1.31+.
+        org.replikativ/boring                      {:mvn/version "0.1.31"}
+        ;; partial-cps moved to org.replikativ (namespaces unchanged:
+        ;; is.simm.partial-cps.*).
+        org.replikativ/partial-cps                  {:mvn/version "0.1.68"}
         nrepl/bencode                               {:mvn/version "1.2.0"}
         org.replikativ/logging                      {:mvn/version "0.1.3"}
         org.replikativ/metrics                      {:mvn/version "0.1.4"}
         junit/junit                                 {:mvn/version "4.13.2"}
         medley/medley                               {:mvn/version "1.4.0"}
         metosin/spec-tools                          {:mvn/version "0.10.8"}
-        metosin/malli                               {:mvn/version "0.20.1"}
+        metosin/malli                               {:mvn/version "0.20.3"}
         org.babashka/http-client                    {:mvn/version "0.4.24"}
         metosin/jsonista                            {:mvn/version "1.0.0"}
         com.github.pkpkpk/cljs-cache                {:mvn/version "1.0.21"}
         org.roaringbitmap/RoaringBitmap             {:mvn/version "1.6.20"}}
 
- :paths ["src" "target/classes" "resources"]
+ ;; These optional namespaces are also shipped in the release jar. Make them
+ ;; visible to Git consumers without requiring their engines or dependencies.
+ :paths ["src" "src-kabel" "src-secondary" "target/classes" "resources"]
 
  :deps/prep-lib {:ensure "target/classes"
                  :alias :build
@@ -105,8 +114,8 @@
                                ;; namespace, so Closure keeps S3 signing code out.
                                ;; 0.1.39+: all 45 reflective S3 calls hinted
                                ;; (konserve-s3#19).
-                               org.replikativ/konserve-s3 {:mvn/version "0.1.42"}}
-                               
+                               org.replikativ/konserve-s3 {:mvn/version "0.1.48"}}
+
                   :extra-paths ["test"]}
 
            ;; konserve-s3 too, for the two-JVM race over :global (dev/ only).
@@ -154,7 +163,7 @@
                                                                            io.replikativ/konserve]}
 
                                ;; http server
-                                      io.github.whilo/eacl {:git/url "https://github.com/whilo/eacl.git"
+                               io.github.whilo/eacl {:git/url "https://github.com/whilo/eacl.git"
                                                      :git/sha "c11c3f855a5f795a2b66a0293a64dde7fe82d898"
                                                      :deps/root "modules/eacl-datahike"
                                                      ;; The fork's source-only datahike backend, until
@@ -169,7 +178,7 @@
                                ch.qos.logback/logback-classic {:mvn/version "1.5.32"}
 
                                ;; secondary index integrations (for testing)
-                               org.replikativ/proximum       {:mvn/version "0.1.38"
+                               org.replikativ/proximum       {:mvn/version "0.1.46"
                                                               :exclusions [org.slf4j/slf4j-simple]}
                                org.replikativ/scriptum       {:mvn/version "0.1.32"}
                                org.replikativ/stratum        {:mvn/version "0.3.84"}
@@ -181,29 +190,28 @@
                                ;; longer duplicated here: it is a main dep now,
                                ;; because declaring it twice is precisely how the
                                ;; tested and shipped versions came apart.
-                               org.replikativ/kabel          {:mvn/version "0.3.136"}
-                               org.replikativ/konserve-sync  {:mvn/version "0.1.40"}
+                               org.replikativ/kabel          {:mvn/version "0.3.141"}
+                               org.replikativ/konserve-sync  {:mvn/version "0.1.42"}
                                org.replikativ/geheimnis      {:mvn/version "0.2.40"
                                                               :exclusions [org.clojure/clojurescript]}
 
                                ;; Standalone-server backends. Keep these versions in sync with
                                ;; :http-server below: tests load the same registration namespace
                                ;; that the shipped server does.
-                               org.replikativ/konserve-s3    {:mvn/version "0.1.42"
-                                                               :exclusions [com.amazonaws/aws-xray-recorder-sdk-aws-sdk-v2]}
-                               org.replikativ/konserve-jdbc  {:mvn/version "0.2.101"}
+                               org.replikativ/konserve-s3    {:mvn/version "0.1.48"
+                                                              :exclusions [com.amazonaws/aws-xray-recorder-sdk-aws-sdk-v2]}
+                               org.replikativ/konserve-jdbc  {:mvn/version "0.2.103"}
                                org.replikativ/konserve-dynamodb
-                               {:mvn/version "0.1.33"
+                               {:mvn/version "0.1.36"
                                 :exclusions [com.amazonaws/aws-xray-recorder-sdk-aws-sdk-v2]}
-                               org.replikativ/konserve-redis {:mvn/version "0.1.29"}
+                               org.replikativ/konserve-redis {:mvn/version "0.1.30"}
                                org.replikativ/konserve-gcs
-                               {:mvn/version "0.1.19"}
+                               {:mvn/version "0.1.23"}
                                org.replikativ/konserve-azure-blob
-                               {:mvn/version "0.1.5"}
+                               {:mvn/version "0.1.6"}
                                org.postgresql/postgresql     {:mvn/version "42.7.13"}
-                               org.replikativ/pg-datahike    {:mvn/version "0.1.189"
-                                                               :exclusions [org.replikativ/datahike]}
-                               http-kit/http-kit             {:mvn/version "2.8.1"}}}
+                               org.replikativ/pg-datahike    {:mvn/version "0.1.464"
+                                                              :exclusions [org.replikativ/datahike]}}}
 
            ;; Datomic Pro peer API, for `datahike.migrate.datomic` and its
            ;; integration test. datahike itself takes NO Datomic dependency —
@@ -233,18 +241,18 @@
                          ;; to this artifact so Datahike's browser builds retain
                          ;; their normal dependency graph.
                          :override-deps {org.replikativ/konserve
-                                         {:mvn/version "0.9.394"
+                                         {:mvn/version "0.9.409"
                                           :exclusions [org.clojure/clojurescript]}
                                          com.github.pkpkpk/cljs-cache
                                          {:mvn/version "1.0.21"
                                           :exclusions [org.clojure/clojurescript]}}
                          :extra-deps {io.github.whilo/eacl {:git/url "https://github.com/whilo/eacl.git"
-                                                     :git/sha "c11c3f855a5f795a2b66a0293a64dde7fe82d898"
-                                                     :deps/root "modules/eacl-datahike"
+                                                            :git/sha "c11c3f855a5f795a2b66a0293a64dde7fe82d898"
+                                                            :deps/root "modules/eacl-datahike"
                                                      ;; The fork's source-only datahike backend, until
                                                      ;; upstream dev.eacl/eacl-datahike ships a jar that
                                                      ;; is not AOT-compiled for a newer JDK.
-                                                     :exclusions [org.replikativ/datahike]}
+                                                            :exclusions [org.replikativ/datahike]}
                                       ;; Direct declarations make the vendored
                                       ;; source-only eacl modules' runtime graph
                                       ;; representable in datahike-http-server's
@@ -261,34 +269,33 @@
                                       nrepl/nrepl             {:mvn/version "1.7.0"}
                                       org.clojure/tools.cli   {:mvn/version "1.4.256"}
                                       ch.qos.logback/logback-classic {:mvn/version "1.5.32"}
-                                      org.replikativ/kabel          {:mvn/version "0.3.136"}
-                                      org.replikativ/konserve-sync  {:mvn/version "0.1.40"}
+                                      org.replikativ/kabel          {:mvn/version "0.3.141"}
+                                      org.replikativ/konserve-sync  {:mvn/version "0.1.42"}
                                       org.replikativ/geheimnis      {:mvn/version "0.2.40"
                                                                      :exclusions [org.clojure/clojurescript]}
-                                      http-kit/http-kit             {:mvn/version "2.8.1"}
 
                                       ;; Batteries included for the standalone server. File,
                                       ;; memory and tiered ship with Konserve itself. Cloud SDK
                                       ;; backends remain portable JVM bytecode; RocksDB/LMDB stay
                                       ;; separate because they add native and platform constraints.
                                       org.replikativ/konserve-s3
-                                      {:mvn/version "0.1.42"
+                                      {:mvn/version "0.1.48"
                                        :exclusions [com.amazonaws/aws-xray-recorder-sdk-aws-sdk-v2]}
                                       org.replikativ/konserve-jdbc
-                                      {:mvn/version "0.2.101"}
+                                      {:mvn/version "0.2.103"}
                                       org.replikativ/konserve-dynamodb
-                                      {:mvn/version "0.1.33"
+                                      {:mvn/version "0.1.36"
                                        :exclusions [com.amazonaws/aws-xray-recorder-sdk-aws-sdk-v2]}
                                       org.replikativ/konserve-redis
-                                      {:mvn/version "0.1.29"}
+                                      {:mvn/version "0.1.30"}
                                       org.replikativ/konserve-gcs
-                                      {:mvn/version "0.1.19"}
+                                      {:mvn/version "0.1.23"}
                                       org.replikativ/konserve-azure-blob
-                                      {:mvn/version "0.1.5"}
+                                      {:mvn/version "0.1.6"}
                                       org.postgresql/postgresql
                                       {:mvn/version "42.7.13"}
                                       org.replikativ/pg-datahike
-                                      {:mvn/version "0.1.189"
+                                      {:mvn/version "0.1.464"
                                        :exclusions [org.replikativ/datahike]}}
                          :main-opts ["-m" "datahike.http.main"]}
 
@@ -304,39 +311,22 @@
            :libdatahike {:main-opts ["-e" "(set! *warn-on-reflection* true)"]
                          :extra-paths ["libdatahike/src"]
                          :extra-deps {org.replikativ/konserve-s3
-                                      {:mvn/version "0.1.42"
+                                      {:mvn/version "0.1.48"
                                        :exclusions [com.amazonaws/aws-xray-recorder-sdk-aws-sdk-v2]}}}
 
-           :native-cli {:main-opts ["-e" "(set! *warn-on-reflection* true)"
-                                    "-m" "clj.native-image" "datahike.cli"
-                                    "--initialize-at-build-time"
-                                    "--no-fallback"
-                                    ;; The S3 endpoint rules engine resolves an
-                                    ;; endpoint through `RuleUrl.parse`, which calls
-                                    ;; `new java.net.URL(..)`. A native image
-                                    ;; registers no URL protocol handlers by default,
-                                    ;; so that throws MalformedURLException and the
-                                    ;; SDK reports it as "Custom endpoint <uri> was
-                                    ;; not a valid URI" -- which reads like a bad
-                                    ;; config rather than a missing handler.
-                                    "--enable-url-protocols=http,https"
-                                    "-H:IncludeResources=DATAHIKE_VERSION"
-                                    "-H:IncludeResources=DATAHIKE_GIT_SHA"
-                                    ; "--future-defaults=all"
-                                    ;; 5g, not 4g: pulling in konserve-s3 brings the
-                                    ;; AWS SDK with it, and the analysis then needs
-                                    ;; more than 4g. It does not fail cleanly at that
-                                    ;; budget -- the builder thrashes and the deadlock
-                                    ;; watchdog aborts it, which reads like a hang
-                                    ;; rather than OOM.
-                                    "-J-Xmx5g"
-                                    "-o dthk"]
-                        :jvm-opts  ["-Dclojure.compiler.direct-linking=true"]
-                        :extra-deps
-                         {clj.native-image/clj.native-image
-                         {:git/url "https://github.com/taylorwood/clj.native-image.git"
-                          :sha     "4604ae76855e09cdabc0a2ecc5a7de2cc5b775d6"}
-                         ;; S3 in the binary. 0.1.40 or newer is REQUIRED, for two
+           ;; The dependencies the `dthk` binary ships — nothing else. The BUILD
+           ;; is `bb ni-cli` (bb.edn), which AOT-compiles `config.edn`'s
+           ;; `:native-cli :src-dirs` into an uber jar against this alias's basis
+           ;; and hands it to `native-image -jar`, on every platform. It used to
+           ;; be clj.native-image on POSIX, which compiles every namespace under
+           ;; the PROJECT `:paths` it reads from deps.edn itself — so exposing
+           ;; the optional `src-kabel` / `src-secondary` sources to Git consumers
+           ;; (#1119) made it compile `datahike.kabel.*` into dthk, which needs
+           ;; kabel and failed ("Could not locate kabel/middleware/cbor"). That
+           ;; was #822 again (reverted in 93f04bfa). The explicit `:src-dirs`
+           ;; cannot be widened by a `:paths` change.
+           :native-cli {:extra-deps
+                        {;; S3 in the binary. 0.1.40 or newer is REQUIRED, for two
                          ;; separate reasons: before 0.1.39 every S3 call resolved
                          ;; reflectively, which a native image cannot do unless the
                          ;; target was registered at build time (the image built and
@@ -355,7 +345,7 @@
                          ;; loses differs by builder — the same source built on
                          ;; Oracle GraalVM 25.0.1 and failed on GraalVM Community in
                          ;; CI. Excluding the jar removes the question.
-                         org.replikativ/konserve-s3 {:mvn/version "0.1.42"
+                         org.replikativ/konserve-s3 {:mvn/version "0.1.48"
                                                      :exclusions [com.amazonaws/aws-xray-recorder-sdk-aws-sdk-v2]}
                          com.cognitect/transit-clj {:mvn/version "1.1.363"}
                          babashka/pods             {:git/url "https://github.com/babashka/pods"
@@ -364,10 +354,8 @@
            :pod {:extra-deps {com.cognitect/transit-clj {:mvn/version "1.1.363"}
                               babashka/pods             {:git/url "https://github.com/babashka/pods"
                                                          :git/sha "ed5e1f3390b9dfca564f66b6e79c739c3cd82d78"}}}
-                                    
-                              
 
-           ;; Checks
+;; Checks
 
            :benchmark {:extra-paths ["benchmark/src"]
                        :extra-deps {clj-http/clj-http {:mvn/version "3.13.1"}
@@ -399,8 +387,7 @@
                                         org.replikativ/stratum {:mvn/version "0.3.84"
                                                                 :exclusions [org.slf4j/slf4j-reload4j
                                                                              ch.qos.reload4j/reload4j]}
-                                        com.clojure-goes-fast/clj-async-profiler {:mvn/version "1.8.0"}
-                                        }}
+                                        com.clojure-goes-fast/clj-async-profiler {:mvn/version "1.8.0"}}}
 
            :bench-sql {:extra-paths ["benchmark/src"]
                        :extra-deps {org.postgresql/postgresql {:mvn/version "42.7.13"}

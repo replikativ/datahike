@@ -193,7 +193,7 @@
      :stability :stable
      :supports-remote? true
      :referentially-transparent? false
-     :doc "Releases a database connection."
+     :doc "Releases a database connection. Returns nil. Kabel replicas retire resources asynchronously; use datahike.kabel.connector/await-release! after the final release to join cleanup before reconnecting."
      :examples [{:desc "Release connection"
                  :code "(release conn)"}]
      :impl datahike.connector/release}
@@ -234,7 +234,7 @@
      :stability :stable
      :supports-remote? false
      :referentially-transparent? false
-     :doc "Same as transact, but asynchronously returns a future. Safe to call from listener callbacks and go blocks."
+     :doc "Same as transact, but asynchronously returns a future. Consecutive submissions from one caller enter a local writer queue in call order. Safe to call from listener callbacks and go blocks."
      :examples [{:desc "Async transaction"
                  :code "@(transact! conn [{:db/id -1 :name \"Alice\"}])"}]
      :impl datahike.api.impl/transact!}
@@ -334,11 +334,44 @@
      :stability :stable
      :supports-remote? true
      :referentially-transparent? true
-     :doc "Executes a datalog query."
+     :doc "Executes a datalog query.
+
+  The MAP form takes `:order-by`, `:limit` and `:offset` alongside
+  `:find`/`:where`, so a \"top k by x\" question is one query rather than
+  a query plus `(->> … (sort-by …) (take k))` in Clojure.
+
+  `:order-by` is FLAT, alternating keys and directions -- `[?c :desc]`,
+  not `[[?c :desc]]`. A key is a `:find` variable or a 0-based column
+  index, and the index is how to order by an AGGREGATE, which has no
+  variable to name:
+
+      :order-by ?c                 ascending, the default
+      :order-by [?c :desc]
+      :order-by [?a :asc ?b :desc] two keys
+      :order-by [1 :desc]          the second :find element
+
+  `:limit` and `:offset` apply after the ordering.
+
+  Function arguments are flat: bind a sub-expression in its own clause.
+  A scalar constant output constrains the result, e.g. `[(subs ?id 6 7) \"4\"]`.
+  `[(if ?condition ?then ?else) ?value]` selects between already evaluated
+  values using Clojure truthiness; it does not short-circuit other clauses.
+  A nil function result discards the row; a thrown exception fails the query."
      :examples [{:desc "Query with vector syntax"
                  :code "(q '[:find ?value :where [_ :likes ?value]] db)"}
                 {:desc "Query with map syntax"
                  :code "(q '{:find [?value] :where [[_ :likes ?value]]} db)"}
+                {:desc "Highest cost first, top one"
+                 :code "(q '{:find [?name ?cost]
+                            :where [[?e :member/name ?name] [?e :member/cost ?cost]]
+                            :order-by [?cost :desc]
+                            :limit 1} db)"}
+                {:desc "Order by an aggregate, by its column index"
+                 :code "(q '{:find [?name (sum ?cost)]
+                            :with [?e]
+                            :where [[?e :member/name ?name] [?e :member/cost ?cost]]
+                            :order-by [1 :desc]
+                            :limit 1} db)"}
                 {:desc "Query with pagination"
                  :code "(q {:query '[:find ?value :where [_ :likes ?value]]
                            :args [db]
