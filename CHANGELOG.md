@@ -9,7 +9,7 @@ When something is added, it's typically marked *Experimental*. When the API cont
 - **Dependency security round** — the HTTP server (`datahike-http-server`
   and the `:http-server` alias) moves to ring 1.15.6, which brings Jetty
   12.1.14 (CVE-2026-10050 and three moderate advisories), and logback 1.5.38;
-  jsonista 1.0.2 moves Jackson to 2.22.3 for every consumer. (0.8, [#TODO])
+  jsonista 1.0.2 moves Jackson to 2.22.3 for every consumer. (0.8, [#1237])
 - **An attribute that still has data can no longer be removed under
   `:attribute-refs?`** — `[:db/retractEntity [:db/ident :name]]` (or retracting
   its `:db/ident`) succeeded on an attribute with datoms, leaving them under an
@@ -1441,6 +1441,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 - generalize interface to indices
 - integration factui/reactive?
 
+[#1237]: https://github.com/replikativ/datahike/pull/1237
 [#1235]: https://github.com/replikativ/datahike/pull/1235
 [#1233]: https://github.com/replikativ/datahike/pull/1233
 [#532]: https://github.com/replikativ/datahike/issues/532
