@@ -38,7 +38,46 @@ GC whitelists all current branches and marks snapshots as reachable based on a g
 
 Running without a date removes **only deleted branches**—all snapshots on active branches are preserved. This is safe to run anytime and reclaims storage from old experimental branches.
 
-**Note:** Returns a `core.async` channel. Use `<??` to block, or run without it for background execution. GC requires no coordination and won't slow down transactions or reads.
+**Note:** Returns a `core.async` channel. Use `<??` to block, or run without it for background execution. GC never blocks transactions or reads.
+
+## Where to run GC
+
+**Run GC where the writers are.** A commit writes every value the new head references and only *then* flips the head — so for the duration of that sequence those objects exist in the store and nothing yet names them. A collector in the same process knows a commit is in flight and leaves them alone (`datahike.gc-guard`). A collector in another process cannot know: its view of "what is in flight" is empty because *its* heap is idle, not because the store is quiet.
+
+With a single **exclusive** writer (`:writer {:backend :self :writer-ownership :exclusive}`) that is the whole story: `d/gc-storage` is a writer operation, so it already runs in the right place.
+
+With **shared** writers (`:writer-ownership :shared`, the default) several processes may commit to the same branch. Head fencing keeps them from losing each other's commits, but a fence protects the *pointer*, not the *values*: a commit in flight in another process is invisible to the collector, and its objects are on disk reachable from nothing. The same is true of a cron sidecar collecting a store it never writes. In both cases the only protection is the sweep floor:
+
+```clojure
+(d/gc-storage conn (java.util.Date. 0) {:min-age-ms (* 15 60 1000)})
+```
+
+`:min-age-ms` spares anything written more recently than that, whatever the mark says. Size it above the longest window between "first value written" and "head flipped" any of your writers can have — a writer that awaits its transacts has that window closed when the call returns, so one request's duration is the bound — **plus the largest clock difference between your processes**: the `:last-write` stamps the sweep compares against come from each writer's own clock, so a writer twenty minutes behind the collector looks twenty minutes older than it is. A suspended process (a frozen Lambda resuming mid-commit) can exceed any bound you pick. The price of a generous value is only delayed reclamation; the price of a small one is a dangling head.
+
+## The GC safety contract
+
+What is protected **automatically**, in every process, under the default configuration:
+
+- **Commits in flight** — in the collector's own process by the exact safe point (`datahike.gc-guard`); in every other process by the sweep floor (`:min-age-ms`, 15 minutes by default under shared or remote writers).
+- **A secondary-index backfill** — the snapshot it scans is pinned with a [durable root](#durable-roots) until the ready commit lands.
+- **A bulk import (`:build-indexes? true`)** — a durable checkpoint follows the build: flushed nodes of the family in flight, then each completed family's tree (JVM; a ClojureScript build is covered by the in-process guard and the floor).
+- **`import-db`'s restored blobs** — rooted from the moment they are written until the import's last commit.
+- **`export-db`'s snapshot** — pinned for the export's duration.
+
+What needs **one line from you**, because Datahike cannot see it:
+
+- **Writing a blob before the datom that names it** — wrap the two steps in `datahike.gc-guard/with-unreferenced-writes` (see [store-refs](./store-refs.md)).
+- **Holding a snapshot for hours** — a reporting job over `(d/db conn)`, an analytics pass over `(d/as-of db t)`: pin it.
+
+```clojure
+(require '[datahike.gc-roots :as roots])
+(let [db (d/db conn)
+      id (<?? S (roots/pin! db {:note "nightly report"}))]
+  (try (run-report db)
+       (finally (<?? S (roots/release! db id)))))
+```
+
+A pin carries a lease (an hour, renewable), so a crashed job never retains storage for longer than that plus its grace. The automatic roots above are **best-effort**: if the store cannot take one (a transient backend failure), the operation warns and proceeds with the protection it had before roots existed — the guard and the floor — rather than failing; an operation whose lease is *lost* mid-run fails with `:gc/root-lost` rather than publish what may be gone. One caveat for mixed fleets: a collector running an **older Datahike** does not know about roots — upgrade the processes that run GC first.
 
 ## Grace Periods for Distributed Readers
 
@@ -94,10 +133,14 @@ Online GC automatically deletes freed index nodes during transaction commits, pr
 
 ### How Online GC Works
 
-> Online GC is **ONLY safe for single-branch databases**.
-> For multi-branch databases, online GC is automatically disabled because freed nodes
-> from one branch may still be referenced by other branches through structural sharing.
-> Use offline GC (`d/gc-storage`) for multi-branch cleanup instead.
+> Online GC has **two hard requirements**: a single branch, and `:diff-buf-size 0`.
+> Both are enforced — the diff-buf combination is refused at connect, and both are
+> skipped inside the GC itself. Use offline GC (`d/gc-storage`) otherwise; it derives
+> reachability itself instead of trusting the freed-address hint, so it is unaffected.
+>
+> Note the multi-branch restriction is **not** because structural sharing is confined to
+> branches — it is not. Nodes are shared between any two versions, including two versions
+> of the same branch. See *Why diff-buf is excluded* below.
 
 When PSS (Persistent Sorted Set) index trees are modified during transactions, old index nodes become unreachable. Online GC tracks these freed addresses with timestamps and deletes them incrementally:
 
@@ -192,10 +235,54 @@ Online GC includes **address recycling**—freed addresses are reused for new in
 - **Bulk import scenarios** (write-only, no concurrent queries)
 
 **Online GC is automatically disabled when:**
+- `:diff-buf-size` is non-zero (refused at connect; also skipped with a warning inside the
+  GC if reached via `:allow-unsafe-config` or a direct `online-gc!` call).
+  Reason: see *Why diff-buf is excluded* below
 - Multiple branches exist (online GC completely skipped - use offline GC instead)
-  Reason: Freed nodes from one branch may still be referenced by other branches
-  through structural sharing
+  Reason: reachability across branches is not established by the freed-address stream
 - Using `:crypto-hash? true` with recycling (falls back to deletion mode)
+
+### Why diff-buf is excluded
+
+Online GC reclaims blobs from the `markFreed` stream that persistent-sorted-set emits.
+That stream is documented by pss as a **hint, not a reachability claim** — the consumer
+must establish for itself that no live version needs an address.
+
+Without diff-buf the hint is reliable in practice: a changed child is always rewritten to a
+new address, so the old one belonged solely to the version being superseded.
+
+With diff-buf it is not. A parent no longer says *"child i is the blob at A"*; it says
+*"child i is the blob at anchor A **plus** this diff"*. Two versions can therefore name the
+same anchor with different diffs, and neither owns it. Storing one of them may **flush**
+that child — write it out whole and free the anchor — which is correct for the version
+being stored and wrong for the other. The useful distinction is that freeing on
+**supersession** is safe while freeing on **re-representation** is not, and a flush is
+re-representation: the same elements, written differently.
+
+So the stream is sound exactly when the commit history is **linear** — every version stored
+before the next is derived from it. Measured in pss against a backend that acts on the
+callback:
+
+| shape | result |
+|---|---|
+| linear | publication closure held in 432/432 cells, every budget |
+| ancestor then descendant (descendant derived while ancestor unstored) | 25 read failures / 768 trials at budget ≤ 4; clean at ≥ 8 |
+| `:diff-buf-size 0` | 864/864 clean, no premature free in any shape |
+
+Two mitigations that do **not** work, so they are not attempted: retaining "the last N
+images" fails for every N, because the freed blob is not reachable from the immediately
+preceding image and the required depth grows without bound; and limiting the number of
+branches does not help, because the hazardous shape lives inside a single lineage
+(`force-branch!` twice on one branch reproduces it while `(count branches)` stays 1).
+
+Datahike enforces the simpler, mechanically checkable rule — `:diff-buf-size 0` — rather
+than asking users to reason about linearity. That is also strictly stronger: every free
+that could be premature happens under diff-buf, so excluding it closes the class.
+
+Tracked in [datahike#951](https://github.com/replikativ/datahike/issues/951) — see the issue
+for the underlying design question of whether incremental reclamation should derive its
+free set from reachability instead of a producer hint. pss's own statement of the contract
+is in `IStorage.markFreed`.
 
 ### Bulk Import Configuration
 
@@ -249,7 +336,8 @@ For maximum performance during bulk imports where no concurrent readers exist:
 - Deletes **entire old snapshots** by walking all branches
 - Slower: Full tree traversal and marking
 - Handles **multi-branch databases** safely through reachability analysis
-- **Required for multi-branch databases** (online GC doesn't work)
+- **Required for multi-branch databases** and for any database with a non-zero
+  `:diff-buf-size` (online GC doesn't work in either case)
 - Best for: Periodic maintenance, deleting old branches, multi-branch cleanup
 
 **Use both:** Online GC for incremental cleanup during single-branch writes, offline GC for periodic deep cleaning and all multi-branch scenarios.
@@ -281,3 +369,27 @@ GC preserves:
 - All data on retained snapshots (GC doesn't delete data, only snapshots)
 
 **Remember:** Actual erasure (GDPR / HIPAA / CCPA) requires [purging](./time_variance.md#data-purging) followed by a cutoff `d/gc-storage` sweep. Purge alone leaves the pre-purge commit reachable; GC alone doesn't delete data on a live snapshot.
+
+## Durable roots
+
+*Experimental.* Everything above rests on the collector seeing what is in flight, which it can only do inside its own process. Some work is too long for that to be enough, wherever it runs: a secondary-index backfill scanning a snapshot for an hour, a bulk import building trees for hours before it publishes them. For those, `datahike.gc-roots` lets a process persist a **root** in the store — a record the mark walks in addition to the branch heads, so a collector in *any* process keeps what it names.
+
+A root protects only what a record names. That is the whole idea, and the whole limit:
+
+- `:pin` — a copy of a commit record with its parents removed. Keeps that commit's trees, schema, secondary-index key-maps and the blobs its datoms name, and nothing older. For a long reader of an old snapshot.
+- `:checkpoint` — a synthetic record in commit shape whose fields name *partial* state: the trees of a build in progress. For a long builder; republish it as the build advances.
+- `:ref` — a commit record with its parents kept, so its ancestry is retained under the same `remove-before` gating as a branch. For durable references to old commits; permanent unless given a TTL.
+
+```clojure
+(require '[datahike.gc-roots :as roots])
+
+(def id (<?? S (roots/pin! (d/db conn) {:note "report job" :ttl-ms (* 2 60 60 1000)})))
+;; … hours of work against that snapshot …
+(<?? S (roots/release! (d/db conn) id))
+```
+
+Roots carry a **lease**. A holder that dies must not pin forever, so an entry expires; the holder renews it (`renew!`, or `start-renewal!` for a background loop) at a fraction of its TTL, and the collector reaps an entry once it is past expiry by its own TTL again. A holder that finds its entry gone at renewal — reaped, or deleted by an older Datahike whose sweep does not know the registry — gets `:gc/root-lost` and must abandon what the root was protecting; `assert-live!` is the same check for the moment before publishing. Timestamps are wall-clock and only decide expiry; the sweep cutoff is unaffected.
+
+What roots do not do: cover the milliseconds between "values written" and "record published" — no record exists yet, so that stays with the guard and the floor above. And a root pins a record older than the head, which makes online GC's freed-address hints unsound for the same reason multiple branches do; online GC pauses while any root exists.
+
+With no roots declared, nothing changes: the registry key is never written and the mark is exactly what it was.

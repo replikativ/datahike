@@ -4,7 +4,7 @@ Datahike is highly configurable to support different deployment models and use c
 
 ## Configuration Methods
 
-Datahike uses the [environ library](https://github.com/weavejester/environ) for configuration, supporting three methods:
+Datahike reads its supported runtime defaults from three sources:
 
 1. **Environment variables** (lowest priority)
 2. **Java system properties** (middle priority)
@@ -56,19 +56,26 @@ Datahike supports multiple storage backends via [konserve](https://github.com/re
 
 ### Environment Variable Configuration
 
-When using environment variables or Java system properties, name them like:
+The database-default environment variables and equivalent Java system properties
+read by this configuration layer are:
 
 properties                  | envvar
 ----------------------------|--------------------------
 datahike.store.backend      | DATAHIKE_STORE_BACKEND
-datahike.store.username     | DATAHIKE_STORE_USERNAME
+datahike.index              | DATAHIKE_INDEX
+datahike.initial.tx         | DATAHIKE_INITIAL_TX
 datahike.schema.flexibility | DATAHIKE_SCHEMA_FLEXIBILITY
 datahike.keep.history       | DATAHIKE_KEEP_HISTORY
 datahike.attribute.refs     | DATAHIKE_ATTRIBUTE_REFS
-datahike.name               | DATAHIKE_NAME
-etc.
+datahike.search.cache.size  | DATAHIKE_SEARCH_CACHE_SIZE
+datahike.store.cache.size   | DATAHIKE_STORE_CACHE_SIZE
+datahike.index.config       | DATAHIKE_INDEX_CONFIG
+datahike.max.db.caches      | DATAHIKE_MAX_DB_CACHES
+schema.meta.cache.size      | SCHEMA_META_CACHE_SIZE
 
-**Note**: Do not use `:` in keyword strings for environment variables—it will be added automatically.
+Only the settings listed above are collected; unrelated process environment and
+JVM properties are ignored. Do not use `:` in keyword strings for environment
+variables—it will be added automatically.
 
 ### Backend Configuration Examples
 
@@ -84,7 +91,6 @@ Ephemeral storage for testing and development:
 Environment variables:
 ```bash
 DATAHIKE_STORE_BACKEND=memory
-DATAHIKE_STORE_CONFIG='{:id #uuid "550e8400-e29b-41d4-a716-446655440021"}'
 ```
 
 #### File (Built-in)
@@ -99,7 +105,6 @@ Persistent local file storage:
 Environment variables:
 ```bash
 DATAHIKE_STORE_BACKEND=file
-DATAHIKE_STORE_CONFIG='{:path "/var/db/datahike"}'
 ```
 
 #### LMDB (External Library)
@@ -149,6 +154,44 @@ Memory hierarchy (e.g., Memory → IndexedDB for browsers):
                          :id #uuid "550e8400-e29b-41d4-a716-446655440022"}}}
          ;; All :id values must match for konserve validation
 ```
+
+By default a tiered store copies **every** backend key into its frontend when it
+connects, so the frontend is a mirror of the whole store and must be sized to
+hold all of it. Under the default `:read-policy :frontend-first` a key missing
+from the frontend is still read from the backend, so a missing key is a slow
+read, not a wrong answer; under `:read-policy :frontend-only` it reads as absent.
+
+On the JVM, `:populate-on-connect? false` skips the copy. The frontend then
+fills by read-through: under `:read-policy :frontend-first` a miss reads the
+backend and caches the value.
+
+```clojure
+{:store {:backend :tiered :id id
+         :populate-on-connect? false
+         :frontend-config {:backend :memory :id id}
+         :backend-config {:backend :file :path "/var/db" :id id}}}
+```
+
+This makes connecting cheap; it does **not** bound the frontend. No konserve
+frontend evicts on its own, and every value read stays cached. A GC mark warms
+what it reads: the index's internal nodes, and the leaves its scan of
+`:db.type/store-ref` attributes reads. Other leaf addresses, and the blobs
+behind store-ref values, are recorded by key without being fetched. Use it to avoid the connect-time copy, and size the frontend as
+you would without it. A frontend that bounds itself (a Redis with an eviction
+policy, say) is safe under `:frontend-first` as long as the backend holds every
+write (`:write-through`, the default): an evicted key is read through again.
+
+The option must be `true` or `false`. It is refused on ClojureScript, because
+the synchronous engine cannot read through to an asynchronous backend there;
+with `:read-policy :frontend-only`, under which a key the frontend lacks reads
+as absent; unless every tiered store in the config uses `:write-policy :write-through`
+(under `:write-behind` and `:frontend-only` the frontend takes a write first and
+an update of a key it does not hold would start from nothing; under
+`:write-around` the frontend copy is evicted only after the backend commit); and on a kabel-synced tiered
+store, whose sync handshake depends on
+the connect-time walk. When another writer moves the branch head on a legacy
+(non-persistent-set) index, the full frontend refresh is skipped as well, and
+the new nodes read through.
 
 For complete backend options and selection guidance, see [Storage Backends](./storage-backends.md).
 
@@ -275,11 +318,133 @@ Choose the underlying index implementation:
 
 Most users should use the default. Hitchhiker-tree is maintained for backward compatibility with existing databases.
 
+### Reducing Write Amplification (Object Stores)
+
+On request-priced object stores (S3, R2, Tigris, GCS) the number of objects
+written per commit dominates cost and latency. Three opt-in, per-store options —
+diff buffering (`:index-config {:diff-buf-size N}`), root fusion
+(`:fuse-index-roots? true`), and commit-graph opt-out (`:commit-graph? false`) —
+cut that object count, approaching a single write per small commit. Each is
+create-time-fixed and adopted from the store on reconnect. See [Reducing write
+amplification](./write-amplification.md) for how they work and when to enable
+them.
+
 ## Advanced Configuration
 
 ### Single-Writer Model (Distributed Access)
 
 For distributed deployments, configure a writer to handle all transactions while readers access storage directly via Distributed Index Space.
+
+#### Safe Default (`:writer-ownership :shared`)
+
+Datahike's local writer (`{:backend :self}`) defaults to shared ownership: it
+re-reads the branch head before each batch rather than assuming this JVM owns
+the branch exclusively. Serverless runtimes make that safety important. Each AWS Lambda execution
+environment is a separate JVM that believes it is the only writer, and Lambda
+keeps several warm and routes to them *alternately*. With exclusive ownership,
+each one would commit on top of its own stale head and silently overwrite the
+other's transactions — no error, lost data.
+
+```clojure
+{:store  {:backend :s3 :bucket "my-bucket"}
+ :writer {:backend :self}} ; :writer-ownership :shared is the default
+```
+
+With shared ownership the writer re-reads the branch head from storage before
+each *batch* of transactions, so they are applied to whatever is actually
+stored, and `@conn` reads through to storage as well.
+
+- **Cost:** one branch-head GET per batch (~10-40 ms on S3, ~$0.0000004 at
+  $0.0004/1000 GET). Transactions already queued when one commits are chained
+  onto it and share its head read, the way the exclusive writer chains onto
+  `:db-after`, so **commit batching survives**: a burst of 500 concurrent
+  transactions costs ~9 head reads and ~20 commits, not 500 of each. The chain
+  is bounded and never *waits* for more work to arrive, so it costs no latency
+  — a caller that awaits each transaction before issuing the next has nothing
+  to batch and does pay one read per commit.
+- **Opting into `:exclusive`:** do this only when one process exclusively owns the
+  writer and avoiding the branch-head GET is worth the weaker safety.
+- **Serialisation, plus a fence:** re-reading the head avoids the race between
+  writers that alternate. Writers that **overlap** need the head write itself to
+  be conditional, which is what head fencing does ([issue #878]) — see
+  [Concurrent processes](#concurrent-processes-head-fencing) below. Fencing is
+  automatic wherever the store supports it, so shared ownership is safe for
+  alternating writers on any store and for concurrent writers on a store that
+  can compare-and-set.
+- **Secondary indices are re-read too**, whenever the head moved — they are
+  named by the same commit, so another process's writes reach them like any
+  other part of the db. Stratum and proximum are konserve-backed copy-on-write
+  values, which is what makes that work (and what makes them usable on S3).
+  Scriptum is the exception: it keeps its own Lucene directory with a
+  per-branch write lock and is NOT multi-process safe. That is transitional —
+  what it still lacks is a conditional write on its manifest — not a property
+  of secondary indices.
+
+#### Concurrent Processes (head fencing)
+
+Shared ownership re-reads the branch head, and datahike also writes it back
+*conditionally*: the commit lands only if the head is still the one that was
+read. If another process moved it in between, this commit is rejected rather
+than overwriting theirs, and the transaction is re-applied against the new head.
+Nothing is lost and nothing is partially applied — the values a commit writes
+before the head flip are immutable and content-addressed, so a rejected commit
+leaves collectable orphans, never a dangling pointer.
+
+This needs a store that can compare-and-set. Konserve reports how far its
+guarantee reaches as a *domain*:
+
+| Domain | Meaning | Stores |
+| --- | --- | --- |
+| `:process` | threads in one JVM | memory |
+| `:machine` | processes on one host | filestore (OS advisory file lock) |
+| `:global` | processes on any host | S3 (`If-Match` on the object) |
+
+Fencing is used automatically when the store offers it and skipped when it does
+not, which keeps single-writer setups working unchanged on every backend. **If
+your deployment depends on it, say so** — otherwise a store that cannot fence
+degrades quietly to the unconditional write, which is exactly the failure the
+mechanism exists to remove:
+
+```clojure
+{:store  {:backend :s3 :bucket "my-bucket"}
+ :writer {:backend :self
+          :writer-ownership :shared
+          :require-fencing :global}}   ; refuse to connect without it
+```
+
+`:require-fencing` names the domain the deployment needs — `:machine` for
+several processes on one host (`dthk` from two shells), `:global` for several
+hosts (Lambda on S3). A store offering more than asked passes. It requires
+`:writer-ownership :shared`: an exclusive writer never re-reads the head, so it has no
+revision to fence against and the option would be inert.
+
+The experimental self-writer `:streaming?` option from #959 remains a deprecated
+compatibility alias (`false` means `:shared`, `true` means `:exclusive`).
+Streaming itself remains a writer capability: both self writers stream their own
+completed writes into the connection, Kabel streams synchronized remote writes,
+and HTTP does not stream updates.
+
+Three further knobs, all optional:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `:head-conflict-retries` | 3 | How many times a rejected transaction is re-applied against the re-read head before the caller is told. `0` reports `:datahike/head-conflict` immediately, which is what you want if the caller must see every conflict. |
+| `:head-conflict-backoff-ms` | 25 | Base for the jittered exponential backoff between retries. |
+| `:max-batch` | 64 | Upper bound on transactions chained into one commit. |
+
+Only `transact!` and `load-entities` are retried. Anything that merges branches
+carries a conflict that belongs to the caller, and re-running it against a head
+that moved would silently change what the merge means.
+
+Branch lifecycle operations use the same store capability directly. Creating a
+branch conditionally publishes its head; creating, deleting or forcing a branch
+updates the shared `:branches` GC whitelist with a CAS loop; and database
+creation conditionally claims the initial `:db` head. Stores without revisions
+retain the historical best-effort behavior. `force-branch!` remains a deliberate
+reset operation: it retries until its overwrite can be linearized, so use it as
+exclusive administration rather than ordinary application traffic.
+
+[issue #878]: https://github.com/replikativ/datahike/issues/878
 
 #### HTTP Server Writer
 

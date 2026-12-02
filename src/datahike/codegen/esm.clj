@@ -7,32 +7,39 @@
   plus a default export of the full API object.
 
   Why ESM matters: the previous CJS wrapper (require/module.exports) causes
-  bundlers like Vite to inject a `require` shim, which tricks environ's
-  runtime detection into believing it's running in Node.js, leading to
+  bundlers like Vite to inject a `require` shim, which can trick runtime
+  environment detection into believing it's running in Node.js, leading to
   fileExistsSync errors in the browser. ESM avoids this entirely."
   (:require [datahike.api.specification :refer [api-specification]]
-            [datahike.codegen.naming :refer [js-skip-list clj-name->js-name]]
+            [datahike.codegen.naming :refer [assert-unique-js-names!
+                                             js-skip-list clj-name->js-name]]
             [clojure.string :as str]))
 
 ;; Additional exports defined in datahike.js.api that are not in the
 ;; api-specification (manually exported with ^:export metadata).
 (def ^:private extra-js-exports
-  ["isPromise" "uuid" "randomUuid"])
+  ["isPromise" "uuid" "randomUuid" "setLogLevel"
+   "openOptimistic" "optimisticDb" "optimisticPending"
+   "optimisticTransact" "optimisticPredict" "optimisticAck"
+   "optimisticReject" "optimisticAbandon" "optimisticListen"
+   "optimisticListenStatus" "closeOptimistic"])
 
 (defn generate-esm-wrapper
   "Generate ESM wrapper source that re-exports the IIFE bundle's API.
    Returns the file content as a string."
   []
-  (let [spec-exports (for [[fn-name _] (sort-by first api-specification)
-                           :when (not (contains? js-skip-list fn-name))]
-                       (clj-name->js-name fn-name))
+  (let [clj-exports (for [[fn-name _] (sort-by first api-specification)
+                          :when (not (contains? js-skip-list fn-name))]
+                      fn-name)
+        _ (assert-unique-js-names! clj-exports)
+        spec-exports (map clj-name->js-name clj-exports)
         all-exports (concat spec-exports extra-js-exports)
         lines (concat
                ["// Auto-generated ESM wrapper for browser bundlers (vite, rollup, esbuild)."
                 "// DO NOT EDIT - Generated from datahike.api.specification"
                 "//"
                 "// Using ESM avoids CJS require() shims that confuse runtime environment"
-                "// detection (e.g. environ checking for `require` to detect Node.js)."
+                "// detection based on the presence of `require`."
                 ""
                 "import './datahike.js';"
                 ""
@@ -51,6 +58,27 @@
   ([output-path]
    (spit output-path (generate-esm-wrapper))
    (println "ESM browser wrapper written to:" output-path)))
+
+(def ^:private kabel-js-exports
+  ["createKabelPeer" "connectKabelPeer" "maintainKabelPeer" "refreshKabelToken"
+   "invokeRemote" "registerRemoteFn" "unregisterRemoteFn" "stopKabelPeer"])
+
+(defn generate-kabel-esm-wrapper
+  "Generate the ESM wrapper for the opt-in replicated browser client."
+  []
+  (let [base (generate-esm-wrapper)
+        ;; The regular generator owns the complete core export list. Replace
+        ;; only its default export, then append Kabel's deliberately small API.
+        base (str/replace base "export default _api;"
+                          "var _kabel = (typeof self !== 'undefined' ? self : globalThis)['datahike']['js']['kabel'];\nvar _datahikeKabel = Object.assign({}, _api, _kabel);\nexport default _datahikeKabel;")]
+    (str base
+         (str/join "\n" (for [name kabel-js-exports]
+                          (str "export var " name " = _kabel." name ";")))
+         "\n")))
+
+(defn write-kabel-esm-wrapper! [output-path]
+  (spit output-path (generate-kabel-esm-wrapper))
+  (println "Kabel ESM browser wrapper written to:" output-path))
 
 (comment
   ;; Preview generated wrapper

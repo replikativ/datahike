@@ -1,268 +1,410 @@
 (ns datahike.http.server
-  "HTTP server implementation for Datahike."
-  (:gen-class)
-  (:refer-clojure :exclude [read-string filter])
+  "HTTP server implementation for Datahike: `datahike.http.routes/handler`
+   behind Jetty, with the operator page at `/`, Swagger UI at `/swagger`,
+   CORS, and — given a `:system-db` — eacl-backed permissions. Embedding hosts
+   want `datahike.http.routes`."
   (:require
-   [clojure.string :as str]
-   [clojure.edn :as edn]
-   [clojure.core.async :as async]
-   [datahike.connections :refer [*connections*]]
-   [datahike.api.specification :refer [api-specification ->url]]
-   [datahike.api.types :as types]
-   [datahike.http.middleware :as middleware]
-   [datahike.readers :refer [edn-readers]]
-   [datahike.transit :as transit]
-   [datahike.json :as json]
-   [datahike.api :refer :all :as api]
-   [datahike.writing]
+   [datahike.http.admin :as admin]
+   [datahike.http.backends]
+   [datahike.http.config :as server-config]
+   [datahike.http.kabel :as kabel-server]
+   [datahike.http.nrepl :as server-nrepl]
+   [datahike.metrics :as metrics]
    [datahike.writer]
+   [datahike.http.permissions :as permissions]
+   [datahike.http.pg :as pg]
+   [datahike.http.routes :as routes]
+   [datahike.http.system :as system]
    [reitit.ring :as ring]
-   [reitit.coercion.malli]
-   [malli.util :as mu]
    [reitit.swagger :as swagger]
    [reitit.swagger-ui :as swagger-ui]
-   [reitit.ring.coercion :as coercion]
-   [reitit.ring.middleware.muuntaja :as muuntaja]
-   [reitit.ring.middleware.exception :as exception]
-   [reitit.ring.middleware.multipart :as multipart]
-   [reitit.ring.middleware.parameters :as parameters]
    [ring.middleware.cors :refer [wrap-cors]]
-   [muuntaja.core :as m]
-   [datahike.tools :refer [datahike-version]]
-   [datahike.impl.entity :as de]
+   [datahike.tools :as tools]
+   [konserve.core :as k]
+   [konserve.metrics :as konserve-metrics]
+   [konserve.store]
+   [replikativ.metrics :as registry]
+   [replikativ.metrics.jvm :as jvm-metrics]
+   [replikativ.metrics.konserve :as metrics-konserve]
+   [replikativ.metrics.prometheus :as prometheus]
    [replikativ.logging :as log]
+   [clojure.core.async.impl.protocols :as async-protocols]
    [ring.adapter.jetty :refer [run-jetty]])
-  (:import [datahike.datom Datom]))
+  (:import
+   [org.eclipse.jetty.util.thread QueuedThreadPool]))
 
-(defn generic-handler [config f]
-  (fn [request]
-    (try
-      (let [{{body :body} :parameters
-             :keys [headers params method]} request
-            _ (log/trace :datahike/http-handler-request {:handler f :body body})
-          ;; TODO move this to client
-            ret-body
-            (cond (= f #'api/create-database)
-                ;; remove remote-peer and re-add
-                  (assoc
-                   (apply f (dissoc (first body) :remote-peer) (rest body))
-                   :remote-peer (:remote-peer (first body)))
+(def ^:private prometheus-content-type
+  "text/plain; version=0.0.4; charset=utf-8")
 
-                  (= f #'api/delete-database)
-                  (apply f (dissoc (first body) :remote-peer) (rest body))
+(def ^:private plain-text-content-type
+  "text/plain;charset=utf-8")
 
-                  :else
-                  (apply f body))]
-        (log/trace :datahike/http-handler-response {:body ret-body})
-        (merge
-         {:status 200
-          :body
-          (when-not (headers "no-return-value")
-            ret-body)}
-         (when (and (= method :get)
-                    (get params "args-id")
-                    (get-in config [:cache :get :max-age]))
-           {:headers {"Cache-Control" (str (when-not (:token config) "public, ")
-                                           "max-age=" (get-in config [:cache :get :max-age]))}})))
-      (catch Exception e
-        {:status 500
-         :body   {:msg (ex-message e)
-                  :ex-data (ex-data e)}}))))
+(def ^:private readiness-probe-key ::readiness-probe)
 
-(declare create-routes)
+(def ^:private default-shutdown-timeout-ms 30000)
 
-(defn extract-first-sentence [doc]
-  (str (first (str/split doc #"\.\s")) "."))
+(defn- text-response [status body]
+  {:status  status
+   :headers {"content-type" plain-text-content-type}
+   ;; Keep format middleware from negotiating or encoding operational text.
+   :body    (java.io.ByteArrayInputStream.
+             (.getBytes ^String body "UTF-8"))})
 
-(defn has-cat-operators?
-  "Check if args list contains :cat-specific operators like [:* ...], [:+ ...], [:alt ...], etc.
-   These operators are only valid in :cat schemas, not in :tuple schemas."
-  [args]
-  (some #(and (vector? %) (#{:* :+ :? :alt :altn} (first %))) args))
+(defn- probe-connection!
+  "Touch one connection's logical Konserve store without relying on a cached
+   database key. A missing probe key is success: the read itself is the check."
+  [[store-id conn]]
+  (try
+    (let [;; Do not deref the Connection itself: shared writers refresh their
+          ;; branch on deref and may rebuild indices. Read its raw state so the
+          ;; health check performs exactly one cheap, non-mutating store read.
+          db    @(get conn :wrapped-atom)
+          store (:store db)]
+      (k/get store readiness-probe-key nil {:sync? true})
+      ;; A fatal commit error closes a local writer for good: the store still
+      ;; answers reads, but every transaction fails. closed? does not consume
+      ;; a queued invocation. Remote and custom writers are not checked here.
+      (if (and (instance? datahike.writer.LocalWriter (:writer db))
+               (async-protocols/closed? (:transaction-queue (:writer db))))
+        (do (log/warn :datahike/readiness-probe-writer-down
+                      {:database (some-> store-id str)
+                       :error-type :writer-shut-down})
+            false)
+        true))
+    (catch Throwable e
+      (log/warn :datahike/readiness-probe-failed
+                {:database (some-> store-id str)
+                 ;; Backend exceptions can carry URLs or credentials in their
+                 ;; message/ex-data. Health logs identify the target and error
+                 ;; class without copying those values.
+                 :error-type  (:type (ex-data e))
+                 :error-class (.getName (class e))})
+      false)))
 
-(defn extract-input-schema
-  "Extract input schema from malli function schema for HTTP body validation.
-   Converts [:=> [:cat Type1 Type2] ret] to [:tuple Type1 Type2]
-   or [:function [:=> [:cat T1] ret] [:=> [:cat T1 T2] ret]] to [:or [:tuple T1] [:tuple T1 T2]]
+(defn- ready?
+  "Check every store the server currently owns: live API connections and the
+   configured system database. Do not short-circuit, so one outage does not hide
+   another from the operator logs."
+  [config connections]
+  (let [targets (concat
+                 (for [[[store-id _branch] {:keys [conn]}] @connections
+                       :when conn]
+                   [store-id conn])
+                 (when-let [conn (get config system/conn-key)]
+                   [[:system-db conn]]))]
+    (reduce (fn [ready target]
+              (let [target-ready? (probe-connection! target)]
+                (and ready target-ready?)))
+            true
+            targets)))
 
-   The HTTP body is a tuple/vector of arguments that matches the function signature.
-   For zero-arity functions, we use [:= []] to match an empty vector.
-   For functions with :cat operators ([:* ...], [:alt ...], etc), we use [:sequential :any]
-   since tuples can't express these dynamic patterns."
-  [schema]
+(defn- health-routes [config connections]
+  [["/health/live"
+    {:public? true
+     :get {:no-doc    true
+           :metric-op :health
+           :handler   (fn [_] (text-response 200 "live\n"))}}]
+   ["/health/ready"
+    {:public? true
+     :get {:no-doc    true
+           :metric-op :health
+           :handler   (fn [_]
+                        (if (ready? config connections)
+                          (text-response 200 "ready\n")
+                          (text-response 503 "not ready\n")))}}]])
+
+(defn- registered-konserve-backends []
+  ;; Konserve backends become usable by registering a connect-store method.
+  ;; Report the runtime truth, including third-party backends loaded by an
+  ;; embedding host, rather than maintaining a second hard-coded list here.
+  (if-let [connect-store (ns-resolve 'konserve.store '-connect-store)]
+    (->> (methods @connect-store)
+         keys
+         (remove #{:default})
+         sort
+         vec)
+    []))
+
+(defn- version-route [server-config]
+  ["/version"
+   {:get {:no-doc    true
+          :metric-op :version
+          :handler   (fn [_]
+                       {:status 200
+                        :body   {:datahike-version  tools/datahike-version
+                                 :git-sha           tools/datahike-git-sha
+                                 :konserve-version  tools/konserve-version
+                                 :konserve-backends (registered-konserve-backends)
+                                 :config            (routes/redact server-config)}})}}])
+
+(defn- metrics-route [config connections]
+  (when-not (false? (:metrics config))
+    ["/prometheus"
+     (cond-> {:get {:no-doc    true
+                    :metric-op :metrics
+                    :handler   (fn [_]
+                                 (let [body (prometheus/text
+                                             (registry/snapshot)
+                                             (concat (jvm-metrics/samples)
+                                                     (metrics/connection-samples connections)))]
+                                   {:status  200
+                                    :headers {"content-type" prometheus-content-type}
+                                    ;; Keep format middleware from negotiating or
+                                    ;; encoding Prometheus text as JSON/EDN.
+                                    :body    (java.io.ByteArrayInputStream.
+                                              (.getBytes ^String body "UTF-8"))}))}}
+       (true? (get-in config [:metrics :public?])) (assoc :public? true))]))
+
+(def ^:private swagger-route
+  ["/swagger.json"
+   {:public? true
+    :get {:no-doc  true
+          :swagger {:info {:title       "Datahike API"
+                           :description "Transaction and query functions for Datahike.\n\nThe signatures match those of the Clojure API. All functions take their arguments passed as a vector/list in the POST request body."}}
+          :handler (swagger/create-swagger-handler)}}])
+
+(defn app
+  "The server's Ring handler over `connections`. With `:system-db` in `config`,
+   the catalog and permissions database is opened here; `(::config (meta app))`
+   is the configured config, for `stop-server`.
+
+   This handler exposes process metrics but does not install a global Konserve
+   sink: an embedding host owns that lifecycle. `start-server` installs and
+   reference-counts the standalone server's sink."
+  ([config connections]
+   (app config connections (server-nrepl/status-atom)))
+  ([config connections nrepl-status]
+   (let [server-config (dissoc config routes/kabel-peer-key routes/connections-key
+                               routes/report-bus-key)
+         config  (system/configure config)
+         config  (if (get config system/conn-key)
+                   (permissions/configure config)
+                   config)
+         handler (routes/handler config
+                                 {:connections     connections
+                                  :extra-routes    (concat [swagger-route]
+                                                           (admin/routes config connections nrepl-status)
+                                                           (health-routes config connections)
+                                                           [(version-route server-config)]
+                                                           (keep identity [(metrics-route config connections)])
+                                                           (system/routes config)
+                                                           (permissions/routes config))
+                                  :default-handler (ring/routes
+                                                    (swagger-ui/create-swagger-ui-handler
+                                                     {:path   "/swagger"
+                                                      :config {:validatorUrl     nil
+                                                               :operationsSorter "alpha"}})
+                                                    (ring/create-default-handler))})]
+     ;; CORS outermost, so the gate's own 401/413 carry the headers too.
+     (with-meta (wrap-cors handler
+                           :access-control-allow-origin (or (:access-control-allow-origin config)
+                                                            [#"http://localhost" #"http://localhost:8080"])
+                           :access-control-allow-methods [:get :put :post :delete])
+       (assoc (meta handler) ::config config)))))
+
+(defonce ^:private owned
+  ;; server -> what it opened, so `stop-server` can close it without a
+  ;; change of signature.
+  (atom {}))
+
+(defonce ^:private metrics-sink-leases (atom #{}))
+
+(def ^:private metrics-sink-id ::datahike)
+
+(defn- acquire-metrics-sink! []
+  (let [lease (Object.)]
+    (locking metrics-sink-leases
+      (when (empty? @metrics-sink-leases)
+        (metrics-konserve/describe!)
+        (konserve-metrics/add-sink! metrics-sink-id metrics-konserve/sink))
+      (swap! metrics-sink-leases conj lease))
+    lease))
+
+(defn- release-metrics-sink! [lease]
+  (when lease
+    (locking metrics-sink-leases
+      (swap! metrics-sink-leases disj lease)
+      (when (empty? @metrics-sink-leases)
+        (konserve-metrics/remove-sink! metrics-sink-id))))
+  nil)
+
+(defn- shutdown-timeout
+  [{:keys [shutdown-timeout-ms]}]
+  (let [timeout (or shutdown-timeout-ms default-shutdown-timeout-ms)]
+    (when-not (and (integer? timeout) (<= 0 timeout Long/MAX_VALUE))
+      (throw (ex-info ":shutdown-timeout-ms must be a nonnegative 64-bit integer"
+                      {:type :datahike.http/invalid-shutdown-timeout
+                       :shutdown-timeout-ms timeout})))
+    timeout))
+
+(defn- with-graceful-shutdown
+  [{:keys [configurator] :as config} timeout]
+  (assoc config :configurator
+         (fn [^org.eclipse.jetty.server.Server server]
+           ;; A positive Jetty stop timeout first closes the connectors to
+           ;; new work, then waits for active handlers before stopping the
+           ;; thread pool. Zero deliberately requests an immediate stop.
+           (.setStopTimeout server (long timeout))
+           (when configurator
+             (configurator server)))))
+
+(defn- virtual-threads-supported? []
+  (>= (.feature (Runtime/version)) 21))
+
+(defn- with-sse-thread-pool [config]
   (cond
-    ;; Multi-arity: [:function [:=> [:cat ...] ret] ...]
-    (and (vector? schema) (= :function (first schema)))
-    (let [input-schemas (for [arity-schema (rest schema)
-                              :when (and (vector? arity-schema)
-                                         (= :=> (first arity-schema)))
-                              :let [[_ input-schema _] arity-schema
-                                    args (when (and (vector? input-schema)
-                                                    (= :cat (first input-schema)))
-                                           (rest input-schema))]]
-                          (cond
-                            (not (seq args)) [:= []]  ;; Zero-arity
-                            (has-cat-operators? args) [:sequential :any]  ;; Has :cat operators - can't use tuple
-                            :else (vec (cons :tuple args))))]  ;; Fixed arity
-      (if (> (count input-schemas) 1)
-        (vec (cons :or input-schemas))
-        (first input-schemas)))
+    (:thread-pool config) config
 
-    ;; Single arity: [:=> [:cat Type1 Type2] ret]
-    (and (vector? schema) (= :=> (first schema)))
-    (let [[_ input-schema _] schema]
-      (if (and (vector? input-schema) (= :cat (first input-schema)))
-        (let [args (rest input-schema)]
-          (cond
-            (not (seq args)) [:= []]  ;; Zero-arity
-            (has-cat-operators? args) [:sequential :any]  ;; Has :cat operators
-            :else (vec (cons :tuple args))))  ;; Fixed arity
-        [:sequential :any]))
+    (virtual-threads-supported?)
+    (let [pool (QueuedThreadPool. (int (get config :max-threads 50))
+                                  (int (get config :min-threads 8)))
+          executor (clojure.lang.Reflector/invokeStaticMethod
+                    java.util.concurrent.Executors
+                    "newVirtualThreadPerTaskExecutor" (object-array 0))]
+      (.setVirtualThreadsExecutor pool executor)
+      (assoc config :thread-pool pool ::virtual-executor executor))
 
-    ;; Fallback
-    :else [:sequential :any]))
+    :else
+    (do
+      (log/info :datahike/http-sse-platform-threads
+                {:max-threads (get config :max-threads 50)
+                 :note "SSE streams share Jetty's worker pool; JDK 21+ enables virtual threads"})
+      config)))
 
-;; This code expands and evals the server route construction given the
-;; API specification.
-(eval
- `(defn ~'create-routes [~'config]
-    ~(vec
-      (for [[n {:keys [args doc supports-remote? referentially-transparent?]}] api-specification
-            :when supports-remote?]
-        `[~(str "/" (->url n))
-          {:swagger {:tags ["API"]}
-           ~(if referentially-transparent? :get :post)
-           {:operationId ~(str n)
-            :summary     ~(extract-first-sentence doc)
-            :description ~doc
-            :parameters  {:body ~(extract-input-schema args)}
-            :handler     (generic-handler ~'config ~(resolve n))}}]))))
+(defn- cleanup-owned!
+  [connections config nrepl-resource pg-listener kabel-resource metrics-lease virtual-executor]
+  (try
+    (server-nrepl/stop! nrepl-resource)
+    (finally
+      (try
+        (kabel-server/stop! kabel-resource)
+        (finally
+          (try
+            (pg/stop! pg-listener)
+            (finally
+              (try
+                (routes/release-all! (or (get config routes/report-bus-key) connections))
+                (finally
+                  (try
+                    (system/close! config)
+                    (finally
+                      (try
+                        (release-metrics-sink! metrics-lease)
+                        (finally
+                          (when virtual-executor
+                            (.close ^java.lang.AutoCloseable virtual-executor)))))))))))))))
 
-(def muuntaja-with-opts
-  (m/create
-   (-> m/default-options
-       (assoc-in [:formats "application/edn" :decoder-opts]
-                 {:readers edn-readers})
-       (assoc-in [:formats "application/json" :decoder-opts]
-                 json/mapper-opts)
-       (assoc-in [:formats "application/json" :encoder-opts]
-                 json/mapper-opts)
-       (assoc-in [:formats "application/transit+json" :decoder-opts]
-                 {:handlers transit/read-handlers})
-       (assoc-in [:formats "application/transit+json" :encoder-opts]
-                 {:handlers transit/write-handlers}))))
+(defn start-server
+  "Start Jetty and acquire the standalone server's shared Konserve metric sink
+   unless `:metrics` is false. `stop-server` releases both."
+  [config]
+  (let [requested-config (-> config
+                             server-config/assert-safe-nrepl!
+                             server-config/assert-safe-bind!)
+        kabel-peer  (atom nil)
+        connections (atom {})
+        config      (assoc requested-config
+                           routes/kabel-peer-key kabel-peer
+                           routes/connections-key connections)
+        timeout     (shutdown-timeout config)
+        nrepl-status (server-nrepl/status-atom)
+        app         (app config connections nrepl-status)
+        config      (assoc (::config (meta app))
+                           routes/report-bus-key (::routes/state (meta app)))
+        jetty-config (-> config
+                         (with-graceful-shutdown timeout)
+                         with-sse-thread-pool)
+        virtual-executor (::virtual-executor jetty-config)
+        pg-listener (try
+                      (pg/start! config connections)
+                      (catch Throwable t
+                        (cleanup-owned! connections config nil nil nil nil virtual-executor)
+                        (throw t)))
+        kabel-resource (try
+                         (kabel-server/start! config)
+                         (catch Throwable t
+                           (cleanup-owned! connections config nil pg-listener nil nil virtual-executor)
+                           (throw t)))
+        metrics-lease (try
+                        (when-not (false? (:metrics config))
+                          (acquire-metrics-sink!))
+                        (catch Throwable t
+                          (cleanup-owned! connections config nil pg-listener kabel-resource nil virtual-executor)
+                          (throw t)))
+        nrepl-resource (try
+                         (server-nrepl/start! config (routes/redact requested-config)
+                                              connections nrepl-status)
+                         (catch Throwable t
+                           (cleanup-owned! connections config nil pg-listener kabel-resource metrics-lease virtual-executor)
+                           (throw t)))
+        server      (try (run-jetty app (dissoc jetty-config ::virtual-executor))
+                         (catch Throwable t
+                           ;; Nothing owns what `app` opened if Jetty never started.
+                           (cleanup-owned! connections config nrepl-resource pg-listener kabel-resource metrics-lease
+                                           virtual-executor)
+                           (throw t)))]
+    (swap! owned assoc server {:connections connections
+                               :config config
+                               :nrepl-resource nrepl-resource
+                               :pg-listener pg-listener
+                               :kabel-resource kabel-resource
+                               :metrics-lease metrics-lease
+                               :virtual-executor virtual-executor})
+    server))
 
-(defn default-route-opts [muuntaja-with-opts]
-  {:data      {:coercion   (reitit.coercion.malli/create
-                            {:compile mu/closed-schema
-                             :strip-extra-keys true
-                             :default-values true
-                             :options {:registry types/registry}})
-               :muuntaja   muuntaja-with-opts
-               :middleware [swagger/swagger-feature
-                            parameters/parameters-middleware
-                            muuntaja/format-negotiate-middleware
-                            muuntaja/format-response-middleware
-                            exception/exception-middleware
-                            muuntaja/format-request-middleware
-                            (middleware/encode-plain-value muuntaja-with-opts)
-                            middleware/support-embedded-edn-in-json
-                            coercion/coerce-response-middleware
-                            coercion/coerce-request-middleware
-                            multipart/multipart-middleware
-                            middleware/patch-swagger-json]}})
+(defn stop-server
+  "Gracefully stop `server`, then release everything the standalone server
+   opened. Resource ownership is claimed atomically so concurrent or repeated
+   calls cannot release a connection, permission database, or metric lease
+   twice."
+  [^org.eclipse.jetty.server.Server server]
+  (let [[before _] (swap-vals! owned dissoc server)
+        {:keys [connections config nrepl-resource pg-listener kabel-resource metrics-lease
+                virtual-executor]}
+        (get before server)]
+    (try (.stop server)
+         (finally
+           (when connections
+             (cleanup-owned! connections config nrepl-resource pg-listener kabel-resource metrics-lease
+                             virtual-executor))))))
 
-(defn internal-writer-routes [server-connections]
-  [["/delete-database-writer"
-    {:post {:parameters  {:body [:sequential :any]},
-            :summary     "Internal endpoint. DO NOT USE!"
-            :no-doc      true
-            :handler     (fn [{{:keys [body]} :parameters}]
-                           (binding [*connections* server-connections]
-                             (let [cfg (dissoc (first body) :remote-peer :writer)]
-                               (try
-                                 (try
-                                   (api/release (api/connect cfg) true)
-                                   (catch Exception _))
-                                 {:status 200
-                                  :body   (async/<!! (apply datahike.writing/delete-database cfg (rest body)))}
-                                 (catch Exception e
-                                   {:status 500
-                                    :body   {:msg (ex-message e)
-                                             :ex-data (ex-data e)}})))))
-            :operationId "delete-database"},
-     :swagger {:tags ["Internal"]}}]
-   ["/create-database-writer"
-    {:post {:parameters  {:body [:sequential :any]},
-            :summary     "Internal endpoint. DO NOT USE!"
-            :no-doc      true
-            :handler     (fn [{{:keys [body]} :parameters}]
-                           (let [cfg (dissoc (first body) :remote-peer :writer)]
-                             (try
-                               {:status 200
-                                :body   (async/<!! (apply datahike.writing/create-database
-                                                          cfg
-                                                          (rest body)))}
-                               (catch Exception e
-                                 {:status 500
-                                  :body   {:msg (ex-message e)
-                                           :ex-data (ex-data e)}}))))
-            :operationId "create-database"},
-     :swagger {:tags ["Internal"]}}]
-   ["/transact!-writer"
-    {:post {:parameters  {:body [:sequential :any]},
-            :summary     "Internal endpoint. DO NOT USE!"
-            :no-doc      true
-            :handler     (fn [{{:keys [body]} :parameters}]
-                           (binding [*connections* server-connections]
-                             (try
-                               (let [conn (api/connect (dissoc (first body) :remote-peer :writer)) ;; TODO maybe release?
-                                     res @(apply datahike.writer/transact! conn (rest body))]
-                                 {:status 200
-                                  :body   res})
-                               (catch Exception e
-                                 {:status 500
-                                  :body   {:msg (ex-message e)
-                                           :ex-data (ex-data e)}}))))
-            :operationId "transact"},
-     :swagger {:tags ["Internal"]}}]])
+(defn- shutdown-hook [server config]
+  (Thread.
+   ^Runnable
+   (fn []
+     (log/info :datahike/http-server-stopping
+               {:reason :jvm-shutdown
+                :timeout-ms (get config :shutdown-timeout-ms default-shutdown-timeout-ms)})
+     (try
+       (stop-server server)
+       (log/info :datahike/http-server-stopped "Server stopped")
+       (catch Throwable t
+         (log/error :datahike/http-server-stop-failed
+                    (ex-message t)
+                    {:error-class (.getName (class t))}))))
+   "datahike-http-server-shutdown"))
 
-(defn app [config route-opts server-connections]
-  (-> (ring/ring-handler
-       (ring/router
-        (concat
-         [["/swagger.json"
-           {:get {:no-doc  true
-                  :swagger {:info {:title       "Datahike API"
-                                   :description "Transaction and query functions for Datahike.\n\nThe signatures match those of the Clojure API. All functions take their arguments passed as a vector/list in the POST request body."}}
-                  :handler (swagger/create-swagger-handler)}}]]
-         (map (fn [route]
-                (let [method (if (:get (second route)) :get :post)]
-                  (assoc-in route [1 method :middleware]
-                            [(partial middleware/token-auth config)
-                             (partial middleware/auth config)])))
-              (concat (create-routes config)
-                      (internal-writer-routes server-connections)))) route-opts)
-       (ring/routes
-        (swagger-ui/create-swagger-ui-handler
-         {:path   "/"
-          :config {:validatorUrl     nil
-                   :operationsSorter "alpha"}})
-        (ring/create-default-handler)))
-      (wrap-cors :access-control-allow-origin (or (:access-control-allow-origin config)
-                                                  [#"http://localhost" #"http://localhost:8080"])
-                 :access-control-allow-methods [:get :put :post :delete])))
-
-(defn start-server [config]
-  (run-jetty (app config (default-route-opts muuntaja-with-opts) (atom {})) config))
-
-(defn stop-server [^org.eclipse.jetty.server.Server server]
-  (.stop server))
-
-(defn -main [& args]
-  (let [{:keys [level token] :as config} (edn/read-string (slurp (first args)))]
-    (when (#{:trace :debug :info nil} level)
-      (println "Datahike HTTP Server" datahike-version "- https://datahike.io"))
-    (log/info :datahike/http-server-config {:config (if token (assoc config :token "REDACTED") config)})
-    (start-server config)
-    (log/info :datahike/http-server-started "Server started")))
+(defn start-main!
+  "Start the standalone server after its lightweight launcher has configured
+   process logging, and own its JVM shutdown lifecycle. Kept separate so
+   config and logging load before backends."
+  [config]
+  (log/info :datahike/http-server-starting {:version tools/datahike-version})
+  (log/info :datahike/http-server-config {:config (routes/redact config)})
+  (let [server  (start-server (assoc config :join? false))
+        runtime (Runtime/getRuntime)
+        hook    (shutdown-hook server config)
+        hooked? (atom false)]
+    (try
+      (.addShutdownHook runtime hook)
+      (reset! hooked? true)
+      (log/info :datahike/http-server-started "Server started")
+      (.join ^org.eclipse.jetty.server.Server server)
+      (finally
+        ;; During JVM shutdown hooks may not be removed. The hook is already
+        ;; stopping this server in that case; stop-server's ownership claim
+        ;; keeps the cleanup exactly once.
+        (when @hooked?
+          (try (.removeShutdownHook runtime hook)
+               (catch IllegalStateException _)))
+        (stop-server server)))))

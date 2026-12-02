@@ -5,20 +5,24 @@
    It is called by datahike.connector when a kabel writer is detected."
   (:require [datahike.db :as db]
             [datahike.config :as dc]
-            [datahike.connections :refer [add-connection!]]
+            [datahike.connections :refer [add-connection! abandon-reservation!
+                                          reserve-connection!]]
             [datahike.connector :refer [->Connection]]
-            [datahike.kabel.fressian-handlers :as fh]
+            [datahike.store-registry :as registry]
             [datahike.kabel.writer :as kw]
+            [datahike.kabel.subscription :as subscription]
+            [datahike.kabel.cleanup :as cleanup]
             [datahike.store :as ds]
             [datahike.writer :as w]
             [datahike.writing :as dw]
-            [konserve-sync.transport.kabel-pubsub :as kp]
+            [kabel.pubsub :as pubsub]
+            [konserve-sync.pubsub :as sync]
             [konserve-sync.walkers.datahike :as dh-walker]
             [konserve.core :as k]
             [konserve.store :as ks]
             [konserve.tiered :as kt]
-            #?(:clj [clojure.core.async :refer [promise-chan put!]]
-               :cljs [clojure.core.async :refer [promise-chan put!] :include-macros true])
+            #?(:clj [clojure.core.async :refer [promise-chan put! alts! timeout]]
+               :cljs [clojure.core.async :refer [promise-chan put! alts! timeout] :include-macros true])
             #?(:clj [superv.async :refer [go-try- <?-]]
                :cljs [superv.async :refer [go-try- <?-] :include-macros true])
             #?(:clj [replikativ.logging :as log]
@@ -28,6 +32,16 @@
 ;; TieredStore Support
 ;; =============================================================================
 
+(defn- branch-walk-fn
+  "Create a konserve-sync walk function scoped to one Datahike branch."
+  [branch]
+  (fn [store opts]
+    (dh-walker/datahike-walk-fn store (assoc opts :branches branch))))
+
+(defn- with-initial-lock [state f]
+  #?(:clj (locking state (f))
+     :cljs (f)))
+
 (defn- make-branch-walk-fn
   "Create a walk function for perform-walk-sync that walks a specific branch.
 
@@ -36,11 +50,7 @@
    node addresses from its indices."
   [branch]
   (fn [backend-store _root-values opts]
-    ;; datahike-walk-fn now walks EVERY branch in the store (reads `:branches`),
-    ;; so `branch`'s head + reachable blocks are always included. Walking all
-    ;; branches is a (small) superset for a single-branch client; a future
-    ;; optimization could restrict the walk to just `branch`.
-    (dh-walker/datahike-walk-fn backend-store opts)))
+    ((branch-walk-fn branch) backend-store opts)))
 
 (defn- populate-tiered-from-cache!
   "For tiered stores, populate memory frontend from backend (IndexedDB) cache.
@@ -109,173 +119,362 @@
   (log/info "connect-kabel called" {:store-backend (get-in raw-config [:store :backend])
                                     :opts opts})
   (go-try-
-   (let [;; Normalize config with defaults (cache sizes, etc.)
-         config (dissoc (dc/load-config raw-config) :initial-tx :remote-peer :name)
-         store-config (:store config)
-         store-id (ds/store-identity store-config)
-         branch (or (:branch config) :db)
-         conn-id [store-id branch]
+   (let [config (dissoc (dc/load-config raw-config) :initial-tx :remote-peer :name)
+         conn-id [(ds/store-identity (:store config)) (or (:branch config) :db)]
+         lease (reserve-connection! conn-id)
+         ;; What this connect has set up so far, for a failure to undo.
+         cleanup-owner (cleanup/owner)
+         opened (:state cleanup-owner)]
+     (try
+       (let [;; Normalize config with defaults (cache sizes, etc.)
+             config (dissoc (dc/load-config raw-config) :initial-tx :remote-peer :name)
+             store-config (:store config)
+             store-id (ds/store-identity store-config)
+             branch (or (:branch config) :db)
+             conn-id [store-id branch]
          ;; Extract store UUID for kabel topic from store config
-         store-id (:id store-config)
-         {:keys [peer-id local-peer]} (:writer config)
-         is-tiered? (= :tiered (:backend store-config))
-         _ (log/trace "Connecting via KabelWriter" {:store-id store-id
-                                                    :peer-id peer-id
-                                                    :branch branch
-                                                    :tiered? is-tiered?})
+             store-id (:id store-config)
+             {:keys [peer-id local-peer]} (:writer config)
+             is-tiered? (= :tiered (:backend store-config))
+             _ (log/trace "Connecting via KabelWriter" {:store-id store-id
+                                                        :peer-id peer-id
+                                                        :branch branch
+                                                        :tiered? is-tiered?})
 
           ;; Validate required kabel config
-         _ (when-not local-peer
-             (log/raise "KabelWriter requires :local-peer in writer config"
-                       {:type :kabel-missing-local-peer
-                        :config (:writer config)}))
-         _ (when-not store-id
-             (log/raise "KabelWriter requires :id in store config"
-                       {:type :kabel-missing-store-id
-                        :store-config store-config}))
+             _ (when-not local-peer
+                 (log/raise "KabelWriter requires :local-peer in writer config"
+                            {:type :kabel-missing-local-peer
+                             :config (:writer config)}))
+             _ (when-not store-id
+                 (log/raise "KabelWriter requires :id in store config"
+                            {:type :kabel-missing-store-id
+                             :store-config store-config}))
+
+          ;; `:populate-on-connect? false` is REFUSED rather than ignored, and
+          ;; before the store is created or opened, so a refused connect leaves
+          ;; nothing behind. The branch walk below is not only a cache warm-up:
+          ;; the sync handshake that follows sends the frontend's timestamps, and
+          ;; under `:write-policy :frontend-only` the subscription writes into the
+          ;; frontend directly, so a cold frontend would be refilled with the
+          ;; branch's whole reachable state by the sync anyway, over the network
+          ;; instead of from the local backend.
+             ;; nested tiers are checked here too, before anything is created
+             _ (ds/validate-tiered-config! store-config)
+             _ (when (and is-tiered?
+                          (not (true? (get store-config :populate-on-connect? true))))
+                 (throw (ex-info (str ":populate-on-connect? " (pr-str (:populate-on-connect? store-config))
+                                      " is not supported on a kabel-synced tiered "
+                                      "store: the frontend is populated by the branch walk that the sync "
+                                      "handshake depends on. Remove the option.")
+                                 {:type :store/tiered-populate-required :writer :kabel})))
 
           ;; 1. Create or connect to store with Datahike handlers
           ;; For initial connection, store may not exist yet (create-store)
           ;; For reconnection after release, store exists (connect-store)
-         _ (log/trace "Checking if store exists..." {:backend (:backend store-config)
-                                                     :id (:id store-config)})
-         store-exists? (<?- (ks/store-exists? store-config opts))
-         _ (log/trace "Store exists?" {:exists store-exists?})
-         raw-store (if store-exists?
-                     (<?- (ks/connect-store store-config opts))
-                     (<?- (ks/create-store store-config opts)))
-         _ (log/trace "Store ready" {:raw-store (some? raw-store)})
-         _ (when-not raw-store
-             (log/raise "Failed to create/connect store." {:type :store-creation-failed
-                                                           :backend (:backend store-config)
-                                                           :id (:id store-config)}))
-         store (ds/add-cache-and-handlers raw-store config)
-         _ (log/trace "Store ready, adding handlers...")
+             _ (log/trace "Checking if store exists..." {:backend (:backend store-config)
+                                                         :id (:id store-config)})
+             store-exists? (<?- (ks/store-exists? store-config opts))
+             _ (log/trace "Store exists?" {:exists store-exists?})
+             raw-store (if store-exists?
+                         (<?- (ks/connect-store store-config opts))
+                         (<?- (ks/create-store store-config opts)))
+             _ (log/trace "Store ready" {:raw-store (some? raw-store)})
+             _ (when-not raw-store
+                 (log/raise "Failed to create/connect store." {:type :store-creation-failed
+                                                               :backend (:backend store-config)
+                                                               :id (:id store-config)}))
+             _ (swap! opened assoc :store raw-store :store-config store-config)
+             store (ds/add-cache-and-handlers raw-store config)
+             _ (swap! opened assoc :store store :store-config store-config)
+             _ (log/trace "Store ready, adding handlers...")
+
+          ;; The store konserve-sync applies pushed nodes to — and dedups against.
+          ;; For a :frontend-only tiered store the backend is a SHARED, read-only
+          ;; truth (the writer's S3): the peer must never write it, and it already
+          ;; holds every node. If we subscribed the tiered store, konserve-sync's
+          ;; immutable-skip (`k/exists?` before store) would fall through the
+          ;; frontend-first read to that shared backend, see the node "present", and
+          ;; skip it — leaving the local frontend cache permanently COLD (warmed only
+          ;; by lazy read-through). Subscribe the FRONTEND directly so applies land
+          ;; in — and existence is checked against — the local cache. Other tiered
+          ;; modes (e.g. {memory, indexeddb} write-through, where the backend IS the
+          ;; local durable tier) keep subscribing the whole store.
+             sync-store (if (and is-tiered?
+                                 (= :frontend-only (:write-policy store-config)))
+                          (:frontend-store store)
+                          store)
 
           ;; 1b. For tiered stores, populate memory from backend BEFORE sync
           ;; This ensures sync handshake sends accurate timestamps for cached keys
           ;; For non-tiered stores, just call ready-store normally
-         _ (if is-tiered?
-             (<?- (populate-tiered-from-cache! store store-config branch opts))
-             (<?- (ds/ready-store (assoc store-config :opts opts) store)))
-         _ (log/trace "Store handlers ready" {:tiered? is-tiered?})
+             _ (if is-tiered?
+                 (<?- (populate-tiered-from-cache! store store-config branch opts))
+                 (<?- (ds/ready-store (assoc store-config :opts opts) store)))
+             _ (log/trace "Store handlers ready" {:tiered? is-tiered?})
 
-          ;; 1c. Register store with fressian handlers for BTSet reconstruction
-          ;; This is needed BEFORE subscribing because sync messages contain BTSet addresses
-         _ (fh/register-store! store-config store)
-         _ (log/trace "Store registered with fressian handlers")
+          ;; 1c. Register the store for BTSet reconstruction. Needed BEFORE
+          ;; subscribing, because sync messages carry BTSet addresses rather
+          ;; than nodes, and a root resolves its storage by :pss/storage-id.
+          ;; The registry belongs to persistent-sorted-set and is not tied to a
+          ;; serialization format.
+             registration (registry/acquire! (:id store-config) store)
+             _ (swap! opened assoc :registration registration)
+             _ (log/trace "Store registered for index reconstruction")
 
           ;; 1d. Check if we already have the branch key in cache (for tiered stores)
           ;; If so, we can use it immediately instead of waiting for sync
           ;; Replace server config with client config in cached value
-         cached-stored-db (when is-tiered?
-                            (when-let [cached (<?- (k/get store branch))]
-                              (assoc cached :config config)))
-         _ (when cached-stored-db
-             (log/trace "Found cached branch key" {:branch branch
-                                                   :max-tx (:max-tx cached-stored-db)}))
+             cached-stored-db (when is-tiered?
+                                (when-let [cached (<?- (k/get store branch))]
+                                  (assoc cached :config config)))
+             _ (when cached-stored-db
+                 (log/trace "Found cached branch key" {:branch branch
+                                                       :max-tx (:max-tx cached-stored-db)}))
 
           ;; 2. Set up sync subscription and wait for initial :db
           ;; Use a single subscription that handles both initial sync and ongoing updates
           ;; The conn-atom switches behavior after connection is set up
-         sync-complete-ch (promise-chan)
-         stored-db-atom (atom cached-stored-db)  ;; Pre-fill with cached value if available
-         conn-atom (atom nil)  ;; Set after connection is created
+             handshake-complete-ch (promise-chan)  ;; fires when the initial sync has FULLY applied
+             stored-db-atom (atom cached-stored-db)  ;; Pre-fill with cached value if available
+             conn-atom (atom nil)  ;; Set after connection is created
+             initial-active? (atom true)
+             _ (swap! opened assoc :retire-initial!
+                      #(with-initial-lock initial-active? (fn [] (reset! initial-active? false))))
          ;; Use UUID directly as topic (kabel pubsub supports any EDN value)
-         store-topic store-id
-         _ (log/trace "Subscribing to store topic" {:store-topic store-topic})
+             store-topic store-id
+             _ (log/trace "Subscribing to store topic" {:store-topic store-topic})
 
-         _ (log/trace "Calling subscribe-store!")
-         sub-result (<?- (kp/subscribe-store!
-                          local-peer store-topic store
-                          {:on-key-update
-                           (fn [key value _op]
-                             (when (= key branch)
+         ;; Never steal today's subscription to repair an earlier asynchronous
+         ;; release. The caller owns store-level serialization; duplicate topic
+         ;; ownership is refused rather than silently cancelling another user.
+             initial-strategy (sync/store-sync-strategy
+                               sync-store
+                               {;; Inventory only this branch's reachable local keys.
+                           ;; A durable browser cache may contain many abandoned
+                           ;; fork nodes; enumerating all of IndexedDB here blocks
+                           ;; the handshake before the server sees the request.
+                                :walk-fn (branch-walk-fn branch)
+                                :on-key-update
+                                (fn [key value _op]
+                                  (with-initial-lock initial-active? (fn []
+                                                                       (when (and @initial-active? (= key branch))
                                ;; Replace server config with client config in synced stored-db
                                ;; The server's stored-db contains :backend :file which doesn't exist in browser
-                               (let [value-with-client-config (assoc value :config config)]
-                                 (if-let [conn @conn-atom]
+                                                                         (let [value-with-client-config (assoc value :config config)]
+                                                                           (reset! stored-db-atom value-with-client-config)
+                                                                           (if-let [conn @conn-atom]
                                    ;; Connection ready - use ongoing sync handler
-                                   (do
-                                     (log/trace "Ongoing sync update" {:branch branch :max-tx (:max-tx value)})
-                                     (kw/on-db-sync! conn value-with-client-config))
-                                   ;; Initial sync - signal completion
-                                   (do
-                                     (log/trace "Initial branch received via sync" {:branch branch
-                                                                                    :max-tx (:max-tx value)})
-                                     (reset! stored-db-atom value-with-client-config)
-                                     (put! sync-complete-ch :synced))))))}))
-         _ (log/trace "subscribe-store! returned" {:subscribed? (some? sub-result)})
+                                                                             (do
+                                                                               (log/trace "Ongoing sync update" {:branch branch :max-tx (:max-tx value)})
+                                                                               (kw/on-db-sync! conn value-with-client-config))
+                                   ;; Initial sync — stash the head. Exposure is gated on
+                                   ;; :on-complete (full handshake drain), not on this: the
+                                   ;; head alone says nothing about the nodes it points at.
+                                                                             (do
+                                                                               (log/trace "Initial branch received via sync" {:branch branch
+                                                                                                                              :max-tx (:max-tx value)})
+                                                                               (reset! stored-db-atom value-with-client-config))))))))})
+             _ (swap! opened assoc :topic store-topic :peer local-peer :strategy initial-strategy
+                      :drain! #(kw/await-topic-release! local-peer store-topic 5000 initial-strategy))
+             sub-result (<?- (pubsub/subscribe!
+                              local-peer #{store-topic}
+                              {:strategies {store-topic initial-strategy}
+                               :on-handshake-complete
+                               (fn [topic]
+                                 (when (= topic store-topic)
+                                   (put! handshake-complete-ch :handshake-done)))}))
+             _ (log/trace "subscribe-store! returned" {:subscribed? (some? sub-result)})
+         ;; A refused subscription (a duplicate on this topic, a closed peer)
+         ;; never completes a handshake, so waiting for one would hang forever.
+             _ (when-let [error (:error sub-result)]
+                 (throw (if (instance? #?(:clj Throwable :cljs js/Error) error)
+                          error
+                          (ex-info "Store subscription refused"
+                                   {:type :datahike.kabel/subscribe-failed
+                                    :store-id store-id :error error}))))
 
-          ;; 3. Wait for initial sync (or skip if we have cached data)
-          ;; If we already have the branch from cache, no need to wait for sync
-          ;; (handshake will verify timestamps and send only newer data if any)
-         stored-db (if cached-stored-db
-                     (do
-                       (log/trace "Using cached branch key, skipping sync wait"
-                                  {:max-tx (:max-tx cached-stored-db)})
-                       cached-stored-db)
-                     (do
-                       (log/trace "Waiting for initial sync...")
-                       (<?- sync-complete-ch)
-                       (log/trace "Initial sync complete" {:max-tx (:max-tx @stored-db-atom)})
-                       @stored-db-atom))
+          ;; 3. Gate db exposure on the FULL handshake drain (konserve-sync :on-complete):
+          ;; every reachable index node applied, THEN the :db head. This is the guarantee we
+          ;; need — a db must never be visible that its indices don't back.
+          ;;
+          ;; Waiting on the head alone is NOT that guarantee. On the cold path it happened to
+          ;; be safe (nodes ship before the head), but a peer reconnecting onto a warm cache
+          ;; used to publish its cached root immediately, with no node check at all: a PARTIAL
+          ;; cache (a root whose subtree an interrupted sync never finished writing) yielded a
+          ;; db whose first query walked into an absent node.
+          ;;
+          ;; The drain signal is exact: kabel acks a handshake batch only after applying every
+          ;; item in it, and the server sends handshake-complete only after that ack — so
+          ;; :on-complete arrives strictly after the last node AND the head have landed.
+          ;; The cached root is now merely a PRE-FILL of stored-db-atom (avoiding a re-fetch
+          ;; when the subscriber is current), never a publish shortcut.
+          ;;
+          ;; Requires kabel with the per-subscription :on-handshake-complete fix — before it,
+          ;; subscribe! dropped the callback and this signal could never arrive.
+             _ (when-not sub-result
+                 (log/raise "KabelWriter store subscription failed — no handshake will arrive"
+                            {:type :kabel-subscribe-failed :store-id store-id :branch branch}))
+             _ (log/trace "Waiting for handshake to fully drain...")
+         ;; Bounded: a handshake the server retired (kabel logs
+         ;; :pubsub/subscription-retired-before-ready) never completes, and a
+         ;; connect must fail then, not wait forever.
+             handshake-timeout-ms (or (:handshake-timeout-ms opts) 120000)
+             [_ port] (alts! [handshake-complete-ch (timeout handshake-timeout-ms)])
+             _ (when (not= port handshake-complete-ch)
+                 (log/raise "KabelWriter store handshake did not complete in time"
+                            {:type :kabel-handshake-timeout :store-id store-id :branch branch
+                             :timeout-ms handshake-timeout-ms}))
+             stored-db (or @stored-db-atom
+                           (log/raise "Handshake drained but no :db head is present"
+                                      {:type :kabel-no-head :store-id store-id :branch branch}))
+             _ (log/trace "Handshake drained — indices complete" {:max-tx (:max-tx stored-db)})
 
           ;; 4. Reconstruct deferred indexes and create connection
-         _ (log/trace "Stored-db received" {:key-count (count (keys stored-db))
-                                            :has-eavt? (some? (:eavt-key stored-db))})
+             _ (log/trace "Stored-db received" {:key-count (count (keys stored-db))
+                                                :has-eavt? (some? (:eavt-key stored-db))})
          ;; Index roots arrive EAGER (the canonical wire read handler reconstructs them, resolving
          ;; storage by :pss/storage-id from the registry — the store was registered above), so there are
          ;; no deferred maps to convert.
-         processed stored-db
-         _ (log/trace "Indexes reconstructed" {:has-eavt? (some? (:eavt-key processed))})
+             processed stored-db
+             _ (log/trace "Indexes reconstructed" {:has-eavt? (some? (:eavt-key processed))})
 
           ;; Handle index from synced db
-         [config store stored-db]
-         (let [intended-index (:index config)
-               stored-index (get-in processed [:config :index])]
-           (if (and intended-index stored-index (not= intended-index stored-index))
-             (do
-               (log/warn (str "Stored index does not match configuration. Using stored: " stored-index))
-               (let [config (assoc config :index stored-index)
-                     store (ds/add-cache-and-handlers raw-store config)]
+             [config store stored-db]
+             (let [intended-index (:index config)
+                   stored-index (get-in processed [:config :index])]
+               (if (and intended-index stored-index (not= intended-index stored-index))
+                 (do
+                   (log/warn (str "Stored index does not match configuration. Using stored: " stored-index))
+                   (let [config (assoc config :index stored-index)
+                         store (ds/add-cache-and-handlers raw-store config)
+                         _ (registry/replace! registration store)
+                         _ (swap! opened assoc :store store :store-config store-config)]
+                     [config store processed]))
                  [config store processed]))
-             [config store processed]))
 
           ;; Create connection - equivalent to conn-from-db but avoiding circular dep
           ;; The stored-db now has client config (replaced in on-key-update callback)
-         _ (log/info "Creating connection with config"
-                     {:store-backend (get-in config [:store :backend])
-                      :writer-backend (get-in config [:writer :backend])})
-         live-db (dw/stored->db stored-db store)
-         _ (log/info "Connection created, checking db config"
-                     {:db-store-backend (get-in live-db [:config :store :backend])})
-         conn (->Connection (atom live-db :meta {:listeners (atom {})}))
+             _ (log/info "Creating connection with config"
+                         {:store-backend (get-in config [:store :backend])
+                          :writer-backend (get-in config [:writer :backend])})
+             live-db (dw/stored->db stored-db store)
+             _ (log/info "Connection created, checking db config"
+                         {:db-store-backend (get-in live-db [:config :store :backend])})
+             conn (->Connection (atom live-db :meta {:listeners (atom {})}))
 
           ;; 5. Create writer and wire up ongoing sync
           ;; Pass store-config for cleanup on shutdown
-         _ (log/trace "Creating KabelWriter" {:peer-id peer-id :store-id store-id})
-         writer-config (assoc (:writer config) :store-config store-config)
-         writer (w/create-writer writer-config conn)
-         _ (log/trace "Writer created")
-         _ (swap! (:wrapped-atom conn) assoc :writer writer :store store)
-         _ (log/trace "Writer attached to connection")
+             _ (log/trace "Creating KabelWriter" {:peer-id peer-id :store-id store-id})
+             writer-config (assoc (:writer config)
+                                  :store-config store-config
+                                  :branch branch)
+             sync-controller
+             (subscription/controller
+              {:peer local-peer :topic store-topic :store sync-store :branch branch
+               :strategy initial-strategy
+           ;; One monitor for initial and reconnect publication: DB watches may
+           ;; synchronously request resubscription while publishing an initial
+           ;; head. Two nested monitors would invert their acquisition order.
+               :lock initial-active?
+               :retire-initial! #(with-initial-lock initial-active? (fn [] (reset! initial-active? false)))
+               :release! #(kw/await-topic-release! local-peer store-topic %1 %2)
+           ;; Force the server to confirm the mutable head, even if our cached
+           ;; timestamp matches. Immutable inventory remains branch-scoped.
+               :walk-fn (fn [store opts]
+                          (go-try-
+                           (vec (remove #{branch} (<?- ((branch-walk-fn branch) store opts))))))
+               :publish! #(kw/on-db-sync! conn (assoc % :config config))})
+             writer (assoc (w/create-writer writer-config conn)
+                           :sync-subscription sync-controller
+                           :sync-close! #(subscription/close! sync-controller))
+             _ (swap! opened assoc :drain! #(w/shutdown writer))
+             _ (alter-meta! (:wrapped-atom conn) assoc
+                            :datahike/retire! #(cleanup/cleanup! cleanup-owner))
+             _ (log/trace "Writer created")
+             _ (swap! (:wrapped-atom conn) assoc :writer writer :store store)
+             _ (log/trace "Writer attached to connection")
 
           ;; Set connection reference in writer (for tx-report reconstruction)
-         _ (kw/set-connection! writer conn)
+             _ (kw/set-connection! writer conn)
 
           ;; 6. Switch the subscription callback to use on-db-sync! for ongoing updates
           ;; By setting conn-atom, the on-key-update callback now calls on-db-sync!
-          ;; instead of signaling sync-complete-ch (which was already delivered)
-         _ (reset! conn-atom conn)
-         _ (log/trace "Connection atom set, ongoing sync enabled")]
+          ;; instead of just stashing the head for the initial handshake
+         ;; A live head may arrive between the initial drain and attaching the
+         ;; connection. Do not lose it in that window.
+             _ (with-initial-lock initial-active?
+                 (fn []
+                   (reset! conn-atom conn)
+                   (when-not (= stored-db @stored-db-atom)
+                     (kw/on-db-sync! conn @stored-db-atom))))
+             _ (log/trace "Connection atom set, ongoing sync enabled")]
 
       ;; 7. Register connection
-     (add-connection! conn-id conn)
+         ;; A replica never takes a registered connection in place of its own.
+         ;; The id can belong to the server's local connection in the same
+         ;; process, or to a replica over another local peer; neither can stand
+         ;; in for this one. A second replica over the SAME local peer does not
+         ;; get this far: kabel refuses its subscription to the topic. So this
+         ;; publish replaces the entry, as it always has.
+         (when-not (add-connection! conn-id lease conn (constantly false))
+           (w/shutdown writer)
+           (reset! conn :released)
+           (log/raise "Database was deleted while connecting."
+                      {:type :database-deleted-during-connect
+                       :config config}))
 
-     (log/info "KabelWriter connection complete" {:store-id store-id :max-tx (:max-tx stored-db)})
+         (log/info "KabelWriter connection complete" {:store-id store-id :max-tx (:max-tx stored-db)})
       ;; Return connection - caller must take from channel
-     conn)))
+         conn)
+       (catch #?(:clj Exception :cljs :default) e
+         (abandon-reservation! conn-id lease)
+         ;; Fence callbacks, join only the captured strategy, THEN release its
+         ;; store. Failed cleanup retains a local retry capability, not a false
+         ;; signal that another constructor may safely overlap these resources.
+         (<?- (cleanup/failure! cleanup-owner e)))))))
+
+(defn cleanup-confirmed?
+  "Does this local failed-connect result positively confirm native cleanup?"
+  [error]
+  (cleanup/confirmed? error))
+
+(defn await-release!
+  "After d/release has retired a Kabel connection, join its complete resource
+   cleanup (subscription, reconstruction lease, native store). d/release keeps
+   its nil-return contract. A later explicit call retries unfinished cleanup
+   after failure; never reconnect until this channel yields true."
+  [conn]
+  (if (and (= :released @(:wrapped-atom conn)) (:datahike/retire! (meta conn)))
+    ((:datahike/retire! (meta conn)))
+    (go-try-
+     (throw (ex-info "Connection has not been retired as a Kabel replica"
+                     {:type :datahike.kabel/not-retired})))))
+
+(defn recover-connect!
+  "Retry ONLY the exact resources retained by a failed constructor. Local-only:
+   failed-connect exceptions may carry native functions; do not serialize them."
+  [error]
+  (cleanup/retry! error))
+
+(defn resubscribe!
+  "Refresh an existing Kabel replica after transport authentication.
+
+   Pass {:epoch authenticated-connection-id}; calls for the same epoch share
+   one result channel. Success {:status :ready :epoch ...} follows full sync
+   drain and a newly confirmed branch head, NOT merely sending subscribe.
+   Errors are delivered on the channel, retaining the last known DB. A new
+   epoch can retry. Optional :handshake-timeout-ms defaults to 120000.
+
+   Keeps the exact connection, writer, store, listeners and optimistic overlay;
+   never retries remote transactions. Caller must first prepare/authorize the
+   server's store topic. A new principal/peer requires session replacement."
+  [conn opts]
+  (if-let [controller (:sync-subscription (:writer @(:wrapped-atom conn)))]
+    (subscription/subscribe! controller opts)
+    (go-try-
+     (throw (ex-info "Connection has no live Kabel subscription owner"
+                     {:type :datahike.kabel/no-subscription})))))
 
 ;; =============================================================================
 ;; Multimethod Integration
@@ -285,6 +484,6 @@
   (log/info "Kabel -connect* multimethod dispatched" {:sync? (:sync? opts)})
   (when (:sync? opts)
     (log/raise "Kabel connections must be async. Use {:sync? false} or omit :sync? option."
-              {:type :kabel-requires-async
-               :config config}))
+               {:type :kabel-requires-async
+                :config config}))
   (connect-kabel config (assoc opts :sync? false)))

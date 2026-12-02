@@ -1,10 +1,14 @@
 #!/usr/bin/env bb
 
 (require '[babashka.pods :as pods]
+         '[babashka.fs :as fs]
          '[clojure.test :refer [run-tests deftest testing is]])
 (import '[java.util Date])
 
-(pods/load-pod "./dthk")
+;; native-image appends .exe on Windows; the rest of the tree spells it dthk.
+;; Same lookup as tools.test/cli-binary.
+(pods/load-pod (or (first (filter fs/exists? ["./dthk" "./dthk.exe"]))
+                   (throw (ex-info "No dthk binary; run 'bb ni-cli' first." {}))))
 
 (require '[datahike.pod :as d])
 
@@ -32,7 +36,10 @@
             :store {:id #uuid "550e8400-e29b-41d4-a716-446655440763", :backend :memory :scope "test.datahike.io"}
             :store-cache-size 1000
             :attribute-refs? false
-            :writer {:backend :self}
+            ;; `normalize-writer-config` (datahike#977) stamps the ownership a
+            ;; self writer runs with — :shared, the fenced default — into every
+            ;; config it returns, so the pod reports it too.
+            :writer {:backend :self :writer-ownership :shared}
             :crypto-hash? false
             :schema-flexibility :read
             :branch :db}
@@ -97,10 +104,14 @@
                 {:db/id 3, :age 25, :name "Charlie"}]
                (d/pull-many (d/db conn) '[*] [1 2 3]))))
       (testing "metrics"
-        (is (= {:per-attr-counts {:age 5, :name 4, :db/txInstant 3}
-                :per-entity-counts {1 2, 2 2, 3 2, 4 1, 5 2, 536870913 1, 536870914 1, 536870915 1}
-                :count 12, :avet-count 0, :temporal-count 11, :temporal-avet-count 0}
-               (d/metrics (d/db conn)))))
+        (let [db (d/db conn)
+              expected {:per-attr-counts {:age 5, :name 4, :db/txInstant 3}
+                        :count 12, :avet-count 0, :temporal-count 11, :temporal-avet-count 0}]
+          (is (= expected (d/metrics db)))
+          (is (= (assoc expected
+                        :per-entity-counts
+                        {1 2, 2 2, 3 2, 4 1, 5 2, 536870913 1, 536870914 1, 536870915 1})
+                 (d/metrics db {:per-entity-counts? true})))))
       (testing "as-of tx-id"
         (is (= #{[3 "Charlie" 25] [2 "Bob" 30] [5 "FOO" "BAR"] [1 "Alice" 20]}
                (d/q '[:find ?e ?n ?a

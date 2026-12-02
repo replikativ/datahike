@@ -18,6 +18,7 @@
             [datahike.impl.entity :as de]
             [datahike.versioning :as dv]
             [datahike.bitemporal.predicate :as bp.pred]
+            #?(:clj [clojure.core.async :as async])
             [replikativ.logging :as log]
             #?(:cljs [clojure.core.async :as async :refer [<! >! chan put! close!]]))
   #?(:cljs (:require-macros [superv.async :refer [go-try- <?-]]
@@ -38,6 +39,7 @@
               :else               (log/raise "Bad argument to transact, expected map, vector or sequence."
                                              {:error         :transact/syntax
                                               :argument-type (type arg-map)}))]
+    (dbt/validate-tx-options! (:tx-options arg))
     (dw/transact! connection arg)))
 
 (defn transact [connection arg-map]
@@ -45,6 +47,44 @@
      @(transact! connection arg-map)
      :cljs (throw (ex-info "Synchronous transact not supported in ClojureScript, use transact! instead."
                            {:error :transact/sync-not-supported}))))
+
+#?(:clj
+   (defn- dispatch-avet! [connection op args]
+     (let [database @(:wrapped-atom connection)
+           writer (:writer database)
+           _ (when-not (and (instance? datahike.writer.LocalWriter writer)
+                            (= :self (get-in database [:config :writer :backend] :self)))
+               (throw (ex-info "Background AVET operations require a local JVM writer."
+                               {:type :avet-build-unsupported-writer})))
+           result (dt/throwable-promise)
+           channel (dw/dispatch! writer {:op op :args args})]
+       (async/take!
+        channel
+        (fn [report]
+          (deliver result (or report (ex-info "AVET writer closed without a report."
+                                              {:type :avet-writer-closed})))
+          (when (map? report)
+            (doseq [[listener-id callback] (some-> (:listeners (meta connection)) deref)]
+              (try (callback report)
+                   (catch Throwable e
+                     (log/warn :datahike/avet-listener-failed
+                               {:listener listener-id :message (ex-message e)})))))))
+       result)))
+
+(defn begin-avet-build! [connection patch]
+  #?(:clj (dispatch-avet! connection 'begin-avet-build! [patch])
+     :cljs (throw (ex-info "Background AVET builds require a local JVM writer."
+                           {:type :avet-build-unsupported-platform}))))
+
+(defn cancel-avet-build! [connection generation]
+  #?(:clj (dispatch-avet! connection 'cancel-avet-build! [generation])
+     :cljs (throw (ex-info "Background AVET builds require a local JVM writer."
+                           {:type :avet-build-unsupported-platform}))))
+
+(defn avet-build-status [database]
+  (if-let [build (:avet-build database)]
+    (select-keys build [:id :status :patch])
+    (:avet-build-result database)))
 
 ;; necessary to support initial-tx shorthand, which really should have been avoided
 (defn create-database [& args]
@@ -123,18 +163,25 @@
 
 (defn with
   ([db arg-map]
-   (let [tx-data (if (:tx-data arg-map) (:tx-data arg-map) arg-map)
-         tx-meta (if (:tx-meta arg-map) (:tx-meta arg-map) nil)]
-     (with db tx-data tx-meta)))
+   (if (and (map? arg-map) (contains? arg-map :tx-data))
+     (with db (:tx-data arg-map) (:tx-meta arg-map) (:tx-options arg-map))
+     (with db arg-map nil nil)))
   ([db tx-data tx-meta]
+   (with db tx-data tx-meta nil))
+  ([db tx-data tx-meta tx-options]
    (if (dcore/is-filtered db)
      (log/raise "Filtered DB cannot be modified" {:error :transaction/filtered})
-     (dbt/transact-tx-data (db/map->TxReport
-                            {:db-before db
-                             :db-after  db
-                             :tx-data   []
-                             :tempids   {}
-                             :tx-meta   tx-meta}) tx-data))))
+     ;; Operation provenance is carried only as far as writer-side transaction
+     ;; predicates. Pure `with` has no writer boundary to perform that cleanup,
+     ;; so keep its public report Datomic-shaped here.
+     (-> (dbt/transact-tx-data (db/map->TxReport
+                                {:db-before db
+                                 :db-after  db
+                                 :tx-data   []
+                                 :tempids   {}
+                                 :tx-meta   tx-meta}) tx-data tx-options)
+         (dissoc :datahike/tx-ops)
+         (update :db-after db/new-snapshot)))))
 
 (defn db-with [db tx-data]
   (:db-after (with db tx-data)))
@@ -144,7 +191,7 @@
 
 (defn since [db time-point]
   (if (dbi/-temporal-index? db)
-    (SinceDB. db time-point)
+    (SinceDB. db time-point (volatile! nil))
     (log/raise "since is only allowed on temporal indexed databases." {:config (dbi/-config db)})))
 
 (defn as-of
@@ -173,10 +220,10 @@
   (if (dbi/-temporal-index? db)
     (if (int? time-point)
       (if (<= const/tx0 time-point)
-        (AsOfDB. db time-point)
+        (AsOfDB. db time-point (volatile! nil))
         (log/raise (str "Invalid transaction ID. Must be bigger than " const/tx0 ".")
                    {:time-point time-point}))
-      (AsOfDB. db time-point))
+      (AsOfDB. db time-point (volatile! nil)))
     (log/raise "as-of is only allowed on temporal indexed databases." {:config (dbi/-config db)})))
 
 (defn history [db]
@@ -187,7 +234,7 @@
     ;; legacy lookup path on cljs (the fused temporal path needs the origin's
     ;; :eavt to be a real PersistentSortedSet, which a nested wrapper isn't).
     (instance? HistoricalDB db) db
-    (dbi/-temporal-index? db) (HistoricalDB. db)
+    (dbi/-temporal-index? db) (HistoricalDB. db (volatile! nil))
     :else (log/raise "history is only allowed on temporal indexed databases." {:config (dbi/-config db)})))
 
 ;; `vt-meta-attrs`, `tx-covers-at?`, `find-eav-winner`, `mk-vt-pred`,
@@ -242,9 +289,15 @@
    through a vt-aware secondary index."
   [db time-point]
   (if (nil? time-point)
-    (vary-meta db dissoc :datahike/valid-at)
-    (-> (dcore/filter db (bp.pred/mk-vt-pred time-point))
-        (vary-meta assoc :datahike/valid-at time-point))))
+    (cond-> (vary-meta db dissoc :datahike/valid-at)
+      (dcore/is-filtered db)
+      (vary-meta assoc :datahike/secondary-filter-provenance :opaque))
+    (let [composed? (dcore/is-filtered db)]
+      (-> (dcore/filter db (bp.pred/mk-vt-pred time-point))
+          (vary-meta assoc
+                     :datahike/valid-at time-point
+                     :datahike/secondary-filter-provenance
+                     (if composed? :composed :valid-only))))))
 
 (defn valid-between
   "Filter `db` to datoms whose asserting tx's vt-window *overlaps*
@@ -259,9 +312,15 @@
    filter start from the unwrapped db."
   [db from to]
   (if (or (nil? from) (nil? to))
-    (vary-meta db dissoc :datahike/valid-between)
-    (-> (dcore/filter db (bp.pred/mk-vt-overlap-pred from to))
-        (vary-meta assoc :datahike/valid-between [from to]))))
+    (cond-> (vary-meta db dissoc :datahike/valid-between)
+      (dcore/is-filtered db)
+      (vary-meta assoc :datahike/secondary-filter-provenance :opaque))
+    (let [composed? (dcore/is-filtered db)]
+      (-> (dcore/filter db (bp.pred/mk-vt-overlap-pred from to))
+          (vary-meta assoc
+                     :datahike/valid-between [from to]
+                     :datahike/secondary-filter-provenance
+                     (if composed? :composed :valid-only))))))
 
 (defn valid-during
   "Filter `db` to datoms whose asserting tx's vt-window is *fully
@@ -273,9 +332,15 @@
    Carries `:datahike/valid-during [from to]` on the returned db."
   [db from to]
   (if (or (nil? from) (nil? to))
-    (vary-meta db dissoc :datahike/valid-during)
-    (-> (dcore/filter db (bp.pred/mk-vt-during-pred from to))
-        (vary-meta assoc :datahike/valid-during [from to]))))
+    (cond-> (vary-meta db dissoc :datahike/valid-during)
+      (dcore/is-filtered db)
+      (vary-meta assoc :datahike/secondary-filter-provenance :opaque))
+    (let [composed? (dcore/is-filtered db)]
+      (-> (dcore/filter db (bp.pred/mk-vt-during-pred from to))
+          (vary-meta assoc
+                     :datahike/valid-during [from to]
+                     :datahike/secondary-filter-provenance
+                     (if composed? :composed :valid-only))))))
 
 (defn valid-all
   "Clear any active valid-time marker so the db sees its full
@@ -284,10 +349,12 @@
    vt-aware secondary indices stop routing, but does not unwrap a
    FilteredDB if one is already in place. Idempotent."
   [db]
-  (vary-meta db dissoc
-             :datahike/valid-at
-             :datahike/valid-between
-             :datahike/valid-during))
+  (cond-> (vary-meta db dissoc
+                     :datahike/valid-at
+                     :datahike/valid-between
+                     :datahike/valid-during)
+    (dcore/is-filtered db)
+    (vary-meta assoc :datahike/secondary-filter-provenance :opaque)))
 
 (defn index-range [db {:keys [attrid start end]}]
   (dbi/index-range db attrid start end))

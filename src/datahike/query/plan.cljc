@@ -11,6 +11,7 @@
    - :not, :not-join — subtraction via sub-plans (when not foldable into anti-merge)
    - :passthrough — delegates to legacy engine"
   (:require
+   #?(:clj [datahike.query.resolve :as qr])
    [clojure.set]
    [clojure.walk]
    [datahike.constants :refer [e0 tx0 emax txmax]]
@@ -58,22 +59,28 @@
   [pushdown-preds]
   (reduce
    (fn [bounds {:keys [op const-val] :as pred}]
-     (case op
-       >  (-> (update-bound bounds :from-v max const-val)
-              (update :strict-preds (fnil conj []) pred))
-       >= (update-bound bounds :from-v max const-val)
-       <  (-> (update-bound bounds :to-v min const-val)
-              (update :strict-preds (fnil conj []) pred))
-       <= (update-bound bounds :to-v min const-val)
-       =  (-> bounds
-              (assoc :from-v const-val)
-              (assoc :to-v const-val))
-       == (-> bounds
-              (assoc :from-v const-val)
-              (assoc :to-v const-val))
-       not= (update bounds :strict-preds (fnil conj []) pred)
-       (throw (ex-info "Unhandled op in pushdown-to-bounds — every op in analyze/range-ops must have a case arm here"
-                       {:op op :pred pred}))))
+     (if (nil? const-val)
+       ;; A value-free prepared scalar can be nil on an individual call. Nil
+       ;; cannot delimit a datom slice (`nil` means "unbounded" there), so keep
+       ;; the predicate as a post-scan check. Stored datom values are non-nil:
+       ;; all comparisons/equality fail, while not= succeeds.
+       (update bounds :strict-preds (fnil conj []) pred)
+       (case op
+         >  (-> (update-bound bounds :from-v max const-val)
+                (update :strict-preds (fnil conj []) pred))
+         >= (update-bound bounds :from-v max const-val)
+         <  (-> (update-bound bounds :to-v min const-val)
+                (update :strict-preds (fnil conj []) pred))
+         <= (update-bound bounds :to-v min const-val)
+         =  (-> bounds
+                (assoc :from-v const-val)
+                (assoc :to-v const-val))
+         == (-> bounds
+                (assoc :from-v const-val)
+                (assoc :to-v const-val))
+         not= (update bounds :strict-preds (fnil conj []) pred)
+         (throw (ex-info "Unhandled op in pushdown-to-bounds — every op in analyze/range-ops must have a case arm here"
+                         {:op op :pred pred})))))
    {:from-v nil :to-v nil}
    pushdown-preds))
 
@@ -112,7 +119,7 @@
         ;; merge-est / total-entities, which assumes merge-est is the full
         ;; attribute count, not a bound-aware filtered count).
         base-est (or (estimate/estimate-pattern db pattern-info schema-info)
-                     (di/-count (:eavt db)))
+                     (di/estimated-count (:index (dbi/-config db)) (:eavt db)))
         ;; Build a partial scan-op for sampling context
         scan-ctx {:clause (:clause pattern-info) :index index}
         est (if (seq effective-preds)
@@ -138,7 +145,8 @@
                       (let [vc (get bound-var-cards v)] (number? vc)))
         bound-aware (when (seq bound-var-cards)
                       (estimate/estimate-pattern-with-bindings
-                       db pattern-info schema-info bound-var-cards))
+                       db pattern-info schema-info bound-var-cards est))
+        output-est (long (or bound-aware est))
         scan-est (cond
                    (empty? bound-var-cards) est
                    ;; Non-indexed attr with v as the only bound free var:
@@ -162,7 +170,16 @@
               :schema-info schema-info
               :pushdown-preds effective-preds
               :estimated-card est
+              ;; Logical rows emitted after bound-value/probe filtering. This
+              ;; is deliberately distinct from :scan-card: an unindexed
+              ;; `attr = ?bound` scan may inspect the whole AEVT slice while
+              ;; emitting only a small fraction of it.
+              :output-card output-est
               :scan-card scan-est
+              ;; Keep downstream var-card propagation conservative. The
+              ;; filtered :output-card is used for this entity group's local
+              ;; scan/merge choice only; exporting it here changes unrelated
+              ;; inter-group/rule ordering contracts.
               :output-var-cards (pattern-output-var-cards pattern-info est)
               :join-method join-method
               :vars (:vars pattern-info)
@@ -212,13 +229,14 @@
       :estimated-card nil})))
 
 (defn- resolve-external-engine-meta
-  "If fn-sym is a namespaced symbol that resolves to a var with
+  "If fn-sym is a namespaced symbol the query function resolver admits and
+   that resolves to a var with
    :datahike/external-engine metadata, return that metadata. Else nil."
   [fn-sym]
   #?(:cljs nil
      :clj (when (and (symbol? fn-sym) (namespace fn-sym))
             (try
-              (when-some [v (resolve fn-sym)]
+              (when-some [v (when (qr/*symbol-resolver* fn-sym) (resolve fn-sym))]
                 (:datahike/external-engine (meta v)))
               (catch Exception e
                 (log/debug :datahike/external-engine-meta-failed {:fn-sym fn-sym :error (.getMessage e)})
@@ -264,7 +282,7 @@
      :clj (when (and (symbol? fn-sym) (namespace fn-sym)
                      (contains? #{:collection :relation} (binding-shape binding)))
             (try
-              (when-some [v (resolve fn-sym)]
+              (when-some [v (when (qr/*symbol-resolver* fn-sym) (resolve fn-sym))]
                 (when-some [c (:datahike/output-cardinality (meta v))]
                   (let [n (cond
                             (number? c) c
@@ -284,6 +302,8 @@
    instead of a singleton."
   100)
 
+(declare args-free-vars)
+
 (defn source-cards
   "Unified produce-side cardinality seed for the planner's {var → card} map.
 
@@ -295,8 +315,10 @@
    Dispatch on :kind:
      {:kind :pattern :classified ci :db db}
         → attribute-stats estimate for an LScan's free output vars
-     {:kind :bind    :classified ci :db db :provenance prov}
-        → :datahike/output-cardinality estimate for an LBind's free vars
+     {:kind :bind    :classified ci :db db :provenance prov
+                     :bound-var-cards cards}
+        → scalar/tuple binds preserve their input-relation cardinality;
+          collection/relation binds use :datahike/output-cardinality metadata
           (ci carries :fn-sym / :args / :binding)
      {:kind :input   :shape <kw> :vars <syms>}
         → shape-based seed for :in vars: collection/relation bindings bind many
@@ -309,20 +331,50 @@
   [{:keys [kind] :as source}]
   (case kind
     :pattern
-    (let [{:keys [classified db]} source
+    (let [{:keys [classified db bound-var-cards]} source
           si (analyze/pattern-schema-info db classified)
-          est (or (estimate/estimate-pattern db classified si)
-                  (di/-count (:eavt db)))
+          base (or (estimate/estimate-pattern db classified si)
+                   (di/estimated-count (:index (dbi/-config db)) (:eavt db)))
+          ;; BOUND-AWARE when the caller knows what is bound entering this
+          ;; clause. A scan cannot OUTPUT more rows than it matches, so
+          ;; advertising the unconstrained attribute extent over-states every
+          ;; var it binds — and a downstream consumer inherits that.
+          ;;
+          ;; This is where a selective probe used to evaporate. `[?c :concept/id
+          ;; ?from-id]` with `?from-id` bound to a one-element `:in` collection
+          ;; matched one row and costed itself at one, then advertised `?c` at
+          ;; the full 2000-concept extent — so `[?r :relation/concept-1 ?c]` was
+          ;; priced against 2000 and came out at the whole 8000-row relation.
+          ;; See `lower/node->output-cards` for the other half. (#973)
+          est (if (seq bound-var-cards)
+                (or (estimate/estimate-pattern-with-bindings
+                     db classified si bound-var-cards base)
+                    base)
+                base)
           free-output-vars (filter analyze/free-var? (:vars classified))]
       (when (seq free-output-vars)
         (zipmap free-output-vars (repeat (long est)))))
 
     :bind
-    (let [{:keys [classified db provenance]} source
-          card (resolve-fn-output-cardinality
-                (:fn-sym classified) (:args classified) (:binding classified) db provenance)]
+    (let [{:keys [classified db provenance bound-var-cards]} source
+          binding (:binding classified)
+          shape (binding-shape binding)
+          ;; A scalar or tuple function bind emits at most one output tuple for
+          ;; each input tuple. Preserve the upstream relation cardinality so a
+          ;; downstream indexed pattern can cost the produced var as a probe
+          ;; rather than as an unconstrained attribute scan. Collection and
+          ;; relation binds remain data-dependent and use their explicit
+          ;; :datahike/output-cardinality contract below.
+          scalar-card (when (contains? #{:scalar :tuple} shape)
+                        (let [input-vars (args-free-vars (:args classified))
+                              cards (map bound-var-cards input-vars)]
+                          (when (every? number? cards)
+                            (reduce * 1 (map #(max 1 (long %)) cards)))))
+          card (or scalar-card
+                   (resolve-fn-output-cardinality
+                    (:fn-sym classified) (:args classified) binding db provenance))]
       (when card
-        (let [bvars (filter analyze/free-var? (analyze/extract-vars (:binding classified)))]
+        (let [bvars (filter analyze/free-var? (analyze/extract-vars binding))]
           (when (seq bvars)
             (zipmap bvars (repeat (long card)))))))
 
@@ -347,7 +399,7 @@
   #?(:cljs nil
      :clj (when (and (symbol? fn-sym) (namespace fn-sym))
             (try
-              (when-some [v (resolve fn-sym)]
+              (when-some [v (when (qr/*symbol-resolver* fn-sym) (resolve fn-sym))]
                 (when-some [c (:datahike/cost (meta v))]
                   (cond
                     (number? c) (fn [input-rows] (* c input-rows))
@@ -415,6 +467,7 @@
      :idx-ident idx-ident
      :engine-meta engine-meta
      :accepts-entity-filter? (:accepts-entity-filter? engine-meta false)
+     :requires-entity-filter? (:requires-entity-filter? engine-meta false)
      ;; The engine declares its binding requirements via the :input-vars
      ;; key in its var metadata. Recognised values:
      ;;   :all-bound  → every input arg must be bound (the safe default;
@@ -427,7 +480,14 @@
      ;;                 default — engines that need looser semantics must
      ;;                 declare them explicitly).
      :input-vars-spec (:input-vars engine-meta)
-     :estimated-card (or (:estimated-card cost) 100)}))
+     :estimated-card (or (:estimated-card cost) 100)
+     ;; Keep output cardinality and execution work as independent axes.  The
+     ;; former sizes joins; the latter orders runnable access paths.  Adapters
+     ;; have returned :cost-per-result for years, but dropping it here made a
+     ;; cheap selective index and an expensive one with the same cardinality
+     ;; indistinguishable to the planner.
+     :startup-cost (or (:startup-cost cost) 0)
+     :cost-per-result (:cost-per-result cost)}))
 
 (defn- function-binding-vars
   "Extract free vars from a function-clause :binding spec.
@@ -528,21 +588,28 @@
   [op]
   (long (or (:scan-card op) (:estimated-card op) 0)))
 
+(defn- output-card-of
+  "Rows a pattern is expected to emit after its bound probes/filters."
+  [op]
+  (long (or (:output-card op) (:estimated-card op) 0)))
+
 (defn dp-order-fuse-ops
   "For N pattern ops on same entity var, find optimal (scan, merge-order).
    Uses short-circuit AND ordering: sort merges by ascending
    merge-cost / (1 - pass-rate). Try each pattern as scan, pick minimum total cost.
 
-   Scan selection uses bound-aware :scan-card so a pattern whose value is
-   constrained by upstream context (smaller effective scan size) is preferred
-   over a pattern with all-free positions on the same attribute. Pass-rate
-   computation still uses :estimated-card (the base attribute count) to
-   preserve the existing per-entity match-probability semantics."
+   Scan selection separates physical :scan-card (datoms inspected) from
+   :output-card (rows surviving a bound probe/filter). This matters for an
+   unindexed `attr = ?bound`: the scan still reads the full AEVT attribute
+   slice, but choosing it as the driver can avoid merge lookups for all rows
+   that do not match."
   [db pattern-ops total-entities]
   (let [n (count pattern-ops)
-        ;; Pass-rate estimates use base (unconstrained) cardinality.
+        ;; Merge pass rates use logical output cardinality. For unconstrained
+        ;; patterns this is the base extent; for a bound value it is the
+        ;; estimated matching subset.
         estimates (mapv (fn [op]
-                          (max 1 (or (:estimated-card op) total-entities)))
+                          (max 1 (output-card-of op)))
                         pattern-ops)]
     (if (<= n 2)
       (let [;; Patterns with variable attribute can only be scan, not merge
@@ -574,10 +641,8 @@
                              (or (not has-non-optional?)
                                  (not (:optional? (nth pattern-ops si)))))]
               (let [scan-op (nth pattern-ops si)
-                    ;; Use bound-aware :scan-card for the scan-side cost; merges
-                    ;; still use the unconstrained :estimated-card via `estimates`
-                    ;; for pass-rate computation.
-                    scan-card (double (scan-cost-of scan-op))
+                    scan-work (double (scan-cost-of scan-op))
+                    scan-output (double (max 1 (output-card-of scan-op)))
                     merges (into [] (keep-indexed
                                      (fn [i op]
                                        (when (not= i si)
@@ -587,10 +652,10 @@
                                            {:op op :pass-rate pass-rate :sort-key sort-key}))))
                                  pattern-ops)
                     sorted-merges (sort-by :sort-key merges)
-                    total-cost (reduce (fn [[cost cum-pass] m]
-                                         [(+ cost (* scan-card cum-pass))
-                                          (* cum-pass (:pass-rate m))])
-                                       [scan-card 1.0]
+                    total-cost (reduce (fn [[cost rows] m]
+                                         [(+ cost rows)
+                                          (* rows (:pass-rate m))])
+                                       [scan-work scan-output]
                                        sorted-merges)]
                 {:scan scan-op
                  :merges (mapv :op sorted-merges)
@@ -598,9 +663,15 @@
         (if (seq candidates)
           (apply min-key :cost candidates)
           ;; Fallback: if no valid scan/merge partitioning exists (multiple variable-attr ops),
-          ;; pick lowest BOUND-AWARE cardinality as scan
-          (let [sorted (sort-by scan-cost-of pattern-ops)]
-            {:scan (first sorted) :merges (vec (rest sorted))}))))))
+          ;; pick lowest BOUND-AWARE cardinality as scan — but never an OPTIONAL op while a
+          ;; non-optional one is available. The candidate loop above already refuses to let a
+          ;; `get-else` drive a scan (a driving scan walks its attribute's index, so an entity
+          ;; lacking the attribute is never visited and its default is lost); this fallback
+          ;; skipped that rule and could hand the group's scan slot to the `get-else`.
+          (let [drivable (or (seq (remove :optional? pattern-ops)) pattern-ops)
+                scan (first (sort-by scan-cost-of drivable))
+                sorted (sort-by scan-cost-of (remove #(identical? % scan) pattern-ops))]
+            {:scan scan :merges (vec sorted)}))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Pipeline construction
@@ -625,11 +696,19 @@
                                       (= index :aevt)
                                       (and (= index :avet)
                                            (let [sv (get clause 2)]
-                                             (and (some? sv) (not (analyze/free-var? sv)))))))
+                                             (and (some? sv) (not (symbol? sv)))))))
                         :cljs false)
+        ;; The DRIVING scan must be card-one for the sorted merge: it advances
+        ;; per entity, so a card-many driver ([?e :tag ?t] promoted to driver
+        ;; by clause order) emitted only the FIRST value per entity — found by
+        ;; the generative differential test under clause-order permutation.
+        ;; A card-many driver routes to per-cursor merge, whose outer loop
+        ;; runs once per scan DATOM.
+        scan-card-one? (get-in scan-op [:schema-info :card-one?] true)
         use-sorted-scan? #?(:clj (and use-cursors?
                                       (pos? n-merges)
                                       scan-attr-ground?
+                                      scan-card-one?
                                       (not has-card-many?)
                                       (not has-anti?)
                                       (not has-optional?))
@@ -637,8 +716,15 @@
         attr-refs? (:attribute-refs? (dbi/-config db))
         fused-path (cond
                      (zero? n-merges) :scan-only
-                     has-optional?    :per-cursor-merge
+                     ;; card-many takes precedence: per-cursor-merge does a
+                     ;; single lookupGE per merge (card-ONE semantics), so a
+                     ;; group mixing a card-many merge with an optional
+                     ;; (get-else) merge silently truncated the card-many
+                     ;; attribute to its first value. card-many-merge handles
+                     ;; mixed card-one/card-many per merge and now also emits
+                     ;; optional defaults on card-one misses.
                      has-card-many?   :card-many-merge
+                     has-optional?    :per-cursor-merge
                      use-sorted-scan? :sorted-merge
                      :else            :per-cursor-merge)
         steps (cond-> [(ir/->PIndexScan index clause scan-attr-ground?)
@@ -654,22 +740,37 @@
     (ir/->PPipeline (vec steps) fused-path use-cursors? (boolean attr-refs?))))
 
 (defn args-free-vars
-  "Walk an :args list recursively, collecting every free variable that
-   appears anywhere inside. Mirrors `analyze/extract-vars`, which is
-   already the recursive contract for `:vars` on every clause type.
+  "Walk an :args list, collecting every free variable that is an INPUT of
+   the function op — i.e. that the runtime will resolve against the outer
+   scope. That contract is set by the executors (-call-fn / bind-by-fn /
+   post-apply-fns): they substitute top-level ?var symbols only; every
+   collection arg is passed verbatim as a constant.
 
-   Why recurse: SQL translators (and any other producer of nested
-   boolean / arithmetic expressions) emit clauses like
-       [(and (= ?x ?p) (some? ?y)) ?out]
-   The :args here are seq forms, not symbols. A flat top-level
-   `(filter free-var?)` returns #{}, so the planner thinks the op has
-   no inputs and orders it before its producers — leaving the legacy
-   bind-by-fn path to fail with nil ctx until the next iteration.
-   The legacy engine is fine with nested expressions because it walks
-   them at runtime via `interpret-form`; the planner just has to
-   recognise the same shape during ordering."
+   Two consequences for the walk:
+
+   - Recurse into SEQ (list) forms. SQL translators (and any other
+     producer of nested boolean / arithmetic expressions) emit clauses
+     like [(and (= ?x ?p) (some? ?y)) ?out] whose :args are seq forms.
+     A flat top-level `(filter free-var?)` returns #{}, so the planner
+     would think the op has no inputs and order it before its producers
+     (#814).
+
+   - Do NOT recurse into non-seq collections (vectors, maps, sets):
+     they are data literals. The canonical case is a nested subquery,
+     [(datahike.api/q [:find ?p :in $x :where …] $a) ?v] — the ?vars
+     inside the query literal are lexically scoped to the subquery, not
+     references to the outer scope. Extracting them (as the previous
+     `analyze/extract-vars` walk did) marked the op as requiring vars
+     that no producer can ever bind, so ordering emitted the whole
+     function chain in arbitrary order and execution silently dropped
+     it — the nested-q/count bug."
   [args]
-  (into #{} (mapcat analyze/extract-vars) args))
+  (letfn [(walk [form]
+            (cond
+              (analyze/free-var? form) #{form}
+              (seq? form) (into #{} (mapcat walk) form)
+              :else #{}))]
+    (into #{} (mapcat walk) args)))
 
 (defn- external-engine-spec-vars
   "Collect implicit input vars from a stratum-style external-engine
@@ -746,6 +847,14 @@
    Allows groups (entity-group, pattern-scan) plus predicates, functions, and
    simple NOT-JOINs for single-group plans only.
    Functions that reference source symbols ($) are excluded.
+   A STANDALONE optional scan (a `get-else` whose entity var carries no other
+   pattern to fuse with) is excluded: the fused executor implements left-outer
+   only for optional MERGES inside an entity group, where execute-group-direct
+   emits the default on a lookup miss. A standalone optional scan is instead
+   joined to its producer group by probing the consumer's scan field — an INNER
+   join, which silently drops exactly the rows the default is FOR (#920). The
+   Relation engine routes these through bind-by-fn(get-else) (#884), so leave
+   such plans to it.
    This is a necessary but not sufficient condition — runtime still checks find-var coverage."
   [ops]
   (let [groups (filterv #(#{:entity-group :pattern-scan} (:op %)) ops)
@@ -753,6 +862,14 @@
     (and (seq ops)
          (every? #(#{:entity-group :pattern-scan :predicate :function :not-join} (:op %)) ops)
          (not-any? :source ops)
+         (not-any? #(or (and (= :pattern-scan (:op %)) (:optional? %))
+                        ;; …and an entity group whose DRIVING scan is optional. Normally
+                        ;; unreachable (dp-order-fuse-ops refuses to let a `get-else` drive),
+                        ;; but a group with two variable-attribute patterns admits no valid
+                        ;; scan/merge partitioning at all and falls back to cost order. Belt
+                        ;; and braces: this is the invariant, so assert it where it is used.
+                        (:optional? (:scan-op %)))
+                   ops)
          ;; Post-ops only supported for single-group plans
          (or (not has-post-ops?)
              (= 1 (count groups)))
@@ -799,9 +916,13 @@
                         (into (vec normal)
                               (mapv #(dissoc % ::anti-pass-rate) sorted-anti)))))
         ;; Estimate output cardinality
+        ;; Keep the entity group's exported cardinality contract conservative.
+        ;; :output-card only guides the LOCAL scan/merge choice above; using it
+        ;; here perturbs unrelated inter-group/rule ordering.
         scan-card (max 1 (or (:estimated-card scan) total-entities))
         group-card (reduce (fn [card merge-op]
-                             (let [merge-est (max 1 (or (:estimated-card merge-op) total-entities))
+                             (let [merge-est (max 1 (or (:estimated-card merge-op)
+                                                        total-entities))
                                    pass-rate (estimate/estimate-conditional-pass-rate merge-est total-entities)]
                                (cond
                                  ;; Optional merges don't filter — all entities pass
@@ -819,9 +940,24 @@
         ;; cardinalities — for now the group-level bound suffices for downstream
         ;; planning decisions (it differentiates a 4k-tuple group from a 150k one).
         group-card-final (max 1 group-card)
+        ;; The same reduction, started from the driving scan's BOUND-AWARE card.
+        ;;
+        ;; `:estimated-card` above is deliberately the unconstrained count — the
+        ;; pass-rate math needs `merge-est / total-entities` to be a ratio of full
+        ;; attribute extents, and feeding it a filtered count would double-count
+        ;; the selectivity. But that left the GROUP with no bound-aware cost at
+        ;; all, so `group-effective-card` (which prefers `:scan-card` for exactly
+        ;; this purpose) fell back to the unbound number for every group and
+        ;; ordered a probe-driven group as though nothing were bound.
+        ;;
+        ;; Only the STARTING card changes; the per-merge pass rates are untouched.
+        ;; The bound-aware bound when there is one: a group cannot OUTPUT more
+        ;; rows than it produces under the bindings entering it, and a consumer
+        ;; downstream inherits whatever this says.
+        output-card-bound (long group-card-final)
         output-var-cards (into {}
                                (comp (filter analyze/free-var?)
-                                     (map (fn [v] [v group-card-final])))
+                                     (map (fn [v] [v output-card-bound])))
                                output-vars)
         ;; Merge-ops' pushdown preds can't be applied (merge uses EAVT lookupGE,
         ;; not AVET scan). Collect them so they can be restored as standalone preds.
@@ -857,9 +993,22 @@
         ;; together, since each _ is an independent anonymous variable.
         ;; Ground constants (numbers, keywords, strings) CAN share a group.
         blank-counter (atom 0)
+        var-attr-groups (volatile! #{})
         groups (group-by (fn [op]
                            (let [e-var (first (:clause op))]
                              (cond
+                               ;; A merge seeks by attribute, so a pattern with
+                               ;; a VARIABLE attribute can only drive the scan.
+                               ;; The second such pattern on an entity gets a
+                               ;; group of its own (see logical/entity-group-key).
+                               (let [a (second (:clause op))]
+                                 (and (symbol? a)
+                                      (let [k [e-var (:source op)]
+                                            taken? (contains? @var-attr-groups k)]
+                                        (vswap! var-attr-groups conj k)
+                                        taken?)))
+                               [(symbol (str "_anon_" (swap! blank-counter inc))) (:source op)]
+
                                (analyze/free-var? e-var)
                                [e-var (:source op)]
                                ;; Blank _ symbol — each gets unique group
@@ -886,6 +1035,8 @@
                       ;; can't share the same EAVT index.
                       (nil? (:source (first sub-ops)))
                       (nil? (:source not-op))
+                      ;; an anti-merge seeks by attribute: it needs a ground one
+                      (can-be-merge? (first sub-ops))
                       (let [e-var (first (:clause (first sub-ops)))]
                         (and (analyze/free-var? e-var)
                              (contains? groups [e-var nil]))))
@@ -1177,10 +1328,33 @@
                                :cljs (loop [v x c 0]
                                        (if (zero? v) c
                                            (recur (bit-and v (dec v)) (inc c))))))
+                 ;; Largest component wins, and on a TIE the CHEAPEST one — not
+                 ;; whichever happened to come first in `groups`.
+                 ;;
+                 ;; The tie is the common case, not an edge case: two groups
+                 ;; joined only THROUGH a non-group op (an `or`, a rule call, a
+                 ;; function) share no variable, so each is its own singleton
+                 ;; component. Keeping the first meant a 2000-row group could be
+                 ;; chosen as the seed over a 100-row probe scan purely by array
+                 ;; order, and everything after it multiplied against 2000 —
+                 ;; while `sorted-remaining` two lines below already sorts the
+                 ;; REST by cardinality. This makes the seed agree with the tail.
+                 ;;
+                 ;; Ordering the probe first is also what lets the interleaver
+                 ;; place the `or`/rule after it, so the rule runs with its input
+                 ;; var bound and can seek instead of materialising. (#973)
                  best-mask (reduce (fn [best mask]
-                                     (if (aget dp (int mask))
-                                       (if (> (long (popcount mask)) (long (popcount best)))
-                                         mask best)
+                                     (if-let [entry (aget dp (int mask))]
+                                       (let [bp (long (popcount best))
+                                             mp (long (popcount mask))]
+                                         (cond
+                                           (zero? (long best)) mask
+                                           (> mp bp) mask
+                                           (and (= mp bp)
+                                                (< (long (:cost entry))
+                                                   (long (:cost (aget dp (int best))))))
+                                           mask
+                                           :else best))
                                        best))
                                    0
                                    (range 1 (unchecked-inc full)))
@@ -1256,10 +1430,12 @@
     ;; unknown → no produced vars.
     #{}))
 
-(defn- branch-produced-vars
+(defn branch-produced-vars
   "Vars that an OR-JOIN branch's sub-plan produces internally — the
    union of `op-produced-vars` over the branch's :ops. Used to compute
-   the OR(-JOIN)'s required-from-outer set."
+   the OR(-JOIN)'s required-from-outer set, and by `plan-rule-op` to find
+   a rule branch's pass-through head vars (the ones its body never binds,
+   so their value can only come from the caller)."
   [sub-plan]
   (reduce (fn [acc op] (clojure.set/union acc (op-produced-vars op)))
           #{}
@@ -1362,8 +1538,12 @@
 
       :else [#{} :none])
 
+    ;; Inputs come from args-free-vars for BOTH predicate and function ops:
+    ;; (:vars op) is the fully-recursive clause walk, which surfaces vars
+    ;; mentioned inside data literals (nested subquery vectors) as phantom
+    ;; inputs that no producer can ever bind — see args-free-vars.
     :predicate
-    [(set (:vars op)) :all]
+    [(args-free-vars (:args op)) :all]
 
     :function
     [(args-free-vars (:args op)) :all]
@@ -1379,6 +1559,20 @@
           ;; engine before its producers and runs it on an empty ctx.
           spec-args (external-engine-spec-vars (:args op))
           input-args (into direct-args spec-args)
+          ;; A filtering external engine may deliberately consume the entity
+          ;; relation that it also constrains.  This is different from an
+          ;; ordinary producer: filtered ANN, for example, must not run until
+          ;; the primary predicates have produced a candidate entity set.
+          ;; The first declared binding column is the portable way an adapter
+          ;; identifies that entity output.
+          entity-filter-var
+          (when (:requires-entity-filter? op)
+            (let [binding-vars (into []
+                                     (filter analyze/free-var?)
+                                     (analyze/extract-vars (:binding op)))]
+              (first binding-vars)))
+          input-args (cond-> input-args
+                       entity-filter-var (conj entity-filter-var))
           spec (:input-vars-spec op)]
       (case spec
         :any-bound [input-args :any]
@@ -1465,6 +1659,14 @@
          :function                     (if-let [f (:exec-cost-fn op)]
                                          (max 1 (long (f (function-input-rows op var-cards))))
                                          1)
+         :external-engine              (if-let [per-result (:cost-per-result op)]
+                                         (max 1
+                                              (long
+                                               (#?(:clj Math/ceil :cljs js/Math.ceil)
+                                                (+ (double (:startup-cost op 0))
+                                                   (* (double per-result)
+                                                      (double (:estimated-card op 100)))))))
+                                         (or (:estimated-card op) 100))
          (or (:estimated-card op) 100))))))
 
 (defn- group-var-attr-clauses
@@ -1509,6 +1711,36 @@
                 (assoc op :requires-bound req)
                 (dissoc op :requires-bound))))
           ops)))
+
+(defn- op-available-vars
+  "Vars that become bound once `op` has run — its produced (output) vars.
+   Used by order-plan-ops to thread the bound-vars accumulator.
+
+   NOT (:vars op): that is the recursive var walk of the whole clause, which
+   for a :function op includes vars that are only MENTIONED, not bound — the
+   canonical case is a nested subquery literal, [(datahike.api/q [:find ?p
+   :in $x :where …] $) ?v], whose lexically-scoped ?p would otherwise be
+   marked bound in the outer scope. A later clause using its own ?p then
+   looked ready before its real producer ran, was emitted too early, and was
+   silently dropped at execute time (bind-by-fn returns nil on unbound
+   inputs and the planner has no retry pass) — yielding wrong results."
+  [op]
+  (op-produced-vars op))
+
+(defn- force-candidate
+  "The op to emit when none is runnable, from `[op cost]` pairs.
+
+   Cheapest first, as before, but among ops that are equally unrunnable a
+   RECURSIVE RULE goes first: its required vars are an ordering hint only
+   (see `op-required-vars`), so it is correct as a pure producer, while any
+   other op emitted with its inputs unbound raises at execute time. Without
+   the preference the choice fell to the iteration order of a hash set, so
+   `(reach ?e ?f) [(identity ?e) ?f]` with nothing bound answered in one run
+   and raised \"Cannot resolve any more clauses\" in another."
+  [scored]
+  (first (sort-by (fn [[op cost]]
+                    [cost (if (= :recursive-rule (:op op)) 0 1)])
+                  scored)))
 
 (defn order-plan-ops
   "Order plan operations using DP for entity-group ordering and greedy
@@ -1575,10 +1807,21 @@
            ordered
            (let [scored (map (fn [op] [op (op-cost op bound-vars var-cards)]) remaining)
                  executable (filter #(< (second %) max-cost) scored)
-                 best (first (sort-by second (if (seq executable) executable scored)))
-                 [chosen-op _] best]
+                 best (if (seq executable)
+                        (first (sort-by second executable))
+                        (force-candidate scored))
+                 [chosen-op chosen-cost] best]
+             ;; Emitting an op whose required vars aren't bound: for a top-level
+             ;; plan this means the query is unresolvable and execution will
+             ;; raise (bind-by-fn-strict); for a nested sub-plan the outer ctx
+             ;; may still provide the vars at runtime, so this is debug, not an
+             ;; error. See the #814/#815 history in execute/bind-by-fn-strict.
+             (when (>= (long chosen-cost) max-cost)
+               (log/debug "order-plan-ops: emitting op with unbound required vars"
+                          {:op (:op chosen-op) :clause (:clause chosen-op)
+                           :bound-vars bound-vars}))
              (recur (disj remaining chosen-op)
-                    (into bound-vars (:vars chosen-op))
+                    (into bound-vars (op-available-vars chosen-op))
                     (merge-with min var-cards (op-output-cards chosen-op))
                     (conj ordered chosen-op)))))
       ;; DP-order groups, then greedily interleave non-group ops
@@ -1628,21 +1871,28 @@
                  (case choice
                    :group     (recur (next group-q)
                                      remaining
-                                     (into bound-vars (:vars next-g))
+                                     (into bound-vars (op-available-vars next-g))
                                      (merge-with min var-cards (op-output-cards next-g))
                                      (conj result next-g))
                    :non-group (recur group-q
                                      (disj remaining best-ng)
-                                     (into bound-vars (:vars best-ng))
+                                     (into bound-vars (op-available-vars best-ng))
                                      (merge-with min var-cards (op-output-cards best-ng))
                                      (conj result best-ng))
                    ;; No more groups, remaining ops still unready — force the
                    ;; cheapest so we make progress (preserves prior behaviour).
                    :force     (let [scored (map (fn [op] [op (op-cost op bound-vars var-cards)]) remaining)
-                                    [chosen-op _] (first (sort-by second scored))]
+                                    [chosen-op chosen-cost] (force-candidate scored)]
+                                ;; Same unbound-required-vars situation as the
+                                ;; no-groups greedy fallback above — debug here,
+                                ;; authoritative raise at execute time.
+                                (when (>= (long chosen-cost) max-cost)
+                                  (log/debug "order-plan-ops: forcing op with unbound required vars"
+                                             {:op (:op chosen-op) :clause (:clause chosen-op)
+                                              :bound-vars bound-vars}))
                                 (recur nil
                                        (disj remaining chosen-op)
-                                       (into bound-vars (:vars chosen-op))
+                                       (into bound-vars (op-available-vars chosen-op))
                                        (merge-with min var-cards (op-output-cards chosen-op))
                                        (conj result chosen-op)))))))))))))
 
@@ -1744,7 +1994,12 @@
   [plan executed-idx actual-card db]
   (let [remaining-ops (subvec (vec (:ops plan)) (inc executed-idx))
         executed-ops (subvec (vec (:ops plan)) 0 (inc executed-idx))
-        bound-vars (into #{} (mapcat :vars) executed-ops)
+        ;; Produced vars, NOT the recursive (mapcat :vars): a function op's
+        ;; :vars includes vars merely MENTIONED in its args (e.g. the
+        ;; lexically-scoped ?p inside a nested subquery literal), which would
+        ;; mark the outer ?p bound before its real producer runs — the same
+        ;; scope leak fixed in op-available-vars / order-plan-ops.
+        bound-vars (into #{} (mapcat op-produced-vars) executed-ops)
         re-estimated (mapv (fn [op]
                              (if (= :pattern-scan (:op op))
                                (let [new-est (estimate/estimate-pattern
@@ -1760,3 +2015,58 @@
         ;; ops will be wrongly marked as Insufficient.
         re-ordered (order-plan-ops re-estimated bound-vars db)]
     (assoc plan :ops (into (vec executed-ops) re-ordered))))
+
+(defn all-group-equalities-enforced?
+  "Does the fused multi-group loop enforce EVERY equality the query implies
+   between entity groups? If not, the plan is unsound on the direct path.
+
+   The loop joins each consumer group to ONE producer on ONE probe variable:
+   `find-probe-info` takes `(first probe-vars)` and the executor threads a single
+   probe-set keyed by [producer-idx probe-var], while `detect-inter-group-joins`
+   keeps only the earliest producer per consumer. Surplus equalities are silently
+   DROPPED — a consumer sharing two variables with its producer returns extra
+   tuples, and a consumer sharing variables with two earlier groups additionally
+   emits a nil column, because `combo-plan` finds no source for the unjoined
+   variable and falls to [:const nil].
+
+   The test is CONNECTIVITY PER VARIABLE, not \"at most one earlier sharer\":
+   for each variable, the groups containing it must be connected by probe edges
+   that carry THAT variable. Counting sharers instead wrongly declined the
+   multi-consumer star
+
+     [?a :name ?n] [?b :friend ?a] [?c :follows ?a]
+
+   where groups 1 and 2 both share `?a` with group 0 AND with each other — but
+   each is joined to group 0 on `?a`, so `?a` is equal across all three by
+   transitivity and nothing is dropped. Connectivity sees that; a sharer count
+   cannot.
+
+   An edge carries only `(first probe-vars)` because that is the single variable
+   the executor actually probes on. A consumer sharing two variables with its
+   producer therefore leaves the second one in its own component whichever
+   variable the hash-set happens to yield, so the verdict does not depend on
+   variable names even though the probe choice still does."
+  [groups group-joins]
+  (let [gvars (mapv #(or (:output-vars %) (:vars %)) groups)
+        n (count groups)
+        ;; consumer -> [producer enforced-var]; only the probed var is enforced
+        edges (into []
+                    (keep (fn [[i {:keys [producer-idx probe-vars]}]]
+                            (when-let [v (first probe-vars)]
+                              [i producer-idx v])))
+                    group-joins)]
+    (every?
+     (fn [v]
+       (let [holders (into #{} (filter #(contains? (nth gvars %) v)) (range n))]
+         (or (<= (count holders) 1)
+             (let [uf (reduce (fn [m [i pi ev]]
+                                (if (and (= ev v) (contains? holders i) (contains? holders pi))
+                                  (let [ri (loop [x i] (let [y (m x)] (if (= x y) x (recur y))))
+                                        rp (loop [x pi] (let [y (m x)] (if (= x y) x (recur y))))]
+                                    (assoc m ri rp))
+                                  m))
+                              (zipmap holders holders)
+                              edges)
+                   root (fn [x] (loop [x x] (let [y (uf x)] (if (= x y) x (recur y)))))]
+               (= 1 (count (into #{} (map root) holders)))))))
+     (into #{} (mapcat identity) gvars))))

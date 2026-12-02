@@ -1,6 +1,7 @@
 (ns datahike.db.utils
   (:require
    [clojure.data]
+   [clojure.set :as set]
    [clojure.walk]
    [datahike.constants :refer [e0 tx0 emax txmax]]
    [datahike.datom :refer [datom datom-tx index-type->cmp-quick]]
@@ -13,13 +14,51 @@
   #?(:cljs (:require-macros [datahike.datom :refer [datom]]))
   #?(:clj (:import [datahike.datom Datom])))
 
+(defn attr-ident
+  "`attr` as an IDENT. Under `:attribute-refs?` a datom's `a` is a numeric ref,
+   while `rschema` and `schema` are keyed by ident — so anything looking an
+   attribute up in either has to resolve first."
+  [db attr]
+  (if (and (:attribute-refs? (dbi/-config db))
+           (number? attr))
+    (dbi/ident-for db attr :error-on-missing)
+    attr))
+
 (defn #?@(:clj [^Boolean is-attr?]
           :cljs [^boolean is-attr?]) [db attr property]
-  (let [a-ident (if (and (:attribute-refs? (dbi/-config db))
-                         (number? attr))
-                  (dbi/ident-for db attr :error-on-missing)
-                  attr)]
-    (contains? (dbi/-attrs-by db property) a-ident)))
+  (contains? (dbi/-attrs-by db property) (attr-ident db attr)))
+
+(defn attr-props
+  "Value of `rschema` `property` for `attr` — the MAP-valued counterpart of
+   `is-attr?`, which only answers whether an entry exists.
+
+   The pair matters: without this, a caller needing the value hand-rolls
+   `(get (dbi/-attrs-by db property) attr)` and silently loses the ident
+   resolution `is-attr?` does. That is exactly how composite `:db/tupleAttrs`
+   came to be dropped under `:attribute-refs?` — the guard resolved and said
+   yes, then the lookup did not and found nothing."
+  [db attr property]
+  (get (dbi/-attrs-by db property) (attr-ident db attr)))
+
+(defn attr-schema
+  "The effective schema entry for `attr`, including Datahike's implicit
+   built-in attributes.
+
+   `dbi/-schema` deliberately contains installed user schema rather than the
+   entire metaschema.  Callers concerned with an attribute's VALUE TYPE must
+   nevertheless see built-ins such as `:db/tupleAttrs`, `:db/tupleTypes`, and
+   `:db.secondary/attrs`.  Datomic models the first two as tuple-valued schema
+   attributes; treating their vectors as lookup refs based on vector length is
+   both ambiguous and wrong."
+  [db attr]
+  (let [ident (attr-ident db attr)
+        installed (get (dbi/-schema db) ident)
+        implicit (get ds/implicit-schema-spec ident)]
+    ;; In :attribute-refs? databases the system entry can also appear in
+    ;; `-schema`, but its valueType is stored as a numeric ref.  The canonical
+    ;; implicit entry is ident-based and cannot be user-overridden, so prefer it.
+    (when (or (map? installed) implicit)
+      (merge (when (map? installed) installed) implicit))))
 
 (defn #?@(:clj [^Boolean multival?]
           :cljs [^boolean multival?]) [db attr]
@@ -62,7 +101,7 @@
   "Returns true if 'attr' is a tuple attribute.
    I.e., if 'attr' value is of type ':db.type/tuple'"
   [db attr]
-  (is-attr? db attr :db.type/tuple))
+  (= :db.type/tuple (:db/valueType (attr-schema db attr))))
 
 (defn #?@(:clj [^Boolean reverse-ref?]
           :cljs [^boolean reverse-ref?])
@@ -307,19 +346,31 @@
     :db.type/ref [:db.type/ref :db/index]
     :db.type/tuple [:db.type/tuple]
 
+    ;; string/bytes/float-array/double-array attrs are candidates for the
+    ;; value-size resource model (default cap resolved at enforcement); mark them
+    ;; so the transactor's O(1) :db.attr/constrained gate fires.
+    :db.type/string [:db.attr/constrained]
+    :db.type/bytes [:db.attr/constrained]
+    :db.type/float-array [:db.attr/constrained]
+    :db.type/double-array [:db.attr/constrained]
+
     :db.type/valueType [:db/systemAttribRef]
     :db.type/cardinality [:db/systemAttribRef]
     :db.type/unique [:db/systemAttribRef]
 
-    (if (= k :db/ident)
-      [:db/ident]
-      (when (true? v)
-        (case k
-          :db/isComponent [:db/isComponent]
-          :db/index [:db/index]
-          :db/noHistory [:db/noHistory]
-          :db.secondary/only [:db.secondary/only]
-          [])))))
+    (cond
+      (= k :db/ident) [:db/ident]
+      ;; attribute-value constraints — mark the attr constrained so the
+      ;; transactor can gate enforcement on an O(1) rschema lookup.
+      (= k :db/maxLength) [:db.attr/constrained]
+      (= k :db.attr/preds) [:db.attr/constrained]
+      (true? v)
+      (case k
+        :db/isComponent [:db/isComponent]
+        :db/index [:db/index]
+        :db/noHistory [:db/noHistory]
+        :db.secondary/only [:db.secondary/only]
+        []))))
 
 (defn reduce-indexed
   "Same as reduce, but `f` takes [acc el idx]"
@@ -365,19 +416,40 @@
                  m attrs))))
    {} schema))
 
+(defn- reduce-properties [f acc entry]
+  (if (map? entry)
+    (reduce-kv (fn [out key value]
+                 (reduce f out (attr->properties key value)))
+               (f acc :db/ident) entry)
+    acc))
+
+(defn- add-member [rs prop attr]
+  (update rs prop (fnil conj #{}) attr))
+
+(defn- remove-member [rs prop attr]
+  (let [remaining (disj (get rs prop) attr)]
+    (if (seq remaining) (assoc rs prop remaining) (dissoc rs prop))))
+
 (defn rschema [schema]
   (let [rschema (reduce-kv
-                 (fn [m attr keys->values]
-                   (if (keyword? keys->values)
-                     m
-                     (reduce-kv
-                      (fn [m key value]
-                        (reduce
-                         (fn [m prop]
-                           (assoc m prop (conj (get m prop #{}) attr)))
-                         m (attr->properties key value)))
-                      (update m :db/ident (fn [coll] (if coll (conj coll attr) #{attr}))) keys->values)))
+                 (fn [m attr entry]
+                   (reduce-properties #(add-member %1 %2 attr) m entry))
                  {} schema)]
     (-> rschema
         (assoc :db/attrTuples (attrTuples schema rschema))
         (assoc :db.secondary/index (secondary-index-mapping schema)))))
+
+(defn rschema-after
+  "Update the reverse schema for forward-schema entries affected by one datom."
+  [rs before after touched]
+  (let [changed (remove #(identical? (get before %) (get after %)) touched)
+        cross-attribute? (fn [entry] (or (:db/tupleAttrs entry) (:db.secondary/type entry)))]
+    (if (some #(or (cross-attribute? (get before %)) (cross-attribute? (get after %))) changed)
+      (rschema after)
+      (reduce (fn [rs attr]
+                (let [old (reduce-properties conj #{} (get before attr))
+                      new (reduce-properties conj #{} (get after attr))]
+                  (reduce #(add-member %1 %2 attr)
+                          (reduce #(remove-member %1 %2 attr) rs (set/difference old new))
+                          (set/difference new old))))
+              rs changed))))

@@ -141,6 +141,13 @@
     (remove-datom tree datom index-type op-count))
   (-slice [tree from to index-type]
     (slice tree from to index-type))
+  ;; No subtree counts in a hitchhiker tree: a range count is a walk. Callers
+  ;; ask `-has-subtree-counts?` first and take their own scan when it is false.
+  (-has-subtree-counts? [_] false)
+  (-count-slice [tree from to cmp]
+    (count (filter (fn [d] (and (or (nil? from) (<= (cmp from d) 0))
+                                (or (nil? to) (<= (cmp d to) 0))))
+                   (di/-seq tree))))
   (-rslice [tree from to index-type]
     ;; hitchhiker-tree has no reverse iterator: realize the BOUNDED
     ;; range [to .. from] forward and reverse it. Correct semantics
@@ -154,7 +161,15 @@
   (-persistent! [tree]
     (identity tree))
   (-mark [tree]
-    (mark tree)))
+    (mark tree))
+  (-warm! [_tree opts]
+    ;; EXPERIMENTAL, and a deliberate NO-OP here. The breadth-first warm needs a
+    ;; node's child ADDRESSES to be readable before those children are fetched;
+    ;; the hitchhiker-tree's async node resolution gives no such one-level-ahead
+    ;; view, so there is nothing to prefetch in waves. Answering with the empty
+    ;; report (rather than omitting the method) is what lets `d/warm-db` be
+    ;; called unconditionally against any index type.
+    (di/warm-result (di/zero-warm-report opts) opts)))
 
 (extend-type IndexNode
   IIndex
@@ -176,6 +191,13 @@
     (remove-datom tree datom index-type op-count))
   (-slice [tree from to index-type]
     (slice tree from to index-type))
+  ;; No subtree counts in a hitchhiker tree: a range count is a walk. Callers
+  ;; ask `-has-subtree-counts?` first and take their own scan when it is false.
+  (-has-subtree-counts? [_] false)
+  (-count-slice [tree from to cmp]
+    (count (filter (fn [d] (and (or (nil? from) (<= (cmp from d) 0))
+                                (or (nil? to) (<= (cmp d to) 0))))
+                   (di/-seq tree))))
   (-rslice [tree from to index-type]
     ;; hitchhiker-tree has no reverse iterator: realize the BOUNDED
     ;; range [to .. from] forward and reverse it. Correct semantics
@@ -189,7 +211,15 @@
   (-persistent! [tree]
     (identity tree))
   (-mark [tree]
-    (mark tree)))
+    (mark tree))
+  (-warm! [_tree opts]
+    ;; EXPERIMENTAL, and a deliberate NO-OP here. The breadth-first warm needs a
+    ;; node's child ADDRESSES to be readable before those children are fetched;
+    ;; the hitchhiker-tree's async node resolution gives no such one-level-ahead
+    ;; view, so there is nothing to prefetch in waves. Answering with the empty
+    ;; report (rather than omitting the method) is what lets `d/warm-db` be
+    ;; called unconditionally against any index type.
+    (di/warm-result (di/zero-warm-report opts) opts)))
 
 ;; HHT does not currently expose a content-addressed merkle root. Audit
 ;; falls back to advisory mode when this index is in use.

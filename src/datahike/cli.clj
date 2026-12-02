@@ -6,12 +6,16 @@
             [clojure.tools.cli :refer [parse-opts]]
             [datahike.api :as d]
             [datahike.query.execute]
+            ;; Backends register with defmethod, so the namespace has to be
+            ;; loaded for :s3 to exist as a dispatch value at all. Nothing
+            ;; else here references it, which is why it needs naming.
+            [konserve-s3.core]
             [datahike.pod :refer [run-pod]]
             [datahike.codegen.cli :as cli-gen]
             [clojure.edn :as edn]
             [jsonista.core :as j]
             [datahike.json :as json]
-            [clj-cbor.core :as cbor]
+            [boring.core :as boring]
             [replikativ.logging :as log]
             [taoensso.trove :as trove]
             [taoensso.trove.console :as trove-console])
@@ -128,7 +132,9 @@
     :json        (println (j/write-value-as-string out))
     :edn         (println (pr-str out))
     :pprint      (pprint out)
-    :cbor        (.write System/out ^bytes (cbor/encode out))))
+    ;; `:interop` — CLI output is for whatever consumes stdout, which may be any
+    ;; language, so it must carry no boring-specific extension.
+    :cbor        (.write System/out ^bytes (boring/encode out {:profile :interop}))))
 
 (defn -main [& args]
   (let [{:keys [action command options arguments exit-message ok?]}
@@ -159,7 +165,15 @@
                       options)]
           (report (:format options) result))
         (catch Exception e
-          (println "❌ Error executing command:" (.getMessage e))
+          ;; Class AND message. A java.nio.file exception carries only the
+          ;; offending path as its message, so on its own the line reads as
+          ;; "Error executing command: target\native-image-tests" — a bare
+          ;; path that says nothing about whether it was missing, locked, or
+          ;; (as it was on Windows) a directory that cannot be fsynced. That
+          ;; one line cost five CI rounds; the class turns it into a diagnosis.
+          (println "❌ Error executing command:" (.getName (class e)) "-" (.getMessage e))
+          (when-let [cause (.getCause e)]
+            (println "   caused by:" (.getName (class cause)) "-" (.getMessage cause)))
           (when (>= (:verbosity options) 2)
             (.printStackTrace e))
           (exit 1 "")))

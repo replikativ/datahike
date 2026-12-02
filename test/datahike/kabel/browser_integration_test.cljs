@@ -14,12 +14,13 @@
    - JVM test server must be running on ws://localhost:47296
    - Start with: clj -M:test -m datahike.kabel.browser-test-server/start-test-server!"
   (:require [cljs.test :refer [deftest is testing async use-fixtures]]
-            [clojure.core.async :refer [<! timeout alts!] :refer-macros [go]]
+            [clojure.core.async :refer [<! timeout alts! promise-chan put! poll!] :refer-macros [go]]
+            [clojure.core.async.impl.protocols :as async-protocols]
             [datahike.api :as d]
-            [datahike.kabel.connector]  ;; registers -connect* :kabel multimethod
+            [datahike.kabel.connector :as connector]  ;; registers -connect* :kabel multimethod
             [datahike.kabel.writer]     ;; registers create-database/delete-database :kabel multimethods
-            [datahike.kabel.fressian-handlers :refer [datahike-fressian-middleware]]
-            [is.simm.distributed-scope :as ds]
+            [datahike.kabel.cbor-handlers :refer [datahike-cbor-middleware]]
+            [kabel.remote :as remote]
             [kabel.peer :as peer]
             [konserve-sync.core :as sync]
             [konserve.indexeddb :as idb]
@@ -39,6 +40,42 @@
 
 (defonce client-peer (atom nil))
 
+(defn- release-replica!
+  "These tests own their replicas singly. Join the full captured retirement,
+   including registry withdrawal and native close, before reusing storage."
+  [conn]
+  (let [release! d/release
+        await! connector/await-release!]
+    (go-try S
+            (release! conn)
+            (let [joined (<? S (await! conn))]
+              (when-not (true? joined)
+                (throw (ex-info "Replica retirement did not confirm native cleanup" {}))))
+            true)))
+
+(deftest ^:browser replica-retirement-waits-for-physical-drain
+  (async done
+         (go
+           (let [drain (promise-chan)
+                 waiting (promise-chan)
+                 joined-drain (reify async-protocols/ReadPort
+                                (take! [_ handler]
+                                  (let [pending (async-protocols/take! drain handler)]
+                                    (put! waiting true)
+                                    pending)))
+                 released? (atom false)
+                 conn (atom {})
+                 retiring (with-redefs [d/release (fn [_] (reset! released? true))
+                                        connector/await-release! (fn [_] joined-drain)]
+                            (release-replica! conn))]
+             (<! waiting)
+             (is (nil? (poll! retiring)))
+             (is @released? "Logical release starts native retirement")
+             (put! drain true)
+             (is (true? (<! retiring)))
+             (is @released?))
+           (done))))
+
 (defn setup-client-peer!
   "Create and start Kabel client peer for tests."
   []
@@ -48,14 +85,14 @@
                      S
                      test-client-id
                       ;; Middleware composition (innermost runs first):
-                      ;; 1. remote-middleware - distributed-scope function invocation
+                      ;; 1. remote-middleware - kabel.remote function invocation
                       ;; 2. sync/client-middleware - konserve-sync for store replication
-                     (comp ds/remote-middleware
+                     (comp remote/middleware
                            (sync/client-middleware))
-                      ;; Fressian serialization with Datahike type handlers
-                     datahike-fressian-middleware)
+                      ;; CBOR serialization with Datahike type handlers
+                     datahike-cbor-middleware)
           ;; Start the invocation loop for handling remote calls
-          _ (ds/invoke-on-peer peer-atom)]
+          _ (remote/serve peer-atom)]
       (reset! client-peer peer-atom)
       (js/console.log "[SETUP] Client peer ready"))))
 
@@ -77,7 +114,7 @@
 (defonce connection-established (atom false))
 
 (defn ensure-peer-ready!
-  "Ensure client peer is ready and connected to server via distributed-scope.
+  "Ensure client peer is ready and connected to server via kabel.remote.
    Returns channel that yields true on success."
   []
   (go-try S
@@ -86,7 +123,7 @@
 
     ;; Establish connection if not already done
           (when-not @connection-established
-            (let [connect-ch (ds/connect-distributed-scope S @client-peer test-server-url)
+            (let [connect-ch (remote/connect S @client-peer test-server-url)
                   timeout-ch (timeout 10000)
                   [result ch] (alts! [connect-ch timeout-ch])]
               (if (= ch timeout-ch)
@@ -231,12 +268,13 @@
 
                           ;; Step 8: Release connection
                                  (js/console.log "\n[TEST] Step 8: Releasing connection...")
-                                 (d/release conn)
+                                 (<? S (release-replica! conn))
                                  (js/console.log "[TEST] Connection released")
 
                           ;; Step 9: Reconnect to verify persistence
                                  (js/console.log "\n[TEST] Step 9: Reconnecting to verify persistence...")
                                  (let [conn2 (<! (d/connect config {:sync? false}))]
+                                   (when (instance? js/Error conn2) (throw conn2))
                                    (is (some? conn2) "Reconnected successfully")
                                    (let [db2 (d/db conn2)
                                          query-result2 (d/q '[:find ?name ?age
@@ -249,7 +287,7 @@
                                      (js/console.log "[TEST] Reconnected and verified" (count query-result2) "persisted entities")
 
                               ;; Release second connection
-                                     (d/release conn2)
+                                     (<? S (release-replica! conn2))
 
                               ;; Step 10: Delete database
                                      (js/console.log "\n[TEST] Step 10: Deleting database...")
@@ -319,7 +357,7 @@
                            (js/console.log "[TEST-MULTI] ✅ Multiple transactions test passed!")
 
                       ;; Cleanup
-                           (d/release conn)
+                           (<? S (release-replica! conn))
                            (<! (d/delete-database config)))))))
 
                  (catch js/Error e

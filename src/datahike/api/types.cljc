@@ -72,6 +72,18 @@
   "Transaction metadata - optional collection."
   [:maybe :any])
 
+(def STxOptions
+  "Transaction-local execution options; never persisted in the database."
+  [:maybe [:map {:closed true}
+           [:allow-index-backfill? {:optional true} :boolean]
+           [:track-dependencies {:optional true}
+            [:map-of :keyword
+             [:maybe [:map {:closed true}
+                      [:attributes {:optional true} [:set :keyword]]
+                      [:namespaces {:optional true} [:set :string]]
+                      [:namespace-prefixes {:optional true} [:set :string]]
+                      [:exclude-attributes {:optional true} [:set :keyword]]]]]]]])
+
 (def STransactionReport
   "Transaction result map.
 
@@ -110,7 +122,8 @@
   "Arguments for 'with' operation."
   [:map
    [:tx-data STransactions]
-   [:tx-meta {:optional true} STxMeta]])
+   [:tx-meta {:optional true} STxMeta]
+   [:tx-options {:optional true} STxOptions]])
 
 (def SIndexLookupArgs
   "Index lookup arguments."
@@ -135,9 +148,15 @@
    [:count :int]
    [:avet-count :int]
    [:per-attr-counts :map]
-   [:per-entity-counts :map]
+   [:per-entity-counts {:optional true} :map]
    [:temporal-count {:optional true} :int]
    [:temporal-avet-count {:optional true} :int]])
+
+(def SWarmIndex
+  "EXPERIMENTAL. An index a warm may be pointed at. The three primary orders
+   plus their temporal twins, which exist only under `:keep-history?` — a warm
+   of an absent index is a no-op, not an error."
+  [:enum :eavt :aevt :avet :temporal-eavt :temporal-aevt :temporal-avet])
 
 (def time-point?
   "Time point - transaction ID (int) or Date."
@@ -162,6 +181,7 @@
     :datahike/SDatom SDatom
     :datahike/SDatoms SDatoms
     :datahike/STxMeta STxMeta
+    :datahike/STxOptions STxOptions
     :datahike/STransactionReport STransactionReport
     :datahike/STransactions STransactions
     :datahike/SPullOptions SPullOptions
@@ -171,6 +191,7 @@
     :datahike/SIndexRangeArgs SIndexRangeArgs
     :datahike/SSchema SSchema
     :datahike/SMetrics SMetrics
+    :datahike/SWarmIndex SWarmIndex
     :datahike/time-point? time-point?}))
 
 ;; =============================================================================
@@ -194,6 +215,7 @@
    :SIndexLookupArgs "Map<String, Object>"
    :SIndexRangeArgs "Map<String, Object>"
    :SWithArgs "Map<String, Object>"
+   :SWarmIndex "Object"
    ;; Primitives
    :boolean "boolean"
    :int "int"
@@ -217,28 +239,33 @@
    :SEId "number | [string, any] | string"
    :SDatom "Datom"
    :SDatoms "Datom[]"
+   :STxMeta "any"
    :STransactions "Transaction[]"
    :STransactionReport "TransactionReport"
-   :SSchema "Record<string, any>"
+   :SSchema "Schema"
    :SMetrics "Metrics"
    :SPullOptions "PullOptions"
    :SQueryArgs "QueryArgs"
    :SIndexLookupArgs "IndexLookupArgs"
    :SIndexRangeArgs "IndexRangeArgs"
    :SWithArgs "WithArgs"
+   :SWarmIndex "\":eavt\" | \":aevt\" | \":avet\" | \":temporal-eavt\" | \":temporal-aevt\" | \":temporal-avet\""
+   :time-point? "number | Date"
    ;; Primitives
    :boolean "boolean"
    :int "number"
    :long "number"
    :double "number"
+   :uuid "UuidValue"
    :string "string"
-   :keyword "string"
+   :keyword "Keyword"
    :any "any"
    :nil "null"
    ;; Collections
    :vector "Array<any>"
    :map "Record<string, any>"
-   :set "Set<any>"
+   ;; Clojure sets are converted to JavaScript arrays at the binding boundary.
+   :set "Array<any>"
    :sequential "Array<any>"})
 
 ;; =============================================================================

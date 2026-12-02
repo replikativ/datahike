@@ -50,8 +50,10 @@ Scriptum provides Lucene-powered full-text search. Define a secondary index via 
                    :db.secondary/type :scriptum
                    :db.secondary/attrs [:person/name :person/bio]
                    :db.secondary/config {:path "/tmp/my-fulltext-index"}}])
-;; Wait for backfill to complete (async writer operation)
-(Thread/sleep 1000)
+;; Backfill is asynchronous. Poll the schema status until it is :ready;
+;; explicit secondary-index queries reject :building indices.
+(get-in (d/db conn) [:schema :idx/fulltext :db.secondary/status])
+;; => :building, then :ready
 ```
 
 ### Searching
@@ -95,10 +97,16 @@ Proximum provides HNSW-based approximate nearest neighbor search. Requires Java 
 ```clojure
 (require '[datahike.index.secondary.proximum])
 
-;; Add a vector index to an existing database
+;; Add a vector index to an existing database. Embeddings are stored as a
+;; :db.type/float-array — a whole vector is one scalar value, which is exactly
+;; the float[] Proximum indexes.
 (d/transact conn [{:db/ident :person/embedding
-                   :db/valueType :db.type/tuple
-                   :db/cardinality :db.cardinality/one}])
+                   :db/valueType :db.type/float-array
+                   :db/cardinality :db.cardinality/one
+                   ;; embeddings are search-only derived data — keep them out of
+                   ;; the primary index; the covering Proximum index holds them
+                   ;; and the primary stores only a content hash. Optional.
+                   :db.secondary/only true}])
 
 (d/transact conn [{:db/ident :idx/vectors
                    :db.secondary/type :proximum
@@ -109,7 +117,7 @@ Proximum provides HNSW-based approximate nearest neighbor search. Requires Java 
                                                         :id (random-uuid)}}}])
 (Thread/sleep 1000)
 
-;; Add vector data
+;; Add vector data — plain float arrays
 (d/transact conn [{:person/embedding (float-array [1.0 0.0 0.0 0.0])}
                   {:person/embedding (float-array [0.0 1.0 0.0 0.0])}
                   {:person/embedding (float-array [0.9 0.1 0.0 0.0])}])
@@ -202,19 +210,52 @@ index**; the primary indices hold a small `hasch` content hash in its place:
 
 Because the hash is a deterministic, normal value, uniqueness/cardinality and
 retraction all work (`[:db/retract e a v]` re-hashes `v` to find the datom), and
-identical content de-duplicates. There is no separate value store and no extra GC:
-the value lives in the secondary, which already manages its own storage, GC
-(`d/gc-storage`) and branch-on-fork.
+identical content de-duplicates. There is no independent mutable value pointer:
+the value lives in the immutable secondary generation named by the same
+Datahike root as the primary hash.
 
-**Semantics — search-only, not recoverable.** A `:db.secondary/only` value is
-**findable but not reproducible**: a full-text/vector index stores a *lossy
-projection* (tokens, embeddings), so there is no path to read the exact original
-back from the primary. Declare it only where the canonical value lives elsewhere
-(its source URL, a bounded summary attribute you store normally, your own blob).
 Writing such a value with no covering secondary raises — the value would be lost.
 
-> Verbatim recovery (`secondary-value` via a *reproducing* index such as Scriptum
-> with stored fields) is a planned follow-up; today the flag is search-only.
+### Backup, and which value a datom names
+
+The secondary index is the only place the value exists, so `export-db` reads it
+back from there through `ISecondaryScannable`. An index that does not implement
+that protocol cannot be backed up losslessly and the export **refuses** rather
+than writing a dump whose values are hashes.
+
+`-sec-value` is keyed on `[attr eid]`, and that key does not always identify a
+value. Two shapes it cannot express:
+
+* **`:db.cardinality/many`** — one entity, several values, one key.
+* **`{:history? true}` over an overwritten value** — the index holds current
+  state, so a superseded value is no longer in it.
+
+Both used to fail silently and produce a backup that restores to *different
+data*. They no longer can: export knows the content hash each datom names — the
+hash **is** the primary's value — and checks what the index hands back against
+it. A value it cannot confirm is refused
+(`:export/secondary-only-unresolvable`), never guessed.
+
+An index can serve both shapes by implementing **`ISecondaryHashAddressable`**
+(`-sec-value-by-hash [this attr eid hash]`). That is a claim about storage, not
+about lookup: it says values are kept one per *datom* rather than one per
+*entity*, and can be found by content hash. Scriptum implements this protocol
+for strings by storing one document per `[eid attr value-hash]`. Stratum is
+columnar with one cell per `[eid column]` and Proximum is keyed by external id,
+so those two cannot cover cardinality-many authoritative values.
+
+Consequently a `:db.secondary/only` attribute may be `:db.cardinality/many`
+**only** where a covering index declares `ISecondaryHashAddressable`; otherwise
+the first such write is refused
+(`:transact/secondary-only-multival-unstorable`) instead of silently keeping one
+value.
+
+**Semantics — findable, and recoverable only as far as the index allows.** A
+full-text or vector index stores a *lossy projection* (tokens, embeddings) for
+searching, but it may also retain the original — Scriptum stores the field, which
+is what makes the round trip above work. Where it does not, declare the flag only
+if the canonical value lives elsewhere (its source URL, a bounded summary
+attribute stored normally, your own blob).
 
 ## Index Lifecycle
 
@@ -236,15 +277,45 @@ Secondary indices are managed through schema transactions:
                    :db.secondary/status :disabled}])
 ```
 
-- **`:building`** — Index was just created, backfill in progress. New transactions feed into the index, but it may return incomplete results until backfill completes. Check status before relying on query results.
+- **`:building`** — Index was just created and its snapshot is being scanned in the background. New transactions continue normally and their index changes are journaled for the serialized handoff. Explicit secondary-index queries are rejected; planner optimizations fall back to the primary index.
 - **`:ready`** — Index is fully populated and maintained on every transaction. Safe for queries.
 - **`:disabled`** — Index is no longer maintained. Monotonic — cannot go back to `:ready`. Queries may return stale results.
 
 The `:db.secondary/type` and `:db.secondary/attrs` are immutable after creation. To change indexed attributes, create a new index with a different ident.
 
+A caller that gives up waiting for a build can cancel the exact generation it
+observed. Capture the build boundary with the status, then pass both to the
+writer operation:
+
+```clojure
+(require '[datahike.writer :as writer])
+
+(def boundary
+  (get-in (d/db conn)
+          [:schema :idx/my-index :db.secondary/building-since-tx]))
+
+@(writer/cancel-secondary-index-build!
+  conn :idx/my-index boundary)
+```
+
+Cancellation is serialized with transactions. It retracts that declaration and
+clears its in-memory delta journal in one commit. If the ident now names a
+different generation—or has already become ready—the operation fails with
+`:secondary-index-build-generation-mismatch` and changes nothing. The detached
+scan may finish, but it is fenced from publication and releases its resources.
+Datahike applies the same cancellation transition automatically when a
+background scan fails, so a failed adapter cannot strand a permanently
+`:building` declaration. The connection keeps a generation-keyed diagnostic at
+`[:secondary-index-build-failures index-ident]` until a successful replacement
+generation clears it or the connection is released. This diagnostic is runtime
+state for the waiting caller; it is deliberately not a durable index root.
+
 ## Branching and Versioning
 
-Secondary indices are first-class versioned state. When you branch a database, each secondary index is CoW-forked alongside the primary indices:
+Secondary indices are first-class versioned state. A committed Datahike root
+contains each ready index's immutable generation key-map. Branch creation copies
+those addresses exactly; it does not ask an adapter to move a mutable native
+branch pointer:
 
 ```clojure
 (require '[datahike.versioning :as dv])
@@ -262,12 +333,137 @@ Secondary indices are first-class versioned state. When you branch a database, e
 (dv/merge! conn #{:experiment} [{:person/name "New person on experiment branch"}] nil)
 ```
 
-Each index type uses its native CoW mechanism:
-- **Scriptum**: Lucene segment sharing via `BranchedDirectory` (~3-5ms fork)
-- **Stratum**: PSS structural sharing via `dataset/fork` (O(1))
-- **Proximum**: Reflink mmap + konserve CoW via `versioning/branch!`
+The adapters realize those immutable generations differently:
 
-Index state is persisted in commits via the `IVersionedSecondaryIndex` protocol. On reconnect, indices are restored from their durable storage — no AEVT backfill needed for versioned indices.
+- **Scriptum** seals Lucene segments and manifests into Datahike's konserve;
+  local `:path` is only a disposable cache/workspace.
+- **Stratum** seals its column trees into Datahike's konserve.
+- **Proximum** seals a generation in its configured external store. Linear
+  Datahike generations use distinct logical vector-store handles over one
+  reference-counted append-only mmap, so an ordinary changed transaction does
+  not copy that file or depend on filesystem reflinks. Native Proximum branch
+  divergence and unrelated historical opens still require independent mmap
+  caches. Small transactions can nevertheless amplify immutable partial-vector
+  and dirty-edge chunk writes; batching, smaller tail chunks, or a later
+  append-overlay are performance refinements rather than publication-correctness
+  requirements.
+
+### Stored generation compatibility
+
+Generation key-maps are a durable storage format, not a best-effort cache hint.
+An adapter checks its type, format version, storage owner, and exact generation
+address before it reads storage or participates in GC. A malformed map, a map
+from another adapter, or an unsupported version fails the connection. It is
+never interpreted as an empty index: that would be silent data loss when an
+indexed attribute uses `:db.secondary/only`.
+
+The immutable-generation transition deliberately does not read these earlier
+experimental formats:
+
+- Proximum maps containing native `:commit-id` / `:branch` pointers. Current
+  format 2 requires an external `:generation-id`, a stable
+  `:external-store-id`, and `:generation-strategy :full-mmap-copy`.
+- Scriptum format 1 maps. Current format 2 names a sealed Lucene manifest with
+  `:snapshot-address` in Datahike's store.
+
+Stratum is the safe exception. Its older unversioned map already names an exact
+immutable generation by UUID `:dataset-commit-id`; when the type and UUID are
+valid, the adapter normalizes that map in memory to format 1 with
+`:storage-owner :datahike`. The next successful commit writes the current
+envelope. Missing, non-UUID, or otherwise malformed Stratum roots still fail
+closed.
+
+Do not change the version field to make one of those maps look current: the old
+address names a different persistence protocol. If all canonical values remain
+in the primary indexes, the recovery path is to run the matching older adapter,
+remove/disable the old secondary, upgrade, and create a new index ident so its
+backfill produces a current generation. The restore-failure `:drop` escape hatch
+permits inspection/export but not writes while the adapter is absent; explicitly
+remove the rebuildable secondary schema before writing. If any covered attribute
+uses `:db.secondary/only`, first run the older stack and export or copy the
+canonical values while its generation is still readable; the primary contains
+only hashes and cannot reconstruct them. The current adapter therefore fails
+closed rather than claiming to migrate such a database.
+
+Ready state is persisted through `IDurableSecondaryIndex` and
+`IPreparedSecondaryGeneration`. Preparation writes a complete immutable
+generation first; the Datahike branch head is the only publication point;
+release is cleanup, never another visibility transition. A building generation
+is deliberately not prepared, branched, or
+published as an audit/GC root: it may contain an arbitrary prefix. If a process
+stops during backfill, reconnect creates an empty generation and restarts the
+scan from AEVT. A branch made while an index is building likewise starts without
+a secondary key-map and rebuilds independently.
+
+Factories invoked for a backfill receive the ephemeral configuration keys
+`:datahike.index.secondary/index-ident` and
+`:datahike.index.secondary/build-attempt`. An adapter backed by external mutable
+storage must namespace its private files/keys by `build-attempt`; the factory
+must not reopen a partial generation abandoned by an earlier process. The
+attempt identifier is runtime context, not schema, and a successfully prepared key-map
+becomes the durable identity of the ready generation.
+
+Pure `d/db-with` can update a durable index only when the adapter declares that
+its transient is wholly in memory (`IPureSecondaryMutation`). Stratum does;
+Scriptum and Proximum currently do not, because opening their builders performs
+external writes. A pure transaction touching either fails before a builder is
+opened. Connection transactions support all three.
+
+### Backfill scalability
+
+The snapshot scan runs in the background. On the JVM, concurrent changes are
+recorded in local disk scratch, with a fixed read boundary in each database
+snapshot. The journal does not retain all changes as decoded values in heap.
+Pure `d/with` does not write scratch files.
+
+Configure the scratch directory and per-index limits on the local writer:
+
+```clojure
+:writer {:backend :self
+         :writer-ownership :exclusive
+         :backfill-journal {:directory "/path/to/scratch"
+                            :max-frame-bytes 1048576
+                            :max-bytes 268435456}}
+```
+
+The directory must already exist. Without `:directory`, scratch uses the
+JVM temporary directory. Defaults allow a 1 MiB encoded notification and
+256 MiB per journal, including 24-byte frame headers. Encoding also limits
+individual scalar allocations and nesting. Exceeding a limit rejects the
+transaction without advancing its database or accepted journal boundary.
+Wait for the build to finish, cancel it, or start a new build with larger limits
+before retrying. Ordinary writes that do not affect the building index are not
+charged to that journal.
+
+Installation still replays the accumulated journal in the serialized writer;
+a large journal can therefore pause writes. These limits bound journal buffers
+and disk use, not the adapter's own index-building memory, transaction input,
+or aggregate resources across many simultaneous builds. Attribute indexing has
+a separate [background AVET API](avet-backfill.md), with its own shared-writer
+requirements and limits. Ordinary schema transactions still backfill AVET
+synchronously.
+
+Scratch is removed after successful installation, cancellation, or orderly
+writer shutdown. Reconnect rebuilds from durable primary data rather than
+resuming scratch. An abrupt process exit can leave temporary files; use a
+dedicated scratch directory with an operational cleanup policy for stopped
+processes. Do not remove files belonging to an active writer.
+
+For that reason this path currently requires the local self writer with
+`:writer-ownership :exclusive`. Shared writers cannot coordinate this local
+journal across processes, and remote writers cannot transfer a native live
+generation between build and install. If pre-existing data requires a backfill,
+Datahike rejects those writer configurations before committing the index schema.
+Empty indices can still become ready immediately because no asynchronous handoff
+is needed.
+
+The snapshot the scan reads is pinned with a [durable GC
+root](./gc.md#durable-roots) (`:pin`, renewed in the background and released by
+the ready commit); a build whose lease is lost is discarded at install instead
+of being published over swept snapshot nodes. A shared Konserve guard
+protects the unpublished generation in-process, and the durable `:building` schema state makes a
+collector in any process defer its sweep until the ready commit lands. This
+pauses reclamation, not transactions or the backfill.
 
 ## Purge propagation
 
@@ -277,22 +473,46 @@ Index state is persisted in commits via the `IVersionedSecondaryIndex` protocol.
 - **Proximum** skips it on KNN queries (HNSW mark-delete).
 - **Stratum** excludes it from columnar aggregates (columnar rewrite).
 
-Two storage-layer caveats:
+Two storage-layer cases matter:
 
-### Konserve-backed indices (Stratum, Proximum)
+### Datahike-store generations (Stratum and Scriptum)
 
-Stratum and Proximum store their durable state in konserve. `d/gc-storage` reclaims their unreachable blobs alongside the primary indices the same way: unreachable storage is swept once it ages past the grace-period cutoff, reachable structure persists. No extra step beyond the standard [purge + cutoff-GC](./gc.md) recipe.
+Stratum nodes and Scriptum's Lucene segments/manifests are immutable objects in
+Datahike's konserve. `d/gc-storage` obtains their exact marks from every retained
+Datahike branch/commit root. A divergent branch therefore keeps its older
+generation alive, while a generation no retained root names is reclaimed after
+the normal cutoff. Scriptum's `:path` cache is disposable and may be cleaned
+independently.
 
-### Scriptum (filesystem)
+Datahike must be the sole mark/sweep authority for that shared store. Do not
+also publish independent native Scriptum, Stratum, or other application roots
+there and run their standalone collectors: a common Konserve write guard fences
+in-flight writes, but it cannot make one collector discover another owner's
+roots. A future store-wide root-provider registry can support that topology;
+today use separate stores or make every root reachable from a Datahike key-map,
+store-ref, or durable GC root.
 
-Scriptum's Lucene segments live on the writer node's local disk, not in konserve. Two consequences for erasure:
+Lucene deletion is still tombstone-and-merge within a generation. In addition,
+old immutable Datahike roots deliberately preserve the older generation. Full
+physical erasure therefore requires removing every branch/history/GC root that
+retains the value, then running the ordinary collector; it is not correct to
+delete a segment still named by an old branch.
 
-1. **`d/gc-storage` cannot reach Scriptum's segments.** Scriptum's `-sec-mark` returns the empty set, so the konserve sweep skips Lucene segment files.
-2. **Lucene's own delete model is tombstones-until-segment-merge.** A purge marks the document as deleted in Scriptum's index, but the bytes linger inside the segment file until Lucene merges that segment away.
+### External generations (Proximum)
 
-For full Scriptum erasure you typically need to:
-- Force a Lucene segment merge so the purged document's bytes are physically removed from segments. Scriptum exposes this via its own API; see the [Scriptum repo](https://github.com/replikativ/scriptum).
-- Confirm the writer's filesystem snapshot / backup policy doesn't pin old segment files (NFS, ZFS snapshots, filesystem-level backups all retain segments on their own terms).
+Proximum's generation ID lives in the Datahike root, but its mmap objects live in
+the configured Proximum store. The Proximum collector fails closed unless it is
+given the complete set of generation IDs retained by Datahike. `d/gc-storage`
+does not yet coordinate that external sweep automatically. Until a coordinator
+collects roots across all branches, commits, and durable GC pins, collect only
+the primary/Datahike store and retain Proximum generations.
+
+`datahike.gc/reachable-external-secondary-roots` performs that complete
+retained-root discovery and groups each generation with the durable external
+store identity recorded in its key-map. It is intentionally not a sweep token:
+a branch or pin can publish an old generation after a read-only walk returns.
+External deletion remains disabled until a durable collection epoch fences all
+root publications from the primary root snapshot through the external sweep.
 
 For the full erasure procedure across the primary store and secondary indices, see [Garbage Collection: GC and purging together](./gc.md#gc-and-purging-together) and [Time-variance: Purge and storage](./time_variance.md#purge-and-storage).
 
@@ -300,42 +520,13 @@ For the full erasure procedure across the primary store and secondary indices, s
 
 Datahike supports distributed deployments with remote writers (`:http` or `:kabel` backends). Each secondary index type has different characteristics for distributed use:
 
-### Stratum and Proximum (konserve-backed)
-
-Stratum and Proximum store their data in konserve, the same key-value store that Datahike uses for primary indices. This means they are **automatically available to all readers** in a distributed setup — readers sync from konserve and can restore the index state.
-
-### Scriptum (filesystem-backed)
-
-Scriptum stores Lucene segments on the **writer node's local filesystem**, not in konserve. This means:
-
-- **Writer node**: Has full read/write access to the Lucene index. Transactions maintain the index in real-time.
-- **Reader nodes**: Cannot directly access the Lucene files. Fulltext search queries must be routed to the writer.
-
-**Current approach (Option A)**: Scriptum is a writer-side index. Readers that need fulltext search results should query through the writer connection (via kabel/http). This is similar to how Elasticsearch routes search requests to the shards that hold the data.
-
-```
-┌───────────┐     transact      ┌────────────────┐
-│  Client   │ ────────────────> │  Writer Node   │
-│           │ <── tx-report ─── │   (scriptum)   │
-└───────────┘                   └───────┬────────┘
-                                        │ konserve sync
-      ┌─────────────────────────────────┼──────────────────┐
-      │                                 │                  │
-┌─────▼──────┐                   ┌──────▼───────┐   ┌──────▼───────┐
-│  Reader 1  │                   │  Reader 2    │   │  Reader 3    │
-│  stratum ✓ │                   │  stratum ✓   │   │  stratum ✓   │
-│  scriptum ✗│                   │  scriptum ✗  │   │  scriptum ✗  │
-└────────────┘                   └──────────────┘   └──────────────┘
-
-Readers have stratum/proximum (via konserve).
-Scriptum queries must go through the writer.
-```
-
-**Future options** (not yet implemented):
-- **Segment replication via konserve**: Store Lucene segments as blobs in konserve, implement a read-only `KonserveDirectory` for readers
-- **NRT segment replication via kabel**: Use Lucene's built-in primary/replica protocol over kabel for near-real-time search replication
-
-**Important**: Lucene does not support NFS or shared network filesystems. Do not mount the scriptum index path over NFS — this will cause index corruption.
+Stratum and Scriptum restore their exact immutable generation from Datahike's
+konserve. A reader needs access to that store and a writable local cache path;
+it does not need a shared Lucene filesystem or a writer-side mutable index.
+Proximum readers additionally need access to the same external generation store
+named by `:store-config`. Remote transaction writers still need to satisfy the
+backfill constraints described above; read availability and coordinated writes
+are separate concerns.
 
 ## Composing Indices with Entity Bitmaps
 
@@ -377,8 +568,9 @@ Secondary indices are declared via schema transactions:
 
 | Key | Description | Default |
 |-----|-------------|---------|
-| `:path` | Directory for Lucene index files | `/tmp/scriptum-<uuid>` |
-| `:branch` | Git branch name for versioning | `"main"` |
+| `:path` | Disposable local Lucene cache/workspace | a fresh directory under the system temp dir (`java.io.tmpdir`) |
+| `:max-merged-segment-mb` | Optional Lucene merge-size tuning | Scriptum default |
+| `:ram-buffer-mb` | Optional Lucene writer buffer tuning | Scriptum default |
 
 ### Proximum Config
 
@@ -398,7 +590,54 @@ Secondary indices are declared via schema transactions:
 |-----|-------------|---------|
 | `:attrs` | Set of attribute keywords to index | required |
 
-Stratum requires no external storage — it maintains an in-memory columnar dataset that is updated transactionally alongside the primary index.
+Stratum requires no separate store configuration. Transactions construct an
+immutable in-memory dataset value; commit preparation seals its column trees
+into Datahike's konserve.
+
+## Index-like reads from the store itself: konserve-lmdb
+
+The three types above are secondary *indices*: separate structures Datahike
+maintains beside the primary EAVT/AEVT/AVET trees.
+[konserve-lmdb](https://github.com/replikativ/konserve-lmdb) offers a different
+trade — index-like reads out of the **stored blobs**, with no second structure to
+build, maintain or garbage-collect.
+
+**This is not a konserve-wide capability, and not a Datahike index type.**
+konserve defines no secondary-index protocol; this is specific to the LMDB
+backend, and there is no `:db.secondary/type :lmdb`. It is a storage-level
+facility you use directly, not through `:db.secondary/*` schema.
+
+What it provides (format v2):
+
+- **Ordered range access** — `scan` and `scan-keys` walk a key range in order,
+  `scan-keys` without touching value pages at all.
+- **Projection** — `project` pulls one field out of every value in a range
+  *without materialising the value*, and `project-reduce` folds several fields
+  over that range in a single pass. The store's range picks the rows;
+  [boring](https://github.com/replikativ/boring)'s navigator picks the columns
+  inside the CBOR blob, which is where the JSONB-like part comes in.
+
+The speed comes from LMDB's zero-copy memory-mapped layout combined with never
+rebuilding the document. Measured against PostgreSQL JSONB on
+`count(doc->'tail'->>'city')`, comparing Postgres' own `EXPLAIN ANALYZE` time:
+6.7x at 400 bytes of padding, **49.5x at 3000**. Worth being precise about why,
+because it is not a claim that the navigation is cleverer — JSONB's is arguably
+better. It is that `PG_GETARG_JSONB_P` fully detoasts before its O(1) navigation
+runs, so its cost tracks document size whatever field you asked for, while a
+projection's cost tracks only how much CBOR sits in front of the field. An
+optional index frame (`:index N`) replaces that walk with a jump.
+
+Versioned stores are a separate, **experimental** facility within the library:
+each write appends a version under an HLC coordinate, giving `latest`, `as-of`
+and `history` at the store level, with `gc!` to collect versions no live pin can
+reach.
+
+Requires **Java 22+** (Project Panama FFI) and `liblmdb`.
+
+> **Beta**, and moving. The API may change between releases, and the versioned
+> layer is experimental even by that standard. If you try it for aggregate or
+> range workloads that would otherwise want a Stratum index, reports of where it
+> wins and where it does not are exactly what is useful right now.
 
 ## Implementing Custom Secondary Indices
 
@@ -437,6 +676,31 @@ sec/ITransientSecondaryIndex
 (-transact! [this tx-report]) ;; mutate in place
 (-persistent! [this] ...)     ;; freeze back to immutable
 ```
+
+A transient that owns files, guards, or native memory must also implement
+`IAbortableSecondaryTransient`; Datahike calls it if primary validation or a
+backfill/install replay fails. If the transient freezes to a durable index,
+implement `IDurableSecondaryTransient`. Implement `IPureSecondaryMutation` on
+the persistent index only when those transient operations perform no external
+writes, which opts the adapter into pure `d/db-with`.
+
+Durable adapters additionally implement `IDurableSecondaryIndex`:
+
+```clojure
+sec/IDurableSecondaryIndex
+(-sec-generation-key-map [this] ...) ; complete immutable generation envelope
+(-sec-prepare [this context] ...)    ; => async IPreparedSecondaryGeneration
+(-sec-restore [this store key-map] ...)
+```
+
+The key-map must include `:type`, `:format-version`, and `:storage-owner`, and
+must fail closed if it cannot identify an exact generation. Register a
+`mark-from-key-map` method for generations stored in Datahike's konserve. The
+key-map of an externally owned generation must additionally carry a stable,
+non-secret store identity and register `external-root-from-key-map`; Datahike
+uses it to discover roots, not to open an arbitrary store configuration. The
+prepared generation must remain readable across an `:unknown` publication
+outcome; its release hook is idempotent cleanup, not a second commit point.
 
 For columnar aggregate pushdown, implement `IColumnarAggregate`:
 

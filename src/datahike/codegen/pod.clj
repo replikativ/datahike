@@ -77,6 +77,8 @@
   "Operations excluded from pod with documented reasons."
   '{listen        "Requires persistent callbacks - not supported in pod protocol"
     unlisten      "Requires persistent callbacks - not supported in pod protocol"
+    listen-commits "Requires persistent callbacks - not supported in pod protocol"
+    unlisten-commits "Requires persistent callbacks - not supported in pod protocol"
     transact!     "Async variant - pods are synchronous"
     tempid        "Only useful within transaction context"
     entity-db     "Returns DB from entity - limited utility in pod context"
@@ -86,7 +88,10 @@
     load-entities "Batch loading - use transact instead"
     query-stats   "Not yet exposed in pod"
     index-range   "Advanced index operation - can add later"
-    gc-storage    "Maintenance operation - can add later"})
+    gc-storage    "Maintenance operation - can add later"
+    warm-index    "EXPERIMENTAL prefetch of a process-local node cache; a pod's JVM is not the caller's"
+    warm-datoms   "EXPERIMENTAL prefetch of a process-local node cache; a pod's JVM is not the caller's"
+    warm-db       "EXPERIMENTAL prefetch of a process-local node cache; a pod's JVM is not the caller's"})
 
 (def pod-additions
   "Pod-specific operations not in main API specification."
@@ -98,15 +103,20 @@
                 :returns :value}})
 
 (def with-db-macro-code
-  "Client-side macro for automatic db cleanup."
+  "Client-side macro for automatic db cleanup.
+
+   The expansion names `datahike.pod/with-db` and `datahike.pod/release-db`
+   in full. Left bare they have to resolve in the caller's namespace, which
+   normally only aliases the pod; under babashka 1.13.230 a bare `release-db`
+   failed with \"Unable to resolve symbol\"."
   "(defmacro with-db [bindings & body]
      (cond
        (= (count bindings) 0) `(do ~@body)
        (symbol? (bindings 0)) `(let ~(subvec bindings 0 2)
                                  (try
-                                   (with-db ~(subvec bindings 2) ~@body)
+                                   (datahike.pod/with-db ~(subvec bindings 2) ~@body)
                                    (finally
-                                     (release-db ~(bindings 0)))))
+                                     (datahike.pod/release-db ~(bindings 0)))))
        :else (throw (IllegalArgumentException.
                       \"with-db only allows Symbols in bindings\"))))")
 
@@ -160,10 +170,18 @@
     [[]]))
 
 (defn variadic-schema?
-  "Check if a schema element is a variadic marker like [:* :any]"
+  "Check if a schema element is a variadic marker: [:* …] (zero or more) or
+   [:+ …] (one or more).
+
+   `:+` was missing, and the omission is not cosmetic — an arity declaring
+   `[:cat A B [:+ :any]]` generated a FIXED three-argument fn instead of
+   `[a b & args]`, so `(pod/datoms db :eavt 1 :age)` raised
+   `ArityException: Wrong number of args (4)`. Both markers mean the tail is
+   variadic; only the minimum count differs, and that distinction does not
+   survive into a Clojure `& args` signature anyway."
   [schema-elem]
   (and (vector? schema-elem)
-       (= :* (first schema-elem))))
+       (contains? #{:* :+} (first schema-elem))))
 
 (defn arity-arg-names
   "Generate argument names for an arity.

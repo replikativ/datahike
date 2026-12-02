@@ -182,13 +182,18 @@
      :impl datahike.api.impl/db}
 
     release
-    {:args [:=> [:cat :datahike/SConnection] :nil]
+    ;; TWO arities: `(release conn)` and `(release conn release-all?)`. The
+    ;; second was undeclared, so instrumentation rejected a call the
+    ;; implementation has always accepted (`connector/release`).
+    {:args [:function
+            [:=> [:cat :datahike/SConnection] :nil]
+            [:=> [:cat :datahike/SConnection :any] :nil]]
      :ret :nil
      :categories [:connection :lifecycle]
      :stability :stable
      :supports-remote? true
      :referentially-transparent? false
-     :doc "Releases a database connection."
+     :doc "Releases a database connection. Returns nil. Kabel replicas retire resources asynchronously; use datahike.kabel.connector/await-release! after the final release to join cleanup before reconnecting."
      :examples [{:desc "Release connection"
                  :code "(release conn)"}]
      :impl datahike.connector/release}
@@ -198,13 +203,18 @@
     ;; =========================================================================
 
     transact
-    {:args [:=> [:cat :datahike/SConnection :datahike/STransactions] :datahike/STransactionReport]
+    ;; Either a transaction vector or an arg-map `{:tx-data … :tx-meta …}`; the
+    ;; arg-map is the form in README.md. Declaring only the vector made a
+    ;; CORRECT call fail under `malli.instrument/instrument!`. See `with` above
+    ;; for why this is one `[:or …]` parameter rather than two branches, and
+    ;; `codegen/java`'s `expand-or-args` for what it emits.
+    {:args [:=> [:cat :datahike/SConnection [:or :datahike/STransactions :datahike/SWithArgs]] :datahike/STransactionReport]
      :ret :datahike/STransactionReport
      :categories [:transaction :write]
      :stability :stable
      :supports-remote? true
      :referentially-transparent? false
-     :doc "Applies transaction to the database and updates connection. Blocks until committed. WARNING: Do not call from listener callbacks or transaction functions — use transact! instead to avoid deadlocks."
+     :doc "Applies transaction to the database and updates connection. Blocks until committed. The map form accepts :tx-options {:allow-index-backfill? true} to permit index/uniqueness backfill for this transaction only; it does not change the database config. :track-dependencies enrolls snapshot-local dependency selectors; see datahike.dependency-tracking. WARNING: Do not call from listener callbacks or transaction functions — use transact! instead to avoid deadlocks."
      :examples [{:desc "Add single datom"
                  :code "(transact conn [[:db/add 1 :name \"Ivan\"]])"}
                 {:desc "Retract datom"
@@ -218,16 +228,46 @@
      :impl datahike.api.impl/transact}
 
     transact!
-    {:args [:=> [:cat :datahike/SConnection :datahike/STransactions] :any]
+    {:args [:=> [:cat :datahike/SConnection [:or :datahike/STransactions :datahike/SWithArgs]] :any]
      :ret :any
      :categories [:transaction :write :async]
      :stability :stable
      :supports-remote? false
      :referentially-transparent? false
-     :doc "Same as transact, but asynchronously returns a future. Safe to call from listener callbacks and go blocks."
+     :doc "Same as transact, but asynchronously returns a future. Consecutive submissions from one caller enter a local writer queue in call order. Safe to call from listener callbacks and go blocks."
      :examples [{:desc "Async transaction"
                  :code "@(transact! conn [{:db/id -1 :name \"Alice\"}])"}]
      :impl datahike.api.impl/transact!}
+
+    begin-avet-build!
+    {:args [:=> [:cat :datahike/SConnection :map] :any]
+     :ret :any
+     :categories [:schema :write :async]
+     :stability :alpha
+     :supports-remote? false
+     :referentially-transparent? false
+     :doc "Start a background AVET build on a local JVM shared, explicitly fenced, non-crypto persistent-set writer. Patch maps existing attribute idents to {:db/index true} and/or {:db/unique :db.unique/value|:db.unique/identity}. Returns a throwable promise for the accepted request report, NOT completion. Its :avet-build-id identifies this request even when reports share a batch's final db-after. The old schema remains effective until atomic activation. Inspect avet-build-status for completion."
+     :impl datahike.api.impl/begin-avet-build!}
+
+    cancel-avet-build!
+    {:args [:=> [:cat :datahike/SConnection :uuid] :any]
+     :ret :any
+     :categories [:schema :write :async]
+     :stability :alpha
+     :supports-remote? false
+     :referentially-transparent? false
+     :doc "Cancel the exact UUID generation of a local JVM AVET build. Returns a throwable promise for its committed cancellation report. A stale generation is rejected without canceling its replacement."
+     :impl datahike.api.impl/cancel-avet-build!}
+
+    avet-build-status
+    {:args [:=> [:cat :datahike/SDB] [:maybe :map]]
+     :ret [:maybe :map]
+     :categories [:schema :query]
+     :stability :alpha
+     :supports-remote? false
+     :referentially-transparent? true
+     :doc "Return this database snapshot's active AVET request or most recent result, or nil. :status is :building, :ready, :failed, or :canceled. :id identifies the generation; failures/cancellation include :reason. This is durable snapshot state, not a worker-liveness check or a history of all builds."
+     :impl datahike.api.impl/avet-build-status}
 
     load-entities
     {:args [:=> [:cat :datahike/SConnection :datahike/STransactions] :any]
@@ -242,16 +282,27 @@
      :impl datahike.writer/load-entities}
 
     with
+    ;; The 2-arity accepts EITHER a transaction vector or an arg-map
+    ;; `{:tx-data … :tx-meta …}` — both documented, both in the examples below —
+    ;; so it is ONE `[:or …]` parameter. Declaring them as two branches instead
+    ;; is what malli rejects (`:malli.core/duplicate-arities`), and it is why
+    ;; this operation spent a while excluded from registration entirely.
+    ;;
+    ;; The Java binding keeps its original overloads (plus the 4-arity):
+    ;; `codegen/java`'s `expand-or-args` turns an `[:or …]` argument into one
+    ;; overload per distinct Java type, so `STransactions`/`SWithArgs` still
+    ;; emit `with(Object, List)` — marshalling through
+    ;; `Util.normalizeCollections` — beside `with(Object, Object)`.
     {:args [:function
-            [:=> [:cat :datahike/SDB :datahike/SWithArgs] :datahike/STransactionReport]
-            [:=> [:cat :datahike/SDB :datahike/STransactions] :datahike/STransactionReport]
-            [:=> [:cat :datahike/SDB :datahike/STransactions :datahike/STxMeta] :datahike/STransactionReport]]
+            [:=> [:cat :datahike/SDB [:or :datahike/STransactions :datahike/SWithArgs]] :datahike/STransactionReport]
+            [:=> [:cat :datahike/SDB :datahike/STransactions :datahike/STxMeta] :datahike/STransactionReport]
+            [:=> [:cat :datahike/SDB :datahike/STransactions :datahike/STxMeta :datahike/STxOptions] :datahike/STransactionReport]]
      :ret :datahike/STransactionReport
      :categories [:transaction :immutable]
      :stability :stable
      :supports-remote? false
      :referentially-transparent? true
-     :doc "Applies transaction to immutable db value. Returns transaction report."
+     :doc "Applies transaction to immutable db value. Returns transaction report. Accepts :tx-options in the map form, or as a fourth argument after tx-meta. :allow-index-backfill? (boolean) permits index/uniqueness backfill for this transaction without changing the database config. :track-dependencies enrolls snapshot-local dependency selectors; see datahike.dependency-tracking."
      :examples [{:desc "Transaction on db value"
                  :code "(with @conn [[:db/add 1 :name \"Ivan\"]])"}
                 {:desc "With metadata"
@@ -259,7 +310,7 @@
      :impl datahike.api.impl/with}
 
     db-with
-    {:args [:=> [:cat :datahike/SDB :datahike/STransactions] :datahike/SDB]
+    {:args [:=> [:cat :datahike/SDB [:or :datahike/STransactions :datahike/SWithArgs]] :datahike/SDB]
      :ret :datahike/SDB
      :categories [:transaction :immutable]
      :stability :stable
@@ -283,11 +334,44 @@
      :stability :stable
      :supports-remote? true
      :referentially-transparent? true
-     :doc "Executes a datalog query."
+     :doc "Executes a datalog query.
+
+  The MAP form takes `:order-by`, `:limit` and `:offset` alongside
+  `:find`/`:where`, so a \"top k by x\" question is one query rather than
+  a query plus `(->> … (sort-by …) (take k))` in Clojure.
+
+  `:order-by` is FLAT, alternating keys and directions -- `[?c :desc]`,
+  not `[[?c :desc]]`. A key is a `:find` variable or a 0-based column
+  index, and the index is how to order by an AGGREGATE, which has no
+  variable to name:
+
+      :order-by ?c                 ascending, the default
+      :order-by [?c :desc]
+      :order-by [?a :asc ?b :desc] two keys
+      :order-by [1 :desc]          the second :find element
+
+  `:limit` and `:offset` apply after the ordering.
+
+  Function arguments are flat: bind a sub-expression in its own clause.
+  A scalar constant output constrains the result, e.g. `[(subs ?id 6 7) \"4\"]`.
+  `[(if ?condition ?then ?else) ?value]` selects between already evaluated
+  values using Clojure truthiness; it does not short-circuit other clauses.
+  A nil function result discards the row; a thrown exception fails the query."
      :examples [{:desc "Query with vector syntax"
                  :code "(q '[:find ?value :where [_ :likes ?value]] db)"}
                 {:desc "Query with map syntax"
                  :code "(q '{:find [?value] :where [[_ :likes ?value]]} db)"}
+                {:desc "Highest cost first, top one"
+                 :code "(q '{:find [?name ?cost]
+                            :where [[?e :member/name ?name] [?e :member/cost ?cost]]
+                            :order-by [?cost :desc]
+                            :limit 1} db)"}
+                {:desc "Order by an aggregate, by its column index"
+                 :code "(q '{:find [?name (sum ?cost)]
+                            :with [?e]
+                            :where [[?e :member/name ?name] [?e :member/cost ?cost]]
+                            :order-by [1 :desc]
+                            :limit 1} db)"}
                 {:desc "Query with pagination"
                  :code "(q {:query '[:find ?value :where [_ :likes ?value]]
                            :args [db]
@@ -343,7 +427,7 @@
     pull-many
     {:args [:function
             [:=> [:cat :datahike/SDB :datahike/SPullOptions] [:sequential :map]]
-            [:=> [:cat :datahike/SDB [:vector :any] :datahike/SEId] [:sequential :map]]]
+            [:=> [:cat :datahike/SDB [:vector :any] [:sequential :datahike/SEId]] [:sequential :map]]]
      :ret [:sequential :map]
      :categories [:query :pull]
      :stability :stable
@@ -387,9 +471,29 @@
     ;; =========================================================================
 
     datoms
+    ;; Two branches with NON-OVERLAPPING arities. Both forms the impl accepts —
+    ;; (f db :eavt component…) and (f db {:index .. :components ..}) — used to be
+    ;; declared as two branches that BOTH admitted two arguments; malli's
+    ;; `:function` dispatches on arity, so it took the arg-map one and reported
+    ;; the canonical `(f db :eavt)` as `:malli.core/invalid-input`.
+    ;;
+    ;; So the 2-arity branch now accepts EITHER shape via `:or`, and the
+    ;; component branch starts at THREE (`:+`, one-or-more components). The
+    ;; index keyword is the same enum `SIndexLookupArgs` declares, so a bad
+    ;; index is still caught.
+    ;;
+    ;; The two branches are also load-bearing for CODEGEN, which is why this is
+    ;; not collapsed into one variadic `[:* :any]`: `codegen/java` maps each
+    ;; `[:cat]` element to one positional Java parameter and has no varargs
+    ;; notion, so a single branch emits a single overload and
+    ;; `Datahike.datoms(db, kwd(":eavt"))` stops compiling. Two branches, two
+    ;; overloads — the arity counts here are the generated Java signatures.
     {:args [:function
-            [:=> [:cat :datahike/SDB :datahike/SIndexLookupArgs] [:maybe :datahike/SDatoms]]
-            [:=> [:cat :datahike/SDB :keyword [:* :any]] [:maybe :datahike/SDatoms]]]
+            [:=> [:cat :datahike/SDB
+                  [:or [:enum :eavt :aevt :avet] :datahike/SIndexLookupArgs]]
+             [:maybe :datahike/SDatoms]]
+            [:=> [:cat :datahike/SDB [:enum :eavt :aevt :avet] [:+ :any]]
+             [:maybe :datahike/SDatoms]]]
      :ret [:maybe :datahike/SDatoms]
      :categories [:query :index :advanced]
      :stability :stable
@@ -405,9 +509,29 @@
      :impl datahike.api.impl/datoms}
 
     seek-datoms
+    ;; Two branches with NON-OVERLAPPING arities. Both forms the impl accepts —
+    ;; (f db :eavt component…) and (f db {:index .. :components ..}) — used to be
+    ;; declared as two branches that BOTH admitted two arguments; malli's
+    ;; `:function` dispatches on arity, so it took the arg-map one and reported
+    ;; the canonical `(f db :eavt)` as `:malli.core/invalid-input`.
+    ;;
+    ;; So the 2-arity branch now accepts EITHER shape via `:or`, and the
+    ;; component branch starts at THREE (`:+`, one-or-more components). The
+    ;; index keyword is the same enum `SIndexLookupArgs` declares, so a bad
+    ;; index is still caught.
+    ;;
+    ;; The two branches are also load-bearing for CODEGEN, which is why this is
+    ;; not collapsed into one variadic `[:* :any]`: `codegen/java` maps each
+    ;; `[:cat]` element to one positional Java parameter and has no varargs
+    ;; notion, so a single branch emits a single overload and
+    ;; `Datahike.datoms(db, kwd(":eavt"))` stops compiling. Two branches, two
+    ;; overloads — the arity counts here are the generated Java signatures.
     {:args [:function
-            [:=> [:cat :datahike/SDB :datahike/SIndexLookupArgs] [:maybe :datahike/SDatoms]]
-            [:=> [:cat :datahike/SDB :keyword [:* :any]] [:maybe :datahike/SDatoms]]]
+            [:=> [:cat :datahike/SDB
+                  [:or [:enum :eavt :aevt :avet] :datahike/SIndexLookupArgs]]
+             [:maybe :datahike/SDatoms]]
+            [:=> [:cat :datahike/SDB [:enum :eavt :aevt :avet] [:+ :any]]
+             [:maybe :datahike/SDatoms]]]
      :ret [:maybe :datahike/SDatoms]
      :categories [:query :index :advanced]
      :stability :stable
@@ -419,9 +543,29 @@
      :impl datahike.api.impl/seek-datoms}
 
     rseek-datoms
+    ;; Two branches with NON-OVERLAPPING arities. Both forms the impl accepts —
+    ;; (f db :eavt component…) and (f db {:index .. :components ..}) — used to be
+    ;; declared as two branches that BOTH admitted two arguments; malli's
+    ;; `:function` dispatches on arity, so it took the arg-map one and reported
+    ;; the canonical `(f db :eavt)` as `:malli.core/invalid-input`.
+    ;;
+    ;; So the 2-arity branch now accepts EITHER shape via `:or`, and the
+    ;; component branch starts at THREE (`:+`, one-or-more components). The
+    ;; index keyword is the same enum `SIndexLookupArgs` declares, so a bad
+    ;; index is still caught.
+    ;;
+    ;; The two branches are also load-bearing for CODEGEN, which is why this is
+    ;; not collapsed into one variadic `[:* :any]`: `codegen/java` maps each
+    ;; `[:cat]` element to one positional Java parameter and has no varargs
+    ;; notion, so a single branch emits a single overload and
+    ;; `Datahike.datoms(db, kwd(":eavt"))` stops compiling. Two branches, two
+    ;; overloads — the arity counts here are the generated Java signatures.
     {:args [:function
-            [:=> [:cat :datahike/SDB :datahike/SIndexLookupArgs] [:maybe :datahike/SDatoms]]
-            [:=> [:cat :datahike/SDB :keyword [:* :any]] [:maybe :datahike/SDatoms]]]
+            [:=> [:cat :datahike/SDB
+                  [:or [:enum :eavt :aevt :avet] :datahike/SIndexLookupArgs]]
+             [:maybe :datahike/SDatoms]]
+            [:=> [:cat :datahike/SDB [:enum :eavt :aevt :avet] [:+ :any]]
+             [:maybe :datahike/SDatoms]]]
      :ret [:maybe :datahike/SDatoms]
      :categories [:query :index :advanced]
      :stability :experimental
@@ -479,8 +623,8 @@
     ;; =========================================================================
 
     history
-    {:args [:=> [:cat :datahike/SDB] :any]
-     :ret :any
+    {:args [:=> [:cat :datahike/SDB] :datahike/SDB]
+     :ret :datahike/SDB
      :categories [:temporal :query]
      :stability :stable
      :supports-remote? true
@@ -491,7 +635,7 @@
      :impl datahike.api.impl/history}
 
     since
-    {:args [:=> [:cat :datahike/SDB types/time-point?] :datahike/SDB]
+    {:args [:=> [:cat :datahike/SDB :datahike/time-point?] :datahike/SDB]
      :ret :datahike/SDB
      :categories [:temporal :query]
      :stability :stable
@@ -505,7 +649,7 @@
      :impl datahike.api.impl/since}
 
     as-of
-    {:args [:=> [:cat :datahike/SDB types/time-point?] :datahike/SDB]
+    {:args [:=> [:cat :datahike/SDB :datahike/time-point?] :datahike/SDB]
      :ret :datahike/SDB
      :categories [:temporal :query]
      :stability :stable
@@ -627,7 +771,7 @@
      :stability :stable
      :supports-remote? false
      :referentially-transparent? false
-     :doc "Force a branch to point to the provided db value. WARNING: This overwrites the branch head unconditionally, like git reset --hard. Existing connections to this branch will see stale state and must be released and reconnected."
+     :doc "Force a branch to point to the provided db value. WARNING: This deliberately replaces the branch head, like git reset --hard. On revisioned stores the replacement is conditionally retried so it cannot clobber an update that lands between its read and write. Existing connections to this branch will see stale state and must be released and reconnected."
      :examples [{:desc "Force branch to current db"
                  :code "(force-branch! @conn :experiment #{:db})"}]
      :impl datahike.api.impl/force-branch!}
@@ -742,6 +886,32 @@
                  :code "(unlisten conn :my-listener)"}]
      :impl datahike.core/unlisten!}
 
+    listen-commits
+    {:args [:function
+            [:=> [:cat :datahike/SConnection :any] :any]
+            [:=> [:cat :datahike/SConnection :any :any] :any]]
+     :ret :any
+     :categories [:connection :reactive :versioning]
+     :stability :experimental
+     :supports-remote? false
+     :referentially-transparent? false
+     :doc "Listen once per successful durable writer commit. The callback receives commit identity, parents, branch, store identity, max transaction, the exact durable db-before/db-after batch boundary, and ordered finalized transaction reports. Notifications are local and post-commit. Retaining an event retains its immutable database values. Callback failures do not undo the commit. WARNING: callbacks run on the commit loop; return promptly and use only asynchronous writer operations."
+     :examples [{:desc "Observe durable branch-head transitions"
+                 :code "(listen-commits conn :publisher (fn [{:keys [commit-id parent-commit-ids]}] ...))"}]
+     :impl datahike.core/listen-commits!}
+
+    unlisten-commits
+    {:args [:=> [:cat :datahike/SConnection :any] :map]
+     :ret :map
+     :categories [:connection :reactive :versioning]
+     :stability :experimental
+     :supports-remote? false
+     :referentially-transparent? false
+     :doc "Remove a durable commit listener."
+     :examples [{:desc "Stop observing durable commits"
+                 :code "(unlisten-commits conn :publisher)"}]
+     :impl datahike.core/unlisten-commits!}
+
     ;; =========================================================================
     ;; Schema Operations
     ;; =========================================================================
@@ -775,32 +945,124 @@
     ;; =========================================================================
 
     metrics
-    {:args [:=> [:cat :datahike/SDB] :datahike/SMetrics]
+    {:args [:function
+            [:=> [:cat :datahike/SDB] :datahike/SMetrics]
+            [:=> [:cat :datahike/SDB [:map [:per-entity-counts? {:optional true} :boolean]]] :datahike/SMetrics]]
      :ret :datahike/SMetrics
      :categories [:diagnostics :query]
      :stability :stable
      :supports-remote? true
      :referentially-transparent? true
-     :doc "Returns database metrics (datom counts, index sizes, etc)."
+     :doc "Returns database metrics: datom counts overall, per attribute and for the indexed (AVET) attributes, plus the same for history when kept. Computed from the indices' subtree counts — O(#attributes · log n) — so it is cheap on a large database. `{:per-entity-counts? true}` adds `:per-entity-counts`, a walk over every datom with one map entry per entity."
      :examples [{:desc "Get metrics"
-                 :code "(metrics @conn)"}]
+                 :code "(metrics @conn)"}
+                {:desc "With datoms per entity (a full walk)"
+                 :code "(metrics @conn {:per-entity-counts? true})"}]
      :impl datahike.db/metrics}
 
     gc-storage
     {:args [:function
-            [:=> [:cat :datahike/SConnection types/time-point?] :any]
+            [:=> [:cat :datahike/SConnection :datahike/time-point? [:map [:min-age-ms {:optional true} :int]]] :any]
+            [:=> [:cat :datahike/SConnection :datahike/time-point?] :any]
             [:=> [:cat :datahike/SConnection] :any]]
      :ret :any
      :categories [:maintenance :lifecycle]
      :stability :stable
      :supports-remote? true
      :referentially-transparent? false
-     :doc "Invokes garbage collection on connection's store. Removes old snapshots before given time point."
+     :doc "Invokes garbage collection on connection's store. Removes old snapshots before given time point. `:min-age-ms` spares anything written more recently than that, which is what makes collecting from outside the writer process possible — it must exceed the longest values-then-pointer window any writer can have. When omitted it defaults to 0 under an exclusive local writer (`:writer {:backend :self :writer-ownership :exclusive}`) and to 15 minutes under a shared or remote writer, where another process's commit in flight is invisible to this collector. The default is a bound on one awaited request, not a guarantee: size an explicit value above your longest in-flight window plus the largest clock difference between your processes (the stamps it compares against are each writer's own). Pass `{:min-age-ms 0}` explicitly to sweep without a floor."
      :examples [{:desc "GC all old snapshots"
                  :code "(gc-storage conn)"}
                 {:desc "GC snapshots before date"
-                 :code "(gc-storage conn (java.util.Date.))"}]
+                 :code "(gc-storage conn (java.util.Date.))"}
+                {:desc "Collect from a cron job or offline process: spare anything written in the last 24h"
+                 :code "(gc-storage conn (java.util.Date. 0) {:min-age-ms 86400000})"}]
      :impl datahike.writer/gc-storage!}
+
+    ;; =========================================================================
+    ;; Index Warming (EXPERIMENTAL)
+    ;; =========================================================================
+    ;;
+    ;; A cold reader's wall time is `misses x RTT` with NOTHING overlapping: a
+    ;; scan asks for a node, blocks on the GET, and only then learns the next
+    ;; address. These three walk the index breadth-first instead, fetching each
+    ;; level concurrently — a branch node holds every child address the moment
+    ;; it is materialized, so no prediction is involved. See `datahike.warm`.
+    ;;
+    ;; Three and not more, on purpose. This is experimental surface: adding an
+    ;; entry point later is cheap, removing one is breaking. In particular there
+    ;; is exactly ONE way to scope a warm to a key range — `warm-datoms`, which
+    ;; builds its bounds from datahike's own components->pattern — because a
+    ;; hand-built bound in the wrong permutation warms a valid-but-different
+    ;; subtree silently.
+    ;;
+    ;; `:supports-remote? false` deliberately: a warm moves nodes into the node
+    ;; cache of the process that holds the index. Over HTTP that would be the
+    ;; SERVER's cache, which is a different (and unrequested) operation from the
+    ;; one the caller means.
+    ;;
+    ;; NO trailing `!` on the public names, with the banged fns as `:impl` —
+    ;; the same split `gc-storage` -> `datahike.writer/gc-storage!` uses. In this
+    ;; specification a trailing `!` means the ASYNC variant of a sibling
+    ;; (`transact!`, `merge-db!`, `branch!`), not "has side effects"; every
+    ;; synchronous op is unbanged however destructive it is. A warm is not an
+    ;; async variant of anything, and it changes no database state at all: the
+    ;; db value is immutable and results are identical warm or cold — only
+    ;; latency and GET count move. `clj-name->java-method` also maps a trailing
+    ;; `!` to an `Async` suffix, so a banged name would generate `warmIndexAsync`
+    ;; for a synchronous JVM call.
+
+    warm-index
+    {:args [:function
+            [:=> [:cat :datahike/SDB :datahike/SWarmIndex] :map]
+            [:=> [:cat :datahike/SDB :datahike/SWarmIndex :map] :map]]
+     :ret :map
+     :categories [:maintenance :index :advanced]
+     :stability :experimental
+     :supports-remote? false
+     :referentially-transparent? false
+     :doc "EXPERIMENTAL. Budget-bounded breadth-first warm of ONE whole index into its node cache, fetching each level concurrently instead of discovering it one blocking round trip at a time. Options: :depth (:interior | :with-leaves | integer), :budget, :width, :sync?. Takes no key range on purpose: range scoping has exactly one entry point, warm-datoms, which builds its bounds from datahike's own components->pattern — a hand-built bound in the wrong per-index permutation warms a valid-but-different subtree with no error and no wrong answer, just a warm that misses."
+     :examples [{:desc "Warm the interior (branch levels only) of eavt"
+                 :code "(warm-index @conn :eavt {:depth :interior :budget 2000})"}
+                {:desc "Warm everything, leaves included, with a small budget"
+                 :code "(warm-index @conn :avet {:depth :with-leaves :budget 200})"}]
+     :impl datahike.warm/warm-index!}
+
+    warm-datoms
+    {:args [:function
+            [:=> [:cat :datahike/SDB :datahike/SWarmIndex [:vector :any]] :map]
+            [:=> [:cat :datahike/SDB :datahike/SWarmIndex [:vector :any] :map] :map]]
+     :ret :map
+     :categories [:maintenance :index :advanced]
+     :stability :experimental
+     :supports-remote? false
+     :referentially-transparent? false
+     :doc "EXPERIMENTAL. Warm exactly the subtree a components-scoped scan will read. Mirrors both component-taking scans: without :unbounded? it corresponds to `datoms` (upper bound = the components pattern, cost proportional to the range), with {:unbounded? true} to `seek-datoms` (upper bound = the end of the index, so it is readahead and :budget is the only bound). `components` is the same [e a v tx] prefix those take, in the index's own component order (:avet -> [a v e tx]), and may be shorter or empty. Bounds are built with datahike's own components->pattern, which permutes components per index and resolves idents — which is why this is the only entry point that scopes a warm to a range."
+     :examples [{:desc "Warm what (datoms db :eavt 300) will read"
+                 :code "(warm-datoms @conn :eavt [300])"}
+                {:desc "Warm an avet range, components in avet order"
+                 :code "(warm-datoms @conn :avet [:item/id 300] {:depth :with-leaves})"}
+                {:desc "Read ahead from a seek-datoms position"
+                 :code "(warm-datoms @conn :eavt [300] {:unbounded? true :budget 64})"}]
+     :impl datahike.warm/warm-datoms!}
+
+    warm-db
+    {:args [:function
+            [:=> [:cat :datahike/SDB] :map]
+            [:=> [:cat :datahike/SDB :map] :map]]
+     :ret :map
+     :categories [:maintenance :index :advanced]
+     :stability :experimental
+     :supports-remote? false
+     :referentially-transparent? false
+     :doc "EXPERIMENTAL. Warm every present index of a database, sharing ONE budget round-robin across them so eavt cannot eat it before avet gets any. The connect-time shape, and the one to reach for. Takes warm-index's options plus :indices, the index keys to consider — which covers warming a chosen few, or one. Budget is clamped to 0.8x :store-cache-size, which is entry-counted — warming past it fetches nodes only to evict them. :by-index in the returned report says where the budget went."
+     :examples [{:desc "Warm the interior of every index at connect"
+                 :code "(warm-db @conn)"}
+                {:desc "Spend a fixed budget across all indices, leaves included"
+                 :code "(warm-db @conn {:depth :with-leaves :budget 500})"}
+                {:desc "Narrow it to the indices a workload actually reads"
+                 :code "(warm-db @conn {:indices [:eavt :avet] :budget 500})"}]
+     :impl datahike.warm/warm-db!}
 
     ;; =========================================================================
     ;; Utility Operations

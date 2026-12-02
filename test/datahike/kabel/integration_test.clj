@@ -11,25 +11,26 @@
    4. Server executes transaction, syncs store
    5. Client receives sync, transaction completes
 
-   Uses Fressian serialization with Datahike handlers."
+   Uses CBOR serialization with Datahike handlers."
   (:require [clojure.test :refer [deftest testing is]]
             [clojure.java.io :as io]
             [datahike.api :as d]
-            [datahike.kabel.connector]  ;; registers -connect* :kabel multimethod
+            [datahike.kabel.connector :as connector]  ;; registers -connect* :kabel multimethod
+            [datahike.optimistic :as optimistic]
+            [datahike.migrate :as dm]
             [datahike.kabel.writer :as kw]
             [datahike.connector :refer [release]]
             [hasch.core :as hasch]
             [datahike.kabel.handlers :as handlers]
-            [datahike.kabel.fressian-handlers :as fh]
+            [datahike.kabel.cbor-handlers :as ch]
             [kabel.peer :as peer]
             [kabel.http-kit :refer [create-http-kit-handler!]]
-            [kabel.middleware.fressian :refer [fressian]]
             ;; konserve-sync for store replication
             [konserve.core :as k]
             [datahike.versioning :refer [branch! branch-as-db]]
             [konserve-sync.core :as sync]
-            [konserve-sync.walkers.datahike :as dh-walker]
-            [is.simm.distributed-scope :as ds]
+            [datahike.kabel.walker :as dh-walker]
+            [kabel.remote :as remote]
             [superv.async :refer [<?? S]]
             [clojure.core.async :refer [alts!! timeout <!!]]))
 
@@ -51,6 +52,17 @@
       (finally
         (.close socket)))))
 
+(defn- within
+  "The value of `f`, or an exception after `ms`: a remote call whose reply is
+   lost fails the test instead of hanging the run."
+  [ms what f]
+  (let [fut (future (f))
+        v (deref fut ms ::timed-out)]
+    (if (= ::timed-out v)
+      (do (future-cancel fut)
+          (throw (ex-info (str what " did not answer within " ms " ms") {:ms ms})))
+      v)))
+
 (defn create-temp-dir
   "Generate a unique temporary directory path (konserve will create it)."
   [prefix]
@@ -68,12 +80,19 @@
       (doseq [file (reverse (file-seq dir))]
         (.delete file)))))
 
-(defn datahike-fressian-middleware
-  "Fressian middleware with Datahike type handlers."
-  [peer-config]
-  (fressian (atom fh/read-handlers)
-            (atom fh/write-handlers)
-            peer-config))
+(def datahike-serialization-middleware
+  "CBOR middleware with Datahike type handlers -- frame 14.
+
+  A def rather than a local redefinition: the middleware is one call now, so
+  wrapping it in a test-local fn would only hide which format is under test."
+  ch/datahike-cbor-middleware)
+
+(defn- release-replica! [conn]
+  (release conn)
+  (let [result (<!! (connector/await-release! conn))]
+    (when-not (true? result)
+      (throw (if (instance? Throwable result) result
+                 (ex-info "Replica retirement did not complete" {}))))))
 
 ;; =============================================================================
 ;; Schema
@@ -91,13 +110,88 @@
 ;; Integration Tests
 ;; =============================================================================
 
+(deftest resubscribe-retains-live-replica-and-pending-overlay-after-missed-writes
+  (let [port (get-free-port) url (str "ws://localhost:" port)
+        store-id (random-uuid)
+        server-path (create-temp-dir "resubscribe-server")
+        client-path (create-temp-dir "resubscribe-client")
+        config {:store {:backend :file :path server-path :id store-id}
+                :schema-flexibility :write :keep-history? false}
+        client (atom nil) overlay (atom nil) peers (atom [])]
+    (d/create-database config)
+    (let [server (d/connect config)]
+      (try
+        (d/transact server test-schema)
+        (let [handler (create-http-kit-handler! S url server-id)
+              server-peer (peer/server-peer S handler server-id
+                                            (comp (sync/server-middleware) remote/middleware)
+                                            datahike-serialization-middleware)]
+          (swap! peers conj server-peer)
+          (<?? S (peer/start server-peer))
+          (remote/serve server-peer)
+          (handlers/register-global-handlers! server-peer)
+          (handlers/register-store-for-remote-access! store-id server server-peer)
+          (let [client-peer (peer/client-peer S (random-uuid)
+                                              (comp (sync/client-middleware) remote/middleware)
+                                              datahike-serialization-middleware)]
+            (swap! peers conj client-peer)
+            (remote/serve client-peer)
+            (<?? S (remote/connect S client-peer url))
+            (let [conn (within 15000 "Initial replica sync"
+                               #(<!! (d/connect
+                                      {:store {:backend :file :path client-path :id store-id}
+                                       :schema-flexibility :write :keep-history? false
+                                       :writer {:backend :kabel :peer-id server-id :local-peer client-peer}}
+                                      {:sync? false})))
+                  _ (when (instance? Throwable conn) (throw conn))
+                  _ (reset! client conn)
+                  writer (:writer @conn) store (:store @conn)
+                  view (optimistic/open conn {:prediction-timeout-ms nil :reconciliation-timeout-ms nil})
+                  _ (reset! overlay view)
+                  prediction (optimistic/predict! view [{:db/id -1 :person/name "Draft" :person/age 7}]
+                                                  (constantly false))
+                  changes (atom 0)]
+              (add-watch conn ::resubscribe (fn [& _] (swap! changes inc)))
+              (is (= 1 (count (optimistic/pending view))))
+              ;; Simulate loss of the physical subscription, as Kabel does on
+              ;; socket disposal. The next writes cannot reach this warm conn.
+              (is (true? (<!! (kw/await-topic-release! client-peer store-id 5000))))
+              (d/transact server [{:person/name "Offline evidence" :person/age 42}])
+              (is (nil? (d/q '[:find ?age . :where [?e :person/name "Offline evidence"]
+                               [?e :person/age ?age]] @conn)))
+              (let [epoch (random-uuid) result (connector/resubscribe! conn {:epoch epoch})]
+                (is (identical? result (connector/resubscribe! conn {:epoch epoch})))
+                (is (= {:status :ready :epoch epoch}
+                       (within 15000 "Replica resubscription" #(<!! result)))))
+              (is (identical? writer (:writer @conn)))
+              (is (identical? store (:store @conn)))
+              (is (identical? conn (:conn view)))
+              (is (pos? @changes))
+              (is (= 42 (d/q '[:find ?age . :where [?e :person/name "Offline evidence"]
+                               [?e :person/age ?age]] @conn)))
+              (is (= #{"Draft" "Offline evidence"}
+                     (set (d/q '[:find [?name ...] :where [_ :person/name ?name]] (optimistic/db view)))))
+              (is (= [(:ov-id prediction)] (mapv :ov-id (optimistic/pending view))))
+              ;; Even a fully current cache must confirm its fresh mutable head.
+              (is (= :ready (:status (within 15000 "Unchanged replica handshake"
+                                             #(<!! (connector/resubscribe! conn {:epoch (random-uuid)})))))))))
+        (finally
+          (when-let [view @overlay] (optimistic/close! view))
+          (when-let [conn @client]
+            (release-replica! conn))
+          (doseq [p (reverse @peers)] (<?? S (peer/stop p)))
+          (release server)
+          (d/delete-database config)
+          (delete-dir-recursive server-path)
+          (delete-dir-recursive client-path))))))
+
 (deftest test-full-flow-with-official-api
   (testing "Full flow: d/connect with KabelWriter, d/transact routed to server"
     (let [port (get-free-port)
           url (str "ws://localhost:" port)
           ;; Shared store ID for matching across client/server
           store-id #uuid "7e570000-0000-0000-0000-000000000001"  ; test-full-flow-store
-          store-topic (keyword (str store-id))
+          store-topic store-id  ; the connector subscribes under the store id itself
           server-path (create-temp-dir "full-flow-server")
           client-path (create-temp-dir "full-flow-client")
 
@@ -113,14 +207,14 @@
           server-conn (d/connect server-config)
           _ (d/transact server-conn test-schema)
 
-          ;; Server peer with konserve-sync + distributed-scope + Fressian
+          ;; Server peer with konserve-sync + kabel.remote + Fressian
           handler (create-http-kit-handler! S url server-id)
           server-peer (peer/server-peer S handler server-id
                                         (comp (sync/server-middleware)
-                                              ds/remote-middleware)
-                                        datahike-fressian-middleware)
+                                              remote/middleware)
+                                        datahike-serialization-middleware)
           _ (<?? S (peer/start server-peer))
-          _ (ds/invoke-on-peer server-peer)
+          _ (remote/serve server-peer)
 
           ;; Register global handlers (once per server)
           _ (handlers/register-global-handlers! server-peer)
@@ -132,13 +226,13 @@
           ;; CLIENT SETUP - d/connect handles sync automatically
           ;; =====================================================================
 
-          ;; Client peer with konserve-sync + distributed-scope + Fressian
+          ;; Client peer with konserve-sync + kabel.remote + Fressian
           client-peer (peer/client-peer S client-id
                                         (comp (sync/client-middleware)
-                                              ds/remote-middleware)
-                                        datahike-fressian-middleware)
-          _ (ds/invoke-on-peer client-peer)
-          _ (<?? S (peer/connect S client-peer url))
+                                              remote/middleware)
+                                        datahike-serialization-middleware)
+          _ (remote/serve client-peer)
+          _ (<?? S (remote/connect S client-peer url))
 
           ;; Connect with KabelWriter via d/connect
           ;; (async with :kabel backend, returns channel - we take from it with <!!)
@@ -238,8 +332,8 @@
       ;; CLEANUP
       ;; =====================================================================
 
-      (release client-conn)
-      (sync/unsubscribe-store! client-peer store-topic)
+      (release-replica! client-conn)
+      (<!! (kw/await-topic-release! client-peer store-topic 10000))
       (handlers/unregister-store-for-remote-access! store-id server-peer)
       (<?? S (peer/stop server-peer))
       (release server-conn)
@@ -252,7 +346,7 @@
     (let [port (get-free-port)
           url (str "ws://localhost:" port)
           store-id #uuid "7e570000-0000-0000-0000-000000000002"  ; test-ordering-store
-          store-topic (keyword (str store-id))
+          store-topic store-id  ; the connector subscribes under the store id itself
           server-path (create-temp-dir "ordering-server")
           client-path (create-temp-dir "ordering-client")
 
@@ -267,20 +361,20 @@
           handler (create-http-kit-handler! S url server-id)
           server-peer (peer/server-peer S handler server-id
                                         (comp (sync/server-middleware)
-                                              ds/remote-middleware)
-                                        datahike-fressian-middleware)
+                                              remote/middleware)
+                                        datahike-serialization-middleware)
           _ (<?? S (peer/start server-peer))
-          _ (ds/invoke-on-peer server-peer)
+          _ (remote/serve server-peer)
           _ (handlers/register-global-handlers! server-peer)
           _ (handlers/register-store-for-remote-access! store-id server-conn server-peer)
 
           ;; Client setup - d/connect handles sync automatically
           client-peer (peer/client-peer S client-id
                                         (comp (sync/client-middleware)
-                                              ds/remote-middleware)
-                                        datahike-fressian-middleware)
-          _ (ds/invoke-on-peer client-peer)
-          _ (<?? S (peer/connect S client-peer url))
+                                              remote/middleware)
+                                        datahike-serialization-middleware)
+          _ (remote/serve client-peer)
+          _ (<?? S (remote/connect S client-peer url))
 
           client-config {:store {:backend :file :path client-path :id store-id}
                          :index :datahike.index/persistent-set
@@ -315,8 +409,8 @@
           (is (= 5 (count people)) "All 5 people should exist on server")))
 
       ;; Cleanup
-      (release client-conn)
-      (sync/unsubscribe-store! client-peer store-topic)
+      (release-replica! client-conn)
+      (<!! (kw/await-topic-release! client-peer store-topic 10000))
       (handlers/unregister-store-for-remote-access! store-id server-peer)
       (<?? S (peer/stop server-peer))
       (release server-conn)
@@ -329,7 +423,7 @@
     (let [port (get-free-port)
           url (str "ws://localhost:" port)
           store-id #uuid "7e570000-0000-0000-0000-000000000003"  ; test-listen-store
-          store-topic (keyword (str store-id))
+          store-topic store-id  ; the connector subscribes under the store id itself
           server-path (create-temp-dir "listen-server")
           client-path (create-temp-dir "listen-client")
 
@@ -344,20 +438,20 @@
           handler (create-http-kit-handler! S url server-id)
           server-peer (peer/server-peer S handler server-id
                                         (comp (sync/server-middleware)
-                                              ds/remote-middleware)
-                                        datahike-fressian-middleware)
+                                              remote/middleware)
+                                        datahike-serialization-middleware)
           _ (<?? S (peer/start server-peer))
-          _ (ds/invoke-on-peer server-peer)
+          _ (remote/serve server-peer)
           _ (handlers/register-global-handlers! server-peer)
           _ (handlers/register-store-for-remote-access! store-id server-conn server-peer)
 
           ;; Client setup - d/connect handles sync automatically
           client-peer (peer/client-peer S client-id
                                         (comp (sync/client-middleware)
-                                              ds/remote-middleware)
-                                        datahike-fressian-middleware)
-          _ (ds/invoke-on-peer client-peer)
-          _ (<?? S (peer/connect S client-peer url))
+                                              remote/middleware)
+                                        datahike-serialization-middleware)
+          _ (remote/serve client-peer)
+          _ (<?? S (remote/connect S client-peer url))
 
           client-config {:store {:backend :file :path client-path :id store-id}
                          :index :datahike.index/persistent-set
@@ -393,8 +487,8 @@
 
       ;; Cleanup
       (d/unlisten client-conn listener-key)
-      (release client-conn)
-      (sync/unsubscribe-store! client-peer store-topic)
+      (release-replica! client-conn)
+      (<!! (kw/await-topic-release! client-peer store-topic 10000))
       (handlers/unregister-store-for-remote-access! store-id server-peer)
       (<?? S (peer/stop server-peer))
       (release server-conn)
@@ -407,7 +501,7 @@
     (let [port (get-free-port)
           url (str "ws://localhost:" port)
           store-id #uuid "7e570000-0000-0000-0000-000000000004"  ; test-tiered-store
-          store-topic (keyword (str store-id))
+          store-topic store-id  ; the connector subscribes under the store id itself
           server-path (create-temp-dir "tiered-server")
           client-backend-path (create-temp-dir "tiered-client-backend")
 
@@ -427,10 +521,10 @@
           handler (create-http-kit-handler! S url server-id)
           server-peer (peer/server-peer S handler server-id
                                         (comp (sync/server-middleware)
-                                              ds/remote-middleware)
-                                        datahike-fressian-middleware)
+                                              remote/middleware)
+                                        datahike-serialization-middleware)
           _ (<?? S (peer/start server-peer))
-          _ (ds/invoke-on-peer server-peer)
+          _ (remote/serve server-peer)
           _ (handlers/register-global-handlers! server-peer)
           _ (handlers/register-store-for-remote-access! store-id server-conn server-peer)
 
@@ -439,10 +533,10 @@
           ;; =====================================================================
           client-peer-1 (peer/client-peer S client-id
                                           (comp (sync/client-middleware)
-                                                ds/remote-middleware)
-                                          datahike-fressian-middleware)
-          _ (ds/invoke-on-peer client-peer-1)
-          _ (<?? S (peer/connect S client-peer-1 url))
+                                                remote/middleware)
+                                          datahike-serialization-middleware)
+          _ (remote/serve client-peer-1)
+          _ (<?? S (remote/connect S client-peer-1 url))
 
           ;; Client uses tiered store: memory frontend + file backend
           ;; All components use the same :id for sync to work properly
@@ -493,10 +587,8 @@
       ;; =====================================================================
       ;; DISCONNECT FIRST CLIENT - keep server running for reconnect test
       ;; =====================================================================
-      (sync/unsubscribe-store! client-peer-1 store-topic)
-      (Thread/sleep 200)  ;; Allow pending callbacks to complete
+      (release-replica! client-conn-1)
       (<?? S (peer/stop client-peer-1))
-      (release client-conn-1)
 
       ;; NOTE: Skip server transact here - there's a race condition between
       ;; unsubscribe and write-hook publish that blocks the server transact.
@@ -515,10 +607,10 @@
       ;; =====================================================================
       (let [client-peer-2 (peer/client-peer S #uuid "20000000-0000-0000-0000-000000000003"
                                             (comp (sync/client-middleware)
-                                                  ds/remote-middleware)
-                                            datahike-fressian-middleware)
-            _ (ds/invoke-on-peer client-peer-2)
-            _ (<?? S (peer/connect S client-peer-2 url))
+                                                  remote/middleware)
+                                            datahike-serialization-middleware)
+            _ (remote/serve client-peer-2)
+            _ (<?? S (remote/connect S client-peer-2 url))
 
             ;; Same backend path - should have cached data from first connection
             client-config-2 {:store {:backend :tiered
@@ -548,12 +640,10 @@
           (is (some #(= ["Carol" 35] %) all-people) "Carol should exist from cache"))
 
         ;; Cleanup second connection
-        (sync/unsubscribe-store! client-peer-2 store-topic)
-        (Thread/sleep 100)
-        (<?? S (peer/stop client-peer-2))
-        (release client-conn-2))
+        (release-replica! client-conn-2)
+        (<?? S (peer/stop client-peer-2)))
 
-      ;; =====================================================================
+;; =====================================================================
       ;; FINAL CLEANUP
       ;; =====================================================================
       (handlers/unregister-store-for-remote-access! store-id server-peer)
@@ -574,10 +664,10 @@
           handler (create-http-kit-handler! S url server-id)
           server-peer (peer/server-peer S handler server-id
                                         (comp (sync/server-middleware)
-                                              ds/remote-middleware)
-                                        datahike-fressian-middleware)
+                                              remote/middleware)
+                                        datahike-serialization-middleware)
           _ (<?? S (peer/start server-peer))
-          _ (ds/invoke-on-peer server-peer)
+          _ (remote/serve server-peer)
 
           ;; Register global handlers - no need for scope-specific handlers!
           ;; Global handlers can create databases for any store-id
@@ -586,10 +676,10 @@
           ;; Client peer setup
           client-peer (peer/client-peer S client-id
                                         (comp (sync/client-middleware)
-                                              ds/remote-middleware)
-                                        datahike-fressian-middleware)
-          _ (ds/invoke-on-peer client-peer)
-          _ (<?? S (peer/connect S client-peer url))]
+                                              remote/middleware)
+                                        datahike-serialization-middleware)
+          _ (remote/serve client-peer)
+          _ (<?? S (remote/connect S client-peer url))]
 
       ;; Client creates database on server
       (let [create-config {:store {:backend :file :path server-path :id store-id}
@@ -598,7 +688,7 @@
                            :writer {:backend :kabel
                                     :peer-id server-id
                                     :store-id store-id}}
-            create-result (d/create-database create-config)]
+            create-result (within 60000 "remote create-database" #(d/create-database create-config))]
         (is (map? create-result) "create-database should return result map")
         (is (:success create-result) "create-database should succeed"))
 
@@ -622,7 +712,7 @@
                            :writer {:backend :kabel
                                     :peer-id server-id
                                     :store-id store-id}}
-            delete-result (d/delete-database delete-config)]
+            delete-result (within 60000 "remote delete-database" #(d/delete-database delete-config))]
         (is (map? delete-result) "delete-database should return result map")
         (is (:success delete-result) "delete-database should succeed"))
 
@@ -650,7 +740,7 @@
     (let [port (get-free-port)
           url (str "ws://localhost:" port)
           store-id #uuid "7e570000-0000-0000-0000-000000000003"
-          store-topic (keyword (str store-id))
+          store-topic store-id  ; the connector subscribes under the store id itself
           server-path (create-temp-dir "fork-server")
           client-path (create-temp-dir "fork-client")
           base {:schema-flexibility :write :keep-history? true :branch-history? true}
@@ -667,18 +757,18 @@
 
           handler (create-http-kit-handler! S url server-id)
           server-peer (peer/server-peer S handler server-id
-                                        (comp (sync/server-middleware) ds/remote-middleware)
-                                        datahike-fressian-middleware)
+                                        (comp (sync/server-middleware) remote/middleware)
+                                        datahike-serialization-middleware)
           _ (<?? S (peer/start server-peer))
-          _ (ds/invoke-on-peer server-peer)
+          _ (remote/serve server-peer)
           _ (handlers/register-global-handlers! server-peer)
           _ (handlers/register-store-for-remote-access! store-id server-conn server-peer)
 
           client-peer (peer/client-peer S client-id
-                                        (comp (sync/client-middleware) ds/remote-middleware)
-                                        datahike-fressian-middleware)
-          _ (ds/invoke-on-peer client-peer)
-          _ (<?? S (peer/connect S client-peer url))
+                                        (comp (sync/client-middleware) remote/middleware)
+                                        datahike-serialization-middleware)
+          _ (remote/serve client-peer)
+          _ (<?? S (remote/connect S client-peer url))
           client-config (assoc base
                                :store {:backend :file :path client-path :id store-id}
                                :index :datahike.index/persistent-set
@@ -713,12 +803,147 @@
               "client materializes the incrementally-synced fork")
           (release post)))
 
+      (testing "REMOTE WRITE: a fork client dispatches to the fork writer, not trunk"
+        ;; A konserve-sync subscription is store-topic scoped, so hand it from
+        ;; the trunk connection to the fork connection before reconnecting.
+        (release-replica! client-conn)
+        ;; Await the drain: a subscribe on the same topic before the old one has
+        ;; been released is refused as a duplicate.
+        (<!! (kw/await-topic-release! client-peer store-topic 10000))
+        (handlers/register-store-for-remote-access! store-id pre-conn server-peer)
+        (let [fork-client (<!! (d/connect (assoc client-config :branch :pre-fork)
+                                          {:sync? false}))]
+          (is (not (instance? Throwable fork-client)) "fork client connected")
+          (is (= :pre-fork (:branch (:writer @(:wrapped-atom fork-client)))))
+          (let [report (d/transact fork-client
+                                   [{:person/name "RemoteFork" :person/age 11}])]
+            (is (= 11 (d/q '[:find ?a .
+                             :where [?e :person/name "RemoteFork"]
+                             [?e :person/age ?a]]
+                           (:db-after report))))
+            (is (= 11 (d/q '[:find ?a .
+                             :where [?e :person/name "RemoteFork"]
+                             [?e :person/age ?a]]
+                           @pre-conn)))
+            (is (nil? (d/q '[:find ?a .
+                             :where [?e :person/name "RemoteFork"]
+                             [?e :person/age ?a]]
+                           @server-conn))
+                "trunk remains unchanged"))
+          (release-replica! fork-client)
+          (<!! (kw/await-topic-release! client-peer store-topic 10000))))
+
       ;; cleanup
-      (release client-conn)
-      (sync/unsubscribe-store! client-peer store-topic)
       (handlers/unregister-store-for-remote-access! store-id server-peer)
       (<?? S (peer/stop server-peer))
+      (release (d/connect (assoc server-config :branch :post-fork)))
+      (release pre-conn)
       (release server-conn)
       (d/delete-database server-config)
       (delete-dir-recursive server-path)
       (delete-dir-recursive client-path))))
+
+(deftest test-import-db-through-kabel-writer
+  (testing "`import-db` against a KabelWriter. An import is MANY writer calls,
+            and the source-id -> target-id mapping has to survive between them:
+            it goes out on the tx-report as `:migration` and back in on the next
+            call, because the writer owns the db and the caller cannot reach
+            into its loop. Over kabel that map makes a round trip through CBOR
+            and `reconstruct-tx-report` each time.
+
+            `:batch-size 3` so there are several calls — with one batch the
+            mapping would never have to survive anything, and the test would
+            pass whether or not it does."
+    (let [port (get-free-port)
+          url (str "ws://localhost:" port)
+          store-id #uuid "7e570000-0000-0000-0000-00000000000a"
+          store-topic store-id  ; the connector subscribes under the store id itself
+          server-path (create-temp-dir "import-kabel-server")
+          client-path (create-temp-dir "import-kabel-client")
+          dump-dir (create-temp-dir "import-kabel-dump")
+
+          ;; A source database exported to a dump, with REFS so the id mapping
+          ;; is load-bearing: a ref in a late batch names an entity created in
+          ;; an early one, which is the case the mapping exists for.
+          src-path (create-temp-dir "import-kabel-src")
+          src-config {:store {:backend :file :path src-path
+                              :id #uuid "7e570000-0000-0000-0000-00000000000b"}
+                      :schema-flexibility :write :keep-history? false}
+          _ (d/create-database src-config)
+          src-conn (d/connect src-config)
+          _ (d/transact src-conn [{:db/ident :person/name :db/valueType :db.type/string
+                                   :db/cardinality :db.cardinality/one
+                                   :db/unique :db.unique/identity}
+                                  {:db/ident :person/friend :db/valueType :db.type/ref
+                                   :db/cardinality :db.cardinality/one}])
+          _ (d/transact src-conn [{:person/name "a"} {:person/name "b"}
+                                  {:person/name "c"} {:person/name "d"}])
+          _ (d/transact src-conn [{:person/name "a"
+                                   :person/friend [:person/name "d"]}])
+          _ (dm/export-db @src-conn dump-dir)
+          src-datoms (count (d/datoms @src-conn :eavt))
+          _ (release src-conn)
+
+          server-config {:store {:backend :file :path server-path :id store-id}
+                         :schema-flexibility :write :keep-history? false}
+          _ (d/create-database server-config)
+          server-conn (d/connect server-config)
+
+          handler (create-http-kit-handler! S url server-id)
+          server-peer (peer/server-peer S handler server-id
+                                        (comp (sync/server-middleware)
+                                              remote/middleware)
+                                        datahike-serialization-middleware)
+          _ (<?? S (peer/start server-peer))
+          _ (remote/serve server-peer)
+          _ (handlers/register-global-handlers! server-peer)
+          _ (handlers/register-store-for-remote-access! store-id server-conn server-peer)
+
+          client-peer (peer/client-peer S client-id
+                                        (comp (sync/client-middleware)
+                                              remote/middleware)
+                                        datahike-serialization-middleware)
+          _ (remote/serve client-peer)
+          _ (<?? S (remote/connect S client-peer url))
+          client-config {:store {:backend :file :path client-path :id store-id}
+                         :index :datahike.index/persistent-set
+                         :schema-flexibility :write :keep-history? false
+                         :writer {:backend :kabel
+                                  :peer-id server-id
+                                  :local-peer client-peer}}
+          client-conn (<!! (d/connect client-config {:sync? false}))]
+
+      (when (instance? Throwable client-conn) (throw client-conn))
+      (is (instance? datahike.kabel.writer.KabelWriter
+                     (:writer @(:wrapped-atom client-conn))))
+
+      (let [rep (dm/import-db client-conn dump-dir {:batch-size 3})]
+        (is (map? rep) "import-db must return its report map")
+        (is (pos? (:tx-count rep)))
+
+        (testing "every source datom arrived"
+          (Thread/sleep 500)
+          (is (= src-datoms (count (d/datoms (d/db server-conn) :eavt)))
+              "the server must hold as many datoms as the source did"))
+
+        (testing "and the REF resolved to the right entity — a ref carries a
+                  source eid, so this is wrong unless the mapping survived the
+                  round trip between batches"
+          (is (= "d" (d/q '[:find ?n .
+                            :where [?a :person/name "a"]
+                            [?a :person/friend ?f]
+                            [?f :person/name ?n]]
+                          (d/db server-conn)))
+              "a's friend must be d")))
+
+      (release-replica! client-conn)
+      (<!! (kw/await-topic-release! client-peer store-topic 10000))
+      (handlers/unregister-store-for-remote-access! store-id server-peer)
+      (<?? S (peer/stop server-peer))
+      (release server-conn)
+      (d/delete-database server-config)
+      (d/delete-database src-config)
+      (delete-dir-recursive server-path)
+      (delete-dir-recursive client-path)
+      (delete-dir-recursive src-path)
+      (delete-dir-recursive dump-dir))))

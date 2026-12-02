@@ -3,7 +3,9 @@
    #?(:cljs [cljs.test    :as t :refer-macros [is are deftest testing]]
       :clj  [clojure.test :as t :refer        [is are deftest testing]])
    [datahike.api :as d]
-   [datahike.db :as db])
+   [datahike.db :as db]
+   [datahike.query :as dq]
+   [datahike.query.resolve :as qr])
   (:import [java.util UUID Date])
   #?(:clj
      (:import [clojure.lang ExceptionInfo])))
@@ -41,6 +43,17 @@
                             (d/q '[:find ?e ?height
                                    :where [?e :age]
                                    [(get-else $ ?e :height nil) ?height]] db))))
+
+    (testing "get-else with a VARIABLE default resolves the binding, not the symbol"
+      ;; Regression: the query planner recognized get-else as a fused optional
+      ;; scan and planted the default into result tuples verbatim, so a variable
+      ;; default (here ?age) leaked as the raw symbol '?age instead of its bound
+      ;; value — diverging from the base engine, which resolves it via -call-fn.
+      ;; entities 1/3/4 have no :height -> default to their ?age; entity 2 -> 240.
+      (is (= #{[1 15] [2 240] [3 37] [4 22]}
+             (d/q '[:find ?e ?height
+                    :where [?e :age ?age]
+                    [(get-else $ ?e :height ?age) ?height]] db))))
 
     (testing "get-some"
       (is (= #{[1 :age 15]
@@ -263,6 +276,14 @@
                   #(when (even? %) %))
              #{[2] [4]})))
 
+    #?(:clj
+       (testing "A Var supplied as a function input remains callable"
+         (is (= (d/q '[:find ?x
+                       :in ?in ?f
+                       :where [(?f ?in) ?x]]
+                     41 #'inc)
+                #{[42]}))))
+
     (testing "Result bindings"
       (is (= (d/q '[:find ?a ?c
                     :in ?in
@@ -444,6 +465,72 @@
                                :where [(fun ?e) ?x]]
                              [1]))))
 
+(deftest test-get-else-lookup-ref-entity
+  ;; Every other entity position in a query accepts a lookup ref; get-else and
+  ;; get-some passed theirs straight to `search`, which cast it to a number —
+  ;; a ClassCastException on BOTH engines for a literal, and on the base engine
+  ;; for an entity arriving as a scalar :in binding.
+  (let [db (d/db-with (db/empty-db {:uid {:db/unique :db.unique/identity
+                                          :db/cardinality :db.cardinality/one}})
+                      [{:db/id 100 :uid "u100" :name "alice" :nick "al"}
+                       {:db/id 101 :uid "u101" :name "bob"}])]
+    (testing "literal lookup ref"
+      (is (= #{["al"]} (d/q '[:find ?v :where [(get-else $ [:uid "u100"] :nick "none") ?v]] db)))
+      (is (= #{["none"]} (d/q '[:find ?v :where [(get-else $ [:uid "u101"] :nick "none") ?v]] db)))
+      (is (= #{[[:nick "al"]]} (d/q '[:find ?v :where [(get-some $ [:uid "u100"] :nick) ?v]] db))))
+
+    (testing "lookup ref through :in"
+      (is (= #{[[:uid "u100"] "al"]}
+             (d/q '[:find ?e ?v :in $ ?e
+                    :where [?e :name ?n] [(get-else $ ?e :nick "none") ?v]]
+                  db [:uid "u100"])))
+      (is (= #{[[:uid "u101"] "none"]}
+             (d/q '[:find ?e ?v :in $ ?e
+                    :where [?e :name ?n] [(get-else $ ?e :nick "none") ?v]]
+                  db [:uid "u101"]))))))
+
+(deftest test-get-else-ground-entity
+  ;; `get-else` on a GROUND entity — written literally, or a var the planner
+  ;; replaced with its :in value. The planner recognizes get-else as a fused
+  ;; optional scan, but with no entity var that scan is standalone rather than
+  ;; an entity-group merge, and only the merge path honours the left-outer
+  ;; semantics: a miss emitted nothing instead of the default.
+  (let [db (d/db-with (db/empty-db)
+                      [{:db/id 100 :name "alice" :nick "al"}
+                       {:db/id 101 :name "bob"}])]
+    (testing "literal entity"
+      (is (= #{["al"]} (d/q '[:find ?v :where [(get-else $ 100 :nick "none") ?v]] db)))
+      (is (= #{["none"]} (d/q '[:find ?v :where [(get-else $ 101 :nick "none") ?v]] db)))
+      (is (= #{["none"]} (d/q '[:find ?v :where [(get-else $ 999 :nick "none") ?v]] db))))
+
+    (testing "entity supplied through :in"
+      (is (= #{["al"]}
+             (d/q '[:find ?v :in $ ?E :where [(get-else $ ?E :nick "none") ?v]] db 100)))
+      (is (= #{["none"]}
+             (d/q '[:find ?v :in $ ?E :where [(get-else $ ?E :nick "none") ?v]] db 101))))
+
+    (testing "a free entity var still fuses as an optional scan"
+      (is (= #{[100 "al"] [101 "none"]}
+             (d/q '[:find ?e ?v
+                    :where [?e :name _] [(get-else $ ?e :nick "none") ?v]]
+                  db))))))
+
+(deftest test-predicate-on-unbindable-var
+  ;; A predicate over a var no clause can bind is unresolvable. The base
+  ;; engine's fixpoint resolver raises "Cannot resolve any more clauses";
+  ;; the planner used to return #{} silently — its executors feed the
+  ;; predicate a nil, the resulting IllegalArgumentException is swallowed
+  ;; as "false", and every row is filtered away. Silently dropping an
+  ;; unresolvable clause is what caused #814 and #815; both engines raise.
+  (let [db (d/db-with (db/empty-db) [{:db/id 1 :name "Ivan"}])]
+    (is (thrown-with-msg? ExceptionInfo #"Cannot resolve any more clauses|Insufficient bindings"
+                          (d/q '[:find ?n :where [?e :name ?n] [(> ?x 1)]] db)))
+    (is (thrown-with-msg? ExceptionInfo #"Cannot resolve any more clauses|Insufficient bindings"
+                          (d/q '[:find ?x :where [(> ?x 1)]] db)))
+    (testing "a predicate whose var IS bound later still resolves"
+      (is (= #{["Ivan"]}
+             (d/q '[:find ?n :where [(= ?n "Ivan")] [?e :name ?n]] db))))))
+
 (deftest test-issue-180
   (is (= #{}
          (d/q '[:find ?e ?a
@@ -608,3 +695,159 @@
                             ['(>= ?a1 ?a2 ?a3)]])
                      db)))))))
 
+(deftest test-var-vs-var-predicate-not-pushed-into-index
+  ;; A range/equality predicate over TWO variables is not an index bound. The
+  ;; pushdown analysis used to treat an already-bound variable as a constant and
+  ;; hand the SYMBOL to the index: an AVET slice from '?y to '?y matches nothing,
+  ;; and a range operator casts it to Number and throws.
+  ;;
+  ;; Nothing is lost by declining — one-off scalar inputs are const-folded and
+  ;; value-free prepared scalar inputs carry explicit root-input provenance. A
+  ;; variable that survives without that provenance holds a different value per
+  ;; row, which is exactly what one index bound cannot express.
+  (let [db (d/db-with (db/empty-db {:e {:db/valueType :db.type/ref
+                                        :db/cardinality :db.cardinality/many}})
+                      [{:db/id 100 :e [101]}
+                       {:db/id 101 :e [102]}
+                       {:db/id 102 :e [102]}])]   ;; only 102 links to itself
+    (testing "= against a collection-bound :in var"
+      (is (= #{[100] [101] [102]}
+             (d/q '[:find ?x :in $ [?y ...] :where [?x :e ?v] [(= ?y ?v)]]
+                  db [101 102]))))
+
+    (testing "a var/var predicate inside a negation still constrains"
+      ;; 102 is excluded because it DOES have a self-edge
+      (is (= #{[100] [101]}
+             (d/q '[:find ?a :where [?a :e _] (not-join [?a] [?a :e ?b] [(= ?a ?b)])] db))))
+
+    (testing "a var/var predicate inside a disjunction still matches"
+      (is (= #{[102]}
+             (d/q '[:find ?a :where [?a :e _]
+                    (or-join [?a] (and [?a :e ?b] [(= ?a ?b)]))] db))))
+
+    (testing "a RANGE predicate over two vars inside a negation does not throw"
+      ;; used to be: ClassCastException, Symbol cannot be cast to Number
+      (is (= #{[102]}
+             (d/q '[:find ?a :where [?a :e _] (not-join [?a] [?a :e ?b] [(> ?b ?a)])] db))))
+
+    (testing "the same predicate at top level was always correct"
+      (is (= #{[102]} (d/q '[:find ?a :where [?a :e ?b] [(= ?a ?b)]] db)))))
+
+  (testing "a scalar :in var is const-folded, so its pushdown is preserved"
+    (let [db (d/db-with (db/empty-db {:salary {:db/index true}})
+                        (vec (for [i (range 1 50)] {:db/id i :salary (* i 100)})))]
+      (is (= (d/q '[:find ?e :where [?e :salary ?s] [(> ?s 2000)]] db)
+             (d/q '[:find ?e :in $ ?min :where [?e :salary ?s] [(> ?s ?min)]] db 2000)))
+      #?(:clj
+         (is (re-find #"(?i)pushdown|from-v|>="
+                      (str (d/explain '[:find ?e :in $ ?min
+                                        :where [?e :salary ?s] [(> ?s ?min)]] db 2000)))
+             "scalar :in predicate must still reach the index")))))
+
+#?(:clj
+   (defn shout [s] (clojure.string/upper-case s)))
+
+#?(:clj
+   (deftest test-safe-function-resolution
+     (let [db (-> (db/empty-db)
+                  (d/db-with [{:db/id 1 :name "ivan" :age 15}
+                              {:db/id 2 :name "petr" :age 22}]))
+           unknown? (fn [q & inputs]
+                      (try (apply d/q q db inputs) false
+                           (catch ExceptionInfo e
+                             (and (= :query/where (:error (ex-data e)))
+                                  (boolean (re-find #"Unknown (function|predicate)" (ex-message e)))))))]
+       (binding [qr/*symbol-resolver* qr/safe-symbol-resolver]
+         (testing "under the safe resolver the curated core functions and clojure.string resolve"
+           (is (= #{["IVAN"] ["PETR"]}
+                  (d/q '[:find ?u :where [_ :name ?n] [(clojure.string/upper-case ?n) ?u]] db)))
+           (is (= #{[16] [23]}
+                  (d/q '[:find ?a1 :where [_ :age ?a] [(clojure.core/inc ?a) ?a1]] db)))
+           (is (= #{["petr"]}
+                  (d/q '[:find ?n :where [?e :name ?n] [?e :age ?a] [(even? ?a)]] db)))
+           (is (= #{["ivan"]}
+                  (d/q '[:find ?n :where [?e :name ?n] [(re-find #"^i" ?n)]] db))))
+         (testing "evaluation, I/O and namespace access are refused"
+           (is (unknown? '[:find ?x :where [(load-string "(+ 1 2)") ?x]]))
+           (is (unknown? '[:find ?x :where [(clojure.core/load-string "(+ 1 2)") ?x]]))
+           (is (unknown? '[:find ?x :where [(slurp "/etc/hostname") ?x]]))
+           (is (unknown? '[:find ?x :where [(requiring-resolve (quote clojure.core/inc)) ?x]]))
+           (is (unknown? '[:find ?x :where [(eval 1) ?x]]))
+           (is (unknown? '[:find ?x :where [(read-string "1") ?x]]))
+           (is (unknown? '[:find ?x :where [(deref 1) ?x]])))
+         (testing "vars are not loaded by name, and methods are not called by reflection"
+           (is (unknown? '[:find ?x :where [_ :name ?n] [(datahike.test.query-fns-test/shout ?n) ?x]]))
+           (is (unknown? '[:find ?x :where [_ :name ?n] [(.getBytes ?n) ?x]]))
+           (is (unknown? '[:find ?x :where [_ :name ?n] [(.toUpperCase ?n) ?x]])))
+         (testing "the database itself is not data a curated function may look into"
+           (is (thrown-with-msg? ExceptionInfo #"may not receive a database"
+                                 (d/q '[:find ?c . :where [(get $ :config) ?c]] db)))
+           (is (not (re-find #":config|:backend|:path" (d/q '[:find ?c . :where [(pr-str $) ?c]] db)))
+               "the built-in printer shows a database's identity, not its configuration")
+           (is (thrown? ExceptionInfo (d/q '[:find ?c . :where [(apply get $ [:config]) ?c]] db)))
+           (is (thrown? ExceptionInfo (d/q '[:find ?c . :where [(apply get [$ :config]) ?c]] db))
+               "a literal vector is not substituted, so `$` never reaches the function"))
+         (testing "a subquery and a pull are Datahike functions a client may call"
+           (is (= #{[2]} (d/q '[:find ?c :where [(datahike.api/q [:find (count ?e) . :where [?e :name _]] $) ?c]] db)))
+           (is (= #{[{:name "ivan"}]}
+                  (d/q '[:find ?p :where [?e :name "ivan"] [(datahike.api/pull $ [:name] ?e) ?p]] db))))
+         (testing "an aggregate is resolved the same way"
+           (is (thrown-with-msg? ExceptionInfo #"Unknown aggregate"
+                                 (d/q '[:find (datahike.test.query-fns-test/shout ?n) :where [_ :name ?n]] db)))))
+       (testing "embedded, every bare clojure.core function still resolves"
+         (is (= #{[1] [0]} (d/q '[:find ?b :where [_ :age ?a] [(bit-and ?a 1) ?b]] db)))
+         (is (= #{[15] [23]} (d/q '[:find ?b :where [_ :age ?a] [(bit-or ?a 1) ?b]] db))))
+       (testing "embedded, the resolver is permissive: vars and methods resolve (after the safe run, since compiled plans are cached per query)"
+         (is (= #{["IVAN"] ["PETR"]}
+                (d/q '[:find ?x :where [_ :name ?n] [(datahike.test.query-fns-test/shout ?n) ?x]] db)))
+         (is (= #{["IVAN"] ["PETR"]}
+                (d/q '[:find ?x :where [_ :name ?n] [(.toUpperCase ?n) ?x]] db))))
+       (testing "a registered function resolves under the safe resolver too"
+         (qr/register-fn! 'app/shout shout)
+         (try
+           (binding [qr/*symbol-resolver* qr/safe-symbol-resolver]
+             (is (= #{["IVAN"] ["PETR"]}
+                    (d/q '[:find ?x :where [_ :name ?n] [(app/shout ?n) ?x]] db))))
+           (finally (qr/unregister-fn! 'app/shout)))
+         (is (thrown-with-msg? ExceptionInfo #"qualified symbol" (qr/register-fn! 'shout shout))))
+       (testing "a whole namespace can be registered, optionally under an alias"
+         (let [syms (qr/register-ns! 'datahike.test.query-fns-test 'qf)]
+           (try
+             (is (some #{'datahike.test.query-fns-test/shout 'qf/shout} syms))
+             (binding [qr/*symbol-resolver* qr/safe-symbol-resolver]
+               (is (= #{["IVAN"] ["PETR"]}
+                      (d/q '[:find ?x :where [_ :name ?n] [(qf/shout ?n) ?x]] db))))
+             (finally (run! qr/unregister-fn! syms)))))
+       (testing "a resolver over the process's own registry"
+         (binding [qr/*symbol-resolver* {'app/shout shout}]
+           (is (= #{["IVAN"] ["PETR"]}
+                  (d/q '[:find ?x :where [_ :name ?n] [(app/shout ?n) ?x]] db)))
+           (is (unknown? '[:find ?x :where [(load-string "1") ?x]])))))))
+
+#?(:clj
+   (deftest an-outer-deadline-cancels-a-nested-query
+     (let [query '{:find [?result]
+                   :in [?values]
+                   :where [[(datahike.api/q
+                             {:find [?x ?y]
+                              :in [[?x ...] [?y ...]]
+                              :where [[(not= ?x ?y)]]}
+                             ?values ?values) ?result]]
+                   :timeout 5}
+           e (try
+               (d/q query (range 10000))
+               nil
+               (catch ExceptionInfo e e))]
+       (is (= :datahike/query-timeout (:type (ex-data e))))
+       (is (= 5 (:timeout-ms (ex-data e)))))))
+
+(deftest join-tuples-reads-array-and-vector-tuples
+  ;; Relation tuples are arrays in the engine and vectors where a caller
+  ;; builds a relation by hand. Both must read the same.
+  (let [idxs (to-array [1 0])]
+    (is (= [:b :a :y :x]
+           (vec (dq/join-tuples (to-array [:a :b]) idxs (to-array [:x :y]) idxs))))
+    (is (= [:b :a :y :x]
+           (vec (dq/join-tuples [:a :b] idxs [:x :y] idxs))))
+    (is (= [:b :a :y :x]
+           (vec (dq/join-tuples (to-array [:a :b]) idxs [:x :y] idxs))))))

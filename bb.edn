@@ -1,8 +1,24 @@
 {:min-bb-version "0.8.0"
+ ;; babashka >= 1.13.221 resolves dependencies with its OWN resolver instead of
+ ;; tools.deps on a JVM, and that resolver fails on this project's dependency
+ ;; graph with a cold Maven cache:
+ ;;
+ ;;   Coord of unknown type: {:mvn/version "1", :deps/manifest :mvn, ...}
+ ;;
+ ;; It trips on ordinary transitive artifacts — javax.inject 1 under the built-in
+ ;; :deps alias (`bb prep`), transit-java 1.1.406 under :native-cli — so EVERY
+ ;; `(clojure ...)` task here breaks, which is what turned the native-image CD
+ ;; jobs red from 2026-09-19 on (CI installs the latest bb). Bisected locally
+ ;; with a cold cache: 1.13.220 passes, every release from 1.13.221 through
+ ;; 1.13.226 fails, and with this setting 1.13.226 passes. The JVM resolver is
+ ;; what every bb before 1.13.221 used; the same switch is available as
+ ;; BABASHKA_DEPS_RESOLVER=jvm. Needs `java` on PATH, which the build already
+ ;; requires. Older bb ignores the key.
+ :deps-resolver :jvm
  :pods {org.babashka/tools-deps-native {:version "0.1.7"}
         clj-kondo/clj-kondo {:version "2026.01.19"}}
  :deps {datahike/bb {:local/root "bb"}
-        org.babashka/http-client {:mvn/version "0.4.22"}}
+        org.babashka/http-client {:mvn/version "0.4.24"}}
  :tasks {:requires [[babashka.fs :as fs]
                     [babashka.process :as process]
                     [clojure.edn :as edn]
@@ -12,12 +28,16 @@
                     [tools.clj-kondo :as clj-kondo-tools]
                     [tools.deploy :as deploy]
                     [tools.examples :as examples]
+                    [tools.http-server :as http-server]
                     [tools.npm :as npm]
                     [tools.python :as python]
+                    [tools.reflection :as reflection]
                     [tools.release :as release]
                     [tools.test :as test]
+                    [tools.scratch :as scratch]
                     [tools.version :as version]]
-         :init (do (def config-file "config.edn")
+         :init (do (scratch/ensure-task-run!)
+                   (def config-file "config.edn")
                    (def config (edn/read-string (slurp config-file))))
 
          ; tools
@@ -27,7 +47,16 @@
                 :task (clojure "-M:benchmark" "measure")}
 
          planner-bench {:doc "Planner regression: compiled-vs-base ratio per shape. Pass --assert to gate (exit 1 on regression)."
+                        :depends [prep]
                         :task (apply clojure "-M:bench" "-m" "benchmark.planner-regression" *command-line-args*)}
+
+         footprint {:doc "Storage footprint of a fixed workload per configuration. Pass --assert to gate against benchmark/footprint-baseline.edn, --write-baseline to accept the results."
+                    :depends [prep]
+                    :task (apply clojure "-M:bench" "-m" "benchmark.footprint" *command-line-args*)}
+
+         join-bench {:doc "Ordered join kernels/query regression. Pass --query [--sum] [--scale] [--assert]."
+                     :depends [prep]
+                     :task (apply clojure "-M:bench" "-m" "benchmark.join-strategy" *command-line-args*)}
 
          ffix {:doc "Format source files"
                :depends [prep]
@@ -42,6 +71,10 @@
          lint {:doc "Run clj-kondo linter"
                :require [[pod.borkdude.clj-kondo :as clj-kondo]]
                :task (clj-kondo/print! (clj-kondo/run! {:lint "."}))}
+
+         reflection {:doc "Fail on reflective calls in datahike sources"
+                     :depends [jcompile]
+                     :task (reflection/check)}
 
          test {:doc "Run all tests or restrict to 'native-image', 'back-compat' or a kaocha test id (see tests.edn)"
                :depends [jcompile]
@@ -67,7 +100,7 @@
                 :task (build/clean (-> config :build :clj))}
 
          prep {:doc "Prepare git dependencies (compile Java sources)"
-               :task (clojure "-X:deps prep")}
+               :task (clojure "-X:deps" "prep" ":aliases" "[:test]")}
 
          codegen-java {:doc "Generate Java API bindings from specification"
                        :depends [prep]
@@ -104,9 +137,10 @@
          codegen-clj-kondo {:doc "Generate clj-kondo config from API specification"
                             :depends [prep]
                             :task (clj-kondo-tools/generate-clj-kondo-config!
-                                    "resources/clj-kondo.exports/io.replikativ/datahike/config.edn"
-                                    ".clj-kondo/datahike/datahike/config.edn"
-                                    ".clj-kondo/config.edn")}
+                                    "resources/clj-kondo.exports/io.replikativ/datahike/config.edn")}
+
+         test-clj-kondo-export {:doc "Lint a consumer of datahike.api with the exported clj-kondo config"
+                                :task (clj-kondo-tools/test-export! "resources/clj-kondo.exports/io.replikativ/datahike")}
 
          codegen-all {:doc "Generate all language bindings (TypeScript, Java, Native, Python, ESM)"
                       :depends [codegen-ts codegen-esm codegen-java codegen-native codegen-python]}
@@ -154,36 +188,86 @@
                                :depends [http-server-clean jcompile]
                                :task    (build/compile-java (-> config :build :http-server-clj))}
 
-         http-server-ccompile {:doc  "Compile clojure namespaces for http-server"
-                               :task (build/compile-clojure (-> config :build :http-server-clj))}
-
          http-server-pom {:doc  "Create pom file"
                           :task (build/pom config (-> config :build :http-server-clj))}
 
-         http-server-uber {:doc     "Build jar"
-                           :depends [http-server-jcompile http-server-pom http-server-ccompile version-resource]
-                           :task    (build/uber config (-> config :build :http-server-clj))}
+         http-server-jar {:doc     "Build the thin server jar"
+                           :depends [http-server-jcompile http-server-pom version-resource]
+                           :task    (build/jar config (-> config :build :http-server-clj))}
 
-         http-server-install {:doc  "Install uber jar locally"
+         http-server-uber {:doc     "Build the executable standalone server jar"
+                           :depends [http-server-jar]
+                           :task    (build/uber config (-> config :build :http-server-standalone))}
+
+         http-server-smoke {:doc "Smoke-test the packaged standalone server jar"
+                            :task (http-server/smoke! config)}
+
+         http-server-image {:doc "Build the non-root Datahike server image with Docker or Podman"
+                            :depends [http-server-uber]
+                            :task (http-server/image! config)}
+
+         http-server-container-smoke {:doc "Smoke-test the local Datahike server container"
+                                      :depends [http-server-image]
+                                      :task (http-server/container-smoke! config)}
+
+         http-server-install {:doc  "Install the thin server jar locally"
+                              :depends [http-server-jar]
                               :task (deploy/local config (-> config :build :http-server-clj))}
 
-         http-server-release {:doc     "Build and release jar to GitHub"
+         http-server-clojars {:doc "Deploy the thin server jar to Clojars"
+                              :depends [http-server-jar]
+                              :task (deploy/remote config (-> config :build :http-server-clj))}
+
+         http-server-release {:doc     "Build and release the standalone jar to GitHub"
                               :depends [http-server-uber]
-                              :task    (let [jar (build/jar-path config (-> config :build :http-server-clj))]
-                                         (release/gh-release jar config))}
+                              :task    (let [jar (build/jar-path config (-> config :build :http-server-standalone))]
+                                         (release/gh-release config jar))}
 
          ;; native image
 
          ni-check {:doc "Check for 'native-image' program"
-                   :task (try (shell "which" "native-image")
-                              (println "Program native-image found!")
-                              (catch Exception _
-                                (println "PATH does not contain native-image! Make sure to add your GraalVM to it.")
-                                (System/exit 1)))}
+                   :task (if-let [found (build/native-image-bin)]
+                           (println "Program native-image found:" found)
+                           (do (println "Could not find native-image. Set GRAALVM_HOME or put it on PATH.")
+                               (System/exit 1)))}
+
+         ni-cli-uber {:doc "Build the CLI uber jar (input for the native build)"
+                      :depends [jcompile version-resource]
+                      :task (do (build/compile-clojure (-> config :build :native-cli))
+                                (build/uber config (-> config :build :native-cli)))}
 
          ni-cli {:doc "Build native image cli"
                  :depends [jcompile ni-check version-resource]
-                 :task (clojure "-M:native-cli")}
+                 ;; ONE path on every platform: AOT-compile `config.edn`'s
+                 ;; `:native-cli :src-dirs` into an uber jar against the
+                 ;; `:native-cli` alias's basis, then `native-image -jar`. Windows
+                 ;; needed the jar (a whole classpath as -cp exceeds its
+                 ;; 8191-character command line); POSIX used clj.native-image,
+                 ;; which compiles every namespace under the PROJECT `:paths` and so
+                 ;; broke when #1119 added `src-kabel` there. The explicit
+                 ;; `:src-dirs` decide what goes into dthk, and the flags below
+                 ;; exist once instead of as a hand-kept copy per platform.
+                 :task (do (run 'ni-cli-uber)
+                           (shell (build/native-image-bin)
+                                  "-jar" (build/jar-path config (-> config :build :native-cli))
+                                  "--initialize-at-build-time"
+                                  "--no-fallback"
+                                  ;; The S3 endpoint rules engine resolves an
+                                  ;; endpoint through `RuleUrl.parse`, which calls
+                                  ;; `new java.net.URL(..)`. A native image registers
+                                  ;; no URL protocol handlers by default, so that
+                                  ;; throws and the SDK reports "Custom endpoint
+                                  ;; <uri> was not a valid URI" — which reads like a
+                                  ;; bad config rather than a missing handler.
+                                  "--enable-url-protocols=http,https"
+                                  "-H:IncludeResources=DATAHIKE_VERSION"
+                                  "-H:IncludeResources=DATAHIKE_GIT_SHA"
+                                  ;; 5g, not 4g: konserve-s3 brings the AWS SDK, and
+                                  ;; at 4g the builder thrashes until the deadlock
+                                  ;; watchdog aborts it (exit 30), which reads like a
+                                  ;; hang rather than OOM.
+                                  "-J-Xmx5g"
+                                  "-o" "dthk"))}
 
          ni-ccompile {:doc "Compile clojure namespaces for native-image"
                       :depends [jcompile]
@@ -205,6 +289,9 @@
          npm-clean {:doc "Clean compiled files from npm package directory"
                     :task (npm/clean-npm-package! "npm-package")}
 
+         ts-client-build {:doc "Generate, type-check, and build the TypeScript thin HTTP client"
+                          :task (shell "npm run ts-client-build")}
+
          npm-build {:doc "Build npm package (clean, update version, generate types, compile ClojureScript)"
                     :depends [prep]
                     :task (npm/build-npm-package! config "npm-package")}
@@ -219,13 +306,54 @@
                              (when-not (zero? (:exit result))
                                (System/exit 1))))}
 
+         npm-verify {:doc "Verify built npm runtime, declarations, and tarball manifest"
+                     :task (npm/verify-npm-package! "npm-package")}
+
          node-cljs-test {:doc "Compile and run ClojureScript tests on Node.js"
                          :depends [prep]
                          :task (do
                                  (println "Compiling CLJS node tests...")
+                                 ;; `node-test` already compiles with advanced optimizations.
+                                 ;; `shadow-cljs release` DCEs cljs.test registrations for this
+                                 ;; node-script target, causing a false-green zero-test run.
                                  (shell "npx shadow-cljs compile node-test")
                                  (println "Running CLJS node tests...")
-                                 (shell "node target/out/node-test.js"))}
+                                 (shell {:extra-env {"DATAHIKE_LOG_LEVEL" "off"}}
+                                        "node target/out/node-test.js"))}
+
+         node-remote-test {:doc "Run the thin HTTP client's node tests against a JVM server started for the run"
+                           :depends [prep]
+                           :task (test/node-remote)}
+
+         ts-client-test {:doc "Run the TypeScript thin HTTP client against a JVM server"
+                         :depends [prep]
+                         :task (test/ts-client)}
+
+         cljs-s3-concurrency-test
+         {:doc "Run two independent CLJS Datahike writers against an available S3/MinIO bucket"
+          :task (do
+                  (shell "npx shadow-cljs release node-s3-concurrency")
+                  (shell "node target/out/s3-concurrency.js init")
+                  (let [a (process/process {:out :string :err :string}
+                                           "node target/out/s3-concurrency.js worker a 20")
+                        b (process/process {:out :string :err :string}
+                                           "node target/out/s3-concurrency.js worker b 20")
+                        ar (deref a)
+                        br (deref b)]
+                    (when-not (and (zero? (:exit ar)) (zero? (:exit br)))
+                      (throw (ex-info "Concurrent S3 worker failed" {:a ar :b br})))
+                    (println (:out ar))
+                    (println (:out br))
+                    (let [conflicts (->> [(:out ar) (:out br)]
+                                         (map (fn [output]
+                                                (re-find (re-pattern "S3_WORKER_OK \\w+ (\\d+)") output)))
+                                         (map (fn [match]
+                                                (some-> match second parse-long)))
+                                         (reduce + 0))]
+                      (when-not (pos? conflicts)
+                        (throw (ex-info "Workers did not overlap; fencing was not exercised"
+                                        {:conflicts conflicts}))))
+                    (shell "node target/out/s3-concurrency.js verify 40")))}
 
          browser-test {:doc "Run browser integration tests with Karma (headless Chrome)"
                        :depends [prep]
@@ -251,7 +379,7 @@
 
                                    ;; Compile browser tests
                                    (println "Compiling browser tests...")
-                                   (shell "npx shadow-cljs compile browser-ci")
+                                   (shell "npx shadow-cljs release browser-ci")
 
                                    ;; Run Karma
                                    (println "Running tests with Karma...")

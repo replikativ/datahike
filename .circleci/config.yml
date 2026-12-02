@@ -29,8 +29,11 @@ jobs:
             - deps-{{ checksum "deps.edn" }}
             - deps-
       - run:
+          name: Test scratch cleanup and active-run protection
+          command: bb --config /dev/null --classpath bb/src -m tools.scratch run -- bb --config /dev/null --classpath bb/src:bb/test -m tools.scratch-test
+      - run:
           name: resolve deps
-          command: clojure -A:dev:test:build -P
+          command: bb --config /dev/null --classpath bb/src -m tools.scratch run -- clojure -X:deps prep :aliases '[:dev :test :build]'
       - save_cache:
           key: deps-{{ checksum "deps.edn" }}
           paths:
@@ -51,6 +54,7 @@ jobs:
           root: /home/circleci/
           paths:
             - .m2
+            - .gitlibs
             - .npm
             - replikativ
   format:
@@ -67,6 +71,38 @@ jobs:
           paths:
             - /home/circleci/.m2
             - /home/circleci/.deps.clj
+  clj-kondo-export:
+    executor: tools/clojurecli
+    steps:
+      - attach_workspace:
+          at: /home/circleci
+      - run:
+          name: Compile the Java interfaces the API namespaces import
+          command: clojure -T:build prep-lib
+      - run:
+          name: Regenerate the clj-kondo export
+          command: bb codegen-clj-kondo
+          no_output_timeout: 5m
+      - run:
+          name: Check that the committed export is up to date
+          command: |
+            git status --porcelain resources/clj-kondo.exports
+            git diff --exit-code resources/clj-kondo.exports
+            test -z "$(git status --porcelain resources/clj-kondo.exports)"
+      - run:
+          name: Lint a consumer with the export
+          command: bb test-clj-kondo-export
+          no_output_timeout: 5m
+  reflection:
+    executor: tools/clojurecli
+    steps:
+      - attach_workspace:
+          at: /home/circleci
+      - run:
+          name: Check for reflective calls
+          command: bb reflection
+          no_output_timeout: 10m
+
   native-image:
     executor: tools/clojurecli
     steps:
@@ -129,7 +165,16 @@ jobs:
           at: /home/circleci
       - run:
           name: Planner regression (compiled-vs-base ratio gate)
-          command: clojure -M:bench -m benchmark.planner-regression --assert
+          command: bb planner-bench --assert
+          no_output_timeout: 10m
+  footprint:
+    executor: tools/clojurecli
+    steps:
+      - attach_workspace:
+          at: /home/circleci
+      - run:
+          name: Storage footprint gate (bytes and objects against the baseline)
+          command: bb footprint --assert
           no_output_timeout: 10m
   hitchhiker-tree-test:
     executor: tools/clojurecli
@@ -153,6 +198,46 @@ jobs:
       - run:
           name: Run unittests for hitchhiker-tree index
           command: bb test specs
+          no_output_timeout: 5m
+      - save_cache:
+          key: deps-{{ checksum "deps.edn" }}
+          paths:
+            - /home/circleci/.m2
+            - /home/circleci/.deps.clj
+  datomic-test:
+    executor: tools/clojurecli
+    steps:
+      - attach_workspace:
+          at: /home/circleci
+      - run:
+          # Datomic Pro <-> datahike migration. Needs the `:datomic` alias for the
+          # peer jar; `datomic:mem://` needs no license key or transactor, so this
+          # is an ordinary job rather than an integration one. The namespace lives
+          # on `src-datomic` and the tests on `test-datomic`, reachable from no
+          # other tier — `datahike.migrate.datomic` requires `datomic.api` and
+          # fails to LOAD without it, so being visible elsewhere would break that
+          # tier rather than skip.
+          name: Run Datomic migration tests
+          command: bb test datomic
+          no_output_timeout: 5m
+      - save_cache:
+          key: deps-{{ checksum "deps.edn" }}
+          paths:
+            - /home/circleci/.m2
+            - /home/circleci/.deps.clj
+
+  migrate-test:
+    executor: tools/clojurecli
+    steps:
+      - attach_workspace:
+          at: /home/circleci
+      - run:
+          # Export/import + experimental.diff. Its own tier because the feature
+          # supports exactly one index (the bulk build refuses anything but
+          # persistent-set), so running it once per index backend was 2/3 waste.
+          # See the comment at the top of tests.edn.
+          name: Run export/import (migrate) tests
+          command: bb test migrate
           no_output_timeout: 5m
       - save_cache:
           key: deps-{{ checksum "deps.edn" }}
@@ -208,21 +293,21 @@ jobs:
           at: /home/circleci
       - run:
           name: Prepare dependencies
-          command: clojure -X:deps prep
+          command: bb --config /dev/null --classpath bb/src -m tools.scratch run -- clojure -X:deps prep
       - run:
           name: Start test server
-          command: clojure -M:test -e "(require 'datahike.kabel.browser-test-server) (datahike.kabel.browser-test-server/start-test-server!) (Thread/sleep Long/MAX_VALUE)"
+          command: bb --config /dev/null --classpath bb/src -m tools.scratch run -- clojure -M:test -e "(require 'datahike.kabel.browser-test-server) (datahike.kabel.browser-test-server/start-test-server!) (Thread/sleep Long/MAX_VALUE)"
           background: true
       - run:
           name: Wait for server startup
           command: sleep 20
       - run:
           name: Compile ClojureScript for browser tests
-          command: npx shadow-cljs compile :browser-ci
+          command: bb --config /dev/null --classpath bb/src -m tools.scratch run -- npx shadow-cljs release browser-ci
           no_output_timeout: 5m
       - run:
           name: Run Karma browser tests
-          command: npx karma start --single-run
+          command: bb --config /dev/null --classpath bb/src -m tools.scratch run -- npx karma start --single-run
           no_output_timeout: 5m
   node-cljs-test:
     executor: tools/clojurecli
@@ -233,6 +318,10 @@ jobs:
           name: Run CLJS node tests
           command: bb node-cljs-test
           no_output_timeout: 5m
+      - run:
+          name: Run the thin HTTP client's node tests against a server
+          command: bb node-remote-test
+          no_output_timeout: 10m
       - save_cache:
           key: deps-{{ checksum "deps.edn" }}
           paths:
@@ -248,8 +337,14 @@ jobs:
           command: bb npm-build
           no_output_timeout: 5m
       - run:
-          name: Run npm JS tests
-          command: bb npm-test
+          name: Pack verified npm release artifact
+          command: |
+            mkdir -p /home/circleci/npm-release
+            npm pack ./npm-package --pack-destination /home/circleci/npm-release
+      - persist_to_workspace:
+          root: /home/circleci
+          paths:
+            - npm-release
       - save_cache:
           key: deps-{{ checksum "deps.edn" }}
           paths:
@@ -313,6 +408,23 @@ jobs:
             - .m2
             - .npm
             - replikativ
+  build-http-server:
+    executor: tools/clojurecli
+    steps:
+      - attach_workspace:
+          at: /home/circleci
+      - run:
+          name: Build thin and standalone server jars
+          command: bb http-server-uber
+          no_output_timeout: 10m
+      - run:
+          name: Smoke-test packaged standalone server
+          command: bb http-server-smoke
+          no_output_timeout: 3m
+      - persist_to_workspace:
+          root: /home/circleci/
+          paths:
+            - replikativ/target-http-server
   deploy:
     executor: tools/clojurecli
     steps:
@@ -321,6 +433,32 @@ jobs:
       - run:
           name: Deploy to clojars
           command: bb clojars
+      - run:
+          name: Deploy dedicated HTTP server artifact to Clojars
+          command: bb http-server-clojars
+  npm-publish:
+    docker:
+      - image: cimg/node:22.14
+    working_directory: /home/circleci/replikativ
+    steps:
+      - attach_workspace:
+          at: /home/circleci
+      - run:
+          name: Install OIDC-capable npm CLI
+          command: sudo npm install --global npm@^11.5.1
+      - run:
+          name: Publish verified package to npm
+          command: |
+            TARBALL=$(find /home/circleci/npm-release -name 'datahike-*.tgz' -print -quit)
+            test -n "$TARBALL"
+            VERSION=${TARBALL##*datahike-}
+            VERSION=${VERSION%.tgz}
+            if npm view "datahike@$VERSION" version >/dev/null 2>&1; then
+              echo "datahike@$VERSION is already published; nothing to do."
+              exit 0
+            fi
+            export NPM_ID_TOKEN=$(circleci run oidc get --claims '{"aud":"npm:registry.npmjs.org"}')
+            npm publish "$TARBALL" --access public
   release-jar:
     executor: tools/clojurecli
     steps:
@@ -328,7 +466,12 @@ jobs:
           at: /home/circleci
       - run:
           name: Release jar on GitHub
-          command: bb release jar
+          command: |
+            # The release event starts the GHCR workflow. Upload its required
+            # standalone JAR first; the workflow also retries while the asset
+            # becomes visible.
+            bb release http-server
+            bb release jar
 
 workflows:
   build-test-and-deploy:
@@ -337,6 +480,10 @@ workflows:
           context: ghcr-read-package
           setup_cljs: true
       - build:
+          context: ghcr-read-package
+          requires:
+            - setup
+      - build-http-server:
           context: ghcr-read-package
           requires:
             - setup
@@ -353,6 +500,14 @@ workflows:
           context: ghcr-read-package
           requires:
             - setup
+      - clj-kondo-export:
+          context: ghcr-read-package
+          requires:
+            - setup
+      - reflection:
+          context: ghcr-read-package
+          requires:
+            - setup
       - persistent-set-test:
           context: ghcr-read-package
           requires:
@@ -365,11 +520,23 @@ workflows:
           context: ghcr-read-package
           requires:
             - build
+      - footprint:
+          context: ghcr-read-package
+          requires:
+            - build
       - hitchhiker-tree-test:
           context: ghcr-read-package
           requires:
             - build
       - backward-compatibility-test:
+          context: ghcr-read-package
+          requires:
+            - build
+      - datomic-test:
+          context: ghcr-read-package
+          requires:
+            - build
+      - migrate-test:
           context: ghcr-read-package
           requires:
             - build
@@ -407,9 +574,15 @@ workflows:
               only: main
           requires:
             - format
+            - clj-kondo-export
             - persistent-set-test
+            - persistent-set-test-base-engine
+            - planner-regression
+            - footprint
             - hitchhiker-tree-test
             - backward-compatibility-test
+            - datomic-test
+            - migrate-test
             - integration-test
             - kabel-test
             - browser-test
@@ -417,6 +590,7 @@ workflows:
             - npm-test
             - java-examples-test
             - native-image
+            - build-http-server
       - release-jar:
           context:
             - ghcr-read-package
@@ -425,14 +599,12 @@ workflows:
             branches:
               only: main
           requires:
-            - format
-            - persistent-set-test
-            - hitchhiker-tree-test
-            - backward-compatibility-test
-            - integration-test
-            - kabel-test
-            - browser-test
-            - node-cljs-test
-            - npm-test
-            - java-examples-test
-            - native-image
+            - npm-publish
+      - npm-publish:
+          context:
+            - npm-publish
+          filters:
+            branches:
+              only: main
+          requires:
+            - deploy

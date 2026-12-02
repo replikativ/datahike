@@ -1,6 +1,36 @@
 (ns datahike.index.interface
   "All the functions in this namespace must be implemented for each index type"
-  #?(:cljs (:refer-clojure :exclude [-seq -count -persistent! -flush -lookup])))
+  #?(:cljs (:refer-clojure :exclude [-seq -count -persistent! -flush -lookup]))
+  (:require
+   #?(:clj [clojure.core.cache :as cache]
+      :cljs [cljs.cache :as cache])
+   ;; Only for `warm-result` below — `async+sync` and `go-try-` are MACROS, so
+   ;; ClojureScript needs :refer-macros. Two whole libspecs rather than a reader
+   ;; conditional on the option key; see the note in datahike.gc.
+   #?(:clj  [konserve.utils :refer [async+sync *default-sync-translation*]]
+      :cljs [konserve.utils
+             :refer [*default-sync-translation*]
+             :refer-macros [async+sync]])
+   #?(:clj  [superv.async :refer [go-try-]]
+      :cljs [superv.async :refer-macros [go-try-]])
+   ;; Required on both runtimes: `go-try-` expands into `clojure.core.async/go`,
+   ;; whose state machine names `clojure.core.async` vars — :require-macros
+   ;; alone leaves them undeclared in a cljs build.
+   [clojure.core.async])
+  #?(:cljs (:require-macros [clojure.core.async :refer [go]])))
+
+(def node-cache-key
+  "Key under which a connection hands its storage the node cache it reserved.
+   Set by `datahike.connector` from `datahike.connections/acquire-node-cache!`;
+   read by the index implementation when it builds storage. Absent on the paths
+   that have no connection behind them, which then get a private cache."
+  ::node-cache)
+
+(defn make-node-cache
+  "A fresh, empty node cache bounded by `threshold` entries. Pure: safe to call
+   inside a `swap!` that may retry and discard the result."
+  [threshold]
+  (atom (cache/lru-cache-factory {} :threshold threshold)))
 
 (defprotocol IIndex
   (-all [index] "Returns a sequence of all datoms in the index")
@@ -19,7 +49,37 @@
   (-flush [index backend] "Saves the changes to the index to the given konserve backend")
   (-transient [index] "Returns a transient version of the index")
   (-persistent! [index] "Returns a persistent version of the index")
-  (-mark [index] "Return konserve addresses that should be whitelisted for mark and sweep gc."))
+  (-mark [index] "Return konserve addresses that should be whitelisted for mark and sweep gc.")
+  (-root-node [index] "Returns the in-memory root node of a flushed index, for root fusion (inlining the root into the db-record).")
+  (-warm! [index opts] "EXPERIMENTAL. Prefetch this index's upper levels into whatever node cache it keeps, breadth-first, so a cold reader does not discover them one blocking round trip at a time. See `datahike.index.persistent-set.warm` for the rationale and the option map, and `datahike.warm` for the db-level entry points.
+
+   An index type that has no node cache, or no way to learn a level's addresses before fetching it, implements this as a NO-OP returning `(zero-warm-report opts)` — the point of the protocol is that such a type stays usable through `datahike.api/warm-db` rather than having to be special-cased there. Clojure protocols have no true defaults, so every implementation must say which it is; a type that omits the method entirely will throw, exactly as it does for `-root-node` and `-has-subtree-counts?`.")
+  (-seed-root! [index root-node] "Seeds the in-memory root node after restoring a db-record that inlined it (root fusion). MUTATES the index — call it only on an OWNED, unpublished copy (e.g. the with-storage copy made at attach), never on a stored record's index: records may be shared through the store's cache by every reader of that key. Returns the index."))
+
+(def default-warm-budget
+  "EXPERIMENTAL. Nodes a warm may fetch before it stops. See
+   `datahike.index.persistent-set.warm` on sizing: the interior of a B-tree is
+   ~2/branching-factor of the whole tree, measured, not 1/branching-factor."
+  2000)
+
+(defn zero-warm-report
+  "EXPERIMENTAL. The report of a warm that had nothing to do — the shape every
+   `-warm!` implementation returns, so a caller never has to branch on whether
+   its index type prefetches at all."
+  [opts]
+  {:fetched 0 :by-level [] :rounds 0 :height 0 :by-index {}
+   :budget-left (:budget opts default-warm-budget)
+   :budget-exhausted? false :budget-clamped? false :ms 0.0})
+
+(defn warm-result
+  "EXPERIMENTAL. `report` in the shape the caller's `:sync?` asked for — the
+   value itself when synchronous, a channel carrying it otherwise. `-warm!` is
+   written `async+sync` like the rest of datahike's storage-touching API, so an
+   implementation that has nothing to await still has to answer in both shapes;
+   this is that one line."
+  [report opts]
+  (async+sync (:sync? opts #?(:clj true :cljs false)) *default-sync-translation*
+              (go-try- report)))
 
 (defmulti empty-index
   "Creates an empty index"
@@ -29,6 +89,23 @@
 (defmulti init-index
   "Creates an index with datoms"
   (fn [index-name _store _datoms _index-type _op-count _index-config]
+    index-name))
+
+(defmulti init-index-sorted
+  "Creates an index from datoms ALREADY SORTED in `index-type` order, streaming
+   them into the tree rather than materialising them.
+
+   `init-index` takes any order and sorts in memory (`arrays/asort` over the whole
+   array), which makes it O(n) in heap — fine when a database fits in memory,
+   which is exactly the case a bulk restore is not. This variant is the import
+   path's entry: the caller has already produced the right order with an external
+   merge sort, so the index build never needs more than one node per level.
+
+   The caller OWNS the ordering guarantee. Passing a wrongly ordered seq does not
+   raise here; it produces a tree whose invariants are quietly false. The
+   underlying builder checks, so the failure is loud, but it belongs to the
+   caller's contract rather than this one's."
+  (fn [index-name _store _sorted-datoms _index-type _op-count _index-config]
     index-name))
 
 (defmulti add-konserve-handlers
@@ -56,6 +133,74 @@
   (fn [index-name _index _storage] index-name))
 
 (defmethod with-storage :default [_index-name index _storage] index)
+
+(def counts-complete
+  "What a database's `:meta` holds under `:datahike/index-counts` once every branch
+   of every index is stored with its element count: set when the database is created,
+   and by `datahike.index.recount/recount!`. Writes keep every count
+   (persistent-sorted-set 0.5.148), and a runtime with an older
+   persistent-sorted-set refuses to open the database (`connector/version-check`
+   against `:persistent.set/version`, which a recount raises), so the mark stays
+   true once it is set. Only persistent-set databases carry it.
+
+   A database without it was created by an earlier version. Its indices may hold
+   branches stored without a count -- correct, but a range count that covers one
+   reads its children (#1108)."
+  :complete)
+
+(defn counts-complete? [db]
+  (= counts-complete (get-in db [:meta :datahike/index-counts])))
+
+(defn mark-counts-complete
+  "`meta` with the mark, for an index type whose writes keep every count; `meta`
+   unchanged for any other, which the mark says nothing about."
+  [meta index-name]
+  (if (= :datahike.index/persistent-set index-name)
+    (assoc meta :datahike/index-counts counts-complete)
+    meta))
+
+(defmulti root-count-known?
+  "Does `index` carry its element count in its header? Reads NOTHING from the
+   store -- unlike `-has-subtree-counts?`, which may fetch the root node -- so it is
+   safe on an index root taken straight from a stored database record. True for
+   index types that keep no header count."
+  (fn [index-name _index] index-name))
+
+(defmethod root-count-known? :default [_index-name _index] true)
+
+(def ^:const unknown-count-estimate
+  "What `estimated-count` answers for an index that does not know its count. The
+   planner needs a common scale to order joins by, not a true size."
+  1000000)
+
+(defn estimated-count
+  "The number of elements in `index`, FOR ESTIMATES ONLY: the true count where the
+   index knows it, `unknown-count-estimate` where it does not.
+
+   `-count` on an index whose root has no count (#1108) reads every child of every
+   branch that has none either -- minutes on a remote store. Nothing that merely
+   wants a size to plan with may pay that, or the first query on such a store
+   does. Code that needs the true number calls `-count` and says so."
+  [index-name index]
+  (if (root-count-known? index-name index)
+    (-count index)
+    unknown-count-estimate))
+
+(defmulti count-census
+  "`{:branches n :unknown m}` for `index`: how many branches it has and how many are
+   stored without their element count. Reads every branch and no leaf. nil for an
+   index type that keeps no counts."
+  (fn [index-name _index] index-name))
+
+(defmethod count-census :default [_index-name _index] nil)
+
+(defmulti recount
+  "`index` with every branch counted and every branch that had no count marked to be
+   written with it, or `index` itself when there is nothing to do. The caller commits
+   the result."
+  (fn [index-name _index] index-name))
+
+(defmethod recount :default [_index-name index] index)
 
 ;; Default handlers for missing index implementations
 

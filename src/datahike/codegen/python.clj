@@ -131,6 +131,8 @@
     db "Database dereferencing handled internally via input_format parameter"
     listen "Requires persistent callbacks across FFI boundary - not supported"
     unlisten "Requires persistent callbacks across FFI boundary - not supported"
+    listen-commits "Requires persistent callbacks across FFI boundary - not supported"
+    unlisten-commits "Requires persistent callbacks across FFI boundary - not supported"
     as-of "Returns DB object - use input_format='asof:timestamp_ms' instead"
     since "Returns DB object - use input_format='since:timestamp_ms' instead"
     history "Returns DB object - use input_format='history' instead"
@@ -147,7 +149,13 @@
     branch-as-db "Returns DB object - use input_format='branch:NAME' instead"
     commit-as-db "Returns DB object - use input_format='commit:UUID' instead"
     merge-db! "Async variant - use merge-db (FFI calls are naturally synchronous)"
-    force-branch! "Takes DB value as input + reset-hard semantics - deferred to a follow-up PR"})
+    force-branch! "Takes DB value as input + reset-hard semantics - deferred to a follow-up PR"
+    ;; Index warming (EXPERIMENTAL). A warm prefetches into the node cache of a
+    ;; LIVE connection; the FFI shape connects per call and drops the cache with
+    ;; it, so the whole point of the operation is gone before it returns.
+    warm-index "Prefetches into a live connection's node cache - the FFI shape has no connection to warm"
+    warm-datoms "Prefetches into a live connection's node cache - the FFI shape has no connection to warm"
+    warm-db "Prefetches into a live connection's node cache - the FFI shape has no connection to warm"})
 
 ;; =============================================================================
 ;; Type Derivation: Malli → Python

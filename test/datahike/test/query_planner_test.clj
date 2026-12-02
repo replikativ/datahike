@@ -5,7 +5,9 @@
    [clojure.test :refer [is are deftest testing]]
    [datahike.api :as d]
    [datahike.db :as db]
-   [datahike.query :as q]))
+   [datahike.query :as q]
+   [datahike.array :as arr]
+   [datahike.query.execute :as ex]))
 
 ;; ---------------------------------------------------------------------------
 ;; Test infrastructure
@@ -32,6 +34,11 @@
                    (d/q query db rules))]
     (is (= (set (seq legacy)) (set (seq compiled)))
         (str "Engines disagree on: " (pr-str query)))))
+
+(defn coerce-long
+  "Scalar bind used to model a cheap typed parameter conversion."
+  [value]
+  (long value))
 
 ;; ---------------------------------------------------------------------------
 ;; Test data
@@ -127,6 +134,65 @@
                           '[:find ?e1 ?l ?a :where
                             [?e :name "Ivan"] [?e :age ?a]
                             [?e1 :age ?a] [?e1 :last-name ?l]])))
+
+(deftest indexed-cross-group-value-binding-drives-avet
+  ;; Model the SQL shape:
+  ;;   parent p JOIN fact f ON f.parent_id = p.id
+  ;;   WHERE p.selected ORDER BY f.id LIMIT 10
+  ;;
+  ;; The fact group deliberately contains a broad existence pattern. Static
+  ;; entity-group assembly picks that as its scan and places the indexed
+  ;; parent-id clause in the merge slot. Once the parent group has produced
+  ;; ?join, execution must rotate the indexed clause into the scan slot rather
+  ;; than walk every fact.
+  (let [n 6000
+        schema {:parent/selected {}
+                :parent/id       {}
+                :parent/label    {}
+                :fact/exists     {}
+                :fact/parent     {:db/index true}
+                :fact/id         {}}
+        parents [{:db/id 1 :parent/selected true :parent/id 42 :parent/label "a"}
+                 ;; Same join key, distinct projected row: verifies that
+                 ;; deduplicating AVET seek keys does not lose upstream fan-out.
+                 {:db/id 2 :parent/selected true :parent/id 42 :parent/label "b"}]
+        facts (mapv (fn [i]
+                      {:db/id (+ 100 i)
+                       :fact/exists true
+                       :fact/parent (mod i 100)
+                       :fact/id i})
+                    (range n))
+        db (d/db-with (db/empty-db schema) (into parents facts))
+        query '[:find ?fid ?label
+                :where
+                [?p :parent/selected true]
+                [?p :parent/id ?join]
+                [?p :parent/label ?label]
+                [?f :fact/exists true]
+                [?f :fact/parent ?join]
+                [?f :fact/id ?fid]]
+        expected (into #{} (for [i (range 42 n 100), label ["a" "b"]]
+                             [i label]))
+        seeks (atom 0)
+        orig-seek @#'ex/probe-driven-iterable]
+    ;; Force the relation executor: that is the production path used when SQL
+    ;; ORDER BY/LIMIT and other non-direct post-processing are present.
+    (with-redefs [ex/can-direct-fuse? (constantly false)
+                  ex/probe-driven-iterable
+                  (fn [& args]
+                    (swap! seeks inc)
+                    (apply orig-seek args))]
+      (binding [q/*disable-planner* false q/*query-result-cache?* false]
+        (testing "the indexed child value is parameterized from the parent relation"
+          (is (= expected (d/q query db)))
+          (is (pos? @seeks)
+              "the fact group must use AVET seeks, not scan :fact/exists"))
+        (testing "ordered demand remains a final-stage concern and stays correct"
+          (is (= (take 10 (sort expected))
+                 (d/q {:query query
+                       :args [db]
+                       :order-by '[?fid :asc ?label :asc]
+                       :limit 10}))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Phase 3: OR support
@@ -308,6 +374,26 @@
   (testing "No ORDER BY returns set"
     (let [result (d/q '[:find ?e ?a :where [?e :age ?a]] @test-db)]
       (is (set? result) "Without ORDER BY should return a set"))))
+
+(deftest bounded-order-by-retains-only-the-requested-prefix
+  (let [apply-order-by (var-get (ns-resolve 'datahike.query 'apply-order-by))
+        original-sort clojure.core/sort
+        sorted-size (atom nil)
+        rows (mapv vector (range 1000 0 -1))
+        result (with-redefs [clojure.core/sort
+                             (fn [cmp xs]
+                               (reset! sorted-size (count xs))
+                               (original-sort cmp xs))]
+                 (apply-order-by rows [[0 :asc]] 5 10))]
+    (is (= (mapv vector (range 6 16)) result))
+    (is (= 15 @sorted-size)
+        "the final sort sees LIMIT + OFFSET retained rows, not the full input")))
+
+(deftest bounded-order-by-preserves-stable-ties
+  (let [apply-order-by (var-get (ns-resolve 'datahike.query 'apply-order-by))
+        rows [[:a 1] [:b 1] [:c 1] [:d 2] [:e 3]]]
+    (is (= [[:b 1] [:c 1]]
+           (apply-order-by rows [[1 :asc]] 1 2)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Aggregates — compiled engine must route through relation path correctly
@@ -963,3 +1049,204 @@
     (testing "AVET-seek path returns exactly the matching entities (large target)"
       (is (= expected (binding [q/*disable-planner* false] (d/q query dba dbb))))
       (is (= expected (binding [q/*disable-planner* true] (d/q query dba dbb)))))))
+
+;; ---------------------------------------------------------------------------
+;; A probe set is BOTH a membership filter and a source of index SEEK keys.
+;; Those want opposite representations — a content key so equal-content arrays
+;; collide, and the raw value because an ArrayKey is not the stored value and
+;; is not Comparable. Carrying only one of them cost, at various times, an
+;; empty result, a ClassCastException, and (when the conflict was resolved by
+;; DECLINING arrays) the loss of the seek optimisation altogether.
+
+(deftest array-valued-probe-drives-index-seeks
+  (let [cfg {:store {:backend :memory :id (random-uuid)}
+             :schema-flexibility :write}]
+    (d/create-database cfg)
+    (let [conn (d/connect cfg)]
+      (d/transact conn [{:db/ident :tag :db/valueType :db.type/bytes :db/index true
+                         :db/cardinality :db.cardinality/one}
+                        {:db/ident :nm :db/valueType :db.type/string
+                         :db/cardinality :db.cardinality/one}
+                        {:db/ident :want :db/valueType :db.type/bytes
+                         :db/cardinality :db.cardinality/many}])
+      ;; The SIP seek path engages only when the scan estimate clears
+      ;; `probe-driven-threshold` (2500) times the probe-set size, so this needs
+      ;; MANY datoms sharing ONE value — a small fixture asserts the answer
+      ;; without ever reaching the path.
+      (d/transact conn (vec (for [i (range 6000)]
+                              {:db/id (+ 100 i) :tag (byte-array [1 2 3]) :nm (str "n" i)})))
+      ;; a DIFFERENT array object with equal content: only value semantics match it
+      (d/transact conn [{:db/id 50 :want [(byte-array [1 2 3])]}])
+      (let [db (d/db conn)
+            query '[:find ?n :where [?p :want ?x] [?e :tag ?x] [?e :nm ?n]]
+            seeks (atom 0)
+            orig @#'ex/probe-driven-iterable]
+        (with-redefs [ex/probe-driven-iterable (fn [& args] (swap! seeks inc) (apply orig args))]
+          (binding [q/*disable-planner* false q/*query-result-cache?* false]
+            (testing "the array probe answers correctly"
+              (is (= 6000 (count (d/q query db)))))
+            ;; The ANSWER is the guard against the decline: measured on
+            ;; origin/main with this fixture, the same query returns 0 rows.
+            ;; The seek count is the guard against a future change quietly
+            ;; routing this to a full scan — it does NOT discriminate against
+            ;; main on its own (main also seeks here, it just seeks with a key
+            ;; the index cannot match).
+            (testing "and it does so by SEEKING, not by scanning the attribute"
+              (is (pos? @seeks))))
+          (binding [q/*disable-planner* true q/*query-result-cache?* false]
+            (testing "the relational engine agrees"
+              (is (= 6000 (count (d/q query db)))))))))))
+
+(deftest probe-set-seek-values-are-deduplicated
+  ;; The seek list is parallel to the membership set, and the temporal branch
+  ;; builds one index slice PER value in it and concatenates. A duplicate would
+  ;; duplicate its whole slice — silently doubling rows — so `probe-set-add`
+  ;; appends only when the key was new.
+  ;;
+  ;; Asserted on the STRUCTURE, not through `d/q`: a query returns a SET, so
+  ;; duplicated rows collapse before any assertion sees them, and an aggregate
+  ;; dedupes its input projection. This test was first written as a query and
+  ;; PASSED with the dedupe removed — measured — which made it no guard at all.
+  (let [ps (#'ex/make-probe-set 8)
+        b1 (byte-array [1 2 3])
+        b2 (byte-array [1 2 3])          ; equal content, distinct object
+        b3 (byte-array [9])]
+    (#'ex/probe-set-add ps b1)
+    (#'ex/probe-set-add ps b2)
+    (#'ex/probe-set-add ps b3)
+    (testing "an equal-content array is not a second member"
+      (is (= 2 (#'ex/probe-set-size ps))))
+    (testing "and not a second SEEK value — the one that doubles rows"
+      (is (= 2 (count (#'ex/probe-set-seek-vals ps)))))
+    (testing "membership answers by value, for a third distinct object"
+      (is (boolean (#'ex/probe-set-contains? ps (byte-array [1 2 3])))))
+    (testing "seek values are the RAW arrays, never the wrapped keys"
+      (is (every? arr/value-array? (#'ex/probe-set-seek-vals ps))))))
+
+(deftest scalar-bind-cardinality-drives-downstream-index-selection
+  ;; A scalar function emits one output tuple per input tuple. Losing that
+  ;; cardinality made the entity group drive from the 5k-row presence attr
+  ;; rather than the unique id produced by the bind — a point lookup became a
+  ;; full table scan. SQL parameter coercion is one real-world instance of this
+  ;; ordinary Datalog shape.
+  (let [db (d/db-with
+            (db/empty-db {:item/id      {:db/unique :db.unique/identity}
+                          :item/present {:db/index true}
+                          :item/value   {}})
+            (mapv (fn [i]
+                    {:item/id i :item/present true :item/value (str "v" i)})
+                  (range 5000)))
+        ;; Patterns deliberately precede their scalar producer. Datalog clause
+        ;; order is not semantic, and SQL normalization emits this shape.
+        query '[:find ?value :in $ ?raw :where
+                [?e :item/id ?id]
+                [?e :item/present true]
+                [?e :item/value ?value]
+                [(datahike.test.query-planner-test/coerce-long ?raw) ?id]]
+        explanation (q/explain query db 2500)]
+    (testing "the scalar output retains the one-row input cardinality"
+      ;; The scan op retains its base AEVT annotation; at execution the bound
+      ;; ?id relation turns it into an AVET point seek through SIP. The critical
+      ;; plan choice is that this selective clause drives the entity group.
+      (is (re-find #"scan: \[\?e :item/id \?id\]"
+                   explanation)))
+    (testing "both engines return the same point result"
+      (assert-engines-agree db query [2500])
+      (is (= #{["v2500"]} (d/q query db 2500))))))
+
+(deftest unrelated-scalar-input-preserves-range-scan-cardinality
+  ;; SQL queries commonly carry scalar parameters that do not occur in every
+  ;; pattern. Merely having one used to make plan-pattern-op recompute each
+  ;; pattern's bound-aware estimate from its unfiltered base, erasing an AVET
+  ;; range estimate. The presence marker then won the scan slot and the indexed
+  ;; range was demoted to an EAVT merge, turning a small range into a full scan.
+  (let [db (d/db-with
+            (db/empty-db {:item/id      {:db/unique :db.unique/identity}
+                          :item/present {:db/index true}})
+            (mapv (fn [i] {:item/id i :item/present true}) (range 1000)))
+        query '[:find ?e :in $ ?unused :where
+                [?e :item/present true]
+                [?e :item/id ?id]
+                [(< ?id 10)]]
+        explanation (q/explain query db :unrelated)]
+    (testing "the AVET range remains the driving scan"
+      (is (re-find #"scan: \[\?e :item/id \?id\] \[avet\]"
+                   explanation)))
+    (testing "the optimization preserves query semantics"
+      (assert-engines-agree db query [:unrelated])
+      (is (= 10 (count (d/q query db :unrelated)))))))
+
+(deftest bound-unindexed-filter-separates-scan-work-from-output-cardinality
+  ;; Every candidate scan reads 5k datoms, but :item/category emits only 50
+  ;; matches. Driving from it avoids category lookups for the other 4,950
+  ;; entities; treating scanned datoms as emitted rows instead drove from the
+  ;; non-selective presence marker.
+  (let [db (d/db-with
+            (db/empty-db {:item/id      {:db/unique :db.unique/identity}
+                          :item/present {:db/index true}
+                          :item/category {}
+                          :item/value   {}})
+            (mapv (fn [i]
+                    {:item/id i
+                     :item/present true
+                     :item/category (mod i 100)
+                     :item/value (str "v" i)})
+                  (range 5000)))
+        query '[:find ?id :in $ ?raw :where
+                [?e :item/category ?category]
+                [?e :item/present true]
+                [?e :item/id ?id]
+                [(datahike.test.query-planner-test/coerce-long ?raw) ?category]]
+        explanation (q/explain query db 42)]
+    (testing "the selective unindexed attribute drives the fused scan"
+      (is (re-find #"scan: \[\?e :item/category \?category\]" explanation)))
+    (testing "the optimization preserves results on both engines"
+      (assert-engines-agree db query [42])
+      (is (= 50 (count (d/q query db 42)))))))
+
+;; ---------------------------------------------------------------------------
+;; Direct path: a group that is both a consumer and a producer
+;;
+;; [?ea :n ?a] [?eb :n ?b] [?d :m ?ea] [?d :m ?eb] planned as
+;;   SCAN[?ea :n] -> ENTITY-GROUP(?d){scan [?d :m ?ea], merge [?d :m ?eb]} -> SCAN[?eb :n]
+;; because dp-order-groups only extends via connected groups and the two 1-row
+;; name scans share no variable. The middle group is a consumer (of ?ea) AND a
+;; producer (of ?eb). The direct executor's consumer branch never publishes
+;; probe collections for downstream consumers, so the trailing scan was skipped
+;; and the query answered with the fan-out of ?ea instead of the intersection.
+;; Surfaced by an ansatz Mathlib catalogue spike ("declarations mentioning BOTH
+;; Finset.sum and Nat.choose": truth 13, planned 2,148).
+
+(def ^:private chain-db
+  (delay
+    (d/db-with (db/empty-db {:n {:db/unique :db.unique/identity}
+                             :m {:db/valueType   :db.type/ref
+                                 :db/cardinality :db.cardinality/many}})
+               [{:db/id 1 :n "c0"} {:db/id 2 :n "c1"} {:db/id 3 :n "c2"} {:db/id 4 :n "c3"}
+                {:db/id 10 :n "d0" :m [2 3]}      ; c1 c2   <- in c1∩c2
+                {:db/id 11 :n "d1" :m [2]}        ; c1
+                {:db/id 12 :n "d2" :m [3]}        ; c2
+                {:db/id 13 :n "d3" :m [2 4]}      ; c1 c3
+                {:db/id 14 :n "d4" :m [1 2 3]}    ; c0 c1 c2 <- in c1∩c2 and c0∩c1∩c2
+                {:db/id 15 :n "d5" :m [1 3]}      ; c0 c2
+                {:db/id 16 :n "d6" :m [2 3 4]}    ; c1 c2 c3 <- in c1∩c2
+                {:db/id 17 :n "d7" :m [4]}        ; c3
+                {:db/id 18 :n "d8" :m [1]}        ; c0
+                {:db/id 19 :n "d9" :m [2 3]}])))  ; c1 c2   <- in c1∩c2
+
+(deftest test-direct-path-consumer-producer-chain
+  (let [db @chain-db
+        Q '[:find ?d :in $ ?a ?b :where [?ea :n ?a] [?eb :n ?b] [?d :m ?ea] [?d :m ?eb]]]
+    (testing "two same-attribute merges whose value vars are bound by upstream patterns"
+      (is (= #{[10] [14] [16] [19]} (set (d/q Q db "c1" "c2")))
+          "the intersection, not the fan-out of the first-bound side")
+      (is (= #{[10] [14] [16] [19]} (set (d/q Q db "c2" "c1"))))
+      (assert-engines-agree db Q ["c1" "c2"])
+      (assert-engines-agree db Q ["c2" "c1"]))
+    (testing "the emitted probe var in :find, a third way, and a trailing clause"
+      (assert-engines-agree db '[:find ?d ?eb :in $ ?a ?b :where [?ea :n ?a] [?eb :n ?b] [?d :m ?ea] [?d :m ?eb]] ["c1" "c2"])
+      (is (= #{[14]} (set (d/q '[:find ?d :in $ ?a ?b ?c :where [?ea :n ?a] [?eb :n ?b] [?ec :n ?c] [?d :m ?ea] [?d :m ?eb] [?d :m ?ec]] db "c0" "c1" "c2"))))
+      (assert-engines-agree db '[:find ?d :in $ ?a ?b ?c :where [?ea :n ?a] [?eb :n ?b] [?ec :n ?c] [?d :m ?ea] [?d :m ?eb] [?d :m ?ec]] ["c0" "c1" "c2"])
+      (assert-engines-agree db '[:find ?dn :in $ ?a ?b :where [?ea :n ?a] [?eb :n ?b] [?d :m ?ea] [?d :m ?eb] [?d :n ?dn]] ["c1" "c2"]))
+    (testing "the :in-bound form was already correct and stays on the direct path"
+      (is (= #{[10] [14] [16] [19]} (set (d/q '[:find ?d :in $ ?ea ?eb :where [?d :m ?ea] [?d :m ?eb]] db 2 3)))))))

@@ -9,6 +9,7 @@
    [datahike.test.utils :refer [setup-db conn-id]]
    [datahike.constants :as const]
    [datahike.db :as db]
+   [datahike.migrate.fs :as fs]
    [datahike.api :as d]))
 
 (defn upsert-helper
@@ -29,6 +30,8 @@
                              projected-vec}))]
     (testing "Against an entry in the projection area,"
       (testing "we are in a projection"
+        ;; NOTE: :op-buf here is the hitchhiker-tree's own Bε operation buffer — unrelated to
+        ;; persistent-sorted-set's diff-buf. Do NOT rename.
         (is (= (:key (first (:op-buf tree))) projected-vec)))
       (testing "basic lookup works"
         (is (= [[1 :age 44 1] nil] (first (msg/lookup-fwd-iter tree [1 :age 44 1])))))
@@ -103,10 +106,10 @@
       (d/release conn)))
 
   (testing "simple upsert and history"
-    (let [txs  [[:db/add 199 :name "Peter"]
-                [:db/add 199 :name "Ptr"]]
-          conn (connect)]
-      (is (d/transact conn txs))
+    (let [conn (connect)]
+      ;; two transactions: within one, only the last value would be recorded
+      (is (d/transact conn [[:db/add 199 :name "Peter"]]))
+      (is (d/transact conn [[:db/add 199 :name "Ptr"]]))
       (is (not (d/datoms @conn :eavt 199 :name "Peter"))) ;; no history
       (is (d/datoms (d/history @conn) :eavt 199 :name "Peter"))
       (d/release conn)))
@@ -168,18 +171,15 @@
                           [:db/add [:name "Bob"] :age 15]
                           [:db/add [:name "Alice"] :age 10]
                           [:db/add [:name "Alice"] :age 1]])
+        ;; the transaction's net effect: 20 and 10 only passed through
         (is (= #{[25 (+ const/tx0 1) true]
                  [25 (+ const/tx0 2) false]
-                 [20 (+ const/tx0 2) true]
-                 [20 (+ const/tx0 2) false]
-                 [10 (+ const/tx0 2) true]
-                 [10 (+ const/tx0 2) false]
                  [1 (+ const/tx0 2) true]}
                (d/q query (d/history @conn))))
         (d/release conn)))))
 
 (deftest upsert-read-handlers
-  (let [config {:store {:backend :file :path "/tmp/upsert-read-handlers" :id #uuid "ab1d0000-0000-0000-0000-000000000001"}
+  (let [config {:store {:backend :file :path (fs/temp-store-path! "dh-upsert-read-handlers") :id #uuid "ab1d0000-0000-0000-0000-000000000001"}
                 :schema-flexibility :write
                 :keep-history? false}
         schema [{:db/ident       :block/string

@@ -189,7 +189,40 @@
     :db/ident :dh.ref/type
     :db/valueType :db.type/keyword
     :db/cardinality :db.cardinality/one
-    :db/doc "Cross-db reference: link predicate (application vocabulary)"}])
+    :db/doc "Cross-db reference: link predicate (application vocabulary)"}
+   ;; Under :attribute-refs? a :db/valueType is a REF to the entity naming the
+   ;; type, so a builtin value type must have a stable system entity id — without
+   ;; one, `[:db/add <attr> :db/valueType :db.type/store-ref]` resolves to nil and
+   ;; the schema transaction is rejected. APPENDED (never inserted): the ids of
+   ;; existing system entities are on disk in every attribute-refs database.
+   {:db/id 52
+    :db/ident :db.type/store-ref}
+   ;; Attribute-value constraints (opt-in). Full specs inline (like
+   ;; :db.valid/*) so `ref-implicit-schema` conveys cardinality — needed
+   ;; because :db.attr/preds is many-valued and must be recognized as such
+   ;; under :attribute-refs? too. IDs reassigned 47/48 → 53/54 on rebase onto
+   ;; main (which took 47-52 for :dh.ref/* + :db.type/store-ref).
+   {:db/id 53
+    :db/ident :db/maxLength
+    :db/valueType :db.type/long
+    :db/cardinality :db.cardinality/one}
+   {:db/id 54
+    :db/ident :db.attr/preds
+    :db/valueType :db.type/symbol
+    :db/cardinality :db.cardinality/many}
+   ;; Entity specs. Under :attribute-refs? a datom names its attribute by entity
+   ;; id, so without a system entity a spec `{:db.entity/attrs [...]}` resolved
+   ;; to attribute nil and could not be transacted. Types as in
+   ;; `implicit-schema-spec`. `:db/ensure` needs none: it is read off the entity
+   ;; map and never stored. APPENDED, like 52-54.
+   {:db/id 55
+    :db/ident :db.entity/attrs
+    :db/valueType :db.type/keyword
+    :db/cardinality :db.cardinality/many}
+   {:db/id 56
+    :db/ident :db.entity/preds
+    :db/valueType :db.type/symbol
+    :db/cardinality :db.cardinality/many}])
 
 (def ^:const system-entities
   "Holds the entity IDs of system attributes"
@@ -230,7 +263,8 @@
    :dh.ref/db     {:db/index true}
    :dh.ref/value  {:db/index true}
    :db.entity/attrs {:db/cardinality :db.cardinality/many}
-   :db.entity/preds {:db/cardinality :db.cardinality/many}})
+   :db.entity/preds {:db/cardinality :db.cardinality/many}
+   :db.attr/preds {:db/cardinality :db.cardinality/many}})
 
 (def ^:const ref-implicit-schema
   "Maps attribute names to the attribute's specification"
