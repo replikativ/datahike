@@ -1417,6 +1417,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 - generalize interface to indices
 - integration factui/reactive?
 
+[#902]: https://github.com/replikativ/datahike/pull/902
 [#1224]: https://github.com/replikativ/datahike/pull/1224
 [#1129]: https://github.com/replikativ/datahike/pull/1129
 [#1210]: https://github.com/replikativ/datahike/pull/1210
