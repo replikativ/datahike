@@ -6,6 +6,7 @@
             [datahike.store :as ds]
             [datahike.index.interface :as dii]
             [datahike.writing :as dsi]
+            [datahike.online-gc :as online-gc]
             [datahike.config :as dc]
             [datahike.tools :as dt #?(:clj :refer :cljs :refer-macros) [meta-data]]
             [datahike.writer :as w]
@@ -268,8 +269,10 @@
         ;; caps are creation-time defaults the connect config may lack (or hold a
         ;; different explicit value for — stored wins), so exclude them here.
         cap-keys (cons :value-caps (keys dc/default-value-caps))
-        config (apply dissoc config :name :search-cache-size :store-cache-size cap-keys)
-        stored-config (apply dissoc stored-config :initial-tx :name :search-cache-size :store-cache-size cap-keys)
+        ;; :online-gc is a runtime choice of the connecting process (and must be,
+        ;; so a database created with online GC on can switch it off).
+        config (apply dissoc config :name :search-cache-size :store-cache-size :online-gc cap-keys)
+        stored-config (apply dissoc stored-config :initial-tx :name :search-cache-size :store-cache-size :online-gc cap-keys)
         stored-config (merge {:writer dc/self-writer} stored-config)
         stored-config (if (empty? (:index-config stored-config))
                         (dissoc stored-config :index-config)
@@ -377,8 +380,12 @@
               config
               store-fixed-record-keys))))
 
+(def ^:private online-gc-deprecation-warned? (atom false))
+
 (defn- check-online-gc-compatible
-  "Online GC and diff-buf are not compatible; refuse the combination at connect.
+  "Refuse online GC at connect where it frees nodes something else still names:
+   under diff-buf (below), with a commit graph, or with fused roots (in the body).
+   Warn once that online GC is deprecated.
 
    Online GC reclaims blobs from persistent-sorted-set's `markFreed` stream, which pss
    documents as a HINT rather than a reachability claim. Under diff-buf that hint is only
@@ -401,15 +408,22 @@
    Offline GC (`d/gc-storage`) is unaffected — it derives reachability itself instead of
    trusting the hint, and is the supported way to reclaim on a diff-buf database."
   [config]
-  (let [dbs (get-in config [:index-config :diff-buf-size] 0)]
-    (when (and (get-in config [:online-gc :enabled?])
-               (pos? dbs)
-               (not (:allow-unsafe-config config)))
+  (let [dbs (get-in config [:index-config :diff-buf-size] 0)
+        enabled? (get-in config [:online-gc :enabled?])
+        unsafe-ok? (:allow-unsafe-config config)]
+    (when (and enabled? (pos? dbs) (not unsafe-ok?))
       (log/raise "Online GC is not compatible with diff-buf; use offline GC (d/gc-storage)."
                  {:type           :online-gc-incompatible-with-diff-buf
                   :diff-buf-size  dbs
                   :remedy         "Set :online-gc {:enabled? false}, or create the database with :diff-buf-size 0, or run d/gc-storage instead."
-                  :config         config})))
+                  :config         config}))
+    ;; Commit records and fused roots keep naming nodes online GC frees; both are
+    ;; create-time fixed, so an existing database cannot be made safe.
+    (online-gc/assert-safe-config! config)
+    (when (and enabled? (compare-and-set! online-gc-deprecation-warned? false true))
+      (log/warn :datahike/online-gc-deprecated
+                (str "Online GC (:online-gc) is deprecated and will be removed in 0.9."
+                     " Use offline GC, e.g. datahike.gc/start-background-gc! with :history-window-ms."))))
   config)
 
 (defn- normalize-config [cfg]

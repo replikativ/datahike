@@ -13,6 +13,29 @@ When something is added, it's typically marked *Experimental*. When the API cont
   also compared as strings, which would have refused a store written by
   konserve 0.9.999 once konserve 0.9.1000 is loaded. An unknown version now
   never reads as older, and versions compare by their numbers. (0.8, [#902])
+- **An attribute that still has data can no longer be removed under
+  `:attribute-refs?`** — `[:db/retractEntity [:db/ident :name]]` (or retracting
+  its `:db/ident`) succeeded on an attribute with datoms, leaving them under an
+  id no schema describes: queries by the attribute found nothing and
+  `pull '[*]` threw "Attribute ref not found". The same happened when the
+  transaction handed the ident to another entity. An attribute entity that
+  loses its ident must now have no current or history datoms; retract the
+  data first (on a database without history), or migrate it to a new
+  attribute. Renaming stays allowed. (0.8, [#532], [#1235])
+- **Online GC is refused where it loses data, and deprecated** — online GC
+  frees the nodes a commit replaced, but a database that keeps commit records
+  (`:commit-graph?`, on by default) or fuses index roots
+  (`:fuse-index-roots?`) still names them: older commits then read another
+  tree's datoms or fail, and with fused roots a later `gc-storage!` could
+  delete the live database. `create-database` and connect now refuse
+  `:online-gc {:enabled? true}` on such a database with `:online-gc-unsafe`,
+  and `online-gc!` skips it when called directly. Both settings are fixed at
+  creation, so existing databases switch online GC off — `:online-gc` is now
+  chosen per connect rather than compared with the stored config — and use
+  offline GC: `datahike.gc/start-background-gc!` with `:history-window-ms`
+  keeps the store bounded. Online GC stays available on databases created with
+  `:commit-graph? false` and without fused roots, warns that it is deprecated,
+  and is removed in 0.9. (0.8, [#1233])
 - **Purging history works on ClojureScript** — `:db.history.purge/before` called
   the JVM's `Date.before`, so on Node and in the browser it failed with a
   TypeError. It now uses the cross-platform date comparison, and the purge
@@ -1422,6 +1445,9 @@ Thanks to all the contributors and the community for helping on this release. Sp
 - integration factui/reactive?
 
 [#902]: https://github.com/replikativ/datahike/pull/902
+[#1235]: https://github.com/replikativ/datahike/pull/1235
+[#1233]: https://github.com/replikativ/datahike/pull/1233
+[#532]: https://github.com/replikativ/datahike/issues/532
 [#870]: https://github.com/replikativ/datahike/pull/870
 [#1224]: https://github.com/replikativ/datahike/pull/1224
 [#1129]: https://github.com/replikativ/datahike/pull/1129

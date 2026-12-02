@@ -2597,6 +2597,27 @@
   (let [old-schema (dbi/-schema db-before)
         new-schema (dbi/-schema db-after)]
     (when-not (identical? old-schema new-schema)
+      ;; Under :attribute-refs? a datom names its attribute by ENTITY, so
+      ;; whether an attribute is in use is a question about the entity, not
+      ;; about an ident: the checks below look datoms up by ident on
+      ;; db-after, where a retracted attribute's ident maps to nothing, or to
+      ;; the entity that took the name over in the same transaction. Either
+      ;; way they found no datoms, and the attribute's data was left under an
+      ;; id no schema describes — queries by the attribute found nothing and
+      ;; `pull '[*]` threw (#532). An attribute entity that loses its ident
+      ;; must therefore have no current or history datoms. A rename keeps the
+      ;; entity's ident, so it is unaffected.
+      (when (:attribute-refs? (dbi/-config db-after))
+        (let [after-rim (:ref-ident-map db-after)]
+          (doseq [[id old-ident] (:ref-ident-map db-before)]
+            (when (and (not (contains? after-rim id))
+                       (or (seq (schema-attr-current-datoms db-after id))
+                           (seq (schema-attr-history-datoms db-after id))))
+              (log/raise (str "Cannot remove the attribute " old-ident " (entity " id
+                              "): it has existing (or history) datoms, which would be"
+                              " left without an attribute. Migrate the data to a new"
+                              " attribute instead.")
+                         {:error :transact/schema :attribute old-ident :entity-id id})))))
       (let [write? (= :write (:schema-flexibility (dbi/-config db-after)))
             idents (into #{}
                          (filter keyword?)

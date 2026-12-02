@@ -220,7 +220,9 @@
   ;; Rewriting a branch reports the replaced node as freed. Were the recount's
   ;; commit to lose a head race, the winning head would still name those nodes, so
   ;; the recount takes its hints back and leaves the nodes to offline GC.
-  (let [cfg (cfg {:online-gc {:enabled? true :grace-period-ms 0}})]
+  (let [cfg (cfg {:online-gc {:enabled? true :grace-period-ms 0}
+                  ;; online GC is refused where commit records keep old trees
+                  :commit-graph? false})]
     (d/create-database cfg)
     (let [conn (d/connect cfg)
           pss (pss? conn)]
