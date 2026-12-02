@@ -6,6 +6,10 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **Dependency security round** — the HTTP server (`datahike-http-server`
+  and the `:http-server` alias) moves to ring 1.15.6, which brings Jetty
+  12.1.14 (CVE-2026-10050 and three moderate advisories), and logback 1.5.38;
+  jsonista 1.0.2 moves Jackson to 2.22.3 for every consumer. (0.8, [#TODO])
 - **An attribute that still has data can no longer be removed under
   `:attribute-refs?`** — `[:db/retractEntity [:db/ident :name]]` (or retracting
   its `:db/ident`) succeeded on an attribute with datoms, leaving them under an
