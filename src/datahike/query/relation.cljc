@@ -73,6 +73,9 @@
             (number? eid) eid                               ;; quick path to avoid fn call
             (sequential? eid) (dbu/entid *implicit-source* eid)
             (da/array? eid) (dbu/entid *implicit-source* eid)
+            ;; An ident names an entity where one is expected, as in Datomic:
+            ;; `:in $ ?i` with `:an/ident` joins `[?e :ref-attr ?i]` (#75).
+            (keyword? eid) (or (dbu/entid *implicit-source* eid) eid)
             :else eid)))
       (fn [tuple]
         (tget tuple idx)))))

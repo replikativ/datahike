@@ -1,12 +1,12 @@
 (ns datahike.test.prepared-execution-test
-  "Differential contract for the prepared-execution machinery
-   (execute/*prepared-execution*): for every shape, every engine
-   configuration must agree —
+  "Differential contract for prepared execution: scalar :in values stay
+   bindings, one value-free plan serves every value, and the executor absorbs
+   one-row input relations as per-call constants. For every shape these must
+   agree —
 
      legacy        *disable-planner* true
-     planner       stock defaults (prepared OFF)
-     prepared      *prepared-execution* true, *fold-scalar-ins* false
-     prepared+rc   prepared with the result cache on
+     planner       the planner, result cache off
+     planner+rc    the planner with the result cache on
 
    The shapes cover the seams the machinery touches: scalar/collection/
    tuple :in bindings, point lookups on unique attrs, get-else defaults,
@@ -16,8 +16,7 @@
   (:require
    [clojure.test :refer [deftest is testing]]
    [datahike.api :as d]
-   [datahike.query :as dq]
-   [datahike.query.execute :as execute]))
+   [datahike.query :as dq]))
 
 (def ^:private cfg
   {:store {:backend :memory :id #?(:clj (random-uuid) :cljs (random-uuid))}
@@ -101,21 +100,13 @@
             planner (binding [dq/*disable-planner* false
                               dq/*query-result-cache?* false]
                       (apply d/q q db args))
-            prepared (binding [dq/*disable-planner* false
-                               execute/*prepared-execution* true
-                               dq/*fold-scalar-ins* false
-                               dq/*query-result-cache?* false]
-                       (apply d/q q db args))
-            prepared-rc (binding [dq/*disable-planner* false
-                                  execute/*prepared-execution* true
-                                  dq/*fold-scalar-ins* false]
-                          (apply d/q q db args))]
-        (is (= legacy planner prepared prepared-rc)
+            planner-rc (binding [dq/*disable-planner* false]
+                         (apply d/q q db args))]
+        (is (= legacy planner planner-rc)
             (str "engines disagree on " (pr-str q) " args " (pr-str args)
                  "\n legacy=" (pr-str legacy)
                  "\n planner=" (pr-str planner)
-                 "\n prepared=" (pr-str prepared)
-                 "\n prepared+rc=" (pr-str prepared-rc)))))))
+                 "\n planner+rc=" (pr-str planner-rc)))))))
 
 (deftest prepared-repeats-one-plan-across-values
   (testing "the same shape with many distinct argument values stays correct
@@ -123,24 +114,10 @@
     (let [db (test-db)
           q '{:find [?v] :in [$ ?id]
               :where [[?e :t/id ?id] [(get-else $ ?e :t/v -1) ?v]]}]
-      (binding [dq/*disable-planner* false
-                execute/*prepared-execution* true
-                dq/*fold-scalar-ins* false]
+      (binding [dq/*disable-planner* false]
         (doseq [i (range 200)]
           (is (= #{[(* 2 i)]} (d/q q db i))))
         (is (= #{} (d/q q db 100000)))))))
-
-(deftest value-free-is-the-default
-  (testing "a scalar :in stays a binding and is executed prepared, without any flag"
-    (let [db (test-db)
-          q '{:find [?e] :in [$ ?id] :where [[?e :t/id ?id]]}]
-      (is (false? dq/*fold-scalar-ins*))
-      (is (true? execute/*prepared-execution*))
-      (binding [dq/*query-result-cache?* false]
-        (is (= (binding [dq/*disable-planner* true] (d/q q db 3))
-               (d/q q db 3)
-               (binding [dq/*fold-scalar-ins* true execute/*prepared-execution* false]
-                 (d/q q db 3))))))))
 
 (deftest prepared-honors-cancellation
   (testing "a pre-set :cancel raises :datahike/canceled on the prepared
@@ -149,8 +126,6 @@
           q '{:find [?v] :in [$ ?id]
               :where [[?e :t/id ?id] [(get-else $ ?e :t/v -1) ?v]]}]
       (binding [dq/*disable-planner* false
-                execute/*prepared-execution* true
-                dq/*fold-scalar-ins* false
                 dq/*query-result-cache?* false]
         ;; warm: compile the point program
         (is (= #{[8]} (d/q q db 4)))
