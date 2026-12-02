@@ -1578,6 +1578,7 @@
                             "default caps (or set :max-string-length etc. explicitly) to bound "
                             "them, or :max-string-length 0 to stay unbounded and silence this.")))
          {:keys [keep-history?] :as config} (dc/apply-default-value-caps loaded-config)
+         _ (online-gc/assert-safe-config! config)
          store-config (:store config)
          raw-store (<?- (ks/create-store store-config opts))
          config (ds/with-default-compressor config raw-store)

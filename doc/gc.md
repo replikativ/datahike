@@ -121,11 +121,13 @@ Examples of long-running readers:
 ## Online Garbage Collection (Incremental GC)
 
 > ⚠️ **DEPRECATED — removed in 0.9.** Online GC frees the nodes a commit replaced,
-> which is sound only when the head is the one thing naming them. Connect refuses it
-> on a database that keeps commit records (`:commit-graph?`, on by default) or fuses
-> index roots (`:fuse-index-roots?`): there, older commits read wrong data or fail, and
-> `gc-storage!` can delete the live database. Both settings are fixed when a database is
-> created, so for existing databases use offline GC instead:
+> which is sound only when the head is the one thing naming them. `create-database` and
+> connect refuse it on a database that keeps commit records (`:commit-graph?`, on by
+> default) or fuses index roots (`:fuse-index-roots?`), and a direct `online-gc!` call
+> (or `datahike.online-gc/start-background-gc!`) skips such a database: there, older
+> commits read wrong data or fail, and `gc-storage!` can delete the live database. Both
+> settings are fixed when a database is created, so for existing databases switch online
+> GC off — `:online-gc` is chosen per connect — and use offline GC instead:
 > `(datahike.gc/start-background-gc! conn {:history-window-ms ...})` keeps the store
 > bounded. Online GC remains available only on a database created with
 > `:commit-graph? false` and without `:fuse-index-roots?`.

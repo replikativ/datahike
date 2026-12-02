@@ -511,6 +511,8 @@
              (let [dir (tmp-dir)
                    cfg-no-gc {:store {:backend :file :path dir :id (random-uuid)}
                               :online-gc {:enabled? false}
+                              ;; online GC skips databases with commit records
+                              :commit-graph? false
                               :crypto-hash? false
                               :keep-history? false
                               :schema-flexibility :write}]
@@ -562,6 +564,8 @@
              (let [dir (tmp-dir)
                    cfg-no-gc {:store {:backend :file :path dir :id (random-uuid)}
                               :online-gc {:enabled? false}
+                              ;; online GC skips databases with commit records
+                              :commit-graph? false
                               :crypto-hash? false
                               :keep-history? false
                               :schema-flexibility :write}]

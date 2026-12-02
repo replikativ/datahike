@@ -6,6 +6,7 @@
             [datahike.store :as ds]
             [datahike.index.interface :as dii]
             [datahike.writing :as dsi]
+            [datahike.online-gc :as online-gc]
             [datahike.config :as dc]
             [datahike.tools :as dt #?(:clj :refer :cljs :refer-macros) [meta-data]]
             [datahike.writer :as w]
@@ -247,8 +248,10 @@
         ;; caps are creation-time defaults the connect config may lack (or hold a
         ;; different explicit value for — stored wins), so exclude them here.
         cap-keys (cons :value-caps (keys dc/default-value-caps))
-        config (apply dissoc config :name :search-cache-size :store-cache-size cap-keys)
-        stored-config (apply dissoc stored-config :initial-tx :name :search-cache-size :store-cache-size cap-keys)
+        ;; :online-gc is a runtime choice of the connecting process (and must be,
+        ;; so a database created with online GC on can switch it off).
+        config (apply dissoc config :name :search-cache-size :store-cache-size :online-gc cap-keys)
+        stored-config (apply dissoc stored-config :initial-tx :name :search-cache-size :store-cache-size :online-gc cap-keys)
         stored-config (merge {:writer dc/self-writer} stored-config)
         stored-config (if (empty? (:index-config stored-config))
                         (dissoc stored-config :index-config)
@@ -393,28 +396,9 @@
                   :diff-buf-size  dbs
                   :remedy         "Set :online-gc {:enabled? false}, or create the database with :diff-buf-size 0, or run d/gc-storage instead."
                   :config         config}))
-    ;; Online GC frees the nodes a commit replaced. That is sound only when the
-    ;; head is the one thing naming them. A commit record (:commit-graph?, on by
-    ;; default) keeps naming its whole tree, so freeing or recycling those nodes
-    ;; makes older commits unreadable or, with recycled addresses, read another
-    ;; tree's datoms; a fused root (:fuse-index-roots?) can take a recycled
-    ;; address whose stale on-disk node the GC mark then prefers, and gc-storage!
-    ;; deletes the live database. Both settings are create-time fixed, so an
-    ;; existing database cannot be made safe: it has to use offline GC.
-    (let [retainers (cond-> []
-                      (not (false? (:commit-graph? config))) (conj :commit-graph?)
-                      (:fuse-index-roots? config) (conj :fuse-index-roots?))]
-      (when (and enabled? (seq retainers) (not unsafe-ok?))
-        (log/raise (str "Online GC is not safe on this database: " (pr-str retainers)
-                        " keep naming nodes that online GC frees, so older commits read wrong"
-                        " data or fail, and gc-storage! can delete the live database.")
-                   {:type      :online-gc-unsafe
-                    :retainers retainers
-                    :remedy    (str "Set :online-gc {:enabled? false} and collect with offline GC:"
-                                    " (datahike.gc/start-background-gc! conn {:history-window-ms ...})"
-                                    " keeps the store bounded. Online GC is only safe on a database"
-                                    " created with :commit-graph? false and without :fuse-index-roots?.")
-                    :config    config})))
+    ;; Commit records and fused roots keep naming nodes online GC frees; both are
+    ;; create-time fixed, so an existing database cannot be made safe.
+    (online-gc/assert-safe-config! config)
     (when (and enabled? (compare-and-set! online-gc-deprecation-warned? false true))
       (log/warn :datahike/online-gc-deprecated
                 (str "Online GC (:online-gc) is deprecated and will be removed in 0.9."

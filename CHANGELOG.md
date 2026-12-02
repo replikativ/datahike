@@ -11,10 +11,12 @@ When something is added, it's typically marked *Experimental*. When the API cont
   (`:commit-graph?`, on by default) or fuses index roots
   (`:fuse-index-roots?`) still names them: older commits then read another
   tree's datoms or fail, and with fused roots a later `gc-storage!` could
-  delete the live database. Connect now refuses `:online-gc {:enabled? true}`
-  on such a database with `:online-gc-unsafe`; `:allow-unsafe-config`
-  overrides. Both settings are fixed at creation, so existing databases switch
-  to offline GC: `datahike.gc/start-background-gc!` with `:history-window-ms`
+  delete the live database. `create-database` and connect now refuse
+  `:online-gc {:enabled? true}` on such a database with `:online-gc-unsafe`,
+  and `online-gc!` skips it when called directly. Both settings are fixed at
+  creation, so existing databases switch online GC off — `:online-gc` is now
+  chosen per connect rather than compared with the stored config — and use
+  offline GC: `datahike.gc/start-background-gc!` with `:history-window-ms`
   keeps the store bounded. Online GC stays available on databases created with
   `:commit-graph? false` and without fused roots, warns that it is deprecated,
   and is removed in 0.9. (0.8, [#1233])
