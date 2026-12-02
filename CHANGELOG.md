@@ -17,7 +17,7 @@ When something is added, it's typically marked *Experimental*. When the API cont
   to offline GC: `datahike.gc/start-background-gc!` with `:history-window-ms`
   keeps the store bounded. Online GC stays available on databases created with
   `:commit-graph? false` and without fused roots, warns that it is deprecated,
-  and is removed in 0.9. (0.8, [#TODO])
+  and is removed in 0.9. (0.8, [#1233])
 - **New databases compress with zstd.** A database created on a store that can
   compress (file, JDBC, S3 and the other backends built on konserve's default
   store, and tiered stores over them) records `{:type :zstd}` in its store
@@ -1422,6 +1422,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 - generalize interface to indices
 - integration factui/reactive?
 
+[#1233]: https://github.com/replikativ/datahike/pull/1233
 [#1224]: https://github.com/replikativ/datahike/pull/1224
 [#1129]: https://github.com/replikativ/datahike/pull/1129
 [#1210]: https://github.com/replikativ/datahike/pull/1210
