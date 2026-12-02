@@ -7,24 +7,14 @@
    #?(:cljs [cljs.test :as t :refer-macros [deftest is testing]]
       :clj  [clojure.test :as t :refer [deftest is testing]])
    [datahike.api :as d]
+   [datahike.db :as db]
    [datahike.query :as dq]))
 
 (defn- test-db []
-  (let [cfg {:store {:backend :memory :id (random-uuid)}
-             :schema-flexibility :write}]
-    (d/create-database cfg)
-    (let [conn (d/connect cfg)]
-      (d/transact conn [{:db/ident :uid :db/valueType :db.type/string
-                         :db/cardinality :db.cardinality/one :db/unique :db.unique/identity}
-                        {:db/ident :name :db/valueType :db.type/string
-                         :db/cardinality :db.cardinality/one}
-                        {:db/ident :nick :db/valueType :db.type/string
-                         :db/cardinality :db.cardinality/one}
-                        {:db/ident :age :db/valueType :db.type/long
-                         :db/cardinality :db.cardinality/one}])
-      (d/transact conn [{:uid "u0" :name "alice" :nick "al" :age 30}
-                        {:uid "u1" :name "bob" :age 40}])
-      @conn)))
+  ;; built in memory with db-with: synchronous on both platforms
+  (d/db-with (db/empty-db {:uid {:db/unique :db.unique/identity}})
+             [{:db/id 1 :uid "u0" :name "alice" :nick "al" :age 30}
+              {:db/id 2 :uid "u1" :name "bob" :age 40}]))
 
 (defn- answers [query & args]
   (let [run (fn [planner?]
@@ -57,9 +47,8 @@
 (deftest a-non-integral-number-is-no-entity-id
   ;; The seek coerced any number to a long, so 1.0 and 1.50M found entity 1.
   (let [db (test-db)
-        q '[:find ?i :in $ ?x :where [?x :db/ident ?i]]
-        one (:planner (answers q db 1))]
-    (is (seq one) "entity 1 has an ident, for reference")
+        q '[:find ?n :in $ ?x :where [?x :name ?n]]]
+    (is (= (same #{["alice"]}) (answers q db 1)) "entity 1, for reference")
     ;; in JavaScript 1.0 and 1 are the same number
     (doseq [x #?(:clj [1.0 1.50M 1.5] :cljs [1.5])]
       (is (= (same #{}) (answers q db x)) (pr-str x)))))
