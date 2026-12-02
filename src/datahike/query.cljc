@@ -5023,7 +5023,18 @@
   [db context-in vars]
   (if (empty? vars)
     [context-in nil false]
-    (resolve-input-entities context-in vars #(when (keyword? %) (dbu/entid db %)))))
+    ;; Under keyword attributes an attribute's own keyword is not resolved to
+    ;; its schema entity, as `rel/getter-fn` does for the relational engine:
+    ;; attributes do not join as entities there (a documented difference
+    ;; from Datomic).
+    (let [kw-attrs? (not (:attribute-refs? (dbi/-config db)))
+          schema (dbi/-schema db)]
+      (resolve-input-entities context-in vars
+                              #(when (and (keyword? %)
+                                          ;; an attribute is an entry with a value
+                                          ;; type; an enum ident sits there too
+                                          (not (and kw-attrs? (:db/valueType (get schema %)))))
+                                 (dbu/entid db %))))))
 
 (defn- resolve-lookup-ref-bindings
   "Resolve lookup-ref values in :in binding relations to entity IDs for joining;

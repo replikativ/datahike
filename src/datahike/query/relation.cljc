@@ -7,6 +7,7 @@
    [datahike.array :as arr]
    [datahike.query.cancel :as cancel]
    [datahike.query.resource :as resource]
+   [datahike.db.interface :as dbi]
    [datahike.db.utils :as dbu]
    [datahike.tools :as dt]
    [replikativ.logging :as log]
@@ -75,7 +76,17 @@
             (da/array? eid) (dbu/entid *implicit-source* eid)
             ;; An ident names an entity where one is expected, as in Datomic:
             ;; `:in $ ?i` with `:an/ident` joins `[?e :ref-attr ?i]` (#75).
-            (keyword? eid) (or (dbu/entid *implicit-source* eid) eid)
+            ;; Not an attribute's keyword under keyword attributes: there the
+            ;; attribute position yields keywords, and `[_ ?a ?n] [?a :db/ident
+            ;; :name]` must not join them to the schema entities (unlike
+            ;; Datomic, and as the planner answers).
+            ;; (An ident-only entity such as an enum value also sits in the
+            ;; schema map, so an attribute is an entry with a value type.)
+            (keyword? eid) (if (and (dbu/db? *implicit-source*)
+                                    (not (and (not (:attribute-refs? (dbi/-config *implicit-source*)))
+                                              (:db/valueType (get (dbi/-schema *implicit-source*) eid)))))
+                             (or (dbu/entid *implicit-source* eid) eid)
+                             eid)
             :else eid)))
       (fn [tuple]
         (tget tuple idx)))))

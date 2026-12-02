@@ -91,3 +91,16 @@
     (is (= (same #{[1]})
            (answers '[:find ?e :in $ ?f :where [?e :uid "u0"] [[:uid "u0"] :friend ?f]]
                     db :person/carol)))))
+
+(deftest attributes-do-not-join-as-entities-under-keyword-attributes
+  ;; Under keyword attributes the attribute position yields keywords, and they
+  ;; do not join to the schema entities (attribute-refs/differences-test). The
+  ;; relational engine's join had started resolving them; both engines agree
+  ;; again, and an attribute keyword passed as input is not resolved either.
+  (let [db (-> (db/empty-db)
+               (d/db-with [{:db/ident :name :db/valueType :db.type/string
+                            :db/cardinality :db.cardinality/one}])
+               (d/db-with [{:name "Alice"} {:name "Bob"}]))]
+    (is (= (same #{}) (answers '[:find ?n :where [_ ?a ?n] [?a :db/ident :name]] db)))
+    (is (= (same #{}) (answers '[:find ?n ?x :where [_ ?a ?n] [?a :db/ident ?x]] db)))
+    (is (= (same #{}) (answers '[:find ?x :in $ ?a :where [?a :db/ident ?x]] db :name)))))
