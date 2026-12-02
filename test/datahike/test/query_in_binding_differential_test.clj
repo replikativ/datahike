@@ -667,3 +667,22 @@
                    "  args:  " (pr-str (:args c)) "\n"
                    "  datomic: " (pr-str datomic) "\n"
                    "  planner: " (pr-str r))))))))
+
+(deftest false-is-an-index-bound
+  (testing "`[(= ?v false)]` pushed into an AVET slice bounds it — `false` is a
+            value, not an absent bound (found by this harness: a ref attribute
+            compared with an :in `false` returned every row)"
+    (let [conn (new-conn {})]
+      (d/transact conn [{:db/ident :ok :db/valueType :db.type/boolean
+                         :db/cardinality :db.cardinality/one :db/index true}
+                        {:db/ident :n :db/valueType :db.type/string
+                         :db/cardinality :db.cardinality/one}
+                        {:db/ident :r :db/valueType :db.type/ref
+                         :db/cardinality :db.cardinality/one}])
+      (d/transact conn [{:db/id -1 :n "a" :ok true} {:db/id -2 :n "b" :ok false :r -1}])
+      (let [db (d/db conn)]
+        (doseq [planner? [true false]]
+          (binding [q/*disable-planner* (not planner?) q/*query-result-cache?* false]
+            (is (= #{["b"]} (d/q '[:find ?n :where [?e :ok ?f] [(= ?f false)] [?e :n ?n]] db)))
+            (is (= #{["b"]} (d/q '[:find ?n :in $ ?x :where [?e :ok ?f] [(= ?f ?x)] [?e :n ?n]] db false)))
+            (is (= #{} (d/q '[:find ?e :in $ ?x :where [?e :r ?f] [(= ?f ?x)]] db false)))))))))

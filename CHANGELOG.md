@@ -6,6 +6,11 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **`[(= ?v false)]` no longer matches every row on an indexed attribute** —
+  the planner pushes an equality into the index slice as its bounds, and read
+  a `false` bound as "no bound", so on an AVET-covered attribute (an indexed
+  boolean, or a ref) the predicate filtered nothing. Literal and `:in` values
+  alike. (0.8, [#TODO])
 - **An ident passed through `:in` names its entity, as in Datomic** —
   `[:find ?e :in $ ?i :where [?e :ref-attr ?i]]` with `:an/ident` returned
   nothing, on both engines, while the literal `[?e :ref-attr :an/ident]`

@@ -628,11 +628,13 @@
            (datom (or resolved-e emax) resolved-a nil txmax)]
     :aevt [(datom e0 resolved-a nil tx0)
            (datom emax resolved-a nil txmax)]
+    ;; `some?`, not truthiness: `false` is a value. With `or`, the bound of
+    ;; `[(= ?f false)]` read as "unbounded", and since an inclusive bound is
+    ;; enforced by the slice alone, every row came back.
     :avet (let [v (get clause 2)
-                from-v (or (:from-v pushdown-bounds)
-                           (when (and (some? v) (not (symbol? v))) v))
-                to-v (or (:to-v pushdown-bounds)
-                         (when (and (some? v) (not (symbol? v))) v))]
+                literal (when (and (some? v) (not (symbol? v))) v)
+                from-v (let [b (:from-v pushdown-bounds)] (if (some? b) b literal))
+                to-v (let [b (:to-v pushdown-bounds)] (if (some? b) b literal))]
             [(datom e0 resolved-a from-v tx0)
              (datom emax resolved-a to-v txmax)])))
 
