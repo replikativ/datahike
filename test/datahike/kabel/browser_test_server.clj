@@ -20,7 +20,7 @@
             [superv.async :refer [S go-try <?]]
             [clojure.java.io :as io]
             [clojure.core.async :refer [<!!]]
-            [taoensso.timbre :as log]))
+            [replikativ.logging :as log]))
 
 ;; =============================================================================
 ;; Configuration
@@ -89,7 +89,7 @@
   (when @server-state
     (throw (ex-info "Test server already running" @server-state)))
 
-  (log/info "Starting browser test server on port" test-server-port)
+  (log/info :datahike.test/browser-server "Starting browser test server" {:port test-server-port})
 
   (let [temp-dir (create-temp-dir "datahike-browser-test")
         ;; Create server peer with kabel.remote and konserve-sync middleware
@@ -115,7 +115,7 @@
     ;; This enables clients to use d/create-database, d/delete-database, and d/transact
     (handlers/register-global-handlers! server {:store-config-fn server-store-config-fn})
 
-    (log/info "Browser test server started successfully"
+    (log/info :datahike.test/browser-server "Browser test server started successfully"
               {:url test-server-url
                :temp-dir temp-dir})
 
@@ -129,7 +129,7 @@
   "Stop the test server and clean up resources."
   []
   (when-let [state @server-state]
-    (log/info "Stopping browser test server")
+    (log/info :datahike.test/browser-server "Stopping browser test server")
 
     ;; Stop the server
     (when-let [server (:server state)]
@@ -140,7 +140,7 @@
       (delete-dir-recursive temp-dir))
 
     (reset! server-state nil)
-    (log/info "Browser test server stopped")))
+    (log/info :datahike.test/browser-server "Browser test server stopped")))
 
 (defn get-server-info
   "Get current server info (url, etc.) if running."

@@ -177,7 +177,11 @@
                          datom-limit)))
   (miss [this item result]
         (let [tick+ (inc tick)
-              n-new-datoms (count result)
+              ;; core.cache 1.2's wrapped lookup-or-miss caches a DELAY
+              ;; (so concurrent misses compute once) and hands it to `miss`;
+              ;; count what it will deliver. A delay computes once, so
+              ;; forcing it here costs nothing extra.
+              n-new-datoms (count (if (delay? result) @result result))
               new-size (+ n-total-datoms n-new-datoms)
               [c l n s] (if (contains? lru item)
                           [(dissoc cache item)
