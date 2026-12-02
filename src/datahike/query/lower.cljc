@@ -1360,9 +1360,9 @@
                        :not-join (let [op (plan-not-op db inner-ci all-clause-vars rules true)]
                                    (update acc :ops conj (assoc op :source source-sym)))
                        :or (update acc :ops conj
-                                   (assoc (plan-or-op db inner-ci all-clause-vars rules) :source source-sym))
+                                   (assoc (plan-or-op db inner-ci bvc rules) :source source-sym))
                        :or-join (update acc :ops conj
-                                        (assoc (plan-or-op db inner-ci all-clause-vars rules true) :source source-sym))
+                                        (assoc (plan-or-op db inner-ci bvc rules true) :source source-sym))
                        (update acc :ops conj (plan/plan-passthrough-op ci))))
                  ;; Regular passthrough
                    (update acc :ops conj (plan/plan-passthrough-op ci))))

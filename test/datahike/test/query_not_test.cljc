@@ -281,6 +281,17 @@
       ['[[(ok ?e ?l) (not [?e :x/val ?v] [(= ?v ?l)])]]] #{[2] [3]}
 
       '[:find ?e :in $ :where [?e :x/lim ?l] ($ not [?e :x/val ?v] [(= ?v ?l)])]
+      [] #{[2] [3]}
+
+      ;; a source-prefixed or/or-join planned its branches with every query
+      ;; var bound, so a `not` inside one inherited ?v as bound
+      '[:find ?e :where [?e :x/lim ?l] ($ or-join [?e ?l] (and [?e :x/lim _] (not [?e :x/val ?v] [(= ?v ?l)])))]
+      [] #{[2] [3]}
+
+      '[:find ?e :where [?e :x/lim ?l] ($ or (and [?e :x/lim ?l] (not [?e :x/val ?v] [(= ?v ?l)])))]
+      [] #{[2] [3]}
+
+      '[:find ?e :where [?e :x/lim _] ($ or-join [?e] (and [?e :x/lim ?l] (not [?e :x/val ?v] [(= ?v ?l)])))]
       [] #{[2] [3]})))
 
 (deftest test-not-join-join-var-not-bound-by-body
