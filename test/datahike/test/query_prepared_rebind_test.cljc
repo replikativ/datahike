@@ -12,9 +12,11 @@
 
 (defn- test-db []
   ;; built in memory with db-with: synchronous on both platforms
-  (d/db-with (db/empty-db {:uid {:db/unique :db.unique/identity}})
-             [{:db/id 1 :uid "u0" :name "alice" :nick "al" :age 30}
-              {:db/id 2 :uid "u1" :name "bob" :age 40}]))
+  (d/db-with (db/empty-db {:uid {:db/unique :db.unique/identity}
+                           :friend {:db/valueType :db.type/ref}})
+             [{:db/id 1 :uid "u0" :name "alice" :nick "al" :age 30 :friend 3}
+              {:db/id 2 :uid "u1" :name "bob" :age 40}
+              {:db/id 3 :db/ident :person/carol}]))
 
 (defn- answers [query & args]
   (let [run (fn [planner?]
@@ -68,3 +70,24 @@
            (answers '[:find ?v :in $ ?t :where [?e :uid "u0"] [?e :nick ?v ?t]] db tx)))
     (is (= (same #{})
            (answers '[:find ?v :in $ ?t :where [?e :uid "u0"] [?e :nick ?v ?t]] db (inc tx))))))
+
+(deftest an-attribute-input-that-names-no-attribute-matches-nothing
+  ;; written into the attribute slot, nil read as a wildcard there
+  (let [db (test-db)]
+    (doseq [q '[[:find ?v :in $ ?a :where [[:uid "u0"] ?a ?v]]
+                [:find ?v :in $ ?a :where [?e ?a ?v] [?e :uid "u0"]]]]
+      (is (= (same #{}) (answers q db nil)) (pr-str q)))))
+
+(deftest a-vector-in-a-predicate-argument-is-data
+  ;; `[[:tag "x"] ?x]` inside a predicate is not a pattern: ?x stays a value
+  (let [db (test-db)
+        q '[:find ?e :in $ ?x :where [?e :age ?x] [(some? [[:tag "x"] ?x])]]]
+    (is (= (same #{[1]}) (answers q db 30)))
+    (is (= (same #{[2]}) (answers q db 40)))))
+
+(deftest an-ident-input-on-an-inline-lookup-ref-pattern
+  ;; the ident is resolved for the ref value as in any other pattern
+  (let [db (test-db)]
+    (is (= (same #{[1]})
+           (answers '[:find ?e :in $ ?f :where [?e :uid "u0"] [[:uid "u0"] :friend ?f]]
+                    db :person/carol)))))

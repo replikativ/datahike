@@ -1980,7 +1980,10 @@
     ;; written into the clauses: a function, called in clause position, and a
     ;; variable in attribute position.
     (if (or (fn? value)
-            (contains? *structural-input-vars* (get-in binding [:variable :symbol])))
+            ;; only a value that can name an attribute: anything else (nil, a
+            ;; string) written into the attribute slot read as a wildcard there
+            (and (contains? *structural-input-vars* (get-in binding [:variable :symbol]))
+                 (or (keyword? value) (integer? value))))
       (assoc-in context [:consts (get-in binding [:variable :symbol])] value)
       (update context :rels conj (in->rel binding value)))
 
@@ -2006,23 +2009,42 @@
     (update context :rels conj (in->rel binding value))))
 
 (defn- attribute-position-vars
-  "The variables that stand in ATTRIBUTE position of a data pattern anywhere in `where`."
+  "The variables that stand in ATTRIBUTE position of a data pattern anywhere in
+   `where`, walking clauses as clauses: into negations, disjunctions and `and`,
+   never into a predicate's or function's arguments, where a vector is data
+   (`[(some? [[:tag \"x\"] ?x])]` names no attribute)."
   [where]
   (let [found (volatile! #{})
-        src? (fn [x] (and (symbol? x) (= \$ (first (name x)))))]
-    (letfn [(walk [form]
+        src? (fn [x] (and (symbol? x) (= \$ (first (name x)))))
+        lookup-ref? (fn [x] (and (vector? x) (keyword? (first x))))]
+    (letfn [(pattern [form]
+              (let [a (second form)]
+                (when (and (symbol? a) (= \? (first (name a)))) (vswap! found conj a))))
+            (clause [form]
               (cond
                 ;; a data pattern, its entity possibly an inline lookup ref
                 (and (vector? form) (seq form)
-                     (or (not (sequential? (first form)))
-                         (and (vector? (first form)) (keyword? (ffirst form)))))
-                (let [form (if (src? (first form)) (subvec form 1) form)
-                      a (second form)]
-                  (when (and (symbol? a) (= \? (first (name a)))) (vswap! found conj a)))
+                     (or (not (sequential? (first form))) (lookup-ref? (first form))))
+                (pattern (if (src? (first form)) (subvec form 1) form))
 
-                (and (seq? form) (= 'quote (first form))) nil
-                (sequential? form) (run! walk form)))]
-      (run! walk where))
+                (and (seq? form) (src? (first form))) (clause (rest form))
+
+                (and (seq? form) ('#{not or and} (first form)))
+                (run! branch (rest form))
+
+                (and (seq? form) ('#{not-join or-join} (first form)))
+                (run! branch (drop 2 form))
+
+                ;; predicates, functions and rule calls: arguments are not clauses
+                :else nil))
+            (branch [form]
+              ;; an `or` branch may be a vector of clauses
+              (if (and (vector? form) (sequential? (first form))
+                       (not (lookup-ref? (first form)))
+                       (not (seq? (first form))))
+                (run! clause form)
+                (clause form)))]
+      (run! clause where))
     @found))
 
 (defn resolve-ins
@@ -3419,8 +3441,11 @@
                              :clj [(.-e ^Datom d) a0 v0 (.-tx ^Datom d) true])]))
                  [])
         new-rel (rel/->Relation var-map tuples)]
-    (cond-> (update context :rels collapse-rels new-rel)
-      (:stats context) (assoc :tmp-stats {:type :lookup}))))
+    ;; As in lookup-pattern: the join must know which columns hold entities,
+    ;; so an ident or lookup-ref input joins the entity it names (#75).
+    (binding [rel/*lookup-attrs* (dynamic-lookup-attrs source pattern1)]
+      (cond-> (update context :rels collapse-rels new-rel)
+        (:stats context) (assoc :tmp-stats {:type :lookup})))))
 
 (defn lookup-batch-search [source context orig-pattern pattern1]
   (let [new-rel (if (dbu/db? source)
@@ -4903,8 +4928,10 @@
             (uses [clause v]
               (cond
                 (not (mentions? clause v)) #{}
-                ;; data pattern
-                (and (vector? clause) (not (sequential? (first clause))))
+                ;; data pattern, its entity possibly an inline lookup ref
+                (and (vector? clause)
+                     (or (not (sequential? (first clause)))
+                         (and (vector? (first clause)) (keyword? (ffirst clause)))))
                 (if (and (symbol? (first clause)) (source? (first clause)))
                   (if (= '$ (first clause))
                     (pattern-uses (vec (rest clause)) v)
