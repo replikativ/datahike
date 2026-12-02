@@ -17,7 +17,7 @@ When something is added, it's typically marked *Experimental*. When the API cont
   `@replikativ/zstd`, so the npm package now depends on it and needs Node
   20.19 or 22.12 or newer. Older Datahike versions cannot read a zstd
   database. See [storage backends](doc/storage-backends.md#compression).
-  (0.8, [#TODO])
+  (0.8, [#1224])
 - **`import-from-datomic!` builds indexes directly** — *Experimental.*
   `{:build-indexes? true}` now works for a Datomic source end to end: the
   ident-keyed `:schema` is derived from Datomic, and the entity ids default to
@@ -1409,6 +1409,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 - generalize interface to indices
 - integration factui/reactive?
 
+[#1224]: https://github.com/replikativ/datahike/pull/1224
 [#1129]: https://github.com/replikativ/datahike/pull/1129
 [#1210]: https://github.com/replikativ/datahike/pull/1210
 [#1212]: https://github.com/replikativ/datahike/pull/1212
