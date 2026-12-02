@@ -50,6 +50,10 @@
                         :depends [prep]
                         :task (apply clojure "-M:bench" "-m" "benchmark.planner-regression" *command-line-args*)}
 
+         footprint {:doc "Storage footprint of a fixed workload per configuration. Pass --assert to gate against benchmark/footprint-baseline.edn, --write-baseline to accept the results."
+                    :depends [prep]
+                    :task (apply clojure "-M:bench" "-m" "benchmark.footprint" *command-line-args*)}
+
          join-bench {:doc "Ordered join kernels/query regression. Pass --query [--sum] [--scale] [--assert]."
                      :depends [prep]
                      :task (apply clojure "-M:bench" "-m" "benchmark.join-strategy" *command-line-args*)}
