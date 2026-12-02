@@ -35,8 +35,9 @@
         ;; (konserve#209), and stores that say which compressors they write
         ;; (konserve#210), which new databases use to default to zstd. 0.9.414
         ;; adds zstd on Jolt through libzstd (konserve#211, #212) and boring
-        ;; 0.1.42.
-        org.replikativ/konserve                     {:mvn/version "0.9.414"}
+        ;; 0.1.42. 0.9.415 moves lz4 to at.yawk.lz4 1.15.0 (lz4-java 1.8.0 had
+        ;; CVEs) and incognito 0.3.73 (transit-clj 1.2.372, jackson 2.22.4).
+        org.replikativ/konserve                     {:mvn/version "0.9.415"}
 
         org.replikativ/superv.async                 {:mvn/version "0.3.56"
                                                      :exclusions [org.clojure/clojurescript]}
@@ -248,7 +249,7 @@
                          ;; to this artifact so Datahike's browser builds retain
                          ;; their normal dependency graph.
                          :override-deps {org.replikativ/konserve
-                                         {:mvn/version "0.9.414"
+                                         {:mvn/version "0.9.415"
                                           :exclusions [org.clojure/clojurescript]}
                                          com.github.pkpkpk/cljs-cache
                                          {:mvn/version "1.0.21"
