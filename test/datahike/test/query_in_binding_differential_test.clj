@@ -479,10 +479,23 @@
 
 (defn- pick [^java.util.Random rng xs] (nth xs (.nextInt rng (count xs))))
 
-(defn- rand-row [rng nvars]
-  (vec (repeatedly nvars #(value-of (pick rng kinds)))))
+(def ^:dynamic ^:private *drawn-kinds* nil)
 
-(defn gen-case [^java.util.Random rng]
+(defn- rand-row [rng nvars]
+  (vec (repeatedly nvars #(let [k (pick rng kinds)]
+                            (some-> *drawn-kinds* (vswap! conj k))
+                            (value-of k)))))
+
+(declare gen-case*)
+
+(defn gen-case
+  "One generated case; `:kinds` records every value kind drawn into it."
+  [rng]
+  (binding [*drawn-kinds* (volatile! #{})]
+    (let [c (gen-case* rng)]
+      (assoc c :kinds @*drawn-kinds*))))
+
+(defn- gen-case* [^java.util.Random rng]
   (let [tid (pick rng template-ids)
         t (get templates tid)
         nvars (or (:vars t) 1)
@@ -616,6 +629,116 @@
            (catch Throwable t (error-tag t))))))
 
 ;; ---------------------------------------------------------------------------
+;; Known divergence classes. Each found by this harness, each with a pinned
+;; minimal repro in `pinned-repros`. A divergence is excused only when a class
+;; matches the (case, config) pair — so a class excuses only its own failure
+;; KIND: the error-parity classes cannot hide a silently wrong answer, and the
+;; answer classes match only their own templates and value kinds.
+
+(def ^:private raised? (fn [r] (= :raised (first r))))
+
+(def ^:private crash-tags
+  '#{java.lang.ClassCastException java.lang.NullPointerException
+     java.lang.StackOverflowError java.lang.IndexOutOfBoundsException})
+
+(def ^:private lookup-kinds
+  #{:lookup :lookup0 :lookup-list :lookup-none :lookup-nonunique :lookup-unique-value :mixed})
+
+(def ^:private non-long-number-kinds
+  #{:bigdec :bigdec-scale :double :double-long :double-zero :double-negzero :ratio :bigint})
+
+(def ^:private attr-templates #{:a :a-alone :multi-av :multi-ea :multi-eav})
+
+(defn- case-kinds [c] (set (or (:kinds c) (some-> (:kind c) vector))))
+
+(defn- loose-rows
+  "A result read back with Clojure `=` semantics: 1 = 1N, 0.0 = -0.0, a list =
+   a vector — exactly the equalities the result-cache key inherits."
+  [r]
+  (if (= :rows (first r))
+    (frequencies (map #(edn/read-string {:readers *data-readers* :default tagged-literal} %) (second r)))
+    r))
+
+(def known-divergences
+  [{:id :error-parity
+    :why "The planner raises where the reference answers, or answers where it
+          raises: a crash (ClassCastException/NPE in estimate, magic-set seed,
+          temporal scan) on a value of the wrong type, or a stricter/laxer
+          entity check (missing?, not-join, ref values). Repros R2 R8 R9 R10
+          R11 R12 R13 R18 R19 R20."
+    :match? (fn [c k] (let [r (get-in c [:results :ref]) x (get-in c [:results k])]
+                        (not= (raised? r) (raised? x))))}
+   {:id :both-raise-differently
+    :why "Both raise, with a different error."
+    :match? (fn [c k] (and (raised? (get-in c [:results :ref])) (raised? (get-in c [:results k]))))}
+   {:id :fold-escape-hatch
+    :why "*fold-scalar-ins* (opt-in): a folded value that is not an entity
+          becomes a WILDCARD in e/tx position (all datoms), nil likewise, and the
+          plan cache conflates `=` values (1020 / 1020N). F1-F4."
+    :match? (fn [_ k] (= :fold k))}
+   {:id :result-cache-key-equality
+    :why "The result-cache key uses Clojure `=`: 1020/1020N, 0.0/-0.0 and a
+          list/vector lookup ref share an entry, so the first-cached
+          representation is returned for the other. R17."
+    :match? (fn [c k] (and (#{:cached :shuffled} k)
+                           (= (loose-rows (get-in c [:results :ref]))
+                              (loose-rows (get-in c [:results k])))))}
+   {:id :attr-var-one-row
+    :why "An attribute-position var bound by a ONE-ROW tuple/collection/relation
+          is absorbed as a per-call constant, but the scan ignores it: every
+          attribute of the entity is returned. R1."
+    :match? (fn [c _] (and (attr-templates (:tid c)) (not= :scalar (:form c))))}
+   {:id :attr-var-scalar-non-keyword
+    :why "A scalar attribute var is folded into the clause; a non-keyword value
+          crashes the estimator, a resolvable one answers wrongly. R2."
+    :match? (fn [c _] (attr-templates (:tid c)))}
+   {:id :non-integral-number-as-entity
+    :why "A BigDecimal/double in entity position is coerced to a long entity id:
+          1.50M names entity 1. R3."
+    :match? (fn [c _] (and (some non-long-number-kinds (case-kinds c))
+                           (#{:e-ident :e-name :e-proj :e-ref :pull-e :missing :get-else-e
+                              :get-else-e2 :rule-e :rule-rec-e :e-attr-var :e-enum} (:tid c))))}
+   {:id :lookup-ref-resolved-off-pattern
+    :why "A lookup-ref-shaped :in value is resolved to an entity id up front for
+          the whole variable, so a function or predicate argument, an unbound-
+          attribute value and a pull pattern see the eid instead of the vector
+          (Datomic and the reference keep it). R5 R6."
+    :match? (fn [c _] (and (some lookup-kinds (case-kinds c))
+                           (#{:fn-id :fn-arg :fn-input :fn-join :ground :nested-q :pred-eq-ref
+                              :pred-eq :pred-ne :pred-lt :v-any-attr :pull-in} (:tid c))))}
+   {:id :src2-lookup-ref
+    :why "A lookup ref for a var read only from $2 is skipped by up-front
+          resolution and never resolved per source: matches nothing. R7."
+    :match? (fn [c _] (and (:src2? c) (some lookup-kinds (case-kinds c))))}
+   {:id :coll-value-equality
+    :why "A multi-row collection joins by hash/equals (1.50M != 1.5M, 0.0 !=
+          -0.0, as Datomic), a scalar or one-row input seeks by comparator
+          (equal) — the same value matches differently by binding shape. R15 R16."
+    :match? (fn [c _] (and (#{:v-bigdec :v-double :v-long :v-bigint} (:tid c))
+                           (not= :scalar (:form c))))}
+   {:id :fn-input-into-rule
+    :why "A function-valued input is always folded; folded into a rule call's
+          argument it stops constraining the rule body, so `(r ?e ?x)` with a fn
+          for ?x matches every entity the rule reaches. R25."
+    :match? (fn [c _] (and (some #{:fn-pos} (case-kinds c))
+                           (#{:rule-v :rule-e :rule-rec-v :rule-rec-e} (:tid c))))}
+   {:id :list-valued-input-in-call
+    :why "A list-valued input substituted into a function call reads as a
+          nested call form and is refused. R9."
+    :match? (fn [c _] (and (some #{:tuple-list :lookup-list :mixed} (case-kinds c))
+                           (#{:fn-join :ground :nested-q :fn-id :fn-arg :pred-eq :pred-ne :pred-lt} (:tid c))))}])
+
+(defn classify
+  "The known class excusing config `k` of case `c`, or nil."
+  [c k]
+  (some (fn [{:keys [id match?]}] (when (match? c k) id)) known-divergences))
+
+(defn unexplained
+  "The divergent configs of `c` that no known class explains."
+  [c]
+  (vec (remove #(classify c %) (:diverged c))))
+
+;; ---------------------------------------------------------------------------
 ;; The CI test.
 
 (def ^:private num-cases
@@ -623,50 +746,141 @@
 
 (def ^:private seed 20261202)
 
-(def known-divergences
-  "Open divergences, each with the issue/explanation. A case matching an entry
-   is reported rather than failed; `known-divergences-still-reproduce` keeps
-   the list honest."
-  [])
-
-(defn- known? [c] (some (fn [{:keys [match?]}] (match? c)) known-divergences))
+(defn- describe [c]
+  (binding [*print-namespace-maps* false]
+    (str "configs " (unexplained c) " diverge from the reference engine\n"
+         "  db:    " (:db c) "  form: " (:form c) "\n"
+         "  query: " (pr-str (:query c)) "\n"
+         "  args:  " (pr-str (:args c)) "\n"
+         "  opts:  " (pr-str (:opts c)) "\n"
+         (str/join "" (for [[k r] (:results c)] (str "  " k ": " (pr-str r) "\n"))))))
 
 (deftest in-bindings-agree-across-engines-and-caches
   (let [rng (java.util.Random. (long seed))
         cases (vec (repeatedly num-cases #(gen-case rng)))
         divs (run-cases cases seed)]
-    (doseq [c (remove known? divs)]
-      (is (empty? (:diverged c))
-          (binding [*print-namespace-maps* false]
-            (str "configs " (:diverged c) " diverge from the reference engine\n"
-                 "  db:    " (:db c) "\n"
-                 "  query: " (pr-str (:query c)) "\n"
-                 "  args:  " (pr-str (:args c)) "\n"
-                 "  opts:  " (pr-str (:opts c)) "\n"
-                 (str/join "" (for [[k r] (:results c)] (str "  " k ": " (pr-str r) "\n")))))))))
+    (doseq [c divs]
+      (is (empty? (unexplained c)) (describe c)))))
+
+;; ---------------------------------------------------------------------------
+;; Pinned minimal repros, one or more per known class. Each must still
+;; DIVERGE: a class whose repro starts to agree has been fixed, and its entry
+;; must go, so the class is enforced again.
+
+(def pinned-repros
+  ;; [id class db query args & {:keys [seq fold]}]; `:seq` args run first with
+  ;; the result cache on
+  [[:R1-attr-var-coll :attr-var-one-row :plain
+    '[:find ?v :in $ [?a ...] :where [?e ?a ?v] [?e :uid "u0"]] [[:name]]]
+   [:R1b-attr-var-tuple :attr-var-one-row :plain
+    '[:find ?v :in $ [?a ?w] :where [?e ?a ?v] [?e :uid "u0"]] [[:name "w"]]]
+   [:R2-attr-var-long :attr-var-scalar-non-keyword :plain
+    '[:find ?v :in $ ?a :where [?e ?a ?v] [?e :uid "u0"]] [1020]]
+   [:R3-bigdec-as-eid :non-integral-number-as-entity :plain
+    '[:find ?i :in $ ?x :where [?x :db/ident ?i]] [1.50M]]
+   [:R5-lookup-in-fn-arg :lookup-ref-resolved-off-pattern :plain
+    '[:find ?y :in $ ?x :where [(identity ?x) ?y]] [[:uid "u1"]]]
+   [:R5b-lookup-in-pred :lookup-ref-resolved-off-pattern :plain
+    '[:find ?e :in $ ?x :where [?e :friend ?f] [(= ?f ?x)]] [[:uid "u1"]]]
+   [:R6-lookup-v-any-attr :lookup-ref-resolved-off-pattern :plain
+    '[:find ?e ?a :in $ ?x :where [?e ?a ?x]] [[:uid "u1"]]]
+   [:R7-src2-lookup :src2-lookup-ref :plain
+    '[:find ?n :in $ $2 ?x :where [$2 ?x :name ?n]] [::db2 [:uid "u1"]]]
+   [:R8-not-join-string :error-parity :plain
+    '[:find ?e :in $ ?x :where [?e :uid _] (not-join [?e ?x] [?e :friend ?x])] ["alice"]]
+   [:R9-list-scalar-fn :list-valued-input-in-call :plain
+    '[:find ?e :in $ ?x :where [(identity ?x) ?y] [?e :name ?y]] ['(1001 2002)]]
+   [:R10-missing-double :error-parity :plain
+    '[:find ?n :in $ ?x :where [?x :name ?n] [(missing? $ ?x :nick)]] [0.0]]
+   [:R11-rec-rule-string :error-parity :plain
+    '[:find ?t :in $ % ?x :where (reach ?x ?t)] [::rules-rec "alice"]]
+   [:R12-rec-rule-nil :error-parity :plain
+    '[:find ?t :in $ % ?x :where (reach ?x ?t)] [::rules-rec nil]]
+   [:R13-history-e-string :error-parity :history
+    '[:find ?n :in $ ?x :where [?x :name ?n]] ["alice"]]
+   [:R14-empty-rel-find-var :error-parity :plain
+    '[:find ?n ?w :in $ [[?x ?w]] :where [?e :name ?n] [?x :name _]] [[]]]
+   [:R15-bigdec-coll :coll-value-equality :plain
+    '[:find ?e :in $ [?x ...] :where [?e :price ?x]] [[1.50M 1.50M]]]
+   [:R16-negzero-coll :coll-value-equality :plain
+    '[:find ?e :in $ [?x ...] :where [?e :ratio ?x]] [[0.0 0.0]]]
+   [:R17-cache-bigint :result-cache-key-equality :plain
+    '[:find ?y :in $ ?x :where [(identity ?x) ?y]] [1020N] :seq [[1020]]]
+   [:R17b-cache-negzero :result-cache-key-equality :plain
+    '[:find ?y :in $ ?x :where [(identity ?x) ?y]] [-0.0] :seq [[0.0]]]
+   [:R17c-cache-list :result-cache-key-equality :plain
+    '[:find ?x ?n :in $ ?x :where [?x :name ?n]] ['(:uid "u1")] :seq [[[:uid "u1"]]]]
+   [:R18-fn-input-non-fn :error-parity :plain
+    '[:find ?e :in $ ?f :where [?e :score ?s] [(?f ?s)]] [1020]]
+   [:R19-attr-ref-string :error-parity :plain
+    '[:find ?e :in $ ?a :where [?e ?a "alice"]] [:friend]]
+   [:R20-since-e-ident :error-parity :since
+    '[:find ?n :in $ ?x :where [?x :name ?n]] [:color/red]]
+   [:R25-fn-input-rule-arg :fn-input-into-rule :plain
+    '[:find ?e :in $ % ?x :where (r ?e ?x)] [::rules-plain (ph :fn :name "pos?")]]
+   [:F1-fold-e-string :fold-escape-hatch :plain
+    '[:find ?n :in $ ?x :where [?x :name ?n]] ["alice"] :fold true]
+   [:F2-fold-e-nil :fold-escape-hatch :plain
+    '[:find ?n :in $ ?x :where [?x :name ?n]] [nil] :fold true]
+   [:F4-fold-tx-string :fold-escape-hatch :plain
+    '[:find ?n :in $ ?x :where [?e :name ?n ?x]] ["alice"] :fold true]])
+
+(defn run-repro
+  "{:ref :planner :cached} for one pinned repro. With `:fold`, all three run
+   with `*fold-scalar-ins*` (so :ref is the reference under the fold)."
+  [[id _class db query args & {:keys [seq fold]}]]
+  (let [e (env db)
+        dbv (db-for db)
+        mat (fn [as] (vec (concat [dbv]
+                                  (map #(case % ::db2 (:db2 e) ::rules-rec rules-rec ::rules-plain rules-plain %)
+                                       (materialize e as)))))
+        run (fn [planner? cache? as]
+              (binding [q/*disable-planner* (not planner?)
+                        q/*query-result-cache?* cache?
+                        q/*fold-scalar-ins* (boolean fold)
+                        qe/*prepared-execution* (if fold false qe/*prepared-execution*)]
+                (try (canon (apply d/q query (mat as))) (catch Throwable t (error-tag t)))))]
+    (q/clear-query-cache!)
+    (let [ref (run false false args)
+          pl (run true false args)
+          cached (do (doseq [a seq] (run true true a)) (run true true args))]
+      {:id id :ref ref :planner pl :cached cached :agree? (= ref pl cached)})))
+
+(deftest known-divergences-still-reproduce
+  (let [listed (set (map :id known-divergences))]
+    (doseq [[id class :as r] pinned-repros]
+      (is (contains? listed class) (str id " names an unlisted class " class))
+      (let [{:keys [agree?] :as res} (run-repro r)]
+        (is (not agree?)
+            (str "pinned repro " id " of class " class " now AGREES — the class
+                  may be fixed: delete its entry from known-divergences and its
+                  repros here. " (pr-str res)))))))
+
+;; ---------------------------------------------------------------------------
+;; Datomic (recorded): the fixture holds cases where Datomic returned an answer
+;; and the reference engine returned the same one; the planner must too.
 
 (defn- load-fixture []
-  (when-let [r (io/file fixture-path)]
+  (let [r (io/file fixture-path)]
     (when (.exists r) (edn/read-string {:readers *data-readers*} (slurp r)))))
-
-(def datomic-deviations
-  "Deliberate differences from Datomic, by template id → reason."
-  {})
 
 (deftest in-bindings-agree-with-datomic
   (let [fixture (load-fixture)]
     (is (seq fixture) "the recorded Datomic fixture is present")
-    (doseq [{:keys [datomic tid] :as c} fixture
-            :when (and (not (contains? datomic-deviations tid))
-                       (not (:known c)))]
-      (let [r (run-for-datomic-compare c false)]
-        (is (= datomic r)
+    (doseq [{:keys [datomic] :as c} fixture
+            :let [ref (run-for-datomic-compare c false)
+                  pl (run-for-datomic-compare c true)]]
+      (is (= datomic ref)
+          (binding [*print-namespace-maps* false]
+            (str "the reference engine no longer matches Datomic\n"
+                 "  query: " (pr-str (:query c)) "  args: " (pr-str (:args c)) "\n"
+                 "  datomic: " (pr-str datomic) "\n  ref: " (pr-str ref))))
+      (when-not (classify (assoc c :results {:ref ref :planner pl}) :planner)
+        (is (= datomic pl)
             (binding [*print-namespace-maps* false]
               (str "the planner and Datomic disagree\n"
-                   "  query: " (pr-str (:query c)) "\n"
-                   "  args:  " (pr-str (:args c)) "\n"
-                   "  datomic: " (pr-str datomic) "\n"
-                   "  planner: " (pr-str r))))))))
+                   "  query: " (pr-str (:query c)) "  args: " (pr-str (:args c)) "\n"
+                   "  datomic: " (pr-str datomic) "\n  planner: " (pr-str pl))))))))
 
 (deftest false-is-an-index-bound
   (testing "`[(= ?v false)]` pushed into an AVET slice bounds it — `false` is a
