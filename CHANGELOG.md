@@ -6,6 +6,11 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- A keyword from a query input, stored value, or scalar function can name an
+  entity in a later pattern. Projection keeps the original binding. For
+  example, `[?e :color-key ?k] [?k :db/ident ?ident]` can return
+  `[:color/red :color/red]`. [#1241](https://github.com/replikativ/datahike/pull/1241)
+
 - **A much smaller JVM classpath** — the default classpath a library user
   resolves drops from 66 jars (36.8 MB) to 57 (11.2 MB). The ClojureScript
   compiler and Closure (~25 MB) no longer arrive: konserve 0.9.416, hasch,

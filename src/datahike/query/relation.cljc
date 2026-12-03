@@ -5,6 +5,7 @@
   (:require
    [clojure.set :as set]
    [datahike.array :as arr]
+   [datahike.constants :as constants]
    [datahike.query.cancel :as cancel]
    [datahike.query.resource :as resource]
    [datahike.db.interface :as dbi]
@@ -47,8 +48,8 @@
 ;; Dynamic vars
 
 (def ^{:dynamic true
-       :doc "List of symbols in current pattern that might potentially be resolved to refs"}
-  *lookup-attrs* nil)
+       :doc "Comparison slot by variable for the pattern being matched."}
+  *pattern-slots* nil)
 
 (def ^{:dynamic true
        :doc "Default pattern source. Lookup refs, patterns, rules will be resolved with it"}
@@ -65,23 +66,25 @@
     (aget ^objects tuple (int idx))
     (get tuple idx)))
 
-(defn attribute-keyword-fn
-  "A predicate: does keyword `kw` name an ATTRIBUTE of `db` under keyword
-   attributes? There the attribute position yields keywords, and they do not
-   join to the schema entities as entity ids (`[_ ?a ?n] [?a :db/ident ?x]`
-   answers #{}, unlike Datomic -- attribute-refs/differences-test). An ident
-   that is only an entity, such as an enum value, also sits in the schema map,
-   so an attribute is an entry with a value type. Under schema-on-read an
-   undeclared attribute is not recognised: a keyword there can be an enum
-   ident and an attribute at once, and an input naming it must still resolve.
-   Always false under :attribute-refs?, where attributes are entities. Shared
-   by the join getter below and the planner's input resolution, so both
-   engines agree."
-  [db]
-  (if (and (dbu/db? db) (not (:attribute-refs? (dbi/-config db))))
-    (let [schema (dbi/-schema db)]
-      (fn [kw] (boolean (:db/valueType (get schema kw)))))
-    (constantly false)))
+(defn ref-slot?
+  "Does the value of this concrete attribute hold an entity in this source?"
+  [source attr]
+  (and (or (keyword? attr) (string? attr)
+           (and (number? attr) (dbi/-ident-for source attr)))
+       (dbu/ref? source attr)))
+
+(defn attribute-slot-value
+  "Express a binding in the form this source stores in its attribute slot."
+  [db value missing]
+  (let [refs? (:attribute-refs? (dbi/-config db))]
+    (cond
+      (and refs? (keyword? value)) (dbi/ref-for db value :no-match)
+      (and refs? (number? value)) (if (dbi/-ident-for db value) value missing)
+      (and (not refs?) (number? value))
+      (or (when (and (integer? value) (<= 1 value constants/emax))
+            (:v (first (dbi/datoms db :eavt [value :db/ident]))))
+          missing)
+      :else value)))
 
 (defn- lookup-ref-shape? [v]
   ;; the attribute by ident (a keyword, or a string), or by id under
@@ -89,46 +92,62 @@
   (and (sequential? v) (= 2 (count v))
        (let [a (first v)] (or (keyword? a) (number? a) (string? a)))))
 
+(defn- entity-slot-value [db db? lookup-refs? eid]
+  (cond
+    (number? eid) eid                               ;; quick path to avoid fn call
+    ;; Only a value that can be a lookup ref is resolved: a tuple
+    ;; value such as [1 2 3] in a ref column is data that matches no
+    ;; entity, and asking entid for it threw.
+    (sequential? eid) (if (and lookup-refs? db? (lookup-ref-shape? eid)
+                               (dbu/is-attr? db (first eid) :db/unique))
+                        ;; a value that is not a resolvable lookup
+                        ;; ref stays what it is and matches nothing
+                        (or (try (dbu/entid db eid)
+                                 (catch #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo) e
+                                   ;; only a value that is not a resolvable
+                                   ;; lookup ref; any other failure (a missing
+                                   ;; index node, say) still propagates
+                                   (if (#{"lookup-ref" "entity-id"}
+                                        (some-> (:error (ex-data e)) namespace))
+                                     nil
+                                     (throw e))))
+                            eid)
+                        eid)
+    #?@(:cljs [(and lookup-refs? (array? eid))
+               (entity-slot-value db db? lookup-refs? (array-seq eid))])
+    ;; An ident names an entity where one is expected, as in Datomic:
+    ;; `:in $ ?i` with `:an/ident` joins `[?e :ref-attr ?i]` (#75).
+    (and db? (keyword? eid)) (or (dbu/entid db eid) eid)
+    :else eid))
+
+(defn attribute-value-getter
+  "Compare a value using the attribute in the same tuple."
+  [db attrs a v]
+  (let [ai (get attrs a)
+        vi (get attrs v)]
+    (fn [tuple]
+      (let [value (tget tuple vi)
+            attr (tget tuple ai)]
+        (if (and (or (keyword? value) (sequential? value) (da/array? value))
+                 (ref-slot? db (attribute-slot-value db attr nil)))
+          (entity-slot-value db true true value)
+          value)))))
+
 (defn getter-fn [attrs attr]
-  (let [idx (attrs attr)]
-    (if (contains? *lookup-attrs* attr)
-      (let [db *implicit-source*
-            db? (dbu/db? db)
-            ;; one predicate per join (memoized per keyword inside)
-            attribute-kw? (attribute-keyword-fn db)]
-        (fn [tuple]
-          (let [eid (tget tuple idx)]
-            (cond
-              (number? eid) eid                               ;; quick path to avoid fn call
-              ;; Only a value that can be a lookup ref is resolved: a tuple
-              ;; value such as [1 2 3] in a ref column is data that matches no
-              ;; entity, and asking entid for it threw.
-              (sequential? eid) (if (and db? (lookup-ref-shape? eid)
-                                         (dbu/is-attr? db (first eid) :db/unique))
-                                  ;; a value that is not a resolvable lookup
-                                  ;; ref stays what it is and matches nothing
-                                  (or (try (dbu/entid db eid)
-                                           (catch #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo) e
-                                             ;; only a value that is not a resolvable
-                                             ;; lookup ref; any other failure (a missing
-                                             ;; index node, say) still propagates
-                                             (if (#{"lookup-ref" "entity-id"}
-                                                  (some-> (:error (ex-data e)) namespace))
-                                               nil
-                                               (throw e))))
-                                      eid)
-                                  eid)
-              (da/array? eid) (dbu/entid db eid)
-              ;; An ident names an entity where one is expected, as in Datomic:
-              ;; `:in $ ?i` with `:an/ident` joins `[?e :ref-attr ?i]` (#75).
-              ;; Not an attribute's keyword under keyword attributes: see
-              ;; attribute-keyword-fn.
-              (keyword? eid) (if (and db? (not (attribute-kw? eid)))
-                               (or (dbu/entid db eid) eid)
-                               eid)
-              :else eid))))
-      (fn [tuple]
-        (tget tuple idx)))))
+  (let [idx (attrs attr)
+        slot (get *pattern-slots* attr)
+        db *implicit-source*]
+    (case slot
+      :attribute (fn [tuple]
+                   (let [value (tget tuple idx)]
+                     (attribute-slot-value db value value)))
+      (:entity :ident)
+      (let [lookup-refs? (= slot :entity)
+            db? (dbu/db? db)]
+        (fn [tuple] (entity-slot-value db db? lookup-refs? (tget tuple idx))))
+      (if (and (free-var? slot) (contains? attrs slot))
+        (attribute-value-getter db attrs slot attr)
+        (fn [tuple] (tget tuple idx))))))
 
 ;; THE key rule lives in datahike.array — see `value-key` there, and its twin
 ;; `native-key` for the planner's java.util/JS probe containers. A join hashes
