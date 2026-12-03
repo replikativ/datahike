@@ -18,6 +18,14 @@ When something is added, it's typically marked *Experimental*. When the API cont
   Node file store) and `com.cognitect/transit-cljs`. JVM code that writes or
   reads transit's `:msgpack` format adds `org.msgpack/msgpack-core`. The npm
   package is unchanged. (0.8, [#1095], [#1240])
+- **A one-value input no longer widens an attribute variable, and a fraction
+  is no entity id** — two wrong answers from rebinding a cached plan with a
+  one-row input. `[?e ?a ?v]` with `?a` bound by a one-element collection,
+  tuple or relation returned every attribute of `?e`: the plan had chosen a
+  scan over all attributes, and writing the value into the clause afterwards
+  did not narrow it. And a number in entity position was seeked as a long, so
+  `1.0` or `1.50M` found entity 1. Both now leave the query to the relation
+  path, which answers as the relational engine and Datomic do. (0.8, [#1239])
 - **The search cache works with core.cache 1.2** — core.cache 1.2's
   `lookup-or-miss` caches a delay and hands it to the cache's `miss`, and
   datahike's LRU search cache counted that delay: every cached search failed
@@ -1501,6 +1509,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#902]: https://github.com/replikativ/datahike/pull/902
 [#1235]: https://github.com/replikativ/datahike/pull/1235
 [#1236]: https://github.com/replikativ/datahike/pull/1236
+[#1239]: https://github.com/replikativ/datahike/pull/1239
 [#1238]: https://github.com/replikativ/datahike/pull/1238
 [#1233]: https://github.com/replikativ/datahike/pull/1233
 [#75]: https://github.com/replikativ/datahike/issues/75

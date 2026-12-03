@@ -7,6 +7,7 @@
    [datahike.array :as arr]
    [datahike.query.cancel :as cancel]
    [datahike.query.resource :as resource]
+   [datahike.db.interface :as dbi]
    [datahike.db.utils :as dbu]
    [datahike.tools :as dt]
    [replikativ.logging :as log]
@@ -64,19 +65,68 @@
     (aget ^objects tuple (int idx))
     (get tuple idx)))
 
+(defn attribute-keyword-fn
+  "A predicate: does keyword `kw` name an ATTRIBUTE of `db` under keyword
+   attributes? There the attribute position yields keywords, and they do not
+   join to the schema entities as entity ids (`[_ ?a ?n] [?a :db/ident ?x]`
+   answers #{}, unlike Datomic -- attribute-refs/differences-test). An ident
+   that is only an entity, such as an enum value, also sits in the schema map,
+   so an attribute is an entry with a value type. Under schema-on-read an
+   undeclared attribute is not recognised: a keyword there can be an enum
+   ident and an attribute at once, and an input naming it must still resolve.
+   Always false under :attribute-refs?, where attributes are entities. Shared
+   by the join getter below and the planner's input resolution, so both
+   engines agree."
+  [db]
+  (if (and (dbu/db? db) (not (:attribute-refs? (dbi/-config db))))
+    (let [schema (dbi/-schema db)]
+      (fn [kw] (boolean (:db/valueType (get schema kw)))))
+    (constantly false)))
+
+(defn- lookup-ref-shape? [v]
+  ;; the attribute by ident (a keyword, or a string), or by id under
+  ;; :attribute-refs?
+  (and (sequential? v) (= 2 (count v))
+       (let [a (first v)] (or (keyword? a) (number? a) (string? a)))))
+
 (defn getter-fn [attrs attr]
   (let [idx (attrs attr)]
     (if (contains? *lookup-attrs* attr)
-      (fn [tuple]
-        (let [eid (tget tuple idx)]
-          (cond
-            (number? eid) eid                               ;; quick path to avoid fn call
-            (sequential? eid) (dbu/entid *implicit-source* eid)
-            (da/array? eid) (dbu/entid *implicit-source* eid)
-            ;; An ident names an entity where one is expected, as in Datomic:
-            ;; `:in $ ?i` with `:an/ident` joins `[?e :ref-attr ?i]` (#75).
-            (keyword? eid) (or (dbu/entid *implicit-source* eid) eid)
-            :else eid)))
+      (let [db *implicit-source*
+            db? (dbu/db? db)
+            ;; one predicate per join (memoized per keyword inside)
+            attribute-kw? (attribute-keyword-fn db)]
+        (fn [tuple]
+          (let [eid (tget tuple idx)]
+            (cond
+              (number? eid) eid                               ;; quick path to avoid fn call
+              ;; Only a value that can be a lookup ref is resolved: a tuple
+              ;; value such as [1 2 3] in a ref column is data that matches no
+              ;; entity, and asking entid for it threw.
+              (sequential? eid) (if (and db? (lookup-ref-shape? eid)
+                                         (dbu/is-attr? db (first eid) :db/unique))
+                                  ;; a value that is not a resolvable lookup
+                                  ;; ref stays what it is and matches nothing
+                                  (or (try (dbu/entid db eid)
+                                           (catch #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo) e
+                                             ;; only a value that is not a resolvable
+                                             ;; lookup ref; any other failure (a missing
+                                             ;; index node, say) still propagates
+                                             (if (#{"lookup-ref" "entity-id"}
+                                                  (some-> (:error (ex-data e)) namespace))
+                                               nil
+                                               (throw e))))
+                                      eid)
+                                  eid)
+              (da/array? eid) (dbu/entid db eid)
+              ;; An ident names an entity where one is expected, as in Datomic:
+              ;; `:in $ ?i` with `:an/ident` joins `[?e :ref-attr ?i]` (#75).
+              ;; Not an attribute's keyword under keyword attributes: see
+              ;; attribute-keyword-fn.
+              (keyword? eid) (if (and db? (not (attribute-kw? eid)))
+                               (or (dbu/entid db eid) eid)
+                               eid)
+              :else eid))))
       (fn [tuple]
         (tget tuple idx)))))
 
