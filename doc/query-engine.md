@@ -385,6 +385,25 @@ The logical IR enables optimization passes that reason over the full query struc
 
 ## How Execution Works
 
+### Executor selection and fallback
+
+**An executor may decline a plan before it starts executing it. Once execution
+starts, the executor owns the result or the error.** Selection can inspect the
+plan, input bindings, index capabilities and resource limits. For example, a
+fused join that requires a PSS forward cursor can decline a Hitchhiker-tree
+index before opening a scan. The planner can then run the join over relations.
+
+Reading rows or invoking a user predicate commits the executor to that path.
+A scan that finds zero rows has completed successfully. An index failure, an
+exception propagated by a predicate, a cancellation or a resource-limit error
+must reach the caller. Retrying the query on another executor can invoke the
+same predicate twice and even turn its first exception into a successful answer.
+
+The fused relation and columnar aggregate paths still have broad exception
+handlers that can trigger such a retry. The secondary-index aggregate path
+can also read filter rows before deciding whether it supports a predicate.
+These are known gaps in enforcement of this contract.
+
 ### Fused Scan+Merge (execute.cljc)
 
 For the common case of multiple clauses on the same entity (`[?e :name ?n] [?e :age ?a]`), the engine:
