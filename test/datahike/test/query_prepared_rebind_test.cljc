@@ -85,18 +85,19 @@
     (is (= (same #{[1]}) (answers q db 30)))
     (is (= (same #{[2]}) (answers q db 40)))))
 
-(deftest attributes-do-not-join-as-entities-under-keyword-attributes
-  ;; Under keyword attributes the attribute position yields keywords, and they
-  ;; do not join to the schema entities (attribute-refs/differences-test). The
-  ;; relational engine's join had started resolving them; both engines agree
-  ;; again. The column's origin decides, not the keyword: an attribute keyword
-  ;; the CALLER passes names its schema entity, as in Datomic.
+(deftest attributes-join-as-entities-under-keyword-attributes
+  ;; Under keyword attributes the attribute position yields keywords, and a
+  ;; keyword in an entity position names the entity whose :db/ident it is,
+  ;; whatever produced it, as in Datomic: the attribute's schema entity. The
+  ;; attribute value itself stays its keyword. See also
+  ;; query-keyword-positions-test.
   (let [db (-> (db/empty-db)
                (d/db-with [{:db/ident :name :db/valueType :db.type/string
                             :db/cardinality :db.cardinality/one}])
                (d/db-with [{:name "Alice"} {:name "Bob"}]))]
-    (is (= (same #{}) (answers '[:find ?n :where [_ ?a ?n] [?a :db/ident :name]] db)))
-    (is (= (same #{}) (answers '[:find ?n ?x :where [_ ?a ?n] [?a :db/ident ?x]] db)))
+    (is (= (same #{["Alice"] ["Bob"]}) (answers '[:find ?n :where [_ ?a ?n] [?a :db/ident :name]] db)))
+    (is (= (same #{["Alice" :name] ["Bob" :name]}) (answers '[:find ?n ?x :where [_ ?a ?n] [?a :db/ident ?x]] db)))
+    (is (= (same #{[:name "Alice"] [:name "Bob"]}) (answers '[:find ?a ?n :where [?a :db/ident :name] [_ ?a ?n]] db)))
     (is (= (same #{[:name]}) (answers '[:find ?x :in $ ?a :where [?a :db/ident ?x]] db :name)))
     (is (= (same #{[:name]}) (answers '[:find ?x :in $ [?a ...] :where [?a :db/ident ?x]] db [:name :name])))
     (is (= (same #{[:name "w"]}) (answers '[:find ?x ?w :in $ [[?a ?w]] :where [?a :db/ident ?x]] db [[:name "w"]])))
@@ -114,12 +115,13 @@
     (is (= (same #{})
            (answers '[:find ?x :where [(ground [1 2 3]) ?x] [100 :item/attr ?x]] db)))))
 
-(deftest attributes-do-not-join-as-entities-under-schema-on-read
-  ;; the ground lookup joins without resolving, as on main
+(deftest attributes-join-as-entities-under-schema-on-read
+  ;; an attribute keyword names the entity with that ident here too, the
+  ;; ground lookup included
   (let [db (-> (db/empty-db nil {:schema-flexibility :read})
                (d/db-with [{:db/id 1 :db/ident :name}])
                (d/db-with [{:db/id 2 :name "Alice"}]))]
-    (is (= (same #{}) (answers '[:find ?n :where [_ ?a ?n] [?a :db/ident :name]] db)))))
+    (is (= (same #{["Alice"]}) (answers '[:find ?n :where [_ ?a ?n] [?a :db/ident :name]] db)))))
 
 (deftest stored-values-are-not-reinterpreted-as-lookup-refs
   ;; a tuple stored as data is no lookup ref of the ref attribute it is

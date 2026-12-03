@@ -3527,9 +3527,11 @@
                              :clj [(.-e ^Datom d) a0 v0 (.-tx ^Datom d) true])]))
                  [])
         new-rel (rel/->Relation var-map tuples)]
-    ;; The same join keys as `lookup-batch-search`: an ident in the context
-    ;; joins the entity ids this lookup found.
-    (binding [rel/*lookup-attrs* (dynamic-lookup-attrs source pattern1)]
+    ;; An ident in the context joins the entity ids this lookup found, as in
+    ;; `lookup-batch-search`. A tuple stays data here, as this path always
+    ;; compared it.
+    (binding [rel/*lookup-attrs* (dynamic-lookup-attrs source pattern1)
+              rel/*resolve-lookup-refs?* false]
       (cond-> (update context :rels collapse-rels new-rel)
         (:stats context) (assoc :tmp-stats {:type :lookup})))))
 

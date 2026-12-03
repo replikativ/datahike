@@ -54,6 +54,12 @@
   *implicit-source* nil)
 
 (def ^{:dynamic true
+       :doc "When false, a join resolves idents but not lookup refs: the ground
+            lookup path compares a stored tuple as data (it never resolved
+            lookup refs)."}
+  *resolve-lookup-refs?* true)
+
+(def ^{:dynamic true
        :doc "The variables the clause lists being resolved use in an entity, ref
             or attribute position (datahike.query/entity-position-vars). A
             function's output joins a bound column as an entity when its
@@ -118,7 +124,7 @@
               ;; Only a value that can be a lookup ref is resolved: a tuple
               ;; value such as [1 2 3] in a ref column is data that matches no
               ;; entity, and asking entid for it threw.
-              (sequential? eid) (if (and db? (lookup-ref-shape? eid)
+              (sequential? eid) (if (and db? *resolve-lookup-refs?* (lookup-ref-shape? eid)
                                          (dbu/is-attr? db (first eid) :db/unique))
                                   ;; a value that is not a resolvable lookup
                                   ;; ref stays what it is and matches nothing

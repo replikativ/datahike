@@ -450,8 +450,14 @@
              (d/q '[:find ?n :in $ ?a :where [_ ?a ?n]] @conn (ref :name))))
       (is (= #{["Alice"] ["Bob"]}
              (d/q '[:find ?n :in $ :where [_ :name ?n]] @conn)))
-      (is (= #{}
+      ;; An attribute's keyword names its schema entity in an entity position,
+      ;; as in Datomic and under :attribute-refs? (it used to answer #{}).
+      (is (= #{["Alice"] ["Bob"]}
              (d/q '[:find ?n :in $ :where [_ ?a ?n] [?a :db/ident :name]] @conn)))
+      ;; A keyword that names no entity matches nothing; Datomic throws
+      ;; ("Cannot resolve key").
+      (is (= #{}
+             (d/q '[:find ?i :in $ ?x :where [?x :db/ident ?i]] @conn :not-an-ident)))
       (is (= #{["Alice"] ["Bob"]}
              (d/q '[:find ?n :in $ ?a :where [_ ?a ?n]] @conn :name)))
       (d/release conn)))
