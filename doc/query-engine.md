@@ -234,8 +234,7 @@ name different entity ids in two databases.
 The planner can execute ordinary entity joins on either index. The direct
 fused executor uses persistent-set point lookups and forward cursors.
 Hitchhiker-tree executes those joins through the planner's relation path.
-Both indexes implement exact entity/attribute and attribute/value prefix
-lookups, including misses, for use by the relational evaluator.
+Both backends support exact two-component prefix lookups in EAVT, AEVT, and AVET.
 
 ### Planning and execution
 
