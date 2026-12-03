@@ -4,8 +4,8 @@
         ;; unchanged across the incognito bump; that was checked directly, since
         ;; a version bump under a hashing library is the kind that can move
         ;; stored data silently.
-        org.replikativ/hasch                        {:mvn/version "0.4.104"
-                                                     :exclusions [org.clojure/clojurescript]}
+        ;; 0.4.105 no longer declares the ClojureScript compiler (hasch#35).
+        org.replikativ/hasch                        {:mvn/version "0.4.105"}
         ;; 0.9.386 clears the reflective calls out of gc, mmap, the simulation
         ;; backings and the zstd compressor (konserve#184); 0.9.387 carries
         ;; incognito 0.3.71 (konserve#185), which is how the transit write
@@ -37,22 +37,25 @@
         ;; adds zstd on Jolt through libzstd (konserve#211, #212) and boring
         ;; 0.1.42. 0.9.415 moves lz4 to at.yawk.lz4 1.15.0 (lz4-java 1.8.0 had
         ;; CVEs) and incognito 0.3.73 (transit-clj 1.2.372, jackson 2.22.4).
-        ;; The exclusions keep konserve's ClojureScript-only dependencies off
-        ;; the JVM classpath. geheimnis and fress declare the ClojureScript
-        ;; compiler as a runtime dependency, which with Closure brought ~25 MB
-        ;; to every library user; cljs-node-io, cljs-cache and transit-cljs
-        ;; are read only by cljs code, and msgpack only by transit's msgpack
-        ;; format, which nothing here uses. The :cljs alias supplies what
-        ;; the ClojureScript builds need.
-        org.replikativ/konserve                     {:mvn/version "0.9.415"
-                                                     :exclusions [org.clojure/clojurescript
-                                                                  com.github.pkpkpk/cljs-node-io
-                                                                  org.clojars.mmb90/cljs-cache
-                                                                  com.cognitect/transit-cljs
-                                                                  org.msgpack/msgpack-core]}
+        ;; 0.9.416 (konserve#215) keeps the ClojureScript compiler off the JVM
+        ;; classpath: its ClojureScript-only libraries (fress, cljs-node-io,
+        ;; cljs-cache) stay runtime dependencies with the compiler excluded in
+        ;; its pom. msgpack is excluded here: transit-java brings it for
+        ;; transit's msgpack format, which nothing here reads or writes.
+        org.replikativ/konserve                     {:mvn/version "0.9.416"
+                                                     :exclusions [org.msgpack/msgpack-core]}
 
-        org.replikativ/superv.async                 {:mvn/version "0.3.56"
+        ;; 0.3.57 no longer declares the ClojureScript compiler (superv.async#34).
+        org.replikativ/superv.async                 {:mvn/version "0.3.57"}
+        ;; ClojureScript-only libraries datahike's cljs code reads (cljs.cache,
+        ;; transit). They are runtime dependencies so a cljs consumer gets them
+        ;; without listing them; on the JVM they are a few KB nothing loads.
+        ;; Only the ClojureScript compiler is kept out: cljs-cache declares it
+        ;; at run time (excluded here, and the exclusion travels in our pom),
+        ;; transit-cljs declares it `provided`.
+        com.github.pkpkpk/cljs-cache                {:mvn/version "1.0.21"
                                                      :exclusions [org.clojure/clojurescript]}
+        com.cognitect/transit-cljs                  {:mvn/version "0.8.280"}
         org.replikativ/datalog-parser               {:mvn/version "0.2.43"}
         ;; datahike.cli (and the HTTP server's config) parse arguments with it.
         ;; It used to arrive through incognito, whose 0.3.73 no longer ships it
@@ -129,14 +132,9 @@
 
            :1.10 {:override-deps {org.clojure/clojure {:mvn/version "1.10.0"}}}
 
-           ;; ClojureScript-only libraries. They are not in :deps, so the JVM
-           ;; classpath does not carry them; every cljs entry point (shadow-cljs,
-           ;; `bb test cljs-node`) resolves this alias. A cljs consumer of the
-           ;; datahike library adds the same coordinates.
+           ;; The ClojureScript toolchain; every cljs entry point (shadow-cljs,
+           ;; `bb test cljs-node`) resolves this alias.
            :cljs {:extra-deps {org.clojure/clojurescript {:mvn/version "1.12.145"}
-                               com.github.pkpkpk/cljs-cache {:mvn/version "1.0.21"}
-                               com.github.pkpkpk/cljs-node-io {:mvn/version "2.0.339"}
-                               com.cognitect/transit-cljs {:mvn/version "0.8.280"}
                                thheller/shadow-cljs      {:mvn/version "3.4.12"}
                                ;; Optional `datahike/s3` browser entry. The
                                ;; regular browser bundle does not require this
@@ -226,8 +224,7 @@
                                ;; tested and shipped versions came apart.
                                org.replikativ/kabel          {:mvn/version "0.3.145"}
                                org.replikativ/konserve-sync  {:mvn/version "0.1.43"}
-                               org.replikativ/geheimnis      {:mvn/version "0.2.40"
-                                                              :exclusions [org.clojure/clojurescript]}
+                               org.replikativ/geheimnis      {:mvn/version "0.2.41"}
 
                                ;; Standalone-server backends. Keep these versions in sync with
                                ;; :http-server below: tests load the same registration namespace
@@ -289,10 +286,12 @@
                                       nrepl/nrepl             {:mvn/version "1.7.0"}
                                       org.clojure/tools.cli   {:mvn/version "1.4.256"}
                                       ch.qos.logback/logback-classic {:mvn/version "1.5.38"}
-                                      org.replikativ/kabel          {:mvn/version "0.3.145"}
-                                      org.replikativ/konserve-sync  {:mvn/version "0.1.43"}
-                                      org.replikativ/geheimnis      {:mvn/version "0.2.40"
+                                      ;; kabel declares fress without excluding fress's
+                                      ;; ClojureScript compiler edge (~25 MB with Closure).
+                                      org.replikativ/kabel          {:mvn/version "0.3.145"
                                                                      :exclusions [org.clojure/clojurescript]}
+                                      org.replikativ/konserve-sync  {:mvn/version "0.1.43"}
+                                      org.replikativ/geheimnis      {:mvn/version "0.2.41"}
 
                                       ;; Batteries included for the standalone server. File,
                                       ;; memory and tiered ship with Konserve itself. Cloud SDK
