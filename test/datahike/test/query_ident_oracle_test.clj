@@ -28,7 +28,8 @@
 
 (defn- route [query & args]
   (let [paths (atom [])]
-    (binding [q/*query-result-cache?* false]
+    (binding [q/*disable-planner* false
+              q/*query-result-cache?* false]
       (with-redefs [metrics/query-engine! (fn [engine path] (swap! paths conj [engine path]))]
         (apply d/q query args)))
     (last @paths)))
@@ -281,7 +282,7 @@
         replans (atom 0)
         replan plan/replan]
     (is (= expected (oracle/q query db)))
-    (binding [q/*query-result-cache?* false *literal-calls* calls]
+    (binding [q/*disable-planner* false q/*query-result-cache?* false *literal-calls* calls]
       (with-redefs [execute/should-replan? (constantly true)
                     plan/replan (fn [& args]
                                   (swap! replans inc)
@@ -301,7 +302,7 @@
                 [?k :db/ident ?ident] [?e :tag ?tag]]
         calls (atom 0)]
     (is (= [:planner :relation] (route query db)))
-    (binding [q/*query-result-cache?* false *literal-calls* calls]
+    (binding [q/*disable-planner* false q/*query-result-cache?* false *literal-calls* calls]
       (is (= (set (map #(vector % :color/red) (range 40))) (d/q query db)))
       (is (= 1 @calls)))))
 
@@ -458,7 +459,8 @@
         query '[:find (min ?score)
                 :where [?e :score ?score]
                 [(datahike.test.query-ident-oracle-test/literal-ident "red") ?unused]]
-        result (d/q {:query query :args [db] :count-fns? true})]
+        result (binding [q/*disable-planner* false]
+                 (d/q {:query query :args [db] :count-fns? true}))]
     (is (= [:planner :aggregate] (route query db)))
     (is (= [[10]] result))
     (is (= {'datahike.test.query-ident-oracle-test/literal-ident 1}
