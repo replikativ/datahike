@@ -12,7 +12,7 @@ When something is added, it's typically marked *Experimental*. When the API cont
   `[:name]`. Under keyword attributes it is the keywords a pattern's attribute
   position yields that do not join the schema entities
   (`[_ ?a ?n] [?a :db/ident :name]` stays `#{}`); a keyword the caller
-  supplies does. (0.8, [#TODO])
+  supplies does. (0.8, [#1241])
 - **A one-value input no longer widens an attribute variable, and a fraction
   is no entity id** — two wrong answers from rebinding a cached plan with a
   one-row input. `[?e ?a ?v]` with `?a` bound by a one-element collection,
@@ -1503,6 +1503,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1235]: https://github.com/replikativ/datahike/pull/1235
 [#1236]: https://github.com/replikativ/datahike/pull/1236
 [#1239]: https://github.com/replikativ/datahike/pull/1239
+[#1241]: https://github.com/replikativ/datahike/pull/1241
 [#1238]: https://github.com/replikativ/datahike/pull/1238
 [#1233]: https://github.com/replikativ/datahike/pull/1233
 [#75]: https://github.com/replikativ/datahike/issues/75
