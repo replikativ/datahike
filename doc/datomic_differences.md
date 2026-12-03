@@ -124,3 +124,25 @@ server resolves only a curated pure subset of `clojure.core`, `clojure.string`
 and functions registered with `datahike.query.resolve/register-fn!` or
 `register-ns!`, the counterpart of the ion allow-list; see
 [http-routes.md](http-routes.md#query-functions).
+
+## Keywords in entity positions
+
+As in Datomic, a keyword in an entity, ref or attribute position of a query
+names the entity whose `:db/ident` it is, whatever produced it: an input, a
+stored `:db.type/keyword` value, a function such as `ground`, or an attribute
+position. So `[_ ?a ?n] [?a :db/ident :name]` finds the schema entity of
+`:name`, and `[?e :kw ?k] [?k :db/ident ?i]` the entity a stored keyword names.
+An entity id bound to an attribute position names that attribute.
+
+Two differences remain:
+
+- **A keyword that names no entity matches nothing.** Datomic throws
+  ("Cannot resolve key"); Datahike treats the keyword as data that matches no
+  entity, without an error. Datomic also throws when an entity id bound first
+  meets a keyword-valued position (`[?k :db/ident ?i] [?e :kw ?k]`); Datahike
+  matches nothing there.
+- **Under keyword attributes (`:attribute-refs? false`, the default), an
+  attribute's value is its keyword.** `[:find ?a :where [?e ?a "alice"]]`
+  answers `:name`, where Datomic and `:attribute-refs? true` answer the
+  attribute's entity id. The built-in attributes (`:db/ident`,
+  `:db/txInstant`, …) are no entities there, so they join no entity position.

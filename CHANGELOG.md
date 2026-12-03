@@ -6,13 +6,21 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
-- **An attribute's keyword passed as input names its schema entity again** —
-  `[:find ?i :in $ ?x :where [?x :db/ident ?i]]` with `:name` returned `#{}`
-  on both engines after [#1239], where Datomic and earlier releases return
-  `[:name]`. Under keyword attributes it is the keywords a pattern's attribute
-  position yields that do not join the schema entities
-  (`[_ ?a ?n] [?a :db/ident :name]` stays `#{}`); a keyword the caller
-  supplies does. (0.8, [#1241])
+- **Behavior change: a keyword in an entity position names its entity,
+  whatever produced it** — as in Datomic, a keyword in an entity, ref or
+  attribute position names the entity whose `:db/ident` it is, on both
+  engines and under both attribute modes: an input, a stored
+  `:db.type/keyword` value, a function output (`ground`), or an attribute
+  position under keyword attributes. `[_ ?a ?n] [?a :db/ident :name]` now
+  answers the rows of `:name` (it answered `#{}` under keyword attributes),
+  `[?e :kw ?k] [?k :db/ident ?i]` follows a stored keyword to its entity, and
+  an entity id bound to an attribute position names that attribute (the
+  planner threw a ClassCastException). An attribute's value stays its keyword
+  under keyword attributes (`:find ?a` answers `:name`). A keyword that names
+  no entity matches nothing, without logging an error (Datomic throws). This
+  also fixes `[?x :db/ident ?i]` with `:name` as input, which answered `#{}`
+  after [#1239]. See [Differences to Datomic](doc/datomic_differences.md).
+  (0.8, [#1241])
 - **A one-value input no longer widens an attribute variable, and a fraction
   is no entity id** — two wrong answers from rebinding a cached plan with a
   one-row input. `[?e ?a ?v]` with `?a` bound by a one-element collection,
