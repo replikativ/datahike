@@ -1980,7 +1980,12 @@
     ;; written into the clauses: a function, called in clause position, and a
     ;; variable in attribute position.
     (if (or (fn? value)
-            (contains? *structural-input-vars* (get-in binding [:variable :symbol])))
+            ;; only a value that can name an attribute: anything else (nil, a
+            ;; string) written into the attribute slot read as a wildcard there
+            (and (contains? *structural-input-vars* (get-in binding [:variable :symbol]))
+                 (or (keyword? value) (integer? value)
+                     ;; an attribute named by lookup ref, e.g. [:db/ident :name]
+                     (and (sequential? value) (= 2 (count value)) (keyword? (first value))))))
       (assoc-in context [:consts (get-in binding [:variable :symbol])] value)
       (update context :rels conj (in->rel binding value)))
 
@@ -2006,21 +2011,53 @@
     (update context :rels conj (in->rel binding value))))
 
 (defn- attribute-position-vars
-  "The variables that stand in ATTRIBUTE position of a data pattern anywhere in `where`."
+  "The variables that stand in ATTRIBUTE position of a data pattern anywhere in
+   `where`, walking clauses as clauses: into negations, disjunctions and `and`,
+   never into a predicate's or function's arguments, where a vector is data
+   (`[(some? [[:tag \"x\"] ?x])]` names no attribute). A variable a function
+   binds is left out: folding its value into the clauses would write it into
+   the function's output position too, which the parser refuses; it stays a
+   binding and unifies on the relation path."
   [where]
   (let [found (volatile! #{})
-        src? (fn [x] (and (symbol? x) (= \$ (first (name x)))))]
-    (letfn [(walk [form]
+        fn-bound (volatile! #{})
+        src? (fn [x] (and (symbol? x) (= \$ (first (name x)))))
+        lookup-ref? (fn [x] (and (vector? x) (keyword? (first x))))]
+    (letfn [(pattern [form]
+              (let [a (second form)]
+                (when (and (symbol? a) (= \? (first (name a)))) (vswap! found conj a))))
+            (clause [form]
               (cond
-                (and (vector? form) (seq form) (not (sequential? (first form))))
-                (let [form (if (src? (first form)) (subvec form 1) form)
-                      a (second form)]
-                  (when (and (symbol? a) (= \? (first (name a)))) (vswap! found conj a)))
+                ;; a data pattern, its entity possibly an inline lookup ref
+                (and (vector? form) (seq form)
+                     (or (not (sequential? (first form))) (lookup-ref? (first form))))
+                (pattern (if (src? (first form)) (subvec form 1) form))
 
-                (and (seq? form) (= 'quote (first form))) nil
-                (sequential? form) (run! walk form)))]
-      (run! walk where))
-    @found))
+                (and (seq? form) (src? (first form))) (clause (rest form))
+
+                (and (seq? form) ('#{not or and} (first form)))
+                (run! branch (rest form))
+
+                (and (seq? form) ('#{not-join or-join} (first form)))
+                (run! branch (drop 2 form))
+
+                ;; a function binding [(f …) out]: remember what it binds
+                (and (vector? form) (= 2 (count form)) (seq? (first form)))
+                (vswap! fn-bound into
+                        (filter #(and (symbol? %) (= \? (first (name %)))))
+                        (tree-seq coll? seq (second form)))
+
+                ;; predicates and rule calls: arguments are not clauses
+                :else nil))
+            (branch [form]
+              ;; an `or` branch may be a vector of clauses
+              (if (and (vector? form) (sequential? (first form))
+                       (not (lookup-ref? (first form)))
+                       (not (seq? (first form))))
+                (run! clause form)
+                (clause form)))]
+      (run! clause where))
+    (reduce disj @found @fn-bound)))
 
 (defn resolve-ins
   "Bind the :in values. With `where`, a scalar input that names an ATTRIBUTE stays part
@@ -2110,7 +2147,10 @@
                                           (.-e datom)))
                                (let [e (.-e ^datahike.datom.Datom datom)
                                      a (.-a ^datahike.datom.Datom datom)
-                                     a-kw (keyword (.-fqn ^clj a))  ; Extract from Keyword object
+                                     ;; a keyword is re-made from its fqn; under
+                                     ;; :attribute-refs? the attribute is a number
+                                     ;; and must stay one (it became nil)
+                                     a-kw (if (number? a) a (keyword (.-fqn ^clj a)))
                                      v (.-v ^datahike.datom.Datom datom)]
                             ;; tx is sign-encoded with the added flag (retraction => negative
                             ;; raw .-tx). Project the ABS tx (datom-tx) and read added from the
@@ -4387,8 +4427,15 @@
               ;; e.g., [[:name "Ivan"] :age ?v]
                (and (vector? clause) (vector? (first clause))
                     (= 2 (count (first clause))))
-              ;; Inline lookup refs use strict resolution (should throw on missing entities)
-               (resolve-pattern-lookup-refs resolve-db clause)
+              ;; Inline lookup refs use strict resolution (should throw on missing
+              ;; entities). Consts are written into the rest of the pattern as in
+              ;; any other: a folded attribute input left there as a variable was
+              ;; bound by nothing, and `[[:uid "u0"] ?a ?v]` returned every attribute.
+               (resolve-pattern-lookup-refs
+                resolve-db
+                (into [(first clause)]
+                      (map (fn [x] (if (and (symbol? x) (contains? consts x)) (get consts x) x)))
+                      (rest clause)))
 
               ;; (not ...) / (not-join [...] ...)
                (and (sequential? clause) (symbol? (first clause))
@@ -4986,7 +5033,13 @@
   [db context-in vars]
   (if (empty? vars)
     [context-in nil false]
-    (resolve-input-entities context-in vars #(when (keyword? %) (dbu/entid db %)))))
+    ;; Under keyword attributes an attribute's own keyword is not resolved to
+    ;; its schema entity, as `rel/getter-fn` does for the relational engine
+    ;; (see rel/attribute-keyword-fn).
+    (let [attribute-kw? (rel/attribute-keyword-fn db)]
+      (resolve-input-entities context-in vars
+                              #(when (and (keyword? %) (not (attribute-kw? %)))
+                                 (dbu/entid db %))))))
 
 (defn- resolve-lookup-ref-bindings
   "Resolve lookup-ref values in :in binding relations to entity IDs for joining;
