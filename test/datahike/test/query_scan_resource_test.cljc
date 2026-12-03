@@ -285,6 +285,27 @@
          (is (= {:eavt 1} (first result)))
          (is (>= (second result) 101))))))
 
+#?(:clj
+   (deftest equal-byte-values-share-one-avet-seek
+     (let [entities (range 100 350)
+           labels (range 10)
+           source (d/db-with (db/empty-db {:bin {:db/index true}}
+                                          {:index :datahike.index/persistent-set})
+                             (mapv (fn [e] {:db/id e :bin (byte-array [42])}) entities))
+           rows (mapv (fn [label] [:bin (byte-array [42]) label]) labels)
+           query '[:find ?e ?label :in $ [[?a ?v ?label]] :where [?e ?a ?v]]
+           expected (set (for [e entities label labels] [e label]))
+           seeks (atom 0)
+           slice di/-slice]
+       (binding [q/*disable-planner* false q/*query-result-cache?* false
+                 resource/*max-intermediate-slots* 20000]
+         (with-redefs [di/-slice (fn [index from to order]
+                                   (when (and (= order :avet) (= :bin (:a from)))
+                                     (swap! seeks inc))
+                                   (slice index from to order))]
+           (is (= expected (d/q query source rows)))
+           (is (= 1 @seeks)))))))
+
 (deftest index-prefix-lookup-returns-the-stored-datom
   (let [source (d/db-with (db/empty-db {:flag {:db/index true} :color {:db/index true}})
                           [{:db/id 101 :flag true :color :red}])

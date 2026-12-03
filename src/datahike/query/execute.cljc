@@ -725,26 +725,29 @@
                          seen (if account
                                 (java.util.HashSet. (int (bounded-probe-capacity 16 3)))
                                 (java.util.HashSet.))
-                         aborted (reduce (fn [_ t]
-                                           (let [pa (rel/attribute-slot-value db (rel/tget t ai) nil)
-                                                 pv (value t)]
-                                             (when (and (some? pa) (some? pv))
-                                               (when account (resource/check-size! :avet-probe-pair 2))
-                                               (let [pair [pa pv]]
-                                                 (when-not (.contains seen pair)
-                                                   (if (or (>= (.size seen) max-pairs)
-                                                           (not (dbu/indexing? db pa)))
-                                                     (reduced true)
-                                                     (do
-                                                       (when account (resource/reserve! account 3))
-                                                       (.add seen pair)
-                                                       nil)))))))
-                                         nil (:tuples rel))]
-                     (when (and (not aborted) (pos? (.size seen)))
-                       (when account
-                         (resource/check-size! :avet-probe-pairs-copy
-                                               (resource/rows-slots (.size seen) 2)))
-                       (vec seen))))))
+                         pairs (reduce
+                                (fn [pairs t]
+                                  (let [pa (rel/attribute-slot-value db (rel/tget t ai) nil)
+                                        pv (value t)]
+                                    (if (or (nil? pa) (nil? pv))
+                                      pairs
+                                      (let [raw [pa pv]
+                                            value-key (probe-key pv)
+                                            key (if (identical? pv value-key) raw [pa value-key])]
+                                        (cond
+                                          (.contains seen key) pairs
+                                          (or (>= (.size seen) max-pairs)
+                                              (not (dbu/indexing? db pa))) (reduced nil)
+                                          :else
+                                          (do
+                                            ;; Membership keys and raw seek pairs grow in lockstep.
+                                            ;; Each collection retains one two-column row per key.
+                                            (when account (resource/reserve! account 3))
+                                            (.add seen key)
+                                            (conj! pairs raw)))))))
+                                (transient []) (:tuples rel))]
+                     (when (and pairs (pos? (count pairs)))
+                       (persistent! pairs))))))
              rels))))
 
 (defn- scan-datoms
