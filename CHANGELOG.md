@@ -6,6 +6,13 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **An attribute's keyword passed as input names its schema entity again** —
+  `[:find ?i :in $ ?x :where [?x :db/ident ?i]]` with `:name` returned `#{}`
+  on both engines after [#1239], where Datomic and earlier releases return
+  `[:name]`. Under keyword attributes it is the keywords a pattern's attribute
+  position yields that do not join the schema entities
+  (`[_ ?a ?n] [?a :db/ident :name]` stays `#{}`); a keyword the caller
+  supplies does. (0.8, [#TODO])
 - **A one-value input no longer widens an attribute variable, and a fraction
   is no entity id** — two wrong answers from rebinding a cached plan with a
   one-row input. `[?e ?a ?v]` with `?a` bound by a one-element collection,

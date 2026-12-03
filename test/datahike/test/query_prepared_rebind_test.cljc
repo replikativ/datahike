@@ -89,14 +89,20 @@
   ;; Under keyword attributes the attribute position yields keywords, and they
   ;; do not join to the schema entities (attribute-refs/differences-test). The
   ;; relational engine's join had started resolving them; both engines agree
-  ;; again, and an attribute keyword passed as input is not resolved either.
+  ;; again. The column's origin decides, not the keyword: an attribute keyword
+  ;; the CALLER passes names its schema entity, as in Datomic.
   (let [db (-> (db/empty-db)
                (d/db-with [{:db/ident :name :db/valueType :db.type/string
                             :db/cardinality :db.cardinality/one}])
                (d/db-with [{:name "Alice"} {:name "Bob"}]))]
     (is (= (same #{}) (answers '[:find ?n :where [_ ?a ?n] [?a :db/ident :name]] db)))
     (is (= (same #{}) (answers '[:find ?n ?x :where [_ ?a ?n] [?a :db/ident ?x]] db)))
-    (is (= (same #{}) (answers '[:find ?x :in $ ?a :where [?a :db/ident ?x]] db :name)))))
+    (is (= (same #{[:name]}) (answers '[:find ?x :in $ ?a :where [?a :db/ident ?x]] db :name)))
+    (is (= (same #{[:name]}) (answers '[:find ?x :in $ [?a ...] :where [?a :db/ident ?x]] db [:name :name])))
+    (is (= (same #{[:name "w"]}) (answers '[:find ?x ?w :in $ [[?a ?w]] :where [?a :db/ident ?x]] db [[:name "w"]])))
+    ;; an attribute column joined to an input of the same keyword still
+    ;; compares keywords, so it matches
+    (is (= (same #{["Alice"] ["Bob"]}) (answers '[:find ?n :in $ ?k :where [_ ?a ?n] [(= ?a ?k)]] db :name)))))
 
 (deftest a-tuple-value-in-a-ref-column-is-data
   ;; the join resolved any vector in an entity column, and [1 2 3] made entid

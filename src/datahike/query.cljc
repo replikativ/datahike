@@ -3488,11 +3488,25 @@
 
     ;; This binding is needed for `collapse-rels` to work, and more specifically,
     ;; `hash-join` to work, that in turn depends on `getter-fn`.
-    (binding [rel/*lookup-attrs* (if (satisfies? dbi/IDB source)
-                                   (dynamic-lookup-attrs source pattern1)
-                                   rel/*lookup-attrs*)]
-      (cond-> (update context :rels collapse-rels new-rel)
-        (:stats context) (assoc :tmp-stats {:type :lookup})))))
+    ;;
+    ;; Under keyword attributes a pattern's ATTRIBUTE position yields keywords,
+    ;; and they name attributes, not entities: `[_ ?a ?n] [?a :db/ident ?x]`
+    ;; answers #{} (attribute-refs/differences-test), so such a column is never
+    ;; resolved as an entity at a join. A keyword the caller supplies is an
+    ;; entity reference and still resolves -- the column's ORIGIN decides, not
+    ;; the keyword.
+    (let [a (get pattern1 1)
+          attr-vars (cond-> (:attribute-vars context)
+                      (and (symbol? a) (= \? (first (name a)))
+                           (dbu/db? source)
+                           (not (:attribute-refs? (dbi/-config source))))
+                      ((fnil conj #{}) a))]
+      (binding [rel/*lookup-attrs* (if (satisfies? dbi/IDB source)
+                                     (reduce disj (dynamic-lookup-attrs source pattern1) attr-vars)
+                                     rel/*lookup-attrs*)]
+        (cond-> (update context :rels collapse-rels new-rel)
+          (seq attr-vars) (assoc :attribute-vars attr-vars)
+          (:stats context) (assoc :tmp-stats {:type :lookup}))))))
 
 (defn -resolve-clause*
   ([context clause]
@@ -5033,13 +5047,10 @@
   [db context-in vars]
   (if (empty? vars)
     [context-in nil false]
-    ;; Under keyword attributes an attribute's own keyword is not resolved to
-    ;; its schema entity, as `rel/getter-fn` does for the relational engine
-    ;; (see rel/attribute-keyword-fn).
-    (let [attribute-kw? (rel/attribute-keyword-fn db)]
-      (resolve-input-entities context-in vars
-                              #(when (and (keyword? %) (not (attribute-kw? %)))
-                                 (dbu/entid db %))))))
+    ;; An input keyword names an entity, an attribute's own keyword
+    ;; included, as in Datomic: `[?x :db/ident ?i]` with `:name` finds the
+    ;; schema entity.
+    (resolve-input-entities context-in vars #(when (keyword? %) (dbu/entid db %)))))
 
 (defn- resolve-lookup-ref-bindings
   "Resolve lookup-ref values in :in binding relations to entity IDs for joining;

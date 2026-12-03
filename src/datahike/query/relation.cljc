@@ -7,7 +7,6 @@
    [datahike.array :as arr]
    [datahike.query.cancel :as cancel]
    [datahike.query.resource :as resource]
-   [datahike.db.interface :as dbi]
    [datahike.db.utils :as dbu]
    [datahike.tools :as dt]
    [replikativ.logging :as log]
@@ -65,24 +64,6 @@
     (aget ^objects tuple (int idx))
     (get tuple idx)))
 
-(defn attribute-keyword-fn
-  "A predicate: does keyword `kw` name an ATTRIBUTE of `db` under keyword
-   attributes? There the attribute position yields keywords, and they do not
-   join to the schema entities as entity ids (`[_ ?a ?n] [?a :db/ident ?x]`
-   answers #{}, unlike Datomic -- attribute-refs/differences-test). An ident
-   that is only an entity, such as an enum value, also sits in the schema map,
-   so an attribute is an entry with a value type. Under schema-on-read an
-   undeclared attribute is not recognised: a keyword there can be an enum
-   ident and an attribute at once, and an input naming it must still resolve.
-   Always false under :attribute-refs?, where attributes are entities. Shared
-   by the join getter below and the planner's input resolution, so both
-   engines agree."
-  [db]
-  (if (and (dbu/db? db) (not (:attribute-refs? (dbi/-config db))))
-    (let [schema (dbi/-schema db)]
-      (fn [kw] (boolean (:db/valueType (get schema kw)))))
-    (constantly false)))
-
 (defn- lookup-ref-shape? [v]
   ;; the attribute by ident (a keyword, or a string), or by id under
   ;; :attribute-refs?
@@ -93,9 +74,7 @@
   (let [idx (attrs attr)]
     (if (contains? *lookup-attrs* attr)
       (let [db *implicit-source*
-            db? (dbu/db? db)
-            ;; one predicate per join (memoized per keyword inside)
-            attribute-kw? (attribute-keyword-fn db)]
+            db? (dbu/db? db)]
         (fn [tuple]
           (let [eid (tget tuple idx)]
             (cond
@@ -121,11 +100,9 @@
               (da/array? eid) (dbu/entid db eid)
               ;; An ident names an entity where one is expected, as in Datomic:
               ;; `:in $ ?i` with `:an/ident` joins `[?e :ref-attr ?i]` (#75).
-              ;; Not an attribute's keyword under keyword attributes: see
-              ;; attribute-keyword-fn.
-              (keyword? eid) (if (and db? (not (attribute-kw? eid)))
-                               (or (dbu/entid db eid) eid)
-                               eid)
+              ;; A column a pattern's ATTRIBUTE position produced is never
+              ;; looked up here (see datahike.query/lookup-batch-search).
+              (keyword? eid) (if db? (or (dbu/entid db eid) eid) eid)
               :else eid))))
       (fn [tuple]
         (tget tuple idx)))))
