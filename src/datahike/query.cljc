@@ -2322,37 +2322,145 @@
                   (assoc production :tuples []))]
     (update context :rels conj new-rel)))
 
+(defn- may-hold-keyword?
+  "Can the VALUE position of attribute `a` hold a keyword? Only a keyword-typed
+   attribute and :db/ident. An attribute the db does not declare (schema-on-read,
+   or one another source owns) counts as plain values: the planner compares
+   them raw, as main did."
+  [db a]
+  (or (= a :db/ident)
+      (= :db.type/keyword (:db/valueType (get (dbi/-schema db) a)))))
+
+(defn- rule-params
+  "A rule head's parameters, required ones ([?a] in `(r [?a] ?b)`) flattened in
+   place, so index i is the i-th argument of a call."
+  [head]
+  (into [] (mapcat #(if (vector? %) % [%])) (rest head)))
+
+(defn- reachable-rules
+  "The rules of `rules` that `clauses` call, transitively."
+  [rules clauses]
+  (let [calls (fn calls [form]
+                (cond
+                  (and (seq? form) (contains? rules (first form))) (cons (first form) (mapcat calls (rest form)))
+                  (and (seq? form) (symbol? (first form)) (= \$ (first (name (first form))))
+                       (contains? rules (second form)))
+                  [(second form)]
+                  (coll? form) (mapcat calls form)
+                  :else nil))]
+    (loop [seen #{} todo (set (calls clauses))]
+      (if-let [r (first (remove seen todo))]
+        (recur (conj seen r)
+               (into (disj todo r)
+                     (mapcat (fn [[_head & body]] (calls body)) (get rules r))))
+        (select-keys rules seen)))))
+
+(defn- var-kinds*
+  [db rules clauses]
+  (let [var? (fn [x] (and (symbol? x) (= \? (first (name x)))))
+        src? (fn [x] (and (symbol? x) (= \$ (first (name x)))))
+        add (fn [acc v k] (if (var? v) (update acc v (fnil conj #{}) k) acc))
+        const-kind (fn [c] (if (some keyword? (tree-seq coll? seq c)) :kw :value))
+        value-kind (fn [a] (cond (not (or (keyword? a) (number? a))) :kw
+                                 (dbu/ref? db a) :entity
+                                 (may-hold-keyword? db a) :kw
+                                 :else :value))
+        ;; what a function binding's output can hold
+        fn-kind (fn [[f & args]]
+                  (case f
+                    ground (const-kind (first args))
+                    get-else (let [[_src _e a default] args]
+                               (if (and (keyword? a) (not (keyword? default)) (not (symbol? default)))
+                                 (value-kind a)
+                                 :kw))
+                    :kw))
+        branches (fn [forms]
+                   ;; an `or` branch may be `(and ...)` or a vector of clauses
+                   (mapcat #(cond (and (seq? %) (= 'and (first %))) (rest %)
+                                  (and (vector? %) (sequential? (first %))
+                                       (not (seq? (first %)))
+                                       (not (keyword? (first (first %)))))
+                                  %
+                                  :else [%])
+                           forms))
+        kinds (fn kinds [param-kinds acc clauses]
+                (reduce
+                 (fn [acc form]
+                   (cond
+                     (and (vector? form) (seq form) (seq? (first form)))
+                     (if (= 2 (count form))
+                       (let [k (fn-kind (first form))]
+                         (reduce #(add %1 %2 k) acc (filter var? (tree-seq coll? seq (second form)))))
+                       acc)
+
+                     (vector? form)
+                     (let [[e a v tx] (if (src? (first form)) (subvec form 1) form)]
+                       (cond-> (add acc e :entity)
+                         true (add tx :entity)
+                         true (add a :attr)
+                         (var? v) (add v (value-kind a))))
+
+                     (seq? form)
+                     (let [[op & more] (if (src? (first form)) (rest form) form)]
+                       (cond
+                         ('#{not or and} op) (kinds param-kinds acc (branches more))
+                         ('#{not-join or-join} op) (kinds param-kinds acc (branches (rest more)))
+                         (contains? rules op)
+                         (reduce (fn [acc [i arg]]
+                                   (reduce #(add %1 arg %2) acc (get param-kinds [op i])))
+                                 acc (map-indexed vector more))
+                         :else acc))
+                     :else acc))
+                 acc clauses))
+        ;; what each rule parameter is used as, to a fixpoint
+        [param-kinds rule-locals]
+        (loop [pk {} n 0]
+          (let [[pk' locals]
+                (reduce (fn [[pk locals] [rname rule-branches]]
+                          (reduce (fn [[pk locals] [head & body]]
+                                    (let [params (rule-params head)
+                                          ks (kinds pk {} body)]
+                                      [(reduce (fn [pk [i p]]
+                                                 (update pk [rname i] (fnil into #{}) (get ks p)))
+                                               pk (map-indexed vector params))
+                                       (into locals (remove (fn [[v _]] (some #{v} params))) ks)]))
+                                  [pk locals] rule-branches))
+                        [pk []] rules)]
+            (if (or (= pk pk') (> n 20)) [pk' locals] (recur pk' (inc n)))))]
+    {:vars (kinds param-kinds {} clauses)
+     :rule-locals rule-locals}))
+
+(defn- var-kinds
+  "What each variable of `clauses` meets, as a set of kinds: :entity (an
+   entity, tx or ref-value position), :attr (an attribute position), :kw (a
+   source that can hold a keyword: a keyword-valued attribute, :db/ident, a
+   variable attribute's value, a function output) or :value. Rule calls carry
+   what their parameters do. Returns {:vars {var kinds} :rule-locals [[var
+   kinds] ...]} for the rules `clauses` reach. Memoized on the forms and the
+   schema."
+  [db rules clauses]
+  (let [rules (reachable-rules (or rules {}) clauses)
+        refs? (boolean (:attribute-refs? (dbi/-config db)))]
+    (form-memo [::var-kinds clauses rules refs? (dbi/-schema db)]
+               #(var-kinds* db rules clauses))))
+
 (defn- entity-position-vars
-  "The variables `clauses` use in an entity, tx, ref-value or attribute
-   position, walking into negations, disjunctions and `and`."
-  [db clauses]
-  (let [found (volatile! #{})
-        var? (fn [x] (and (symbol? x) (= \? (first (name x)))))
-        src? (fn [x] (and (symbol? x) (= \$ (first (name x)))))]
-    (letfn [(clause [form]
-              (cond
-                (and (vector? form) (seq form) (not (seq? (first form))))
-                (let [[e a v tx] (if (src? (first form)) (subvec form 1) form)]
-                  (doseq [x [e a tx]] (when (var? x) (vswap! found conj x)))
-                  (when (and (var? v) (keyword? a) (dbu/db? db) (dbu/ref? db a))
-                    (vswap! found conj v)))
-                (and (seq? form) (src? (first form))) (clause (rest form))
-                (and (seq? form) ('#{not or and} (first form))) (run! branch (rest form))
-                (and (seq? form) ('#{not-join or-join} (first form))) (run! branch (drop 2 form))
-                :else nil))
-            (branch [form]
-              (if (and (vector? form) (sequential? (first form)) (not (seq? (first form))))
-                (run! clause form)
-                (clause form)))]
-      (run! clause clauses))
-    @found))
+  "The variables `clauses` use in an entity, ref-value or attribute position,
+   rule calls included."
+  [db rules clauses]
+  (if (dbu/db? db)
+    (into #{}
+          (keep (fn [[v ks]] (when (or (contains? ks :entity) (contains? ks :attr)) v)))
+          (:vars (var-kinds db rules clauses)))
+    #{}))
 
 (defn- resolve-clauses-scoped
   "`dt/resolve-clauses`, with the clause list's entity-position variables in
    scope for function bindings (rel/*entity-vars*)."
   [resolver context clauses]
   (binding [rel/*entity-vars* (into rel/*entity-vars*
-                                    (entity-position-vars (get (:sources context) '$) clauses))]
+                                    (entity-position-vars (get (:sources context) '$)
+                                                          (:rules context) clauses))]
     (dt/resolve-clauses resolver context clauses)))
 
 (defn bind-by-fn [context clause]
@@ -3714,7 +3822,9 @@
     (-resolve-clause context clause)))
 
 (defn -q [context clauses]
-  (binding [rel/*implicit-source* (get (:sources context) '$)]
+  (binding [rel/*implicit-source* (get (:sources context) '$)
+            ;; a query's own variables: a nested q does not inherit them
+            rel/*entity-vars* #{}]
     (resolve-clauses-scoped resolve-clause context clauses)))
 
 (defn -collect
@@ -5169,14 +5279,17 @@
                               (remove foreign? (attribute-position-vars (:where query))))
             entity-too? (and (not refs?)
                              (some #(contains? (ident-uses db ctx (:where query) %) :entity) attr-vars))
-            [ctx attr-idents amb3] (if (and (seq attr-vars) (not entity-too?))
+            [ctx _attr-idents amb3] (if (and (seq attr-vars) (not entity-too?))
                                      (resolve-input-entities ctx (set attr-vars)
                                                              #(when (off-form? %) (attribute-slot-value db %)))
                                      [ctx nil false])]
         (cond
           entity-too? {:reason "an attribute input is an entity id used as an entity too"}
           (or amb1 amb2 amb3) {:reason "two inputs of one variable name the same entity"}
-          :else {:context ctx :reverse-map (merge-with merge lookup-refs idents attr-idents)})))))
+          ;; An attribute input given as an id is not restored in the
+          ;; results: under keyword attributes an attribute's value is its
+          ;; keyword, as the relational engine answers.
+          :else {:context ctx :reverse-map (merge-with merge lookup-refs idents)})))))
 
 (defn- create-plan-via-ir
   "Build a plan using the IR pipeline: logical IR → lowering.
@@ -5464,7 +5577,7 @@
          positive-limit? (take limit)
          true vec))))
 
-(declare planner-eligible-db? planner-origin-db connected-components)
+(declare planner-eligible-db? planner-origin-db connected-components keyword-entity-var?)
 
 (defn explain
   "Returns a human-readable string explaining the query plan.
@@ -5498,7 +5611,10 @@
                     (some (fn [[_k v]] (when (and (dbu/db? v) (planner-eligible-db? v)) v))
                           sources)))
            eligible? (and (some? db) (dbu/db? db) (planner-eligible-db? db)
-                          (some? (planner-origin-db db)))
+                          (some? (planner-origin-db db))
+                          ;; as in raw-q*: keyword <-> entity positions run on
+                          ;; the relational engine
+                          (not (keyword-entity-var? db (:rules context-in) (:where query))))
            ;; as in raw-q*: some inputs only the relational engine resolves
            routing (when eligible?
                      (resolve-planner-inputs db context-in query
@@ -6537,90 +6653,28 @@
       (post-process-result deduped context-in context-out query qfind find-elements
                            result-arity order-spec offset limit stats? qreturnmaps))))
 
-(defn- may-hold-keyword?
-  "Can the VALUE position of attribute `a` hold a keyword? An undeclared
-   attribute (schema-on-read) can hold anything."
-  [db a]
-  (or (= a :db/ident)
-      (let [s (get (dbi/-schema db) a)]
-        (or (nil? s) (= :db.type/keyword (:db/valueType s))))))
-
 (defn- keyword-entity-var?
-  "Does a variable of `where` meet an entity or ref position and ALSO take its
-   values from something that can hold a keyword: an attribute position under
-   keyword attributes, a value position that can hold keywords, or a function?
-   A keyword there names the entity whose :db/ident it is (as in Datomic), and
-   the relational engine resolves it at every join and seek (rel/getter-fn,
-   `resolve-pattern-lookup-ref-at-index`); the planner's scans, probes and
-   fused joins compare the raw values, so such a query is left to it. Inputs
-   do not count: `resolve-planner-inputs` resolves them up front. Rule calls
-   carry what their parameters do, computed to a fixpoint over the rules."
+  "Does a variable of `where` meet a position where a keyword names an entity
+   and ALSO take values that the planner's raw comparisons would not follow?
+   That is an entity or ref position fed by something that can hold a
+   keyword, an attribute position under keyword attributes met by an entity
+   position, or an attribute position fed by a keyword or plain value (an id
+   names an attribute only through `attribute-slot-value`). The relational
+   engine resolves those at every join and seek (rel/getter-fn); the planner's
+   scans, probes and fused joins compare raw values, so such a query is left to
+   it. Inputs do not count: `resolve-planner-inputs` resolves them up front."
   [db rules where]
   (let [kw-attrs? (not (:attribute-refs? (dbi/-config db)))
-        var? (fn [x] (and (symbol? x) (= \? (first (name x)))))
-        src? (fn [x] (and (symbol? x) (= \$ (first (name x)))))
-        add (fn [acc v k] (if (var? v) (update acc v (fnil conj #{}) k) acc))
-        ;; one clause list -> {var #{:entity :attr :kw}}, rule calls through
-        ;; `param-kinds` {[rule-name index] #{kinds}}
-        kinds (fn kinds [param-kinds acc clauses]
-                (reduce
-                 (fn [acc form]
-                   (cond
-                     (and (vector? form) (seq form) (seq? (first form)))
-                     ;; [(f ...)] is a predicate; [(f ...) binding] binds
-                     (if (= 2 (count form))
-                       (reduce #(add %1 %2 :kw) acc
-                               (filter var? (tree-seq coll? seq (second form))))
-                       acc)
-
-                     (vector? form)
-                     (let [[e a v tx] (if (src? (first form)) (subvec form 1) form)]
-                       (cond-> (add acc e :entity)
-                         true (add tx :entity)
-                         true (add a :attr)
-                         (var? v)
-                         (add v (cond
-                                  (not (or (keyword? a) (number? a))) :kw
-                                  (dbu/ref? db a) :entity
-                                  (may-hold-keyword? db a) :kw
-                                  :else :value))))
-
-                     (seq? form)
-                     (let [[op & more] (if (src? (first form)) (rest form) form)]
-                       (cond
-                         ('#{not or and} op)
-                         (kinds param-kinds acc (mapcat #(if (and (seq? %) (= 'and (first %))) (rest %) [%]) more))
-                         ('#{not-join or-join} op)
-                         (kinds param-kinds acc (mapcat #(if (and (seq? %) (= 'and (first %))) (rest %) [%]) (rest more)))
-                         (contains? rules op)
-                         (reduce (fn [acc [i arg]]
-                                   (reduce #(add %1 arg %2) acc (get param-kinds [op i])))
-                                 acc (map-indexed vector more))
-                         :else acc))
-                     :else acc))
-                 acc clauses))
         conflict? (fn [ks]
-                    (and (contains? ks :entity)
-                         (or (contains? ks :kw)
-                             (and kw-attrs? (contains? ks :attr)))))
-        ;; fixpoint over the rules' parameters; also checks their local vars
-        [param-kinds local-conflict?]
-        (loop [pk {} n 0]
-          (let [[pk' bad?]
-                (reduce (fn [[pk bad?] [rname branches]]
-                          (reduce (fn [[pk bad?] [head & body]]
-                                    (let [params (vec (rest head))
-                                          ks (kinds pk {} body)]
-                                      [(reduce (fn [pk [i p]]
-                                                 (update pk [rname i] (fnil into #{}) (get ks p)))
-                                               pk (map-indexed vector params))
-                                       (or bad? (some (fn [[v k]] (and (not (some #{v} params)) (conflict? k))) ks))]))
-                                  [pk bad?] branches))
-                        [pk false] rules)]
-            (if (or (= pk pk') (> n 20)) [pk' bad?] (recur pk' (inc n)))))]
+                    (or (and (contains? ks :entity)
+                             (or (contains? ks :kw)
+                                 (and kw-attrs? (contains? ks :attr))))
+                        (and (contains? ks :attr)
+                             (or (contains? ks :kw) (contains? ks :value)))))
+        {:keys [vars rule-locals]} (var-kinds db rules where)]
     (boolean
-     (or local-conflict?
-         (some conflict? (vals (kinds param-kinds {} where)))))))
+     (or (some (fn [[_ ks]] (conflict? ks)) rule-locals)
+         (some conflict? (vals vars))))))
 
 (defn- symbol-valued-input?
   "Does any input carry a symbol as data: as a scalar, in a collection, or in a

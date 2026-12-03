@@ -214,14 +214,18 @@
 ;; (`:find ?a` answers :name, not the schema entity's id), and an ident input
 ;; keeps the value the caller gave. A lookup column joins an ident to its
 ;; entity id, so the two sides can disagree in representation; the joined
-;; tuple takes the keyword then. `fixups` holds [output-index rel2-index] for
-;; each common lookup column.
-(defn- prefer-keywords! [#?(:clj ^objects res :cljs res) t2 fixups]
-  (doseq [[out-i i2] fixups]
-    (when-not (keyword? (aget res out-i))
-      (let [v2 (tget t2 i2)]
-        (when (keyword? v2)
-          (aset res out-i v2)))))
+;; tuple takes the keyword then. `outs`/`ins2` hold the output index and the
+;; rel2 index of each common lookup column.
+(defn- prefer-keywords! [#?(:clj ^objects res :cljs res) t2 #?(:clj ^ints outs :cljs outs) #?(:clj ^ints ins2 :cljs ins2)]
+  (let [n (alength outs)]
+    (loop [j 0]
+      (when (< j n)
+        (let [out-i (aget outs j)]
+          (when-not (keyword? (aget res out-i))
+            (let [v2 (tget t2 (aget ins2 j))]
+              (when (keyword? v2)
+                (aset res out-i v2)))))
+        (recur (inc j)))))
   res)
 
 (defn hash-join [rel1 rel2]
@@ -247,7 +251,9 @@
                                           (attrs2 a)]))
                                      common-attrs)))))
         join-tuples  (if fixups
-                       (fn [t1 i1 t2 i2] (prefer-keywords! (join-tuples t1 i1 t2 i2) t2 fixups))
+                       (let [outs (int-array (map first fixups))
+                             ins2 (int-array (map second fixups))]
+                         (fn [t1 i1 t2 i2] (prefer-keywords! (join-tuples t1 i1 t2 i2) t2 outs ins2)))
                        join-tuples)
         output-account (resource/account :join-output)
         output-slots (when output-account

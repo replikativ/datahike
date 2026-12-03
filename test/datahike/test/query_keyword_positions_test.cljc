@@ -9,7 +9,8 @@
    attributes are entities), restricted to user data, and Datomic's recorded
    answers (test/resources/keyword-positions-datomic.clj). Where Datomic throws
    -- a keyword that names no entity ('Cannot resolve key'), an entity id met
-   in a keyword-valued position -- datahike matches nothing."
+   in a keyword-valued position -- datahike matches nothing. Cases Datomic
+   refuses for their shape (insufficient binding) are skipped."
   (:require
    #?(:cljs [cljs.test :as t :refer-macros [is deftest testing]]
       :clj [clojure.test :as t :refer [is deftest testing]])
@@ -76,9 +77,15 @@
 
 #?(:clj
    (deftest keyword-positions-agree-with-datomic-and-attribute-refs
-     (is (< 100 (count @fixture)) "the recorded fixture is present")
-     (doseq [{:keys [id db query args datomic]} @fixture]
+     (is (< 150 (count @fixture)) "the recorded fixture is present")
+     (doseq [{:keys [id db query args datomic]} @fixture
+             ;; Datomic refuses the query's shape (a fully unbound pattern
+             ;; run first): not a keyword question
+             :when (not (and (vector? datomic) (= :throws (first datomic))
+                             (re-find #"Insufficient binding" (str (nth datomic 2 "")))))]
        (let [res (answers db query args)
+             ;; Datomic throws where a keyword names no entity or an entity id
+             ;; meets a keyword-valued position; datahike matches nothing
              expected (if (and (vector? datomic) (= :throws (first datomic))) #{} datomic)]
          (testing (pr-str id query args)
            ;; under keyword attributes: Datomic's answer, on both engines
@@ -103,6 +110,13 @@
         ;; an entity id bound to an attribute position names that attribute
         (is (= #{["alice"] ["bob"]} (run kw planner? '[:find ?n :in $ ?a :where [_ ?a ?n]] [name-eid])))
         (is (= #{["alice"] ["bob"]} (run kw planner? '[:find ?n :in $ [?a ...] :where [_ ?a ?n]] [[name-eid]])))
+        ;; an attribute input given as an id comes back as its keyword, as
+        ;; an attribute's value is under keyword attributes
+        (is (= #{[:name "alice"] [:name "bob"]} (run kw planner? '[:find ?a ?n :in $ [?a ...] :where [_ ?a ?n]] [[name-eid]])))
+        ;; a function output after the rule call that consumes it
+        (is (= #{[:color/red :color/red]}
+               (run kw planner? '[:find ?k ?i :in $ % :where (r ?k ?i) [(ground :color/red) ?k]]
+                    ['[[(r ?k ?i) [?k :db/ident ?i]]]])))
         ;; an id that names no attribute matches nothing
         (is (= #{} (run kw planner? '[:find ?n :in $ ?a :where [_ ?a ?n]] [red])))
         ;; a keyword that names no entity matches nothing

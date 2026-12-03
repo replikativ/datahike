@@ -6,108 +6,126 @@
 {:query [:find ?k ?i :where [?e :name "alice"] [?e ?k "alice"] (or [?y ?k ?i] [?y ?k ?i])], :id [:attr-pos :attr-pos :or], :db :main, :datomic #{[:name "bob"] [:name "alice"]}}
 {:query [:find ?k :where [?e :name "alice"] [?e ?k "alice"] (not-join [?k] [?y ?k ?i])], :id [:attr-pos :attr-pos :not-join], :db :main, :datomic #{}}
 {:query [:find ?k ?i :in $ % :where [?e :name "alice"] [?e ?k "alice"] (r ?k ?i)], :args [[[(r ?k ?i) [?y ?k ?i]]]], :id [:attr-pos :attr-pos :rule], :db :main, :datomic #{[:name "bob"] [:name "alice"]}}
+{:query [:find ?k ?i :in $ % :where (r ?k ?i) [?e :name "alice"] [?e ?k "alice"]], :args [[[(r ?k ?i) [?y ?k ?i]]]], :id [:attr-pos :attr-pos :rule-swapped], :db :main, :datomic [:throws "java.lang.Exception" ": :db.error/insufficient-binding Insufficient binding of db clause: [?y ?k ?i] would cause full scan"]}
 {:query [:find ?k ?i :where [?e :name "alice"] [?e ?k "alice"] [?k :db/ident ?i]], :id [:attr-pos :e-pos :plain], :db :main, :datomic #{[:name :name]}}
 {:query [:find ?k ?i :where [?k :db/ident ?i] [?e :name "alice"] [?e ?k "alice"]], :id [:attr-pos :e-pos :swapped], :db :main, :datomic #{[:name :name]}}
 {:query [:find ?k ?i :where [?e :name "alice"] [?e ?k "alice"] (or-join [?k ?i] [?k :db/ident ?i])], :id [:attr-pos :e-pos :or-join], :db :main, :datomic #{[:name :name]}}
 {:query [:find ?k ?i :where [?e :name "alice"] [?e ?k "alice"] (or [?k :db/ident ?i] [?k :db/ident ?i])], :id [:attr-pos :e-pos :or], :db :main, :datomic #{[:name :name]}}
 {:query [:find ?k :where [?e :name "alice"] [?e ?k "alice"] (not-join [?k] [?k :db/ident ?i])], :id [:attr-pos :e-pos :not-join], :db :main, :datomic #{}}
 {:query [:find ?k ?i :in $ % :where [?e :name "alice"] [?e ?k "alice"] (r ?k ?i)], :args [[[(r ?k ?i) [?k :db/ident ?i]]]], :id [:attr-pos :e-pos :rule], :db :main, :datomic #{[:name :name]}}
+{:query [:find ?k ?i :in $ % :where (r ?k ?i) [?e :name "alice"] [?e ?k "alice"]], :args [[[(r ?k ?i) [?k :db/ident ?i]]]], :id [:attr-pos :e-pos :rule-swapped], :db :main, :datomic #{[:name :name]}}
 {:query [:find ?k ?i :where [?e :name "alice"] [?e ?k "alice"] [?x2 :color ?k] [?x2 :name ?i]], :id [:attr-pos :ref-v :plain], :db :main, :datomic #{}}
 {:query [:find ?k ?i :where [?x2 :color ?k] [?x2 :name ?i] [?e :name "alice"] [?e ?k "alice"]], :id [:attr-pos :ref-v :swapped], :db :main, :datomic #{}}
 {:query [:find ?k ?i :where [?e :name "alice"] [?e ?k "alice"] (or-join [?k ?i] (and [?x2 :color ?k] [?x2 :name ?i]))], :id [:attr-pos :ref-v :or-join], :db :main, :datomic #{}}
 {:query [:find ?k ?i :where [?e :name "alice"] [?e ?k "alice"] (or (and [?x2 :color ?k] [?x2 :name ?i]) (and [?x2 :color ?k] [?x2 :name ?i]))], :id [:attr-pos :ref-v :or], :db :main, :datomic #{}}
 {:query [:find ?k :where [?e :name "alice"] [?e ?k "alice"] (not-join [?k] [?x2 :color ?k] [?x2 :name ?i])], :id [:attr-pos :ref-v :not-join], :db :main, :datomic #{[:name]}}
 {:query [:find ?k ?i :in $ % :where [?e :name "alice"] [?e ?k "alice"] (r ?k ?i)], :args [[[(r ?k ?i) [?x2 :color ?k] [?x2 :name ?i]]]], :id [:attr-pos :ref-v :rule], :db :main, :datomic #{}}
+{:query [:find ?k ?i :in $ % :where (r ?k ?i) [?e :name "alice"] [?e ?k "alice"]], :args [[[(r ?k ?i) [?x2 :color ?k] [?x2 :name ?i]]]], :id [:attr-pos :ref-v :rule-swapped], :db :main, :datomic #{}}
 {:query [:find ?k ?i :where [?e :color ?k] [?y ?k ?i]], :id [:enum-ref :attr-pos :plain], :db :main, :datomic #{}}
 {:query [:find ?k ?i :where [?y ?k ?i] [?e :color ?k]], :id [:enum-ref :attr-pos :swapped], :db :main, :datomic #{}}
 {:query [:find ?k ?i :where [?e :color ?k] (or-join [?k ?i] [?y ?k ?i])], :id [:enum-ref :attr-pos :or-join], :db :main, :datomic #{}}
 {:query [:find ?k ?i :where [?e :color ?k] (or [?y ?k ?i] [?y ?k ?i])], :id [:enum-ref :attr-pos :or], :db :main, :datomic #{}}
 {:query [:find ?k :where [?e :color ?k] (not-join [?k] [?y ?k ?i])], :id [:enum-ref :attr-pos :not-join], :db :main, :datomic #{[:color/red] [:color/blue]}}
 {:query [:find ?k ?i :in $ % :where [?e :color ?k] (r ?k ?i)], :args [[[(r ?k ?i) [?y ?k ?i]]]], :id [:enum-ref :attr-pos :rule], :db :main, :datomic #{}}
+{:query [:find ?k ?i :in $ % :where (r ?k ?i) [?e :color ?k]], :args [[[(r ?k ?i) [?y ?k ?i]]]], :id [:enum-ref :attr-pos :rule-swapped], :db :main, :datomic [:throws "java.lang.Exception" ": :db.error/insufficient-binding Insufficient binding of db clause: [?y ?k ?i] would cause full scan"]}
 {:query [:find ?k ?i :where [?e :color ?k] [?k :db/ident ?i]], :id [:enum-ref :e-pos :plain], :db :main, :datomic #{[:color/blue :color/blue] [:color/red :color/red]}}
 {:query [:find ?k ?i :where [?k :db/ident ?i] [?e :color ?k]], :id [:enum-ref :e-pos :swapped], :db :main, :datomic #{[:color/blue :color/blue] [:color/red :color/red]}}
 {:query [:find ?k ?i :where [?e :color ?k] (or-join [?k ?i] [?k :db/ident ?i])], :id [:enum-ref :e-pos :or-join], :db :main, :datomic #{[:color/blue :color/blue] [:color/red :color/red]}}
 {:query [:find ?k ?i :where [?e :color ?k] (or [?k :db/ident ?i] [?k :db/ident ?i])], :id [:enum-ref :e-pos :or], :db :main, :datomic #{[:color/blue :color/blue] [:color/red :color/red]}}
 {:query [:find ?k :where [?e :color ?k] (not-join [?k] [?k :db/ident ?i])], :id [:enum-ref :e-pos :not-join], :db :main, :datomic #{}}
 {:query [:find ?k ?i :in $ % :where [?e :color ?k] (r ?k ?i)], :args [[[(r ?k ?i) [?k :db/ident ?i]]]], :id [:enum-ref :e-pos :rule], :db :main, :datomic #{[:color/blue :color/blue] [:color/red :color/red]}}
+{:query [:find ?k ?i :in $ % :where (r ?k ?i) [?e :color ?k]], :args [[[(r ?k ?i) [?k :db/ident ?i]]]], :id [:enum-ref :e-pos :rule-swapped], :db :main, :datomic #{[:color/blue :color/blue] [:color/red :color/red]}}
 {:query [:find ?k ?i :where [?e :color ?k] [?x2 :color ?k] [?x2 :name ?i]], :id [:enum-ref :ref-v :plain], :db :main, :datomic #{[:color/blue "bob"] [:color/red "alice"]}}
 {:query [:find ?k ?i :where [?x2 :color ?k] [?x2 :name ?i] [?e :color ?k]], :id [:enum-ref :ref-v :swapped], :db :main, :datomic #{[:color/blue "bob"] [:color/red "alice"]}}
 {:query [:find ?k ?i :where [?e :color ?k] (or-join [?k ?i] (and [?x2 :color ?k] [?x2 :name ?i]))], :id [:enum-ref :ref-v :or-join], :db :main, :datomic #{[:color/blue "bob"] [:color/red "alice"]}}
 {:query [:find ?k ?i :where [?e :color ?k] (or (and [?x2 :color ?k] [?x2 :name ?i]) (and [?x2 :color ?k] [?x2 :name ?i]))], :id [:enum-ref :ref-v :or], :db :main, :datomic #{[:color/blue "bob"] [:color/red "alice"]}}
 {:query [:find ?k :where [?e :color ?k] (not-join [?k] [?x2 :color ?k] [?x2 :name ?i])], :id [:enum-ref :ref-v :not-join], :db :main, :datomic #{}}
 {:query [:find ?k ?i :in $ % :where [?e :color ?k] (r ?k ?i)], :args [[[(r ?k ?i) [?x2 :color ?k] [?x2 :name ?i]]]], :id [:enum-ref :ref-v :rule], :db :main, :datomic #{[:color/blue "bob"] [:color/red "alice"]}}
+{:query [:find ?k ?i :in $ % :where (r ?k ?i) [?e :color ?k]], :args [[[(r ?k ?i) [?x2 :color ?k] [?x2 :name ?i]]]], :id [:enum-ref :ref-v :rule-swapped], :db :main, :datomic #{[:color/blue "bob"] [:color/red "alice"]}}
 {:query [:find ?k ?i :where [(ground :color/red) ?k] [?y ?k ?i]], :id [:ground :attr-pos :plain], :db :main, :datomic #{}}
 {:query [:find ?k ?i :where [?y ?k ?i] [(ground :color/red) ?k]], :id [:ground :attr-pos :swapped], :db :main, :datomic #{}}
 {:query [:find ?k ?i :where [(ground :color/red) ?k] (or-join [?k ?i] [?y ?k ?i])], :id [:ground :attr-pos :or-join], :db :main, :datomic #{}}
 {:query [:find ?k ?i :where [(ground :color/red) ?k] (or [?y ?k ?i] [?y ?k ?i])], :id [:ground :attr-pos :or], :db :main, :datomic #{}}
 {:query [:find ?k :where [(ground :color/red) ?k] (not-join [?k] [?y ?k ?i])], :id [:ground :attr-pos :not-join], :db :main, :datomic #{[:color/red]}}
 {:query [:find ?k ?i :in $ % :where [(ground :color/red) ?k] (r ?k ?i)], :args [[[(r ?k ?i) [?y ?k ?i]]]], :id [:ground :attr-pos :rule], :db :main, :datomic #{}}
+{:query [:find ?k ?i :in $ % :where (r ?k ?i) [(ground :color/red) ?k]], :args [[[(r ?k ?i) [?y ?k ?i]]]], :id [:ground :attr-pos :rule-swapped], :db :main, :datomic #{}}
 {:query [:find ?k ?i :where [(ground :color/red) ?k] [?k :db/ident ?i]], :id [:ground :e-pos :plain], :db :main, :datomic #{[:color/red :color/red]}}
 {:query [:find ?k ?i :where [?k :db/ident ?i] [(ground :color/red) ?k]], :id [:ground :e-pos :swapped], :db :main, :datomic #{[:color/red :color/red]}}
 {:query [:find ?k ?i :where [(ground :color/red) ?k] (or-join [?k ?i] [?k :db/ident ?i])], :id [:ground :e-pos :or-join], :db :main, :datomic #{[:color/red :color/red]}}
 {:query [:find ?k ?i :where [(ground :color/red) ?k] (or [?k :db/ident ?i] [?k :db/ident ?i])], :id [:ground :e-pos :or], :db :main, :datomic #{[:color/red :color/red]}}
 {:query [:find ?k :where [(ground :color/red) ?k] (not-join [?k] [?k :db/ident ?i])], :id [:ground :e-pos :not-join], :db :main, :datomic #{}}
 {:query [:find ?k ?i :in $ % :where [(ground :color/red) ?k] (r ?k ?i)], :args [[[(r ?k ?i) [?k :db/ident ?i]]]], :id [:ground :e-pos :rule], :db :main, :datomic #{[:color/red :color/red]}}
+{:query [:find ?k ?i :in $ % :where (r ?k ?i) [(ground :color/red) ?k]], :args [[[(r ?k ?i) [?k :db/ident ?i]]]], :id [:ground :e-pos :rule-swapped], :db :main, :datomic #{[:color/red :color/red]}}
 {:query [:find ?k ?i :where [(ground :color/red) ?k] [?x2 :color ?k] [?x2 :name ?i]], :id [:ground :ref-v :plain], :db :main, :datomic #{[:color/red "alice"]}}
 {:query [:find ?k ?i :where [?x2 :color ?k] [?x2 :name ?i] [(ground :color/red) ?k]], :id [:ground :ref-v :swapped], :db :main, :datomic #{[:color/red "alice"]}}
 {:query [:find ?k ?i :where [(ground :color/red) ?k] (or-join [?k ?i] (and [?x2 :color ?k] [?x2 :name ?i]))], :id [:ground :ref-v :or-join], :db :main, :datomic #{[:color/red "alice"]}}
 {:query [:find ?k ?i :where [(ground :color/red) ?k] (or (and [?x2 :color ?k] [?x2 :name ?i]) (and [?x2 :color ?k] [?x2 :name ?i]))], :id [:ground :ref-v :or], :db :main, :datomic #{[:color/red "alice"]}}
 {:query [:find ?k :where [(ground :color/red) ?k] (not-join [?k] [?x2 :color ?k] [?x2 :name ?i])], :id [:ground :ref-v :not-join], :db :main, :datomic #{}}
 {:query [:find ?k ?i :in $ % :where [(ground :color/red) ?k] (r ?k ?i)], :args [[[(r ?k ?i) [?x2 :color ?k] [?x2 :name ?i]]]], :id [:ground :ref-v :rule], :db :main, :datomic #{[:color/red "alice"]}}
+{:query [:find ?k ?i :in $ % :where (r ?k ?i) [(ground :color/red) ?k]], :args [[[(r ?k ?i) [?x2 :color ?k] [?x2 :name ?i]]]], :id [:ground :ref-v :rule-swapped], :db :main, :datomic #{[:color/red "alice"]}}
 {:query [:find ?k ?i :where [?c :db/ident ?k] [?x :color ?c] [?y ?k ?i]], :id [:ident-val :attr-pos :plain], :db :main, :datomic #{}}
 {:query [:find ?k ?i :where [?y ?k ?i] [?c :db/ident ?k] [?x :color ?c]], :id [:ident-val :attr-pos :swapped], :db :main, :datomic #{}}
 {:query [:find ?k ?i :where [?c :db/ident ?k] [?x :color ?c] (or-join [?k ?i] [?y ?k ?i])], :id [:ident-val :attr-pos :or-join], :db :main, :datomic #{}}
 {:query [:find ?k ?i :where [?c :db/ident ?k] [?x :color ?c] (or [?y ?k ?i] [?y ?k ?i])], :id [:ident-val :attr-pos :or], :db :main, :datomic #{}}
 {:query [:find ?k :where [?c :db/ident ?k] [?x :color ?c] (not-join [?k] [?y ?k ?i])], :id [:ident-val :attr-pos :not-join], :db :main, :datomic #{[:color/red] [:color/blue]}}
 {:query [:find ?k ?i :in $ % :where [?c :db/ident ?k] [?x :color ?c] (r ?k ?i)], :args [[[(r ?k ?i) [?y ?k ?i]]]], :id [:ident-val :attr-pos :rule], :db :main, :datomic #{}}
+{:query [:find ?k ?i :in $ % :where (r ?k ?i) [?c :db/ident ?k] [?x :color ?c]], :args [[[(r ?k ?i) [?y ?k ?i]]]], :id [:ident-val :attr-pos :rule-swapped], :db :main, :datomic [:throws "java.lang.Exception" ": :db.error/insufficient-binding Insufficient binding of db clause: [?y ?k ?i] would cause full scan"]}
 {:query [:find ?k ?i :where [?c :db/ident ?k] [?x :color ?c] [?k :db/ident ?i]], :id [:ident-val :e-pos :plain], :db :main, :datomic #{[:color/blue :color/blue] [:color/red :color/red]}}
-{:query [:find ?k ?i :where [?k :db/ident ?i] [?c :db/ident ?k] [?x :color ?c]], :id [:ident-val :e-pos :swapped], :db :main, :datomic [:throws "java.lang.Exception"]}
+{:query [:find ?k ?i :where [?k :db/ident ?i] [?c :db/ident ?k] [?x :color ?c]], :id [:ident-val :e-pos :swapped], :db :main, :datomic [:throws "java.lang.Exception" "], message: :db.error/not-a-keyword Cannot interpret as a keyword: 22 of class: class java.lang.Long"]}
 {:query [:find ?k ?i :where [?c :db/ident ?k] [?x :color ?c] (or-join [?k ?i] [?k :db/ident ?i])], :id [:ident-val :e-pos :or-join], :db :main, :datomic #{[:color/blue :color/blue] [:color/red :color/red]}}
 {:query [:find ?k ?i :where [?c :db/ident ?k] [?x :color ?c] (or [?k :db/ident ?i] [?k :db/ident ?i])], :id [:ident-val :e-pos :or], :db :main, :datomic #{[:color/blue :color/blue] [:color/red :color/red]}}
 {:query [:find ?k :where [?c :db/ident ?k] [?x :color ?c] (not-join [?k] [?k :db/ident ?i])], :id [:ident-val :e-pos :not-join], :db :main, :datomic #{}}
 {:query [:find ?k ?i :in $ % :where [?c :db/ident ?k] [?x :color ?c] (r ?k ?i)], :args [[[(r ?k ?i) [?k :db/ident ?i]]]], :id [:ident-val :e-pos :rule], :db :main, :datomic #{[:color/blue :color/blue] [:color/red :color/red]}}
+{:query [:find ?k ?i :in $ % :where (r ?k ?i) [?c :db/ident ?k] [?x :color ?c]], :args [[[(r ?k ?i) [?k :db/ident ?i]]]], :id [:ident-val :e-pos :rule-swapped], :db :main, :datomic [:throws "java.lang.Exception" "], message: :db.error/not-a-keyword Cannot interpret as a keyword: 22 of class: class java.lang.Long"]}
 {:query [:find ?k ?i :where [?c :db/ident ?k] [?x :color ?c] [?x2 :color ?k] [?x2 :name ?i]], :id [:ident-val :ref-v :plain], :db :main, :datomic #{[:color/blue "bob"] [:color/red "alice"]}}
-{:query [:find ?k ?i :where [?x2 :color ?k] [?x2 :name ?i] [?c :db/ident ?k] [?x :color ?c]], :id [:ident-val :ref-v :swapped], :db :main, :datomic [:throws "java.lang.Exception"]}
+{:query [:find ?k ?i :where [?x2 :color ?k] [?x2 :name ?i] [?c :db/ident ?k] [?x :color ?c]], :id [:ident-val :ref-v :swapped], :db :main, :datomic [:throws "java.lang.Exception" ":db.error/not-a-keyword Cannot interpret as a keyword: 17592186045419 of class: class java.lang.Long"]}
 {:query [:find ?k ?i :where [?c :db/ident ?k] [?x :color ?c] (or-join [?k ?i] (and [?x2 :color ?k] [?x2 :name ?i]))], :id [:ident-val :ref-v :or-join], :db :main, :datomic #{[:color/blue "bob"] [:color/red "alice"]}}
 {:query [:find ?k ?i :where [?c :db/ident ?k] [?x :color ?c] (or (and [?x2 :color ?k] [?x2 :name ?i]) (and [?x2 :color ?k] [?x2 :name ?i]))], :id [:ident-val :ref-v :or], :db :main, :datomic #{[:color/blue "bob"] [:color/red "alice"]}}
 {:query [:find ?k :where [?c :db/ident ?k] [?x :color ?c] (not-join [?k] [?x2 :color ?k] [?x2 :name ?i])], :id [:ident-val :ref-v :not-join], :db :main, :datomic #{}}
 {:query [:find ?k ?i :in $ % :where [?c :db/ident ?k] [?x :color ?c] (r ?k ?i)], :args [[[(r ?k ?i) [?x2 :color ?k] [?x2 :name ?i]]]], :id [:ident-val :ref-v :rule], :db :main, :datomic #{[:color/blue "bob"] [:color/red "alice"]}}
+{:query [:find ?k ?i :in $ % :where (r ?k ?i) [?c :db/ident ?k] [?x :color ?c]], :args [[[(r ?k ?i) [?x2 :color ?k] [?x2 :name ?i]]]], :id [:ident-val :ref-v :rule-swapped], :db :main, :datomic [:throws "java.lang.Exception" ":db.error/not-a-keyword Cannot interpret as a keyword: 17592186045419 of class: class java.lang.Long"]}
 {:query [:find ?k ?i :where [(keyword "color" "red") ?k] [?y ?k ?i]], :id [:kw-fn :attr-pos :plain], :db :main, :datomic #{}}
 {:query [:find ?k ?i :where [?y ?k ?i] [(keyword "color" "red") ?k]], :id [:kw-fn :attr-pos :swapped], :db :main, :datomic #{}}
 {:query [:find ?k ?i :where [(keyword "color" "red") ?k] (or-join [?k ?i] [?y ?k ?i])], :id [:kw-fn :attr-pos :or-join], :db :main, :datomic #{}}
 {:query [:find ?k ?i :where [(keyword "color" "red") ?k] (or [?y ?k ?i] [?y ?k ?i])], :id [:kw-fn :attr-pos :or], :db :main, :datomic #{}}
 {:query [:find ?k :where [(keyword "color" "red") ?k] (not-join [?k] [?y ?k ?i])], :id [:kw-fn :attr-pos :not-join], :db :main, :datomic #{[:color/red]}}
 {:query [:find ?k ?i :in $ % :where [(keyword "color" "red") ?k] (r ?k ?i)], :args [[[(r ?k ?i) [?y ?k ?i]]]], :id [:kw-fn :attr-pos :rule], :db :main, :datomic #{}}
+{:query [:find ?k ?i :in $ % :where (r ?k ?i) [(keyword "color" "red") ?k]], :args [[[(r ?k ?i) [?y ?k ?i]]]], :id [:kw-fn :attr-pos :rule-swapped], :db :main, :datomic #{}}
 {:query [:find ?k ?i :where [(keyword "color" "red") ?k] [?k :db/ident ?i]], :id [:kw-fn :e-pos :plain], :db :main, :datomic #{[:color/red :color/red]}}
 {:query [:find ?k ?i :where [?k :db/ident ?i] [(keyword "color" "red") ?k]], :id [:kw-fn :e-pos :swapped], :db :main, :datomic #{[:color/red :color/red]}}
 {:query [:find ?k ?i :where [(keyword "color" "red") ?k] (or-join [?k ?i] [?k :db/ident ?i])], :id [:kw-fn :e-pos :or-join], :db :main, :datomic #{[:color/red :color/red]}}
 {:query [:find ?k ?i :where [(keyword "color" "red") ?k] (or [?k :db/ident ?i] [?k :db/ident ?i])], :id [:kw-fn :e-pos :or], :db :main, :datomic #{[:color/red :color/red]}}
 {:query [:find ?k :where [(keyword "color" "red") ?k] (not-join [?k] [?k :db/ident ?i])], :id [:kw-fn :e-pos :not-join], :db :main, :datomic #{}}
 {:query [:find ?k ?i :in $ % :where [(keyword "color" "red") ?k] (r ?k ?i)], :args [[[(r ?k ?i) [?k :db/ident ?i]]]], :id [:kw-fn :e-pos :rule], :db :main, :datomic #{[:color/red :color/red]}}
+{:query [:find ?k ?i :in $ % :where (r ?k ?i) [(keyword "color" "red") ?k]], :args [[[(r ?k ?i) [?k :db/ident ?i]]]], :id [:kw-fn :e-pos :rule-swapped], :db :main, :datomic #{[:color/red :color/red]}}
 {:query [:find ?k ?i :where [(keyword "color" "red") ?k] [?x2 :color ?k] [?x2 :name ?i]], :id [:kw-fn :ref-v :plain], :db :main, :datomic #{[:color/red "alice"]}}
 {:query [:find ?k ?i :where [?x2 :color ?k] [?x2 :name ?i] [(keyword "color" "red") ?k]], :id [:kw-fn :ref-v :swapped], :db :main, :datomic #{[:color/red "alice"]}}
 {:query [:find ?k ?i :where [(keyword "color" "red") ?k] (or-join [?k ?i] (and [?x2 :color ?k] [?x2 :name ?i]))], :id [:kw-fn :ref-v :or-join], :db :main, :datomic #{[:color/red "alice"]}}
 {:query [:find ?k ?i :where [(keyword "color" "red") ?k] (or (and [?x2 :color ?k] [?x2 :name ?i]) (and [?x2 :color ?k] [?x2 :name ?i]))], :id [:kw-fn :ref-v :or], :db :main, :datomic #{[:color/red "alice"]}}
 {:query [:find ?k :where [(keyword "color" "red") ?k] (not-join [?k] [?x2 :color ?k] [?x2 :name ?i])], :id [:kw-fn :ref-v :not-join], :db :main, :datomic #{}}
 {:query [:find ?k ?i :in $ % :where [(keyword "color" "red") ?k] (r ?k ?i)], :args [[[(r ?k ?i) [?x2 :color ?k] [?x2 :name ?i]]]], :id [:kw-fn :ref-v :rule], :db :main, :datomic #{[:color/red "alice"]}}
+{:query [:find ?k ?i :in $ % :where (r ?k ?i) [(keyword "color" "red") ?k]], :args [[[(r ?k ?i) [?x2 :color ?k] [?x2 :name ?i]]]], :id [:kw-fn :ref-v :rule-swapped], :db :main, :datomic #{[:color/red "alice"]}}
 {:query [:find ?k ?i :where [?e :kw ?k] [?y ?k ?i]], :id [:stored-kw :attr-pos :plain], :db :main, :datomic #{}}
 {:query [:find ?k ?i :where [?y ?k ?i] [?e :kw ?k]], :id [:stored-kw :attr-pos :swapped], :db :main, :datomic #{}}
 {:query [:find ?k ?i :where [?e :kw ?k] (or-join [?k ?i] [?y ?k ?i])], :id [:stored-kw :attr-pos :or-join], :db :main, :datomic #{}}
 {:query [:find ?k ?i :where [?e :kw ?k] (or [?y ?k ?i] [?y ?k ?i])], :id [:stored-kw :attr-pos :or], :db :main, :datomic #{}}
 {:query [:find ?k :where [?e :kw ?k] (not-join [?k] [?y ?k ?i])], :id [:stored-kw :attr-pos :not-join], :db :main, :datomic #{[:color/red] [:color/blue]}}
 {:query [:find ?k ?i :in $ % :where [?e :kw ?k] (r ?k ?i)], :args [[[(r ?k ?i) [?y ?k ?i]]]], :id [:stored-kw :attr-pos :rule], :db :main, :datomic #{}}
+{:query [:find ?k ?i :in $ % :where (r ?k ?i) [?e :kw ?k]], :args [[[(r ?k ?i) [?y ?k ?i]]]], :id [:stored-kw :attr-pos :rule-swapped], :db :main, :datomic [:throws "java.lang.Exception" ": :db.error/insufficient-binding Insufficient binding of db clause: [?y ?k ?i] would cause full scan"]}
 {:query [:find ?k ?i :where [?e :kw ?k] [?k :db/ident ?i]], :id [:stored-kw :e-pos :plain], :db :main, :datomic #{[:color/blue :color/blue] [:color/red :color/red]}}
-{:query [:find ?k ?i :where [?k :db/ident ?i] [?e :kw ?k]], :id [:stored-kw :e-pos :swapped], :db :main, :datomic [:throws "java.lang.Exception"]}
+{:query [:find ?k ?i :where [?k :db/ident ?i] [?e :kw ?k]], :id [:stored-kw :e-pos :swapped], :db :main, :datomic [:throws "java.lang.Exception" "], message: :db.error/not-a-keyword Cannot interpret as a keyword: 22 of class: class java.lang.Long"]}
 {:query [:find ?k ?i :where [?e :kw ?k] (or-join [?k ?i] [?k :db/ident ?i])], :id [:stored-kw :e-pos :or-join], :db :main, :datomic #{[:color/blue :color/blue] [:color/red :color/red]}}
 {:query [:find ?k ?i :where [?e :kw ?k] (or [?k :db/ident ?i] [?k :db/ident ?i])], :id [:stored-kw :e-pos :or], :db :main, :datomic #{[:color/blue :color/blue] [:color/red :color/red]}}
 {:query [:find ?k :where [?e :kw ?k] (not-join [?k] [?k :db/ident ?i])], :id [:stored-kw :e-pos :not-join], :db :main, :datomic #{}}
 {:query [:find ?k ?i :in $ % :where [?e :kw ?k] (r ?k ?i)], :args [[[(r ?k ?i) [?k :db/ident ?i]]]], :id [:stored-kw :e-pos :rule], :db :main, :datomic #{[:color/blue :color/blue] [:color/red :color/red]}}
+{:query [:find ?k ?i :in $ % :where (r ?k ?i) [?e :kw ?k]], :args [[[(r ?k ?i) [?k :db/ident ?i]]]], :id [:stored-kw :e-pos :rule-swapped], :db :main, :datomic [:throws "java.lang.Exception" "], message: :db.error/not-a-keyword Cannot interpret as a keyword: 22 of class: class java.lang.Long"]}
 {:query [:find ?k ?i :where [?e :kw ?k] [?x2 :color ?k] [?x2 :name ?i]], :id [:stored-kw :ref-v :plain], :db :main, :datomic #{[:color/blue "bob"] [:color/red "alice"]}}
-{:query [:find ?k ?i :where [?x2 :color ?k] [?x2 :name ?i] [?e :kw ?k]], :id [:stored-kw :ref-v :swapped], :db :main, :datomic [:throws "java.lang.Exception"]}
+{:query [:find ?k ?i :where [?x2 :color ?k] [?x2 :name ?i] [?e :kw ?k]], :id [:stored-kw :ref-v :swapped], :db :main, :datomic [:throws "java.lang.Exception" ":db.error/not-a-keyword Cannot interpret as a keyword: 17592186045419 of class: class java.lang.Long"]}
 {:query [:find ?k ?i :where [?e :kw ?k] (or-join [?k ?i] (and [?x2 :color ?k] [?x2 :name ?i]))], :id [:stored-kw :ref-v :or-join], :db :main, :datomic #{[:color/blue "bob"] [:color/red "alice"]}}
 {:query [:find ?k ?i :where [?e :kw ?k] (or (and [?x2 :color ?k] [?x2 :name ?i]) (and [?x2 :color ?k] [?x2 :name ?i]))], :id [:stored-kw :ref-v :or], :db :main, :datomic #{[:color/blue "bob"] [:color/red "alice"]}}
 {:query [:find ?k :where [?e :kw ?k] (not-join [?k] [?x2 :color ?k] [?x2 :name ?i])], :id [:stored-kw :ref-v :not-join], :db :main, :datomic #{}}
 {:query [:find ?k ?i :in $ % :where [?e :kw ?k] (r ?k ?i)], :args [[[(r ?k ?i) [?x2 :color ?k] [?x2 :name ?i]]]], :id [:stored-kw :ref-v :rule], :db :main, :datomic #{[:color/blue "bob"] [:color/red "alice"]}}
+{:query [:find ?k ?i :in $ % :where (r ?k ?i) [?e :kw ?k]], :args [[[(r ?k ?i) [?x2 :color ?k] [?x2 :name ?i]]]], :id [:stored-kw :ref-v :rule-swapped], :db :main, :datomic [:throws "java.lang.Exception" ":db.error/not-a-keyword Cannot interpret as a keyword: 17592186045419 of class: class java.lang.Long"]}
 {:id [:input :coll :e-pos], :db :main, :query [:find ?k ?i :in $ [?k ...] :where [?k :db/ident ?i]], :args [[:color/red :color/blue]], :datomic #{[:color/blue :color/blue] [:color/red :color/red]}}
 {:id [:input :coll :ref-v], :db :main, :query [:find ?k ?i :in $ [?k ...] :where [?x2 :color ?k] [?x2 :name ?i]], :args [[:color/red :color/blue]], :datomic #{[:color/blue "bob"] [:color/red "alice"]}}
 {:id [:input :coll :attr-pos], :db :main, :query [:find ?k ?i :in $ [?k ...] :where [?y ?k ?i]], :args [[:name]], :datomic #{[:name "bob"] [:name "alice"]}}
@@ -129,6 +147,9 @@
 {:id [:probe :not-attr], :db :main, :query [:find ?n :where [?e :name ?n] [?e ?a ?n] (not [?a :db/ident :name])], :datomic #{}}
 {:id [:probe :or-attr], :db :main, :query [:find ?x :where (or (and [?e :name "alice"] [?e ?a "alice"]) (and [?e :name "bob"] [?e ?a "bob"])) [?a :db/ident ?x]], :datomic #{[:name]}}
 {:id [:probe :rule-attr], :db :main, :query [:find ?x :in $ % :where [?e :name "alice"] (attrs ?e ?a) [?a :db/ident ?x]], :args [[[(attrs ?e ?a) [?e ?a _]]]], :datomic #{[:kw] [:color] [:name]}}
-{:id [:probe :dangling-stored-kw], :db :dangling, :query [:find ?i :where [?e :name "bob"] [?e :kw ?k] [?k :db/ident ?i]], :datomic [:throws "java.lang.Exception"]}
-{:id [:probe :dangling-input], :db :dangling, :query [:find ?i :in $ ?x :where [?x :db/ident ?i]], :args [:not-an-ident], :datomic [:throws "java.lang.Exception"]}
+{:id [:probe :ground-attr], :db :main, :query [:find ?v :where [(ground :name) ?a] [?e ?a ?v]], :datomic #{["alice"] ["bob"]}}
+{:id [:probe :ground-attr-coll], :db :main, :query [:find ?v :where [(ground [:name]) [?a ...]] [?e ?a ?v]], :datomic #{["alice"] ["bob"]}}
+{:id [:probe :ident-value-attr], :db :main, :query [:find ?v :where [?x :db/ident ?a] [(= ?a :name)] [?e ?a ?v]], :datomic #{["alice"] ["bob"]}}
+{:id [:probe :dangling-stored-kw], :db :dangling, :query [:find ?i :where [?e :name "bob"] [?e :kw ?k] [?k :db/ident ?i]], :datomic [:throws "java.lang.Exception" "10125 ?i), message: processing clause: [?k :db/ident ?i], message: Cannot resolve key: :not-an-ident"]}
+{:id [:probe :dangling-input], :db :dangling, :query [:find ?i :in $ ?x :where [?x :db/ident ?i]], :args [:not-an-ident], :datomic [:throws "java.lang.Exception" "10126 ?i), message: processing clause: [?x :db/ident ?i], message: Cannot resolve key: :not-an-ident"]}
 ]

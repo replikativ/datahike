@@ -57,7 +57,10 @@
       :or {:query (vec (concat '[:find ?k ?i :where] src [(list 'or (body cons) (body cons))]))}
       :not-join {:query (vec (concat '[:find ?k :where] src [(list* 'not-join '[?k] cons)]))}
       :rule {:query (vec (concat '[:find ?k ?i :in $ % :where] src ['(r ?k ?i)]))
-             :args [[(into '[(r ?k ?i)] cons)]]})))
+             :args [[(into '[(r ?k ?i)] cons)]]}
+      ;; the producer after the rule call
+      :rule-swapped {:query (vec (concat '[:find ?k ?i :in $ % :where (r ?k ?i)] src))
+                     :args [[(into '[(r ?k ?i)] cons)]]})))
 
 (def input-forms
   {:scalar ['?k :color/red :name]
@@ -68,7 +71,7 @@
 (defn cases []
   (concat
    (for [s (sort (keys sources)) c (sort (keys consumers))
-         x [:plain :swapped :or-join :or :not-join :rule]]
+         x [:plain :swapped :or-join :or :not-join :rule :rule-swapped]]
      (assoc (matrix-case s c x) :id [s c x] :db :main))
    (for [[f [binding ent attr]] (sort input-forms)
          [c cons arg] [[:e-pos (consumers :e-pos) ent]
@@ -96,6 +99,13 @@
     {:id [:probe :rule-attr] :db :main
      :query '[:find ?x :in $ % :where [?e :name "alice"] (attrs ?e ?a) [?a :db/ident ?x]]
      :args ['[[(attrs ?e ?a) [?e ?a _]]]]}
+    ;; a keyword that names a real attribute, in attribute position
+    {:id [:probe :ground-attr] :db :main
+     :query '[:find ?v :where [(ground :name) ?a] [?e ?a ?v]]}
+    {:id [:probe :ground-attr-coll] :db :main
+     :query '[:find ?v :where [(ground [:name]) [?a ...]] [?e ?a ?v]]}
+    {:id [:probe :ident-value-attr] :db :main
+     :query '[:find ?v :where [?x :db/ident ?a] [(= ?a :name)] [?e ?a ?v]]}
     {:id [:probe :dangling-stored-kw] :db :dangling
      :query '[:find ?i :where [?e :name "bob"] [?e :kw ?k] [?k :db/ident ?i]]}
     {:id [:probe :dangling-input] :db :dangling
@@ -125,7 +135,9 @@
       recorded (vec (for [{:keys [db query args] :as c} (cases)]
                       (assoc c :datomic
                              (try (canon (dbs db) (apply d/q query (dbs db) args))
-                                  (catch Throwable t [:throws (.getName (class t))])))))]
+                                  (catch Throwable t [:throws (.getName (class t))
+                                                                       (let [m (str (.getMessage t))]
+                                                                         (subs m (max 0 (- (count m) 100))))])))))]
   (spit out (with-out-str
               (println ";; Recorded by test/resources/keyword-positions-datomic.clj against Datomic 1.0.7705.")
               (println "[")
