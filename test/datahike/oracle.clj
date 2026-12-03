@@ -7,9 +7,9 @@
    to be obviously correct by reading rather than fast:
 
      * no indexes    — every pattern scans the full datom sequence;
-     * no planner    — clauses are taken in written order (with one deferral
-                       loop so that a function clause whose inputs are not yet
-                       bound simply waits);
+     * no planner    — calls with literal arguments bind before scans;
+                       other clauses run in written order when their inputs
+                       are ready;
      * no fusion, no caching, no specialization, no fast paths;
      * one uniform notion of a partial answer: an ENVIRONMENT, a map from
        query variable to value. Everything is `unify`.
@@ -25,7 +25,7 @@
    Deliberately UNSUPPORTED (throws ex-info {:oracle/unsupported ...} so a
    differential harness can skip rather than mis-report):
      pull, :keys/:syms/:strs return-maps, :order-by/:limit/:offset,
-     :attribute-refs? true databases, nested `q` calls, and any clause form
+     nested `q` calls, and any clause form
      not listed in `eval-clause`."
   (:require
    [datahike.array :refer [a=]]
@@ -103,34 +103,36 @@
 ;; may depend on that order.
 
 (defn- all-datoms [db]
-  (when (:attribute-refs? (dbi/-config db))
-    (unsupported! ":attribute-refs? true database" nil))
   (mapv (fn [d] [(:e d) (:a d) (:v d)]) (d/datoms db :eavt)))
+
+(defn- stored-attribute [db attr]
+  (if (and (:attribute-refs? (dbi/-config db)) (keyword? attr))
+    (dbi/ref-for db attr :no-match)
+    attr))
 
 ;; ---------------------------------------------------------------------------
 ;; Environments and unification. THE core of the oracle: three lines that every
 ;; clause type goes through, so no clause type can have its own binding rule.
 
-(def ^:private no-match ::no-match)
+(def ^:private no-match (Object.))
 
 (defn- bind
   "Unify pattern position `x` against value `v` in environment `env`.
    Returns the extended env, or nil if unification fails.
      _        matches anything, binds nothing
      ?var     binds if free, CHECKS FOR EQUALITY if already bound
-     constant matches iff equal"
-  [env x v]
-  (cond
-    (blank? x)  env
-    ;; `a=`, not `=`: a byte/float/double array is a VALUE in datahike (the
-    ;; index comparator says so), and Clojure's `=` compares them by identity.
-    ;; The reference engine has to hold the same value semantics as the thing
-    ;; it is a reference FOR, or every array case reports a divergence that is
-    ;; the oracle's own.
-    (qvar? x)   (if-some [[_ bound] (find env x)]
-                  (when (a= bound v) env)
-                  (assoc env x v))
-    :else       (when (a= x v) env)))
+     constant matches iff equal
+   A pattern slot may normalize the value used for comparison."
+  ([env x v] (bind env x v identity))
+  ([env x v slot-value]
+   (cond
+     (blank? x) env
+     ;; `a=` also compares array values by content. Normalize only for the
+     ;; comparison so later predicates and projections still see the binding.
+     (qvar? x) (if-some [[_ bound] (find env x)]
+                 (when (a= (slot-value bound) v) env)
+                 (assoc env x v))
+     :else (when (a= (slot-value x) v) env))))
 
 (defn- bind-form
   "Unify a :in / function-output BINDING FORM against a value.
@@ -262,7 +264,8 @@
     (fail! "get-else: nil default value is not supported" {}))
   (let [db (get (:sources ctx) db-sym)
         e' (resolve-e db e)
-        vs (if (= no-match e') [] (attr-values (get (:datoms-of ctx) db-sym) e' a))]
+        vs (if (= no-match e') []
+               (attr-values (get (:datoms-of ctx) db-sym) e' (stored-attribute db a)))]
     (cond
       (empty? vs) default
       (= 1 (count vs)) (first vs)
@@ -276,7 +279,7 @@
         e' (resolve-e db e)]
     (when-not (= no-match e')
       (some (fn [a]
-              (let [vs (attr-values (get (:datoms-of ctx) db-sym) e' a)]
+              (let [vs (attr-values (get (:datoms-of ctx) db-sym) e' (stored-attribute db a))]
                 (when (seq vs)
                   (when (> (count vs) 1)
                     (unsupported! "get-some on a card-many attribute" [e a]))
@@ -287,7 +290,7 @@
   (let [db (get (:sources ctx) db-sym)
         e' (resolve-e db e)]
     (or (= no-match e')
-        (empty? (attr-values (get (:datoms-of ctx) db-sym) e' a)))))
+        (empty? (attr-values (get (:datoms-of ctx) db-sym) e' (stored-attribute db a))))))
 
 (defn- apply-oracle-fn [ctx tag raw-args values]
   (case tag
@@ -319,17 +322,36 @@
                        ['$ (vec clause)])
         db (or (get (:sources ctx) src) (fail! "Unknown source" {:src src}))
         datoms (get (:datoms-of ctx) src)
+        refs? (:attribute-refs? (dbi/-config db))
+        ident-attr (stored-attribute db :db/ident)
         pat (into clause (repeat (- 3 (count clause)) '_))
         [e a v] pat
         e (resolve-e db e)
-        v (resolve-v db a v)]
+        v (resolve-v db a v)
+        entity-slot (fn [value]
+                      (if (keyword? value)
+                        (or (some (fn [[eid attr ident]]
+                                    (when (and (= ident-attr attr) (= value ident)) eid))
+                                  datoms)
+                            no-match)
+                        value))
+        attribute-slot (fn [value]
+                         (cond
+                           refs? (stored-attribute db value)
+                           (number? value)
+                           (or (some (fn [[eid attr ident]]
+                                       (when (and (= value eid) (= ident-attr attr))
+                                         ident))
+                                     datoms)
+                               no-match)
+                           :else value))]
     (if (or (= no-match e) (= no-match v))
       []
       (for [env envs
             [de da dv] datoms
-            :let [env (bind env e de)
-                  env (when env (bind env a da))
-                  env (when env (bind env v dv))]
+            :let [env (bind env e de entity-slot)
+                  env (when env (bind env a da attribute-slot))
+                  env (when env (bind env v dv (if (dbu/ref? db da) entity-slot identity)))]
             :when env]
         env))))
 
@@ -462,10 +484,7 @@
     :else (unsupported! (str "clause form " (pr-str clause)) clause)))
 
 (defn- ready?
-  "SAFETY, the classical Datalog side condition: a clause that can only FILTER
-   must not run before the variables it filters on are bound. This is the ONE
-   concession to clause order — the oracle defers such a clause instead of
-   demanding that the user write a good order.
+  "A clause that can only filter waits until the variables it filters on are bound.
 
      function / predicate   all variable arguments bound
      (not …)                at least one variable of the negation bound
@@ -489,8 +508,25 @@
 
           :else true))))
 
+(defn- literal-call? [clause]
+  (and (vector? clause)
+       (= 2 (count clause))
+       (let [[call] clause]
+         (and (seq? call)
+              (let [[f & args] call]
+                (and (symbol? f) (not (or (qvar? f) (src-var? f)))
+                     (every? (fn [arg]
+                               (cond
+                                 (symbol? arg) false
+                                 (seq? arg) (and (= 'quote (first arg)) (= 2 (count arg)))
+                                 :else true))
+                             args)))))))
+
 (defn- eval-clauses [ctx envs clauses]
-  (loop [envs envs todo (vec clauses)]
+  ;; Independent calls supply inputs in this conjunction's scope.
+  (loop [envs envs
+         todo (into (filterv literal-call? clauses)
+                    (remove literal-call?) clauses)]
     (if (empty? todo)
       envs
       (let [i (first (keep-indexed (fn [i c] (when (ready? ctx envs c) i)) todo))]

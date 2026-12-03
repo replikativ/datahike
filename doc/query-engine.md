@@ -166,6 +166,79 @@ dataset is ideal but not required.
 
 ## Architecture
 
+### Ident bindings
+
+A query binding carries the value used by ordinary predicates and projection.
+A pattern compares that value in the context of its source and slot. For
+example, a keyword in an entity slot resolves through that database view's
+`:db/ident`. The same keyword in an ordinary value slot compares as data.
+An explicitly numeric binding retains numeric equality across sources.
+
+Attribute positions compare in the source's stored representation. A numeric
+entity id can select the attribute whose ident it has in a keyword-attribute
+database. A keyword can select its attribute id in an attribute-ref database.
+Projection keeps the value that established the binding: a scan that first
+binds an attribute returns its keyword or id according to that database's
+configuration. A caller-supplied value remains what the caller supplied.
+
+For a single three-position pattern with a fixed keyword attribute on an
+ordinary database, the compiled relation executor can keep ident and lookup-ref
+input rows intact. For example, if `:color/red` names entity `100`, the JVM
+scan can use one index key for both inputs. The join still sees two input rows
+and can project each original value with its associated columns.
+
+When an input row binds both `?a` and `?v` in `[?e ?a ?v]`, the attribute
+in that row determines how the scan and join compare its value. For example,
+`[:color :color/red]` can select a reference while `[:db/ident :color/red]`
+selects a stored keyword. A single scan can consume both rows and project
+`?v` as `:color/red` for each match.
+
+An ordinary named function call with literal arguments supplies a binding to its
+conjunction. Evaluation uses the ordinary function evaluator, before the
+conjunction's scans, so a scan cannot overwrite a keyword binding with a
+source-local id. At the top level, the planner receives the realized input
+relations, and independent query components share those relations. For a
+nested conjunction containing such a binding, the planner uses the relational
+path. External-engine operators can consume the current relation even when all
+explicit arguments are literals. Their declared output columns identify entity ids. `explain` can list these binding expressions without evaluating them.
+
+An entity scan can establish a numeric binding. A later ordinary keyword
+comparison still compares that numeric value as data. Conversely, a keyword
+already supplied by a stored value or function can name an entity in a
+subsequent pattern. The tested Datomic cases distinguish these orders. The
+literal binding path applies to explicit inputs and leaves the order of
+row-dependent computations to the normal clause resolver.
+
+For a flat conjunction of supported scalar function bindings and fixed-attribute
+patterns on the default database, the planner can preserve binding order by
+assigning runnable clauses to stages before grouping scans. A function whose
+arguments are unbound waits until the next pass. Independent scans can share
+a stage and the planner can fuse them, select the cheapest index driver, and
+reorder remaining operations within the stage. A late filter on an established
+entity can run before a function. A late scan that may multiply the input rows
+stays after it. A competing function output
+and entity scan occupy different stages, so the next stage receives the
+established binding. The same stages handle a stored keyword that a later entity
+or ref pattern consumes. Reading the keyword first preserves it for projection.
+Reading the entity first establishes its numeric id, which can miss when
+compared to a stored keyword.
+
+A rule or disjunction can use the cost planner for ordinary entity joins.
+When a function produces an ident inside a branch, order can matter both inside
+that branch and after its result joins the parent. Nested plans currently receive
+the bound variable names without the binding stages or slot information that
+established them. These comparisons use the relational evaluator. A named-source
+comparison also needs the database of the consuming pattern, since one ident can
+name different entity ids in two databases.
+
+The planner can execute ordinary entity joins on either index. The direct
+fused executor uses persistent-set point lookups and forward cursors.
+Hitchhiker-tree executes those joins through the planner's relation path.
+Both indexes implement exact entity/attribute and attribute/value prefix
+lookups, including misses, for use by the relational evaluator.
+
+### Planning and execution
+
 The query planner is a multi-phase compiler that transforms Datalog queries into fused B-tree scan plans:
 
 ```
