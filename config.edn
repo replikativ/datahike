@@ -47,11 +47,10 @@
                                   ;; CI treats this as a regression budget, not a
                                   ;; product promise. Raise it deliberately when a
                                   ;; new bundled backend justifies the increase.
-                                  ;; The Kabel endpoint currently pulls in
-                                  ;; ClojureScript because distributed-scope
-                                  ;; 0.1.9 loads cljs.analyzer on the JVM. Keep
-                                  ;; that temporary cost bounded until the
-                                  ;; runtime/analyzer namespaces are split.
+                                  ;; The ClojureScript compiler no longer
+                                  ;; reaches this classpath (#1240), so there is
+                                  ;; headroom; lower the budget once the jar's
+                                  ;; size on CI is known.
                                   :max-bytes   117440512}
          ;; Used only on Windows, where native-image cannot take the classpath
          ;; on the command line (8191-char limit). Same shape as :native, but
