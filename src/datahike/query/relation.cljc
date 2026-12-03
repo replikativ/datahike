@@ -70,11 +70,40 @@
   (and (sequential? v) (= 2 (count v))
        (let [a (first v)] (or (keyword? a) (number? a) (string? a)))))
 
-(defn getter-fn [attrs attr]
+(defn ident-entid-fn
+  "Keyword -> the entity whose :db/ident it is, or nil. Quiet (a keyword that
+   names no entity is data, not an error) and memoized for one join: the same
+   few idents recur on every row."
+  [db]
+  (let [memo #?(:clj (java.util.HashMap.) :cljs (volatile! {}))]
+    (fn [kw]
+      #?(:clj (let [hit (.get memo kw)]
+                (if (some? hit)
+                  (when-not (identical? hit memo) hit)
+                  (let [e (dbu/entid db kw)]
+                    (.put memo kw (if (some? e) e memo))
+                    e)))
+         :cljs (let [hit (get @memo kw ::none)]
+                 (if (identical? hit ::none)
+                   (let [e (dbu/entid db kw)]
+                     (vswap! memo assoc kw e)
+                     e)
+                   hit))))))
+
+(defn getter-fn
+  "The join key of `attr` in a tuple. Under *lookup-attrs* -- the columns that
+   meet an entity, ref or ATTRIBUTE position -- an ident names its entity and a
+   lookup ref its target, whatever produced the value (an input, a stored
+   keyword, a function, an attribute position under keyword attributes), as
+   in Datomic. So `[_ ?a ?n] [?a :db/ident :name]` joins the attribute keyword
+   :name to its schema entity. A keyword that names no entity stays itself and
+   matches nothing (Datomic throws instead)."
+  [attrs attr]
   (let [idx (attrs attr)]
     (if (contains? *lookup-attrs* attr)
       (let [db *implicit-source*
-            db? (dbu/db? db)]
+            db? (dbu/db? db)
+            ident->e (when db? (ident-entid-fn db))]
         (fn [tuple]
           (let [eid (tget tuple idx)]
             (cond
@@ -100,9 +129,7 @@
               (da/array? eid) (dbu/entid db eid)
               ;; An ident names an entity where one is expected, as in Datomic:
               ;; `:in $ ?i` with `:an/ident` joins `[?e :ref-attr ?i]` (#75).
-              ;; A column a pattern's ATTRIBUTE position produced is never
-              ;; looked up here (see datahike.query/lookup-batch-search).
-              (keyword? eid) (if db? (or (dbu/entid db eid) eid) eid)
+              (keyword? eid) (if db? (or (ident->e eid) eid) eid)
               :else eid))))
       (fn [tuple]
         (tget tuple idx)))))
@@ -168,6 +195,20 @@
 ;; ---------------------------------------------------------------------------
 ;; Relational algebra
 
+;; Under keyword attributes an attribute value is canonically its keyword
+;; (`:find ?a` answers :name, not the schema entity's id), and an ident input
+;; keeps the value the caller gave. A lookup column joins an ident to its
+;; entity id, so the two sides can disagree in representation; the joined
+;; tuple takes the keyword then. `fixups` holds [output-index rel2-index] for
+;; each common lookup column.
+(defn- prefer-keywords! [#?(:clj ^objects res :cljs res) t2 fixups]
+  (doseq [[out-i i2] fixups]
+    (when-not (keyword? (aget res out-i))
+      (let [v2 (tget t2 i2)]
+        (when (keyword? v2)
+          (aset res out-i v2)))))
+  res)
+
 (defn hash-join [rel1 rel2]
   (let [tuples1      (:tuples rel1)
         tuples2      (:tuples rel2)
@@ -182,6 +223,17 @@
         keep-idxs2   (to-array (map attrs2 keep-attrs2))
         key-fn1      (tuple-key-fn common-gtrs1)
         key-fn2      (tuple-key-fn common-gtrs2)
+        fixups       (when *lookup-attrs*
+                       (let [order (vec keep-attrs1)]
+                         (not-empty
+                          (vec (keep (fn [a]
+                                       (when (contains? *lookup-attrs* a)
+                                         [#?(:clj (.indexOf ^java.util.List order a) :cljs (.indexOf order a))
+                                          (attrs2 a)]))
+                                     common-attrs)))))
+        join-tuples  (if fixups
+                       (fn [t1 i1 t2 i2] (prefer-keywords! (join-tuples t1 i1 t2 i2) t2 fixups))
+                       join-tuples)
         output-account (resource/account :join-output)
         output-slots (when output-account
                        (resource/tuple-slots (+ (alength keep-idxs1)

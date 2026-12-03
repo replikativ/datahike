@@ -2600,10 +2600,39 @@
           stats? (assoc :tmp-stats {:type :rule
                                     :branches tmp-stats}))))))
 
+(defn attribute-slot-value
+  "The value an ATTRIBUTE position searches for, given what is bound there:
+   under :attribute-refs? a keyword names the attribute's entity id; under
+   keyword attributes an entity id names its attribute's keyword, as in
+   Datomic where `[?a :db/ident :name] [_ ?a ?v]` reads :name. An id that names
+   no attribute matches nothing."
+  [source a]
+  (if (:attribute-refs? (dbi/-config source))
+    (if (keyword? a) (dbi/ref-for source a :no-match) a)
+    (if (number? a)
+      (let [ident (:v (first (dbi/datoms source :eavt [a :db/ident])))]
+        (if (and ident (:db/valueType (get (dbi/-schema source) ident)))
+          ident
+          ::no-attribute))
+      a)))
+
+(defn- slot-entid
+  "The entity a lookup ref or ident in an entity or ref slot names. An ident
+   that names no entity is data that matches nothing (Datomic throws): no
+   error is LOGGED for it. With no `error-code` it still throws, quietly, for
+   callers that drop the tuple or report a literal typo."
+  [source x error-code]
+  (if (keyword? x)
+    (or (dbu/entid source x)
+        error-code
+        (throw (ex-info (str "Nothing found for entity id " x)
+                        {:error :entity-id/missing :entity-id x})))
+    (dbu/entid-strict source x error-code)))
+
 (defn resolve-pattern-lookup-entity-id [source e error-code]
   (cond
     (dbu/numeric-entid? e) e
-    (or (lookup-ref? e) (attr? e)) (dbu/entid-strict source e error-code)
+    (or (lookup-ref? e) (attr? e)) (slot-entid source e error-code)
                                         ;(entid? e) e
     (keyword? e) e
     (symbol? e) e
@@ -2616,11 +2645,9 @@
    (if (dbu/db? source)
      (dt/with-destructured-vector pattern
        e (resolve-pattern-lookup-entity-id source e error-code)
-       a (if (and (:attribute-refs? (dbi/-config source)) (keyword? a))
-           (dbi/ref-for source a :no-match)
-           a)
+       a (attribute-slot-value source a)
        v (if (and v (attr? a) (dbu/ref? source a) (or (lookup-ref? v) (attr? v)))
-           (dbu/entid-strict source v error-code)
+           (slot-entid source v error-code)
            v)
        tx (if (lookup-ref? tx)
             (dbu/entid-strict source tx error-code)
@@ -2667,10 +2694,16 @@
     (when (good-lookup-refs? result)
       result)))
 
-(defn dynamic-lookup-attrs [source pattern]
+(defn dynamic-lookup-attrs
+  "The vars of `pattern` whose join keys are entity ids: entity, tx and ref
+   value positions, and the ATTRIBUTE position -- an attribute is an entity,
+   and under keyword attributes its keyword joins its schema entity (see
+   rel/getter-fn)."
+  [source pattern]
   (let [[e a v tx] pattern]
     (cond-> #{}
       (free-var? e) (conj e)
+      (free-var? a) (conj a)
       (free-var? tx) (conj tx)
       (and
        (free-var? v)
@@ -2911,16 +2944,14 @@
   (let [a clean-attribute]
     (case (int pattern-index)
       0 (resolve-pattern-lookup-entity-id source pattern-value error-code)
-      1 (if (and (:attribute-refs? (dbi/-config source)) (keyword? pattern-value))
-          (dbi/ref-for source pattern-value :no-match)
-          pattern-value)
+      1 (if (symbol? pattern-value) pattern-value (attribute-slot-value source pattern-value))
       2 (if (and pattern-value
                  ;; under :attribute-refs? the clean pattern names the
                  ;; attribute by its entity id
                  (or (attr? a) (number? a))
                  (dbu/ref? source a)
                  (or (lookup-ref? pattern-value) (attr? pattern-value)))
-          (dbu/entid-strict source pattern-value error-code)
+          (slot-entid source pattern-value error-code)
           pattern-value)
       3 (if (lookup-ref? pattern-value)
           (dbu/entid-strict source pattern-value error-code)
@@ -3456,8 +3487,11 @@
                              :clj [(.-e ^Datom d) a0 v0 (.-tx ^Datom d) true])]))
                  [])
         new-rel (rel/->Relation var-map tuples)]
-    (cond-> (update context :rels collapse-rels new-rel)
-      (:stats context) (assoc :tmp-stats {:type :lookup}))))
+    ;; The same join keys as `lookup-batch-search`: an ident in the context
+    ;; joins the entity ids this lookup found.
+    (binding [rel/*lookup-attrs* (dynamic-lookup-attrs source pattern1)]
+      (cond-> (update context :rels collapse-rels new-rel)
+        (:stats context) (assoc :tmp-stats {:type :lookup})))))
 
 (defn lookup-batch-search [source context orig-pattern pattern1]
   (let [new-rel (if (dbu/db? source)
@@ -5078,10 +5112,29 @@
       (let [[ctx lookup-refs amb1] (if (= :all skip)
                                      [context-in nil false]
                                      (resolve-lookup-ref-bindings db context-in skip lookup-refs?))
-            [ctx idents amb2] (resolve-ident-bindings db ctx (:resolve ident-plan))]
-        (if (or amb1 amb2)
-          {:reason "two inputs of one variable name the same entity"}
-          {:context ctx :reverse-map (merge-with merge lookup-refs idents)})))))
+            [ctx idents amb2] (resolve-ident-bindings db ctx (:resolve ident-plan))
+            ;; An input bound to an ATTRIBUTE variable names the attribute
+            ;; in the database's own form, as `attribute-slot-value` says:
+            ;; under keyword attributes an entity id names its keyword (as in
+            ;; Datomic), under :attribute-refs? a keyword its id. The
+            ;; planner's scans want that form. Under keyword attributes a
+            ;; variable that is also an entity would want both, which only the
+            ;; relational engine's per-pattern resolution gives.
+            refs? (:attribute-refs? (dbi/-config db))
+            foreign? (if (= :all skip) (constantly true) (set skip))
+            off-form? (if refs? keyword? number?)
+            attr-vars (filter #(some off-form? (input-values ctx %))
+                              (remove foreign? (attribute-position-vars (:where query))))
+            entity-too? (and (not refs?)
+                             (some #(contains? (ident-uses db ctx (:where query) %) :entity) attr-vars))
+            [ctx attr-idents amb3] (if (and (seq attr-vars) (not entity-too?))
+                                     (resolve-input-entities ctx (set attr-vars)
+                                                             #(when (off-form? %) (attribute-slot-value db %)))
+                                     [ctx nil false])]
+        (cond
+          entity-too? {:reason "an attribute input is an entity id used as an entity too"}
+          (or amb1 amb2 amb3) {:reason "two inputs of one variable name the same entity"}
+          :else {:context ctx :reverse-map (merge-with merge lookup-refs idents attr-idents)})))))
 
 (defn- create-plan-via-ir
   "Build a plan using the IR pipeline: logical IR → lowering.
@@ -6442,6 +6495,91 @@
       (post-process-result deduped context-in context-out query qfind find-elements
                            result-arity order-spec offset limit stats? qreturnmaps))))
 
+(defn- may-hold-keyword?
+  "Can the VALUE position of attribute `a` hold a keyword? An undeclared
+   attribute (schema-on-read) can hold anything."
+  [db a]
+  (or (= a :db/ident)
+      (let [s (get (dbi/-schema db) a)]
+        (or (nil? s) (= :db.type/keyword (:db/valueType s))))))
+
+(defn- keyword-entity-var?
+  "Does a variable of `where` meet an entity or ref position and ALSO take its
+   values from something that can hold a keyword: an attribute position under
+   keyword attributes, a value position that can hold keywords, or a function?
+   A keyword there names the entity whose :db/ident it is (as in Datomic), and
+   the relational engine resolves it at every join and seek (rel/getter-fn,
+   `resolve-pattern-lookup-ref-at-index`); the planner's scans, probes and
+   fused joins compare the raw values, so such a query is left to it. Inputs
+   do not count: `resolve-planner-inputs` resolves them up front. Rule calls
+   carry what their parameters do, computed to a fixpoint over the rules."
+  [db rules where]
+  (let [kw-attrs? (not (:attribute-refs? (dbi/-config db)))
+        var? (fn [x] (and (symbol? x) (= \? (first (name x)))))
+        src? (fn [x] (and (symbol? x) (= \$ (first (name x)))))
+        add (fn [acc v k] (if (var? v) (update acc v (fnil conj #{}) k) acc))
+        ;; one clause list -> {var #{:entity :attr :kw}}, rule calls through
+        ;; `param-kinds` {[rule-name index] #{kinds}}
+        kinds (fn kinds [param-kinds acc clauses]
+                (reduce
+                 (fn [acc form]
+                   (cond
+                     (and (vector? form) (seq form) (seq? (first form)))
+                     ;; [(f ...)] is a predicate; [(f ...) binding] binds
+                     (if (= 2 (count form))
+                       (reduce #(add %1 %2 :kw) acc
+                               (filter var? (tree-seq coll? seq (second form))))
+                       acc)
+
+                     (vector? form)
+                     (let [[e a v tx] (if (src? (first form)) (subvec form 1) form)]
+                       (cond-> (add acc e :entity)
+                         true (add tx :entity)
+                         true (add a :attr)
+                         (var? v)
+                         (add v (cond
+                                  (not (or (keyword? a) (number? a))) :kw
+                                  (dbu/ref? db a) :entity
+                                  (may-hold-keyword? db a) :kw
+                                  :else :value))))
+
+                     (seq? form)
+                     (let [[op & more] (if (src? (first form)) (rest form) form)]
+                       (cond
+                         ('#{not or and} op)
+                         (kinds param-kinds acc (mapcat #(if (and (seq? %) (= 'and (first %))) (rest %) [%]) more))
+                         ('#{not-join or-join} op)
+                         (kinds param-kinds acc (mapcat #(if (and (seq? %) (= 'and (first %))) (rest %) [%]) (rest more)))
+                         (contains? rules op)
+                         (reduce (fn [acc [i arg]]
+                                   (reduce #(add %1 arg %2) acc (get param-kinds [op i])))
+                                 acc (map-indexed vector more))
+                         :else acc))
+                     :else acc))
+                 acc clauses))
+        conflict? (fn [ks]
+                    (and (contains? ks :entity)
+                         (or (contains? ks :kw)
+                             (and kw-attrs? (contains? ks :attr)))))
+        ;; fixpoint over the rules' parameters; also checks their local vars
+        [param-kinds local-conflict?]
+        (loop [pk {} n 0]
+          (let [[pk' bad?]
+                (reduce (fn [[pk bad?] [rname branches]]
+                          (reduce (fn [[pk bad?] [head & body]]
+                                    (let [params (vec (rest head))
+                                          ks (kinds pk {} body)]
+                                      [(reduce (fn [pk [i p]]
+                                                 (update pk [rname i] (fnil into #{}) (get ks p)))
+                                               pk (map-indexed vector params))
+                                       (or bad? (some (fn [[v k]] (and (not (some #{v} params)) (conflict? k))) ks))]))
+                                  [pk bad?] branches))
+                        [pk false] rules)]
+            (if (or (= pk pk') (> n 20)) [pk' bad?] (recur pk' (inc n)))))]
+    (boolean
+     (or local-conflict?
+         (some conflict? (vals (kinds param-kinds {} where)))))))
+
 (defn- symbol-valued-input?
   "Does any input carry a symbol as data: as a scalar, in a collection, or in a
    tuple or relation row?"
@@ -6493,7 +6631,8 @@
                                (not (symbol-valued-input? args))
                                (some? primary-db)
                                (dbu/db? primary-db)
-                               (planner-eligible-db? primary-db))
+                               (planner-eligible-db? primary-db)
+                               (not (keyword-entity-var? primary-db (:rules context-in) (:where query))))
         resolved (when planner-eligible?
                    (resolve-planner-inputs primary-db context-in query multi-source?))
         use-planner? (some? (:context resolved))
