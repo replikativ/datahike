@@ -262,3 +262,22 @@
          (is (= :avet-probe-pairs (:operator error)))
          (is (= 3 (:retained error)))
          (is (= 3 (:requested error)))))))
+
+#?(:clj
+   (deftest variable-attribute-pair-access-paths
+     (let [source (d/db-with (fixture) [{:db/id 1 :unindexed 1}])
+           scan (fn [rows estimate]
+                  (let [orders (atom [])
+                        slice di/-slice
+                        rels [(rel/->Relation {'?a 0 '?v 1} rows)]
+                        datoms (with-redefs [di/-slice (fn [idx from to order]
+                                                         (swap! orders conj order)
+                                                         (slice idx from to order))]
+                                 (vec (invoke 'scan-datoms source '[?e ?a ?v] :eavt [] rels estimate)))]
+                    [(frequencies @orders) (count datoms)]))
+           rows (mapv #(vector :value %) (range 1 18))]
+       (is (= [{:avet 17} 17] (scan (into rows rows) 40001)))
+       (doseq [result [(scan rows 100)
+                       (scan (conj rows [:unindexed 1]) 40001)]]
+         (is (= {:eavt 1} (first result)))
+         (is (>= (second result) 101))))))

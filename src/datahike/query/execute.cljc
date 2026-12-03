@@ -696,25 +696,31 @@
                              rels))]
          (or e-probe v-probe)))))
 
+;; A variable-attribute scan with bound (attr, value) pairs materializes
+;; the whole slice for the join. Its alternative is one AVET slice per pair.
+;; On a 40k-datom in-memory store those paths approached parity at 4k seeks.
+;; Allow one seek per 16 estimated scan rows, with headroom for backend costs.
+(def ^:private ^:const pair-seek-scan-rows 16)
+
 #?(:clj
    (defn- var-attr-avet-pairs
      "Distinct (attr, value) pairs bound in `rels` for a VARIABLE-attribute
       clause `[?e ?a ?v]` (both ?a and ?v logic vars), returned only when a
       per-pair AVET point-seek beats a full scan: one rel binds BOTH ?a and ?v,
       every distinct attr is AVET-indexed, and the pair count is selective
-      (K * probe-driven-threshold < scan-n). nil → caller falls back to
+      (K * pair-seek-scan-rows < scan-n). nil → caller falls back to
       scan/filter. Result-preserving: the seeks only restrict to the bound
       (attr, value) set the downstream join enforces anyway."
      [db clause rels scan-n]
      (let [[_ a v] clause
-           scan-n (long scan-n)
+           max-pairs (quot (dec (long scan-n)) pair-seek-scan-rows)
            cell (fn [t i] (cond (instance? clojure.lang.Indexed t) (.nth ^clojure.lang.Indexed t (int i))
                                 (sequential? t) (nth t i)
                                 :else (get t i)))]
        (some (fn [rel]
                (let [ai (get (:attrs rel) a)
                      vi (get (:attrs rel) v)]
-                 (when (and ai vi)
+                 (when (and ai vi (pos? max-pairs))
                    (let [account (resource/account :avet-probe-pairs)
                          seen (if account
                                 (java.util.HashSet. (int (bounded-probe-capacity 16 3)))
@@ -724,21 +730,20 @@
                                              (when (and (some? pa) (some? pv))
                                                (when account (resource/check-size! :avet-probe-pair 2))
                                                (let [pair [pa pv]]
-                                                 (if account
-                                                   (when-not (.contains seen pair)
-                                                     (resource/reserve! account 3)
-                                                     (.add seen pair))
-                                                   (.add seen pair)))))
-                                           (if (>= (.size seen) scan-n) (reduced true) nil))
+                                                 (when-not (.contains seen pair)
+                                                   (if (or (>= (.size seen) max-pairs)
+                                                           (not (dbu/indexing? db pa)))
+                                                     (reduced true)
+                                                     (do
+                                                       (when account (resource/reserve! account 3))
+                                                       (.add seen pair)
+                                                       nil)))))))
                                          nil (:tuples rel))]
-                     (when (and (not (true? aborted)) (pos? (.size seen)))
-                       (let [_ (when account
-                                 (resource/check-size! :avet-probe-pairs-copy
-                                                       (resource/rows-slots (.size seen) 2)))
-                             ps (vec seen)]
-                         (when (and (< (* (long (count ps)) (long probe-driven-threshold)) scan-n)
-                                    (every? (fn [[pa _]] (dbu/indexing? db pa)) ps))
-                           ps)))))))
+                     (when (and (not aborted) (pos? (.size seen)))
+                       (when account
+                         (resource/check-size! :avet-probe-pairs-copy
+                                               (resource/rows-slots (.size seen) 2)))
+                       (vec seen))))))
              rels))))
 
 (defn- scan-datoms
