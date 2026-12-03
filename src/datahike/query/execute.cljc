@@ -698,49 +698,72 @@
                              rels))]
          (or e-probe v-probe)))))
 
+;; A variable-attribute scan with bound (attr, value) pairs materializes
+;; the whole slice for the join. Its alternative is one AVET slice per pair.
+;; On a 40k-datom in-memory store those paths approached parity at 4k seeks.
+;; Allow one seek per 16 estimated scan rows, with headroom for backend costs.
+(def ^:private ^:const pair-seek-scan-rows 16)
+
 #?(:clj
-   (defn- var-attr-avet-pairs
-     "Distinct (attr, value) pairs bound in `rels` for a VARIABLE-attribute
-      clause `[?e ?a ?v]` (both ?a and ?v logic vars), returned only when a
-      per-pair AVET point-seek beats a full scan: one rel binds BOTH ?a and ?v,
-      every distinct attr is AVET-indexed, and the pair count is selective
-      (K * probe-driven-threshold < scan-n). nil → caller falls back to
-      scan/filter. Result-preserving: the seeks only restrict to the bound
-      (attr, value) set the downstream join enforces anyway."
+   (defn- ordered-pair-value?
+     "A value-bound slice needs a total order over the stored domain and probe.
+      Mixed numeric classes can compare non-transitively, and even homogeneous
+      floating-point columns can contain NaN. Leave those to the scan and join."
+     [type value]
+     (case type
+       (:db.type/long :db.type/ref) (instance? Long value)
+       :db.type/keyword (keyword? value)
+       :db.type/string (string? value)
+       :db.type/boolean (boolean? value)
+       :db.type/uuid (uuid? value)
+       :db.type/bytes (bytes? value)
+       false)))
+
+#?(:clj
+   (defn- var-attr-probe-groups
+     "Group selective bound pairs by indexed attribute. Each group maps the
+      downstream join key to a raw value for a possible point seek."
      [db clause rels scan-n]
      (let [[_ a v] clause
-           scan-n (long scan-n)]
-       (some (fn [rel]
-               (let [ai (get (:attrs rel) a)
-                     vi (get (:attrs rel) v)]
-                 (when (and ai vi)
-                   (let [value (rel/attribute-value-getter db (:attrs rel) a v)
-                         account (resource/account :avet-probe-pairs)
-                         seen (if account
-                                (java.util.HashSet. (int (bounded-probe-capacity 16 3)))
-                                (java.util.HashSet.))
-                         aborted (reduce (fn [_ t]
-                                           (let [pa (rel/attribute-slot-value db (rel/tget t ai) nil)
-                                                 pv (value t)]
-                                             (when (and (some? pa) (some? pv))
-                                               (when account (resource/check-size! :avet-probe-pair 2))
-                                               (let [pair [pa pv]]
-                                                 (if account
-                                                   (when-not (.contains seen pair)
-                                                     (resource/reserve! account 3)
-                                                     (.add seen pair))
-                                                   (.add seen pair)))))
-                                           (if (>= (.size seen) scan-n) (reduced true) nil))
-                                         nil (:tuples rel))]
-                     (when (and (not (true? aborted)) (pos? (.size seen)))
-                       (let [_ (when account
-                                 (resource/check-size! :avet-probe-pairs-copy
-                                                       (resource/rows-slots (.size seen) 2)))
-                             ps (vec seen)]
-                         (when (and (< (* (long (count ps)) (long probe-driven-threshold)) scan-n)
-                                    (every? (fn [[pa _]] (dbu/indexing? db pa)) ps))
-                           ps)))))))
-             rels))))
+           max-pairs (quot (dec (long scan-n)) pair-seek-scan-rows)]
+       (when (pos? max-pairs)
+         (some (fn [{:keys [attrs tuples]}]
+                 (when (and (contains? attrs a) (contains? attrs v))
+                   (let [value (rel/attribute-value-getter db attrs a v)
+                         ai (get attrs a)
+                         account (resource/account :avet-probe-pairs)]
+                     (loop [ts (seq tuples) groups {} n 0]
+                       (if-let [t (first ts)]
+                         (let [pa (rel/attribute-slot-value db (rel/tget t ai) nil)
+                               pv (value t)
+                               probes (get groups pa)
+                               k (rel/join-key pv)]
+                           (cond
+                             (or (nil? pa) (nil? pv) (contains? probes k))
+                             (recur (next ts) groups n)
+
+                             (or (>= n max-pairs) (and (nil? probes) (not (dbu/indexing? db pa))))
+                             nil
+
+                             :else
+                             (do
+                               ;; Two refs per key/value entry in each map.
+                               (when account (resource/reserve! account (if probes 2 4)))
+                               (recur (next ts) (assoc groups pa (assoc probes k pv)) (inc n)))))
+                         (when (pos? n) groups))))))
+               rels)))))
+
+#?(:clj
+   (defn- scan-probe-group [db [attr probes]]
+     (let [type (when (= :write (:schema-flexibility (dbi/-config db)))
+                  (:db/valueType (dbu/attr-schema db attr)))]
+       (if (and type (every? #(ordered-pair-value? type %) (vals probes)))
+         (mapcat (fn [v]
+                   (di/-slice (:avet db) (datom e0 attr v tx0) (datom emax attr v txmax) :avet))
+                 (vals probes))
+         ;; Scan by attribute when values lack a consistent index order.
+         (filter #(contains? probes (rel/join-key (.-v ^Datom %)))
+                 (di/-slice (:aevt db) (datom e0 attr nil tx0) (datom emax attr nil txmax) :aevt))))))
 
 (defn- scan-datoms
   "Datoms for a scan clause, driven by the currently-bound `rels` (sideways
@@ -777,19 +800,12 @@
                       gf (filter gf)
                       pf (filter pf))))]
     #?(:clj
-       (if-let [avet-pairs (when (and (:avet db)
-                                      (nil? resolved-a)
-                                      (symbol? a) (analyze/free-var? a)
-                                      (symbol? v) (analyze/free-var? v))
-                             (var-attr-avet-pairs db clause rels scan-n))]
-         ;; Variable-attribute pattern [?e ?a ?v] with ?a and ?v both bound
-         ;; upstream (e.g. a reference-driven join whose attribute comes from the
-         ;; data): AVET point-seek per (attr, value) pair instead of full-scanning
-         ;; EAVT and filtering. O(pairs * log n) vs O(all datoms).
-         (bounded
-          (mapcat (fn [[pa pv]]
-                    (di/-slice (:avet db) (datom e0 pa pv tx0) (datom emax pa pv txmax) :avet))
-                  avet-pairs))
+       (if-let [groups (when (and (:avet db)
+                                  (nil? resolved-a)
+                                  (symbol? a) (analyze/free-var? a)
+                                  (symbol? v) (analyze/free-var? v))
+                         (var-attr-probe-groups db clause rels scan-n))]
+         (bounded (mapcat #(scan-probe-group db %) groups))
          (if-let [probe (pattern-probe-set db db clause resolved-a rels scan-n)]
            (let [k     (probe-set-size (:values probe))
                  field (int (:field probe))
