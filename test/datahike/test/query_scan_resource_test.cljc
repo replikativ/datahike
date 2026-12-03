@@ -252,8 +252,14 @@
                 (failure-data #(invoke 'execute-pattern-scan source op nil []))))))))
 
 #?(:clj
+   (defn- typed-pair-source [type]
+     (db/empty-db {:value {:db/index true :db/valueType type :db/cardinality :db.cardinality/one}
+                   :unindexed {:db/valueType :db.type/long :db/cardinality :db.cardinality/one}}
+                  {:schema-flexibility :write})))
+
+#?(:clj
    (deftest variable-attribute-probe-pairs-have-bounded-distinct-state
-     (let [source (fixture)
+     (let [source (typed-pair-source :db.type/long)
            relation (rel/->Relation {'?a 0 '?v 1} (vec (repeat 20 [:value 77])))
            query '[?e ?a ?v]]
        (binding [resource/*max-intermediate-slots* 3]
@@ -268,7 +274,8 @@
 
 #?(:clj
    (deftest variable-attribute-pair-access-paths
-     (let [source (d/db-with (fixture) [{:db/id 1 :unindexed 1}])
+     (let [source (d/db-with (typed-pair-source :db.type/long)
+                             (for [i (range 1 101)] {:db/id i :value i :unindexed 1}))
            scan (fn [rows estimate]
                   (let [orders (atom [])
                         slice di/-slice
@@ -286,15 +293,15 @@
          (is (>= (second result) 101))))))
 
 #?(:clj
-   (deftest equivalent-avet-prefixes-share-one-seek
+   (deftest pair-seeks-require-an-ordered-value-domain
      (let [entities (range 100 350)
            query '[:find ?e ?label :in $ [[?a ?v ?label]] :where [?e ?a ?v]]]
-       (doseq [[stored probes matching-labels]
-               [[(byte-array [42]) (repeatedly 10 #(byte-array [42])) (range 10)]
-                [42 [42 42.0 42M (float 42) 42N (short 42) (int 42) 42.00M] [0 4 5 6]]]]
-         (let [source (d/db-with (db/empty-db {:sample {:db/index true}})
-                                 (mapv (fn [e] {:db/id e :sample stored}) entities))
-               rows (mapv (fn [v label] [:sample v label]) probes (range))
+       (doseq [[type stored probes matching-labels]
+               [[:db.type/bytes (byte-array [42]) (repeatedly 10 #(byte-array [42])) (range 10)]
+                [:db.type/long 42 [42 42.0 42M (float 42) 42N (short 42) (int 42) 42.00M] [0 4 5 6]]]]
+         (let [source (d/db-with (typed-pair-source type)
+                                 (mapv (fn [e] {:db/id e :value stored}) entities))
+               rows (mapv (fn [v label] [:value v label]) probes (range))
                inputs [(rel/->Relation {'?a 0 '?v 1 '?label 2} rows)]
                seeks (atom 0)
                slice di/-slice]
@@ -302,14 +309,30 @@
                      resource/*max-intermediate-slots* 20000]
              (is (= (set (for [e entities label matching-labels] [e label]))
                     (d/q query source rows)))
-             ;; Give both backends the same estimate to exercise the seek path
-             ;; even when the index only supplies heuristic cardinalities.
+             ;; Fix the estimate so backend statistics do not decide the route.
              (with-redefs [di/-slice (fn [index from to order]
                                        (when (= order :avet) (swap! seeks inc))
                                        (slice index from to order))]
-               (is (= (count entities)
-                      (count (invoke 'scan-datoms source '[?e ?a ?v] :eavt [] inputs 250))))
-               (is (= 1 @seeks)))))))))
+               (is (<= (count entities)
+                       (count (invoke 'scan-datoms source '[?e ?a ?v] :eavt [] inputs 250))))
+               (is (= (if (= type :db.type/bytes) 1 0) @seeks)))))))))
+
+#?(:clj
+   (deftest variable-attribute-probes-on-unchecked-values
+     (let [a 9007199254740992
+           b (double a)
+           c (inc a)
+           query '[:find ?e ?label :in $ [[?a ?v ?label]] :where [?e ?a ?v]]]
+       (doseq [[stored probes] [[[a b c] [c b]] [[1] [{:k "Aa"} {:k "BB"}]]]]
+         (let [facts (mapv (fn [e v] {:db/id e :value v}) (range 100 350) (cycle stored))
+               source (d/db-with (db/empty-db {:value {:db/index true}}) facts)
+               rows (mapv (fn [v label] [:value v label]) probes (range))
+               expected (set (for [{:db/keys [id] :keys [value]} facts
+                                   [_ v label] rows :when (= value v)]
+                               [id label]))]
+           (doseq [relational? [false true]]
+             (binding [q/*disable-planner* relational? q/*query-result-cache?* false]
+               (is (= expected (d/q query source rows))))))))))
 
 (deftest index-prefix-lookup-returns-the-stored-datom
   (let [source (d/db-with (db/empty-db {:flag {:db/index true} :color {:db/index true}})

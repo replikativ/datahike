@@ -705,18 +705,34 @@
 (def ^:private ^:const pair-seek-scan-rows 16)
 
 #?(:clj
+   (defn- ordered-pair-value?
+     "A value-bound slice needs a total order over the stored domain and probe.
+      Mixed numeric classes can compare non-transitively, and even homogeneous
+      floating-point columns can contain NaN. Leave those to the scan and join."
+     [db attr value]
+     (case (:db/valueType (dbu/attr-schema db attr))
+       (:db.type/long :db.type/ref) (instance? Long value)
+       :db.type/keyword (keyword? value)
+       :db.type/string (string? value)
+       :db.type/boolean (boolean? value)
+       :db.type/uuid (uuid? value)
+       :db.type/bytes (bytes? value)
+       false)))
+
+#?(:clj
    (defn- var-attr-avet-pairs
      "Distinct (attr, value) pairs bound in `rels` for a VARIABLE-attribute
       clause `[?e ?a ?v]` (both ?a and ?v logic vars), returned only when a
       per-pair AVET point-seek beats a full scan: one rel binds BOTH ?a and ?v,
-      every distinct attr is AVET-indexed, and the pair count is selective
+      each probe belongs to a write-validated, ordered AVET domain,
+      and the number of distinct index ranges is selective
       (K * pair-seek-scan-rows < scan-n). nil → caller falls back to
       scan/filter. Result-preserving: the seeks only restrict to the bound
       (attr, value) set the downstream join enforces anyway."
      [db clause rels scan-n]
      (let [[_ a v] clause
            max-pairs (quot (dec (long scan-n)) pair-seek-scan-rows)]
-       (when (pos? max-pairs)
+       (when (and (pos? max-pairs) (= :write (:schema-flexibility (dbi/-config db))))
          (some (fn [rel]
                  (when (and (contains? (:attrs rel) a) (contains? (:attrs rel) v))
                    (when-let [cmp (di/avet-pair-comparator (:index (dbi/-config db)))]
@@ -729,7 +745,7 @@
                                       (let [pa (rel/attribute-slot-value db (rel/tget t ai) nil)
                                             pv (value t)]
                                         (when (and (some? pa) (some? pv))
-                                          (if-not (dbu/indexing? db pa)
+                                          (if-not (and (dbu/indexing? db pa) (ordered-pair-value? db pa pv))
                                             (reduced true)
                                             (let [_ (when account (resource/check-size! :avet-probe-pair 2))
                                                   pair [pa pv]]
