@@ -2137,7 +2137,10 @@
                                           (.-e datom)))
                                (let [e (.-e ^datahike.datom.Datom datom)
                                      a (.-a ^datahike.datom.Datom datom)
-                                     a-kw (keyword (.-fqn ^clj a))  ; Extract from Keyword object
+                                     ;; a keyword is re-made from its fqn; under
+                                     ;; :attribute-refs? the attribute is a number
+                                     ;; and must stay one (it became nil)
+                                     a-kw (if (number? a) a (keyword (.-fqn ^clj a)))
                                      v (.-v ^datahike.datom.Datom datom)]
                             ;; tx is sign-encoded with the added flag (retraction => negative
                             ;; raw .-tx). Project the ABS tx (datom-tx) and read added from the

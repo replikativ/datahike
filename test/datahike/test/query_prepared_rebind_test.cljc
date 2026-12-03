@@ -109,7 +109,7 @@
            (answers '[:find ?x :where [(ground [1 2 3]) ?x] [100 :item/attr ?x]] db)))))
 
 (deftest attributes-do-not-join-as-entities-under-schema-on-read
-  ;; no value type marks an attribute there, so one with datoms counts
+  ;; the ground lookup joins without resolving, as on main
   (let [db (-> (db/empty-db nil {:schema-flexibility :read})
                (d/db-with [{:db/id 1 :db/ident :name}])
                (d/db-with [{:db/id 2 :name "Alice"}]))]
@@ -137,3 +137,24 @@
                              {:db/id 200 :uid "u1"}]))]
       (is (= (same #{})
              (answers '[:find ?x :where [100 :payload ?x] [100 :friend ?x]] db))))))
+
+(deftest an-enum-ident-input-that-is-also-a-schemaless-attribute
+  ;; under schema-on-read a keyword can be an ident and an attribute at once;
+  ;; an input naming it in entity position still resolves
+  (let [db (-> (db/empty-db nil {:schema-flexibility :read})
+               (d/db-with [{:db/id 1 :db/ident :status/ready}])
+               (d/db-with [{:db/id 2 :status/ready true}]))]
+    (is (= (same #{[:status/ready]})
+           (answers '[:find ?x :in $ ?i :where [?i :db/ident ?x]] db :status/ready)))))
+
+(deftest a-numeric-attribute-survives-the-relation-path-on-history
+  ;; an attribute variable bound by a one-row input takes the relation path;
+  ;; on ClojureScript its tuples turned a numeric attribute id into nil
+  (let [db (-> (db/empty-db nil {:attribute-refs? true :keep-history? true
+                                 :schema-flexibility :write})
+               (d/db-with [{:db/ident :name :db/valueType :db.type/string
+                            :db/cardinality :db.cardinality/one}])
+               (d/db-with [{:db/id 10000 :name "Alice"}]))
+        aid (d/q '[:find ?a . :where [?a :db/ident :name]] db)]
+    (is (= (same #{["Alice"]})
+           (answers '[:find ?v :in $ [?a ...] :where [10000 ?a ?v]] (d/history db) [aid])))))

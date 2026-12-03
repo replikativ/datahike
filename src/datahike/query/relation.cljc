@@ -68,31 +68,19 @@
 (defn attribute-keyword-fn
   "A predicate: does keyword `kw` name an ATTRIBUTE of `db` under keyword
    attributes? There the attribute position yields keywords, and they do not
-   join to the schema entities as entity ids (`[_ ?a ?n] [?a :db/ident :name]`
+   join to the schema entities as entity ids (`[_ ?a ?n] [?a :db/ident ?x]`
    answers #{}, unlike Datomic -- attribute-refs/differences-test). An ident
    that is only an entity, such as an enum value, also sits in the schema map,
-   so an attribute is an entry with a value type; under schema-on-read, where
-   attributes need no entry, one that has datoms. Always false under
-   :attribute-refs?, where attributes are entities. Shared by the join getter
-   below and the planner's input resolution, so both engines agree."
+   so an attribute is an entry with a value type. Under schema-on-read an
+   undeclared attribute is not recognised: a keyword there can be an enum
+   ident and an attribute at once, and an input naming it must still resolve.
+   Always false under :attribute-refs?, where attributes are entities. Shared
+   by the join getter below and the planner's input resolution, so both
+   engines agree."
   [db]
   (if (and (dbu/db? db) (not (:attribute-refs? (dbi/-config db))))
-    (let [schema (dbi/-schema db)
-          read? (= :read (:schema-flexibility (dbi/-config db)))
-          ;; answered once per distinct keyword: under schema-on-read it is
-          ;; an index read, which a temporal db assembles over the whole
-          ;; attribute. Callers use one predicate per join or per input
-          ;; resolution, on one thread.
-          seen (volatile! {})]
-      (fn [kw]
-        (let [r (get @seen kw ::none)]
-          (if (identical? r ::none)
-            (let [r (boolean
-                     (or (:db/valueType (get schema kw))
-                         (and read? (first (dbi/datoms db :aevt [kw])))))]
-              (vswap! seen assoc kw r)
-              r)
-            r))))
+    (let [schema (dbi/-schema db)]
+      (fn [kw] (boolean (:db/valueType (get schema kw)))))
     (constantly false)))
 
 (defn- lookup-ref-shape? [v]
