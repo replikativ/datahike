@@ -254,6 +254,7 @@
 #?(:clj
    (defn- typed-pair-source [type]
      (db/empty-db {:value {:db/index true :db/valueType type :db/cardinality :db.cardinality/one}
+                   :other {:db/index true :db/valueType type :db/cardinality :db.cardinality/one}
                    :unindexed {:db/valueType :db.type/long :db/cardinality :db.cardinality/one}}
                   {:schema-flexibility :write})))
 
@@ -262,15 +263,16 @@
      (let [source (typed-pair-source :db.type/long)
            relation (rel/->Relation {'?a 0 '?v 1} (vec (repeat 20 [:value 77])))
            query '[?e ?a ?v]]
-       (binding [resource/*max-intermediate-slots* 3]
-         (is (= [[:value 77]] (vec (invoke 'var-attr-avet-pairs source query [relation] 100000)))))
-       (let [two-pairs (rel/->Relation {'?a 0 '?v 1} [[:value 77] [:value 88]])
-             error (binding [resource/*max-intermediate-slots* 5]
-                     (failure-data #(invoke 'var-attr-avet-pairs source query [two-pairs] 100000)))]
-         (is (= :query/intermediate-limit (:error error)))
-         (is (= :avet-probe-pairs (:operator error)))
-         (is (= 3 (:retained error)))
-         (is (= 3 (:requested error)))))))
+       (binding [resource/*max-intermediate-slots* 4]
+         (is (= {:value {77 77}} (invoke 'var-attr-probe-groups source query [relation] 100000))))
+       (doseq [[attr requested] [[:value 2] [:other 4]]]
+         (let [two-pairs (rel/->Relation {'?a 0 '?v 1} [[:value 77] [attr 88]])
+               error (binding [resource/*max-intermediate-slots* 5]
+                       (failure-data #(invoke 'var-attr-probe-groups source query [two-pairs] 100000)))]
+           (is (= :query/intermediate-limit (:error error)))
+           (is (= :avet-probe-pairs (:operator error)))
+           (is (= 4 (:retained error)))
+           (is (= requested (:requested error))))))))
 
 #?(:clj
    (deftest variable-attribute-pair-access-paths
@@ -303,7 +305,7 @@
                                  (mapv (fn [e] {:db/id e :value stored}) entities))
                rows (mapv (fn [v label] [:value v label]) probes (range))
                inputs [(rel/->Relation {'?a 0 '?v 1 '?label 2} rows)]
-               seeks (atom 0)
+               orders (atom [])
                slice di/-slice]
            (binding [q/*disable-planner* false q/*query-result-cache?* false
                      resource/*max-intermediate-slots* 20000]
@@ -311,11 +313,11 @@
                     (d/q query source rows)))
              ;; Fix the estimate so backend statistics do not decide the route.
              (with-redefs [di/-slice (fn [index from to order]
-                                       (when (= order :avet) (swap! seeks inc))
+                                       (swap! orders conj order)
                                        (slice index from to order))]
-               (is (<= (count entities)
-                       (count (invoke 'scan-datoms source '[?e ?a ?v] :eavt [] inputs 250))))
-               (is (= (if (= type :db.type/bytes) 1 0) @seeks)))))))))
+               (is (= (count entities)
+                      (count (invoke 'scan-datoms source '[?e ?a ?v] :eavt [] inputs 250))))
+               (is (= [(if (= type :db.type/bytes) :avet :aevt)] @orders)))))))))
 
 #?(:clj
    (deftest variable-attribute-probes-on-unchecked-values
@@ -333,6 +335,15 @@
            (doseq [relational? [false true]]
              (binding [q/*disable-planner* relational? q/*query-result-cache?* false]
                (is (= expected (d/q query source rows))))))))))
+
+#?(:clj
+   (deftest unchecked-pair-scan-bounds-output-before-the-join
+     (let [source (d/db-with (db/empty-db {:n {:db/index true}})
+                             (mapv (fn [i] {:db/id (+ i 100) :n i}) (range 6000)))]
+       (binding [q/*disable-planner* false q/*query-result-cache?* false
+                 resource/*max-intermediate-slots* 128]
+         (is (= #{[177]} (d/q '[:find ?e :in $ [[?a ?v]] :where [?e ?a ?v]]
+                              source [[:n 77]])))))))
 
 (deftest index-prefix-lookup-returns-the-stored-datom
   (let [source (d/db-with (db/empty-db {:flag {:db/index true} :color {:db/index true}})

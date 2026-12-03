@@ -240,9 +240,6 @@
 (defn empty-tree [b-factor data-node-size log-size]
   (async/<?? (tree/b-tree (tree/->Config b-factor data-node-size log-size))))
 
-(defmethod di/avet-pair-comparator :datahike.index/hitchhiker-tree [_]
-  kc/-compare)
-
 (defmethod di/empty-index :datahike.index/hitchhiker-tree
   [_index-name _store _index-type {:keys [index-b-factor index-data-node-size index-log-size]}]
   (empty-tree index-b-factor index-data-node-size index-log-size))
