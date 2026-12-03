@@ -6395,11 +6395,7 @@
         ;; execute-planned-direct.
         fused-rel (when (and (nil? resource/*max-intermediate-slots*)
                              (empty? (:rels context-in)))
-                    (try (exec-direct-rel plan db (:cancel context-in))
-                         (catch #?(:clj Exception :cljs :default) e
-                           (when (or (cancellation? e) (resource/limit-exceeded? e)) (throw e))
-                           (log/debug "fused-scan-rel not applicable:" #?(:clj (.getMessage ^Exception e) :cljs (str e)))
-                           nil)))
+                    (exec-direct-rel plan db (:cancel context-in)))
         context-out (if fused-rel
                       (update context-in :rels collapse-rels fused-rel)
                       (#?(:clj (requiring-resolve 'datahike.query.execute/execute-plan)
