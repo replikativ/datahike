@@ -3488,25 +3488,11 @@
 
     ;; This binding is needed for `collapse-rels` to work, and more specifically,
     ;; `hash-join` to work, that in turn depends on `getter-fn`.
-    ;;
-    ;; Under keyword attributes a pattern's ATTRIBUTE position yields keywords,
-    ;; and they name attributes, not entities: `[_ ?a ?n] [?a :db/ident ?x]`
-    ;; answers #{} (attribute-refs/differences-test), so such a column is never
-    ;; resolved as an entity at a join. A keyword the caller supplies is an
-    ;; entity reference and still resolves -- the column's ORIGIN decides, not
-    ;; the keyword.
-    (let [a (get pattern1 1)
-          attr-vars (cond-> (:attribute-vars context)
-                      (and (symbol? a) (= \? (first (name a)))
-                           (dbu/db? source)
-                           (not (:attribute-refs? (dbi/-config source))))
-                      ((fnil conj #{}) a))]
-      (binding [rel/*lookup-attrs* (if (satisfies? dbi/IDB source)
-                                     (reduce disj (dynamic-lookup-attrs source pattern1) attr-vars)
-                                     rel/*lookup-attrs*)]
-        (cond-> (update context :rels collapse-rels new-rel)
-          (seq attr-vars) (assoc :attribute-vars attr-vars)
-          (:stats context) (assoc :tmp-stats {:type :lookup}))))))
+    (binding [rel/*lookup-attrs* (if (satisfies? dbi/IDB source)
+                                   (dynamic-lookup-attrs source pattern1)
+                                   rel/*lookup-attrs*)]
+      (cond-> (update context :rels collapse-rels new-rel)
+        (:stats context) (assoc :tmp-stats {:type :lookup})))))
 
 (defn -resolve-clause*
   ([context clause]
