@@ -5280,9 +5280,9 @@
             entity-too? (and (not refs?)
                              (some #(contains? (ident-uses db ctx (:where query) %) :entity) attr-vars))
             [ctx _attr-idents amb3] (if (and (seq attr-vars) (not entity-too?))
-                                     (resolve-input-entities ctx (set attr-vars)
-                                                             #(when (off-form? %) (attribute-slot-value db %)))
-                                     [ctx nil false])]
+                                      (resolve-input-entities ctx (set attr-vars)
+                                                              #(when (off-form? %) (attribute-slot-value db %)))
+                                      [ctx nil false])]
         (cond
           entity-too? {:reason "an attribute input is an entity id used as an entity too"}
           (or amb1 amb2 amb3) {:reason "two inputs of one variable name the same entity"}
