@@ -2322,6 +2322,39 @@
                   (assoc production :tuples []))]
     (update context :rels conj new-rel)))
 
+(defn- entity-position-vars
+  "The variables `clauses` use in an entity, tx, ref-value or attribute
+   position, walking into negations, disjunctions and `and`."
+  [db clauses]
+  (let [found (volatile! #{})
+        var? (fn [x] (and (symbol? x) (= \? (first (name x)))))
+        src? (fn [x] (and (symbol? x) (= \$ (first (name x)))))]
+    (letfn [(clause [form]
+              (cond
+                (and (vector? form) (seq form) (not (seq? (first form))))
+                (let [[e a v tx] (if (src? (first form)) (subvec form 1) form)]
+                  (doseq [x [e a tx]] (when (var? x) (vswap! found conj x)))
+                  (when (and (var? v) (keyword? a) (dbu/db? db) (dbu/ref? db a))
+                    (vswap! found conj v)))
+                (and (seq? form) (src? (first form))) (clause (rest form))
+                (and (seq? form) ('#{not or and} (first form))) (run! branch (rest form))
+                (and (seq? form) ('#{not-join or-join} (first form))) (run! branch (drop 2 form))
+                :else nil))
+            (branch [form]
+              (if (and (vector? form) (sequential? (first form)) (not (seq? (first form))))
+                (run! clause form)
+                (clause form)))]
+      (run! clause clauses))
+    @found))
+
+(defn- resolve-clauses-scoped
+  "`dt/resolve-clauses`, with the clause list's entity-position variables in
+   scope for function bindings (rel/*entity-vars*)."
+  [resolver context clauses]
+  (binding [rel/*entity-vars* (into rel/*entity-vars*
+                                    (entity-position-vars (get (:sources context) '$) clauses))]
+    (dt/resolve-clauses resolver context clauses)))
+
 (defn bind-by-fn [context clause]
   (let [[[f & args] out] clause
         _ (analyze/check-fn-args clause args)
@@ -2428,6 +2461,13 @@
                                         m))
                                     {}
                                     (:attrs new-rel)))]
+        ;; An output variable used in an entity, ref or attribute position
+        ;; joins a bound column as an entity: `[?k :db/ident ?i]
+        ;; [(ground :color/red) ?k]` unifies the keyword with the entity it
+        ;; names, as in Datomic (rel/getter-fn).
+        (clojure.core/binding [rel/*lookup-attrs* (into (or rel/*lookup-attrs* #{})
+                                           (filter rel/*entity-vars*)
+                                           (tree-seq coll? seq out))]
         (if (empty? (:tuples new-rel))
           (update context :rels collapse-rels new-rel)
           (-> context ;; filter output binding
@@ -2442,7 +2482,7 @@
                                          (every? (fn [[ind c]]
                                                    (a= c (get tuple ind)))
                                                  idx->const))
-                                       %)))))))))
+                                       %))))))))))
 
 ;;; RULES
 
@@ -2524,7 +2564,7 @@
                 (if stats?
                   (dqs/update-ctx-with-stats prefix-context clause
                                              (fn [ctx]
-                                               (let [tmp-context (dt/resolve-clauses
+                                               (let [tmp-context (resolve-clauses-scoped
                                                                   -resolve-clause
                                                                   (assoc ctx :stats [])
                                                                   clauses)]
@@ -2533,7 +2573,7 @@
                                                         :tmp-stats {:type :solve
                                                                     :clauses clauses
                                                                     :branches (:stats tmp-context)}))))
-                  (dt/resolve-clauses -resolve-clause prefix-context clauses)))
+                  (resolve-clauses-scoped -resolve-clause prefix-context clauses)))
         empty-rels? (fn [ctx]
                       (some #(empty? (:tuples %)) (:rels ctx)))]
     (loop [stack (list {:prefix-clauses []
@@ -2820,7 +2860,7 @@
                 :form form})))
 
 (defn resolve-context [context clauses]
-  (dt/resolve-clauses resolve-clause context clauses))
+  (resolve-clauses-scoped resolve-clause context clauses))
 
 (defn tuple-var-mapper [rel]
   (let [attrs (:attrs rel)
@@ -3673,7 +3713,7 @@
 
 (defn -q [context clauses]
   (binding [rel/*implicit-source* (get (:sources context) '$)]
-    (dt/resolve-clauses resolve-clause context clauses)))
+    (resolve-clauses-scoped resolve-clause context clauses)))
 
 (defn -collect
   ([context symbols]

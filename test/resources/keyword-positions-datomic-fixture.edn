@@ -127,7 +127,7 @@
 {:id [:probe :find-attr-var], :db :main, :query [:find ?a :where [?e :name "alice"] [?e ?a "alice"]], :datomic #{[:name]}}
 {:id [:probe :find-attr-var-swapped], :db :main, :query [:find ?a :where [?a :db/ident :name] [?e :name "alice"] [?e ?a "alice"]], :datomic #{[:name]}}
 {:id [:probe :not-attr], :db :main, :query [:find ?n :where [?e :name ?n] [?e ?a ?n] (not [?a :db/ident :name])], :datomic #{}}
-{:id [:probe :or-attr], :db :main, :query [:find ?x :where (or [_ ?a "alice"] [_ ?a "bob"]) [?a :db/ident ?x]], :datomic #{}}
+{:id [:probe :or-attr], :db :main, :query [:find ?x :where (or (and [?e :name "alice"] [?e ?a "alice"]) (and [?e :name "bob"] [?e ?a "bob"])) [?a :db/ident ?x]], :datomic #{[:name]}}
 {:id [:probe :rule-attr], :db :main, :query [:find ?x :in $ % :where [?e :name "alice"] (attrs ?e ?a) [?a :db/ident ?x]], :args [[[(attrs ?e ?a) [?e ?a _]]]], :datomic #{[:kw] [:color] [:name]}}
 {:id [:probe :dangling-stored-kw], :db :dangling, :query [:find ?i :where [?e :name "bob"] [?e :kw ?k] [?k :db/ident ?i]], :datomic [:throws "java.lang.Exception"]}
 {:id [:probe :dangling-input], :db :dangling, :query [:find ?i :in $ ?x :where [?x :db/ident ?i]], :args [:not-an-ident], :datomic [:throws "java.lang.Exception"]}

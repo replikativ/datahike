@@ -92,7 +92,7 @@
     {:id [:probe :not-attr] :db :main
      :query '[:find ?n :where [?e :name ?n] [?e ?a ?n] (not [?a :db/ident :name])]}
     {:id [:probe :or-attr] :db :main
-     :query '[:find ?x :where (or [_ ?a "alice"] [_ ?a "bob"]) [?a :db/ident ?x]]}
+     :query '[:find ?x :where (or (and [?e :name "alice"] [?e ?a "alice"]) (and [?e :name "bob"] [?e ?a "bob"])) [?a :db/ident ?x]]}
     {:id [:probe :rule-attr] :db :main
      :query '[:find ?x :in $ % :where [?e :name "alice"] (attrs ?e ?a) [?a :db/ident ?x]]
      :args ['[[(attrs ?e ?a) [?e ?a _]]]]}

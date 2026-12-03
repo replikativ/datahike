@@ -53,6 +53,13 @@
        :doc "Default pattern source. Lookup refs, patterns, rules will be resolved with it"}
   *implicit-source* nil)
 
+(def ^{:dynamic true
+       :doc "The variables the clause lists being resolved use in an entity, ref
+            or attribute position (datahike.query/entity-position-vars). A
+            function's output joins a bound column as an entity when its
+            variable is one of them, as a pattern's does."}
+  *entity-vars* #{})
+
 ;; ---------------------------------------------------------------------------
 ;; Tuple operations
 
