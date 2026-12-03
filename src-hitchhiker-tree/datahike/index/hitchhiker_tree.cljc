@@ -67,6 +67,7 @@
 (defn- lookup-prefix [tree ^Datom key index-type]
   (let [prefix (case index-type
                  :eavt [(.-e key) (.-a key)]
+                 :aevt [(.-a key) (.-e key)]
                  :avet [(.-a key) (.-v key)])]
     (first (slice-keys tree prefix prefix index-type))))
 

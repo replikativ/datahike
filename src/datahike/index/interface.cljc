@@ -44,8 +44,8 @@
   (-slice [index from to index-type] "Returns a slice of the index")
   (-rslice [index from to index-type] "Returns a REVERSE slice of the index: a lazy backwards iterator over datoms d with to <= d <= from, starting at `from` and descending. Mirrors persistent-sorted-set's rslice argument order (from = upper bound).")
   (-lookup-prefix [index key index-type]
-    "Return one stored datom matching the first two components of an EAVT
-     (entity, attribute) or AVET (attribute, value) key, or nil on a miss.
+    "Return one stored datom matching the first two components in index order, or nil on a miss.
+     EAVT uses (entity, attribute), AEVT (attribute, entity), and AVET (attribute, value).
      Callers that need every match use -slice.")
   (-count-slice [index from to cmp] "O(log n) count of elements in [from, to] range using the given comparator.")
   (-has-subtree-counts? [index] "Returns true if count-slice is O(log n). False means counts are missing and count-slice would degrade to O(n).")
