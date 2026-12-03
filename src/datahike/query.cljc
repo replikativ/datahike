@@ -2466,23 +2466,23 @@
         ;; [(ground :color/red) ?k]` unifies the keyword with the entity it
         ;; names, as in Datomic (rel/getter-fn).
         (clojure.core/binding [rel/*lookup-attrs* (into (or rel/*lookup-attrs* #{})
-                                           (filter rel/*entity-vars*)
-                                           (tree-seq coll? seq out))]
-        (if (empty? (:tuples new-rel))
-          (update context :rels collapse-rels new-rel)
-          (-> context ;; filter output binding
-              (update :rels collapse-rels
-                      (update new-rel
-                              :tuples
+                                                        (filter rel/*entity-vars*)
+                                                        (tree-seq coll? seq out))]
+          (if (empty? (:tuples new-rel))
+            (update context :rels collapse-rels new-rel)
+            (-> context ;; filter output binding
+                (update :rels collapse-rels
+                        (update new-rel
+                                :tuples
                               ;; `a=`: an obligation against a CONSTANT is the same
                               ;; value equality as one against a bound variable, and
                               ;; `=` compares arrays by identity — so a byte-array
                               ;; constant never matched an equal-content value.
-                              #(filter (fn [tuple]
-                                         (every? (fn [[ind c]]
-                                                   (a= c (get tuple ind)))
-                                                 idx->const))
-                                       %))))))))))
+                                #(filter (fn [tuple]
+                                           (every? (fn [[ind c]]
+                                                     (a= c (get tuple ind)))
+                                                   idx->const))
+                                         %))))))))))
 
 ;;; RULES
 
