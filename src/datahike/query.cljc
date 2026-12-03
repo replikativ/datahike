@@ -2014,9 +2014,13 @@
   "The variables that stand in ATTRIBUTE position of a data pattern anywhere in
    `where`, walking clauses as clauses: into negations, disjunctions and `and`,
    never into a predicate's or function's arguments, where a vector is data
-   (`[(some? [[:tag \"x\"] ?x])]` names no attribute)."
+   (`[(some? [[:tag \"x\"] ?x])]` names no attribute). A variable a function
+   binds is left out: folding its value into the clauses would write it into
+   the function's output position too, which the parser refuses; it stays a
+   binding and unifies on the relation path."
   [where]
   (let [found (volatile! #{})
+        fn-bound (volatile! #{})
         src? (fn [x] (and (symbol? x) (= \$ (first (name x)))))
         lookup-ref? (fn [x] (and (vector? x) (keyword? (first x))))]
     (letfn [(pattern [form]
@@ -2037,7 +2041,13 @@
                 (and (seq? form) ('#{not-join or-join} (first form)))
                 (run! branch (drop 2 form))
 
-                ;; predicates, functions and rule calls: arguments are not clauses
+                ;; a function binding [(f …) out]: remember what it binds
+                (and (vector? form) (= 2 (count form)) (seq? (first form)))
+                (vswap! fn-bound into
+                        (filter #(and (symbol? %) (= \? (first (name %)))))
+                        (tree-seq coll? seq (second form)))
+
+                ;; predicates and rule calls: arguments are not clauses
                 :else nil))
             (branch [form]
               ;; an `or` branch may be a vector of clauses
@@ -2047,7 +2057,7 @@
                 (run! clause form)
                 (clause form)))]
       (run! clause where))
-    @found))
+    (reduce disj @found @fn-bound)))
 
 (defn resolve-ins
   "Bind the :in values. With `where`, a scalar input that names an ATTRIBUTE stays part

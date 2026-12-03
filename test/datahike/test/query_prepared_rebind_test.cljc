@@ -158,3 +158,10 @@
         aid (d/q '[:find ?a . :where [?a :db/ident :name]] db)]
     (is (= (same #{["Alice"]})
            (answers '[:find ?v :in $ [?a ...] :where [10000 ?a ?v]] (d/history db) [aid])))))
+
+(deftest an-attribute-input-a-function-also-binds-stays-a-binding
+  ;; folded, its value would be written into the function's output position
+  (let [db (test-db)]
+    (is (= (same #{["alice"]})
+           (answers '[:find ?v :in $ ?a :where [[:uid "u0"] ?a ?v] [(identity :name) ?a]]
+                    db :name)))))

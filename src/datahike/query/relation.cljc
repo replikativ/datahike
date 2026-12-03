@@ -84,9 +84,10 @@
     (constantly false)))
 
 (defn- lookup-ref-shape? [v]
-  ;; the attribute by ident, or by id under :attribute-refs?
+  ;; the attribute by ident (a keyword, or a string), or by id under
+  ;; :attribute-refs?
   (and (sequential? v) (= 2 (count v))
-       (let [a (first v)] (or (keyword? a) (number? a)))))
+       (let [a (first v)] (or (keyword? a) (number? a) (string? a)))))
 
 (defn getter-fn [attrs attr]
   (let [idx (attrs attr)]
