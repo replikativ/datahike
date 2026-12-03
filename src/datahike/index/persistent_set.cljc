@@ -740,6 +740,11 @@
   (cond-> {:index-type index-type}
     (:datahike/store-id store) (assoc pss-fress/storage-id-key (:datahike/store-id store))))
 
+(defmethod di/avet-pair-comparator :datahike.index/persistent-set [_]
+  (fn [[a1 v1] [a2 v2]]
+    (let [order (dd/cmp-nil a1 a2)]
+      (if (zero? order) (dd/cmp-nil v1 v2) order))))
+
 (defmethod di/empty-index :datahike.index/persistent-set [_index-name store index-type _]
   (let [^PersistentSortedSet pset (psset/sorted-set* {:comparator (index-type->cmp-quick index-type false)
                                                       :storage (:storage store)

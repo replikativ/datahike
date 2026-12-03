@@ -716,39 +716,34 @@
      [db clause rels scan-n]
      (let [[_ a v] clause
            max-pairs (quot (dec (long scan-n)) pair-seek-scan-rows)]
-       (some (fn [rel]
-               (let [ai (get (:attrs rel) a)
-                     vi (get (:attrs rel) v)]
-                 (when (and ai vi (pos? max-pairs))
-                   (let [value (rel/attribute-value-getter db (:attrs rel) a v)
-                         account (resource/account :avet-probe-pairs)
-                         seen (if account
-                                (java.util.HashSet. (int (bounded-probe-capacity 16 3)))
-                                (java.util.HashSet.))
-                         pairs (reduce
-                                (fn [pairs t]
-                                  (let [pa (rel/attribute-slot-value db (rel/tget t ai) nil)
-                                        pv (value t)]
-                                    (if (or (nil? pa) (nil? pv))
-                                      pairs
-                                      (let [raw [pa pv]
-                                            value-key (probe-key pv)
-                                            key (if (identical? pv value-key) raw [pa value-key])]
-                                        (cond
-                                          (.contains seen key) pairs
-                                          (or (>= (.size seen) max-pairs)
-                                              (not (dbu/indexing? db pa))) (reduced nil)
-                                          :else
-                                          (do
-                                            ;; Membership keys and raw seek pairs grow in lockstep.
-                                            ;; Each collection retains one two-column row per key.
-                                            (when account (resource/reserve! account 3))
-                                            (.add seen key)
-                                            (conj! pairs raw)))))))
-                                (transient []) (:tuples rel))]
-                     (when (and pairs (pos? (count pairs)))
-                       (persistent! pairs))))))
-             rels))))
+       (when (pos? max-pairs)
+         (some (fn [rel]
+                 (when (and (contains? (:attrs rel) a) (contains? (:attrs rel) v))
+                   (when-let [cmp (di/avet-pair-comparator (:index (dbi/-config db)))]
+                     (let [value (rel/attribute-value-getter db (:attrs rel) a v)
+                           ai (get (:attrs rel) a)
+                           account (resource/account :avet-probe-pairs)
+                           pairs (java.util.TreeSet. ^java.util.Comparator cmp)
+                           aborted (reduce
+                                    (fn [_ t]
+                                      (let [pa (rel/attribute-slot-value db (rel/tget t ai) nil)
+                                            pv (value t)]
+                                        (when (and (some? pa) (some? pv))
+                                          (if-not (dbu/indexing? db pa)
+                                            (reduced true)
+                                            (let [_ (when account (resource/check-size! :avet-probe-pair 2))
+                                                  pair [pa pv]]
+                                              (when-not (.contains pairs pair)
+                                                (if (>= (.size pairs) max-pairs)
+                                                  (reduced true)
+                                                  (do
+                                                    (when account (resource/reserve! account 3))
+                                                    (.add pairs pair)
+                                                    nil))))))))
+                                    nil (:tuples rel))]
+                       (when (and (not aborted) (pos? (.size pairs)))
+                         pairs)))))
+               rels)))))
 
 (defn- scan-datoms
   "Datoms for a scan clause, driven by the currently-bound `rels` (sideways

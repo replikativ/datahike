@@ -162,6 +162,14 @@
     (assoc meta :datahike/index-counts counts-complete)
     meta))
 
+(defmulti avet-pair-comparator
+  "Return a comparator for physical [attribute value] prefixes. A zero result
+   means either prefix selects the same AVET range. Backends may return nil
+   to decline multi-range seeks and use the ordinary scan."
+  identity)
+
+(defmethod avet-pair-comparator :default [_] nil)
+
 (defmulti root-count-known?
   "Does `index` carry its element count in its header? Reads NOTHING from the
    store -- unlike `-has-subtree-counts?`, which may fetch the root node -- so it is

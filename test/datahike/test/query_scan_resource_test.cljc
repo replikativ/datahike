@@ -257,7 +257,7 @@
            relation (rel/->Relation {'?a 0 '?v 1} (vec (repeat 20 [:value 77])))
            query '[?e ?a ?v]]
        (binding [resource/*max-intermediate-slots* 3]
-         (is (= [[:value 77]] (invoke 'var-attr-avet-pairs source query [relation] 100000))))
+         (is (= [[:value 77]] (vec (invoke 'var-attr-avet-pairs source query [relation] 100000)))))
        (let [two-pairs (rel/->Relation {'?a 0 '?v 1} [[:value 77] [:value 88]])
              error (binding [resource/*max-intermediate-slots* 5]
                      (failure-data #(invoke 'var-attr-avet-pairs source query [two-pairs] 100000)))]
@@ -286,25 +286,30 @@
          (is (>= (second result) 101))))))
 
 #?(:clj
-   (deftest equal-byte-values-share-one-avet-seek
+   (deftest equivalent-avet-prefixes-share-one-seek
      (let [entities (range 100 350)
-           labels (range 10)
-           source (d/db-with (db/empty-db {:bin {:db/index true}}
-                                          {:index :datahike.index/persistent-set})
-                             (mapv (fn [e] {:db/id e :bin (byte-array [42])}) entities))
-           rows (mapv (fn [label] [:bin (byte-array [42]) label]) labels)
-           query '[:find ?e ?label :in $ [[?a ?v ?label]] :where [?e ?a ?v]]
-           expected (set (for [e entities label labels] [e label]))
-           seeks (atom 0)
-           slice di/-slice]
-       (binding [q/*disable-planner* false q/*query-result-cache?* false
-                 resource/*max-intermediate-slots* 20000]
-         (with-redefs [di/-slice (fn [index from to order]
-                                   (when (and (= order :avet) (= :bin (:a from)))
-                                     (swap! seeks inc))
-                                   (slice index from to order))]
-           (is (= expected (d/q query source rows)))
-           (is (= 1 @seeks)))))))
+           query '[:find ?e ?label :in $ [[?a ?v ?label]] :where [?e ?a ?v]]]
+       (doseq [[stored probes matching-labels]
+               [[(byte-array [42]) (repeatedly 10 #(byte-array [42])) (range 10)]
+                [42 [42 42.0 42M (float 42) 42N (short 42) (int 42) 42.00M] [0 4 5 6]]]]
+         (let [source (d/db-with (db/empty-db {:sample {:db/index true}})
+                                 (mapv (fn [e] {:db/id e :sample stored}) entities))
+               rows (mapv (fn [v label] [:sample v label]) probes (range))
+               inputs [(rel/->Relation {'?a 0 '?v 1 '?label 2} rows)]
+               seeks (atom 0)
+               slice di/-slice]
+           (binding [q/*disable-planner* false q/*query-result-cache?* false
+                     resource/*max-intermediate-slots* 20000]
+             (is (= (set (for [e entities label matching-labels] [e label]))
+                    (d/q query source rows)))
+             ;; Give both backends the same estimate to exercise the seek path
+             ;; even when the index only supplies heuristic cardinalities.
+             (with-redefs [di/-slice (fn [index from to order]
+                                       (when (= order :avet) (swap! seeks inc))
+                                       (slice index from to order))]
+               (is (= (count entities)
+                      (count (invoke 'scan-datoms source '[?e ?a ?v] :eavt [] inputs 250))))
+               (is (= 1 @seeks)))))))))
 
 (deftest index-prefix-lookup-returns-the-stored-datom
   (let [source (d/db-with (db/empty-db {:flag {:db/index true} :color {:db/index true}})
