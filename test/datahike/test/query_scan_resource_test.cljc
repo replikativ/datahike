@@ -270,9 +270,12 @@
   (let [source (d/db-with (db/empty-db {:flag {:db/index true} :color {:db/index true}})
                           [{:db/id 101 :flag true :color :red}])
         ea #(di/-lookup-prefix (:eavt source) (datom/datom % :color nil 0) :eavt)
+        ae #(di/-lookup-prefix (:aevt source) (datom/datom %2 %1 nil 0) :aevt)
         av #(di/-lookup-prefix (:avet source) (datom/datom 0 %1 %2 0) :avet)]
     (is (= [101 :color :red] (vec (take 3 (ea 101)))))
-    (is (= (ea 101) (av :color :red)))
+    (is (= (ea 101) (ae :color 101) (av :color :red)))
+    (is (nil? (ae :color 102)))
+    (is (nil? (ae :absent 101)))
     (is (nil? (ea 102)))
     (is (nil? (av :color 101)))
     (is (nil? (av :flag false)))

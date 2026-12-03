@@ -310,6 +310,7 @@
   (-lookup-prefix [^PersistentSortedSet pset key index-type]
     (let [cmp (case index-type
                 :eavt dd/cmp-datoms-eavt-replace
+                :aevt dd/cmp-datoms-aevt-replace
                 :avet dd/cmp-datoms-av-only)]
       #?(:clj  (.lookup pset key cmp)
          :cljs (psset/lookup pset key cmp))))
