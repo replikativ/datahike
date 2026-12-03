@@ -96,12 +96,14 @@
                   (let [e (dbu/entid db kw)]
                     (.put memo kw (if (some? e) e memo))
                     e)))
-         :cljs (let [hit (get @memo kw ::none)]
-                 (if (identical? hit ::none)
+         ;; `contains?`, not a keyword sentinel: cljs keywords are not
+         ;; interned, so `identical?` on one never holds
+         :cljs (let [m @memo]
+                 (if (contains? m kw)
+                   (get m kw)
                    (let [e (dbu/entid db kw)]
                      (vswap! memo assoc kw e)
-                     e)
-                   hit))))))
+                     e)))))))
 
 (defn getter-fn
   "The join key of `attr` in a tuple. Under *lookup-attrs* -- the columns that
