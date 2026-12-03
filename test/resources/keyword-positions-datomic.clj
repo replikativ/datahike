@@ -136,8 +136,8 @@
                       (assoc c :datomic
                              (try (canon (dbs db) (apply d/q query (dbs db) args))
                                   (catch Throwable t [:throws (.getName (class t))
-                                                                       (let [m (str (.getMessage t))]
-                                                                         (subs m (max 0 (- (count m) 100))))])))))]
+                                                      (let [m (str (.getMessage t))]
+                                                        (subs m (max 0 (- (count m) 100))))])))))]
   (spit out (with-out-str
               (println ";; Recorded by test/resources/keyword-positions-datomic.clj against Datomic 1.0.7705.")
               (println "[")

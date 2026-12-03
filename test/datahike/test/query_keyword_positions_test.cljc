@@ -129,3 +129,12 @@
     (doseq [planner? [true false]]
       (is (= #{[:color/red]} (run refs planner? q [kw])))
       (is (= #{[:color/red]} (run kw planner? q [refs]))))))
+
+(deftest lookup-failure-is-distinct-from-stored-keywords
+  (let [source (d/db-with (get @dbs [false :main])
+                          [{:db/id 104 :db/ident :datahike.query/error :kw :datahike.query/error}])]
+    (doseq [planner? [true false]]
+      (is (= #{[104]} (run source planner? '[:find ?e :where [?e :kw :datahike.query/error]] [])))
+      (is (= #{[104]} (run source planner? '[:find ?e :where [?e :db/ident :datahike.query/error]] [])))
+      (is (= #{} (run source planner? '[:find ?v :in $ [?e ...] :where [?e :kw ?v]]
+                      [[[:db/ident :missing]]]))))))

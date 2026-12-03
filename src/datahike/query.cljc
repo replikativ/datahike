@@ -2626,6 +2626,8 @@
           (throw (ex-info "Entity id does not name an attribute" {:attribute a})))
       attr)))
 
+(def ^:private lookup-miss #?(:clj (Object.) :cljs (js-obj)))
+
 (defn resolve-pattern-lookup-refs
   "Translate pattern entries before using pattern for database search"
   ([source pattern] (resolve-pattern-lookup-refs source pattern nil))
@@ -2633,7 +2635,7 @@
    (if (dbu/db? source)
      (dt/with-destructured-vector pattern
        e (resolve-pattern-lookup-entity-id source e error-code)
-       a (resolve-attribute-slot source a (or error-code ::error))
+       a (resolve-attribute-slot source a (or error-code lookup-miss))
        v (if (and v (rel/ref-slot? source a) (or (lookup-ref? v) (attr? v)))
            (dbu/entid-strict source v error-code)
            v)
@@ -2645,8 +2647,8 @@
 
 (defn good-lookup-refs? [pattern]
   (if (coll? pattern)
-    (not-any? #(= % ::error) pattern)
-    (not= ::error pattern)))
+    (not-any? #(identical? % lookup-miss) pattern)
+    (not (identical? lookup-miss pattern))))
 
 (defn resolve-pattern-lookup-refs-or-nil
   "This function works just like `resolve-pattern-lookup-refs` but if there is an error it returns `nil` instead of throwing an exception. This is used to reject patterns with variables substituted for invalid values.
@@ -2672,13 +2674,13 @@
 
   [\"A\" :friend 3]
 
-  and consequently, the `result` below will take the value `[::error :friend 3]`.
+  and the result contains the private lookup-miss marker in its entity slot.
   The unit test is currently written to simply ignore illegal illegal entity ids
   such as \"A\" and therefore, we handle that by letting this function return nil
   in those cases.
   "
   [source pattern]
-  (let [result (resolve-pattern-lookup-refs source pattern ::error)]
+  (let [result (resolve-pattern-lookup-refs source pattern lookup-miss)]
     (when (good-lookup-refs? result)
       result)))
 
@@ -2950,7 +2952,7 @@
       pattern-value)))
 
 (defn lookup-ref-replacer
-  ([context] (lookup-ref-replacer context ::error))
+  ([context] (lookup-ref-replacer context lookup-miss))
   ([{:keys [source clean-pattern]} error-value]
    (let [[_ attribute _ _] clean-pattern]
      (if source
@@ -3107,7 +3109,7 @@
    filtered-vars-per-relation]
   (let [;; This function maps the value at a pattern at a certain index to
         ;; a new value where the lookup-ref has been replaced. If there is an
-        ;; error, it returns the `::error` value.
+        ;; error, it returns the lookup-miss marker.
         lrr (lookup-ref-replacer search-context)
 
         tuples (:tuples (nth (:rels search-context) relation-index))
