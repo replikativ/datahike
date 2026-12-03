@@ -8,7 +8,8 @@
       :clj  [clojure.test :as t :refer [deftest is testing]])
    [datahike.api :as d]
    [datahike.db :as db]
-   [datahike.query :as dq]))
+   [datahike.query :as dq]
+   [datahike.query.resolve :as qr]))
 
 (defn- test-db []
   ;; built in memory with db-with: synchronous on both platforms
@@ -85,18 +86,14 @@
     (is (= (same #{[1]}) (answers q db 30)))
     (is (= (same #{[2]}) (answers q db 40)))))
 
-(deftest attributes-do-not-join-as-entities-under-keyword-attributes
-  ;; Under keyword attributes the attribute position yields keywords, and they
-  ;; do not join to the schema entities (attribute-refs/differences-test). The
-  ;; relational engine's join had started resolving them; both engines agree
-  ;; again, and an attribute keyword passed as input is not resolved either.
+(deftest attribute-keywords-name-their-entities
   (let [db (-> (db/empty-db)
                (d/db-with [{:db/ident :name :db/valueType :db.type/string
                             :db/cardinality :db.cardinality/one}])
                (d/db-with [{:name "Alice"} {:name "Bob"}]))]
-    (is (= (same #{}) (answers '[:find ?n :where [_ ?a ?n] [?a :db/ident :name]] db)))
-    (is (= (same #{}) (answers '[:find ?n ?x :where [_ ?a ?n] [?a :db/ident ?x]] db)))
-    (is (= (same #{}) (answers '[:find ?x :in $ ?a :where [?a :db/ident ?x]] db :name)))))
+    (is (= (same #{["Alice"] ["Bob"]}) (answers '[:find ?n :where [_ ?a ?n] [?a :db/ident :name]] db)))
+    (is (= (same #{["Alice" :name] ["Bob" :name]}) (answers '[:find ?n ?x :where [_ ?a ?n] [?a :db/ident ?x]] db)))
+    (is (= (same #{[:name]}) (answers '[:find ?x :in $ ?a :where [?a :db/ident ?x]] db :name)))))
 
 (deftest a-tuple-value-in-a-ref-column-is-data
   ;; the join resolved any vector in an entity column, and [1 2 3] made entid
@@ -108,12 +105,11 @@
     (is (= (same #{})
            (answers '[:find ?x :where [(ground [1 2 3]) ?x] [100 :item/attr ?x]] db)))))
 
-(deftest attributes-do-not-join-as-entities-under-schema-on-read
-  ;; the ground lookup joins without resolving, as on main
+(deftest attributes-with-an-ident-join-as-entities-under-schema-on-read
   (let [db (-> (db/empty-db nil {:schema-flexibility :read})
                (d/db-with [{:db/id 1 :db/ident :name}])
                (d/db-with [{:db/id 2 :name "Alice"}]))]
-    (is (= (same #{}) (answers '[:find ?n :where [_ ?a ?n] [?a :db/ident :name]] db)))))
+    (is (= (same #{["Alice"]}) (answers '[:find ?n :where [_ ?a ?n] [?a :db/ident :name]] db)))))
 
 (deftest stored-values-are-not-reinterpreted-as-lookup-refs
   ;; a tuple stored as data is no lookup ref of the ref attribute it is
@@ -165,3 +161,35 @@
     (is (= (same #{["alice"]})
            (answers '[:find ?v :in $ ?a :where [[:uid "u0"] ?a ?v] [(identity :name) ?a]]
                     db :name)))))
+
+(deftest ident-and-eid-inputs-retain-separate-rows
+  (let [db (test-db)
+        query '[:find ?k ?e :in $ [?k ...] :where [?e :friend ?k]]]
+    (doseq [alias [:person/carol [:db/ident :person/carol]]]
+      (is (= (same #{[alias 1] [3 1]})
+             (answers query db [alias 3 :person/missing]))))))
+
+(deftest transaction-inputs-resolve-before-filtering
+  (let [db (d/db-with (test-db) [{:db/id 104 :name "target"}
+                                 [:db/add :db/current-tx :db/ident :tx/target]])
+        query '[:find ?e ?tx :in $ ?tx :where [?e :name "target" ?tx]]]
+    (doseq [tx [:tx/target [:db/ident :tx/target]]]
+      (is (= (same #{[104 tx]}) (answers query db tx))))))
+
+(deftest a-paired-input-uses-each-attributes-value-type
+  (let [db (test-db)
+        query '[:find ?e ?a ?v :in $ [[?a ?v]] :where [?e ?a ?v]]
+        inputs [[:friend :person/carol] [:db/ident :person/carol]]
+        expected #{[1 :friend :person/carol] [3 :db/ident :person/carol]}]
+    (is (= (same expected) (answers query db inputs)))))
+
+(deftest a-runtime-function-and-scan-can-both-bind-the-ident
+  (let [db (d/db-with (test-db) [{:db/id 3 :name "carol"}])
+        source '[3 :name ?text]
+        binder '[(person/ident ?text) ?k]
+        consumer '[?k :db/ident ?ident]]
+    (binding [qr/*symbol-resolver* {'person/ident #(keyword "person" %)}]
+      (doseq [[clauses result] [[[source binder consumer] #{[:person/carol :person/carol]}]
+                                [[source consumer binder] #{}]
+                                [[binder consumer source] #{}]]]
+        (is (= (same result) (answers (into '[:find ?k ?ident :where] clauses) db)))))))

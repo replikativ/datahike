@@ -4,7 +4,9 @@
    pushable predicates."
   (:require
    [datahike.db.utils :as dbu]
-   [datahike.db.interface :as dbi]))
+   [datahike.db.interface :as dbi]
+   [datahike.query.resolve :as qr]
+   [replikativ.logging :as log]))
 
 #?(:clj (set! *warn-on-reflection* true))
 
@@ -62,6 +64,44 @@
   (and (symbol? sym)
        #?(:clj (.startsWith (name sym) "$")
           :cljs (= (subs (name sym) 0 1) "$"))))
+
+(defn external-engine-meta
+  "If fn-sym is a namespaced symbol the query function resolver admits and
+   that resolves to a var with
+   :datahike/external-engine metadata, return that metadata. Else nil."
+  [fn-sym]
+  #?(:cljs nil
+     :clj (when (and (symbol? fn-sym) (namespace fn-sym))
+            (try
+              (when-some [v (when (qr/*symbol-resolver* fn-sym) (resolve fn-sym))]
+                (:datahike/external-engine (meta v)))
+              (catch Exception e
+                (log/debug :datahike/external-engine-meta-failed {:fn-sym fn-sym :error (.getMessage e)})
+                nil)))))
+
+(defn external-binding-vars
+  "Output variables in the column order an external engine returns."
+  [binding]
+  (cond
+    (and (sequential? binding) (= '... (second binding))) [(first binding)]
+    (and (sequential? binding) (sequential? (first binding))) (first binding)
+    :else [binding]))
+
+(defn literal-function-binding?
+  "A named function binding that can be evaluated without any query inputs.
+   Unquoted symbols are resolved from the execution context. Other arguments
+   follow the same literal rules as the function evaluator."
+  [clause]
+  (and (vector? clause)
+       (= 2 (count clause))
+       (let [[call] clause]
+         (and (seq? call)
+              (let [[f & args] call]
+                (and (symbol? f)
+                     (not (or (free-var? f) (source? f)))
+                     (every? #(not (or (symbol? %) (nested-expr-arg? %))) args)
+                     ;; External operators also consume the current relation.
+                     (not (external-engine-meta f))))))))
 
 (defn classify-clause
   "Classify a where clause into its type. Returns a map with :type and

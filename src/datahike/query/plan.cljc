@@ -228,20 +228,6 @@
       :estimated-selectivity sampled-sel
       :estimated-card nil})))
 
-(defn- resolve-external-engine-meta
-  "If fn-sym is a namespaced symbol the query function resolver admits and
-   that resolves to a var with
-   :datahike/external-engine metadata, return that metadata. Else nil."
-  [fn-sym]
-  #?(:cljs nil
-     :clj (when (and (symbol? fn-sym) (namespace fn-sym))
-            (try
-              (when-some [v (when (qr/*symbol-resolver* fn-sym) (resolve fn-sym))]
-                (:datahike/external-engine (meta v)))
-              (catch Exception e
-                (log/debug :datahike/external-engine-meta-failed {:fn-sym fn-sym :error (.getMessage e)})
-                nil)))))
-
 (defn binding-shape
   "Classify a function clause's :binding form:
      :scalar      ?x          → one value (the whole result)
@@ -418,10 +404,7 @@
   [binding-form engine-meta]
   (let [binding-cols (:binding-columns engine-meta)
         ;; binding-form is [[?e]] or [[?e ?score]] etc.
-        n-bound (if (and (sequential? binding-form)
-                         (sequential? (first binding-form)))
-                  (count (first binding-form))
-                  1)]
+        n-bound (count (analyze/external-binding-vars binding-form))]
     (cond
       ;; Dynamic binding columns (solver/aggregate) — check if entity-id is first
       (= :dynamic binding-cols)
@@ -448,10 +431,7 @@
         idx-ident (when idx-key (nth (vec args) idx-key nil))
         cost-fn (:cost-model engine-meta)
         binding-form (:binding fn-info)
-        n-bound (if (and (sequential? binding-form)
-                         (sequential? (first binding-form)))
-                  (count (first binding-form))
-                  1)
+        n-bound (count (analyze/external-binding-vars binding-form))
         cost (when cost-fn
                (try (cost-fn db idx-ident args n-bound)
                     (catch #?(:clj Exception :cljs js/Error) e
@@ -536,7 +516,7 @@
   ([fn-info] (plan-function-op fn-info nil nil))
   ([fn-info db] (plan-function-op fn-info db nil))
   ([fn-info db provenance]
-   (let [engine-meta (resolve-external-engine-meta (:fn-sym fn-info))]
+   (let [engine-meta (analyze/external-engine-meta (:fn-sym fn-info))]
      (if engine-meta
        (plan-external-engine-op fn-info engine-meta db)
        (let [out-cards (function-output-var-cards
