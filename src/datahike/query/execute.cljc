@@ -646,12 +646,15 @@
       smaller than the scan slice `scan-n`). Returns
       {:field 0|2 :values HashSet :seekable? bool} or nil — :field 0 = entity
       (EAVT-seekable), 2 = value (AVET-seekable only if the attr is indexed)."
-     [db clause resolved-a rels scan-n]
+     [db index-db clause resolved-a rels scan-n]
      (when (seq rels)
        (let [scan-n (long scan-n)
              [e _ v] clause
-             extract (fn [rel col-idx]
-                       (let [tuples (:tuples rel)
+             extract (fn [rel var entity?]
+                       (let [read-key (binding [rel/*implicit-source* db
+                                                rel/*pattern-slots* (when entity? {var :entity})]
+                                        (rel/getter-fn (:attrs rel) var))
+                             tuples (:tuples rel)
                              n (if (instance? java.util.Collection tuples)
                                  (.size ^java.util.Collection tuples)
                                  (count tuples))]
@@ -669,11 +672,10 @@
                            ;; the seek keys raw.
                            (let [ps (make-probe-set 16)]
                              (reduce (fn [_ t]
-                                       (let [val (cond
-                                                   (instance? clojure.lang.Indexed t) (.nth ^clojure.lang.Indexed t col-idx)
-                                                   (sequential? t) (nth t col-idx)
-                                                   :else (get t col-idx))]
-                                         (when (some? val)
+                                       (let [val (read-key t)]
+                                         (when (and (some? val)
+                                                    (or (not entity?)
+                                                        (and (integer? val) (<= 0 val emax))))
                                            (probe-set-add ps val)))
                                        (if (>= (probe-set-size ps) scan-n) (reduced nil) nil))
                                      nil tuples)
@@ -682,17 +684,17 @@
                                ps)))))
              e-probe (when (and (symbol? e) (analyze/free-var? e))
                        (some (fn [rel]
-                               (when-let [ci (get (:attrs rel) e)]
-                                 (when-let [hs (extract rel ci)]
+                               (when (contains? (:attrs rel) e)
+                                 (when-let [hs (extract rel e true)]
                                    {:field 0 :values hs :seekable? true})))
                              rels))
              v-probe (when (and (not e-probe) resolved-a
                                 (symbol? v) (analyze/free-var? v))
                        (some (fn [rel]
-                               (when-let [ci (get (:attrs rel) v)]
-                                 (when-let [hs (extract rel ci)]
+                               (when (contains? (:attrs rel) v)
+                                 (when-let [hs (extract rel v (rel/ref-slot? db resolved-a))]
                                    {:field 2 :values hs
-                                    :seekable? (boolean (and (:avet db) (dbu/indexing? db resolved-a)))})))
+                                    :seekable? (boolean (and (:avet index-db) (dbu/indexing? db resolved-a)))})))
                              rels))]
          (or e-probe v-probe)))))
 
@@ -707,20 +709,19 @@
       (attr, value) set the downstream join enforces anyway."
      [db clause rels scan-n]
      (let [[_ a v] clause
-           scan-n (long scan-n)
-           cell (fn [t i] (cond (instance? clojure.lang.Indexed t) (.nth ^clojure.lang.Indexed t (int i))
-                                (sequential? t) (nth t i)
-                                :else (get t i)))]
+           scan-n (long scan-n)]
        (some (fn [rel]
                (let [ai (get (:attrs rel) a)
                      vi (get (:attrs rel) v)]
                  (when (and ai vi)
-                   (let [account (resource/account :avet-probe-pairs)
+                   (let [value (rel/attribute-value-getter db (:attrs rel) a v)
+                         account (resource/account :avet-probe-pairs)
                          seen (if account
                                 (java.util.HashSet. (int (bounded-probe-capacity 16 3)))
                                 (java.util.HashSet.))
                          aborted (reduce (fn [_ t]
-                                           (let [pa (cell t ai) pv (cell t vi)]
+                                           (let [pa (rel/attribute-slot-value db (rel/tget t ai) nil)
+                                                 pv (value t)]
                                              (when (and (some? pa) (some? pv))
                                                (when account (resource/check-size! :avet-probe-pair 2))
                                                (let [pair [pa pv]]
@@ -789,7 +790,7 @@
           (mapcat (fn [[pa pv]]
                     (di/-slice (:avet db) (datom e0 pa pv tx0) (datom emax pa pv txmax) :avet))
                   avet-pairs))
-         (if-let [probe (pattern-probe-set db clause resolved-a rels scan-n)]
+         (if-let [probe (pattern-probe-set db db clause resolved-a rels scan-n)]
            (let [k     (probe-set-size (:values probe))
                  field (int (:field probe))
                  seek-index (if (== field 2) (:avet db) (:eavt db))]
@@ -4617,22 +4618,25 @@
                             :cljs (vec result-list))]
               (rel/->Relation attrs tuples))))))))
 
-(defn- lookup-attrs-for-clauses
-  "Compute the set of variable symbols that may hold lookup refs,
-   for binding rel/*lookup-attrs* during collapse-rels in multi-source queries.
-   Includes entity and tx position vars (always entity-id typed) and
-   ref-typed value position vars."
+(defn- entity-slots-for-clauses
+  "Entity comparisons performed by a compiled relation join."
   [db clause merge-ops]
   (let [add-clause-vars
         (fn [s [e a v tx]]
           (cond-> s
-            (and (symbol? e) (analyze/free-var? e)) (conj e)
-            (and (some? tx) (symbol? tx) (analyze/free-var? tx)) (conj tx)
+            (and (symbol? e) (analyze/free-var? e)) (assoc e :entity)
+            (and (some? tx) (symbol? tx) (analyze/free-var? tx)) (assoc tx :entity)
             (and (symbol? v) (analyze/free-var? v)
-                 (keyword? a)
-                 (dbu/ref? db a)) (conj v)))]
+                 (dbu/db? db)
+                 (rel/ref-slot? db a)) (assoc v :entity)))]
     (reduce (fn [s mop] (add-clause-vars s (:clause mop)))
-            (add-clause-vars #{} clause)
+            (let [[_ a v] clause]
+              (cond-> (add-clause-vars {} clause)
+                (and (dbu/db? db) (empty? merge-ops) (analyze/free-var? a))
+                (assoc a :attribute)
+                (and (dbu/db? db) (empty? merge-ops) (analyze/free-var? a)
+                     (analyze/free-var? v) (not= a v))
+                (assoc v a)))
             merge-ops)))
 
 ;; ---------------------------------------------------------------------------
@@ -4687,7 +4691,7 @@
            resolved-a (when (and (some? a) (not (symbol? a))) (resolve-attr db a))
            scan-n (long (or (:estimated-card op) 0))]
        (when (and (pos? scan-n) (some? resolved-a))
-         (when-let [probe (pattern-probe-set db (:clause op) resolved-a rels scan-n)]
+         (when-let [probe (pattern-probe-set db db (:clause op) resolved-a rels scan-n)]
            (let [k (long (probe-set-size (:values probe)))
                  field (int (:field probe))
                  seek-index (if (== field 2) (:avet db) (:eavt db))]
@@ -4951,11 +4955,11 @@
                       filtered-datoms))]
         (let [out-rel (rel/->Relation out-attrs #?(:clj (vec (.toArray ^java.util.ArrayList acc))
                                                    :cljs (vec acc)))
-              ;; Bind *implicit-source* and *lookup-attrs* so that hash-join inside
+              ;; Bind the source and comparison slots so that hash-join inside
               ;; collapse-rels can resolve lookup refs in input relations against
               ;; the correct source db (critical for multi-source queries).
               merged (binding [rel/*implicit-source* db
-                               rel/*lookup-attrs* (lookup-attrs-for-clauses db clause merge-ops)]
+                               rel/*pattern-slots* (entity-slots-for-clauses db clause merge-ops)]
                        (rel/collapse-rels (:rels context) out-rel))]
           [(-> context
                (assoc :rels merged)
@@ -4987,7 +4991,7 @@
         ;; SIP probe-set is a JVM-only fast-path optimization (HashSet + ForwardCursor
         ;; seeks). On cljs fall back to a full temporal scan — slower but identical
         ;; results, since the probe only restricts the scan to already-bound values.
-        probe       #?(:clj  (pattern-probe-set index-db scan-clause resolved-a (:rels context) scan-n)
+        probe       #?(:clj  (pattern-probe-set db index-db scan-clause resolved-a (:rels context) scan-n)
                        :cljs nil)
         ;; Project to ALL free vars across the scan + merge clauses (mirroring
         ;; execute-fused-scan-rel's out-attrs), NOT (:vars op). (:vars op) is the
@@ -5025,7 +5029,7 @@
                     (rel/->Relation attrs #?(:clj  (vec (.toArray ^java.util.ArrayList result-list))
                                              :cljs (vec result-list))))
           merged  (binding [rel/*implicit-source* db
-                            rel/*lookup-attrs* (lookup-attrs-for-clauses db scan-clause merge-ops)]
+                            rel/*pattern-slots* (entity-slots-for-clauses db scan-clause merge-ops)]
                     (rel/collapse-rels (:rels context) out-rel))]
       [(-> context (assoc :rels merged) (assoc :unique-results? true))
        (inc (count merge-ops))])))
@@ -6298,22 +6302,7 @@
            args (:args op)
            resolved-args (resolve-external-query-args args ctx)
            binding-form (:binding op)
-           binding-vars (cond
-                          ;; Collection binding: [?e ...] binds ?e, not the
-                          ;; collection form itself. Treating `[?e ...]` as an
-                          ;; attribute key made a late external filter an
-                          ;; unrelated relation, so collapse-rels could not
-                          ;; semijoin the already-scanned entity rows.
-                          (and (sequential? binding-form)
-                               (= '... (second binding-form)))
-                          [(first binding-form)]
-
-                          ;; Tuple/relation binding: [[?e ?score]].
-                          (and (sequential? binding-form)
-                               (sequential? (first binding-form)))
-                          (first binding-form)
-
-                          :else [binding-form])
+           binding-vars (analyze/external-binding-vars binding-form)
            engine-meta (:engine-meta op)
            build-query-spec (fn [query-args] (external-query-spec engine-meta query-args))]
        ;; External-engine marker functions return query specifications, not an
@@ -6585,8 +6574,13 @@
    to per-attribute stats) — see plan/op-required-vars and the cost oracle.
    Takes and returns a query context."
   [plan context db]
-  (if (:has-passthrough? plan)
-    nil
+  (cond
+    (:ordered-stages plan)
+    (reduce (fn [ctx stage] (execute-plan stage ctx db)) context (:ordered-stages plan))
+
+    (:has-passthrough? plan) nil
+
+    :else
     (let [replan-fn plan/replan
           ;; Re-promote attached-preds to standalone ops for the Relation engine.
           ;; Each group is followed by its attached predicate ops so var deps are met.
@@ -6773,7 +6767,7 @@
                 ;; passing clause twice — no resolution needed in fallback.
                     (let [new-rel (#?(:clj legacy/lookup-pattern-coll :cljs (rel/get-legacy-fn :lookup-pattern-coll)) op-db (:clause op) (:clause op))
                           ctx' (binding [rel/*implicit-source* op-db
-                                         rel/*lookup-attrs* (lookup-attrs-for-clauses op-db (:clause op) nil)]
+                                         rel/*pattern-slots* (entity-slots-for-clauses op-db (:clause op) nil)]
                                  (update ctx :rels rel/collapse-rels new-rel))]
                       (recur ctx' plan (inc idx)))
                     (if (not (pss-instance? (:eavt op-db)))
@@ -6844,7 +6838,7 @@
                             (recur ctx' plan' (long (+ idx consumed))))
                           (let [new-rel (execute-pattern-scan op-db op (:cancel ctx) (:rels ctx))
                                 ctx' (binding [rel/*implicit-source* op-db
-                                               rel/*lookup-attrs* (lookup-attrs-for-clauses op-db (:clause op) nil)]
+                                               rel/*pattern-slots* (entity-slots-for-clauses op-db (:clause op) nil)]
                                        (update ctx :rels rel/collapse-rels new-rel))
                                 actual-card (count (:tuples new-rel))
                                 plan' (if (and (> (- (count (:ops plan)) idx) 2)

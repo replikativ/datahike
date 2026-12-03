@@ -166,6 +166,78 @@ dataset is ideal but not required.
 
 ## Architecture
 
+### Ident bindings
+
+A query binding carries the value used by ordinary predicates and projection.
+A pattern compares that value in the context of its source and slot. For
+example, a keyword in an entity slot resolves through that database view's
+`:db/ident`. The same keyword in an ordinary value slot compares as data.
+An explicitly numeric binding retains numeric equality across sources.
+
+Attribute positions compare in the source's stored representation. A numeric
+entity id can select the attribute whose ident it has in a keyword-attribute
+database. A keyword can select its attribute id in an attribute-ref database.
+Projection keeps the value that established the binding: a scan that first
+binds an attribute returns its keyword or id according to that database's
+configuration. A caller-supplied value remains what the caller supplied.
+
+For a single three-position pattern with a fixed keyword attribute on an
+ordinary database, the compiled relation executor can keep ident and lookup-ref
+input rows intact. For example, if `:color/red` names entity `100`, the JVM
+scan can use one index key for both inputs. The join still sees two input rows
+and can project each original value with its associated columns.
+
+When an input row binds both `?a` and `?v` in `[?e ?a ?v]`, the attribute
+in that row determines how the scan and join compare its value. For example,
+`[:color :color/red]` can select a reference while `[:db/ident :color/red]`
+selects a stored keyword. A single scan can consume both rows and project
+`?v` as `:color/red` for each match.
+
+An ordinary named function call with literal arguments supplies a binding to its
+conjunction. Evaluation uses the ordinary function evaluator, before the
+conjunction's scans, so a scan cannot overwrite a keyword binding with a
+source-local id. At the top level, the planner receives the realized input
+relations, and independent query components share those relations. For a
+nested conjunction containing such a binding, the planner uses the relational
+path. External-engine operators can consume the current relation even when all
+explicit arguments are literals. Their declared output columns identify entity ids. `explain` can list these binding expressions without evaluating them.
+
+An entity scan can establish a numeric binding. A later ordinary keyword
+comparison still compares that numeric value as data. Conversely, a keyword
+already supplied by a stored value or function can name an entity in a
+subsequent pattern. The tested Datomic cases distinguish these orders. The
+literal binding path applies to explicit inputs and leaves the order of
+row-dependent computations to the normal clause resolver.
+
+For a flat conjunction of supported scalar function bindings and fixed-attribute
+patterns on the default database, the planner can preserve binding order by
+assigning runnable clauses to stages before grouping scans. A function whose
+arguments are unbound waits until the next pass. Independent scans can share
+a stage and the planner can fuse them, select the cheapest index driver, and
+reorder remaining operations within the stage. A late filter on an established
+entity can run before a function. A late scan that may multiply the input rows
+stays after it. A competing function output
+and entity scan occupy different stages, so the next stage receives the
+established binding. The same stages handle a stored keyword that a later entity
+or ref pattern consumes. Reading the keyword first preserves it for projection.
+Reading the entity first establishes its numeric id, which can miss when
+compared to a stored keyword.
+
+A rule or disjunction can use the cost planner for ordinary entity joins.
+When a function produces an ident inside a branch, order can matter both inside
+that branch and after its result joins the parent. Nested plans currently receive
+the bound variable names without the binding stages or slot information that
+established them. These comparisons use the relational evaluator. A named-source
+comparison also needs the database of the consuming pattern, since one ident can
+name different entity ids in two databases.
+
+The planner can execute ordinary entity joins on either index. The direct
+fused executor uses persistent-set point lookups and forward cursors.
+Hitchhiker-tree executes those joins through the planner's relation path.
+Both backends support exact two-component prefix lookups in EAVT, AEVT, and AVET.
+
+### Planning and execution
+
 The query planner is a multi-phase compiler that transforms Datalog queries into fused B-tree scan plans:
 
 ```
@@ -312,6 +384,26 @@ The logical IR enables optimization passes that reason over the full query struc
 2. **3+ group probe-chain planning** — The current probe-map propagation supports 2-group plans. For 3+ groups, an IR-level planner could thread values through intermediate probe-maps, choosing producer/consumer roles by cost.
 
 ## How Execution Works
+
+### Executor selection and fallback
+
+**An executor may decline a plan before it starts executing it. Once execution
+starts, the executor owns the result or the error.** Selection can inspect the
+plan, input bindings, index capabilities and resource limits. For example, a
+fused join that requires a PSS forward cursor can decline a Hitchhiker-tree
+index before opening a scan. The planner can then run the join over relations.
+
+Reading rows or invoking a user predicate commits the executor to that path.
+A scan that finds zero rows has completed successfully. An index failure, an
+exception propagated by a predicate, a cancellation or a resource-limit error
+must reach the caller. Retrying the query on another executor can invoke the
+same predicate twice and even turn its first exception into a successful answer.
+
+The fused relation executor checks the index before scanning and propagates
+execution errors. The columnar aggregate path still catches execution errors
+and can retry. The secondary-index aggregate path
+can also read filter rows before deciding whether it supports a predicate.
+These are known gaps in enforcement of this contract.
 
 ### Fused Scan+Merge (execute.cljc)
 
