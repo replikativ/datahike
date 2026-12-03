@@ -47,6 +47,30 @@
                           "-Xlint:deprecation"]})
    (println "Done.")))
 
+(defn compile-java-tests
+  "Compile the Java API's JUnit tests against the compiled API.
+
+   tools.build's javac puts only the dependencies' paths on the classpath, not
+   the project's own :paths, so it cannot see target/classes; and it reports
+   compiler errors without failing. Call javac directly with the whole basis
+   classpath instead, and fail on a non-zero exit."
+  [{:keys [class-dir java-src-dirs] :as project-config}]
+  (print (str "Compiling Java tests saving them to '" class-dir "'..."))
+  (fs/create-dirs class-dir)
+  (let [classpath (str/join java.io.File/pathSeparator
+                            (:classpath-roots (basis project-config)))
+        sources (->> java-src-dirs
+                     (mapcat #(fs/glob % "**.java"))
+                     (map str))
+        {:keys [exit]} @(p/process (into ["javac" "--release" "8"
+                                          "-classpath" classpath
+                                          "-d" class-dir]
+                                         sources)
+                                   {:inherit true})]
+    (when-not (zero? exit)
+      (throw (ex-info "Compiling the Java tests failed" {:exit exit}))))
+  (println "Done."))
+
 (defn compile-clojure [{:keys [class-dir src-dirs compile-opts] :as project-config}]
   (print (str "Compiling Clojure namespaces saving them to '" class-dir "'..."))
   (b/compile-clj (cond-> {:src-dirs src-dirs

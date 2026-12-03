@@ -6,6 +6,18 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **A much smaller JVM classpath** — the default classpath a library user
+  resolves drops from 66 jars (36.8 MB) to 57 (11.2 MB). The ClojureScript
+  compiler and Closure (~25 MB) no longer arrive: konserve 0.9.416, hasch,
+  superv.async, geheimnis, incognito and kabel 0.3.146 keep it out of their
+  runtime dependencies. ClojureScript-only libraries (`cljs-cache`,
+  `transit-cljs`, and konserve's `cljs-node-io` and fress) stay runtime
+  dependencies, so ClojureScript consumers declare nothing new; on the JVM
+  they are a few KB that nothing loads. transit's msgpack codec and JUnit
+  (now test-only; the jar no longer ships the Java API's test classes) are
+  gone: JVM code that writes or reads transit's `:msgpack` format adds
+  `org.msgpack/msgpack-core`. The standalone server's classpath loses the
+  compiler too. (0.8, [#1095], [#1240])
 - **A one-value input no longer widens an attribute variable, and a fraction
   is no entity id** — two wrong answers from rebinding a cached plan with a
   one-row input. `[?e ?a ?v]` with `?a` bound by a one-element collection,
@@ -1491,6 +1503,8 @@ Thanks to all the contributors and the community for helping on this release. Sp
 - integration factui/reactive?
 
 [#1237]: https://github.com/replikativ/datahike/pull/1237
+[#1095]: https://github.com/replikativ/datahike/issues/1095
+[#1240]: https://github.com/replikativ/datahike/pull/1240
 [#1234]: https://github.com/replikativ/datahike/pull/1234
 [#902]: https://github.com/replikativ/datahike/pull/902
 [#1235]: https://github.com/replikativ/datahike/pull/1235

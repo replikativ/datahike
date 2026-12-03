@@ -77,7 +77,7 @@
                      :task (reflection/check)}
 
          test {:doc "Run all tests or restrict to 'native-image', 'back-compat' or a kaocha test id (see tests.edn)"
-               :depends [jcompile]
+               :depends [jcompile-test]
                :task (apply test/-main config *command-line-args*)}
 
          kaocha {:doc "Run kaocha with arbitrary arguments"
@@ -152,6 +152,10 @@
          jcompile {:doc "Compile java classes"
                    :depends [clean codegen-java]
                    :task (build/compile-java (-> config :build :clj))}
+
+         jcompile-test {:doc "Compile the Java API's JUnit tests into target/test-classes"
+                        :depends [jcompile]
+                        :task (build/compile-java-tests (-> config :build :test-java))}
 
          javadoc {:doc "Generate Javadoc for Java API (published to javadoc.io)"
                   :task (build/javadoc {})}
