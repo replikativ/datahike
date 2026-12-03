@@ -35,12 +35,6 @@
          (kc/-compare b f)
          (kc/-compare c g)
          (kc/-compare d h)))))
-  java.lang.String
-  (-compare [key1 key2]
-    (compare key1 key2))
-  clojure.lang.Keyword
-  (-compare [key1 key2]
-    (compare key1 key2))
   nil
   (-compare [key1 key2]
     (if (nil? key2)
@@ -57,16 +51,24 @@
     :avet (fn [a v e tx] (dd/datom e a v tx true))
     (fn [e a v tx] (dd/datom e a v tx true))))
 
+(defn- slice-keys [tree lower upper index-type]
+  (let [within-upper? (diu/prefix-scan kc/-compare upper)
+        to-datom (index-type->datom-fn index-type)
+        xf (comp (take-while (fn [^AMapEntry kv] (within-upper? (.key kv))))
+                 (map (fn [^AMapEntry kv]
+                        (let [[a b c d] (.key kv)]
+                          (to-datom a b c d)))))]
+    (seq (sequence xf (hmsg/lookup-fwd-iter tree lower)))))
+
 (defn slice [tree from to index-type]
-  (let [[a b c d] (diu/datom-to-vec from index-type true)
-        cmp (diu/prefix-scan kc/-compare (diu/datom-to-vec to index-type false))
-        xf (comp
-            (take-while (fn [^AMapEntry kv] (cmp (.key kv))))
-            (map (fn [kv]
-                   (let [[a b c d] (.key ^AMapEntry kv)]
-                     ((index-type->datom-fn index-type) a b c d)))))]
-    (->> (sequence xf (hmsg/lookup-fwd-iter tree [a b c d]))
-         seq)))
+  (slice-keys tree (diu/datom-to-vec from index-type true)
+              (diu/datom-to-vec to index-type false) index-type))
+
+(defn- lookup-prefix [tree ^Datom key index-type]
+  (let [prefix (case index-type
+                 :eavt [(.-e key) (.-a key)]
+                 :avet [(.-a key) (.-v key)])]
+    (first (slice-keys tree prefix prefix index-type))))
 
 (defn datom-seq [tree index-type]
   (slice tree (dd/datom e0 nil nil tx0) (dd/datom emax nil nil txmax) index-type))
@@ -139,6 +141,8 @@
     (temporal-upsert tree datom index-type op-count))
   (-remove [tree datom index-type op-count]
     (remove-datom tree datom index-type op-count))
+  (-lookup-prefix [tree key index-type]
+    (lookup-prefix tree key index-type))
   (-slice [tree from to index-type]
     (slice tree from to index-type))
   ;; No subtree counts in a hitchhiker tree: a range count is a walk. Callers
@@ -189,6 +193,8 @@
     (temporal-upsert tree datom index-type op-count))
   (-remove [tree datom index-type op-count]
     (remove-datom tree datom index-type op-count))
+  (-lookup-prefix [tree key index-type]
+    (lookup-prefix tree key index-type))
   (-slice [tree from to index-type]
     (slice tree from to index-type))
   ;; No subtree counts in a hitchhiker tree: a range count is a walk. Callers
