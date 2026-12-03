@@ -2979,6 +2979,11 @@
           (recur (next ops) (into bound (plan/branch-produced-vars {:ops [op]})))))
       true)))
 
+(defn direct-index?
+  "The fused executor uses native PSS point lookups and forward cursors."
+  [index-db]
+  (pss-instance? (:eavt index-db)))
+
 (defn can-direct-fuse?
   "Check if a plan can use the direct-to-HashSet execution path.
    Public: query/explain mirrors the execution dispatch with it.
@@ -3126,6 +3131,14 @@
                                   agg? (assoc :aggregate sym))))))
             f))
         ops))
+
+(defn- optional-lookup-clause [op source]
+  (let [[e attr v] (:clause op)
+        default (:default-value op)
+        ;; Logical planning unwraps quoted defaults. The function evaluator
+        ;; expects list literals in their original quoted form.
+        arg (if (seq? default) (list 'quote default) default)]
+    [(list 'get-else (or source '$) e attr arg) v]))
 
 (defn- bind-by-fn-strict
   "Delegate a function clause to the legacy engine's bind-by-fn, raising when
@@ -3920,6 +3933,7 @@
                (if (contains? plan :structurally-fusable?)
                  (:structurally-fusable? plan)
                  true)
+               (direct-index? (or (:origin-db temporal) db))
                (can-direct-fuse? plan find-vars consts))
       (let [group-joins (:group-joins plan)
             groups (filterv #(#{:entity-group :pattern-scan} (:op %)) ops)
@@ -6696,15 +6710,7 @@
                       ;; in :attribute-refs? mode by logical.cljc).
                           ctx' (binding [rel/*implicit-source* op-db]
                                  (reduce (fn [c opt-merge]
-                                           (let [[e-var attr bind-var] (:clause opt-merge)
-                                                 default-val (:default-value opt-merge)
-                                                 ;; seq defaults were quote-unwrapped at IR
-                                                 ;; construction (logical/LOptionalScan); re-wrap
-                                                 ;; so -call-fn round-trips and check-fn-args
-                                                 ;; accepts the synthetic clause.
-                                                 default-arg (if (seq? default-val) (list 'quote default-val) default-val)
-                                                 fn-clause [(list 'get-else '$ e-var attr default-arg) bind-var]]
-                                             (bind-by-fn-strict c fn-clause)))
+                                           (bind-by-fn-strict c (optional-lookup-clause opt-merge (:source op))))
                                          ctx' optional-merge-ops))
                       ;; Apply anti-merges: look up each anti clause and subtract its matches
                           ctx' (binding [rel/*implicit-source* op-db]
@@ -6752,13 +6758,7 @@
                 ;; for left-outer-with-default, naming the op's actual source —
                 ;; a named source ($data) resolves via :sources; the previous
                 ;; '$-hardcoded reconstruction did not.
-                  (let [[e-var attr bind-var] (:clause op)
-                        default-val (:default-value op)
-                        ;; re-wrap seq defaults (quote-unwrapped at IR
-                        ;; construction) so -call-fn round-trips.
-                        default-arg (if (seq? default-val) (list 'quote default-val) default-val)
-                        src (or (:source op) '$)
-                        fn-clause [(list 'get-else src e-var attr default-arg) bind-var]
+                  (let [fn-clause (optional-lookup-clause op (:source op))
                         ctx' (binding [rel/*implicit-source* op-db]
                                (bind-by-fn-strict ctx fn-clause))
                         ;; lookup via bind-by-fn doesn't honor :pushdown-preds;

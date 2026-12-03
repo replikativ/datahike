@@ -3399,7 +3399,7 @@
 
 (defn- fast-lookup-type
   "Returns :ea for ground [e a ?v], :av for ground [?e a v] patterns that
-   can use di/-lookup for a single point lookup instead of the full batch
+   can use di/-lookup-prefix for a single point lookup instead of the full batch
    search pipeline. Only matches base DB type and cardinality-one attributes."
   [source pattern1]
   (when (and (instance? #?(:clj DB :cljs datahike.db/DB) source)
@@ -3429,7 +3429,7 @@
 
 (defn- fast-ground-lookup
   "Fast path for ground point-lookup patterns.
-   Uses di/-lookup with a partial comparator instead of the full batch
+   Uses an exact two-component index prefix instead of the full batch
    search transduction pipeline. ~3x faster for point lookups.
    pattern0 is the pre-resolution pattern (may contain lookup refs),
    pattern1 is the resolved pattern (entity ids, attr refs)."
@@ -3438,13 +3438,13 @@
         [e0 a0 v0] pattern0
         found (case lookup-type
                 :ea (let [[e a] pattern1]
-                      (di/-lookup (:eavt source)
-                                  (datom/datom (long e) a nil 0)
-                                  (datom/index-type->cmp-replace :eavt)))
+                      (di/-lookup-prefix (:eavt source)
+                                         (datom/datom (long e) a nil 0)
+                                         :eavt))
                 :av (let [[_ a v] pattern1]
-                      (di/-lookup (:avet source)
-                                  (datom/datom 0 a v 0)
-                                  datom/cmp-datoms-av-only)))
+                      (di/-lookup-prefix (:avet source)
+                                         (datom/datom 0 a v 0)
+                                         :avet)))
         _ (when (and found resource/*max-intermediate-slots*)
             (resource/check-size! :ground-lookup-output (resource/tuple-slots 5)))
         tuples (if found
@@ -5465,7 +5465,8 @@
                direct? (and find-rel? (not (:with query)) (not has-aggs?) (not has-pull?)
                             no-in-rels?
                             (let [cdf (requiring-resolve 'datahike.query.execute/can-direct-fuse?)]
-                              (boolean (cdf plan find-vars (:consts context-in)))))
+                              (and ((requiring-resolve 'datahike.query.execute/direct-index?) plan-db)
+                                   (boolean (cdf plan find-vars (:consts context-in))))))
                aggregate-fast? (and has-aggs? (not has-pull?) no-in-rels?)
                path (cond
                       split?    "cartesian-split — disjoint components run as sub-queries and merge"

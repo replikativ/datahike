@@ -261,9 +261,10 @@
           "an all-optional group over a named source keeps every default")
       (is (= #{["s1" :absent] ["s2" :absent] ["s3" :absent]} (base fusable db)))
       (is (= (base fusable db) (planner fusable db)))
-      (is (re-find #"path: direct" (q/explain fusable db))
-          "a get-else that CAN fuse as an optional merge must still take the
-           fused path — the guard is about standalone optional scans only"))))
+      (is (.contains (q/explain fusable db)
+                     (if (= :datahike.index/persistent-set (:index (:config db)))
+                       "path: direct" "path: relation"))
+          "a fusable optional merge uses the direct executor on persistent-set"))))
 
 (deftest card-many-merge-with-get-else-parity
   (testing "a card-many attribute in the same group as get-else keeps ALL its
@@ -539,3 +540,16 @@
     (is (= #{["root"] ["b"] ["c"] ["d"]}
            (planner query db rules "Anchor" #{"link"})))
     (d/release conn)))
+
+(deftest an-entity-join-uses-the-executor-supported-by-its-index
+  (let [conn (fresh-conn)
+        _ (d/transact conn [{:db/ident :name :db/valueType :db.type/string
+                             :db/cardinality :db.cardinality/one}
+                            {:db/ident :keyword :db/valueType :db.type/keyword
+                             :db/cardinality :db.cardinality/one}])
+        _ (d/transact conn [{:name "red" :keyword :color/red}])
+        db (d/db conn)
+        query '[:find ?n ?k :where [?e :name ?n] [?e :keyword ?k]]
+        path (if (= :datahike.index/persistent-set (:index (:config db))) "direct" "relation")]
+    (is (= #{["red" :color/red]} (base query db) (planner query db)))
+    (is (.contains (d/explain query db) (str "path: " path)))))
