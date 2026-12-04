@@ -3,8 +3,20 @@
    #?(:clj [datahike.index.hitchhiker-tree])
    [clojure.core.async :refer [<!]]
    [datahike.api :as d]
+   [datahike.db :as db]
+   [datahike.db.utils :as dbu]
    [datahike.tools :as tools])
   #?(:clj (:import [java.util UUID Date])))
+
+(defn with-legacy-ident-alias
+  "Recreate the derived schema of a snapshot renamed before #972. Its
+   :db/ident datom and reverse ident map already carry the current name."
+  [database alias current]
+  (let [schema (assoc (:schema database) alias (assoc (get (:schema database) current) :db/ident alias))]
+    (-> database
+        (assoc :schema schema :rschema (dbu/rschema schema))
+        (assoc-in [:ident-ref-map alias] (get-in database [:ident-ref-map current]))
+        db/new-snapshot)))
 
 (defn get-all-datoms
   "Based on Wanderung function `wanderung.datahike/extract-datahike-data`."

@@ -25,7 +25,8 @@
    registered."
   (:require
    [clojure.test :as t :refer [is deftest testing]]
-   [datahike.api :as d]))
+   [datahike.api :as d]
+   [datahike.test.utils :as utils]))
 
 (defn- cfg [attribute-refs?]
   {:store {:backend :memory :id #?(:clj (java.util.UUID/randomUUID) :cljs (random-uuid))}
@@ -47,6 +48,7 @@
 
 (defn- rename-tx [aid order]
   (case order
+    :map     [{:db/id aid :db/ident :test/renamed}]
     :add     [[:db/add aid :db/ident :test/renamed]]
     :ret-add [[:db/retract aid :db/ident :test/name]
               [:db/add aid :db/ident :test/renamed]]
@@ -122,7 +124,7 @@
 
 (deftest rename-carries-the-data-under-attribute-refs
   (testing "datoms name the attribute by ENTITY id, so the rename is meaningful"
-    (doseq [order [:add :ret-add :add-ret]]
+    (doseq [order [:map :add :ret-add :add-ret]]
       (with-conn true
         (fn [conn]
           (let [aid (declare-attr! conn)]
@@ -132,6 +134,9 @@
             (is (= #{["hello"]}
                    (d/q '[:find ?v :where [1000 :test/renamed ?v]] @conn))
                 (str "order " order " — existing data must answer to the new name"))
+            (is (not (contains? (:schema @conn) :test/name)))
+            (is (not (contains? (:ident-ref-map @conn) :test/name)))
+            (is (= :test/renamed (get-in @conn [:ref-ident-map aid])))
             ;; the attribute entity is unchanged; only its name moved
             (is (= aid (:db/id (d/entity @conn :test/renamed))))))))))
 
@@ -214,17 +219,19 @@
           (is (= aid (:entity-id err))))))))
 
 (deftest a-composite-cannot-name-an-old-name
-  (testing "a rename by assertion leaves the old name behind; a composite
-            naming it would never be derived"
+  (testing "a composite naming an alias left in an older database would never be derived"
     (with-conn true
       (fn [conn]
         (let [aid (declare-attr! conn)]
           (d/transact conn [[:db/add aid :db/ident :test/renamed]])
-          (let [err (rename-error-tx conn [{:db/ident :test/n :db/valueType :db.type/long
-                                            :db/cardinality :db.cardinality/one}
-                                           {:db/ident :test/pair :db/valueType :db.type/tuple
-                                            :db/cardinality :db.cardinality/one
-                                            :db/tupleAttrs [:test/name :test/n]}])]
+          (let [legacy (utils/with-legacy-ident-alias @conn :test/name :test/renamed)
+                err (try (d/db-with legacy [{:db/ident :test/n :db/valueType :db.type/long
+                                             :db/cardinality :db.cardinality/one}
+                                            {:db/ident :test/pair :db/valueType :db.type/tuple
+                                             :db/cardinality :db.cardinality/one
+                                             :db/tupleAttrs [:test/name :test/n]}])
+                         nil
+                         (catch #?(:clj Exception :cljs :default) e (root-ex-data e)))]
             (is (= :transact/schema (:error err)))
             (is (= :test/renamed (:current err)))))))))
 

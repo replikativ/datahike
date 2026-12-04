@@ -73,7 +73,7 @@
 (defn- attr-eid [db ident] (:db/id (d/entity db ident)))
 
 (defn- rename!
-  "Retract-then-add: the spelling that retires the old ident."
+  "Rename an attribute with an explicit retraction and assertion."
   [conn from to]
   (let [aid (attr-eid @conn from)]
     (d/transact conn [[:db/retract aid :db/ident from] [:db/add aid :db/ident to]])))
