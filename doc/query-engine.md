@@ -225,6 +225,16 @@ nested conjunction containing such a binding, the planner uses the relational
 path. External-engine operators can consume the current relation even when all
 explicit arguments are literals. Their declared output columns identify entity ids. `explain` can list these binding expressions without evaluating them.
 
+A cached query form can supply an argument directly to a function. Cache
+hits must therefore preserve observable properties of embedded values,
+including the sign of floating zero and the comparator of a sorted
+collection. For example, two singleton sorted sets containing `1` can
+produce opposite iteration orders after `(conj s 2)`. On the JVM,
+`(int? x)` also distinguishes `1` from `1N`. A scalar `:in` binding can
+supply either integer to the same physical plan when the function consumes
+the argument as data. An embedded value captured by a physical operator
+currently participates in that plan's cache key.
+
 A source-qualified rule call such as `($archive named ?name)` expands in
 the invoking database. Its compiled subplan inherits that source through
 unqualified calls in the rule body. A database passed explicitly to a function still names its own
