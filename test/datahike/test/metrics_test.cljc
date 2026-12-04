@@ -176,12 +176,14 @@
              ;; Force another execution of the same form without throwing away
              ;; its plan, so both plan-cache dispositions are observable.
              (query/clear-query-cache!)
-             (is (= #{["Ada"]} (d/q qform @conn))))
+             (is (= #{["Ada"]} (d/q qform @conn)))
+             (is (thrown? Exception (d/q '[:find ?unbound :where [_ :name ?n]] @conn))))
 
            (let [snapshot (metrics/snapshot)
                  query-series (get-in snapshot [:datahike_query_seconds :series])
                  planning-series (get-in snapshot [:datahike_query_planning_seconds :series])
                  engine-series (get-in snapshot [:datahike_query_engine_total :series])]
+             (is (= 1 (get-in snapshot [:datahike_query_errors_total :series {:result_cache "miss"}])))
              (is (= 2 (get-in query-series [{:outcome "success" :result_cache "miss"} :count])))
              (is (= 1 (get-in query-series [{:outcome "success" :result_cache "hit"} :count])))
              (is (= 1 (get-in planning-series [{:outcome "success" :plan_cache "miss"} :count])))

@@ -20,7 +20,7 @@
    [datalog.parser.impl.proto :as dpip]
    [datalog.parser.pull :as dpp]
    #?(:cljs [datalog.parser.type :refer [Aggregate BindColl BindIgnore BindScalar BindTuple Constant
-                                         FindColl FindRel FindScalar FindTuple PlainSymbol Pull
+                                         FindColl FindRel FindScalar FindTuple PlainSymbol Pull Pattern Predicate Function And Or Not
                                          RulesVar SrcVar Variable]])
    [datahike.constants :as const]
    [datahike.query.cancel :as qcancel]
@@ -56,7 +56,7 @@
                    [datahike.db DB AsOfDB SinceDB HistoricalDB]
                    [datahike.query.relation Relation]
                    [datalog.parser.type Aggregate BindColl BindIgnore BindScalar BindTuple Constant
-                    FindColl FindRel FindScalar FindTuple PlainSymbol Pull
+                    FindColl FindRel FindScalar FindTuple PlainSymbol Pull Pattern Predicate Function And Or Not
                     RulesVar SrcVar Variable]
                    [java.util Date Map HashSet HashSet]
                    [java.util.concurrent Executors ScheduledExecutorService ThreadFactory TimeUnit])))
@@ -1559,22 +1559,24 @@
   ([x y] (not (a= x y)))
   ([x y & more] (not (apply value= x y more))))
 
-(def built-ins {'=          value=, '== ==, 'not= value-not=, '!= value-not=, '< lesser?, '> greater?, '<= lesser-equal?, '>= greater-equal?, '+ +, '- -
-                '*          *, '/ /, 'quot quot, 'rem rem, 'mod mod, 'inc inc, 'dec dec, 'max -max, 'min -min
-                'zero?      zero?, 'pos? pos?, 'neg? neg?, 'even? even?, 'odd? odd?, 'compare datom/compare-value
-                'rand       rand, 'rand-int rand-int
-                'true?      true?, 'false? false?, 'nil? nil?, 'some? some?, 'not not, 'and and-fn, 'or or-fn, 'if if-fn
-                'complement complement, 'identical? identical?
-                'identity   identity, 'meta meta, 'name name, 'namespace namespace, 'type type
-                'vector     vector, 'list list, 'set set, 'hash-map hash-map, 'array-map array-map
-                'count      count, 'range range, 'not-empty not-empty, 'empty? empty, 'contains? contains?
-                'str        str, 'pr-str pr-str, 'print-str print-str, 'println-str println-str, 'prn-str prn-str, 'subs subs
-                're-find    re-find, 're-matches re-matches, 're-seq re-seq
-                '-differ?   -differ?, 'get-else -get-else, 'get-some -get-some, 'missing? -missing?, 'ground identity, 'before? lesser?, 'after? greater?
-                'tuple vector, 'untuple identity
-                'q q
-                'datahike.query/q q
-                #'datahike.query/q q})
+(def ^:private value-built-ins
+  ;; These operations depend on the keyed values and the query's database.
+  {'= value=, '== ==, 'not= value-not=, '!= value-not=, '< lesser?, '> greater?, '<= lesser-equal?, '>= greater-equal?
+   '+ +, '- -, '* *, '/ /, 'quot quot, 'rem rem, 'mod mod, 'inc inc, 'dec dec, 'max -max, 'min -min
+   'zero? zero?, 'pos? pos?, 'neg? neg?, 'even? even?, 'odd? odd?, 'compare datom/compare-value
+   'true? true?, 'false? false?, 'nil? nil?, 'some? some?, 'not not, 'and and-fn, 'or or-fn, 'if if-fn
+   'identity identity, 'meta meta, 'name name, 'namespace namespace, 'type type
+   'vector vector, 'list list, 'set set, 'hash-map hash-map, 'array-map array-map
+   'count count, 'range range, 'not-empty not-empty, 'empty? empty, 'contains? contains?, 'subs subs
+   '-differ? -differ?, 'get-else -get-else, 'get-some -get-some, 'missing? -missing?, 'ground identity
+   'before? lesser?, 'after? greater?, 'tuple vector, 'untuple identity})
+
+(def built-ins
+  (merge value-built-ins
+         {'rand rand, 'rand-int rand-int, 'complement complement, 'identical? identical?
+          'str str, 'pr-str pr-str, 'print-str print-str, 'println-str println-str, 'prn-str prn-str
+          're-find re-find, 're-matches re-matches, 're-seq re-seq
+          'q q, 'datahike.query/q q, #'datahike.query/q q}))
 
 (def clj-core-built-ins
   "The functions a query may name without the caller binding
@@ -1656,7 +1658,7 @@
                      (+ (- v t) sum)))]
         (recur (next vs) t c)))))
 
-(def built-in-aggregates
+(def ^:private value-aggregates
   (letfn [(sum [coll]
             ;; Compensated for FLOATS, exact for everything else.
             ;; `(reduce + 0 coll)` over doubles loses terms that are
@@ -1696,13 +1698,15 @@
      'min            -min
      'max            -max
      'sum            sum
-     'rand           (fn
-                       ([coll] (rand-nth coll))
-                       ([n coll] (vec (repeatedly n #(rand-nth coll)))))
-     'sample         (fn [n coll]
-                       (vec (take n (shuffle coll))))
      'count          count
      'count-distinct (fn [coll] (count (distinct coll)))}))
+
+(def built-in-aggregates
+  (assoc value-aggregates
+         'rand (fn
+                 ([coll] (rand-nth coll))
+                 ([n coll] (vec (repeatedly n #(rand-nth coll)))))
+         'sample (fn [n coll] (vec (take n (shuffle coll))))))
 
 (defn parse-rules [rules]
   (let [rules (if (string? rules) (edn/read-string rules) rules) ;; for datahike.js interop
@@ -4056,18 +4060,22 @@
                              (into (dbi/-attrs-by db :db/unique))))))))
 
 (defn- plain-input?
-  "Whether an input can be part of the cache key: a scalar, a function, or a
+  "Whether a value can be part of the result cache key: a scalar or a
    persistent vector, list, set or map of those, metadata included. Anything
    else (a database, a Datom, whose equality ignores the tx, a record, a host
-   or mutable object) makes the query uncached."
+   or mutable object, or a sorted collection with a callable comparator)
+   makes the query uncached."
   [x]
   (cond
-    (or (nil? x) (string? x) (number? x) (keyword? x) (symbol? x)
-        (boolean? x) (char? x) (uuid? x) (inst? x) (fn? x))
+    (symbol? x) (plain-input? (meta x))
+
+    (or (nil? x) (string? x) (keyword? x) (boolean? x) (char? x) (uuid? x)
+        #?(:cljs (number? x)
+           :clj (or (integer? x) (float? x) (ratio? x) (decimal? x))))
     true
 
     (and (or (vector? x) (seq? x) (set? x) (map? x))
-         (not (record? x)) (not (dbu/db? x)))
+         (not (record? x)) (not (sorted? x)) (not (dbu/db? x)))
     (and (every? plain-input? x) (plain-input? (meta x)))
 
     :else false))
@@ -4204,11 +4212,37 @@
                 (when (seq child-entries)
                   (swap! query-result-cache assoc child-key child-entries))))))))))
 
+(defn- result-cache-clause? [clause]
+  (cond
+    (instance? Pattern clause)
+    (let [raw (dpi/get-source clause)
+          pattern (if (source-prefixed-clause? raw) (vec (rest raw)) raw)]
+      (and (analyze/data-pattern? pattern) (not (analyze/branch-group? pattern))))
+    (or (instance? Predicate clause) (instance? Function clause))
+    (contains? value-built-ins (:symbol (:fn clause)))
+    (or (instance? And clause) (instance? Or clause) (instance? Not clause))
+    (every? result-cache-clause? (:clauses clause))
+    :else false))
+
+(defn- result-cache-query? [{:keys [qfind qwhere qhaving]} query]
+  (and (plain-input? query)
+       (empty? qhaving)
+       ;; Rule bodies are supplied at execution and can shadow logical forms.
+       (not (some #{'%} (:in query)))
+       (every? result-cache-clause? qwhere)
+       (every? (fn [el]
+                 (or (instance? Variable el) (instance? Pull el)
+                     (and (instance? Aggregate el)
+                          (contains? value-aggregates
+                                     (:symbol (:fn el))))))
+               (dpip/find-elements qfind))))
+
 (defn memoized-parse-query [q]
   (let [k (QueryFormKey. q)]
     (if-some [cached (get @query-cache k nil)]
       cached
-      (let [qp (parse q)]
+      (let [parsed (parse q)
+            qp (assoc parsed ::result-cache? (result-cache-query? parsed q))]
         (vswap! query-cache assoc k qp)
         qp))))
 
@@ -7308,6 +7342,10 @@
                          (dhm/query-engine! :secondary-index :aggregate)
                          (-post-process qfind result)))))))))))))
 
+(defn- query-failed! [started cache-status sampled? error]
+  (dhm/query! started cache-status :error sampled?)
+  (throw error))
+
 (defn- raw-q-unbounded [{:keys [query args stats? count-fns? offset limit order-by] :as query-map}]
   (let [sampled? (dhm/sample-query?)
         started (dhm/query-timer sampled?)
@@ -7317,8 +7355,7 @@
                        (dhm/query! started result-cache :success sampled?)
                        result)
                      (catch #?(:clj Exception :cljs :default) e
-                       (dhm/query! started result-cache :error sampled?)
-                       (throw e))))
+                       (query-failed! started result-cache sampled? e))))
         uncached (fn []
                    (binding [dhm/*record-query-metrics?* sampled?]
                      #?(:clj (or (when-not resource/*max-intermediate-slots*
@@ -7336,6 +7373,9 @@
             ;; One database input only: the key names that one by its mark,
             ;; and propagation follows writes to it alone.
             cacheable? (and (dbu/db? db) (instance? DB db) (ddb/snapshot-id db)
+                            (try (::result-cache? (memoized-parse-query query))
+                                 (catch #?(:clj Exception :cljs :default) e
+                                   (query-failed! started :miss sampled? e)))
                             (every? plain-input? (rest args)))]
         (if-not cacheable?
           (recorded :bypass uncached)
