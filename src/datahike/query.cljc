@@ -26,6 +26,7 @@
    [datahike.query.cancel :as qcancel]
    [datahike.query.resource :as resource]
    [datahike.query.relation :as rel]
+   [datahike.query.ir :as ir]
    [datahike.query.plan :as plan]
    [datahike.query.analyze :as analyze]
    [datahike.query.resolve :as qr]
@@ -2326,7 +2327,10 @@
           ;; (quote x) args unwrap to their constant — the only seq form
           ;; allowed by analyze/check-fn-args. All other non-symbol args
           ;; pass verbatim (vectors/maps/sets are data literals).
-          (da/aset static-args i (if (analyze/quote-form? arg) (second arg) arg)))))
+          (da/aset static-args i (cond
+                                   (ir/literal-operand? arg) (nth (:literal-values context) (:index arg))
+                                   (analyze/quote-form? arg) (second arg)
+                                   :else arg)))))
     (fn [tuple]
       ;; TODO raise if not all args are bound
       (dotimes [i len]
@@ -4615,7 +4619,8 @@
   "Check scoped execution requirements and record rules reached from this component."
   [context clauses f]
   (let [visited (volatile! #{})
-        arguments (volatile! {})]
+        arguments (volatile! {})
+        literal-call? (volatile! false)]
     (letfn [(visit [source body]
               (or (f source body) (some #(nested? source %) body)))
             (nested? [source clause]
@@ -4624,6 +4629,8 @@
                       [source call] (if qualified? [(first clause) (rest clause)] [source clause])
                       rule (first call)
                       key [source rule]]
+                  (when (and (not @literal-call?) (some (complement symbol?) (rest call)))
+                    (vreset! literal-call? true))
                   (cond
                     (and (not= '$ source) (nil? (logical/planning-db (get (:sources context) source))))
                     "rule source has no planner-eligible database"
@@ -4645,7 +4652,8 @@
                         nil))))))]
       (let [reason (some #(nested? '$ %) clauses)]
         (when (or reason (seq @visited))
-          {:reason reason :rule-scopes @visited :arguments (not-empty @arguments)})))))
+          {:reason reason :rule-scopes @visited :arguments (not-empty @arguments)
+           :literal-call? @literal-call?})))))
 
 ;; ---------------------------------------------------------------------------
 ;; A scalar :in var inside an or-join / not-join that does not declare it
@@ -5322,7 +5330,8 @@
             reason (or local-reason (:reason scope))
             context-in (cond-> context-in
                          (:rule-scopes scope) (assoc :plan-rule-scopes (:rule-scopes scope))
-                         (:arguments scope) (assoc :rule-arguments (:arguments scope)))]
+                         (:arguments scope) (assoc :rule-arguments (:arguments scope))
+                         (:literal-call? scope) (assoc :literal-rule-call? true))]
         (cond
           reason {:reason reason}
           ordered? {:context (assoc context-in :ordered-bindings? true)}
@@ -5540,9 +5549,60 @@
            (dhm/query-planning! started :miss :error)
            (throw e)))))))
 
+(defn- function-rule? [branches]
+  ;; All consumers in these branches are ordinary calls. A rule containing
+  ;; scans, another rule, or a namespaced function with a cost model can use
+  ;; the operand during planning.
+  (every? (fn [[_ & body]]
+            (every? (fn [clause]
+                      (let [{:keys [type fn-sym args]} (analyze/classify-clause clause)]
+                        (and (#{:predicate :function} type)
+                             (nil? (namespace fn-sym))
+                             (not (free-var? fn-sym))
+                             (not-any? source? args))))
+                    body))
+          branches))
+
+(defn- prepare-rule-operands [clauses rules scopes]
+  (let [values (volatile! [])
+        capture (fn [arg]
+                  ;; Rule expansion can rename variables inside a collection.
+                  ;; Leave those forms visible to the renamer.
+                  (if (or (symbol? arg) (and (coll? arg) (some free-var? (tree-seq coll? seq arg))))
+                    arg
+                    (let [operand (ir/->LiteralOperand (count @values))]
+                      (vswap! values conj arg)
+                      operand)))
+        prepare-call (fn [clause]
+                       (when (and (some (complement symbol?) (rest clause))
+                                  (when-let [branches (get rules (first clause))]
+                                    (function-rule? branches)))
+                         (let [n (count @values)
+                               args (mapv capture (rest clause))]
+                           (when (< n (count @values))
+                             (if (vector? clause)
+                               (into [(first clause)] args)
+                               (apply list (first clause) args))))))
+        ;; Most clauses have no operands. Copy a body only at the first
+        ;; replacement, so the plan key retains the original shared subtrees.
+        rewrite (fn [xs start f]
+                  (loop [i start todo (seq (drop start xs)) result xs]
+                    (if todo
+                      (recur (inc i) (next todo)
+                             (if-some [x (f (first todo))] (assoc (vec result) i x) result))
+                      result)))
+        clauses (rewrite clauses 0 prepare-call)
+        rules (reduce (fn [rs [_ rule]]
+                        (update rs rule rewrite 0
+                                (fn [branch]
+                                  (let [prepared (rewrite branch 1 prepare-call)]
+                                    (when-not (identical? prepared branch) prepared)))))
+                      rules (sort-by second scopes))]
+    [clauses rules @values]))
+
 (defn- plan-for-context
-  "Resolve literal slots against their actual source snapshots. Only planning
-   statistics and schema come from the origin of a temporal view."
+  "Return the reusable physical plan and its execution context. Resolve index
+   slots against the current source snapshots before consulting the plan cache."
   [plan-db db where context qin]
   (let [{:keys [sources rules plan-rule-scopes rule-arguments]} context
         by-source (when (seq plan-rule-scopes) (group-by first plan-rule-scopes))
@@ -5556,10 +5616,14 @@
                                          '$ {:db plan-db :rules primary-rules :arguments (get rule-arguments '$)})
                                   (dissoc by-source '$)))
         clauses (substitute-consts-with-lookup-refs db where (:consts context)
-                                                    (when (next sources) sources))]
-    (get-or-create-plan plan-db clauses (rel/context-bound-vars context) primary-rules
-                        (form-memo [::in-cards qin] #(in-card-seed qin))
-                        (boolean (:ordered-bindings? context)) source-plans)))
+                                                    (when (next sources) sources))
+        [clauses rules values] (if (and (:literal-rule-call? context) (nil? source-plans))
+                                 (prepare-rule-operands clauses primary-rules plan-rule-scopes)
+                                 [clauses primary-rules nil])
+        plan (get-or-create-plan plan-db clauses (rel/context-bound-vars context) rules
+                                 (form-memo [::in-cards qin] #(in-card-seed qin))
+                                 (boolean (:ordered-bindings? context)) source-plans)]
+    [plan (cond-> context (seq values) (assoc :literal-values values))]))
 
 (def ^:dynamic *profile?* false)
 
@@ -5801,7 +5865,7 @@
                ;; execute-plan's (logical/planning-db …).
                plan-db (logical/planning-db db)
                ordered-bindings? (:ordered-bindings? (:context routing))
-               plan (plan-for-context plan-db db (:where query) (:context routing) qin)
+               [plan execution-context] (plan-for-context plan-db db (:where query) (:context routing) qin)
                find-elements (dpip/find-elements qfind)
                has-aggs? (some #(instance? Aggregate %) find-elements)
                has-pull? (some #(instance? Pull %) find-elements)
@@ -5833,7 +5897,10 @@
                       :else     "relation — execute-plan over relations")]
            (if-let [unsupported (:unsupported-op plan)]
              (str (header "legacy (relational)" nil) "unsupported clause " (pr-str (:clause unsupported)) "\n")
-             (str (header "planned" path) (format-plan-ops (:ops plan) 0) "\n")))))
+             (str (header "planned" path)
+                  (when-let [values (:literal-values execution-context)]
+                    (str "rule literal inputs: " (pr-str values) "\n"))
+                  (format-plan-ops (:ops plan) 0) "\n")))))
      :cljs (throw (ex-info "explain is not supported in ClojureScript" {}))))
 
 ;; ---------------------------------------------------------------------------
@@ -7041,9 +7108,10 @@
           (dhm/query-engine! :planner :cartesian)
           split-result)
 
-        (if-let [plan (when-let [plan-db (when use-planner? (logical/planning-db primary-db))]
-                        (let [plan (plan-for-context plan-db primary-db (:where query) context-in qin)]
-                          (when-not (:unsupported-op plan) plan)))]
+        (if-let [[plan context-in]
+                 (when-let [plan-db (when use-planner? (logical/planning-db primary-db))]
+                   (let [[plan :as prepared] (plan-for-context plan-db primary-db (:where query) context-in qin)]
+                     (when-not (:unsupported-op plan) prepared)))]
           (let [db primary-db
                 ordered-bindings? (:ordered-bindings? context-in)]
 

@@ -232,8 +232,14 @@ collection. For example, two singleton sorted sets containing `1` can
 produce opposite iteration orders after `(conj s 2)`. On the JVM,
 `(int? x)` also distinguishes `1` from `1N`. A scalar `:in` binding can
 supply either integer to the same physical plan when the function consumes
-the argument as data. An embedded value captured by a physical operator
-currently participates in that plan's cache key.
+the argument as data. For an unqualified call such as `(kind ?n 1 ?v)`, the planner
+can also bind the embedded argument per execution. This applies to direct clauses in
+the query and in reached rule bodies on the default source when every branch
+of the called rule consists of ordinary, unqualified function or predicate
+clauses with no source arguments. The rule expansion still binds each
+argument at its original position. The cached plan identifies that position,
+and the execution context supplies the value. Other embedded operands,
+including constants used for index selection, participate in the plan key.
 
 A source-qualified rule call such as `($archive named ?name)` expands in
 the invoking database. Its compiled subplan inherits that source through
