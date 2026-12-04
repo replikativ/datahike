@@ -10,7 +10,8 @@
    [datahike.db :as db]
    [datahike.metrics :as metrics]
    [datahike.query :as dq]
-   [datahike.query.resolve :as qr]))
+   [datahike.query.resolve :as qr]
+   [datahike.writing :as writing]))
 
 (defn- test-db []
   ;; built in memory with db-with: synchronous on both platforms
@@ -627,3 +628,17 @@
        (testing "explain picks the same driver as a fresh plan after growth"
          (dq/explain query small)
          (is (re-find #"scan: \[\?e :refresh/common" (dq/explain query large)))))))
+
+(deftest bulk-publication-revalidates-a-plan-on-the-empty-target
+  (let [empty-target (db/new-snapshot (db/empty-db))
+        built (d/db-with empty-target (mapv (fn [id] [:db/add id :bulk/size id]) (range 100 125)))
+        query '[:find ?v :where [?e :bulk/size ?v]]
+        events (atom [])]
+    (binding [dq/*disable-planner* false dq/*query-result-cache?* false]
+      (with-redefs [metrics/query-planning! (fn [_ status _] (swap! events conj status))]
+        (is (empty? (d/q query empty-target)))
+        (let [fields (select-keys built [:eavt :avet :aevt :max-eid :max-tx :hash :op-count])
+              published (:db-after (writing/publish-built-db! empty-target fields))]
+          (is (not= (db/snapshot-id empty-target) (db/snapshot-id published)))
+          (is (= 25 (count (d/q query published))))
+          (is (= :miss (last @events))))))))

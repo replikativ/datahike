@@ -1528,6 +1528,12 @@
   (let [{:keys [writer]} old
         {:keys [db-after]
          {:keys [db/txInstant]} :tx-meta} tx-report
+        ;; Writers that install whole indexes (bulk import, recount) inherit
+        ;; the old record's metadata. Every published value needs its own mark.
+        mark (db/snapshot-id db-after)
+        db-after (if (or (nil? mark) (identical? (db/snapshot-id old) mark))
+                   (db/new-snapshot db-after)
+                   db-after)
         new-meta  (assoc (:meta db-after) :datahike/updated-at txInstant)
         db        (tracking/schema-transition old (assoc db-after :meta new-meta :writer writer))
         ;; Propagate query result cache from old DB to new DB
