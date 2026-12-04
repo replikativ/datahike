@@ -702,6 +702,15 @@ Each cache has a different condition for reuse.
 | Completed answer on one snapshot | For every pair of invocations sharing a key, evaluating the query must produce the same answer. A deterministic function that observes object identity can violate this condition even on immutable inputs. |
 | Completed answer carried across a transaction | The same-snapshot condition holds and the transaction leaves every dependency of the answer unchanged. An unknown set of database dependencies requires invalidation on any relevant write. |
 
+Normalization keeps a bounded memo for repeated use of a query object. Parsed
+aggregates and physical plans can retain a literal argument directly. A hit
+checks the identity of such an operand. Variable names and runtime operand
+slots can still match structurally. Direct calls through a function variable
+and calls in ordinary function rules also bind literal slots per execution.
+Data-pattern constants match datoms by
+value. When an independent component uses a cached clause partition, it reads
+the clauses at those positions from the current query.
+
 The differential check for result reuse compares a warm answer with fresh evaluation of the **current** invocation. Turning off only the result cache still exercises the normalization and plan caches. To test operand binding, use two independently allocated equal inputs, repeat with the same values embedded in independently constructed query forms, and run both invocation orders on each engine.
 
 ### Configuration
