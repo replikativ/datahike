@@ -491,6 +491,33 @@
             (when (map? arg) (is (= (seq arg) (-> rows ffirst first seq))))
             (is (= (meta arg) (-> rows ffirst first meta)))))))))
 
+#?(:clj
+   (deftest a-forwarded-scalar-input-retains-its-type-on-a-plan-hit
+     (let [db (test-db)
+           q '[:find ?v . :in $ % ?x :where [?e :age ?n] (outer ?n ?x ?v)]
+           rules '[[(outer ?n ?x ?v) (kind ?n ?x ?v)]
+                   [(kind ?n ?x ?v) [(int? ?x) ?v]]]]
+       (doseq [xs [[1 1N] [1N 1]]]
+         (let [events (atom [])]
+           (binding [dq/*query-result-cache?* false dq/*disable-planner* false]
+             (with-redefs [metrics/query-planning! (fn [_ status _] (swap! events conj status))]
+               (is (= (mapv int? xs) (mapv #(d/q q db rules %) xs)))
+               (is (= 2 (count @events)))
+               (is (= :hit (last @events))))))))))
+
+(deftest cached-literals-preserve-signed-zero-and-sorted-comparators
+  (let [db (test-db)
+        inline (fn [x] [:find '?v '. :where '[?e :age ?age] [(list 'vector '?age x) '?v]])
+        input '[:find ?v . :in $ ?x :where [?e :age ?age] [(vector ?age ?x) ?v]]]
+    (doseq [cache? [false true] base? [false true]]
+      (binding [dq/*query-result-cache?* cache? dq/*disable-planner* base?]
+        (doseq [run [(fn [x] (second (d/q (inline x) db)))
+                     (fn [x] (second (d/q input db x)))]]
+          (doseq [x [0.0 -0.0 0.0 #?@(:clj [(float -0.0) (float 0.0)])]]
+            (is (= (/ 1.0 (double x)) (/ 1.0 (double (run x))))))
+          (doseq [x [(sorted-set 1) (sorted-set-by > 1) (sorted-set 1)]]
+            (is (= (seq (conj x 2)) (seq (conj (run x) 2))))))))))
+
 (deftest planning-uses-the-database-of-each-pattern
   (let [source (fn [id label]
                  (-> (db/empty-db nil {:schema-flexibility :write :attribute-refs? true})

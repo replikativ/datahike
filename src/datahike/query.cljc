@@ -745,14 +745,20 @@
   "Two equal cache keys can expose different types, metadata, or decimal scales
    to query functions. Compare the original forms, including nested data."
   [a b]
-  (or (identical? a b)
+  (or #?(:clj (identical? a b) :cljs (js/Object.is a b))
       (cond
         #?(:clj (not= (class a) (class b)) :cljs (not= (type a) (type b))) false
         (let [ma (meta a) mb (meta b)]
           (and (not (identical? ma mb))
                (not (and (= ma mb) (same-cached-form? ma mb))))) false
-        #?@(:clj [(instance? java.math.BigDecimal a)
-                  (.equals ^Object a b)])
+        ;; Host equality preserves decimal scale and the sign of floating zero.
+        #?@(:clj [(number? a) (.equals ^Object a b)]
+            :cljs [(number? a) false]) ; Object.is already compared JS numbers.
+        ;; Equal entries in the same order can still have different insertion
+        ;; and lookup behavior when the collection carries a custom comparator.
+        (and (sorted? a)
+             (not (identical? #?(:clj (.comparator ^clojure.lang.Sorted a) :cljs (-comparator a))
+                              #?(:clj (.comparator ^clojure.lang.Sorted b) :cljs (-comparator b))))) false
         (not (coll? a)) (= a b)
         ;; A function can observe the iteration order of equal maps and sets.
         :else (loop [xs (seq a) ys (seq b)]
