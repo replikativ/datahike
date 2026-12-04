@@ -544,6 +544,21 @@ Recursive rules use a delta-clause strategy:
 
 SCC detection (Tarjan's algorithm) identifies mutually recursive rule groups. Magic-set optimization restricts base-case scans when the caller provides bound variables.
 
+### Recursive rules in the relational engine
+
+For a positive recursive group built from datom patterns and direct rule calls,
+the relational solver keeps a table for each requested rule and its bound
+arguments. A call starts the rule branches once and subscribes to their answers.
+For example, in `(reach ?x ?z) [?z :edge ?y]`, each new `?z` resumes the edge
+lookup. A branch can issue another call as soon as its required inputs are
+available. Evaluation finishes when the work list is empty, including on cyclic
+graphs with finitely many demands and answers. Each invocation owns its tables
+in the scope of the caller's data source.
+
+This path accepts distinct variable formals with range-restricted outputs.
+Rules containing functions, negation, compound clauses, or source changes
+within a branch continue through the existing relational rule expander.
+
 ## Query Plan Visualization
 
 Use `d/explain` to see the query plan for any query:

@@ -1042,14 +1042,50 @@
                               '[[(sum [?x ?y] ?v) [(+ ?x ?y) ?v]]] 10))))
         (testing "a recursive call consumes the value produced by its edge"
           (is (= #{[11] [12]} (d/q '[:find ?y :in $ % :where (reach 10 ?y)] db reach))))
-        ;; This body recurs before consuming an edge. Its top-down proof
-        ;; tree has unbounded depth, including with an ordinary rule head.
-        (when-not disable?
-          (testing "a left-recursive fixpoint threads the required input"
-            (is (= #{[11] [12]} (d/q '[:find ?y :in $ % :where (reach 10 ?y)] db
-                                     '[[(reach [?x] ?y) [?x :edge ?y]]
-                                       [(reach [?x] ?y) (reach ?x ?z) [?z :edge ?y]]])))))
+        (testing "a left-recursive fixpoint threads the required input"
+          (is (= #{[11] [12]} (d/q '[:find ?y :in $ % :where (reach 10 ?y)] db
+                                   '[[(reach [?x] ?y) [?x :edge ?y]]
+                                     [(reach [?x] ?y) (reach ?x ?z) [?z :edge ?y]]]))))
         (testing "a nested call's ground input is local to that invocation"
           (is (= #{[11 22]} (d/q '[:find ?a ?b :in $ % :where (outer 11 ?a ?b)] db
                                  '[[(outer [?x] ?a ?b) (inner 22 ?b) [(identity ?x) ?a]]
                                    [(inner [?x] ?v) [(identity ?x) ?v]]]))))))))
+
+(deftest positive-recursion-fixpoint
+  (let [db (d/db-with (db/empty-db {:edge {:db/valueType :db.type/ref
+                                           :db/cardinality :db.cardinality/many}})
+                      [[:db/add 10 :edge 11] [:db/add 11 :edge 12]
+                       [:db/add 12 :edge 10] [:db/add 12 :edge 13]
+                       [:db/add 20 :edge 21]])
+        query '[:find ?root ?y :in $ % [?root ...] :where (reach ?root ?y)]
+        expected #{[10 10] [10 11] [10 12] [10 13] [20 21]}]
+    (doseq [disable? [false true]
+            head '[(reach ?x ?y) (reach [?x] ?y)]
+            body '[[[?x :edge ?z] (reach ?z ?y)]
+                   [(reach ?x ?z) [?z :edge ?y]]
+                   [(reach ?x ?z) (reach ?z ?y)]]]
+      (binding [dq/*disable-planner* disable? dq/*query-result-cache?* false]
+        (is (= expected
+               (d/q query db [[head '[?x :edge ?y]] (into [head] body)] [10 20 13])))))
+    (binding [dq/*disable-planner* true]
+      (testing "mutual calls propagate answers through both predicates"
+        (is (= expected
+               (d/q query db '[[(reach ?x ?y) [?x :edge ?y]]
+                               [(reach ?x ?y) (step ?x ?y)]
+                               [(step ?x ?y) (reach ?x ?z) [?z :edge ?y]]] [10 20 13]))))
+      (testing "an ordinary rule can supply the base branch"
+        (is (= expected
+               (d/q query db '[[(link ?x ?y) [?x :edge ?y]]
+                               [(reach ?x ?y) (link ?x ?y)]
+                               [(reach ?x ?y) (reach ?x ?z) (link ?z ?y)]] [10 20 13]))))
+      (testing "calls on two sources keep their own answers"
+        (let [other (d/db-with (db/empty-db) [[:db/add 10 :edge 14]])
+              rules '[[(reach ?x ?y) [?x :edge ?y]]
+                      [(reach ?x ?y) (reach ?x ?z) [?z :edge ?y]]]]
+          (is (= #{[10 14] [11 14] [12 14] [13 14]}
+                 (d/q '[:find ?a ?b :in $ $other %
+                        :where (reach 10 ?a) ($other reach 10 ?b)]
+                      db other rules)))))
+      (testing "a component with no seed reaches the empty fixpoint"
+        (is (= #{} (d/q query db '[[(reach ?x ?y) (reach ?x ?z) [?z :edge ?y]]]
+                        [10 20])))))))

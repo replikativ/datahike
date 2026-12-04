@@ -6,6 +6,10 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- The relational query engine terminates on finite left-recursive reachability
+  queries, including cyclic graphs and rules with required inputs. Positive
+  recursive rules over datom patterns share answers between recursive calls.
+
 - Renaming an attribute in an `:attribute-refs?` database retires its old
   name for map and vector transactions. Its entity ID, values and indexes
   follow the new name. A new attribute can take the retired name in the same

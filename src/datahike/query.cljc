@@ -25,6 +25,7 @@
    [datahike.constants :as const]
    [datahike.query.cancel :as qcancel]
    [datahike.query.resource :as resource]
+   [datahike.query.rule-table :as rule-table]
    [datahike.query.relation :as rel]
    [datahike.query.ir :as ir]
    [datahike.query.estimate :as estimate]
@@ -2014,7 +2015,8 @@
          (instance? RulesVar (:variable binding)))
     ;; Merge user-supplied rules over the built-ins so consumers can
     ;; redefine `valid-at` etc. if they need to.
-    (update context :rules merge (parse-rules value))
+    (let [rules (merge (:rules context) (parse-rules value))]
+      (assoc context :rules rules ::tabled-rules (delay (rule-table/tabled-rules rules))))
     (and (instance? BindScalar binding)
          (instance? Variable (:variable binding)))
     ;; A scalar input stays a binding: a one-row relation, the clauses keep the
@@ -2522,8 +2524,12 @@
 
 (declare all-bound?)
 
+(defn- tabled-rule? [context clause]
+  (when-let [eligible (::tabled-rules context)]
+    (contains? @eligible (if (source? (first clause)) (second clause) (first clause)))))
+
 (defn- solve-rule-prefix [context clause clauses]
-  (let [run #(resolve-conjunction -resolve-clause % clauses)]
+  (let [run #(resolve-conjunction resolve-clause % clauses)]
     (if (:stats context)
       (let [result (dqs/update-ctx-with-stats
                     context clause
@@ -2535,7 +2541,7 @@
         [(dissoc result ::pending) (::pending result)])
       (run context))))
 
-(defn solve-rule [context clause]
+(defn- expand-rule-stack [context clause]
   (let [final-attrs (filter free-var? clause)
         final-attrs-map (zipmap final-attrs (range))
         stats? (:stats context)
@@ -2556,7 +2562,8 @@
       ;; solver, so this is where such a rule ends up.
       (check-cancel! (:cancel context))
       (if-some [frame (first stack)]
-        (let [[clauses [rule-clause & next-clauses]] (split-with #(not (rule? context %)) (:clauses frame))]
+        (let [[clauses [rule-clause & next-clauses]]
+              (split-with #(or (not (rule? context %)) (tabled-rule? context %)) (:clauses frame))]
           (if (nil? rule-clause)
 
             ;; no rules -> expand, collect, sum
@@ -2631,6 +2638,11 @@
         (cond-> (update context :rels collapse-rels rel)
           stats? (assoc :tmp-stats {:type :rule
                                     :branches tmp-stats}))))))
+
+(defn solve-rule [context clause]
+  (if (tabled-rule? context clause)
+    (rule-table/solve context clause -resolve-clause collect)
+    (expand-rule-stack context clause)))
 
 (defn resolve-pattern-lookup-entity-id [source e error-code]
   (cond
@@ -6887,7 +6899,7 @@
           (comp (if offset (drop offset) identity)
                 (if (and limit (pos? limit)) (take limit) identity)))
     stats?                                        (#(-> context-out
-                                                        (dissoc :rels :sources :settings :cancel)
+                                                        (dissoc :rels :sources :settings :cancel ::tabled-rules)
                                                         (update :rules
                                                                 (fn [rs]
                                                                   ;; Subtract built-ins; stats only show user-supplied rules.
