@@ -8,6 +8,7 @@
       :clj  [clojure.test :as t :refer [deftest is testing]])
    [datahike.api :as d]
    [datahike.db :as db]
+   [datahike.metrics :as metrics]
    [datahike.query :as dq]
    [datahike.query.resolve :as qr]))
 
@@ -203,6 +204,50 @@
              (answers [:find '?name :in '$ '$b :where (pattern '[$b [:uid "u0"] :name ?name])]
                       db db))))))
 
+(deftest inline-lookup-refs-in-named-rule-and-disjunction-scopes
+  (let [source (fn [offset label]
+                 (d/db-with (db/empty-db {:uid {:db/unique :db.unique/identity}})
+                            [{:db/id (+ offset 1) :uid "a" :name label}
+                             {:db/id (+ offset 2) :uid "b" :name "other"}]))
+        primary (source 10 "primary")
+        secondary (source 40 "secondary")
+        rules '[[(named ?n) [[:uid "a"] :name ?n]]]]
+    (doseq [[a b label] [[primary secondary "secondary"] [secondary primary "primary"]]]
+      (doseq [definition [rules '[[(named ?n) [?e :uid "a"] [?e :name ?n]]]]]
+        (is (= (same #{[label]})
+               (answers '[:find ?n :in $ $b % :where ($b named ?n)] a b definition))))
+      (is (= (same #{[label] ["other"]})
+             (answers '[:find ?n :in $ $b :where
+                        ($b or-join [?n] [[:uid "a"] :name ?n] [[:uid "b"] :name ?n])] a b)))
+      (is (= (same #{[label] ["other"]})
+             (answers '[:find ?n :in $ $b % :where
+                        (or-join [?n] ($b named ?n) [$b [:uid "b"] :name ?n])] a b rules))))))
+
+(deftest named-rule-in-either-spelling-of-a-source-qualified-disjunction
+  (let [source (fn [label] (d/db-with (db/empty-db) [{:name label}]))
+        rules '[[(named ?label) [?e :name ?label]]]]
+    (doseq [as-clause [vec #(apply list %)]]
+      (let [branch (as-clause '[$archive or-join [?label] (named ?label) [?e :other ?label]])
+            query (conj '[:find ?label :in $ $archive % :where] branch)]
+        (is (= (same #{["archive"]}) (answers query (source "live") (source "archive") rules)))))))
+
+(deftest implicit-conjunction-can-start-with-a-two-position-pattern
+  (let [db (d/db-with (db/empty-db) [{:db/ident :joe :name "Joe"}])
+        query '[:find ?v :where
+                (or-join [?v] [[:joe :db/ident] [(ground "C") ?v]] [?e :name ?v])]]
+    (is (= (same #{["C"] ["Joe"]}) (answers query db)))))
+
+(deftest disjunction-pattern-with-entity-and-attribute-lookup-refs
+  (doseq [refs? [false true]]
+    (let [db (-> (db/empty-db nil {:schema-flexibility :write :attribute-refs? refs?})
+                 (d/db-with [{:db/ident :uid :db/valueType :db.type/string
+                              :db/cardinality :db.cardinality/one :db/unique :db.unique/identity}
+                             {:db/ident :name :db/valueType :db.type/string :db/cardinality :db.cardinality/one}])
+                 (d/db-with [{:uid "a" :name "Alice"}]))
+          query '[:find ?p :in $ ?p :where
+                  (or-join [?p] [[:uid "a"] [:db/ident :name]] [?e :uid ?p])]]
+      (is (= (same #{["carried"]}) (answers query db "carried"))))))
+
 (deftest ident-and-eid-inputs-retain-separate-rows
   (let [db (test-db)
         query '[:find ?k ?e :in $ [?k ...] :where [?e :friend ?k]]]
@@ -235,6 +280,196 @@
                                 [[binder consumer source] #{}]]]
         (is (= (same result) (answers (into '[:find ?k ?ident :where] clauses) db)))))))
 
+(deftest literal-lookup-refs-in-disjunctions
+  (let [mk-db (fn [a b label]
+                (d/db-with (db/empty-db {:uid {:db/unique :db.unique/identity}})
+                           [{:db/id a :uid "red" :name label}
+                            {:db/id b :uid "blue" :name "blue"}]))
+        source (mk-db 100 101 "red")
+        other (mk-db 101 100 "other red")]
+    (binding [dq/*query-result-cache?* false]
+      ;; Distinct variables give each order its own cold query form.
+      (doseq [[v constructors] [['?list-first [list vector]]
+                                ['?vector-first [vector list]]]
+              pair constructors]
+        (let [red (pair :uid "red")
+              branch (list 'or-join [v] [red :name v] [(pair :uid "blue") :name v])
+              query [:find v :where branch]
+              engines (atom [])]
+          (with-redefs [metrics/query-engine! (fn [engine _] (swap! engines conj engine))]
+            (binding [dq/*disable-planner* false]
+              (is (= #{["red"] ["blue"]} (d/q query source)))
+              (is (= [:planner] @engines))))
+          (let [rule-query [:find v :in '$ '% :where (list 'red-name v)]
+                rules [[(list 'red-name v) [red :name v]]
+                       ;; A rule that is never invoked must not resolve its literals.
+                       [(list 'unused v) [[:uid "absent"] :name v]]]]
+            (doseq [[db label] [[source "red"] [other "other red"] [source "red"]]]
+              (reset! engines [])
+              (with-redefs [metrics/query-engine! (fn [engine _] (swap! engines conj engine))]
+                (binding [dq/*disable-planner* false]
+                  (is (= #{[label]} (d/q rule-query db rules)))
+                  (is (= [:planner] @engines))))))
+          (doseq [relational? [false true]]
+            (binding [dq/*disable-planner* relational?]
+              (is (= #{["red"] ["blue"]} (d/q query source)))
+              (is (= #{["other red"] ["blue"]}
+                     (d/q [:find v :in '$ '$other :where (list* '$other branch)] source other)))
+              (let [rows (d/q '[:find ?raw ?name :in $ ?x
+                                :where [(identity ?x) ?raw] [?x :name ?name]]
+                              source red)]
+                (is (= #{[red "red"]} rows))
+                (is (= (list? red) (list? (ffirst rows))))))))))))
+
+(deftest compiled-rules-inherit-the-invoking-source
+  (let [source (fn [id label]
+                 (d/db-with (db/empty-db {:uid {:db/unique :db.unique/identity}
+                                          :next {:db/valueType :db.type/ref}})
+                            [{:db/id id :uid "a" :name label :next (+ id 1)}
+                             {:db/id (+ id 1) :name "only in the invoking source" :next (+ id 2)}]))
+        live (source 10 "live")
+        archive (source 20 "archive")
+        rules '[[(named ?n) [(:uid "a") :name ?n]]
+                [(wrapper ?n) (named ?n)]
+                [(explicit-db ?n) [[:uid "a"] :next ?e]
+                 [(get-else $ ?e :name "absent") ?n]]
+                [(path ?x ?y) [?x :next ?y]]
+                [(path ?x ?y) [?x :next ?z] (path ?z ?y)]]]
+    (doseq [[a b n m start] [[live archive "live" "archive" 20]
+                             [archive live "archive" "live" 10]
+                             [live archive "live" "archive" 20]]
+            [clause expected]
+            [['($other wrapper ?v) #{[m]}]
+             ['(or-join [?v] (wrapper ?v) ($other wrapper ?v)) #{[n] [m]}]
+             ['($other or-join [?v] (wrapper ?v) [?e :missing ?v]) #{[m]}]
+             ['($other explicit-db ?v) #{["absent"]}]
+             [(list '$other 'path start '?v) #{[(inc start)] [(+ start 2)]}]]]
+      (let [query [:find '?v :in '$ '$other '% :where clause]
+            engines (atom [])]
+        (binding [dq/*query-result-cache?* false dq/*disable-planner* true]
+          (is (= expected (d/q query a b rules)) (pr-str clause)))
+        (binding [dq/*query-result-cache?* false dq/*disable-planner* false]
+          (with-redefs [metrics/query-engine! (fn [engine _] (swap! engines conj engine))]
+            (is (= expected (d/q query a b rules)) (pr-str clause))
+            (is (= [:planner] @engines) (pr-str clause))))))))
+
+(deftest rule-arguments-keep-their-consuming-slot
+  (let [db (test-db)
+        rules '[[(by-entity ?e ?v) [?e :name ?v]]
+                [(as-data ?e ?v) [(identity ?e) ?v]]]]
+    (doseq [arg ['(:uid "u0") [:uid "u0"]]]
+      (is (= (same #{["alice"]})
+             (answers [:find '?v :in '$ '$b '% :where (list '$b 'by-entity arg '?v)] db db rules)))
+      (is (= (same #{[arg]})
+             (answers [:find '?v :in '$ '$b '% :where (list '$b 'as-data arg '?v)] db db rules))))))
+
+(deftest named-rule-plan-cache-observes-source-schema
+  (let [with-index (d/db-with (db/empty-db {:label {:db/index true}})
+                              [{:db/id 10 :label "hit"}])
+        without-index (d/db-with (db/empty-db) [{:db/id 20 :label "hit"}])
+        rules '[[(matches ?e) [?e :label "hit"]]]
+        query '[:find ?e :in $ $other % :where ($other matches ?e)]]
+    (doseq [[source eid] [[with-index 10] [without-index 20] [with-index 10]]]
+      (is (= (same #{[eid]}) (answers query with-index source rules))))))
+
+(deftest explicit-nested-rule-source-is-lexical
+  (let [source (fn [id label]
+                 (d/db-with (db/empty-db {:uid {:db/unique :db.unique/identity}})
+                            [{:db/id id :uid "a" :label label}]))
+        live (source 10 "live")
+        archive (source 20 "archive")
+        rules '[[(named ?label) [[:uid "a"] :label ?label]]
+                [(inner ?label) (named ?label)]
+                [(both ?outside ?inside) ($ inner ?inside) (named ?outside)]]]
+    (is (= (same #{["archive" "live"]})
+           (answers '[:find ?a ?b :in $ $archive % :where ($archive both ?a ?b)]
+                    live archive rules)))
+    (is (= (same #{["live" "archive"]})
+           (answers '[:find ?a ?b :in $ $archive % :where ($archive both ?a ?b)]
+                    archive live rules)))))
+
+(deftest recursion-under-disjunction-is-decided-before-execution
+  (let [db (d/db-with (db/empty-db {:next {:db/valueType :db.type/ref}})
+                      [{:db/id 10 :next 11} {:db/id 11 :end true}])
+        query '[:find ?x :in $ $b % :where ($b reachable ?x)]
+        rules '[[(reachable ?x)
+                 (or-join [?x] [?x :end true] (and [?x :next ?y] (reachable ?y)))]]]
+    (is (= (same #{[10] [11]}) (answers query db db rules)))))
+
+(deftest literal-rule-arguments-are-data-until-consumed
+  (let [source (fn [id label] (d/db-with (db/empty-db {:uid {:db/unique :db.unique/identity}})
+                                         [{:db/id id :uid "x" :name label}]))
+        a (source 10 "live")
+        b (source 20 "archive")
+        rules '[[(as-data ?x ?v) [(identity ?x) ?v]]
+                [(by-id ?x ?v) [?x :name ?v]]]]
+    (doseq [[source expected] [[a "live"] [b "archive"] [a "live"]]
+            [call value] (concat (map (fn [x] [(list '$b 'as-data x '?v) x])
+                                      [[1 2 3] [1] [] {:a 1} #{1 2}])
+                                 [[(list '$b 'by-id '(:uid "x") '?v) expected]])]
+      (let [query [:find '?v :in '$ '$b '% :where call]
+            routes (atom [])]
+        (is (= (same #{[value]}) (answers query a source rules)))
+        (binding [dq/*disable-planner* false dq/*query-result-cache?* false]
+          (with-redefs [metrics/query-engine! (fn [engine _] (swap! routes conj engine))]
+            (d/q query a source rules)))
+        (is (= [:planner] @routes))))))
+
+(deftest rule-literal-resolution-follows-the-consuming-source
+  (let [source (fn [id label] (d/db-with (db/empty-db {:uid {:db/unique :db.unique/identity}})
+                                         [{:db/id id :uid "x" :name label}]))
+        live (source 10 "live")
+        archive (source 20 "archive")
+        rules '[[(wrapper ?e ?v) ($ inner ?e ?v)]
+                [(inner ?e ?v) [?e :name ?v]]]]
+    (is (= (same #{["live"]})
+           (answers '[:find ?v :in $ $archive % :where ($archive wrapper [:uid "x"] ?v)]
+                    live archive rules)))))
+
+(deftest rule-literals-name-attributes-in-both-storage-modes
+  (doseq [refs? [false true]]
+    (let [db (-> (db/empty-db nil {:schema-flexibility :write :attribute-refs? refs?})
+                 (d/db-with [{:db/ident :a :db/valueType :db.type/string
+                              :db/cardinality :db.cardinality/one}])
+                 (d/db-with [{:db/id 10000 :a "value"}]))
+          rules '[[(read-attr ?a ?v) [10000 ?a ?v]]]]
+      (is (= (same #{["value"]})
+             (answers '[:find ?v :in $ % :where (read-attr [:db/ident :a] ?v)] db rules))))))
+
+(deftest variable-renaming-preserves-literal-subtrees
+  (let [db (test-db)
+        query '[:find ?v :in $ % :where (wrapper ?v)]
+        kind '[(kind ?x ?v) [(identity ?x) ?v]]]
+    (doseq [base? [false true]
+            arg [(with-meta (list :x) {:type :tagged}) (seq [:x :y])]]
+      (let [rules [[(list 'wrapper '?v) (list 'kind [arg] '?v)] kind]]
+        (binding [dq/*query-result-cache?* false dq/*disable-planner* base?]
+          (let [actual (-> (d/q query db rules) ffirst first)]
+            (is (= arg actual))
+            (is (= (#?(:clj class :cljs type) arg) (#?(:clj class :cljs type) actual)))
+            (is (= (meta arg) (meta actual)))))))))
+
+(deftest rule-literal-representations-survive-warm-caches
+  (let [db (test-db)
+        kind '[(kind ?x ?v) [(identity ?x) ?v]]
+        query '[:find ?v :in $ % :where (wrapper ?v)]
+        representation (fn [v] (if (seq? v) (list? v) (#?(:clj class :cljs type) v)))]
+    (doseq [cache? [false true] base? [false true]
+            arg [[:key 1] (list :key 1) [:key 1]
+                 #?@(:clj [(with-meta [:x] {:type :tagged}) (with-meta (list :x) {:type :tagged})])
+                 (with-meta [:x] {:tag :a}) (with-meta [:x] {:tag :b})
+                 (array-map :a 1 :b 2) (array-map :b 2 :a 1)
+                 #?@(:clj [1 1N (seq [:key 1.50M]) (list :key 1.50M) (seq [:key 1.50M])])]]
+      (let [call (list 'kind [arg] '?v)
+            rules [[(list 'wrapper '?v) call] kind]]
+        (binding [dq/*query-result-cache?* cache? dq/*disable-planner* base?]
+          (doseq [rows [(d/q query db rules)
+                        (d/q [:find '?v :in '$ '% :where call] db [kind])]]
+            (is (= #{[[arg]]} rows))
+            (is (= (representation arg) (-> rows ffirst first representation)))
+            (when (map? arg) (is (= (seq arg) (-> rows ffirst first seq))))
+            (is (= (meta arg) (-> rows ffirst first meta)))))))))
+
 (deftest literal-representations-survive-warm-query-caches
   (let [db (test-db)
         query '[:find ?v :in $ % :where (wrapper ?v)]
@@ -255,3 +490,46 @@
             (is (= (representation arg) (-> rows ffirst first representation)))
             (when (map? arg) (is (= (seq arg) (-> rows ffirst first seq))))
             (is (= (meta arg) (-> rows ffirst first meta)))))))))
+
+(deftest planning-uses-the-database-of-each-pattern
+  (let [source (fn [id label]
+                 (-> (db/empty-db nil {:schema-flexibility :write :attribute-refs? true})
+                     (d/db-with [{:db/id id :db/ident :label :db/valueType :db.type/string :db/cardinality :db.cardinality/one}
+                                 {:db/id (inc id) :db/ident :other :db/valueType :db.type/string :db/cardinality :db.cardinality/one}
+                                 {:db/id (+ id 2) :db/ident :uid :db/valueType :db.type/string :db/cardinality :db.cardinality/one :db/unique :db.unique/identity}
+                                 {:db/id (+ id 3) :db/ident :friend :db/valueType :db.type/ref :db/cardinality :db.cardinality/one}])
+                     (d/db-with [{:db/id 10000 :label label :other "wrong attribute" :uid "a" :friend 10001}
+                                 {:db/id 10001 :uid "b"}])))
+        live (source 100 "live")
+        archive (source 99 "archive")
+        third (source 98 "third")
+        rules '[[(read-attr ?a ?v) [$c 10000 ?a ?v]]
+                [(forward ?a ?v) (read-attr ?a ?v)]
+                [(plain ?v) [$c 10000 :label ?v]]
+                [(compound ?v) ($c or-join [?v] [10000 :label ?v])]
+                [(optional ?v) ($c or-join [?v] (and [?e :uid "a"] [(get-else $c ?e :label "absent") ?v]))]]]
+    ;; Repeat the same plans with different assignments of the same schemas.
+    (doseq [[b c label] [[archive third "third"] [third archive "archive"] [archive third "third"]]
+            clause ['($b forward :label ?v) '($b forward [:db/ident :label] ?v)
+                    '($b plain ?v) '($b compound ?v) '($b optional ?v)
+                    '($c or-join [?v] [10000 :label ?v])]]
+      (let [query [:find '?v :in '$ '$b '$c '% :where clause]
+            routes (atom [])]
+        (binding [dq/*disable-planner* true dq/*query-result-cache?* false]
+          (is (= #{[label]} (d/q query live b c rules))))
+        (binding [dq/*disable-planner* false dq/*query-result-cache?* false]
+          (with-redefs [metrics/query-engine! (fn [engine _] (swap! routes conj engine))]
+            (is (= #{[label]} (d/q query live b c rules)) (pr-str clause))
+            (is (some #{:planner} @routes) (pr-str clause))))))
+    (testing "one argument used in two databases retains its original value for each consumer"
+      (let [q '[:find ?left ?right :in $ $c % :where (both :label ?left ?right)]
+            rules '[[(both ?a ?left ?right) [10000 ?a ?left] [$c 10000 ?a ?right]]]]
+        (is (= (same #{["live" "third"]}) (answers q live third rules)))))
+    (testing "a collection source can contain attributes absent from the primary schema"
+      (is (= (same #{["from collection"]})
+             (answers '[:find ?v :in $ $rows :where [$rows 1 98765 ?v]]
+                      live [[1 98765 "from collection"]]))))
+    (testing "the resolved attribute determines whether the value slot is a reference"
+      (let [q '[:find ?v :in $ $c ?v :where
+                ($c or-join [?v] [[:uid "a"] [:db/ident :friend] [:uid "b"]])]]
+        (is (= (same #{["hit"]}) (answers q live third "hit")))))))

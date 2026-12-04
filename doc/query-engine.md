@@ -202,6 +202,38 @@ nested conjunction containing such a binding, the planner uses the relational
 path. External-engine operators can consume the current relation even when all
 explicit arguments are literals. Their declared output columns identify entity ids. `explain` can list these binding expressions without evaluating them.
 
+A source-qualified rule call such as `($archive named ?name)` expands in
+the invoking database. Its compiled subplan inherits that source through
+unqualified calls in the rule body. A database passed explicitly to a function still names its own
+source. Each qualified pattern, compound clause, and rule call selects its own
+planning database. The compiler uses that database for attribute references,
+index selection, and estimates, including when the scope contains no rule.
+A collection source has no database schema or index statistics. Physical
+operators keep source names so execution reads the supplied snapshots.
+The plan cache distinguishes source schemas, ident mappings and resolved rule bodies. An explicit qualifier on a nested rule applies to that call. The
+remaining clauses continue in the caller’s source. Recursive edges that the
+planner cannot lower to a fixpoint lookup use the relational evaluator.
+
+A literal rule argument retains its value in ordinary function calls. Planning traces each parameter through forwarded
+rule calls to the patterns that consume it. When those uses agree on both
+the source and the slot, the compiler resolves the literal in the consuming
+source and includes the result in the plan cache key. When two sources
+interpret the same literal, or a function also needs its original value,
+the relational engine can resolve it separately at each use.
+
+A source-qualified `or-join` can still be planned. Each pattern in its
+branches resolves literal lookup refs against the source for that pattern.
+The entity slot accepts both `[:uid "a"]` and `(:uid "a")`. Planning
+resolves that slot against the current source before consulting the plan cache.
+Reachable rule bodies use the same resolution, so their plan keys include
+the resolved constants. An input also used as ordinary data retains its
+original value for that use.
+
+A branch such as `[[:uid "a"]]` tests whether the entity named by that
+lookup ref exists. Two lookup refs in the entity and attribute positions
+also form one pattern. To group ambiguous clauses explicitly, write
+`(and [:joe :db/ident])`.
+
 An entity scan can establish a numeric binding. A later ordinary keyword
 comparison still compares that numeric value as data. Conversely, a keyword
 already supplied by a stored value or function can name an entity in a
@@ -392,6 +424,12 @@ starts, the executor owns the result or the error.** Selection can inspect the
 plan, input bindings, index capabilities and resource limits. For example, a
 fused join that requires a PSS forward cursor can decline a Hitchhiker-tree
 index before opening a scan. The planner can then run the join over relations.
+
+Lowering propagates the first unsupported operator through disjunctions,
+negations, rule bodies and ordered stages. Before executing a component,
+engine selection checks its whole plan. A declined component runs on the
+relational engine with the original input bindings. An empty branch is a
+completed result and participates in the disjunction normally.
 
 Reading rows or invoking a user predicate commits the executor to that path.
 A scan that finds zero rows has completed successfully. An index failure, an

@@ -6,7 +6,8 @@
             [datahike.oracle :as oracle]
             [datahike.query :as q]
             [datahike.query.execute :as execute]
-            [datahike.query.plan :as plan]))
+            [datahike.query.plan :as plan]
+            [datahike.query.resolve :as qr]))
 
 (def ^:private schema
   [{:db/ident :name :db/valueType :db.type/string :db/cardinality :db.cardinality/one}
@@ -519,3 +520,31 @@
                        nil [relation])]
       (is (= [[100 :color/red] [101 100]]
              (sort-by first (map (juxt first #(nth % 2)) (:tuples result))))))))
+
+(deftest unsupported-child-selects-relational-before-any-branch-runs
+  (let [db (fixture [{:db/id 100 :name "red"}])
+        lower-function plan/plan-function-op
+        resolver qr/*symbol-resolver*
+        engines (atom [])]
+    ;; Simulate a function that only the relational evaluator implements.
+    ;; Isolate the plan cache so this exercise also works on repeated runs.
+    (binding [qr/*symbol-resolver* (fn [s] (resolver s))
+              q/*query-result-cache?* false
+              *literal-calls* (atom 0)]
+      (with-redefs [plan/plan-function-op
+                    (fn [ci db provenance]
+                      (if (= 'str (:fn-sym ci))
+                        (plan/plan-passthrough-op ci)
+                        (lower-function ci db provenance)))
+                    metrics/query-engine! (fn [engine _] (swap! engines conj engine))]
+        (doseq [[id expected] [[100 #{[:color/red] ["red"]}] [101 #{}]]]
+          (reset! *literal-calls* 0)
+          (let [query '[:find ?out :in $ ?id :where
+                        (or-join [?id ?out]
+                                 (and [?id :name ?n]
+                                      [(datahike.test.query-ident-oracle-test/literal-ident ?n) ?out])
+                                 (and [?id :name ?n] [(str ?n) ?out]))]]
+            (is (= expected (d/q query db id)))
+            (is (= (if (= id 100) 1 0) @*literal-calls*))
+            (is (= :base (last @engines)))
+            (is (re-find #"unsupported clause" (d/explain query db id)))))))))

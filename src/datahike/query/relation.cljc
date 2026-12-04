@@ -79,7 +79,7 @@
   (and (sequential? v) (= 2 (count v))
        (let [a (first v)] (or (keyword? a) (number? a) (string? a)))))
 
-(defn- entity-slot-value [db db? lookup-refs? eid]
+(defn entity-slot-value [db db? lookup-refs? eid]
   (cond
     (number? eid) eid                               ;; quick path to avoid fn call
     ;; Only a value that can be a lookup ref is resolved: a tuple

@@ -108,9 +108,11 @@
     (d/transact src [[:db/retract 1001 :many :x] {:db/id 1001 :one 2}])
     (d/transact src [[:db/add 1001 :many :x]])
     (let [[report tgt] (roundtrip src {} {})
-          history (fn [db] (set (d/q '[:find ?a ?v ?added :where [_ ?a ?v _ ?added] [(#{:many :one} ?a)]]
+          history (fn [db] (set (d/q '[:find ?a ?v ?added :where [_ ?a ?v _ ?added] [(contains? #{:many :one} ?a)]]
                                      (d/history db))))]
-      (is (= (history @src) (history @tgt)))
+      (is (= #{[:many :x true] [:many :x false] [:many :y true]
+               [:one 1 true] [:one 1 false] [:one 2 true]}
+             (history @src) (history @tgt)))
       (is (true? (:verified? report)))
       (d/release src)
       (d/release tgt))))
