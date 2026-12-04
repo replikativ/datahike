@@ -19,7 +19,7 @@
 
 (defn sort-key
   "Export order: transaction; inside it the transaction's instant, then the
-   retractions of data, then the schema records, then the assertions of data;
+   retractions of data, ident retractions, remaining schema, then assertions of data;
    then entity, attribute, retraction before assertion, value. Arrays are
    normalized by content and type on both runtimes.
 
@@ -36,8 +36,9 @@
         added? (nth record 4)]
     [(nth record 3)
      (cond (= a :db/txInstant) 0
-           (schema-record? a) 2
-           added? 3
+           (and (= a :db/ident) (not added?)) 2
+           (schema-record? a) 3
+           added? 4
            :else 1)
      (nth record 0)
      (str a)

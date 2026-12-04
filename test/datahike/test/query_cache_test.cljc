@@ -4,6 +4,7 @@
       :clj  [clojure.test :as t :refer [is deftest testing]])
    [datahike.api :as d]
    [datahike.query :as dq]
+   [datahike.test.utils :as utils]
    #?(:clj [datahike.migrate :as m])
    #?(:clj [datahike.datom :as dd])
    #?(:clj [datahike.versioning :as v]))
@@ -170,8 +171,8 @@
 ;; What a cached result is keyed on. A result may only be served for a
 ;; database whose answer to the query is the same: the same store and branch,
 ;; the same datoms, and the same schema (which names resolve to which
-;; attribute). Under :attribute-refs? an attribute keeps its old ident as an
-;; alias after a rename, and the alias is not a datom.
+;; attribute). Older attribute-ref snapshots can carry a retired name as an
+;; alias in the schema. The alias has no datom.
 
 (defn- with-refs-conn [f]
   (let [cfg {:store {:backend :memory :id (random-uuid)}
@@ -199,11 +200,8 @@
       (let [aid (:db/id (d/entity @conn :p/old))
             db @conn
             q '[:find ?v :where [_ :p/old ?v]]
-            ;; Same datoms, max-tx and max-eid; in `kept` the old name stays
-            ;; an alias, in `dropped` it was retracted.
-            kept    (d/db-with db [[:db/add aid :db/ident :p/new] fixed-tx-instant])
-            dropped (d/db-with db [[:db/retract aid :db/ident :p/old]
-                                   [:db/add aid :db/ident :p/new] fixed-tx-instant])]
+            dropped (d/db-with db [[:db/add aid :db/ident :p/new] fixed-tx-instant])
+            kept (utils/with-legacy-ident-alias dropped :p/old :p/new)]
         (is (= #{["Ann"]} (d/q q kept)))
         (is (= (cold-q q dropped) (d/q q dropped)))))))
 
@@ -215,11 +213,12 @@
       (let [aid (:db/id (d/entity @conn :p/old))
             q '[:find ?v :where [_ :p/old ?v]]]
         (d/transact conn [[:db/add aid :db/ident :p/new]])
-        (d/transact conn [{:db/id 1000 :p/new "a"}])
-        (is (= #{["a"]} (d/q q @conn)))
-        (d/transact conn [[:db/add 1000 :p/new "b"]])
-        (is (= #{["b"]} (cold-q q @conn)))
-        (is (= #{["b"]} (d/q q @conn)))))))
+        (let [legacy (utils/with-legacy-ident-alias @conn :p/old :p/new)
+              first-write (d/db-with legacy [{:db/id 1000 :p/new "a"}])]
+          (is (= #{["a"]} (d/q q first-write)))
+          (let [second-write (d/db-with first-write [[:db/add 1000 :p/new "b"]])]
+            (is (= #{["b"]} (cold-q q second-write)))
+            (is (= #{["b"]} (d/q q second-write)))))))))
 
 #?(:clj
    (deftest a-restored-database-does-not-share-results-with-its-source
@@ -237,12 +236,13 @@
                            :db/cardinality :db.cardinality/one}])
          (d/transact src [{:a/x "Ann"}])
          (d/transact src [[:db/add (:db/id (d/entity @src :a/x)) :db/ident :a/b]])
-         (m/export-db @src dir)
-         (m/import-db dst dir)
-         (is (= #{["Ann"]} (d/q '[:find ?v :where [_ :a/b ?v]] @dst)))
-         (is (= #{["Ann"]} (d/q q @src)) "the old name is an alias on the source")
-         (is (= (cold-q q @dst) (d/q q @dst))
-             "the target has no alias; it must not get the source's row")
+         (let [legacy (utils/with-legacy-ident-alias @src :a/x :a/b)]
+           (m/export-db legacy dir)
+           (m/import-db dst dir)
+           (is (= #{["Ann"]} (d/q '[:find ?v :where [_ :a/b ?v]] @dst)))
+           (is (= #{["Ann"]} (d/q q legacy)) "the historical source has an alias")
+           (is (= (cold-q q @dst) (d/q q @dst))
+               "the target has no alias; it must not get the source's row"))
          (finally
            (d/release src) (d/release dst)
            (d/delete-database src-cfg) (d/delete-database dst-cfg))))))

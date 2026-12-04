@@ -4075,7 +4075,7 @@
 (defn- canonical-attr-deps
   "The attributes a query depends on, by current ident. Under
    `:attribute-refs?` a query may name an attribute by an alias (the old ident
-   kept after a rename) or by its entity id, while a write's modified
+   kept by older databases after a rename) or by its entity id, while a write's modified
    attributes are named by current ident (see `propagate-query-cache`
    callers); without this a write through the new name would not invalidate
    a query through the old one."

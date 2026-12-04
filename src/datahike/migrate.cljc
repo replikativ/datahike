@@ -1961,7 +1961,14 @@
    ;; Whether the exporter sorted the records (`:sort?`). `:unknown` for a dump
    ;; written before the manifest recorded it: its order is checked on the way
    ;; in. See `open-import-sorter`.
-   :sorted?        (if (contains? manifest :sorted?) (true? (:sorted? manifest)) :unknown)
+   :sorted?        (cond
+                     ;; Earlier sorted histories ordered schema by entity id.
+                     ;; A lower eid could claim a renamed ident before its
+                     ;; release. Reuse the bounded sorter for those old dumps.
+                     (and (:history? manifest) (seq (:ident-timeline manifest))
+                          (not= :release-idents-first (:schema-order manifest))) false
+                     (contains? manifest :sorted?) (true? (:sorted? manifest))
+                     :else :unknown)
    :expected-count (:count (:semantic-digest manifest))
    :max-tx         (:max-tx (:stats manifest))
    ;; Present only for a dump that renamed an attribute; see
@@ -3455,20 +3462,15 @@
       not storable), `t` the source's transaction id, `op` a boolean.
    2. ORDER is `(t, kind, e, a, op)` — the same order `export-db` writes and
       `datahike.migrate.sort/sort-key` documents. Inside a transaction, `kind`
-      is: its `:db/txInstant`, then data retractions, then schema records, then
-      data assertions, so each record meets the schema it was written under.
+      is: its `:db/txInstant`, then data retractions, ident retractions, remaining
+      schema records, and data assertions. This releases a name before another
+      entity claims it, regardless of entity id.
       Records are applied one at a time; a source in plain `(t, e, a, op)`
       order can fail a transaction that changes the schema and writes data, or
       hands a unique value to an entity with a lower id.
 
-      `op` LAST but REQUIRED, retraction before assertion. It used to be missing
-      from this list, which made it missing from every source written against
-      this list: two records that agree on `(t, e, a)` were left in whatever order
-      the source happened to produce. That is not a rare tie — it is exactly an
-      ident RENAME, whose retraction and assertion share `(t, e, :db/ident)`, and
-      taking them assertion-first hands `update-schema` a second `:db/ident` for an
-      entity that still holds its first. `sort-key` has carried `op` for this
-      reason all along; only the prose here had dropped it.
+      Within each group, order records with the same entity and attribute
+      by `op` so a retraction precedes its replacement.
    3. `t` MUST VARY. The batcher flushes on `(and (>= n batch-size) (not= t last-t))`,
       so a source that stamps every record with one `t` never reaches a flush and
       buffers the whole stream. `:max-pending` is the backstop, not the design.

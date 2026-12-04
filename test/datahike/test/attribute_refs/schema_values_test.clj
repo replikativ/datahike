@@ -113,9 +113,9 @@
       (let [aid (:db/id (d/entity @conn :p/name))
             q '[:find ?e ?v :where [?e :p/name ?v]]]
         (d/transact conn [{:db/id 1000 :p/name "Ann"}])
-        (d/transact conn [[:db/add aid :db/ident :p/renamed]])
-        ;; The old name still resolves to the entity until it is reused.
         (is (= #{[1000 "Ann"]} (d/q q @conn)))
+        (d/transact conn [[:db/add aid :db/ident :p/renamed]])
+        (is (= #{} (d/q q @conn)))
         (d/transact conn [{:db/ident :p/name :db/valueType :db.type/long
                            :db/cardinality :db.cardinality/one}])
         (is (not= aid (:db/id (d/entity @conn :p/name))))

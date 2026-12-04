@@ -796,7 +796,9 @@
     ;; keyword-attribute dump, where `ident-timeline` is empty by construction —
     ;; see its docstring on why applying one there would be wrong).
      (let [tl (dump-timeline db history?)]
-       (cond-> {} (seq tl) (assoc :ident-timeline tl))))))
+       (cond-> {}
+         (seq tl) (assoc :ident-timeline tl)
+         (and (seq tl) (:sort? opts)) (assoc :schema-order :release-idents-first))))))
 
 ;; ---------------------------------------------------------------------------
 ;; sizes and names

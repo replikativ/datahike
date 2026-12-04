@@ -7,9 +7,12 @@
    entity older than its attribute came before the schema change it depends
    on, and a unique value moving to an older entity was taken before it was
    released."
-  (:require [clojure.test :refer [deftest testing is]]
+  (:require [clojure.edn :as edn]
+            [clojure.java.io :as io]
+            [clojure.test :refer [deftest testing is]]
             [datahike.api :as d]
-            [datahike.migrate :as m])
+            [datahike.migrate :as m]
+            [datahike.migrate.sort :as msort])
   (:import [java.nio.file Files]
            [java.nio.file.attribute FileAttribute]))
 
@@ -169,3 +172,32 @@
   ;; import yet, whatever the order (the dump names the attribute by its final
   ;; ident, the timeline by the one it had when the value was written)
   (same-database rename-with-retraction true (filter (comp :history? first) dumps)))
+
+(deftest a-lower-entity-can-take-a-renamed-ident-in-the-same-transaction
+  (let [src (fresh true)]
+    (try
+      (d/transact src [(assoc (attr :test/name :db.type/string :one :db/index true) :db/id 600)])
+      (d/transact src [{:db/id 1000 :test/name "first"}])
+      (d/transact src [[:db/add 600 :db/ident :test/renamed]
+                       (assoc (attr :test/name :db.type/long :one :db/index true) :db/id 500)
+                       {:db/id 1001 :test/name 42}])
+      (let [check (fn [_ db report]
+                    (is (:verified? report))
+                    (is (= ["first"] (mapv :v (d/datoms db :avet :test/renamed))))
+                    (is (= [42] (mapv :v (d/datoms db :avet :test/name)))))]
+        (round-trip src true check)
+        (testing "sorted history from before ident retractions had their own phase"
+          (let [dir (dump-dir)
+                dst (fresh true)
+                manifest (io/file dir "manifest.edn")
+                old-order (fn [record]
+                            (let [k (msort/sort-key record)]
+                              (if (= 3 (nth k 1)) (assoc k 1 2) k)))]
+            (try
+              (with-redefs [msort/export-order {::msort/key-fn old-order}]
+                (m/export-db @src dir {:history? true :sort? true}))
+              (spit manifest (pr-str (dissoc (edn/read-string (slurp manifest)) :schema-order)))
+              (let [report (m/import-db dst dir {:sort-buffer 3})]
+                (check nil @dst report))
+              (finally (teardown dst))))))
+      (finally (teardown src)))))

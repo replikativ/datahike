@@ -6,6 +6,12 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- Renaming an attribute in an `:attribute-refs?` database retires its old
+  name for map and vector transactions. Its entity ID, values and indexes
+  follow the new name. A new attribute can take the retired name in the same
+  transaction. Existing snapshots retain the names they recorded.
+  [#972](https://github.com/replikativ/datahike/issues/972)
+
 - Attribute-reference databases now include their initial system datoms in
   `:hash`. Opening an older database recovers the missing contribution from
   its stored system schema. The next commit persists the corrected hash.
