@@ -45,6 +45,7 @@
             [datahike.test.query-resource-additional-test]
             [datahike.test.query-probe-value-test]
             [datahike.test.query-prepared-rebind-test]
+            [datahike.test.result-cache-eligibility-test]
             [datahike.test.query-keyword-positions-test]
             [datahike.test.query-scan-resource-test]
             [datahike.test.query-lookup-resource-test]
@@ -968,6 +969,7 @@
                'datahike.test.query-resource-additional-test
                'datahike.test.query-probe-value-test
                'datahike.test.query-prepared-rebind-test
+               'datahike.test.result-cache-eligibility-test
                'datahike.test.query-keyword-positions-test
                'datahike.test.query-scan-resource-test
                'datahike.test.query-lookup-resource-test

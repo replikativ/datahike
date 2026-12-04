@@ -679,7 +679,30 @@ Column indices are 0-based: `0` names the first `:find` element, including an ag
 
 ## Query Result Cache
 
-Query results are cached automatically across transactions. When a transaction modifies attributes `:name` and `:age`, only cached queries that reference those attributes are invalidated — queries on unrelated attributes survive.
+Datahike can reuse a result when the database snapshot and the keyed input
+values determine the answer. Data patterns, pull, and deterministic built-ins
+such as `=`, `get-else`, and the `count` aggregate qualify. Results with known
+attribute dependencies can also survive a transaction that touches only other
+attributes.
+
+Caller-supplied functions, resolver calls, `identical?`, random operations,
+and queries taking rule definitions execute afresh. For example, a function
+passed through `:in` can tell two separately allocated equal vectors apart.
+Replaying the first answer for the second vector would skip that observation.
+These queries can still reuse physical plans.
+
+### Design constraints
+
+Each cache has a different condition for reuse.
+
+| Cached artifact | Condition for reuse |
+| --- | --- |
+| Normalized query or parsed expression | A reused artifact must deliver the current call's literal operands to the evaluator. An artifact that stores concrete operands can be shared for the same immutable form object. Structural reuse across freshly constructed forms requires rebinding every observable operand. |
+| Physical plan | The logical operators, binding structure, schema and planning assumptions must still apply. Runtime slots receive the current literals and inputs. Operators that specialize on a value must account for that value in plan selection. |
+| Completed answer on one snapshot | For every pair of invocations sharing a key, evaluating the query must produce the same answer. A deterministic function that observes object identity can violate this condition even on immutable inputs. |
+| Completed answer carried across a transaction | The same-snapshot condition holds and the transaction leaves every dependency of the answer unchanged. An unknown set of database dependencies requires invalidation on any relevant write. |
+
+The differential check for result reuse compares a warm answer with fresh evaluation of the **current** invocation. Turning off only the result cache still exercises the normalization and plan caches. To test operand binding, use two independently allocated equal inputs, repeat with the same values embedded in independently constructed query forms, and run both invocation orders on each engine.
 
 ### Configuration
 

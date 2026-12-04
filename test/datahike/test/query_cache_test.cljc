@@ -540,37 +540,15 @@
               (is (= (cold-q q @conn pat) (d/q q @conn pat)))
               (is (= #{[[:p/uid "u1"]]} (d/q q @conn pat))))))))))
 
-(deftest a-write-to-a-unique-attribute-keeps-unrelated-results
+(deftest repeated-value-queries-reuse-the-result
   (with-temp-db label-schema
     (fn [conn]
       (d/transact conn [{:c/id "t1" :c/note "n"}])
-      (let [runs (atom 0)
-            counting (fn [_] (swap! runs inc) true)
-            q '[:find ?n :in $ ?pred :where [_ :c/note ?n] [(?pred ?n)]]]
-        (is (= #{["n"]} (d/q q @conn counting)))
-        ;; writes only :c/id, unique, which the query neither names nor
-        ;; resolves a lookup ref through
+      (let [q '[:find ?n :where [_ :c/note ?n] [(some? ?n)]]
+            result (d/q q @conn)]
+        (is (= #{["n"]} result))
+        (is (identical? result (d/q q @conn)))
         (d/transact conn [{:c/id "t2"}])
-        (is (= #{["n"]} (d/q q @conn counting)))
-        (is (= 1 @runs))))))
-
-(deftest repeated-queries-hit-the-cache
-  (with-temp-db label-schema
-    (fn [conn]
-      (d/transact conn [{:c/id "t1" :c/note "n"}])
-      (let [runs (atom 0)
-            counting (fn [_] (swap! runs inc) true)
-            q '[:find ?id :in $ ?pred :where [?c :c/id ?id] [(?pred ?id)]]]
-        (is (= #{["t1"]} (d/q q @conn counting)))
-        (is (= 1 @runs))
-        (testing "the same database value"
-          (is (= #{["t1"]} (d/q q @conn counting)))
-          (is (= 1 @runs)))
-        (testing "the next database value, after a write to another attribute"
-          (d/transact conn [{:c/id "t1" :c/note "m"}])
-          (is (= #{["t1"]} (d/q q @conn counting)))
-          (is (= 1 @runs)))
-        (testing "a write to the queried attribute runs the query again"
-          (d/transact conn [{:c/id "t2"}])
-          (is (= #{["t1"] ["t2"]} (d/q q @conn counting)))
-          (is (= 3 @runs)))))))
+        (is (identical? result (d/q q @conn)))
+        (d/transact conn [{:c/id "t2" :c/note "m"}])
+        (is (= #{["n"] ["m"]} (d/q q @conn)))))))

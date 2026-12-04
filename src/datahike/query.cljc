@@ -20,7 +20,7 @@
    [datalog.parser.impl.proto :as dpip]
    [datalog.parser.pull :as dpp]
    #?(:cljs [datalog.parser.type :refer [Aggregate BindColl BindIgnore BindScalar BindTuple Constant
-                                         FindColl FindRel FindScalar FindTuple PlainSymbol Pull
+                                         FindColl FindRel FindScalar FindTuple PlainSymbol Pull Pattern Predicate Function And Or Not
                                          RulesVar SrcVar Variable]])
    [datahike.constants :as const]
    [datahike.query.cancel :as qcancel]
@@ -56,7 +56,7 @@
                    [datahike.db DB AsOfDB SinceDB HistoricalDB]
                    [datahike.query.relation Relation]
                    [datalog.parser.type Aggregate BindColl BindIgnore BindScalar BindTuple Constant
-                    FindColl FindRel FindScalar FindTuple PlainSymbol Pull
+                    FindColl FindRel FindScalar FindTuple PlainSymbol Pull Pattern Predicate Function And Or Not
                     RulesVar SrcVar Variable]
                    [java.util Date Map HashSet HashSet]
                    [java.util.concurrent Executors ScheduledExecutorService ThreadFactory TimeUnit])))
@@ -4056,18 +4056,22 @@
                              (into (dbi/-attrs-by db :db/unique))))))))
 
 (defn- plain-input?
-  "Whether an input can be part of the cache key: a scalar, a function, or a
+  "Whether a value can be part of the result cache key: a scalar or a
    persistent vector, list, set or map of those, metadata included. Anything
    else (a database, a Datom, whose equality ignores the tx, a record, a host
-   or mutable object) makes the query uncached."
+   or mutable object, or a sorted collection with a callable comparator)
+   makes the query uncached."
   [x]
   (cond
-    (or (nil? x) (string? x) (number? x) (keyword? x) (symbol? x)
-        (boolean? x) (char? x) (uuid? x) (inst? x) (fn? x))
+    (symbol? x) (plain-input? (meta x))
+
+    (or (nil? x) (string? x) (keyword? x) (boolean? x) (char? x) (uuid? x)
+        #?(:cljs (number? x)
+           :clj (or (integer? x) (float? x) (ratio? x) (decimal? x))))
     true
 
     (and (or (vector? x) (seq? x) (set? x) (map? x))
-         (not (record? x)) (not (dbu/db? x)))
+         (not (record? x)) (not (sorted? x)) (not (dbu/db? x)))
     (and (every? plain-input? x) (plain-input? (meta x)))
 
     :else false))
@@ -4204,11 +4208,46 @@
                 (when (seq child-entries)
                   (swap! query-result-cache assoc child-key child-entries))))))))))
 
+(def ^:private result-cache-functions
+  ;; Only engine-owned operations whose answer is determined by the keyed
+  ;; values. Resolver permissions say what may execute, not what may be reused.
+  '#{= == not= != < > <= >= + - * / quot rem mod inc dec max min
+     zero? pos? neg? even? odd? compare true? false? nil? some? not and or if
+     identity meta name namespace type vector list set hash-map array-map
+     count range not-empty empty? contains? subs -differ? get-else get-some
+     missing? ground before? after? tuple untuple})
+
+(defn- result-cache-clause? [clause]
+  (cond
+    (instance? Pattern clause)
+    (let [raw (dpi/get-source clause)
+          pattern (if (source-prefixed-clause? raw) (vec (rest raw)) raw)]
+      (and (analyze/data-pattern? pattern) (not (analyze/branch-group? pattern))))
+    (or (instance? Predicate clause) (instance? Function clause))
+    (contains? result-cache-functions (:symbol (:fn clause)))
+    (or (instance? And clause) (instance? Or clause) (instance? Not clause))
+    (every? result-cache-clause? (:clauses clause))
+    :else false))
+
+(defn- result-cache-query? [{:keys [qfind qwhere qhaving]} query]
+  (and (plain-input? query)
+       (empty? qhaving)
+       ;; Rule bodies are supplied at execution and can shadow logical forms.
+       (not (some #{'%} (:in query)))
+       (every? result-cache-clause? qwhere)
+       (every? (fn [el]
+                 (or (instance? Variable el) (instance? Pull el)
+                     (and (instance? Aggregate el)
+                          (contains? '#{avg median variance stddev distinct min max sum count count-distinct}
+                                     (:symbol (:fn el))))))
+               (dpip/find-elements qfind))))
+
 (defn memoized-parse-query [q]
   (let [k (QueryFormKey. q)]
     (if-some [cached (get @query-cache k nil)]
       cached
-      (let [qp (parse q)]
+      (let [parsed (parse q)
+            qp (assoc parsed ::result-cache? (result-cache-query? parsed q))]
         (vswap! query-cache assoc k qp)
         qp))))
 
@@ -7336,6 +7375,7 @@
             ;; One database input only: the key names that one by its mark,
             ;; and propagation follows writes to it alone.
             cacheable? (and (dbu/db? db) (instance? DB db) (ddb/snapshot-id db)
+                            (::result-cache? (memoized-parse-query query))
                             (every? plain-input? (rest args)))]
         (if-not cacheable?
           (recorded :bypass uncached)
