@@ -162,6 +162,18 @@
            (answers '[:find ?v :in $ ?a :where [[:uid "u0"] ?a ?v] [(identity :name) ?a]]
                     db :name)))))
 
+(deftest lookup-ref-inputs-keep-their-value-outside-entity-slots
+  (let [db (test-db)
+        x [:db/ident :person/carol]]
+    (is (= (same #{[x]}) (answers '[:find ?y :in $ ?x :where [(identity ?x) ?y]] db x)))
+    (is (= (same #{}) (answers '[:find ?e :in $ ?x :where [?e :friend ?f] [(= ?f ?x)]] db x)))
+    (is (= (same #{}) (answers '[:find ?e ?a :in $ ?x :where [?e ?a ?x]] db x)))
+    (is (= (same #{[1 x]})
+           (answers '[:find ?e ?y :in $ ?x :where [?e :friend ?x] [(identity ?x) ?y]] db x)))
+    ;; A single column can contain two different representations of one eid.
+    (is (= (same #{[x] [3]})
+           (answers '[:find ?y :in $ [?x ...] :where [(identity ?x) ?y]] db [x 3])))))
+
 (deftest ident-and-eid-inputs-retain-separate-rows
   (let [db (test-db)
         query '[:find ?k ?e :in $ [?k ...] :where [?e :friend ?k]]]
