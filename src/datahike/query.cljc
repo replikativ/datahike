@@ -27,6 +27,7 @@
    [datahike.query.resource :as resource]
    [datahike.query.relation :as rel]
    [datahike.query.ir :as ir]
+   [datahike.query.estimate :as estimate]
    [datahike.query.plan :as plan]
    [datahike.query.analyze :as analyze]
    [datahike.query.resolve :as qr]
@@ -5498,16 +5499,45 @@
                    :else       v))]
          (walk x)))))
 
-(defn- get-or-create-plan
-  "Get a cached query plan or create a new one. Plans are cached by
-   [clauses bound-vars rules in-cards ordered-bindings? schema-hash] since the plan structure
-   (index selection, merge ordering) depends on query shape and schema,
-   not on the actual data. `in-cards` (shape-derived, value-independent) is in
-   the key only to separate tuple from relation :in bindings (see
-   get-or-create-plan body) — it does not make the plan data-dependent.
+(defn- plan-counts-current? [plan db source-plans]
+  (every? (fn [[source {:keys [snapshot counted? counts]}]]
+            (let [source-db (if (= source '$) db (get-in source-plans [source :db]))
+                  mark (ddb/snapshot-id source-db)]
+              (or (and mark (identical? mark @snapshot))
+                  (when (estimate/counts-current? source-db counted? counts)
+                    (vreset! snapshot mark)
+                    true))))
+          (::statistics (meta plan))))
 
-   `clauses` may embed substituted constants (substitute-consts-with-lookup-refs),
-   so the key compares the forms and scales that execution can observe."
+(defn- compile-cached-plan [db clauses bound-vars rules in-cards ordered? source-plans]
+  (let [observations (volatile! {})
+        ;; A single snapshot can enter the query under several source names.
+        ;; Keep the lexical name on the planning view as it passes through
+        ;; nested rules and estimates. Views are local to this compilation.
+        planning-sources (reduce-kv (fn [m source info]
+                                      (assoc m source
+                                             (cond-> info
+                                               (:db info) (update :db vary-meta assoc ::source source))))
+                                    source-plans source-plans)
+        record-count (fn [source-db request n]
+                       (let [source (if planning-sources (::source (meta source-db)) '$)]
+                         (vswap! observations assoc-in [source request] n)))
+        plan (binding [logical/*source-plans* planning-sources
+                       estimate/*record-count* record-count]
+               ((if ordered? create-ordered-binding-plan create-plan-via-ir)
+                (or (get-in planning-sources ['$ :db]) db) clauses bound-vars rules in-cards))
+        statistics (reduce-kv (fn [m source counts]
+                                (let [source-db (if (= source '$) db (get-in source-plans [source :db]))]
+                                  (assoc m source {:counts counts
+                                                   :counted? (estimate/counted-indices? source-db)
+                                                   :snapshot (volatile! (ddb/snapshot-id source-db))})))
+                              {} @observations)]
+    (vary-meta plan assoc ::statistics statistics :datahike.query.execute/program-cache (atom {}))))
+
+(defn- get-or-create-plan
+  "Look up a plan by query form, binding shape and source schema. When a
+   source snapshot changes, validate the index counts that informed the
+   original estimates before reusing its plan and compiled programs."
   ([db clauses bound-vars rules in-cards]
    (get-or-create-plan db clauses bound-vars rules in-cards false))
   ([db clauses bound-vars rules in-cards ordered-bindings?]
@@ -5525,23 +5555,16 @@
                                                                     (when db (:attribute-refs? (dbi/-config db)))
                                                                     (:ident-ref-map db) rules arguments]))
                                                     {} source-plans)))
-         cache-key (QueryFormKey. (conj key-prefix schema-hash qr/*symbol-resolver*))]
-     (if-some [cached (get @plan-cache cache-key nil)]
+         cache-key (QueryFormKey. (conj key-prefix schema-hash
+                                        (when (:attribute-refs? (dbi/-config db)) (:ident-ref-map db))
+                                        qr/*symbol-resolver*))
+         cached (get @plan-cache cache-key)]
+     (if (and cached (plan-counts-current? cached db source-plans))
        (do
          (dhm/query-planning! started :hit :success)
          cached)
        (try
-         (let [create-plan (if ordered-bindings? create-ordered-binding-plan create-plan-via-ir)
-               plan (-> (binding [logical/*source-plans* source-plans]
-                          (create-plan db clauses bound-vars rules in-cards))
-                     ;; per-plan compiled-program slot: the direct executor
-                     ;; caches its per-[find-vars consts-keys] compilation here
-                     ;; (see execute/direct-program), so repeated executions of
-                     ;; a cached plan skip fuse checks and shape analysis.
-                     ;; metadata, not a map key: plans are VALUES (compared,
-                     ;; printed, potentially serialized) and the compiled-
-                     ;; program cache is an identity-scoped accelerator.
-                        (vary-meta assoc :datahike.query.execute/program-cache (atom {})))]
+         (let [plan (compile-cached-plan db clauses bound-vars rules in-cards ordered-bindings? source-plans)]
            (vswap! plan-cache assoc cache-key plan)
            (dhm/query-planning! started :miss :success)
            plan)

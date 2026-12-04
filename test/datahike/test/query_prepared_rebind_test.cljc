@@ -596,3 +596,34 @@
       (let [q '[:find ?v :in $ $c ?v :where
                 ($c or-join [?v] [[:uid "a"] [:db/ident :friend] [:uid "b"]])]]
         (is (= (same #{["hit"]}) (answers q live third "hit")))))))
+
+(deftest cached-plans-follow-accumulated-cardinality-changes
+  (let [add (fn [db attr ids]
+              (d/db-with db (mapv (fn [id] [:db/add id attr "x"]) ids)))
+        small (-> (db/empty-db)
+                  (add :refresh/rare (range 100 105))
+                  (add :refresh/common (range 100 105)))
+        unrelated (add small :refresh/other (range 200 300))
+        medium (add unrelated :refresh/rare (range 105 115))
+        large (add medium :refresh/rare (range 115 125))
+        expected (set (map vector (range 100 105)))
+        query '[:find ?e :where [?e :refresh/rare "x"] [?e :refresh/common ?v]]
+        named '[:find ?e :in $ $b :where [$b ?e :refresh/rare "x"] [$b ?e :refresh/common ?v]]]
+    (doseq [run [(fn [db] (d/q query db)) (fn [db] (d/q named small db))]]
+      (let [events (atom [])]
+        (binding [dq/*disable-planner* false dq/*query-result-cache?* false]
+          (with-redefs [metrics/query-planning! (fn [_ status _] (swap! events conj status))]
+            (doseq [db [small unrelated medium large large small]]
+              (is (= expected (run db))))
+            (is (= [:hit :hit :miss :hit :miss] (vec (rest @events))))))))
+    (testing "only the named source supplies these patterns, even when both initially share a snapshot"
+      (let [events (atom [])]
+        (binding [dq/*disable-planner* false dq/*query-result-cache?* false]
+          (with-redefs [metrics/query-planning! (fn [_ status _] (swap! events conj status))]
+            (is (= expected (d/q named small small)))
+            (is (= expected (d/q named large small)))
+            (is (= :hit (last @events)))))))
+    #?(:clj
+       (testing "explain picks the same driver as a fresh plan after growth"
+         (dq/explain query small)
+         (is (re-find #"scan: \[\?e :refresh/common" (dq/explain query large)))))))
