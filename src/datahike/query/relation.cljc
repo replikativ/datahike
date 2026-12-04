@@ -36,6 +36,22 @@
 ;; ---------------------------------------------------------------------------
 ;; Set utilities
 
+(defn context-bound-vars
+  "Variables supplied by scalar constants and by columns of materialized relations."
+  [context]
+  (into (set (keys (:consts context)))
+        (mapcat (comp keys :attrs))
+        (:rels context)))
+
+(defn check-all-bound [context vars form]
+  (let [bound (context-bound-vars context)]
+    (when-not (set/subset? vars bound)
+      (let [missing (set/difference (set vars) bound)]
+        (log/raise "Insufficient bindings: " missing " not bound in " form
+                   {:error :query/where
+                    :form form
+                    :vars missing})))))
+
 (defn intersect-keys [attrs1 attrs2]
   (set/intersection (set (keys attrs1))
                     (set (keys attrs2))))

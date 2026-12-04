@@ -2987,7 +2987,7 @@
          bound (into #{} (keys consts))]
     (if-let [op (first ops)]
       (let [[required policy] (plan/op-required-vars op)
-            ready? (or (= :recursive-rule (:op op))
+            ready? (or (and (= :recursive-rule (:op op)) (empty? (:required-rule-vars op)))
                        (case policy
                          :none true
                          :all  (every? #(contains? bound %) required)
@@ -6623,6 +6623,8 @@
           ctx
           (let [_ (check-cancel! (:cancel ctx))
                 op (nth (:ops plan) idx)
+                _ (when-let [required (:required-rule-vars op)]
+                    (rel/check-all-bound ctx required (:clause op)))
                 estimated-card (:estimated-card op)
                 ;; Resolve the db for this op — may differ from default $ for multi-source queries
                 op-db (if-let [src (:source op)]

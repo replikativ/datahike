@@ -1424,7 +1424,9 @@
    a rule branch's pass-through head vars (the ones its body never binds,
    so their value can only come from the caller)."
   [sub-plan]
-  (reduce (fn [acc op] (clojure.set/union acc (op-produced-vars op)))
+  (reduce (fn [acc op] (let [produced (op-produced-vars op)
+                             inputs (or (:required-rule-vars op) (:lookup-input-vars op))]
+                         (into acc (if inputs (remove inputs produced) produced))))
           #{}
           (:ops sub-plan)))
 
@@ -1586,6 +1588,7 @@
     ;; var is bound (covers a collection/tuple :in root, seeded from bound-vars).
     (let [free-args (filterv analyze/free-var? (:call-args op))]
       (cond
+        (:required-rule-vars op) [(:required-rule-vars op) :all]
         (some #(not (analyze/free-var? %)) (:call-args op)) [#{} :none]
         (seq free-args)                                     [(set free-args) :any]
         :else                                               [#{} :none]))
@@ -1603,7 +1606,7 @@
                        (reduce clojure.set/intersection (map set per-branch))
                        #{})
           required   (clojure.set/difference join-vars covered)]
-      [required :all])
+      [(into required (:required-rule-vars op)) :all])
 
     ;; Unknown / passthrough — gate forever (caller must decide what to do).
     [#{} :all]))
@@ -1718,7 +1721,7 @@
   "The op to emit when none is runnable, from `[op cost]` pairs.
 
    Cheapest first, as before, but among ops that are equally unrunnable a
-   RECURSIVE RULE goes first: its required vars are an ordering hint only
+   RECURSIVE RULE without declared input requirements goes first: its inferred vars are an ordering hint only
    (see `op-required-vars`), so it is correct as a pure producer, while any
    other op emitted with its inputs unbound raises at execute time. Without
    the preference the choice fell to the iteration order of a hash set, so
@@ -1726,7 +1729,7 @@
    and raised \"Cannot resolve any more clauses\" in another."
   [scored]
   (first (sort-by (fn [[op cost]]
-                    [cost (if (= :recursive-rule (:op op)) 0 1)])
+                    [cost (if (and (= :recursive-rule (:op op)) (empty? (:required-rule-vars op))) 0 1)])
                   scored)))
 
 (defn order-plan-ops

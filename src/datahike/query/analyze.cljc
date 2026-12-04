@@ -20,6 +20,23 @@
   (and (symbol? x)
        (= \? (first (name x)))))
 
+(defn required-rule-params [head]
+  (when (vector? (second head)) (second head)))
+
+(defn rule-params
+  "Positional formals of a rule head, including the leading required inputs."
+  [head]
+  (if-let [inputs (required-rule-params head)]
+    (concat inputs (nnext head))
+    (rest head)))
+
+(defn required-call-vars [branches args]
+  (when-let [inputs (seq (required-rule-params (ffirst branches)))]
+    (when-not (= (count args) (count (rule-params (ffirst branches))))
+      (log/raise "Wrong number of rule arguments for " (ffirst branches)
+                 {:error :query/rules :head (ffirst branches) :args args}))
+    (into #{} (filter free-var?) (take (count inputs) args))))
+
 (defn rename-rule-vars
   "Substitute head variables and give local variables a fresh name. Keep literal
    subtrees intact so renaming cannot change their collection type or metadata."

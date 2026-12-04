@@ -597,7 +597,7 @@
    The head may be a list or, as CBOR and JSON clients send it, a vector."
   [head]
   (and (sequential? head)
-       (let [vs (filter query-var? (rest head))]
+       (let [vs (filter query-var? (analyze/rule-params head))]
          (not= (count vs) (count (distinct vs))))))
 
 (defn- normalize-rule-head
@@ -625,7 +625,10 @@
                       [(conj ps f) seen (conj extra [(list 'identity p) f])])
                     [(conj ps p) (conj seen p) extra]))
                 [[] #{} []]
-                (rest head))]
+                (analyze/rule-params head))
+        params (if-let [inputs (analyze/required-rule-params head)]
+                 (cons (subvec params 0 (count inputs)) (subvec params (count inputs)))
+                 params)]
     (into [(if (vector? head) (into [(first head)] params) (cons (first head) params))]
           (concat (rest rule) extra))))
 
@@ -1694,8 +1697,15 @@
      'count-distinct (fn [coll] (count (distinct coll)))}))
 
 (defn parse-rules [rules]
-  (let [rules (if (string? rules) (edn/read-string rules) rules)] ;; for datahike.js interop
-    (group-by ffirst rules)))
+  (let [rules (if (string? rules) (edn/read-string rules) rules) ;; for datahike.js interop
+        groups (group-by ffirst rules)]
+    (doseq [[name [branch & others]] groups
+            :let [inputs (count (analyze/required-rule-params (first branch)))]
+            other others
+            :when (not= inputs (count (analyze/required-rule-params (first other))))]
+      (log/raise "Inconsistent required bindings for rule " name
+                 {:error :query/rules :rule name}))
+    groups))
 
 ;; ============================================================================
 ;; Built-in bitemporal rules
@@ -2492,15 +2502,15 @@
   (let [[rule & call-args] clause
         seqid (swap! rule-seqid inc)
         branches (get (:rules context) rule)
-        call-args-new (map #(if (free-var? %) % (symbol (str "?__auto__" %2)))
+        call-args-new (map #(if (free-var? %) % (symbol (str "?__auto__" seqid "_" %2)))
                            call-args
                            (range))
         consts (->> (map vector call-args-new call-args)
                     (filter (fn [[new old]] (not= new old)))
                     (into {}))]
     [(for [branch branches
-           :let [[[_ & rule-args] & clauses] branch
-                 replacements (zipmap rule-args call-args-new)]]
+           :let [[head & clauses] branch
+                 replacements (zipmap (analyze/rule-params head) call-args-new)]]
        (keep (fn [c]
                (let [c' (analyze/rename-rule-vars c replacements seqid)]
                  (when-not (analyze/collapsed-identity-obligation? c c') c')))
@@ -2533,6 +2543,8 @@
         pred (fn [[[_ & vars]]] (every? bound-vars vars))]
     [(filter pred guards)
      (remove pred guards)]))
+
+(declare all-bound?)
 
 (defn solve-rule [context clause]
   (let [final-attrs (filter free-var? clause)
@@ -2598,13 +2610,31 @@
 
                 (let [prefix-clauses (concat clauses active-gs)
                       prefix-context (solve (:prefix-context frame) (:clause frame) prefix-clauses)
-                      new-stats (conj tmp-stats (last (:stats prefix-context)))]
-                  (if (empty-rels? prefix-context)
+                      new-stats (conj tmp-stats (last (:stats prefix-context)))
+                      required (analyze/required-call-vars (get (:rules context) rule) call-args)]
+                  (cond
+                    (empty-rels? prefix-context)
 
                     ;; this branch has no data, just drop it from stack
                     (recur (next stack) rel new-stats)
 
-                    ;; need to expand rule to branches
+                    ;; Give the remaining clauses a chance to supply the inputs,
+                    ;; just as resolve-clauses does outside a rule body.
+                    (and (seq required) (not (all-bound? prefix-context required)))
+                    (let [deferred (if (seq clauses) 0 (:deferred frame 0))]
+                      (if (>= deferred (count next-clauses))
+                        ;; A free argument of the original call can still be
+                        ;; supplied by its enclosing conjunction on the next pass.
+                        (let [missing (set/difference required (rel/context-bound-vars prefix-context))]
+                          (when-not (set/subset? missing (set final-attrs))
+                            (rel/check-all-bound prefix-context required call)))
+                        (recur (cons (assoc frame :prefix-context prefix-context
+                                            :clauses (concat next-clauses [rule-clause])
+                                            :deferred (inc deferred))
+                                     (next stack))
+                               rel new-stats)))
+
+                    :else
                     (let [used-args (update (:used-args frame) guard-key (fnil conj []) call-args)
                           [branches rule-consts] (expand-rule call context used-args)]
                       (recur (concat
@@ -2796,31 +2826,20 @@
   [rels]
   (if (seq rels) (reduce hash-join rels) (prod-rel)))
 
-(defn- ctx-bound-vars [context]
-  (set (concat (mapcat #(keys (:attrs %)) (:rels context))
-               (keys (:consts context)))))
-
 (defn all-bound?
   "True iff every var in `vars` is currently bound in `context`."
   [context vars]
-  (set/subset? (set vars) (ctx-bound-vars context)))
+  (set/subset? (set vars) (rel/context-bound-vars context)))
 
 (defn some-bound?
   "True iff at least one var in `vars` is currently bound in `context`."
   [context vars]
-  (boolean (seq (set/intersection (set vars) (ctx-bound-vars context)))))
+  (boolean (seq (set/intersection (set vars) (rel/context-bound-vars context)))))
 
-(defn check-all-bound [context vars form]
-  (let [bound (ctx-bound-vars context)]
-    (when-not (set/subset? vars bound)
-      (let [missing (set/difference (set vars) bound)]
-        (log/raise "Insufficient bindings: " missing " not bound in " form
-                   {:error :query/where
-                    :form form
-                    :vars missing})))))
+(def check-all-bound rel/check-all-bound)
 
 (defn check-some-bound [context vars form]
-  (when (empty? (set/intersection vars (ctx-bound-vars context)))
+  (when (empty? (set/intersection vars (rel/context-bound-vars context)))
     (log/raise "Insufficient bindings: none of " vars " is bound in " form
                {:error :query/where
                 :form form})))
@@ -3688,8 +3707,10 @@
     (if (source? (first clause))
       (binding [rel/*implicit-source* (get (:sources context) (first clause))]
         (resolve-clause context (next clause)))
-      (dqs/update-ctx-with-stats context clause
-                                 (fn [context] (solve-rule context clause))))
+      (let [required (analyze/required-call-vars (get (:rules context) (first clause)) (rest clause))]
+        (when (or (empty? required) (all-bound? context required))
+          (dqs/update-ctx-with-stats context clause
+                                     (fn [context] (solve-rule context clause))))))
     (-resolve-clause context clause)))
 
 (defn -q [context clauses]
@@ -4312,18 +4333,6 @@
                (transient #{}) tuples)))))
 
 (def default-settings {})
-
-(defn- context-bound-vars
-  "Extract the set of variables already bound by :in — both relation bindings
-   and scalar ones. Mirrors the base engine's `ctx-bound-vars`: a scalar :in
-   var IS bound, even though the planner also folds its value into the clauses.
-   The fold does not reach a not-join/or-join's declared var vector, so leaving
-   consts out made the planner reject `(not-join [?P] …)` with \"Insufficient
-   bindings\" for a `?P` the base engine happily treats as bound."
-  [context]
-  (into (set (keys (:consts context)))
-        (mapcat (comp keys :attrs))
-        (:rels context)))
 
 (defn- in-card-seed
   "Value-independent {var → card} cardinality seed for :in bindings, derived
@@ -5000,8 +5009,7 @@
                                       (not (contains? @seen [source rule-name i])))
                              (vswap! seen conj [source rule-name i])
                              (mapcat (fn [[head & body]]
-                                       (let [params (vec (mapcat #(if (vector? %) % [%])
-                                                                 (rest head)))]
+                                       (let [params (vec (analyze/rule-params head))]
                                          (when (< i (count params))
                                            (walk source body (nth params i)))))
                                      branches))))
@@ -5059,7 +5067,7 @@
           (when (or (attr? arg) (coll? arg))
             (let [db (get (:sources context) source)
                   uses (into #{} (mapcat (fn [[head & body]]
-                                           (let [params (mapcat #(if (vector? %) % [%]) (rest head))]
+                                           (let [params (analyze/rule-params head)]
                                              (scoped-ident-uses db context body (nth params i nil)))))
                              (get (:rules context) rule))
                   roles (into #{} (map second) uses)
@@ -5574,7 +5582,7 @@
                                   (dissoc by-source '$)))
         clauses (substitute-consts-with-lookup-refs db where (:consts context)
                                                     (when (next sources) sources))]
-    (get-or-create-plan plan-db clauses (context-bound-vars context) primary-rules
+    (get-or-create-plan plan-db clauses (rel/context-bound-vars context) primary-rules
                         (form-memo [::in-cards qin] #(in-card-seed qin))
                         (boolean (:ordered-bindings? context)) source-plans)))
 
@@ -5781,7 +5789,7 @@
                                              (> (count (:sources context-in)) 1)))
            use-planner? (and eligible? (some? (:context routing)))
            find-vars (mapv #(.-symbol ^Variable %) (filter #(instance? Variable %) (dpip/find-elements qfind)))
-           bound-vars (context-bound-vars context-in)
+           bound-vars (rel/context-bound-vars context-in)
            ;; Mirror the execution dispatch: explain must fail where d/q fails.
            _ (when use-planner?
                (validate-clause-bindings (:where query) bound-vars))
@@ -6906,7 +6914,7 @@
         ;; Both engines, and before anything is folded: see `undeclared-scoped-inputs`.
         _ (check-scalar-inputs! user-where qin args (:sources context-in))
         _ (when use-planner?
-            (let [bv (context-bound-vars context-in)]
+            (let [bv (rel/context-bound-vars context-in)]
               (form-memo [::validated (:where query) bv]
                          #(do (validate-clause-bindings (:where query) bv) true))))]
 
@@ -7209,7 +7217,7 @@
                                         (resolve-ins qin args (:where query)))
                          _ (qcancel/check!)
                          clauses (substitute-consts-with-lookup-refs db (:where query) (:consts context-in))
-                         bound-vars (context-bound-vars context-in)
+                         bound-vars (rel/context-bound-vars context-in)
                          plan (get-or-create-plan db clauses bound-vars nil
                                                   (form-memo [::in-cards qin] #(in-card-seed qin)) false)]
                      (when (and (nil? (:unsupported-op plan))
