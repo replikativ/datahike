@@ -12,6 +12,33 @@
    [datahike.index.persistent-set :as pset]
    [org.replikativ.persistent-sorted-set :as psset]))
 
+(deftest initial-hash-includes-the-datoms-installed-by-the-constructor
+  (doseq [refs? [false true] history? [false true]]
+    (let [cfg {:attribute-refs? refs? :keep-history? history? :schema-flexibility :write}
+          empty (db/empty-db nil cfg)
+          attr (if refs? (get (:ident-ref-map empty) :db/ident) :db/ident)
+          user-datom (dd/datom 1000 attr :example/first (inc (:max-tx empty)))
+          initialized (db/init-db [user-datom] nil cfg)
+          after (d/db-with empty [[:db/add 1000 :db/ident :example/first]])]
+      (doseq [database [empty initialized after]]
+        (is (= (transduce (map hash) + 0 (d/datoms database :eavt)) (:hash database))
+            (str "attribute refs " refs? ", history " history?))))))
+
+(deftest legacy-hash-uses-the-installed-version-of-the-system-schema
+  (let [database (db/empty-db nil {:attribute-refs? true :schema-flexibility :write})
+        ids (:ident-ref-map database)
+        omitted (ids :db.entity/preds)
+        ident (ids :db/ident)
+        doc (ids :db/doc)
+        ;; Model a release with one fewer system entity and a different
+        ;; definition of :db/ident. The old hash excluded those original rows.
+        schema (-> (:schema database) (dissoc :db.entity/preds) (update :db/ident dissoc :db/doc))
+        installed (disj (:system-entities database) omitted)
+        original-rows (remove (fn [{:keys [e a]}] (or (= omitted e) (and (= ident e) (= doc a))))
+                              (d/datoms database :eavt))]
+    (is (= (transduce (map hash) + 0 original-rows)
+           (db/restore-system-datom-hash schema installed)))))
+
 (deftest test-datoms
   (let [dvec #(vector (:e %) (:a %) (:v %))
         db (-> (db/empty-db {:age {:db/index true}})

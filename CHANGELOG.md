@@ -6,6 +6,11 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- Attribute-reference databases now include their initial system datoms in
+  `:hash`. Opening an older database recovers the missing contribution from
+  its stored system schema. The next commit persists the corrected hash.
+  [#943](https://github.com/replikativ/datahike/issues/943)
+
 - A keyword from a query input, stored value, or scalar function can name an
   entity in a later pattern. Projection keeps the original binding. For
   example, `[?e :color-key ?k] [?k :db/ident ?ident]` can return
