@@ -5595,6 +5595,14 @@
                               {} @observations)]
     (vary-meta plan assoc ::statistics statistics :datahike.query.execute/program-cache (atom {}))))
 
+(defn- same-plan-operands? [[clauses rules sources] [other-clauses other-rules other-sources]]
+  (and (same-where-operands? clauses other-clauses)
+       (same-rule-operands? rules other-rules)
+       (or (identical? sources other-sources)
+           (every? (fn [[source scope]]
+                     (same-rule-operands? (:rules scope) (:rules (get other-sources source))))
+                   sources))))
+
 (defn- get-or-create-plan
   "Look up a plan by query form, binding shape and source schema. When a
    source snapshot changes, validate the index counts that informed the
@@ -5610,16 +5618,18 @@
         ;; but it distinguishes bindings the bound-var SET cannot — e.g. a tuple
         ;; [?a ?b] (#{?a ?b}, card 1) from a relation [[?a ?b]] (#{?a ?b}, many)
         ;; — which would otherwise collide on identical clauses + bound-vars.
-         key-prefix (cond-> [(QueryFormKey. clauses same-where-operands?) bound-vars (QueryFormKey. rules same-rule-operands?)
-                             (not-empty in-cards) ordered-bindings?]
-                      source-plans (conj (reduce-kv (fn [m src {:keys [db rules arguments]}]
-                                                      (assoc m src [(when db (dbi/-schema db))
-                                                                    (when db (:attribute-refs? (dbi/-config db)))
-                                                                    (:ident-ref-map db) (QueryFormKey. rules same-rule-operands?) arguments]))
-                                                    {} source-plans)))
-         cache-key (QueryFormKey. (conj key-prefix schema-hash
-                                        (when (:attribute-refs? (dbi/-config db)) (:ident-ref-map db))
-                                        qr/*symbol-resolver*) nil)
+         source-keys (when source-plans
+                       (reduce-kv (fn [m src {:keys [db rules arguments]}]
+                                    (assoc m src {:schema (when db (dbi/-schema db))
+                                                  :attribute-refs? (when db (:attribute-refs? (dbi/-config db)))
+                                                  :idents (:ident-ref-map db)
+                                                  :rules rules :arguments arguments}))
+                                  {} source-plans))
+         cache-key (QueryFormKey. [clauses rules source-keys bound-vars (not-empty in-cards)
+                                   ordered-bindings? schema-hash
+                                   (when (:attribute-refs? (dbi/-config db)) (:ident-ref-map db))
+                                   qr/*symbol-resolver*]
+                                  same-plan-operands?)
          cached (get @plan-cache cache-key)]
      (if (and cached (plan-counts-current? cached db source-plans))
        (do
