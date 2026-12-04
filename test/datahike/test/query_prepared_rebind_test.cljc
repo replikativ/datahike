@@ -584,7 +584,8 @@
    (deftest a-cost-model-can-inspect-the-literal-in-a-producer
      (let [db (test-db)
            cost plan/resolve-fn-exec-cost]
-       (binding [dq/*query-result-cache?* false
+       (binding [dq/*disable-planner* false
+                 dq/*query-result-cache?* false
                  qr/*symbol-resolver* {'cost/consume identity}]
          (doseq [x [1 1N]]
            (let [observed (atom [])
