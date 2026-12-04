@@ -1700,10 +1700,10 @@
   (let [rules (if (string? rules) (edn/read-string rules) rules) ;; for datahike.js interop
         groups (group-by ffirst rules)]
     (doseq [[name [branch & others]] groups
-            :let [inputs (count (analyze/required-rule-params (first branch)))]
             other others
-            :when (not= inputs (count (analyze/required-rule-params (first other))))]
-      (log/raise "Inconsistent required bindings for rule " name
+            :when (not= (analyze/rule-signature (first branch))
+                        (analyze/rule-signature (first other)))]
+      (log/raise "Inconsistent rule signature for " name
                  {:error :query/rules :rule name}))
     groups))
 
@@ -2546,25 +2546,25 @@
 
 (declare all-bound?)
 
+(defn- solve-rule-prefix [context clause clauses]
+  (let [[bindings body] (split-literal-bindings clauses)
+        run (fn [ctx]
+              (dt/resolve-available -resolve-clause (reduce -resolve-clause ctx bindings) body))]
+    (if (:stats context)
+      (let [result (dqs/update-ctx-with-stats
+                    context clause
+                    (fn [ctx]
+                      (let [[result pending] (run (assoc ctx :stats []))]
+                        (assoc result :stats (:stats ctx) ::pending pending
+                               :tmp-stats {:type :solve :clauses clauses
+                                           :branches (:stats result)}))))]
+        [(dissoc result ::pending) (::pending result)])
+      (run context))))
+
 (defn solve-rule [context clause]
   (let [final-attrs (filter free-var? clause)
         final-attrs-map (zipmap final-attrs (range))
         stats? (:stats context)
-        ;;         clause-cache    (atom {}) ;; TODO
-        solve (fn [prefix-context clause clauses]
-                (if stats?
-                  (dqs/update-ctx-with-stats prefix-context clause
-                                             (fn [ctx]
-                                               (let [tmp-context (resolve-conjunction
-                                                                  -resolve-clause
-                                                                  (assoc ctx :stats [])
-                                                                  clauses)]
-                                                 (assoc tmp-context
-                                                        :stats (:stats ctx)
-                                                        :tmp-stats {:type :solve
-                                                                    :clauses clauses
-                                                                    :branches (:stats tmp-context)}))))
-                  (resolve-conjunction -resolve-clause prefix-context clauses)))
         empty-rels? (fn [ctx]
                       (some #(empty? (:tuples %)) (:rels ctx)))]
     (loop [stack (list {:prefix-clauses []
@@ -2586,13 +2586,14 @@
           (if (nil? rule-clause)
 
             ;; no rules -> expand, collect, sum
-            (let [prefix-context (solve (:prefix-context frame) (:clause frame) clauses)
-                  tuples (if resource/*max-intermediate-slots*
-                           (collect prefix-context final-attrs)
-                           (-collect prefix-context final-attrs))
-                  new-rel (rel/->Relation final-attrs-map tuples)
-                  new-stats (conj tmp-stats (last (:stats prefix-context)))]
-              (recur (next stack) (sum-rel rel new-rel) new-stats))
+            (let [[prefix-context pending] (solve-rule-prefix (:prefix-context frame) (:clause frame) clauses)]
+              (when (empty? pending)
+                (let [tuples (if resource/*max-intermediate-slots*
+                               (collect prefix-context final-attrs)
+                               (-collect prefix-context final-attrs))
+                      new-rel (rel/->Relation final-attrs-map tuples)
+                      new-stats (conj tmp-stats (last (:stats prefix-context)))]
+                  (recur (next stack) (sum-rel rel new-rel) new-stats))))
 
             ;; has rule -> add guards -> check if dead -> expand rule -> push to stack, recur
             (let [source (when (source? (first rule-clause)) (first rule-clause))
@@ -2609,7 +2610,7 @@
                 (recur (next stack) rel tmp-stats)
 
                 (let [prefix-clauses (concat clauses active-gs)
-                      prefix-context (solve (:prefix-context frame) (:clause frame) prefix-clauses)
+                      [prefix-context pending] (solve-rule-prefix (:prefix-context frame) (:clause frame) prefix-clauses)
                       new-stats (conj tmp-stats (last (:stats prefix-context)))
                       required (analyze/required-call-vars (get (:rules context) rule) call-args)]
                   (cond
@@ -2621,16 +2622,14 @@
                     ;; Give the remaining clauses a chance to supply the inputs,
                     ;; just as resolve-clauses does outside a rule body.
                     (and (seq required) (not (all-bound? prefix-context required)))
-                    (let [deferred (if (seq clauses) 0 (:deferred frame 0))]
-                      (if (>= deferred (count next-clauses))
-                        ;; A free argument of the original call can still be
-                        ;; supplied by its enclosing conjunction on the next pass.
-                        (let [missing (set/difference required (rel/context-bound-vars prefix-context))]
-                          (when-not (set/subset? missing (set final-attrs))
-                            (rel/check-all-bound prefix-context required call)))
+                    (let [progress? (> (count prefix-clauses) (count pending))
+                          deferred (+ (if progress? 0 (:deferred frame 0)) (count pending) 1)
+                          remaining (concat next-clauses pending [rule-clause])]
+                      ;; A whole pass without progress defers this call to its
+                      ;; enclosing conjunction. Never project a partially solved branch.
+                      (when (< deferred (count remaining))
                         (recur (cons (assoc frame :prefix-context prefix-context
-                                            :clauses (concat next-clauses [rule-clause])
-                                            :deferred (inc deferred))
+                                            :clauses remaining :deferred deferred)
                                      (next stack))
                                rel new-stats)))
 
@@ -2648,7 +2647,7 @@
                                              body)]
                                   {:prefix-clauses prefix-clauses
                                    :prefix-context (update prefix-context :consts merge rule-consts)
-                                   :clauses (concatv body next-clauses)
+                                   :clauses (concatv body (if (seq pending) (concat pending next-clauses) next-clauses))
                                    :used-args used-args
                                    :pending-guards pending-gs
                                    :clause branch}))

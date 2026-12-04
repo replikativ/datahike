@@ -998,6 +998,20 @@
           (is (thrown-with-msg? Throwable #"[Bb]indings|Cannot resolve"
                                 (d/q '[:find ?k :in $ % :where (outer ?k)] db
                                      (conj rules '[(outer ?k) (same ?k)])))))
+        (testing "a predicate waits for a deferred rule's result"
+          (is (= #{[12] [13]} (d/q '[:find ?r :in $ % :where (outer ?r)] db
+                                   '[[(outer ?r) (step ?k ?r) [(pos? ?r)] [_ :edge ?k]]
+                                     [(step [?k] ?r) [(inc ?k) ?r]]]))))
+        (testing "an output used as a recursive input needs a caller or body producer"
+          (let [rules '[[(r [?x] ?y) [?x :edge ?y]]
+                        [(r [?x] ?y) (r ?y ?z) [?x :edge ?z]]]]
+            (is (thrown-with-msg? Throwable #"[Bb]indings|Cannot resolve"
+                                  (d/q '[:find ?y :in $ % :where (r 10 ?y)] db rules)))))
+        (testing "branches agree on total arity as well as required inputs"
+          (is (thrown-with-msg? Throwable #"Inconsistent rule signature"
+                                (d/q '[:find ?y :in $ % :where (r 10 ?y)] db
+                                     '[[(r [?x] ?y) [?x :edge ?y]]
+                                       [(r [?x] ?y ?z) [?x :kw ?y] [?x :edge ?z]]]))))
         (testing "the enclosing conjunction can supply a nested call's input"
           (is (= #{[:a]} (d/q '[:find ?k :in $ % :where (outer ?k) [?e :kw ?k]] db
                               (conj rules '[(outer ?k) (same ?k)])))))

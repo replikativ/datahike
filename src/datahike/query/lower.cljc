@@ -462,6 +462,17 @@
     ;; Put const-bindings first so synthetic vars are bound before body uses them
     (into const-bindings renamed)))
 
+(defn- recursive-input-vars
+  "Required lookup inputs a branch must receive from its caller. A lookup
+   cannot produce its own inputs. Locals must come from another body clause."
+  [branch-plan head-vars produced]
+  (let [inputs (into #{} (comp (mapcat :lookup-input-vars) (remove produced)) (:ops branch-plan))
+        missing (remove (set head-vars) inputs)]
+    (when (seq missing)
+      (throw (ex-info "Insufficient bindings in recursive rule"
+                      {:error :query/where :vars (set missing)})))
+    inputs))
+
 (defn plan-rule-op [db clause-info bound-vars rules scc-info]
   (let [[rule-name & call-args] (:clause clause-info)
         arguments (:arguments (get logical/*source-plans* logical/*implicit-source*))
@@ -683,22 +694,14 @@
                                                                        rules guarded)
                                                        produced (plan/branch-produced-vars p0)
                                                        pass-through (into #{} (remove produced)
-                                                                          free-call-args)]
-                                                   ;; A recursive lookup reads an accumulator whose
-                                                   ;; columns include the required positions. Reading
-                                                   ;; that column cannot supply the caller's input.
-                                                   (doseq [op (:ops p0)
-                                                           v (:lookup-input-vars op)
-                                                           :when (not (or (contains? produced v)
-                                                                          (some #{v} free-call-args)))]
-                                                     (throw (ex-info "Insufficient bindings in recursive rule"
-                                                                     {:error :query/where :form (:clause op)
-                                                                      :vars #{v}})))
-                                                   (with-pass-through
-                                                     (if (= pass-through (set branch-bound))
-                                                       p0
-                                                       (plan-via-ir db branch-clauses pass-through
-                                                                    rules guarded)))))
+                                                                          free-call-args)
+                                                       inputs (recursive-input-vars p0 free-call-args produced)
+                                                       p (if (= pass-through (set branch-bound))
+                                                           p0
+                                                           (plan-via-ir db branch-clauses pass-through
+                                                                        rules guarded))]
+                                                   (cond-> (with-pass-through p)
+                                                     (seq inputs) (assoc :caller-inputs inputs))))
                                    base-ps (mapv (fn [b]
                                                    (let [renamed (rename-branch-vars b free-call-args seqid db)]
                                                      (plan-branch (vec renamed) nil)))
@@ -814,6 +817,11 @@
              :rule-name rule-name
              :call-args (vec call-args)
              :head-vars (when scc-rule-plans (:head-vars (get scc-rule-plans rule-name)))
+             :required-rule-vars
+             (let [{:keys [head-vars base-plans rec-clause-versions]} (get scc-rule-plans rule-name)
+                   args (zipmap head-vars call-args)]
+               (into #{} (comp (mapcat :caller-inputs) (map args) (filter analyze/free-var?))
+                     (concat base-plans rec-clause-versions)))
              :scc-rule-names scc-rule-names
              :scc-rule-plans scc-rule-plans
              :base-plans (when scc-rule-plans (:base-plans (get scc-rule-plans rule-name)))
@@ -1342,7 +1350,7 @@
                             (plan-rule-op db ci bvc
                                           rule-defs scc-info)))]
                  (update acc :ops conj (cond-> op source (assoc :source source)
-                                               (seq required) (assoc :required-rule-vars required))))
+                                               (seq required) (update :required-rule-vars (fnil into #{}) required))))
 
              ;; LRuleLookup → rule lookup op
                (instance? datahike.query.ir.LRuleLookup node)

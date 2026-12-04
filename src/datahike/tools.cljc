@@ -405,17 +405,21 @@
           (recur next-context clauses failed-clauses)
           (recur context clauses (conj failed-clauses clause)))))))
 
+(defn resolve-available
+  "Run clauses to a fixed point. Return the context and the clauses still
+   waiting for a binding. A rule frame can resume them after its next call."
+  [resolver context clauses]
+  (loop [context context clauses clauses]
+    (let [[context pending] (reduce-clauses resolver context clauses)]
+      (if (or (empty? pending) (= (count pending) (count clauses)))
+        [context pending]
+        (recur context pending)))))
+
 (defn resolve-clauses [resolver context clauses]
-  (if (empty? clauses)
-    context
-    (let [[context failed-clauses] (reduce-clauses resolver
-                                                   context
-                                                   clauses)]
-      (if (= (count failed-clauses)
-             (count clauses))
-        (log/raise "Cannot resolve any more clauses"
-                   {:clauses clauses})
-        (recur resolver context failed-clauses)))))
+  (let [[context pending] (resolve-available resolver context clauses)]
+    (if (seq pending)
+      (log/raise "Cannot resolve any more clauses" {:clauses pending})
+      context)))
 
 (defn group-by-step
   "Create a step function to use with `transduce` for grouping values"

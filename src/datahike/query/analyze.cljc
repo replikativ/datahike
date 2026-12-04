@@ -30,6 +30,9 @@
     (concat inputs (nnext head))
     (rest head)))
 
+(defn rule-signature [head]
+  [(count (rule-params head)) (count (required-rule-params head))])
+
 (defn required-call-vars [branches args]
   (when-let [inputs (seq (required-rule-params (ffirst branches)))]
     (when-not (= (count args) (count (rule-params (ffirst branches))))

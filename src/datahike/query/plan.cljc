@@ -1588,7 +1588,7 @@
     ;; var is bound (covers a collection/tuple :in root, seeded from bound-vars).
     (let [free-args (filterv analyze/free-var? (:call-args op))]
       (cond
-        (:required-rule-vars op) [(:required-rule-vars op) :all]
+        (seq (:required-rule-vars op)) [(:required-rule-vars op) :all]
         (some #(not (analyze/free-var? %)) (:call-args op)) [#{} :none]
         (seq free-args)                                     [(set free-args) :any]
         :else                                               [#{} :none]))
