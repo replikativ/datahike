@@ -744,6 +744,38 @@
 #?(:clj (declare ^:private key-has-bigdec?))
 (declare scale-sensitive-key)
 
+(defn- same-cached-form?
+  "Two equal cache keys can expose different types, metadata, or decimal scales
+   to query functions. Compare the original forms, including nested data."
+  [a b]
+  (or (identical? a b)
+      (cond
+        #?(:clj (not= (class a) (class b)) :cljs (not= (type a) (type b))) false
+        (let [ma (meta a) mb (meta b)]
+          (and (not (identical? ma mb))
+               (not (and (= ma mb) (same-cached-form? ma mb))))) false
+        #?@(:clj [(instance? java.math.BigDecimal a)
+                  (.equals ^Object a b)])
+        (not (coll? a)) (= a b)
+        ;; A function can observe the iteration order of equal maps and sets.
+        :else (loop [xs (seq a) ys (seq b)]
+                (cond
+                  (nil? xs) (nil? ys)
+                  (nil? ys) false
+                  (same-cached-form? (first xs) (first ys)) (recur (next xs) (next ys))
+                  :else false)))))
+
+;; Reuse the persistent value's cached hash. Check form on an equality hit,
+;; skipping shared subtrees, instead of copying a query or input on each call.
+(deftype QueryFormKey [value]
+  #?(:clj Object :cljs IEquiv)
+  (#?(:clj equals :cljs -equiv) [_ other]
+    (and (instance? QueryFormKey other)
+         (let [v (.-value ^QueryFormKey other)]
+           (and (= value v) (same-cached-form? value v)))))
+  #?@(:clj [(hashCode [_] (hash value))]
+      :cljs [IHash (-hash [_] (hash value))]))
+
 (defn- form-memo [k f]
   ;; Clojure's =/hash on BigDecimal are scale-INSENSITIVE, so forms
   ;; differing only in constant scale (1.0M vs 1.00M) would alias one
@@ -882,7 +914,7 @@
         _     (when-not (string? qform)
                 (run! check-clause-spelling! (raw-where-clauses qform)))
         query (form-memo
-               [::qnorm qform]
+               [::qnorm (QueryFormKey. qform)]
                #(-> qform
                     ((fn [q] (if (string? q)
                                (let [q (edn/read-string q)]
@@ -4215,11 +4247,12 @@
                   (swap! query-result-cache assoc child-key child-entries))))))))))
 
 (defn memoized-parse-query [q]
-  (if-some [cached (get @query-cache q nil)]
-    cached
-    (let [qp (parse q)]
-      (vswap! query-cache assoc q qp)
-      qp)))
+  (let [k (QueryFormKey. q)]
+    (if-some [cached (get @query-cache k nil)]
+      cached
+      (let [qp (parse q)]
+        (vswap! query-cache assoc k qp)
+        qp))))
 
 (defn convert-to-return-maps [{:keys [mapping-type mapping-keys]} resultset]
   (let [mapping-keys (map #(get % :mapping-key) mapping-keys)
@@ -5452,8 +5485,7 @@
    get-or-create-plan body) — it does not make the plan data-dependent.
 
    `clauses` may embed substituted constants (substitute-consts-with-lookup-refs),
-   so the key is run through `scale-sensitive-key` to keep BigDecimals of
-   different scale distinct (Clojure `=`/`hash` would otherwise collapse them)."
+   so the key compares the forms and scales that execution can observe."
   ([db clauses bound-vars rules in-cards]
    (get-or-create-plan db clauses bound-vars rules in-cards false))
   ([db clauses bound-vars rules in-cards ordered-bindings?]
@@ -5463,16 +5495,8 @@
         ;; but it distinguishes bindings the bound-var SET cannot — e.g. a tuple
         ;; [?a ?b] (#{?a ?b}, card 1) from a relation [[?a ?b]] (#{?a ?b}, many)
         ;; — which would otherwise collide on identical clauses + bound-vars.
-        ;; scale-sensitive-key walks the whole key looking for BigDecimals.
-        ;; The prefix is form-shaped and
-        ;; stable across calls — memoize its cleanliness and only rebuild
-        ;; when it actually contains BigDecimals (folded constants).
-         key-prefix [clauses bound-vars (when rules rules) (not-empty in-cards) ordered-bindings?]
-         cache-key #?(:cljs (conj key-prefix schema-hash qr/*symbol-resolver*)
-                      :clj (if (form-memo [::bigdec-free key-prefix]
-                                          #(not (key-has-bigdec? key-prefix)))
-                             (conj key-prefix schema-hash qr/*symbol-resolver*)
-                             (scale-sensitive-key (conj key-prefix schema-hash qr/*symbol-resolver*))))]
+         key-prefix [clauses bound-vars rules (not-empty in-cards) ordered-bindings?]
+         cache-key (QueryFormKey. (conj key-prefix schema-hash qr/*symbol-resolver*))]
      (if-some [cached (get @plan-cache cache-key nil)]
        (do
          (dhm/query-planning! started :hit :success)
@@ -6879,7 +6903,7 @@
                        {:keys [components post-filters]}
                        ;; Pure function of form + binding SHAPE — memoized:
                        ;; ran on every call before (12% of point-query CPU).
-                       (form-memo [::components (:where query) in-bound-vars
+                       (form-memo [::components (QueryFormKey. (:where query)) in-bound-vars
                                    find-var-syms in-rel-var-sets]
                                   #(connected-components (:where query) in-bound-vars
                                                          find-var-syms in-rel-var-sets))]
@@ -7191,19 +7215,8 @@
         (if-not cacheable?
           (recorded :bypass uncached)
           (let [non-db-args (vec (rest args))
-                ;; scale-sensitive-key: BigDecimal args/consts of equal value but
-                ;; different scale (1.50M vs 1.500M) are `=` with equal hash in
-                ;; Clojure, so they'd share a result-cache entry and return the
-                ;; first-cached scale. Keep them distinct. The QUERY form's
-                ;; cleanliness is memoized so the per-call walk covers only
-                ;; the args (the form walk was 9% of point-query CPU).
-                cache-key #?(:cljs [query non-db-args offset limit order-by *disable-planner* qr/*symbol-resolver*]
-                             :clj (if (and (form-memo [::bigdec-free-q query]
-                                                      #(not (key-has-bigdec? query)))
-                                           (not (key-has-bigdec? non-db-args)))
-                                    [query non-db-args offset limit order-by *disable-planner* qr/*symbol-resolver*]
-                                    (scale-sensitive-key
-                                     [query non-db-args offset limit order-by *disable-planner* qr/*symbol-resolver*])))
+                cache-key (QueryFormKey. [query non-db-args offset limit order-by
+                                          *disable-planner* qr/*symbol-resolver*])
                 entry (result-cache-get db cache-key)]
             (if entry
               (recorded :hit (fn [] (:result entry)))
