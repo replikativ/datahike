@@ -15,7 +15,6 @@
    consumed by execute.cljc."
   (:require
    [clojure.set]
-   [clojure.walk]
    [datahike.db.interface :as dbi]
    [datahike.index.interface :as di]
    [datahike.query.analyze :as analyze]
@@ -25,6 +24,16 @@
    [datahike.query.plan :as plan]))
 
 #?(:clj (set! *warn-on-reflection* true))
+
+(def ^:dynamic *rule-sources*
+  "Planning database and resolved rule definitions for each invoked source.
+   Bound only while building a plan. Physical operators retain source symbols."
+  nil)
+
+(def ^:dynamic *expanding-rules*
+  "Calls currently being lowered. Supported recursive edges become LRuleLookup
+   nodes. Re-entering an LRuleCall here means expansion would never finish."
+  #{})
 
 (def ^:dynamic *scalar-input-vars*
   "The root query's scalar/tuple :in vars while lowering its top-level plan.
@@ -183,19 +192,15 @@
    - Multiple clauses:     [[?e :a ?v] [(> ?v 5)]] → use as-is
    - AND compound:         (and [?e :a ?v] ...)  → use as-is
 
-   The key distinction: a multi-clause branch has a vector as its first element
-   (Datalog clauses are vectors). A single predicate like [(= ?a 1)] has a list
-   as its first element (the function call expression).
+   A pattern whose entity is a lookup ref is one clause, even though its
+   first element is also a vector.
 
    Sub-plans are built via the full IR pipeline so each branch gets the
    logical pass (LOptionalScan recognition for get-else, etc.) before
    the physical lowering — same as top-level queries."
   [db branches bound-vars rules]
   (mapv (fn [branch]
-          (let [branch-clauses (if (and (sequential? branch)
-                                        (not (vector? (first branch))))
-                                 [branch]
-                                 (vec branch))]
+          (let [branch-clauses (if (analyze/branch-group? branch) (vec branch) [branch])]
             (plan-via-ir db branch-clauses bound-vars rules)))
         branches))
 
@@ -414,7 +419,7 @@
         const-bindings (into []
                              (keep (fn [[safe orig]]
                                      (when (not= safe orig)
-                                       [(list 'identity orig) safe])))
+                                       [(list 'identity (if (seq? orig) (list 'quote orig) orig)) safe])))
                              (map vector call-args-safe call-args))
         replacements (zipmap rule-args call-args-safe)
         ;; Resolve keyword attrs to entity refs in attribute-refs mode.
@@ -465,15 +470,7 @@
 
                               :else form))
         renamed (mapv (fn [c]
-                        (resolve-recursive
-                         (clojure.walk/postwalk
-                          (fn [x]
-                            (if (analyze/free-var? x)
-                              (if (contains? replacements x)
-                                (get replacements x)
-                                (symbol (str (name x) "__auto__" seqid)))
-                              x))
-                          c)))
+                        (resolve-recursive (analyze/rename-rule-vars c replacements seqid)))
                       clauses)
         ;; Drop a head obligation the caller COLLAPSED into `[(identity X) X]`
         ;; — see analyze/collapsed-identity-obligation?. Paired with the
@@ -487,17 +484,10 @@
 
 (defn plan-rule-op [db clause-info bound-vars rules scc-info]
   (let [[rule-name & call-args] (:clause clause-info)
-        ;; Validate: non-var rule args must be scalars (not collections/maps)
-        _ (doseq [arg call-args]
-            (when (and (not (analyze/free-var? arg))
-                       (not (nil? arg))
-                       (or (and (vector? arg)
-                                (not= 2 (count arg)))  ;; allow lookup-refs [attr val]
-                           (map? arg)
-                           (set? arg)))
-              (throw (ex-info (str "Bad format for value in pattern, must be a scalar, nil or a vector of two elements. Got: " (pr-str arg))
-                              {:error :query/where
-                               :form (:clause clause-info)}))))
+        arguments (:arguments (get *rule-sources* logical/*implicit-source*))
+        call-args (if arguments
+                    (map-indexed (fn [i arg] (get arguments [rule-name i arg] arg)) call-args)
+                    call-args)
         branches (get rules rule-name)]
     (if (not branches)
       (plan/plan-passthrough-op clause-info)
@@ -825,6 +815,7 @@
                             ;; also what makes the ground-argument-position test
                             ;; at the seed site meaningful.
                             (when (and clause
+                                       (nil? (:source op))
                                        (:ref? sinfo)
                                        (= [e v] (vec head-vars)))
                               a)))))))]
@@ -1090,6 +1081,19 @@
     (f plan))
   plan)
 
+(defn- unsupported-op [op]
+  ;; Children have already been lowered. Propagate the first concrete reason
+  ;; once at construction time, including every member of a recursive SCC.
+  (case (:op op)
+    :passthrough op
+    (:or :or-join) (some :unsupported-op (:branches op))
+    (:not :not-join) (:unsupported-op (:sub-plan op))
+    :recursive-rule (some (fn [{:keys [base-plans rec-clause-versions]}]
+                            (or (some :unsupported-op base-plans)
+                                (some :unsupported-op rec-clause-versions)))
+                          (vals (:scc-rule-plans op)))
+    nil))
+
 (defn lower
   "Lower a LogicalPlan to a physical plan map.
 
@@ -1334,8 +1338,18 @@
 
                ;; LRuleCall → delegate to plan-rule-op
                (instance? datahike.query.ir.LRuleCall node)
-               (let [ci (rule-call->classified node)]
-                 (update acc :ops conj (plan-rule-op db ci bvc rules scc-info)))
+               (let [ci (rule-call->classified node)
+                     source (:source node)
+                     implicit (or source logical/*implicit-source*)
+                     scope (get *rule-sources* source)
+                     key [implicit (:rule-name node)]
+                     op (if (contains? *expanding-rules* key)
+                          (plan/plan-passthrough-op (assoc ci :type :unsupported-recursion))
+                          (binding [logical/*implicit-source* implicit
+                                    *expanding-rules* (conj *expanding-rules* key)]
+                            (plan-rule-op (or (:db scope) db) ci bvc
+                                          (or (:rules scope) rules) scc-info)))]
+                 (update acc :ops conj (cond-> op source (assoc :source source))))
 
              ;; LRuleLookup → rule lookup op
                (instance? datahike.query.ir.LRuleLookup node)
@@ -1353,17 +1367,21 @@
                          source-sym (first clause)
                          inner-clause (vec (rest clause))
                          inner-ci (analyze/classify-clause inner-clause)
-                         inner-ci (assoc inner-ci :source source-sym)]
-                     (case (:type inner-ci)
-                       :not (let [op (plan-not-op db inner-ci not-bound-vars rules)]
-                              (update acc :ops conj (assoc op :source source-sym)))
-                       :not-join (let [op (plan-not-op db inner-ci all-clause-vars rules true)]
-                                   (update acc :ops conj (assoc op :source source-sym)))
-                       :or (update acc :ops conj
-                                   (assoc (plan-or-op db inner-ci bvc rules) :source source-sym))
-                       :or-join (update acc :ops conj
-                                        (assoc (plan-or-op db inner-ci bvc rules true) :source source-sym))
-                       (update acc :ops conj (plan/plan-passthrough-op ci))))
+                         inner-ci (assoc inner-ci :source source-sym)
+                         scope (get *rule-sources* source-sym)
+                         db (or (:db scope) db)
+                         rules (or (:rules scope) rules)]
+                     (binding [logical/*implicit-source* source-sym]
+                       (case (:type inner-ci)
+                         :not (let [op (plan-not-op db inner-ci not-bound-vars rules)]
+                                (update acc :ops conj (assoc op :source source-sym)))
+                         :not-join (let [op (plan-not-op db inner-ci all-clause-vars rules true)]
+                                     (update acc :ops conj (assoc op :source source-sym)))
+                         :or (update acc :ops conj
+                                     (assoc (plan-or-op db inner-ci bvc rules) :source source-sym))
+                         :or-join (update acc :ops conj
+                                          (assoc (plan-or-op db inner-ci bvc rules true) :source source-sym))
+                         (update acc :ops conj (plan/plan-passthrough-op ci)))))
                  ;; Regular passthrough
                    (update acc :ops conj (plan/plan-passthrough-op ci))))
 
@@ -1491,7 +1509,7 @@
         ;; predicate reading a var nothing binds, which
         ;; `datahike.query/validate-clause-bindings` now rejects BEFORE the
         ;; const fold — deterministically, and naming the offending clause.
-        ]
+        unsupported (some unsupported-op ordered-ops)]
 
     ;; Dev/test invariant gate: implied-equalities(plan) == enforced-equalities(plan).
     ;; No-op unless a checker is installed (see `*check-plan*`).
@@ -1500,5 +1518,6 @@
       :consumed-preds actual-consumed
       :classified classified
       :group-joins group-joins
-      :has-passthrough? (boolean (some #(= :passthrough (:op %)) ordered-ops))
+      :has-passthrough? (some? unsupported)
+      :unsupported-op unsupported
       :structurally-fusable? (plan/structurally-fusable? ordered-ops)})))

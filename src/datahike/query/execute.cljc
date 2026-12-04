@@ -5066,8 +5066,7 @@
 
 (defn- or-branch-rel
   "Run one or/or-join branch and reduce it to a relation over `vars`, or to
-   branch-true / branch-false when it has no column among them. nil means the
-   branch could not run at all.
+   branch-true / branch-false when it has no column among them.
 
    The boolean cases are the ones the const fold creates: `(or-join [?E] [?E
    :tag :green])` with ?E supplied through :in becomes the fully-ground
@@ -5075,17 +5074,16 @@
    BOTH outcomes to nil, and nil read as \"no such branch\" — so an
    unsatisfied branch silently made the disjunction TRUE."
   [db sub-plan branch-ctx vars]
-  (when-let [result-ctx (execute-plan sub-plan branch-ctx db)]
-    (let [rels (:rels result-ctx)]
-      (if (empty? rels)
-        ;; Nothing bound and nothing failed — vacuously satisfied. (Also keeps
-        ;; `reduce rel/hash-join` off an empty seq, which throws on arity 0.)
-        branch-true
-        (let [joined (reduce rel/hash-join rels)]
-          (or (rel/limit-rel joined vars)
-              (if (pos? (count (:tuples joined)))
-                branch-true
-                branch-false)))))))
+  (let [rels (:rels (execute-plan sub-plan branch-ctx db))]
+    (if (empty? rels)
+      ;; Nothing bound and nothing failed — vacuously satisfied. (Also keeps
+      ;; `reduce rel/hash-join` off an empty seq, which throws on arity 0.)
+      branch-true
+      (let [joined (reduce rel/hash-join rels)]
+        (or (rel/limit-rel joined vars)
+            (if (pos? (count (:tuples joined)))
+              branch-true
+              branch-false))))))
 
 (defn- combine-or-branches
   "Fold branch outcomes back into ctx. Any satisfied column-less branch makes
@@ -5095,7 +5093,7 @@
    for an unsatisfied ground clause."
   [ctx op branch-rels]
   ;; A Relation is a record, so `map?` separates it from the two keywords
-  ;; and from nil without needing the type imported on both platforms.
+  ;; without needing the type imported on both platforms.
   (let [valid (filterv map? branch-rels)]
     ;; A column-less branch beside a column-bearing one means some branch fails
     ;; to bind a declared var — an ill-formed disjunction. The base engine says
@@ -5672,7 +5670,7 @@
     (if (or (nil? scc-rule-plans) (= :unresolvable pass-rels) demand-unbounded?)
       ;; No pre-built plans — fall back to legacy
       (let [clause (:clause op)]
-        (binding [rel/*implicit-source* (get (:sources ctx) '$)]
+        (binding [rel/*implicit-source* db]
           (#?(:clj legacy/solve-rule :cljs (rel/get-legacy-fn :solve-rule)) ctx clause)))
       ;; Semi-naive fixpoint over ALL SCC rules
       ;; Uses mutable HashSet for deduplication (avoids PersistentVector allocation)
@@ -6591,10 +6589,12 @@
    Takes and returns a query context."
   [plan context db]
   (cond
+    (:has-passthrough? plan)
+    (throw (ex-info "Unsupported plan reached execution"
+                    {:error :query/unsupported-plan :op (:unsupported-op plan)}))
+
     (:ordered-stages plan)
     (reduce (fn [ctx stage] (execute-plan stage ctx db)) context (:ordered-stages plan))
-
-    (:has-passthrough? plan) nil
 
     :else
     (let [replan-fn plan/replan

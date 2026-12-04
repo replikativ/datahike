@@ -19,6 +19,10 @@
 ;; ---------------------------------------------------------------------------
 ;; Helpers
 
+(def ^:dynamic *implicit-source*
+  "Source of unqualified scans while compiling a scoped subplan."
+  '$)
+
 (defn- make-scan
   "Build an LScan from a classified pattern clause."
   [ci source]
@@ -187,6 +191,7 @@
                   ;; Function binding → LBind (or LOptionalScan for get-else)
                   :function
                   (if (and (= 'get-else (:fn-sym ci))
+                           (or (= '$ *implicit-source*) (= *implicit-source* (first (:args ci))))
                            ;; Preserve legacy `get-else` semantics: a nil
                            ;; default is rejected at runtime with
                            ;; "get-else: nil default value is not supported".
@@ -309,20 +314,20 @@
                   (let [source-sym (:source-sym ci)
                         inner (:inner-clause ci)
                         inner-ci (analyze/classify-clause inner)]
-                    (case (:type inner-ci)
-                      :pattern
+                    (cond
+                      (rule-call? inner-ci rules)
+                      (update acc :rule-nodes conj
+                              (tag-src (assoc (ir/->LRuleCall inner (:e inner-ci) (vec (rest inner))
+                                                              (:vars inner-ci))
+                                              :source source-sym) idx))
+
+                      (= :pattern (:type inner-ci))
                       (update acc :scans conj (tag-src (make-scan inner-ci source-sym) idx))
 
-                      ;; Source-prefixed NOT/OR → LPassthrough (lowering delegates)
-                      (:not :not-join :or :or-join)
-                      (update acc :passthrough-nodes conj
-                              (tag-src (ir/->LPassthrough (:clause ci) :source-prefix (:vars ci))
-                                       idx))
-
-                      ;; Other source-prefix → passthrough
-                      (update acc :passthrough-nodes conj
-                              (tag-src (ir/->LPassthrough (:clause ci) :source-prefix (:vars ci))
-                                       idx))))
+                      ;; Lowering handles source-qualified compound operators.
+                      :else (update acc :passthrough-nodes conj
+                                    (tag-src (ir/->LPassthrough (:clause ci) :source-prefix (:vars ci))
+                                             idx))))
 
                   ;; Unknown → passthrough
                   (update acc :passthrough-nodes conj

@@ -1,5 +1,5 @@
 (ns ^:no-doc datahike.query
-  #?(:cljs (:require-macros [datahike.query :refer [basic-index-selector make-vec-lookup-ref-replacer some-of substitution-expansion]]))
+  #?(:cljs (:require-macros [datahike.query :refer [basic-index-selector make-vec-lookup-ref-replacer substitution-expansion]]))
   (:require
    [#?(:cljs cljs.reader :clj clojure.edn) :as edn]
    [clojure.set :as set]
@@ -270,18 +270,12 @@
        (symbol? (first clause))
        (= \$ (first (name (first clause))))))
 
-(defn- data-pattern-clause?
-  "`[e a v tx added]`, possibly with a lookup ref in e. A function/predicate
-   clause `[(f ?x) ?y]` has a seq head and is excluded."
-  [clause]
-  (and (vector? clause)
-       (not (seq? (first clause)))))
-
 (defn- constant-output-clause?
   "A scalar constant output is an equality constraint. Vectors remain binding
    forms; quoted collections are constants. Do not walk into call arguments."
   [clause]
   (and (sequential? clause) (= 2 (count clause)) (seq? (first clause))
+       (symbol? (ffirst clause))
        (let [out (second clause)]
          (or (analyze/quote-form? out)
              (and (not (symbol? out)) (not (sequential? out)))))))
@@ -333,7 +327,7 @@
               (blank-rule-call? clause) true
               (repeated-var-rule-call? clause) true
               (source-prefixed-clause? clause) (pattern-needs-rewrite? (vec (rest clause)))
-              (data-pattern-clause? clause)    (pattern-needs-rewrite? clause)
+              (analyze/data-pattern? clause)  (pattern-needs-rewrite? clause)
               (and (seq? clause) (#{'not 'and 'or} (first clause)))
               (where-needs-normalization? (rest clause))
              ;; `(not-join [vars] body…)` / `(or-join [vars] branches…)` — the
@@ -418,7 +412,7 @@
   [clause]
   (when (and (vector? clause) (nil? (rule-call-args clause)))
     (let [off (if (source-prefixed-clause? clause) 1 0)]
-      (when (and (data-pattern-clause? (if (zero? off) clause (subvec clause 1)))
+      (when (and (analyze/data-pattern? (if (zero? off) clause (subvec clause 1)))
                  (> (count clause) (+ 4 off)))
         (let [x (nth clause (+ 4 off))]
           (when (analyze/free-var? x) x))))))
@@ -428,7 +422,7 @@
   [clause]
   (when (and (vector? clause) (nil? (rule-call-args clause)))
     (let [off (if (source-prefixed-clause? clause) 1 0)]
-      (when (data-pattern-clause? (if (zero? off) clause (subvec clause 1)))
+      (when (analyze/data-pattern? (if (zero? off) clause (subvec clause 1)))
         (filter analyze/free-var? (take 4 (drop off clause)))))))
 
 (defn- added-vars-to-separate
@@ -533,12 +527,12 @@
 
     (source-prefixed-clause? clause)
     (let [pattern (vec (rest clause))]
-      (if (and (data-pattern-clause? pattern) (pattern-needs-rewrite? pattern))
+      (if (and (analyze/data-pattern? pattern) (pattern-needs-rewrite? pattern))
         (let [[pattern' preds] (rewrite-pattern pattern fresh!)]
           (cons (into [(first clause)] pattern') preds))
         [clause]))
 
-    (data-pattern-clause? clause)
+    (analyze/data-pattern? clause)
     (if (pattern-needs-rewrite? clause)
       (let [[pattern' preds] (rewrite-pattern clause fresh!)]
         (cons pattern' preds))
@@ -2056,16 +2050,14 @@
   [where]
   (let [found (volatile! #{})
         fn-bound (volatile! #{})
-        src? (fn [x] (and (symbol? x) (= \$ (first (name x)))))
-        lookup-ref? (fn [x] (and (vector? x) (keyword? (first x))))]
+        src? (fn [x] (and (symbol? x) (= \$ (first (name x)))))]
     (letfn [(pattern [form]
               (let [a (second form)]
                 (when (and (symbol? a) (= \? (first (name a)))) (vswap! found conj a))))
             (clause [form]
               (cond
                 ;; a data pattern, its entity possibly an inline lookup ref
-                (and (vector? form) (seq form)
-                     (or (not (sequential? (first form))) (lookup-ref? (first form))))
+                (analyze/data-pattern? form)
                 (pattern (if (src? (first form)) (subvec form 1) form))
 
                 (and (seq? form) (src? (first form))) (clause (rest form))
@@ -2086,9 +2078,7 @@
                 :else nil))
             (branch [form]
               ;; an `or` branch may be a vector of clauses
-              (if (and (vector? form) (sequential? (first form))
-                       (not (lookup-ref? (first form)))
-                       (not (seq? (first form))))
+              (if (analyze/branch-group? form)
                 (run! clause form)
                 (clause form)))]
       (run! clause where))
@@ -2498,13 +2488,6 @@
 
 (def rule-seqid (atom 0))
 
-#?(:clj
-   (defmacro some-of
-     ([] nil)
-     ([x] x)
-     ([x & more]
-      `(let [x# ~x] (if (nil? x#) (some-of ~@more) x#)))))
-
 (defn expand-rule [clause context _used-args]
   (let [[rule & call-args] clause
         seqid (swap! rule-seqid inc)
@@ -2518,17 +2501,10 @@
     [(for [branch branches
            :let [[[_ & rule-args] & clauses] branch
                  replacements (zipmap rule-args call-args-new)]]
-       (let [subst #(walk/postwalk
-                     (fn [x] (if (free-var? x)
-                               (some-of
-                                (replacements x)
-                                (symbol (str (name x) "__auto__" seqid)))
-                               x))
-                     %)]
-         (keep (fn [c]
-                 (let [c' (subst c)]
-                   (when-not (analyze/collapsed-identity-obligation? c c') c')))
-               clauses)))
+       (keep (fn [c]
+               (let [c' (analyze/rename-rule-vars c replacements seqid)]
+                 (when-not (analyze/collapsed-identity-obligation? c c') c')))
+             clauses))
      consts]))
 
 (defn remove-pairs [xs ys]
@@ -2607,8 +2583,12 @@
               (recur (next stack) (sum-rel rel new-rel) new-stats))
 
             ;; has rule -> add guards -> check if dead -> expand rule -> push to stack, recur
-            (let [[rule & call-args] rule-clause
-                  guards (rule-gen-guards rule-clause (:used-args frame))
+            (let [source (when (source? (first rule-clause)) (first rule-clause))
+                  call (if source (next rule-clause) rule-clause)
+                  [rule & call-args] call
+                  ;; The same predicate on two sources denotes two relations.
+                  guard-key (if source [source rule] rule)
+                  guards (rule-gen-guards (cons guard-key call-args) (:used-args frame))
                   [active-gs pending-gs] (split-guards (concat (:prefix-clauses frame) clauses)
                                                        (concat guards (:pending-guards frame)))]
               (if (some #(= % '[(-differ?)]) active-gs)     ;; trivial always false case like [(not= [?a ?b] [?a ?b])]
@@ -2625,16 +2605,20 @@
                     (recur (next stack) rel new-stats)
 
                     ;; need to expand rule to branches
-                    (let [used-args (assoc (:used-args frame) rule
-                                           (conj (get (:used-args frame) rule []) call-args))
-                          [branches rule-consts] (expand-rule rule-clause context used-args)]
+                    (let [used-args (update (:used-args frame) guard-key (fnil conj []) call-args)
+                          [branches rule-consts] (expand-rule call context used-args)]
                       (recur (concat
                               (for [branch branches]
-                                (let [[bindings body] (split-literal-bindings branch)]
+                                (let [[bindings body] (split-literal-bindings branch)
+                                      body (if bindings (into bindings body) body)
+                                      ;; Only the callee inherits the qualifier. The
+                                      ;; continuation already has the caller's scope.
+                                      body (if source
+                                             (mapv #(if (source? (first %)) % (cons source %)) body)
+                                             body)]
                                   {:prefix-clauses prefix-clauses
                                    :prefix-context (update prefix-context :consts merge rule-consts)
-                                   :clauses (concatv (if bindings (into bindings body) body)
-                                                     next-clauses)
+                                   :clauses (concatv body next-clauses)
                                    :used-args used-args
                                    :pending-guards pending-gs
                                    :clause branch}))
@@ -3559,6 +3543,9 @@
       (cond-> (update context :rels collapse-rels new-rel)
         (:stats context) (assoc :tmp-stats {:type :lookup})))))
 
+(defn- resolve-or-branch [context branch]
+  (resolve-clause context (if (analyze/branch-group? branch) (cons 'and branch) branch)))
+
 (defn -resolve-clause*
   ([context clause]
    (-resolve-clause* context clause clause))
@@ -3585,7 +3572,7 @@
      '[or *] ;; (or ...)
      (let [[_ & branches] clause
            context' (assoc context :stats [])
-           contexts (mapv #(resolve-clause context' %) branches)
+           contexts (mapv #(resolve-or-branch context' %) branches)
            branch-rel (union-branch-rels (map #(join-rels (:rels %)) contexts))]
        (cond-> (if branch-rel (assoc context :rels [branch-rel]) context)
          (:stats context) (assoc :tmp-stats {:type :or
@@ -3604,7 +3591,7 @@
                             (assoc :stats [])
                             (limit-context vars))
            contexts (map #(-> join-context
-                              (resolve-clause %)
+                              (resolve-or-branch %)
                               (limit-context vars))
                          branches)
            branch-rel (union-branch-rels
@@ -4401,23 +4388,28 @@
    collection (ident / lookup-ref candidate). Conservative on unknown forms.
    Schema-independent, so the answer is memoizable per clause form."
   [clauses]
-  (letfn [(pattern? [c] (and (vector? c) (not (sequential? (first c)))))
-          (candidate-e? [x] (not (or (nil? x) (symbol? x) (number? x))))
-          (candidate-v? [x] (or (keyword? x) (coll? x)))
-          (scan-pattern [c]
-            (let [c (if (and (symbol? (first c)) (= \$ (first (name (first c)))))
-                      (vec (rest c))
-                      c)]
-              (or (candidate-e? (get c 0))
-                  (candidate-v? (get c 2))
-                  (coll? (get c 3)))))
+  (letfn [(scan-pattern [c]
+            ;; The parser strips the optional source and tags variables and
+            ;; blanks separately. Only constants have a :value. This scan is
+            ;; memoized by form and never resolves an ID against a database.
+            (let [[e a v tx] (:pattern (dpi/parse-pattern c))
+                  entity (:value e)
+                  value (:value v)
+                  transaction (:value tx)]
+              (or (not (or (nil? entity) (symbol? entity) (number? entity)))
+                  (coll? (:value a))
+                  (keyword? value) (coll? value)
+                  (keyword? transaction) (coll? transaction))))
+          (scan-branch [b]
+            (if (analyze/branch-group? b) (some scan-clause b) (scan-clause b)))
           (scan-clause [c]
             (cond
-              (pattern? c) (scan-pattern c)
-              ;; [[:ident v] :attr ?v] — inline lookup-ref in e position IS a
-              ;; data pattern (vector first element); only a SEQ first element
-              ;; ((f …) call form) marks a predicate/function clause.
-              (and (vector? c) (vector? (first c))) true
+              (source-prefixed-clause? c)
+              (let [body (rest c)]
+                (if (named-clause-head? (first body))
+                  (scan-clause body)
+                  (scan-pattern c)))
+              (analyze/data-pattern? c) (scan-pattern c)
               ;; predicate/function vector [(f …) …] — untouched by the walk
               (vector? c) false
               (sequential? c)
@@ -4425,13 +4417,9 @@
                 (cond
                   (not (symbol? h)) true
                   (#{'not 'and} h) (boolean (some scan-clause (rest c)))
-                  (#{'not-join 'or-join} h) (boolean (some scan-clause (drop 2 c)))
-                  (= 'or h) (boolean (some (fn [b]
-                                             (if (and (sequential? b) (sequential? (first b)))
-                                               (some scan-clause b)
-                                               (scan-clause b)))
-                                           (rest c)))
-                  (= \$ (first (name h))) (scan-pattern (vec c))
+                  (= 'not-join h) (some scan-clause (drop 2 c))
+                  (= 'or-join h) (some scan-branch (drop 2 c))
+                  (= 'or h) (some scan-branch (rest c))
                   ;; rule call — const substitution only, no-op with empty consts
                   :else false))
               :else true))]
@@ -4473,7 +4461,7 @@
                  (cons src-sym (resolve-clause src-db inner)))
 
               ;; Data pattern: [e a v ...]
-               (and (vector? clause) (not (sequential? (first clause))))
+               (analyze/data-pattern? clause)
                (let [had-consts? (some #(and (symbol? %) (contains? consts %)) clause)
                      substituted (if had-consts?
                                    (mapv (fn [x]
@@ -4484,27 +4472,11 @@
                                    clause)
                     ;; Use lenient resolution when consts were substituted (values might be invalid),
                     ;; UNLESS the entity position is a lookup ref — those should throw on missing entities.
-                     has-lookup-ref-entity? (and had-consts?
-                                                 (let [e (first substituted)]
-                                                   (and (sequential? e) (= 2 (count e)) (keyword? (first e)))))
-                     resolved (if (or (not had-consts?) has-lookup-ref-entity?)
+                     strict? (or (not had-consts?) (lookup-ref? (first substituted)))
+                     resolved (if strict?
                                 (resolve-pattern-lookup-refs resolve-db substituted)
                                 (resolve-pattern-lookup-refs-or-nil resolve-db substituted))]
                  (or resolved substituted))
-
-              ;; Data pattern where first elem is a lookup ref
-              ;; e.g., [[:name "Ivan"] :age ?v]
-               (and (vector? clause) (vector? (first clause))
-                    (= 2 (count (first clause))))
-              ;; Inline lookup refs use strict resolution (should throw on missing
-              ;; entities). Consts are written into the rest of the pattern as in
-              ;; any other: a folded attribute input left there as a variable was
-              ;; bound by nothing, and `[[:uid "u0"] ?a ?v]` returned every attribute.
-               (resolve-pattern-lookup-refs
-                resolve-db
-                (into [(first clause)]
-                      (map (fn [x] (if (and (symbol? x) (contains? consts x)) (get consts x) x)))
-                      (rest clause)))
 
               ;; (not ...) / (not-join [...] ...)
                (and (sequential? clause) (symbol? (first clause))
@@ -4519,14 +4491,14 @@
                     (#{'or 'or-join} (first clause)))
                (if (= 'or (first clause))
                  (cons 'or (map (fn [branch]
-                                  (if (and (sequential? branch) (sequential? (first branch)))
+                                  (if (analyze/branch-group? branch)
                                     (mapv (partial resolve-clause resolve-db) branch)
                                     (resolve-clause resolve-db branch)))
                                 (rest clause)))
                  (let [[_ join-vars & branches] clause]
                    (list* 'or-join join-vars
                           (map (fn [branch]
-                                 (if (and (sequential? branch) (sequential? (first branch)))
+                                 (if (analyze/branch-group? branch)
                                    (mapv (partial resolve-clause resolve-db) branch)
                                    (resolve-clause resolve-db branch)))
                                branches))))
@@ -4637,7 +4609,7 @@
       :function      (analyze/extract-vars (:binding ci))
       :and           (into #{} (mapcat clause-output-vars) (:sub-clauses ci))
       :or            (into #{} (mapcat (fn [b]
-                                         (if (and (sequential? b) (sequential? (first b)))
+                                         (if (analyze/branch-group? b)
                                            (into #{} (mapcat clause-output-vars) b)
                                            (clause-output-vars b))))
                            (:branches ci))
@@ -4649,38 +4621,45 @@
 (defn- branch-clauses
   "A branch of an or/or-join is either a single clause or a seq of them."
   [b]
-  (if (and (sequential? b) (sequential? (first b))) (vec b) [b]))
+  (if (analyze/branch-group? b) (vec b) [b]))
 
-(defn- some-nested-conjunction
-  "Apply `f` to the active source and body of each reachable nested scope."
+(declare planner-origin-db plan-rule-literals)
+
+(defn- nested-planner-scope
+  "Check scoped execution requirements and record rules reached from this component."
   [context clauses f]
-  (let [visited (volatile! #{})]
+  (let [visited (volatile! #{})
+        arguments (volatile! {})]
     (letfn [(visit [source body]
               (or (f source body) (some #(nested? source %) body)))
-            (visit-branch [source branch]
-              (if (and (vector? branch) (vector? (first branch))
-                       (not (lookup-ref? (first branch))))
-                (visit source branch)
-                (visit source [branch])))
             (nested? [source clause]
               (if (rule? context clause)
-                (let [[source rule] (if (source? (first clause))
-                                      [(first clause) (second clause)]
-                                      [source (first clause)])
+                (let [qualified? (source? (first clause))
+                      [source call] (if qualified? [(first clause) (rest clause)] [source clause])
+                      rule (first call)
                       key [source rule]]
-                  (when-not (contains? @visited key)
-                    (vswap! visited conj key)
-                    (some #(visit source (rest %)) (get (:rules context) rule))))
+                  (cond
+                    (and (not= '$ source) (nil? (planner-origin-db (get (:sources context) source))))
+                    "rule source has no planner-eligible database"
+
+                    (plan-rule-literals context source call arguments)
+                    "a literal rule argument requires slot-specific resolution"
+
+                    (not (contains? @visited key))
+                    (do (vswap! visited conj key)
+                        (some #(visit source (rest %)) (get (:rules context) rule)))))
                 (when (and (sequential? clause)
-                           (or (seq? clause) (source? (first clause))))
+                           (or (named-clause-head? (first clause)) (source? (first clause))))
                   (if (source? (first clause))
                     (visit (first clause) [(if (vector? clause) (subvec clause 1) (rest clause))])
                     (let [{:keys [type sub-clauses branches]} (analyze/classify-clause clause)]
                       (case type
                         (:and :not :not-join) (visit source sub-clauses)
-                        (:or :or-join) (some #(visit-branch source %) branches)
+                        (:or :or-join) (some #(visit source (branch-clauses %)) branches)
                         nil))))))]
-      (some #(nested? '$ %) clauses))))
+      (let [reason (some #(nested? '$ %) clauses)]
+        (when (or reason (seq @visited))
+          {:reason reason :rule-scopes @visited :arguments (not-empty @arguments)})))))
 
 ;; ---------------------------------------------------------------------------
 ;; A scalar :in var inside an or-join / not-join that does not declare it
@@ -5014,7 +4993,7 @@
                 (= e v) (conj :entity)
                 (= tx v) (conj :entity)
                 (= a v) (conj :attribute)
-                (= val v) (conj (value-use a))
+                (= val v) (conj :value-slot (value-use a))
                 (and (= val v) (keyword-attribute? db a)) (conj :keyword-output)))
             (foreign-pattern-uses [source [e a val tx] v]
               (cond-> #{}
@@ -5044,8 +5023,7 @@
               (cond
                 (not (mentions? clause v)) #{}
                 ;; data pattern
-                (and (vector? clause)
-                     (or (not (sequential? (first clause))) (lookup-ref? (first clause))))
+                (analyze/data-pattern? clause)
                 (if (and (symbol? (first clause)) (source? (first clause)))
                   (if (identical? db (get (:sources context-in) (first clause)))
                     (pattern-uses (vec (rest clause)) v)
@@ -5057,7 +5035,9 @@
                 (into #{} (mapcat #(branch-uses % v)) (drop 2 clause))
                 ;; source-prefixed rule call or negation: another source
                 (and (seq? clause) (source? (first clause)))
-                (if (= '$ (first clause)) (uses (rest clause) v) #{:unknown})
+                (if (identical? db (get (:sources context-in) (first clause)))
+                  (uses (rest clause) v)
+                  #{:unknown})
                 (and (seq? clause) (symbol? (first clause)))
                 (rule-uses clause v)
                 (and (vector? clause) (sequential? (first clause)))
@@ -5073,12 +5053,45 @@
             (branch-uses [c v]
               ;; an `or` branch may be a vector of clauses; a pattern whose
               ;; entity is a lookup ref also starts with a vector, of a keyword
-              (if (and (vector? c) (vector? (first c)) (not (lookup-ref? (first c))))
+              (if (analyze/branch-group? c)
                 (walk c v)
                 (uses c v)))
             (walk [clauses v]
               (into #{} (mapcat #(uses % v)) clauses))]
       (walk clauses v))))
+
+(defn- plan-rule-literals
+  "Record a source-local constant only when every consuming branch agrees on
+   its representation. Return truthy when comparison or validation needs rows."
+  [context source [rule & args] arguments]
+  (some (fn [[i arg]]
+          (when (or (attr? arg) (coll? arg))
+            (let [db (get (:sources context) source)
+                  uses (into #{} (mapcat (fn [[head & body]]
+                                           (let [params (mapcat #(if (vector? %) % [%]) (rest head))]
+                                             (ident-uses db context body (nth params i nil)))))
+                             (get (:rules context) rule))
+                  roles (disj uses :value-slot)
+                  slot (cond
+                         (= roles #{:entity}) :entity
+                         (= roles #{:attribute}) :attribute)]
+              (cond
+                slot
+                (let [value (when (dbu/db? db)
+                              (case slot
+                                :entity (let [v (rel/entity-slot-value db true true arg)]
+                                          (when (number? v) v))
+                                :attribute (let [v (rel/attribute-slot-value db arg nil)]
+                                             (when (or (number? v) (keyword? v) (string? v)) v))))]
+                  (if (some? value)
+                    (do (vswap! arguments assoc-in [source [rule i arg]] value) false)
+                    true))
+
+                (some #{:unknown :entity :attribute} roles) true
+                ;; Datom value validation depends on the attribute schema.
+                (and (contains? uses :value-slot) (vector? arg) (not= 2 (count arg))) true
+                :else false))))
+        (map-indexed vector args)))
 
 (defn- entity-input-plan
   "Which ident or lookup-ref :in variables the planner resolves to entities up
@@ -5153,7 +5166,7 @@
 (defn- row-binding [clause source]
   (when (vector? clause)
     (let [{:keys [type a v fn-sym args binding source-sym inner-clause]}
-          (analyze/classify-clause (if (lookup-ref? (first clause)) (assoc clause 0 '_) clause))]
+          (analyze/classify-clause clause)]
       (case type
         :source-prefix (recur inner-clause source-sym)
         :pattern (when (or (free-var? a) (number? a) (and (free-var? v) (keyword? a)))
@@ -5276,7 +5289,7 @@
        (every? (fn [clause]
                  (and (vector? clause)
                       (let [[head attr value] clause]
-                        (if (seq? head)
+                        (if (not (analyze/pattern-head? head))
                           (and (= 2 (count clause))
                                (symbol? (first head))
                                (not (free-var? (first head)))
@@ -5313,20 +5326,25 @@
             order-sensitive? (or (= :keyword-as-entity slot)
                                  (binding-order-sensitive? db context-in clauses))
             ordered? (and order-sensitive? (ordered-binding-scope? db context-in clauses))
-            reason (or (when-not (and ordered? (= :keyword-as-entity slot))
-                         (slot-requirement-reason slot))
-                       (when (and order-sensitive? (not ordered?))
-                         "a binding's representation depends on clause order")
-                       (some-nested-conjunction
-                        context-in clauses
-                        (fn [source body]
-                          (let [source-db (get (:sources context-in) source)]
-                            (or (when (some analyze/literal-function-binding? body)
-                                  "a nested scope has runtime literal bindings")
-                                (when (dbu/db? source-db)
-                                  (or (slot-requirement-reason (planner-slot-requirement source-db context-in source body))
-                                      (when (binding-order-sensitive? source-db context-in body)
-                                        "a nested binding's representation depends on clause order"))))))))]
+            local-reason (or (when-not (and ordered? (= :keyword-as-entity slot))
+                               (slot-requirement-reason slot))
+                             (when (and order-sensitive? (not ordered?))
+                               "a binding's representation depends on clause order"))
+            scope (when-not local-reason
+                    (nested-planner-scope
+                     context-in clauses
+                     (fn [source body]
+                       (let [source-db (get (:sources context-in) source)]
+                         (or (when (some analyze/literal-function-binding? body)
+                               "a nested scope has runtime literal bindings")
+                             (when (dbu/db? source-db)
+                               (or (slot-requirement-reason (planner-slot-requirement source-db context-in source body))
+                                   (when (binding-order-sensitive? source-db context-in body)
+                                     "a nested binding's representation depends on clause order"))))))))
+            reason (or local-reason (:reason scope))
+            context-in (cond-> context-in
+                         (:rule-scopes scope) (assoc :plan-rule-scopes (:rule-scopes scope))
+                         (:arguments scope) (assoc :rule-arguments (:arguments scope)))]
         (cond
           reason {:reason reason}
           ordered? {:context (assoc context-in :ordered-bindings? true)}
@@ -5346,6 +5364,21 @@
                 (if ambiguous?
                   {:reason "two inputs of one variable name the same entity"}
                   {:context ctx :reverse-map originals})))))))))
+
+(defn- resolved-plan-rules
+  "Resolve literal pattern slots before caching a plan. A rule may execute
+   against a different snapshot on the next call. Include its resolved body
+   in the existing plan key, and leave uncalled rules unevaluated."
+  [sources rules db scopes]
+  (if (empty? scopes)
+    (not-empty rules)
+    (reduce (fn [rules [_ name]]
+              (let [resolve-body (fn [[head & body :as branch]]
+                                   (let [resolved (substitute-consts-with-lookup-refs
+                                                   db body {} (when (next sources) sources))]
+                                     (if (identical? body resolved) branch (into [head] resolved))))]
+                (update rules name #(mapv resolve-body %))))
+            rules scopes)))
 
 (defn- create-plan-via-ir
   "Build a plan using the IR pipeline: logical IR → lowering.
@@ -5368,7 +5401,7 @@
    so keep competing producers involving either in reference order."
   [db {:keys [bindings last-function-stage] :as state} clause]
   (let [[head attr value] clause
-        call? (seq? head)
+        call? (not (analyze/pattern-head? head))
         inputs (when call? (filter free-var? (rest head)))]
     (when (every? #(contains? bindings %) inputs)
       (let [outputs (if call?
@@ -5411,7 +5444,9 @@
         (recur (next remaining)
                (into bound (mapcat clause-output-vars) stage)
                (conj plans (create-plan-via-ir db stage bound rules in-cards)))
-        {:ordered-stages plans :ops (into [] (mapcat :ops) plans)}))))
+        (let [unsupported (some :unsupported-op plans)]
+          {:ordered-stages plans :ops (into [] (mapcat :ops) plans)
+           :unsupported-op unsupported :has-passthrough? (some? unsupported)})))))
 
 #?(:clj
    (defn- key-has-bigdec?
@@ -5489,13 +5524,19 @@
   ([db clauses bound-vars rules in-cards]
    (get-or-create-plan db clauses bound-vars rules in-cards false))
   ([db clauses bound-vars rules in-cards ordered-bindings?]
+   (get-or-create-plan db clauses bound-vars rules in-cards ordered-bindings? nil))
+  ([db clauses bound-vars rules in-cards ordered-bindings? source-plans]
    (let [started (dhm/query-timer)
          schema-hash (hash (dbi/-schema db))
         ;; `in-cards` is part of the key: it is value-independent (shape-only),
         ;; but it distinguishes bindings the bound-var SET cannot — e.g. a tuple
         ;; [?a ?b] (#{?a ?b}, card 1) from a relation [[?a ?b]] (#{?a ?b}, many)
         ;; — which would otherwise collide on identical clauses + bound-vars.
-         key-prefix [clauses bound-vars rules (not-empty in-cards) ordered-bindings?]
+         key-prefix (cond-> [clauses bound-vars rules (not-empty in-cards) ordered-bindings?]
+                      source-plans (conj (reduce-kv (fn [m src {:keys [db rules arguments]}]
+                                                      (assoc m src [(dbi/-schema db) (:attribute-refs? (dbi/-config db))
+                                                                    rules arguments]))
+                                                    {} source-plans)))
          cache-key (QueryFormKey. (conj key-prefix schema-hash qr/*symbol-resolver*))]
      (if-some [cached (get @plan-cache cache-key nil)]
        (do
@@ -5503,7 +5544,8 @@
          cached)
        (try
          (let [create-plan (if ordered-bindings? create-ordered-binding-plan create-plan-via-ir)
-               plan (-> (create-plan db clauses bound-vars rules in-cards)
+               plan (-> (binding [lower/*rule-sources* source-plans]
+                          (create-plan db clauses bound-vars rules in-cards))
                      ;; per-plan compiled-program slot: the direct executor
                      ;; caches its per-[find-vars consts-keys] compilation here
                      ;; (see execute/direct-program), so repeated executions of
@@ -5518,6 +5560,27 @@
          (catch #?(:clj Exception :cljs :default) e
            (dhm/query-planning! started :miss :error)
            (throw e)))))))
+
+(defn- plan-for-context
+  "Resolve literal slots against their actual source snapshots. Only planning
+   statistics and schema come from the origin of a temporal view."
+  [plan-db db where context qin]
+  (let [{:keys [sources rules plan-rule-scopes rule-arguments]} context
+        by-source (when (seq plan-rule-scopes) (group-by first plan-rule-scopes))
+        primary-rules (resolved-plan-rules sources rules db (get by-source '$))
+        foreign (dissoc by-source '$)
+        source-plans (when (or (seq foreign) rule-arguments)
+                       (reduce-kv (fn [m src scopes]
+                                    (let [view (get sources src)]
+                                      (assoc m src {:db (planner-origin-db view)
+                                                    :rules (resolved-plan-rules sources rules view scopes)
+                                                    :arguments (get rule-arguments src)})))
+                                  {'$ {:db plan-db :rules primary-rules :arguments (get rule-arguments '$)}} foreign))
+        clauses (substitute-consts-with-lookup-refs db where (:consts context)
+                                                    (when (next sources) sources))]
+    (get-or-create-plan plan-db clauses (context-bound-vars context) primary-rules
+                        (form-memo [::in-cards qin] #(in-card-seed qin))
+                        (boolean (:ordered-bindings? context)) source-plans)))
 
 (def ^:dynamic *profile?* false)
 
@@ -5758,12 +5821,8 @@
                ;; :eavt/:avet indexes; plan against the origin, mirroring
                ;; execute-plan's (planner-origin-db …).
                plan-db (planner-origin-db db)
-               clauses (substitute-consts-with-lookup-refs db (:where query) (:consts context-in))
-               ;; The SAME cached plan execution will use — create-plan-via-ir
-               ;; here could diverge from a previously cached plan.
-               ordered-bindings? (boolean (:ordered-bindings? (:context routing)))
-               plan (get-or-create-plan plan-db clauses bound-vars rules
-                                        (form-memo [::in-cards qin] #(in-card-seed qin)) ordered-bindings?)
+               ordered-bindings? (:ordered-bindings? (:context routing))
+               plan (plan-for-context plan-db db (:where query) (:context routing) qin)
                find-elements (dpip/find-elements qfind)
                has-aggs? (some #(instance? Aggregate %) find-elements)
                has-pull? (some #(instance? Pull %) find-elements)
@@ -5793,7 +5852,9 @@
                       aggregate-fast? "aggregate-fast-path if primary ordered/secondary/columnar execution accepts (runtime probe); else relation"
                       ordered-bindings? "relation — costed stages preserve binding order"
                       :else     "relation — execute-plan over relations")]
-           (str (header "planned" path) (format-plan-ops (:ops plan) 0) "\n"))))
+           (if-let [unsupported (:unsupported-op plan)]
+             (str (header "legacy (relational)" nil) "unsupported clause " (pr-str (:clause unsupported)) "\n")
+             (str (header "planned" path) (format-plan-ops (:ops plan) 0) "\n")))))
      :cljs (throw (ex-info "explain is not supported in ClojureScript" {}))))
 
 ;; ---------------------------------------------------------------------------
@@ -6850,6 +6911,7 @@
         resolved (when planner-eligible?
                    (resolve-planner-inputs primary-db context-in query multi-source?))
         use-planner? (some? (:context resolved))
+        relational-context context-in
         [context-in lookup-ref-reverse-map] (if use-planner?
                                               [(:context resolved) (:reverse-map resolved)]
                                               [context-in nil])
@@ -7012,22 +7074,11 @@
           (dhm/query-engine! :planner :cartesian)
           split-result)
 
-        (if (and use-planner?
-               ;; Nested temporal wrappers (e.g. (d/history (d/as-of ...))) → legacy
-                 (planner-origin-db primary-db))
+        (if-let [plan (when-let [plan-db (when use-planner? (planner-origin-db primary-db))]
+                        (let [plan (plan-for-context plan-db primary-db (:where query) context-in qin)]
+                          (when-not (:unsupported-op plan) plan)))]
           (let [db primary-db
-              ;; For temporal wrappers, use origin-db for plan creation (schema, index stats)
-                plan-db (planner-origin-db db)
-                bound-vars (context-bound-vars context-in)
-              ;; Use the actual db (not origin) for lookup-ref resolution — temporal
-              ;; DBs (history) can resolve retracted entities that origin-db can't.
-              ;; For multi-source, pass sources so each clause resolves against its source db.
-                clauses (substitute-consts-with-lookup-refs db (:where query) (:consts context-in)
-                                                            (when multi-source? (:sources context-in)))
-                rules (not-empty (:rules context-in))
-                ordered-bindings? (boolean (:ordered-bindings? context-in))
-                plan (get-or-create-plan plan-db clauses bound-vars rules
-                                         (form-memo [::in-cards qin] #(in-card-seed qin)) ordered-bindings?)]
+                ordered-bindings? (:ordered-bindings? context-in)]
 
           ;; Try paths in order of preference:
           ;; 1. Direct HashSet (non-aggregate simple queries)
@@ -7124,7 +7175,7 @@
                     result)))))
 
         ;; Legacy engine
-          (let [result (execute-legacy context-in query qfind find-elements all-vars result-arity
+          (let [result (execute-legacy relational-context query qfind find-elements all-vars result-arity
                                        order-spec offset limit stats? qreturnmaps)]
             (dhm/query-engine! :base :relation)
             #?(:clj
@@ -7177,7 +7228,8 @@
                          bound-vars (context-bound-vars context-in)
                          plan (get-or-create-plan db clauses bound-vars nil
                                                   (form-memo [::in-cards qin] #(in-card-seed qin)) false)]
-                     (when (and (empty? (:rels context-in))
+                     (when (and (nil? (:unsupported-op plan))
+                                (empty? (:rels context-in))
                                 (seq (:ops plan)))
                        (when-let [result (try-secondary-index-aggregate db plan find-elements)]
                          (dhm/query-engine! :secondary-index :aggregate)
