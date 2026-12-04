@@ -9,6 +9,10 @@ When something is added, it's typically marked *Experimental*. When the API cont
 - The relational query engine terminates on finite left-recursive reachability
   queries, including cyclic graphs and rules with required inputs. Positive
   recursive rules over datom patterns share answers between recursive calls.
+- Changing an attribute from cardinality-many to cardinality-one preserves
+  the original transaction of each surviving assertion in history, including
+  when the value is overwritten in the same transaction as the schema change.
+  Previously lost assertions cannot be reconstructed. ([#1135])
 
 - Both query engines reject user rules named `not`, `not-join`, `or`,
   `or-join`, or `and`. Rename the rule and its calls to a name such as
@@ -1710,6 +1714,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1123]: https://github.com/replikativ/datahike/pull/1123
 [#1112]: https://github.com/replikativ/datahike/issues/1112
 [#1105]: https://github.com/replikativ/datahike/issues/1105
+[#1135]: https://github.com/replikativ/datahike/pull/1135
 [#1196]: https://github.com/replikativ/datahike/pull/1196
 [#1126]: https://github.com/replikativ/datahike/pull/1126
 [#1125]: https://github.com/replikativ/datahike/pull/1125
