@@ -597,7 +597,7 @@
    The head may be a list or, as CBOR and JSON clients send it, a vector."
   [head]
   (and (sequential? head)
-       (let [vs (filter query-var? (rest head))]
+       (let [vs (filter query-var? (analyze/rule-params head))]
          (not= (count vs) (count (distinct vs))))))
 
 (defn- normalize-rule-head
@@ -625,7 +625,10 @@
                       [(conj ps f) seen (conj extra [(list 'identity p) f])])
                     [(conj ps p) (conj seen p) extra]))
                 [[] #{} []]
-                (rest head))]
+                (analyze/rule-params head))
+        params (if-let [inputs (analyze/required-rule-params head)]
+                 (cons (subvec params 0 (count inputs)) (subvec params (count inputs)))
+                 params)]
     (into [(if (vector? head) (into [(first head)] params) (cons (first head) params))]
           (concat (rest rule) extra))))
 
@@ -1694,8 +1697,15 @@
      'count-distinct (fn [coll] (count (distinct coll)))}))
 
 (defn parse-rules [rules]
-  (let [rules (if (string? rules) (edn/read-string rules) rules)] ;; for datahike.js interop
-    (group-by ffirst rules)))
+  (let [rules (if (string? rules) (edn/read-string rules) rules) ;; for datahike.js interop
+        groups (group-by ffirst rules)]
+    (doseq [[name [branch & others]] groups
+            other others
+            :when (not= (analyze/rule-signature (first branch))
+                        (analyze/rule-signature (first other)))]
+      (log/raise "Inconsistent rule signature for " name
+                 {:error :query/rules :rule name}))
+    groups))
 
 ;; ============================================================================
 ;; Built-in bitemporal rules
@@ -2475,7 +2485,7 @@
 
 (defn- resolve-conjunction [resolver context clauses]
   (let [[bindings body] (split-literal-bindings clauses)]
-    (dt/resolve-clauses resolver (reduce resolver context bindings) body)))
+    (dt/resolve-available resolver (reduce resolver context bindings) body)))
 
 ;;; RULES
 
@@ -2492,15 +2502,15 @@
   (let [[rule & call-args] clause
         seqid (swap! rule-seqid inc)
         branches (get (:rules context) rule)
-        call-args-new (map #(if (free-var? %) % (symbol (str "?__auto__" %2)))
+        call-args-new (map #(if (free-var? %) % (symbol (str "?__auto__" seqid "_" %2)))
                            call-args
                            (range))
         consts (->> (map vector call-args-new call-args)
                     (filter (fn [[new old]] (not= new old)))
                     (into {}))]
     [(for [branch branches
-           :let [[[_ & rule-args] & clauses] branch
-                 replacements (zipmap rule-args call-args-new)]]
+           :let [[head & clauses] branch
+                 replacements (zipmap (analyze/rule-params head) call-args-new)]]
        (keep (fn [c]
                (let [c' (analyze/rename-rule-vars c replacements seqid)]
                  (when-not (analyze/collapsed-identity-obligation? c c') c')))
@@ -2534,25 +2544,25 @@
     [(filter pred guards)
      (remove pred guards)]))
 
+(declare all-bound?)
+
+(defn- solve-rule-prefix [context clause clauses]
+  (let [run #(resolve-conjunction -resolve-clause % clauses)]
+    (if (:stats context)
+      (let [result (dqs/update-ctx-with-stats
+                    context clause
+                    (fn [ctx]
+                      (let [[result pending] (run (assoc ctx :stats []))]
+                        (assoc result :stats (:stats ctx) ::pending pending
+                               :tmp-stats {:type :solve :clauses clauses
+                                           :branches (:stats result)}))))]
+        [(dissoc result ::pending) (::pending result)])
+      (run context))))
+
 (defn solve-rule [context clause]
   (let [final-attrs (filter free-var? clause)
         final-attrs-map (zipmap final-attrs (range))
         stats? (:stats context)
-        ;;         clause-cache    (atom {}) ;; TODO
-        solve (fn [prefix-context clause clauses]
-                (if stats?
-                  (dqs/update-ctx-with-stats prefix-context clause
-                                             (fn [ctx]
-                                               (let [tmp-context (resolve-conjunction
-                                                                  -resolve-clause
-                                                                  (assoc ctx :stats [])
-                                                                  clauses)]
-                                                 (assoc tmp-context
-                                                        :stats (:stats ctx)
-                                                        :tmp-stats {:type :solve
-                                                                    :clauses clauses
-                                                                    :branches (:stats tmp-context)}))))
-                  (resolve-conjunction -resolve-clause prefix-context clauses)))
         empty-rels? (fn [ctx]
                       (some #(empty? (:tuples %)) (:rels ctx)))]
     (loop [stack (list {:prefix-clauses []
@@ -2574,13 +2584,14 @@
           (if (nil? rule-clause)
 
             ;; no rules -> expand, collect, sum
-            (let [prefix-context (solve (:prefix-context frame) (:clause frame) clauses)
-                  tuples (if resource/*max-intermediate-slots*
-                           (collect prefix-context final-attrs)
-                           (-collect prefix-context final-attrs))
-                  new-rel (rel/->Relation final-attrs-map tuples)
-                  new-stats (conj tmp-stats (last (:stats prefix-context)))]
-              (recur (next stack) (sum-rel rel new-rel) new-stats))
+            (let [[prefix-context pending] (solve-rule-prefix (:prefix-context frame) (:clause frame) clauses)]
+              (when (empty? pending)
+                (let [tuples (if resource/*max-intermediate-slots*
+                               (collect prefix-context final-attrs)
+                               (-collect prefix-context final-attrs))
+                      new-rel (rel/->Relation final-attrs-map tuples)
+                      new-stats (conj tmp-stats (last (:stats prefix-context)))]
+                  (recur (next stack) (sum-rel rel new-rel) new-stats))))
 
             ;; has rule -> add guards -> check if dead -> expand rule -> push to stack, recur
             (let [source (when (source? (first rule-clause)) (first rule-clause))
@@ -2597,14 +2608,30 @@
                 (recur (next stack) rel tmp-stats)
 
                 (let [prefix-clauses (concat clauses active-gs)
-                      prefix-context (solve (:prefix-context frame) (:clause frame) prefix-clauses)
-                      new-stats (conj tmp-stats (last (:stats prefix-context)))]
-                  (if (empty-rels? prefix-context)
+                      [prefix-context pending] (solve-rule-prefix (:prefix-context frame) (:clause frame) prefix-clauses)
+                      new-stats (conj tmp-stats (last (:stats prefix-context)))
+                      required (analyze/required-call-vars (get (:rules context) rule) call-args)]
+                  (cond
+                    (empty-rels? prefix-context)
 
                     ;; this branch has no data, just drop it from stack
                     (recur (next stack) rel new-stats)
 
-                    ;; need to expand rule to branches
+                    ;; Give the remaining clauses a chance to supply the inputs,
+                    ;; just as resolve-clauses does outside a rule body.
+                    (and (seq required) (not (all-bound? prefix-context required)))
+                    (let [progress? (> (count prefix-clauses) (count pending))
+                          deferred (+ (if progress? 0 (:deferred frame 0)) (count pending) 1)
+                          remaining (concat next-clauses pending [rule-clause])]
+                      ;; A whole pass without progress defers this call to its
+                      ;; enclosing conjunction. Never project a partially solved branch.
+                      (when (< deferred (count remaining))
+                        (recur (cons (assoc frame :prefix-context prefix-context
+                                            :clauses remaining :deferred deferred)
+                                     (next stack))
+                               rel new-stats)))
+
+                    :else
                     (let [used-args (update (:used-args frame) guard-key (fnil conj []) call-args)
                           [branches rule-consts] (expand-rule call context used-args)]
                       (recur (concat
@@ -2618,7 +2645,7 @@
                                              body)]
                                   {:prefix-clauses prefix-clauses
                                    :prefix-context (update prefix-context :consts merge rule-consts)
-                                   :clauses (concatv body next-clauses)
+                                   :clauses (concatv body (if (seq pending) (concat pending next-clauses) next-clauses))
                                    :used-args used-args
                                    :pending-guards pending-gs
                                    :clause branch}))
@@ -2796,37 +2823,33 @@
   [rels]
   (if (seq rels) (reduce hash-join rels) (prod-rel)))
 
-(defn- ctx-bound-vars [context]
-  (set (concat (mapcat #(keys (:attrs %)) (:rels context))
-               (keys (:consts context)))))
-
 (defn all-bound?
   "True iff every var in `vars` is currently bound in `context`."
   [context vars]
-  (set/subset? (set vars) (ctx-bound-vars context)))
+  (set/subset? (set vars) (rel/context-bound-vars context)))
 
 (defn some-bound?
   "True iff at least one var in `vars` is currently bound in `context`."
   [context vars]
-  (boolean (seq (set/intersection (set vars) (ctx-bound-vars context)))))
+  (boolean (seq (set/intersection (set vars) (rel/context-bound-vars context)))))
 
-(defn check-all-bound [context vars form]
-  (let [bound (ctx-bound-vars context)]
-    (when-not (set/subset? vars bound)
-      (let [missing (set/difference (set vars) bound)]
-        (log/raise "Insufficient bindings: " missing " not bound in " form
-                   {:error :query/where
-                    :form form
-                    :vars missing})))))
+(def check-all-bound rel/check-all-bound)
 
 (defn check-some-bound [context vars form]
-  (when (empty? (set/intersection vars (ctx-bound-vars context)))
+  (when (empty? (set/intersection vars (rel/context-bound-vars context)))
     (log/raise "Insufficient bindings: none of " vars " is bound in " form
                {:error :query/where
                 :form form})))
 
 (defn resolve-context [context clauses]
-  (resolve-conjunction resolve-clause context clauses))
+  (let [[context pending] (resolve-conjunction resolve-clause context clauses)]
+    (if (seq pending)
+      (log/raise "Cannot resolve any more clauses" {:clauses pending})
+      context)))
+
+(defn- resolve-body [context clauses]
+  (let [[context pending] (resolve-conjunction resolve-clause context clauses)]
+    (when (empty? pending) context)))
 
 (defn tuple-var-mapper [rel]
   (let [attrs (:attrs rel)
@@ -3548,6 +3571,35 @@
 (defn- resolve-or-branch [context branch]
   (resolve-clause context (if (analyze/branch-group? branch) (cons 'and branch) branch)))
 
+(defn- resolve-disjunction [context branches join-vars]
+  (let [start (cond-> (assoc context :stats []) join-vars (limit-context join-vars))
+        results (mapv #(resolve-or-branch start %) branches)]
+    ;; A deferred branch can still contribute rows once its caller supplies
+    ;; an input. Union is defined only after every branch has a result.
+    (when (every? some? results)
+      (let [results (if join-vars (mapv #(limit-context % join-vars) results) results)
+            rels (map #(join-rels (:rels %)) results)
+            branch-rel (union-branch-rels (if join-vars (align-branch-rels context rels) rels))]
+        (cond-> context
+          (and branch-rel join-vars) (update :rels collapse-rels (rel/distinct-rel branch-rel))
+          (and branch-rel (nil? join-vars)) (assoc :rels [branch-rel])
+          (:stats context) (assoc :tmp-stats
+                                  (if join-vars
+                                    {:type :or-join :branches (mapv #(first (:stats %)) results)}
+                                    {:type :or :branches (mapv :stats results)})))))))
+
+(defn- resolve-negation [context clauses join-vars]
+  (let [outer (join-rels (:rels context))
+        start (cond-> (assoc context :rels [outer] :stats []) join-vars (limit-context join-vars))]
+    (when-let [result (resolve-body start clauses)]
+      ;; Decide satisfiability before projection. An empty relation without a
+      ;; join column still makes the whole inner conjunction unsatisfiable.
+      (let [empty-body? (some #(empty? (:tuples %)) (:rels result))
+            result (cond-> result join-vars (limit-context join-vars))
+            rows (if empty-body? outer (subtract-rel outer (join-rels (:rels result))))]
+        (cond-> (assoc context :rels [rows])
+          (:stats context) (assoc :tmp-stats {:type :not :branches (:stats result)}))))))
+
 (defn -resolve-clause*
   ([context clause]
    (-resolve-clause* context clause clause))
@@ -3571,99 +3623,35 @@
        (binding [rel/*implicit-source* (get (:sources context) source-sym)]
          (-resolve-clause context rest clause)))
 
-     '[or *] ;; (or ...)
-     (let [[_ & branches] clause
-           context' (assoc context :stats [])
-           contexts (mapv #(resolve-or-branch context' %) branches)
-           branch-rel (union-branch-rels (map #(join-rels (:rels %)) contexts))]
-       (cond-> (if branch-rel (assoc context :rels [branch-rel]) context)
-         (:stats context) (assoc :tmp-stats {:type :or
-                                             :branches (mapv :stats contexts)})))
+     '[or *]
+     (resolve-disjunction context (rest clause) nil)
 
-     '[or-join [[*] *] *] ;; (or-join [[req-vars] vars] ...)
-     (let [[_ [req-vars & vars] & branches] clause]
-       (when (all-bound? context req-vars)
-         (recur context (list* 'or-join (concat req-vars vars) branches) clause)))
+     '[or-join [[*] *] *]
+     (let [[_ [required & vars] & branches] clause]
+       (when (all-bound? context required)
+         (resolve-disjunction context branches (set (concat required vars)))))
 
-     '[or-join [*] *] ;; (or-join [vars] ...)
-     ;; TODO required vars
-     (let [[_ vars & branches] clause
-           vars (set vars)
-           join-context (-> context
-                            (assoc :stats [])
-                            (limit-context vars))
-           contexts (map #(-> join-context
-                              (resolve-or-branch %)
-                              (limit-context vars))
-                         branches)
-           branch-rel (union-branch-rels
-                       (align-branch-rels context (map #(join-rels (:rels %)) contexts)))]
-       ;; Rejoin the visible bindings once each. Projecting the outer context
-       ;; dropped columns, so several copies of a key may have reached a branch.
-       (cond-> (if branch-rel (update context :rels collapse-rels (rel/distinct-rel branch-rel)) context)
-         (:stats context) (assoc :tmp-stats {:type :or-join
-                                             :branches (mapv #(-> % :stats first) contexts)})))
+     '[or-join [*] *]
+     (let [[_ vars & branches] clause]
+       (resolve-disjunction context branches (set vars)))
 
-     '[and *] ;; (and ...)
-     (let [[_ & clauses] clause]
+     '[and *]
+     (let [clauses (rest clause)]
        (if (:stats context)
-         (let [and-context (-> context
-                               (assoc :stats [])
-                               (resolve-context clauses))]
-           (assoc and-context
-                  :tmp-stats {:type :and
-                              :branches (:stats and-context)}
-                  :stats (:stats context)))
-         (resolve-context context clauses)))
+         (when-let [result (resolve-body (assoc context :stats []) clauses)]
+           (assoc result :stats (:stats context)
+                  :tmp-stats {:type :and :branches (:stats result)}))
+         (resolve-body context clauses)))
 
-     '[not *] ;; (not ...)
-     (let [[_ & clauses] clause
-           negation-vars (collect-vars clauses)]
-       (when (some-bound? context negation-vars)
-         ;; With every var of the query supplied as a scalar :in, nothing has
-         ;; been bound into a RELATION yet, and `reduce hash-join` over no
-         ;; relations threw on arity 0. The unit relation — one empty tuple —
-         ;; is the identity here, and it makes the negation behave as the gate
-         ;; it is: subtract leaves the tuple when the body has no solution and
-         ;; removes it when it has one.
-         (let [join-rel (join-rels (:rels context))
-               negation-context (-> context
-                                    (assoc :rels [join-rel])
-                                    (assoc :stats [])
-                                    (resolve-context clauses))
-               negation-join-rel (join-rels (:rels negation-context))
-               negation (subtract-rel join-rel negation-join-rel)]
-           (cond-> (assoc context :rels [negation])
-             (:stats context) (assoc :tmp-stats {:type :not
-                                                 :branches (:stats negation-context)})))))
+     '[not *]
+     (let [body (rest clause)]
+       (when (some-bound? context (collect-vars body))
+         (resolve-negation context body nil)))
 
-     '[not-join [*] *] ;; (not-join [vars] ...)
-     (let [[_ vars & clauses] clause]
+     '[not-join [*] *]
+     (let [[_ vars & body] clause]
        (when (all-bound? context vars)
-         (let [join-rel (join-rels (:rels context))
-               resolved (-> context
-                            (assoc :rels [join-rel])
-                            (assoc :stats [])
-                            (limit-context vars)
-                            (resolve-context clauses))
-               ;; Satisfiability is decided on the FULL negation, before
-               ;; projecting to the join vars: `limit-context` drops every
-               ;; relation with no join-var column — including the EMPTY one
-               ;; that is the whole reason the body has no solution. Dropping it
-               ;; left the body looking satisfiable, so
-               ;; `(not-join [?g] [?g :name "a"] [999 :city ?c])` excluded ?g
-               ;; even though no ?c exists. A negation whose body has no
-               ;; solution excludes nothing.
-               unsatisfiable? (some #(zero? (count (:tuples %))) (:rels resolved))
-               negation-context (limit-context resolved vars)
-               negation-join-rel (when-not unsatisfiable?
-                                   (join-rels (:rels negation-context)))
-               negation (if negation-join-rel
-                          (subtract-rel join-rel negation-join-rel)
-                          join-rel)]
-           (cond-> (assoc context :rels [negation])
-             (:stats context) (assoc :tmp-stats {:type :not
-                                                 :branches (:stats negation-context)})))))
+         (resolve-negation context body vars)))
 
      '[*] ;; pattern
      (let [source rel/*implicit-source*
@@ -3688,8 +3676,10 @@
     (if (source? (first clause))
       (binding [rel/*implicit-source* (get (:sources context) (first clause))]
         (resolve-clause context (next clause)))
-      (dqs/update-ctx-with-stats context clause
-                                 (fn [context] (solve-rule context clause))))
+      (let [required (analyze/required-call-vars (get (:rules context) (first clause)) (rest clause))]
+        (when (or (empty? required) (all-bound? context required))
+          (dqs/update-ctx-with-stats context clause
+                                     (fn [context] (solve-rule context clause))))))
     (-resolve-clause context clause)))
 
 (defn -q [context clauses]
@@ -4312,18 +4302,6 @@
                (transient #{}) tuples)))))
 
 (def default-settings {})
-
-(defn- context-bound-vars
-  "Extract the set of variables already bound by :in — both relation bindings
-   and scalar ones. Mirrors the base engine's `ctx-bound-vars`: a scalar :in
-   var IS bound, even though the planner also folds its value into the clauses.
-   The fold does not reach a not-join/or-join's declared var vector, so leaving
-   consts out made the planner reject `(not-join [?P] …)` with \"Insufficient
-   bindings\" for a `?P` the base engine happily treats as bound."
-  [context]
-  (into (set (keys (:consts context)))
-        (mapcat (comp keys :attrs))
-        (:rels context)))
 
 (defn- in-card-seed
   "Value-independent {var → card} cardinality seed for :in bindings, derived
@@ -5000,8 +4978,7 @@
                                       (not (contains? @seen [source rule-name i])))
                              (vswap! seen conj [source rule-name i])
                              (mapcat (fn [[head & body]]
-                                       (let [params (vec (mapcat #(if (vector? %) % [%])
-                                                                 (rest head)))]
+                                       (let [params (vec (analyze/rule-params head))]
                                          (when (< i (count params))
                                            (walk source body (nth params i)))))
                                      branches))))
@@ -5059,7 +5036,7 @@
           (when (or (attr? arg) (coll? arg))
             (let [db (get (:sources context) source)
                   uses (into #{} (mapcat (fn [[head & body]]
-                                           (let [params (mapcat #(if (vector? %) % [%]) (rest head))]
+                                           (let [params (analyze/rule-params head)]
                                              (scoped-ident-uses db context body (nth params i nil)))))
                              (get (:rules context) rule))
                   roles (into #{} (map second) uses)
@@ -5574,7 +5551,7 @@
                                   (dissoc by-source '$)))
         clauses (substitute-consts-with-lookup-refs db where (:consts context)
                                                     (when (next sources) sources))]
-    (get-or-create-plan plan-db clauses (context-bound-vars context) primary-rules
+    (get-or-create-plan plan-db clauses (rel/context-bound-vars context) primary-rules
                         (form-memo [::in-cards qin] #(in-card-seed qin))
                         (boolean (:ordered-bindings? context)) source-plans)))
 
@@ -5781,7 +5758,7 @@
                                              (> (count (:sources context-in)) 1)))
            use-planner? (and eligible? (some? (:context routing)))
            find-vars (mapv #(.-symbol ^Variable %) (filter #(instance? Variable %) (dpip/find-elements qfind)))
-           bound-vars (context-bound-vars context-in)
+           bound-vars (rel/context-bound-vars context-in)
            ;; Mirror the execution dispatch: explain must fail where d/q fails.
            _ (when use-planner?
                (validate-clause-bindings (:where query) bound-vars))
@@ -6906,7 +6883,7 @@
         ;; Both engines, and before anything is folded: see `undeclared-scoped-inputs`.
         _ (check-scalar-inputs! user-where qin args (:sources context-in))
         _ (when use-planner?
-            (let [bv (context-bound-vars context-in)]
+            (let [bv (rel/context-bound-vars context-in)]
               (form-memo [::validated (:where query) bv]
                          #(do (validate-clause-bindings (:where query) bv) true))))]
 
@@ -7209,7 +7186,7 @@
                                         (resolve-ins qin args (:where query)))
                          _ (qcancel/check!)
                          clauses (substitute-consts-with-lookup-refs db (:where query) (:consts context-in))
-                         bound-vars (context-bound-vars context-in)
+                         bound-vars (rel/context-bound-vars context-in)
                          plan (get-or-create-plan db clauses bound-vars nil
                                                   (form-memo [::in-cards qin] #(in-card-seed qin)) false)]
                      (when (and (nil? (:unsupported-op plan))

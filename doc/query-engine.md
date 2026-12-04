@@ -166,6 +166,29 @@ dataset is ideal but not required.
 
 ## Architecture
 
+### Required rule inputs
+
+In `(reach [?from] ?to)`, the argument vector marks a required prefix.
+A call to `(reach ?root ?node)` can run once the caller supplies `?root`
+through a literal, an input binding, or another clause. A pattern inside
+`reach` that mentions `?from` constrains that value. It cannot supply
+the caller’s missing input. All branches of a rule share the same input
+positions, even when their local parameter names differ.
+
+Both engines use the same positional parameters for substitution. The
+relational resolver defers a call with unavailable inputs. The planner
+carries those input variables on the physical rule operation so ordering
+and execution can enforce the declaration. Rules with ordinary heads keep
+their existing scheduling heuristics.
+
+For recursive branches, the planner starts with the declared inputs and
+adds the outputs of each runnable operation until no further inputs become
+available. Two accumulator lookups cannot supply each other’s first input.
+A caller can also supply an optional head argument that a branch passes
+through. The planner checks which such arguments are necessary to run
+the lookups. If a branch needs an invocation-specific choice of seeds that
+the fixpoint cannot represent, it uses goal-directed relational evaluation.
+
 ### Ident bindings
 
 A query binding carries the value used by ordinary predicates and projection.

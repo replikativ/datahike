@@ -2987,7 +2987,7 @@
          bound (into #{} (keys consts))]
     (if-let [op (first ops)]
       (let [[required policy] (plan/op-required-vars op)
-            ready? (or (= :recursive-rule (:op op))
+            ready? (or (and (= :recursive-rule (:op op)) (empty? (:required-rule-vars op)))
                        (case policy
                          :none true
                          :all  (every? #(contains? bound %) required)
@@ -5672,7 +5672,9 @@
       ;; No pre-built plans — fall back to legacy
       (let [clause (:clause op)]
         (binding [rel/*implicit-source* db]
-          (#?(:clj legacy/solve-rule :cljs (rel/get-legacy-fn :solve-rule)) ctx clause)))
+          (or (#?(:clj legacy/solve-rule :cljs (rel/get-legacy-fn :solve-rule)) ctx clause)
+              (throw (ex-info "Cannot resolve any more clauses — insufficient rule bindings"
+                              {:error :query/where :form clause})))))
       ;; Semi-naive fixpoint over ALL SCC rules
       ;; Uses mutable HashSet for deduplication (avoids PersistentVector allocation)
       (let [;; The fixpoint computes the rule's relation INDEPENDENTLY of the call
@@ -6623,6 +6625,8 @@
           ctx
           (let [_ (check-cancel! (:cancel ctx))
                 op (nth (:ops plan) idx)
+                _ (when (seq (:required-rule-vars op))
+                    (rel/check-all-bound ctx (:required-rule-vars op) (:clause op)))
                 estimated-card (:estimated-card op)
                 ;; Resolve the db for this op — may differ from default $ for multi-source queries
                 op-db (if-let [src (:source op)]

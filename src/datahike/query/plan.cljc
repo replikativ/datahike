@@ -19,6 +19,7 @@
    [datahike.db.interface :as dbi]
    [datahike.db.utils :as dbu]
    [datahike.index.interface :as di]
+   [datahike.tools :as dt]
    [replikativ.logging :as log]
    [datahike.query.analyze :as analyze]
    [datahike.query.logical :as logical]
@@ -1424,7 +1425,9 @@
    a rule branch's pass-through head vars (the ones its body never binds,
    so their value can only come from the caller)."
   [sub-plan]
-  (reduce (fn [acc op] (clojure.set/union acc (op-produced-vars op)))
+  (reduce (fn [acc op] (let [produced (op-produced-vars op)
+                             inputs (or (:required-rule-vars op) (:lookup-input-vars op))]
+                         (into acc (if inputs (remove inputs produced) produced))))
           #{}
           (:ops sub-plan)))
 
@@ -1586,6 +1589,7 @@
     ;; var is bound (covers a collection/tuple :in root, seeded from bound-vars).
     (let [free-args (filterv analyze/free-var? (:call-args op))]
       (cond
+        (seq (:required-rule-vars op)) [(:required-rule-vars op) :all]
         (some #(not (analyze/free-var? %)) (:call-args op)) [#{} :none]
         (seq free-args)                                     [(set free-args) :any]
         :else                                               [#{} :none]))
@@ -1603,10 +1607,49 @@
                        (reduce clojure.set/intersection (map set per-branch))
                        #{})
           required   (clojure.set/difference join-vars covered)]
-      [required :all])
+      [(into required (:required-rule-vars op)) :all])
 
     ;; Unknown / passthrough — gate forever (caller must decide what to do).
     [#{} :all]))
+
+(defn- inputs-ready? [[required policy] bound]
+  (case policy
+    :none true
+    :all (every? #(contains? bound %) required)
+    :any (some #(contains? bound %) required)))
+
+(defn- unresolved-lookups [ops seeds]
+  (let [advance (fn [bound op]
+                  (let [required (cond
+                                   (:lookup-input-vars op) [(:lookup-input-vars op) :all]
+                                   ;; An ordinary fixpoint's :any requirement is a cost hint.
+                                   (and (= :recursive-rule (:op op))
+                                        (empty? (:required-rule-vars op))) [#{} :none]
+                                   :else (op-required-vars op))]
+                    (when (inputs-ready? required bound)
+                      (into bound (op-produced-vars op)))))
+        [_ pending] (dt/resolve-available advance seeds ops)]
+    (seq (filter :lookup-input-vars pending))))
+
+(defn recursive-branch-contract
+  "The fixpoint can seed declared inputs and pass-through columns from the
+   caller. Infer a conjunctive input requirement only when those columns are
+   sufficient and independently necessary. Alternative modes or a seed inside
+   a dependency cycle require goal-directed evaluation of the concrete call."
+  [ops head pass-through clause]
+  (when (some :lookup-input-vars ops)
+    (let [declared (set (analyze/required-rule-params head))]
+      (when (unresolved-lookups ops declared)
+        (let [all-head (set (analyze/rule-params head))
+              seeds (into declared pass-through)]
+          (when-let [blocked (first (unresolved-lookups ops all-head))]
+            (throw (ex-info "Insufficient bindings in recursive rule"
+                            {:error :query/where :form (:clause blocked)})))
+          (let [necessary (into #{} (filter #(unresolved-lookups ops (disj seeds %)))
+                                (remove declared pass-through))]
+            (if (unresolved-lookups ops (into declared necessary))
+              {:unsupported-op {:type :caller-dependent-recursion :clause clause}}
+              {:caller-inputs necessary})))))))
 
 (defn- op-output-cards
   "The {var → cardinality} an op contributes once it runs. Used to keep a
@@ -1632,12 +1675,7 @@
    would run on many input rows is deferred behind selective filters."
   ([op bound-vars] (op-cost op bound-vars {}))
   ([op bound-vars var-cards]
-   (let [[required policy] (op-required-vars op)
-         ready? (case policy
-                  :none true
-                  :all  (or (empty? required)
-                            (every? #(contains? bound-vars %) required))
-                  :any  (some #(contains? bound-vars %) required))]
+   (let [ready? (inputs-ready? (op-required-vars op) bound-vars)]
      (if-not ready?
        max-cost
        (case (:op op)
@@ -1718,7 +1756,7 @@
   "The op to emit when none is runnable, from `[op cost]` pairs.
 
    Cheapest first, as before, but among ops that are equally unrunnable a
-   RECURSIVE RULE goes first: its required vars are an ordering hint only
+   RECURSIVE RULE without declared input requirements goes first: its inferred vars are an ordering hint only
    (see `op-required-vars`), so it is correct as a pure producer, while any
    other op emitted with its inputs unbound raises at execute time. Without
    the preference the choice fell to the iteration order of a hash set, so
@@ -1726,7 +1764,7 @@
    and raised \"Cannot resolve any more clauses\" in another."
   [scored]
   (first (sort-by (fn [[op cost]]
-                    [cost (if (= :recursive-rule (:op op)) 0 1)])
+                    [cost (if (and (= :recursive-rule (:op op)) (empty? (:required-rule-vars op))) 0 1)])
                   scored)))
 
 (defn order-plan-ops

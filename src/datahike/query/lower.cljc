@@ -302,7 +302,8 @@
        `[(p ?a ?b) [?a :e ?x] [?a :e ?b] (p ?x ?b)]`.
    Both shapes are contrived, but both silently produced wrong answers."
   [branch scc-call?]
-  (let [[[_ & rule-args] & body] branch
+  (let [[head & body] branch
+        rule-args (analyze/rule-params head)
         head-var? (set rule-args)
         calls (filterv scc-call? body)]
     (when (and (= 2 (count rule-args)) (= 1 (count calls)))
@@ -323,7 +324,8 @@
   [base-branches]
   (into #{}
         (keep (fn [b]
-                (let [[[_ & rule-args] & body] b]
+                (let [[head & body] b
+                      rule-args (analyze/rule-params head)]
                   (when (= 2 (count rule-args))
                     (canonical-body body rule-args {})))))
         base-branches))
@@ -384,7 +386,8 @@
    are available to function clauses in the body. Internal vars get unique suffixes.
    Returns vector of renamed clauses."
   [branch call-args seqid db]
-  (let [[[_ & rule-args] & clauses] branch
+  (let [[head & clauses] branch
+        rule-args (analyze/rule-params head)
         ;; Replace constant call-args with synthetic variables
         call-args-safe (map-indexed (fn [i arg]
                                       (if (analyze/free-var? arg)
@@ -489,7 +492,7 @@
                 (into {}
                       (map (fn [rn]
                              (let [rn-branches (get rules rn)
-                                   head-vars (vec (rest (first (first rn-branches))))
+                                   head-vars (vec (analyze/rule-params (ffirst rn-branches)))
                                    free-call-args (mapv (fn [hv]
                                                           (if (analyze/free-var? hv)
                                                             hv
@@ -680,12 +683,15 @@
                                                                        rules guarded)
                                                        produced (plan/branch-produced-vars p0)
                                                        pass-through (into #{} (remove produced)
-                                                                          free-call-args)]
-                                                   (with-pass-through
-                                                     (if (= pass-through (set branch-bound))
-                                                       p0
-                                                       (plan-via-ir db branch-clauses pass-through
-                                                                    rules guarded)))))
+                                                                          free-call-args)
+                                                       p (if (= pass-through (set branch-bound))
+                                                           p0
+                                                           (plan-via-ir db branch-clauses pass-through
+                                                                        rules guarded))]
+                                                   (merge (with-pass-through p)
+                                                          (plan/recursive-branch-contract
+                                                           (:ops p) (ffirst rn-branches) pass-through
+                                                           (:clause clause-info)))))
                                    base-ps (mapv (fn [b]
                                                    (let [renamed (rename-branch-vars b free-call-args seqid db)]
                                                      (plan-branch (vec renamed) nil)))
@@ -801,6 +807,11 @@
              :rule-name rule-name
              :call-args (vec call-args)
              :head-vars (when scc-rule-plans (:head-vars (get scc-rule-plans rule-name)))
+             :required-rule-vars
+             (let [{:keys [head-vars base-plans rec-clause-versions]} (get scc-rule-plans rule-name)
+                   args (zipmap head-vars call-args)]
+               (into #{} (comp (mapcat :caller-inputs) (map args) (filter analyze/free-var?))
+                     (concat base-plans rec-clause-versions)))
              :scc-rule-names scc-rule-names
              :scc-rule-plans scc-rule-plans
              :base-plans (when scc-rule-plans (:base-plans (get scc-rule-plans rule-name)))
@@ -1319,20 +1330,24 @@
                      source (:source node)
                      implicit (or source logical/*implicit-source*)
                      scope (get logical/*source-plans* source)
+                     rule-defs (or (:rules scope) rules)
+                     required (analyze/required-call-vars (get rule-defs (:rule-name node)) (:call-args node))
                      key [implicit (:rule-name node)]
                      op (if (contains? *expanding-rules* key)
                           (plan/plan-passthrough-op (assoc ci :type :unsupported-recursion))
                           (binding [logical/*implicit-source* implicit
                                     *expanding-rules* (conj *expanding-rules* key)]
                             (plan-rule-op db ci bvc
-                                          (or (:rules scope) rules) scc-info)))]
-                 (update acc :ops conj (cond-> op source (assoc :source source))))
+                                          rule-defs scc-info)))]
+                 (update acc :ops conj (cond-> op source (assoc :source source)
+                                               (seq required) (update :required-rule-vars (fnil into #{}) required))))
 
              ;; LRuleLookup → rule lookup op
                (instance? datahike.query.ir.LRuleLookup node)
-               (let [ci (rule-lookup->classified node)]
-                 (update acc :ops conj
-                         (plan/plan-rule-lookup-op ci (.-mode ^datahike.query.ir.LRuleLookup node))))
+               (let [ci (rule-lookup->classified node)
+                     inputs (analyze/required-call-vars (get rules (:e ci)) (rest (:clause ci)))
+                     op (plan/plan-rule-lookup-op ci (.-mode ^datahike.query.ir.LRuleLookup node))]
+                 (update acc :ops conj (cond-> op (seq inputs) (assoc :lookup-input-vars inputs))))
 
              ;; LPassthrough → passthrough op
                (instance? datahike.query.ir.LPassthrough node)
