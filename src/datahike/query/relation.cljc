@@ -6,6 +6,8 @@
    [clojure.set :as set]
    [datahike.array :as arr]
    [datahike.constants :as constants]
+   [datahike.query.analyze :as analyze]
+   [datahike.query.ir :as ir]
    [datahike.query.cancel :as cancel]
    [datahike.query.resource :as resource]
    [datahike.db.interface :as dbi]
@@ -81,6 +83,36 @@
   (if (da/array? tuple)
     (aget ^objects tuple (int idx))
     (get tuple idx)))
+
+(defn tuple-call
+  "Bind static operands once for this execution. Only tuple columns vary by row.
+   Arguments retained by a user function stay valid after the next row."
+  [{:keys [consts sources literal-values]} attrs f args]
+  (let [readers (mapv (fn [a]
+                        (cond
+                          (not (symbol? a))
+                          (constantly (cond
+                                        (ir/literal-operand? a) (nth literal-values (:index a))
+                                        (analyze/quote-form? a) (second a)
+                                        :else a))
+                          (contains? consts a) (constantly (get consts a))
+                          (contains? sources a) (constantly (get sources a))
+                          :else (let [col (get attrs a)]
+                                  (if (some? col) #(tget % col) (constantly nil)))))
+                      args)
+        n (count readers)
+        [a b c] readers]
+    ;; Fixed arities do not allocate an argument collection per row.
+    (case n
+      0 (fn [_] (f))
+      1 (fn [row] (f (a row)))
+      2 (fn [row] (f (a row) (b row)))
+      3 (fn [row] (f (a row) (b row) (c row)))
+      (fn [row]
+        (let [argv (da/make-array n)]
+          (dotimes [i n]
+            (da/aset argv i ((nth readers i) row)))
+          (apply f argv))))))
 
 (defn ref-slot?
   "Does the value of this concrete attribute hold an entity in this source?"
