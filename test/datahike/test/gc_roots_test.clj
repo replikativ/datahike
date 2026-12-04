@@ -340,6 +340,25 @@
         (is (seq (set/intersection (gc! conn) snapshot-keys)) "control"))
       (finally (d/release conn) (d/delete-database c)))))
 
+(deftest a-continuously-changing-checkpoint-defers-sweeping
+  (let [[conn c] (fresh-conn "unstable")]
+    (try
+      (let [db @conn
+            opts {:sync? true}
+            record (roots/commit-record db opts)
+            id (roots/root! db {:kind :checkpoint :record record} opts)
+            orphan (random-uuid)
+            live-roots roots/live-roots]
+        (k/assoc (:store db) orphan :garbage opts)
+        (with-redefs [roots/live-roots
+                      (fn [store read-opts]
+                        (roots/set-record! db id record opts)
+                        (live-roots store read-opts))]
+          (is (empty? (gc! conn)))
+          (is (= :garbage (k/get (:store db) orphan nil opts))))
+        (is (contains? (gc! conn) orphan) "the next stable pass reclaims garbage"))
+      (finally (d/release conn) (d/delete-database c)))))
+
 (deftest a-renewal-that-lands-during-a-reap-is-not-undone
   ;; reap-expired! reads the registry, decides who is dead, then writes. A
   ;; holder that renews in between must survive the write.
