@@ -341,7 +341,7 @@
       (finally (d/release conn) (d/delete-database c)))))
 
 (deftest a-continuously-changing-checkpoint-defers-sweeping
-  (let [[conn c] (fresh-conn "unstable")]
+  (let [[conn c] (fresh-conn "unstable" {:index :datahike.index/persistent-set})]
     (try
       (let [db @conn
             opts {:sync? true}
