@@ -10,6 +10,7 @@
    [datahike.db :as db]
    [datahike.metrics :as metrics]
    [datahike.query :as dq]
+   #?(:clj [datahike.query.plan :as plan])
    [datahike.query.resolve :as qr]))
 
 (defn- test-db []
@@ -540,6 +541,73 @@
     (doseq [[age expected] [[30 #{[2]}] [40 #{[1]}] [50 #{[1] [2]}]]]
       (let [rules [[(list 'blocked '?a) (list 'candidate age '?a)] candidate]]
         (is (= (same expected) (answers query db rules)))))))
+
+(deftest direct-call-literals-follow-the-current-execution
+  (let [db (test-db)
+        run (fn [forms check]
+              (let [events (atom [])]
+                (binding [dq/*query-result-cache?* false dq/*disable-planner* false]
+                  (with-redefs [metrics/query-planning! (fn [_ status _] (swap! events conj status))]
+                    (doseq [[q expected] forms] (check expected (d/q q db)))))
+                (is (= (count forms) (count @events)))
+                (is (every? #{:hit} (rest @events)))))]
+    ;; A relation find takes the fused path; a scalar find uses execute-plan.
+    (doseq [scalar? [false true]]
+      (run (for [x [[:x] (list :x) #?@(:clj [1 1N 1])]]
+             [(into (if scalar? [:find '?out '.] [:find '?out])
+                    [:where '[1 :age ?age] [(list 'vector '?age (if (seq? x) (list 'quote x) x)) '?out]]) x])
+           (fn [expected rows]
+             (let [[age x] (if scalar? rows (ffirst rows))]
+               (is (= 30 age))
+               (is (= expected x))
+               (is (= (#?(:clj class :cljs type) expected) (#?(:clj class :cljs type) x)))))))
+    (doseq [mode [:predicate :correlated :anti-probe]]
+      (run (for [[ages matches excluded] [[#{30} #{[1]} #{[2]}] [#{40} #{[2]} #{[1]}]]]
+             (let [pred [(list 'contains? ages '?age)]
+                   clause (case mode
+                            :predicate pred
+                            :correlated (list 'not-join '[?age] pred)
+                            :anti-probe (list 'not-join '[?age] '[_ :age ?age] pred))]
+               [[:find '?e :where '[?e :age ?age] clause]
+                (if (= :predicate mode) matches excluded)]))
+           (fn [expected actual] (is (= expected actual)))))))
+
+(deftest point-query-predicates-read-current-inputs
+  (let [db (test-db)
+        q '[:find ?e ?n :in $ ?names :where [?e :uid "u0"] [?e :name ?n] [(contains? ?names ?n)]]]
+    (doseq [[names expected] [[#{"alice"} #{[1 "alice"]}] [#{"bob"} #{}] [#{"alice"} #{[1 "alice"]}]]]
+      (is (= (same expected) (answers q db names)))
+      (is (= (same expected)
+             (answers [:find '?e '?n :where '[?e :uid "u0"] '[?e :name ?n] [(list 'contains? names '?n)]] db))))))
+
+#?(:clj
+   (deftest a-cost-model-can-inspect-the-literal-in-a-producer
+     (let [db (test-db)
+           cost plan/resolve-fn-exec-cost]
+       (binding [dq/*disable-planner* false
+                 dq/*query-result-cache?* false
+                 qr/*symbol-resolver* {'cost/consume identity}]
+         (doseq [x [1 1N]]
+           (let [observed (atom [])
+                 query [:find '?out :where '[1 :age ?age]
+                        [(list 'vector '?age x) '?v] '[(cost/consume ?v) ?out]]]
+             (with-redefs [plan/resolve-fn-exec-cost
+                           (fn [f args source provenance]
+                             (when (= f 'cost/consume) (swap! observed conj (get provenance '?v)))
+                             (cost f args source provenance))]
+               (is (= #{[[30 x]]} (d/q query db)))
+               (is (seq @observed))
+               (is (every? #(= (class x) (class (last %))) @observed)))))))))
+
+(deftest indexed-range-bounds-remain-specialized
+  (let [db (d/db-with (db/empty-db {:score {:db/index true}})
+                      [{:db/id 1 :score 10} {:db/id 2 :score 20}])
+        query (fn [bound] [:find '?e :where '[?e :score ?v] [(list '< '?v bound)]])]
+    (doseq [[bound expected] [[11 #{[1]}] [21 #{[1] [2]}] [11 #{[1]}]]]
+      (is (= (same expected) (answers (query bound) db)))
+      #?(:clj (let [plan (dq/explain (query bound) db)]
+                (is (re-find #"SCAN avet" plan))
+                (is (re-find #"PUSHDOWN" plan)))))))
 
 (deftest cached-literals-preserve-signed-zero-and-sorted-comparators
   (let [db (test-db)

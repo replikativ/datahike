@@ -2305,39 +2305,7 @@
     [(update context :rels #(remove (fn [r] (some (fn [x] (identical? r x)) rels)) %)) production]))
 
 (defn -call-fn [context rel f args]
-  (let [sources (:sources context)
-        attrs (:attrs rel)
-        len (count args)
-        static-args (da/make-array len)
-        tuples-args (da/make-array len)]
-    (dotimes [i len]
-      (let [arg (nth args i)]
-        (if (symbol? arg)
-          ;; `contains?`, not truthiness: a constant of FALSE is a constant.
-          ;; Reading it as "no constant" fell through to the tuple-index
-          ;; branch, where the var has no column — so `[(= ?v ?f)]` with `?f`
-          ;; bound to false compared against nil and answered nothing, and
-          ;; `[(vector ?v ?f) ?o]` built `[true nil]`. Same class as the
-          ;; `idx->const` fold below.
-          (if (contains? (:consts context) arg)
-            (da/aset static-args i (get (:consts context) arg))
-            (if-some [source (get sources arg)]
-              (da/aset static-args i source)
-              (da/aset tuples-args i (get attrs arg))))
-          ;; (quote x) args unwrap to their constant — the only seq form
-          ;; allowed by analyze/check-fn-args. All other non-symbol args
-          ;; pass verbatim (vectors/maps/sets are data literals).
-          (da/aset static-args i (cond
-                                   (ir/literal-operand? arg) (nth (:literal-values context) (:index arg))
-                                   (analyze/quote-form? arg) (second arg)
-                                   :else arg)))))
-    (fn [tuple]
-      ;; TODO raise if not all args are bound
-      (dotimes [i len]
-        (when-some [tuple-idx (aget tuples-args i)]
-          (let [v (tget tuple tuple-idx)]
-            (da/aset static-args i v))))
-      (apply f static-args))))
+  (rel/tuple-call context (:attrs rel) f args))
 
 (defn filter-by-pred [context clause]
   (let [[[f & args]] clause
@@ -5549,36 +5517,64 @@
            (dhm/query-planning! started :miss :error)
            (throw e)))))))
 
+(defn- ordinary-call? [{:keys [type fn-sym args]}]
+  (and (#{:predicate :function} type)
+       (nil? (namespace fn-sym))
+       (not (free-var? fn-sym))
+       (not-any? source? args)))
+
 (defn- function-rule? [branches]
   ;; All consumers in these branches are ordinary calls. A rule containing
   ;; scans, another rule, or a namespaced function with a cost model can use
   ;; the operand during planning.
   (every? (fn [[_ & body]]
-            (every? (fn [clause]
-                      (let [{:keys [type fn-sym args]} (analyze/classify-clause clause)]
-                        (and (#{:predicate :function} type)
-                             (nil? (namespace fn-sym))
-                             (not (free-var? fn-sym))
-                             (not-any? source? args))))
+            (every? #(ordinary-call? (analyze/classify-clause %))
                     body))
           branches))
 
-(defn- prepare-rule-operands [clauses rules scopes]
+(defn- planning-call? [predicate? f]
+  ;; Range predicates feed bounds and estimates. Ground consumes its literal
+  ;; collection's size when estimating output cardinality.
+  (or (and predicate? (contains? analyze/range-ops f)) (= 'ground f)))
+
+(defn- direct-literal-site? [clause]
+  (let [head (first clause)]
+    (if (sequential? head)
+      (and (symbol? (first head))
+           (not (planning-call? (= 1 (count clause)) (first head)))
+           (some (complement symbol?) (rest head)))
+      (case head
+        (not and) (some direct-literal-site? (rest clause))
+        not-join (some direct-literal-site? (drop 2 clause))
+        false))))
+
+(defn- direct-operand-scope? [clause]
+  ;; A cost hook may inspect the arguments of an earlier producer through
+  ;; provenance. Check the scope before abstracting any producer in it.
+  (let [ci (analyze/classify-clause clause)]
+    (case (:type ci)
+      :pattern true
+      (:not :not-join :and) (every? direct-operand-scope? (:sub-clauses ci))
+      (ordinary-call? ci))))
+
+(defn- prepare-operands [clauses rules scopes]
   (let [values (volatile! [])
-        capture (fn [arg]
-                  ;; Rule expansion can rename variables inside a collection.
-                  ;; Leave those forms visible to the renamer.
+        store-value (fn [v]
+                      (let [operand (ir/->LiteralOperand (count @values))]
+                        (vswap! values conj v)
+                        operand))
+        capture (fn [arg quoted?]
+                  ;; Preserve variable dependencies visible to rule renaming
+                  ;; and scheduling. The evaluator unwraps quoted data once.
                   (if (or (symbol? arg) (and (coll? arg) (some free-var? (tree-seq coll? seq arg))))
                     arg
-                    (let [operand (ir/->LiteralOperand (count @values))]
-                      (vswap! values conj arg)
-                      operand)))
+                    (store-value (if (and quoted? (analyze/quote-form? arg)) (second arg) arg))))
         prepare-call (fn [clause]
                        (when (and (some (complement symbol?) (rest clause))
                                   (when-let [branches (get rules (first clause))]
                                     (function-rule? branches)))
                          (let [n (count @values)
-                               args (mapv capture (rest clause))]
+                               args (mapv #(capture % false) (rest clause))]
                            (when (< n (count @values))
                              (if (vector? clause)
                                (into [(first clause)] args)
@@ -5591,7 +5587,22 @@
                       (recur (inc i) (next todo)
                              (if-some [x (f (first todo))] (assoc (vec result) i x) result))
                       result)))
-        clauses (rewrite clauses 0 prepare-call)
+        direct-clause
+        (fn prepare [clause]
+          (let [{:keys [type fn-sym args]} (analyze/classify-clause clause)]
+            (case type
+              (:not :not-join :and)
+              (let [prepared (rewrite clause (if (= :not-join type) 2 1) prepare)]
+                (when-not (identical? prepared clause) (apply list prepared)))
+
+              (:function :predicate)
+              (when-not (planning-call? (= :predicate type) fn-sym)
+                (let [n (count @values)
+                      args (mapv #(capture % true) args)]
+                  (when (< n (count @values))
+                    (assoc (vec clause) 0 (apply list fn-sym args)))))
+              nil)))
+        clauses (rewrite clauses 0 (if (seq scopes) prepare-call direct-clause))
         rules (reduce (fn [rs [_ rule]]
                         (update rs rule rewrite 0
                                 (fn [branch]
@@ -5617,8 +5628,12 @@
                                   (dissoc by-source '$)))
         clauses (substitute-consts-with-lookup-refs db where (:consts context)
                                                     (when (next sources) sources))
-        [clauses rules values] (if (and (:literal-rule-call? context) (nil? source-plans))
-                                 (prepare-rule-operands clauses primary-rules plan-rule-scopes)
+        [clauses rules values] (if (and (nil? source-plans)
+                                        (or (:literal-rule-call? context)
+                                            (and (empty? plan-rule-scopes)
+                                                 (some direct-literal-site? clauses)
+                                                 (every? direct-operand-scope? clauses))))
+                                 (prepare-operands clauses primary-rules plan-rule-scopes)
                                  [clauses primary-rules nil])
         plan (get-or-create-plan plan-db clauses (rel/context-bound-vars context) rules
                                  (form-memo [::in-cards qin] #(in-card-seed qin))
@@ -5899,7 +5914,7 @@
              (str (header "legacy (relational)" nil) "unsupported clause " (pr-str (:clause unsupported)) "\n")
              (str (header "planned" path)
                   (when-let [values (:literal-values execution-context)]
-                    (str "rule literal inputs: " (pr-str values) "\n"))
+                    (str "literal inputs: " (pr-str values) "\n"))
                   (format-plan-ops (:ops plan) 0) "\n")))))
      :cljs (throw (ex-info "explain is not supported in ClojureScript" {}))))
 
@@ -6293,7 +6308,7 @@
    (defn- try-columnar-aggregate
      "Path 2: Aggregate via PSS scan + column extraction → stratum.
       Returns result tuples or nil if not applicable."
-     [plan db find-elements cancel]
+     [plan db find-elements context]
      (try
        (let [agg-ops (vec (keep (fn [fe]
                                   (when (instance? Aggregate fe)
@@ -6306,7 +6321,7 @@
                  (exec-col-agg plan db find-elements
                                (fn [column-map group-keys agg-specs]
                                  (col-agg-fn column-map group-keys agg-specs find-elements))
-                               cancel))))))
+                               (:cancel context) context))))))
        (catch Exception e
          (when (or (cancellation? e) (resource/limit-exceeded? e)) (throw e))
          (log/debug "columnar-aggregate not applicable:" (.getMessage e))
@@ -6814,7 +6829,7 @@
         fused-rel (when (and (not ordered-bindings?)
                              (nil? resource/*max-intermediate-slots*)
                              (empty? (:rels context-in)))
-                    (exec-direct-rel plan db (:cancel context-in)))
+                    (exec-direct-rel plan db (:cancel context-in) context-in))
         context-out (if fused-rel
                       (update context-in :rels collapse-rels fused-rel)
                       (#?(:clj (requiring-resolve 'datahike.query.execute/execute-plan)
@@ -7179,7 +7194,7 @@
                     (or ordered-result
                         (when columnar-eligible?
                           #?(:clj (or (try-secondary-index-aggregate db agg-plan find-elements)
-                                      (try-columnar-aggregate agg-plan db find-elements (:cancel context-in)))
+                                      (try-columnar-aggregate agg-plan db find-elements context-in))
                              :cljs nil)))
                     tc (when *profile?* #?(:clj (System/nanoTime) :cljs 0))]
                 (if columnar-result
