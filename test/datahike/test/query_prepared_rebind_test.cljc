@@ -492,18 +492,54 @@
             (is (= (meta arg) (-> rows ffirst first meta)))))))))
 
 #?(:clj
-   (deftest a-forwarded-scalar-input-retains-its-type-on-a-plan-hit
+   (deftest rule-function-observes-the-current-integer-on-a-plan-hit
      (let [db (test-db)
-           q '[:find ?v . :in $ % ?x :where [?e :age ?n] (outer ?n ?x ?v)]
-           rules '[[(outer ?n ?x ?v) (kind ?n ?x ?v)]
-                   [(kind ?n ?x ?v) [(int? ?x) ?v]]]]
-       (doseq [xs [[1 1N] [1N 1]]]
+           kind '[(kind ?n ?x ?v) [(int? ?x) ?v]]
+           input (fn [x] (d/q '[:find ?v . :in $ % ?x :where [?e :age ?n] (outer ?n ?x ?v)]
+                              db ['[(outer ?n ?x ?v) (kind ?n ?x ?v)] kind] x))
+           embedded (fn [x] (d/q '[:find ?v . :in $ % :where [?e :age ?n] (outer ?n ?v)]
+                                 db [[(list 'outer '?n '?v) (list 'kind '?n x '?v)] kind]))]
+       (doseq [run [input embedded] xs [[1 1N] [1N 1]]]
          (let [events (atom [])]
            (binding [dq/*query-result-cache?* false dq/*disable-planner* false]
              (with-redefs [metrics/query-planning! (fn [_ status _] (swap! events conj status))]
-               (is (= (mapv int? xs) (mapv #(d/q q db rules %) xs)))
+               (is (= (mapv int? xs) (mapv run xs)))
                (is (= 2 (count @events)))
                (is (= :hit (last @events))))))))))
+
+(deftest rule-call-literals-are-bound-per-execution
+  (let [db (test-db)
+        kind '[(capture ?n ?x ?y ?o) [(vector ?x ?y) ?o]]
+        run (fn [nested? x y]
+              (let [call (list 'capture '?n x y '?o)]
+                (if nested?
+                  (d/q '[:find ?o . :in $ % :where [?e :age ?n] (wrapper ?n ?o)]
+                       db [[(list 'wrapper '?n '?o) call] kind])
+                  (d/q [:find '?o '. :in '$ '% :where '[?e :age ?n] call] db [kind]))))]
+    (doseq [nested? [true false]
+            [a b] [[nil false]
+                   [(with-meta [:a] {:tag :v}) (with-meta (list :a) {:tag :l})]
+                   #?@(:clj [[1 1N] [1N 1]])]]
+      (let [events (atom [])
+            engines (atom [])]
+        (binding [dq/*disable-planner* false dq/*query-result-cache?* false]
+          (with-redefs [metrics/query-planning! (fn [_ status _] (swap! events conj status))
+                        metrics/query-engine! (fn [engine _] (swap! engines conj engine))]
+            (doseq [[x y] [[a b] [b a] [a b]]]
+              (let [values (run nested? x y)]
+                (is (= [x y] values))
+                (is (= (mapv #?(:clj class :cljs type) [x y]) (mapv #?(:clj class :cljs type) values)))
+                (is (= (mapv meta [x y]) (mapv meta values)))))
+            (is (= [:hit :hit] (vec (rest @events))))
+            (is (= [:planner :planner :planner] @engines))))))))
+
+(deftest a-negated-subplan-inherits-rule-literal-inputs
+  (let [db (test-db)
+        query '[:find ?e :in $ % :where [?e :age ?a] (not-join [?a] (blocked ?a))]
+        candidate '[(candidate ?x ?y) [(identity ?x) ?y]]]
+    (doseq [[age expected] [[30 #{[2]}] [40 #{[1]}] [50 #{[1] [2]}]]]
+      (let [rules [[(list 'blocked '?a) (list 'candidate age '?a)] candidate]]
+        (is (= (same expected) (answers query db rules)))))))
 
 (deftest cached-literals-preserve-signed-zero-and-sorted-comparators
   (let [db (test-db)

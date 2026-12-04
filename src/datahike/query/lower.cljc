@@ -382,7 +382,7 @@
 
 (defn- rename-branch-vars
   "Rename variables in a rule branch body, substituting rule-args with call-args.
-   Constant call-args get synthetic variables with identity-binding preamble so they
+   Constant call-args get synthetic variables with a binding preamble so they
    are available to function clauses in the body. Internal vars get unique suffixes.
    Returns vector of renamed clauses."
   [branch call-args seqid db]
@@ -394,12 +394,15 @@
                                         arg
                                         (symbol (str "?__const__" i "__auto__" seqid))))
                                     call-args)
-        ;; Build identity-binding clauses for constant args (not equality predicates!)
-        ;; [(identity 42) ?__const__0__auto__1] creates a binding for the synthetic var.
+        ;; A scalar binding exposes the literal to cost-model provenance.
+        ;; A runtime operand may be nil. Bind a one-element tuple for a
+        ;; nullable operand, since a scalar nil result discards the row.
         const-bindings (into []
                              (keep (fn [[safe orig]]
                                      (when (not= safe orig)
-                                       [(list 'identity (if (seq? orig) (list 'quote orig) orig)) safe])))
+                                       (if (or (nil? orig) (ir/literal-operand? orig))
+                                         [(list 'vector orig) [safe]]
+                                         [(list 'identity (if (seq? orig) (list 'quote orig) orig)) safe]))))
                              (map vector call-args-safe call-args))
         replacements (zipmap rule-args call-args-safe)
         ;; Resolve keyword attrs to entity refs in attribute-refs mode.
@@ -829,31 +832,11 @@
           (let [seqid (gensym "r")
                 expanded (for [branch branches]
                            (rename-branch-vars branch call-args seqid db))
-                ;; Body's bound-vars = outer scope's bound-vars only.
-                ;;
-                ;; The const-safe-vars (synthetic vars wrapping non-var call-args)
-                ;; are produced by the [(identity X) safe-var] preamble that
-                ;; rename-branch-vars prepends to each branch body. They are
-                ;; NOT bound at the start of the body — they're bound by the
-                ;; identity op's execution. Pre-binding them in rule-bound
-                ;; would look like a cardinality hint (card 1, since identity
-                ;; produces a single value) but under the central op-required-
-                ;; vars contract, any entry in bound-vars is read as runnability
-                ;; -bound. A predicate `[(< ?safe 100)]` referencing a pre-
-                ;; bound safe-var would then appear runnable from clause-zero,
-                ;; cost-order ahead of the identity preamble, and run against
-                ;; an empty :rels at execute time.
-                ;;
-                ;; The card-1 cardinality hint we want for downstream
-                ;; estimation reaches subsequent clauses naturally via
-                ;; bvc-eff threading: identity is the first clause processed
-                ;; in create-plan's reduce, its function-output-var-cards
-                ;; map (?safe → 1) is folded into bvc-eff by extend-bvc, and
-                ;; every later clause sees safe-var → 1 in its planning
-                ;; environment without it leaking into the runnability
-                ;; check's seed-bound set.
-                ;; Same IR-pipeline routing as the recursive branch above
-                ;; and as the OR / NOT / AND sub-plan paths in create-plan.
+                ;; Seed each branch with the outer scope. The argument
+                ;; preamble produces its synthetic vars during execution.
+                ;; Adding those vars to bound-vars would make dependent
+                ;; predicates runnable before the binding. create-plan
+                ;; propagates their cardinality from the preamble itself.
                 sub-plans (mapv (fn [branch-clauses]
                                   (plan-via-ir db branch-clauses bound-vars rules))
                                 expanded)

@@ -17,6 +17,11 @@
 ;; Represents the query as a compositional algebraic expression.
 ;; Each node captures WHAT to compute, not HOW.
 
+;; A rule argument whose actual value is supplied in the execution context.
+(defrecord LiteralOperand [index])
+
+(defn literal-operand? [x] (instance? LiteralOperand x))
+
 (defrecord LScan
            [clause    ;; original pattern vector [?e :attr ?v ?tx]
             vars      ;; #{free variables}
