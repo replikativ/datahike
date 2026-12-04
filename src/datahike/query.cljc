@@ -288,6 +288,9 @@
        (not= '_ head)
        (not= \$ (first (name head)))))
 
+(def ^:private logical-clause-heads
+  '#{not not-join or or-join and})
+
 (defn- rule-call-args
   "The arguments of a rule call, or nil when `clause` is not one.
 
@@ -303,7 +306,7 @@
     (let [call (if (source-prefixed-clause? clause) (rest clause) clause)
           head (first call)]
       (when (and (named-clause-head? head)
-                 (not (#{'not 'not-join 'and 'or 'or-join} head)))
+                 (not (logical-clause-heads head)))
         (vec (rest call))))))
 
 (defn- blank-rule-call? [clause]
@@ -1704,6 +1707,11 @@
 (defn parse-rules [rules]
   (let [rules (if (string? rules) (edn/read-string rules) rules) ;; for datahike.js interop
         groups (group-by ffirst rules)]
+    (doseq [name (keys groups)
+            :when (logical-clause-heads name)]
+      (log/raise "Rule name " name " is reserved for a logical clause. "
+                 "Rename the rule and its calls, for example to app/" name "."
+                 {:error :query/rules :rule name}))
     (doseq [[name [branch & others]] groups
             other others
             :when (not= (analyze/rule-signature (first branch))
@@ -4220,7 +4228,7 @@
 (defn- result-cache-query? [{:keys [qfind qwhere qhaving]} query]
   (and (plain-input? query)
        (empty? qhaving)
-       ;; Rule bodies are supplied at execution and can shadow logical forms.
+       ;; Rule bodies arrive at execution and may call functions with observable effects.
        (not (some #{'%} (:in query)))
        (every? result-cache-clause? qwhere)
        (every? (fn [el]
@@ -4568,7 +4576,7 @@
                (and (sequential? clause) (not (vector? clause))
                     (symbol? (first clause))
                    ;; Not a known special form
-                    (not (#{'not 'not-join 'or 'or-join 'and} (first clause)))
+                    (not (logical-clause-heads (first clause)))
                    ;; Not source-prefixed
                     (not (and (string? (name (first clause)))
                               (= \$ (first (name (first clause)))))))

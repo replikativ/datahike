@@ -13,6 +13,27 @@
               {:db/id 2 :id "b5" :flag true}
               {:db/id 3 :id "c4" :flag false}]))
 
+(deftest logical-clause-heads-are-reserved-rule-names
+  (let [db (query-db)
+        query '[:find ?e :in $ % :where [?e :id _] (not [?e :flag true])]]
+    (doseq [disable-planner? [true false]]
+      (binding [q/*disable-planner* disable-planner?]
+        (doseq [name '[not not-join or or-join and]
+                :let [rules [[(list name '?e) '[?e :flag true]]]]
+                input [rules (pr-str rules)]]
+          (let [error (try
+                        (d/q query db input)
+                        nil
+                        (catch #?(:clj clojure.lang.ExceptionInfo :cljs cljs.core/ExceptionInfo) e
+                          e))]
+            (is (= {:error :query/rules :rule name}
+                   (select-keys (ex-data error) [:error :rule])))
+            (is (some->> error ex-message (re-find #"reserved for a logical clause")))))
+        (is (= #{[1] [3]} (d/q query db [])))
+        (is (= #{[1] [3]}
+               (d/q '[:find ?e :in $ % :where (app/not ?e)] db
+                    '[[(app/not ?e) [?e :flag false]]])))))))
+
 (deftest blank-rule-arguments
   (let [db (d/db-with (db/empty-db {:from {:db/valueType :db.type/ref}
                                     :to {:db/valueType :db.type/ref}}
