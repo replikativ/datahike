@@ -1005,7 +1005,7 @@
             (is (= #{[:a]} (d/q {:find '[?k] :in '[$ %] :where [clause '[?e :kw ?k]]}
                                 db rules)))
             (is (thrown-with-msg? Throwable #"[Bb]indings|Cannot resolve"
-                                  (d/q {:find '[?e] :in '[$ %] :where [clause '[?e :kw _]]} db rules)))))
+                                  (d/q {:find '[?k] :in '[$ %] :where [clause '[(some? ?k)]]} db rules)))))
         (testing "a predicate waits for a deferred rule's result"
           (is (= #{[12] [13]} (d/q '[:find ?r :in $ % :where (outer ?r)] db
                                    '[[(outer ?r) (step ?k ?r) [(pos? ?r)] [_ :edge ?k]]
@@ -1015,6 +1015,10 @@
                         [(r [?x] ?y) (r ?y ?z) [?x :edge ?z]]]]
             (is (thrown-with-msg? Throwable #"[Bb]indings|Cannot resolve"
                                   (d/q '[:find ?y :in $ % :where (r 10 ?y)] db rules)))))
+        (testing "a filter of a recursive result does not require that result from the caller"
+          (let [rules '[[(r [?x] ?y ?z) [?x :edge ?y] [(identity ?y) ?z]]
+                        [(r [?x] ?y ?z) [?x :kw :a] (r ?y 12 ?z) [(pos? ?z)]]]]
+            (is (= #{[11] [12]} (d/q '[:find ?z :in $ % :where (r 10 11 ?z)] db rules)))))
         (testing "two recursive lookups cannot seed each other's required inputs"
           (is (thrown-with-msg? Throwable #"[Bb]indings|Cannot resolve"
                                 (d/q '[:find ?y :in $ % :where (r 10 ?y)] db

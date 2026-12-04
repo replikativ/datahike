@@ -1618,30 +1618,38 @@
     :all (every? #(contains? bound %) required)
     :any (some #(contains? bound %) required)))
 
-(defn recursive-input-vars
-  "Compute which head inputs a recursive branch needs to make its accumulator
-   lookups runnable. Only a runnable operation can introduce a variable."
-  [ops required-head head-vars]
+(defn- unresolved-lookups [ops seeds]
+  (let [advance (fn [bound op]
+                  (let [required (cond
+                                   (:lookup-input-vars op) [(:lookup-input-vars op) :all]
+                                   ;; An ordinary fixpoint's :any requirement is a cost hint.
+                                   (and (= :recursive-rule (:op op))
+                                        (empty? (:required-rule-vars op))) [#{} :none]
+                                   :else (op-required-vars op))]
+                    (when (inputs-ready? required bound)
+                      (into bound (op-produced-vars op)))))
+        [_ pending] (dt/resolve-available advance seeds ops)]
+    (seq (filter :lookup-input-vars pending))))
+
+(defn recursive-branch-contract
+  "The fixpoint can seed declared inputs and pass-through columns from the
+   caller. Infer a conjunctive input requirement only when those columns are
+   sufficient and independently necessary. Alternative modes or a seed inside
+   a dependency cycle require goal-directed evaluation of the concrete call."
+  [ops head pass-through clause]
   (when (some :lookup-input-vars ops)
-    (let [requirements (fn [op]
-                         (if-let [inputs (:lookup-input-vars op)]
-                           [inputs :all]
-                           (op-required-vars op)))
-          advance (fn [bound op]
-                    (when (inputs-ready? (requirements op) bound)
-                      (into bound (op-produced-vars op))))]
-      (loop [bound (set required-head) ops ops caller-inputs #{}]
-        (let [[bound pending] (dt/resolve-available advance bound ops)
-              blocked (filter :lookup-input-vars pending)]
-          (if (empty? blocked)
-            caller-inputs
-            (let [missing (into #{} (comp (mapcat (comp first requirements)) (remove bound)) pending)
-                  external (clojure.set/intersection missing head-vars)]
-              (when (empty? external)
-                (throw (ex-info "Insufficient bindings in recursive rule"
-                                {:error :query/where :vars missing
-                                 :form (:clause (first blocked))})))
-              (recur (into bound external) pending (into caller-inputs external)))))))))
+    (let [declared (set (analyze/required-rule-params head))]
+      (when (unresolved-lookups ops declared)
+        (let [all-head (set (analyze/rule-params head))
+              seeds (into declared pass-through)]
+          (when-let [blocked (first (unresolved-lookups ops all-head))]
+            (throw (ex-info "Insufficient bindings in recursive rule"
+                            {:error :query/where :form (:clause blocked)})))
+          (let [necessary (into #{} (filter #(unresolved-lookups ops (disj seeds %)))
+                                (remove declared pass-through))]
+            (if (unresolved-lookups ops (into declared necessary))
+              {:unsupported-op {:type :caller-dependent-recursion :clause clause}}
+              {:caller-inputs necessary})))))))
 
 (defn- op-output-cards
   "The {var → cardinality} an op contributes once it runs. Used to keep a

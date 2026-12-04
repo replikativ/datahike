@@ -684,15 +684,14 @@
                                                        produced (plan/branch-produced-vars p0)
                                                        pass-through (into #{} (remove produced)
                                                                           free-call-args)
-                                                       inputs (plan/recursive-input-vars (:ops p0)
-                                                                                         (analyze/required-rule-params (ffirst rn-branches))
-                                                                                         (set free-call-args))
                                                        p (if (= pass-through (set branch-bound))
                                                            p0
                                                            (plan-via-ir db branch-clauses pass-through
                                                                         rules guarded))]
-                                                   (cond-> (with-pass-through p)
-                                                     (seq inputs) (assoc :caller-inputs inputs))))
+                                                   (merge (with-pass-through p)
+                                                          (plan/recursive-branch-contract
+                                                           (:ops p) (ffirst rn-branches) pass-through
+                                                           (:clause clause-info)))))
                                    base-ps (mapv (fn [b]
                                                    (let [renamed (rename-branch-vars b free-call-args seqid db)]
                                                      (plan-branch (vec renamed) nil)))
