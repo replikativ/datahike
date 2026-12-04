@@ -25,6 +25,7 @@
    [datahike.constants :as const]
    [datahike.query.cancel :as qcancel]
    [datahike.query.resource :as resource]
+   [datahike.query.rule-table :as rule-table]
    [datahike.query.relation :as rel]
    [datahike.query.ir :as ir]
    [datahike.query.estimate :as estimate]
@@ -2022,7 +2023,8 @@
          (instance? RulesVar (:variable binding)))
     ;; Merge user-supplied rules over the built-ins so consumers can
     ;; redefine `valid-at` etc. if they need to.
-    (update context :rules merge (parse-rules value))
+    (let [rules (merge (:rules context) (parse-rules value))]
+      (assoc context :rules rules ::tabled-rules (rule-table/tabled-rule-predicate rules)))
     (and (instance? BindScalar binding)
          (instance? Variable (:variable binding)))
     ;; A scalar input stays a binding: a one-row relation, the clauses keep the
@@ -2530,8 +2532,12 @@
 
 (declare all-bound?)
 
+(defn- tabled-rule? [context clause]
+  (when-let [eligible (::tabled-rules context)]
+    (eligible (if (source? (first clause)) (second clause) (first clause)))))
+
 (defn- solve-rule-prefix [context clause clauses]
-  (let [run #(resolve-conjunction -resolve-clause % clauses)]
+  (let [run #(resolve-conjunction resolve-clause % clauses)]
     (if (:stats context)
       (let [result (dqs/update-ctx-with-stats
                     context clause
@@ -2543,7 +2549,7 @@
         [(dissoc result ::pending) (::pending result)])
       (run context))))
 
-(defn solve-rule [context clause]
+(defn- expand-rule-stack [context clause]
   (let [final-attrs (filter free-var? clause)
         final-attrs-map (zipmap final-attrs (range))
         stats? (:stats context)
@@ -2564,7 +2570,8 @@
       ;; solver, so this is where such a rule ends up.
       (check-cancel! (:cancel context))
       (if-some [frame (first stack)]
-        (let [[clauses [rule-clause & next-clauses]] (split-with #(not (rule? context %)) (:clauses frame))]
+        (let [[clauses [rule-clause & next-clauses]]
+              (split-with #(or (not (rule? context %)) (tabled-rule? context %)) (:clauses frame))]
           (if (nil? rule-clause)
 
             ;; no rules -> expand, collect, sum
@@ -2639,6 +2646,11 @@
         (cond-> (update context :rels collapse-rels rel)
           stats? (assoc :tmp-stats {:type :rule
                                     :branches tmp-stats}))))))
+
+(defn solve-rule [context clause]
+  (if (tabled-rule? context clause)
+    (rule-table/solve context clause -resolve-clause collect)
+    (expand-rule-stack context clause)))
 
 (defn resolve-pattern-lookup-entity-id [source e error-code]
   (cond
@@ -3481,12 +3493,16 @@
         _ (when (and found resource/*max-intermediate-slots*)
             (resource/check-size! :ground-lookup-output (resource/tuple-slots 5)))
         tuples (if found
-                 (let [d found]
+                 (let [stable (::rule-table/datom-row context)
+                       row (when stable (stable found))
+                       e (if stable (rel/tget row 0) (.-e ^Datom found))
+                       v (if stable (rel/tget row 2) (.-v ^Datom found))
+                       tx (if stable (rel/tget row 3) (.-tx ^Datom found))]
                    (case lookup-type
-                     :ea [#?(:cljs (da/array e0 a0 (.-v ^Datom d) (.-tx ^Datom d) true)
-                             :clj [e0 a0 (.-v ^Datom d) (.-tx ^Datom d) true])]
-                     :av [#?(:cljs (da/array (.-e ^Datom d) a0 v0 (.-tx ^Datom d) true)
-                             :clj [(.-e ^Datom d) a0 v0 (.-tx ^Datom d) true])]))
+                     :ea [#?(:cljs (da/array e0 a0 v tx true)
+                             :clj [e0 a0 v tx true])]
+                     :av [#?(:cljs (da/array e a0 v0 tx true)
+                             :clj [e a0 v0 tx true])]))
                  [])
         new-rel (rel/->Relation var-map tuples)]
     ;; The point lookup compares stored tuples as data. Only ident keywords
@@ -3541,8 +3557,12 @@
 
                                  [])
 
-                        new-rel (relation-from-datoms
-                                 context orig-pattern datoms)]
+                        ;; Intern stored rows before substituting lookup refs or
+                        ;; projecting any of the caller's bound values.
+                        datoms (if-let [stable (::rule-table/datom-row context)]
+                                 (map stable datoms)
+                                 datoms)
+                        new-rel (relation-from-datoms context orig-pattern datoms)]
                     new-rel)
                   (lookup-pattern-coll source pattern1 orig-pattern))]
 
@@ -6895,7 +6915,7 @@
           (comp (if offset (drop offset) identity)
                 (if (and limit (pos? limit)) (take limit) identity)))
     stats?                                        (#(-> context-out
-                                                        (dissoc :rels :sources :settings :cancel)
+                                                        (dissoc :rels :sources :settings :cancel ::tabled-rules)
                                                         (update :rules
                                                                 (fn [rs]
                                                                   ;; Subtract built-ins; stats only show user-supplied rules.

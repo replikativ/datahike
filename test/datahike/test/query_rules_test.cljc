@@ -6,6 +6,7 @@
    [datahike.api :as d]
    [datahike.db :as db]
    [datahike.query :as dq]
+   [datahike.query.resource :as resource]
    [datahike.test.utils :as du]
    [datahike.test.async #?(:clj :refer :cljs :refer-macros) [deftest-async]]))
 
@@ -457,6 +458,37 @@
                     [(p ?a ?b) [?a :e ?x] [?a :e ?b] (p ?x ?b)]]]
         (is (= #{[1 2] [2 3]}
                (set (d/q '[:find ?a ?b :in $ % :where (p ?a ?b)] db rules))))))))
+
+(deftest swapped-recursive-endpoint
+  (let [graph (d/db-with (db/empty-db {:edge {:db/valueType :db.type/ref
+                                              :db/cardinality :db.cardinality/many}})
+                         [[:db/add 1 :edge 2] [:db/add 2 :edge 3]])
+        rules '[[(r ?a ?b) [?a :edge ?b]]
+                [(r ?a ?b) [?a :edge ?m] (r ?b ?m)]]]
+    (is (= #{[1] [2]} (d/q '[:find ?v :in $ % :where (r 1 ?v)] graph rules)))))
+
+(deftest grounded-edge-closure
+  (let [graph (d/db-with (db/empty-db {})
+                         [[:db/add 101 :from 1] [:db/add 101 :to 2]
+                          [:db/add 102 :from 2] [:db/add 102 :to 1]
+                          [:db/add 103 :from 2] [:db/add 103 :to 3]])
+        base '[(r ?a ?b) [?edge :from ?a] [?edge :to ?b]]]
+    (doseq [step '[[(r ?x ?y) [?e :from ?x] [?e :to ?m] (r ?m ?y)]
+                   [(r ?x ?y) (r ?x ?m) [?e :from ?m] [?e :to ?y]]]]
+      (let [rules [base step]]
+        (is (= #{[1] [2] [3]} (d/q '[:find ?v :in $ % :where (r 1 ?v)] graph rules)))
+        (is (= #{[1] [2]} (d/q '[:find ?v :in $ % :where (r ?v 3)] graph rules)))
+        (is (empty? (d/q '[:find ?v :in $ % :where (r 3 ?v)] graph rules)))))))
+
+#?(:clj
+   (deftest grounded-closure-preserves-observable-output
+     (let [graph (d/db-with (db/empty-db {})
+                            [[:db/add 101 :from 10] [:db/add 101 :to 1.0M]
+                             [:db/add 102 :from 10] [:db/add 102 :to 1.00M]])
+           rules '[[(r ?x ?y) [?e :from ?x] [?e :to ?y]]
+                   [(r ?x ?y) [?e :from ?x] [?e :to ?m] (r ?m ?y)]]]
+       (is (= #{["1.0"] ["1.00"]}
+              (d/q '[:find ?text :in $ % :where (r 10 ?v) [(str ?v) ?text]] graph rules))))))
 
 (deftest test-recursive-rule-filtered-traversal
   ;; A filtered traversal — the step is a SUBSET of the base relation — is one
@@ -1042,14 +1074,100 @@
                               '[[(sum [?x ?y] ?v) [(+ ?x ?y) ?v]]] 10))))
         (testing "a recursive call consumes the value produced by its edge"
           (is (= #{[11] [12]} (d/q '[:find ?y :in $ % :where (reach 10 ?y)] db reach))))
-        ;; This body recurs before consuming an edge. Its top-down proof
-        ;; tree has unbounded depth, including with an ordinary rule head.
-        (when-not disable?
-          (testing "a left-recursive fixpoint threads the required input"
-            (is (= #{[11] [12]} (d/q '[:find ?y :in $ % :where (reach 10 ?y)] db
-                                     '[[(reach [?x] ?y) [?x :edge ?y]]
-                                       [(reach [?x] ?y) (reach ?x ?z) [?z :edge ?y]]])))))
+        (testing "a left-recursive fixpoint threads the required input"
+          (is (= #{[11] [12]} (d/q '[:find ?y :in $ % :where (reach 10 ?y)] db
+                                   '[[(reach [?x] ?y) [?x :edge ?y]]
+                                     [(reach [?x] ?y) (reach ?x ?z) [?z :edge ?y]]]))))
         (testing "a nested call's ground input is local to that invocation"
           (is (= #{[11 22]} (d/q '[:find ?a ?b :in $ % :where (outer 11 ?a ?b)] db
                                  '[[(outer [?x] ?a ?b) (inner 22 ?b) [(identity ?x) ?a]]
                                    [(inner [?x] ?v) [(identity ?x) ?v]]]))))))))
+
+(deftest positive-recursion-fixpoint
+  (let [db (d/db-with (db/empty-db {:edge {:db/valueType :db.type/ref
+                                           :db/cardinality :db.cardinality/many}})
+                      [[:db/add 10 :edge 11] [:db/add 11 :edge 12]
+                       [:db/add 12 :edge 10] [:db/add 12 :edge 13]
+                       [:db/add 20 :edge 21]])
+        query '[:find ?root ?y :in $ % [?root ...] :where (reach ?root ?y)]
+        expected #{[10 10] [10 11] [10 12] [10 13] [20 21]}]
+    (doseq [disable? [false true]
+            head '[(reach ?x ?y) (reach [?x] ?y)]
+            body '[[[?x :edge ?z] (reach ?z ?y)]
+                   [(reach ?x ?z) [?z :edge ?y]]
+                   [(reach ?x ?z) (reach ?z ?y)]]]
+      (binding [dq/*disable-planner* disable? dq/*query-result-cache?* false]
+        (is (= expected
+               (d/q query db [[head '[?x :edge ?y]] (into [head] body)] [10 20 13])))))
+    (binding [dq/*disable-planner* true]
+      (testing "mutual calls propagate answers through both predicates"
+        (is (= expected
+               (d/q query db '[[(reach ?x ?y) [?x :edge ?y]]
+                               [(reach ?x ?y) (step ?x ?y)]
+                               [(step ?x ?y) (reach ?x ?z) [?z :edge ?y]]] [10 20 13]))))
+      (testing "an ordinary rule can supply the base branch"
+        (is (= expected
+               (d/q query db '[[(link ?x ?y) [?x :edge ?y]]
+                               [(reach ?x ?y) (link ?x ?y)]
+                               [(reach ?x ?y) (reach ?x ?z) (link ?z ?y)]] [10 20 13]))))
+      (testing "calls on two sources keep their own answers"
+        (let [other (d/db-with (db/empty-db) [[:db/add 10 :edge 14]])
+              rules '[[(reach ?x ?y) [?x :edge ?y]]
+                      [(reach ?x ?y) (reach ?x ?z) [?z :edge ?y]]]]
+          (is (= #{[10 14] [11 14] [12 14] [13 14]}
+                 (d/q '[:find ?a ?b :in $ $other %
+                        :where (reach 10 ?a) ($other reach 10 ?b)]
+                      db other rules)))))
+      (testing "a component with no seed reaches the empty fixpoint"
+        (is (= #{} (d/q query db '[[(reach ?x ?y) (reach ?x ?z) [?z :edge ?y]]]
+                        [10 20])))))))
+
+(deftest positive-recursion-preserves-bindings
+  (binding [dq/*disable-planner* true dq/*query-result-cache?* false]
+    (let [rules '[[(r ?x ?v) [?x :a ?v]]
+                  [(r ?x ?v) [?x :b ?v]]
+                  [(r ?x ?v) (r ?x ?v)]]]
+      (is (= #{[true] [false]}
+             (d/q '[:find ?shape :in $ % ?inspect :where (r 1 ?v) [(?inspect ?v) ?shape]]
+                  [[1 :a [1]] [1 :b '(1)]] rules vector?)))
+      #?(:clj
+         (let [a (Long. 1024) b (Long. 1024)]
+           (doseq [source [[[1 :a a] [1 :b b]]
+                           (d/db-with (db/empty-db) [[:db/add 1 :a a] [:db/add 1 :b b]])]]
+             (is (= #{[true] [false]}
+                    (d/q '[:find ?same :in $ % ?inspect :where (r 1 ?v) [(?inspect ?v) ?same]]
+                         source rules #(identical? a %)))))))
+      #?(:clj
+         (is (= #{["1.0"] ["1.00"]}
+                (d/q '[:find ?text :in $ % :where (r 1 ?v) [(str ?v) ?text]]
+                     (d/db-with (db/empty-db) [[:db/add 1 :a 1.0M] [:db/add 1 :b 1.00M]])
+                     rules)))))
+    #?(:clj
+       (let [a (byte-array [1]) b (byte-array [1])
+             rules [['(r ?x) (list 'p a '?x)] ['(r ?x) (list 'p b '?x)]
+                    '[(r ?x) (r ?x)] '[(p ?k ?x) [?x :a ?k]]]]
+         (is (= #{[1] [2]}
+                (d/q '[:find ?x :in $ % :where (r ?x)] [[1 :a a] [2 :a b]] rules)))))))
+
+(deftest deep-rule-dependencies
+  (let [names (mapv #(symbol (str "p" %)) (range 12000))
+        rules (into '[[(r ?x) [?x :a true]]]
+                    (map (fn [r s] [(list r '?x) (list s '?x)])
+                         names (conj (subvec names 1) (first names))))]
+    (binding [dq/*disable-planner* true dq/*query-result-cache?* false]
+      (is (= #{[1]} (d/q '[:find ?x :in $ % :where (r ?x)] [[1 :a true]] rules)))
+      (is (= #{} (d/q '[:find ?x :in $ % :where (p0 ?x)] [[1 :a true]] rules))))))
+
+(deftest positive-recursion-stable-source-cells
+  (binding [dq/*disable-planner* true dq/*query-result-cache?* false
+            resource/*max-intermediate-slots* 2000]
+    (let [query '[:find ?y :in $ % :where (r 1000 ?y)]
+          rules '[[(r ?x ?y) [?x _ ?y]]
+                  [(r ?x ?y) [?x _ ?z] (r ?z ?y)]]]
+      (is (= #{[1000]} (d/q query (eduction (map #(vector % 0 %)) [1000]) rules)))
+      #?(:clj (is (= #{[1000]} (d/q query [(long-array [1000 0 1000])] rules)))))
+    (let [source (d/db-with (db/empty-db) [[:db/add 1000 :edge 1000]])]
+      (is (= #{[:edge]}
+             (d/q '[:find ?a :in $ % :where (r ?a)] source
+                  '[[(r ?a) [1000 ?a _]]
+                    [(r ?a) (r ?b) [1000 ?a _]]]))))))

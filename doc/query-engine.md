@@ -542,7 +542,47 @@ Recursive rules use a delta-clause strategy:
 2. Loop: evaluate recursive branches using only **new** tuples from the previous iteration (delta)
 3. Stop when delta is empty (fixpoint reached)
 
-SCC detection (Tarjan's algorithm) identifies mutually recursive rule groups. Magic-set optimization restricts base-case scans when the caller provides bound variables.
+SCC detection identifies mutually recursive rule groups. Magic-set optimization restricts base-case scans when the caller provides bound variables.
+
+For a binary transitive closure with one fixed endpoint, the planner can keep a
+one-column delta. For example, to answer `(reach 10 ?y)`, it runs the edge plan
+from 10, then from each newly reached destination. A cycle adds 10 to the
+answers only if a nonempty path leads back to it. Fixing the other endpoint
+traverses the same edge relation in reverse.
+
+This requires the base and recursive step to describe the same datom patterns
+and the recursive call to carry one endpoint in the same argument position.
+Both endpoints must use a common comparison domain in the rule's source.
+For example, an ordinary value slot can store a lookup-ref vector literally,
+while an entity slot can resolve that vector to an ID. Such mixed rules use
+the general fixpoint. Queries with an intermediate-slot budget also use the
+general fixpoint for resource accounting.
+
+### Recursive rules in the relational engine
+
+For a positive recursive group built from datom patterns and direct rule calls,
+the relational solver keeps a table for each requested rule and its bound
+arguments. A call starts the rule branches once and subscribes to their answers.
+For example, in `(reach ?x ?z) [?z :edge ?y]`, each new `?z` resumes the edge
+lookup. A branch can issue another call as soon as its required inputs are
+available. Evaluation finishes when the work list is empty, including on cyclic
+graphs with finitely many demands and answers. Each invocation owns its tables
+in the scope of the caller's data source. The relational engine checks the
+dependencies reachable from the invoked rule. Both engines use the same
+stack-safe strongly connected component analysis.
+
+Matching a rule argument uses relational equality. Sharing work and publishing
+answers also have to preserve the values that later query functions can
+observe. For example, `(str ?amount)` distinguishes decimal scales, and a
+literal array can select a particular row in a JVM collection source. The
+tables use query-local identity keys. Each invocation reads a collection row's cells once
+and keeps one row per database fact it visits, identified by all five datom
+fields. Repeated scans can then rediscover an answer even when an index
+decodes fresh objects.
+
+This path accepts distinct variable formals with range-restricted outputs.
+Rules containing functions, negation, compound clauses, or source changes
+within a branch continue through the existing relational rule expander.
 
 ## Query Plan Visualization
 

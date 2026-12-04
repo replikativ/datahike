@@ -16,12 +16,14 @@
   (:require
    [clojure.set]
    [datahike.db.interface :as dbi]
+   [datahike.db.utils :as dbu]
    [datahike.index.interface :as di]
    [datahike.query.analyze :as analyze]
    [datahike.query.estimate :as estimate]
    [datahike.query.ir :as ir]
    [datahike.query.logical :as logical]
-   [datahike.query.plan :as plan]))
+   [datahike.query.plan :as plan]
+   [datahike.query.relation :as rel]))
 
 #?(:clj (set! *warn-on-reflection* true))
 
@@ -314,6 +316,9 @@
             body-vars (into #{} (filter analyze/free-var?) (tree-seq coll? seq rest-body))]
         (when (and (= 1 (count locals))
                    (= 1 (count threaded))
+                   ;; Swapping the carried endpoint relates two predecessors or
+                   ;; two successors; its step cannot be substituted by an edge.
+                   (some true? (map = rule-args args))
                    (contains? body-vars (first locals))
                    (not (contains? body-vars (first threaded))))
           (canonical-body rest-body rule-args {(first locals) (first threaded)}))))))
@@ -379,6 +384,36 @@
           (seq rec-branches)
           (every? #(contains? bases (recursive-link-body % scc-call?))
                   rec-branches)))))
+
+(defn- closure-domain [db base-branches rec-branches scc-call? exact-step?]
+  ;; Pushing the frontier through E+ in either direction requires a common
+  ;; equality domain. A scalar lookup-ref vector and the entity it names are
+  ;; distinguishable at a rule boundary even when a datom pattern joins them.
+  (when (and exact-step? (= 1 (count base-branches) (count rec-branches)))
+    (let [source-db (logical/source-db db logical/*implicit-source*)
+          [head & edges] (first base-branches)
+          [rec-head & body] (first rec-branches)
+          endpoints (set (analyze/rule-params head))
+          patterns (map analyze/classify-clause edges)]
+      (when (and (dbu/db? source-db)
+                 (= 2 (count endpoints) (count (set (analyze/rule-params rec-head))))
+                 (every? analyze/free-var? endpoints)
+                 (every? analyze/free-var? (analyze/rule-params rec-head))
+                 (every? #(= :pattern (:type %)) patterns)
+                 (every? analyze/data-pattern? (remove scc-call? body)))
+        (let [domains (into #{}
+                            (mapcat (fn [{:keys [e a v tx clause]}]
+                                      (cond-> []
+                                        (or (endpoints e) (endpoints tx)) (conj :entity)
+                                        (endpoints a) (conj :attribute)
+                                        (endpoints (nth clause 4 nil)) (conj :value)
+                                        (endpoints v) (conj (cond
+                                                              (or (nil? a) (symbol? a)) :unknown
+                                                              (rel/ref-slot? source-db a) :entity
+                                                              :else :value)))))
+                            patterns)]
+          (when (= 1 (count domains))
+            (some domains [:entity :value])))))))
 
 (defn- rename-branch-vars
   "Rename variables in a rule branch body, substituting rule-args with call-args.
@@ -718,7 +753,9 @@
                                                                 renamed))]
                                                       (plan-branch versioned scc-rule-names)))
                                                   scc-indices)))
-                                         rec-bs))]
+                                         rec-bs))
+                                   exact-step? (step-equals-base? base-bs rec-bs is-scc-call?
+                                                                  scc-rule-names)]
                                [rn {:head-vars free-call-args
                                     :base-plans base-ps
                                     :rec-clause-versions rec-cvs
@@ -728,12 +765,11 @@
                                     ;; appearance, so the comparison does not
                                     ;; depend on what either branch calls its
                                     ;; variables.
+                                    :closure-domain (closure-domain db base-bs rec-bs is-scc-call? exact-step?)
                                     :magic-demand-sound?
                                     (demand-covered-by-base? base-bs rec-bs is-scc-call?
                                                              scc-rule-names)
-                                    :delta-driven-sound?
-                                    (step-equals-base? base-bs rec-bs is-scc-call?
-                                                       scc-rule-names)}])))
+                                    :delta-driven-sound? exact-step?}])))
                       scc-rule-names)
                 ;; Note: an earlier `has-scanless-base?` guard nilled out
                 ;; `scc-rule-plans` whenever a base case lacked an

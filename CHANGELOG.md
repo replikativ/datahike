@@ -6,6 +6,9 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- The relational query engine terminates on finite left-recursive reachability
+  queries, including cyclic graphs and rules with required inputs. Positive
+  recursive rules over datom patterns share answers between recursive calls.
 - Changing an attribute from cardinality-many to cardinality-one preserves
   the original transaction of each surviving assertion in history, including
   when the value is overwritten in the same transaction as the schema change.
