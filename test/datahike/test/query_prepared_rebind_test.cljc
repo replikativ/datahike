@@ -388,7 +388,6 @@
            (answers '[:find ?a ?b :in $ $archive % :where ($archive both ?a ?b)]
                     archive live rules)))))
 
-
 (deftest recursion-under-disjunction-is-decided-before-execution
   (let [db (d/db-with (db/empty-db {:next {:db/valueType :db.type/ref}})
                       [{:db/id 10 :next 11} {:db/id 11 :end true}])
@@ -399,7 +398,7 @@
 
 (deftest literal-rule-arguments-are-data-until-consumed
   (let [source (fn [id label] (d/db-with (db/empty-db {:uid {:db/unique :db.unique/identity}})
-                                        [{:db/id id :uid "x" :name label}]))
+                                         [{:db/id id :uid "x" :name label}]))
         a (source 10 "live")
         b (source 20 "archive")
         rules '[[(as-data ?x ?v) [(identity ?x) ?v]]
@@ -418,7 +417,7 @@
 
 (deftest rule-literal-resolution-follows-the-consuming-source
   (let [source (fn [id label] (d/db-with (db/empty-db {:uid {:db/unique :db.unique/identity}})
-                                        [{:db/id id :uid "x" :name label}]))
+                                         [{:db/id id :uid "x" :name label}]))
         live (source 10 "live")
         archive (source 20 "archive")
         rules '[[(wrapper ?e ?v) ($ inner ?e ?v)]
