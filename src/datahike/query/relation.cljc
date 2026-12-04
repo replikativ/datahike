@@ -73,19 +73,6 @@
            (and (number? attr) (dbi/-ident-for source attr)))
        (dbu/ref? source attr)))
 
-(defn attribute-slot-value
-  "Express a binding in the form this source stores in its attribute slot."
-  [db value missing]
-  (let [refs? (:attribute-refs? (dbi/-config db))]
-    (cond
-      (and refs? (keyword? value)) (dbi/ref-for db value :no-match)
-      (and refs? (number? value)) (if (dbi/-ident-for db value) value missing)
-      (and (not refs?) (number? value))
-      (or (when (and (integer? value) (<= 1 value constants/emax))
-            (:v (first (dbi/datoms db :eavt [value :db/ident]))))
-          missing)
-      :else value)))
-
 (defn- lookup-ref-shape? [v]
   ;; the attribute by ident (a keyword, or a string), or by id under
   ;; :attribute-refs?
@@ -119,6 +106,22 @@
     ;; `:in $ ?i` with `:an/ident` joins `[?e :ref-attr ?i]` (#75).
     (and db? (keyword? eid)) (or (dbu/entid db eid) eid)
     :else eid))
+
+(defn attribute-slot-value
+  "Express a binding in the form this source stores in its attribute slot."
+  [db value missing]
+  (let [refs? (:attribute-refs? (dbi/-config db))]
+    (cond
+      (and refs? (keyword? value)) (dbi/ref-for db value :no-match)
+      (and refs? (number? value)) (if (dbi/-ident-for db value) value missing)
+      (and (not refs?) (number? value))
+      (or (when (and (integer? value) (<= 1 value constants/emax))
+            (:v (first (dbi/datoms db :eavt [value :db/ident]))))
+          missing)
+      (or (sequential? value) #?(:cljs (array? value) :clj false))
+      (let [eid (entity-slot-value db true true value)]
+        (if (number? eid) (attribute-slot-value db eid missing) missing))
+      :else value)))
 
 (defn attribute-value-getter
   "Compare a value using the attribute in the same tuple."

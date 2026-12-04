@@ -2621,7 +2621,7 @@
 
 (defn- resolve-attribute-slot [source a error-code]
   (let [attr (rel/attribute-slot-value source a nil)]
-    (if (and (nil? attr) (number? a))
+    (if (and (nil? attr) (some? a))
       (or error-code
           (throw (ex-info "Entity id does not name an attribute" {:attribute a})))
       attr)))
@@ -5151,7 +5151,7 @@
                                                   (number? value) (or (not refs?)
                                                                       (nil? (dbi/-ident-for source-db value)))
                                                   (keyword? value) refs?
-                                                  :else false))
+                                                  :else (or (sequential? value) #?(:cljs (array? value) :clj false))))
                   other-clauses (remove #{producer} clauses)
                   produces-keyword? (and (free-var? var)
                                          (or ident-default? (keyword-attribute? source-db attr)))
