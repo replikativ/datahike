@@ -19,6 +19,7 @@
    [datahike.db.interface :as dbi]
    [datahike.db.utils :as dbu]
    [datahike.index.interface :as di]
+   [datahike.tools :as dt]
    [replikativ.logging :as log]
    [datahike.query.analyze :as analyze]
    [datahike.query.logical :as logical]
@@ -1611,6 +1612,37 @@
     ;; Unknown / passthrough — gate forever (caller must decide what to do).
     [#{} :all]))
 
+(defn- inputs-ready? [[required policy] bound]
+  (case policy
+    :none true
+    :all (every? #(contains? bound %) required)
+    :any (some #(contains? bound %) required)))
+
+(defn recursive-input-vars
+  "Compute which head inputs a recursive branch needs to make its accumulator
+   lookups runnable. Only a runnable operation can introduce a variable."
+  [ops required-head head-vars]
+  (when (some :lookup-input-vars ops)
+    (let [requirements (fn [op]
+                         (if-let [inputs (:lookup-input-vars op)]
+                           [inputs :all]
+                           (op-required-vars op)))
+          advance (fn [bound op]
+                    (when (inputs-ready? (requirements op) bound)
+                      (into bound (op-produced-vars op))))]
+      (loop [bound (set required-head) ops ops caller-inputs #{}]
+        (let [[bound pending] (dt/resolve-available advance bound ops)
+              blocked (filter :lookup-input-vars pending)]
+          (if (empty? blocked)
+            caller-inputs
+            (let [missing (into #{} (comp (mapcat (comp first requirements)) (remove bound)) pending)
+                  external (clojure.set/intersection missing head-vars)]
+              (when (empty? external)
+                (throw (ex-info "Insufficient bindings in recursive rule"
+                                {:error :query/where :vars missing
+                                 :form (:clause (first blocked))})))
+              (recur (into bound external) pending (into caller-inputs external)))))))))
+
 (defn- op-output-cards
   "The {var → cardinality} an op contributes once it runs. Used to keep a
    running per-var cardinality map through ordering."
@@ -1635,12 +1667,7 @@
    would run on many input rows is deferred behind selective filters."
   ([op bound-vars] (op-cost op bound-vars {}))
   ([op bound-vars var-cards]
-   (let [[required policy] (op-required-vars op)
-         ready? (case policy
-                  :none true
-                  :all  (or (empty? required)
-                            (every? #(contains? bound-vars %) required))
-                  :any  (some #(contains? bound-vars %) required))]
+   (let [ready? (inputs-ready? (op-required-vars op) bound-vars)]
      (if-not ready?
        max-cost
        (case (:op op)

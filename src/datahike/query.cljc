@@ -2485,7 +2485,7 @@
 
 (defn- resolve-conjunction [resolver context clauses]
   (let [[bindings body] (split-literal-bindings clauses)]
-    (dt/resolve-clauses resolver (reduce resolver context bindings) body)))
+    (dt/resolve-available resolver (reduce resolver context bindings) body)))
 
 ;;; RULES
 
@@ -2547,9 +2547,7 @@
 (declare all-bound?)
 
 (defn- solve-rule-prefix [context clause clauses]
-  (let [[bindings body] (split-literal-bindings clauses)
-        run (fn [ctx]
-              (dt/resolve-available -resolve-clause (reduce -resolve-clause ctx bindings) body))]
+  (let [run #(resolve-conjunction -resolve-clause % clauses)]
     (if (:stats context)
       (let [result (dqs/update-ctx-with-stats
                     context clause
@@ -2844,7 +2842,14 @@
                 :form form})))
 
 (defn resolve-context [context clauses]
-  (resolve-conjunction resolve-clause context clauses))
+  (let [[context pending] (resolve-conjunction resolve-clause context clauses)]
+    (if (seq pending)
+      (log/raise "Cannot resolve any more clauses" {:clauses pending})
+      context)))
+
+(defn- resolve-body [context clauses]
+  (let [[context pending] (resolve-conjunction resolve-clause context clauses)]
+    (when (empty? pending) context)))
 
 (defn tuple-var-mapper [rel]
   (let [attrs (:attrs rel)
@@ -3566,6 +3571,35 @@
 (defn- resolve-or-branch [context branch]
   (resolve-clause context (if (analyze/branch-group? branch) (cons 'and branch) branch)))
 
+(defn- resolve-disjunction [context branches join-vars]
+  (let [start (cond-> (assoc context :stats []) join-vars (limit-context join-vars))
+        results (mapv #(resolve-or-branch start %) branches)]
+    ;; A deferred branch can still contribute rows once its caller supplies
+    ;; an input. Union is defined only after every branch has a result.
+    (when (every? some? results)
+      (let [results (if join-vars (mapv #(limit-context % join-vars) results) results)
+            rels (map #(join-rels (:rels %)) results)
+            branch-rel (union-branch-rels (if join-vars (align-branch-rels context rels) rels))]
+        (cond-> context
+          (and branch-rel join-vars) (update :rels collapse-rels (rel/distinct-rel branch-rel))
+          (and branch-rel (nil? join-vars)) (assoc :rels [branch-rel])
+          (:stats context) (assoc :tmp-stats
+                                  (if join-vars
+                                    {:type :or-join :branches (mapv #(first (:stats %)) results)}
+                                    {:type :or :branches (mapv :stats results)})))))))
+
+(defn- resolve-negation [context clauses join-vars]
+  (let [outer (join-rels (:rels context))
+        start (cond-> (assoc context :rels [outer] :stats []) join-vars (limit-context join-vars))]
+    (when-let [result (resolve-body start clauses)]
+      ;; Decide satisfiability before projection. An empty relation without a
+      ;; join column still makes the whole inner conjunction unsatisfiable.
+      (let [empty-body? (some #(empty? (:tuples %)) (:rels result))
+            result (cond-> result join-vars (limit-context join-vars))
+            rows (if empty-body? outer (subtract-rel outer (join-rels (:rels result))))]
+        (cond-> (assoc context :rels [rows])
+          (:stats context) (assoc :tmp-stats {:type :not :branches (:stats result)}))))))
+
 (defn -resolve-clause*
   ([context clause]
    (-resolve-clause* context clause clause))
@@ -3589,99 +3623,35 @@
        (binding [rel/*implicit-source* (get (:sources context) source-sym)]
          (-resolve-clause context rest clause)))
 
-     '[or *] ;; (or ...)
-     (let [[_ & branches] clause
-           context' (assoc context :stats [])
-           contexts (mapv #(resolve-or-branch context' %) branches)
-           branch-rel (union-branch-rels (map #(join-rels (:rels %)) contexts))]
-       (cond-> (if branch-rel (assoc context :rels [branch-rel]) context)
-         (:stats context) (assoc :tmp-stats {:type :or
-                                             :branches (mapv :stats contexts)})))
+     '[or *]
+     (resolve-disjunction context (rest clause) nil)
 
-     '[or-join [[*] *] *] ;; (or-join [[req-vars] vars] ...)
-     (let [[_ [req-vars & vars] & branches] clause]
-       (when (all-bound? context req-vars)
-         (recur context (list* 'or-join (concat req-vars vars) branches) clause)))
+     '[or-join [[*] *] *]
+     (let [[_ [required & vars] & branches] clause]
+       (when (all-bound? context required)
+         (resolve-disjunction context branches (set (concat required vars)))))
 
-     '[or-join [*] *] ;; (or-join [vars] ...)
-     ;; TODO required vars
-     (let [[_ vars & branches] clause
-           vars (set vars)
-           join-context (-> context
-                            (assoc :stats [])
-                            (limit-context vars))
-           contexts (map #(-> join-context
-                              (resolve-or-branch %)
-                              (limit-context vars))
-                         branches)
-           branch-rel (union-branch-rels
-                       (align-branch-rels context (map #(join-rels (:rels %)) contexts)))]
-       ;; Rejoin the visible bindings once each. Projecting the outer context
-       ;; dropped columns, so several copies of a key may have reached a branch.
-       (cond-> (if branch-rel (update context :rels collapse-rels (rel/distinct-rel branch-rel)) context)
-         (:stats context) (assoc :tmp-stats {:type :or-join
-                                             :branches (mapv #(-> % :stats first) contexts)})))
+     '[or-join [*] *]
+     (let [[_ vars & branches] clause]
+       (resolve-disjunction context branches (set vars)))
 
-     '[and *] ;; (and ...)
-     (let [[_ & clauses] clause]
+     '[and *]
+     (let [clauses (rest clause)]
        (if (:stats context)
-         (let [and-context (-> context
-                               (assoc :stats [])
-                               (resolve-context clauses))]
-           (assoc and-context
-                  :tmp-stats {:type :and
-                              :branches (:stats and-context)}
-                  :stats (:stats context)))
-         (resolve-context context clauses)))
+         (when-let [result (resolve-body (assoc context :stats []) clauses)]
+           (assoc result :stats (:stats context)
+                  :tmp-stats {:type :and :branches (:stats result)}))
+         (resolve-body context clauses)))
 
-     '[not *] ;; (not ...)
-     (let [[_ & clauses] clause
-           negation-vars (collect-vars clauses)]
-       (when (some-bound? context negation-vars)
-         ;; With every var of the query supplied as a scalar :in, nothing has
-         ;; been bound into a RELATION yet, and `reduce hash-join` over no
-         ;; relations threw on arity 0. The unit relation — one empty tuple —
-         ;; is the identity here, and it makes the negation behave as the gate
-         ;; it is: subtract leaves the tuple when the body has no solution and
-         ;; removes it when it has one.
-         (let [join-rel (join-rels (:rels context))
-               negation-context (-> context
-                                    (assoc :rels [join-rel])
-                                    (assoc :stats [])
-                                    (resolve-context clauses))
-               negation-join-rel (join-rels (:rels negation-context))
-               negation (subtract-rel join-rel negation-join-rel)]
-           (cond-> (assoc context :rels [negation])
-             (:stats context) (assoc :tmp-stats {:type :not
-                                                 :branches (:stats negation-context)})))))
+     '[not *]
+     (let [body (rest clause)]
+       (when (some-bound? context (collect-vars body))
+         (resolve-negation context body nil)))
 
-     '[not-join [*] *] ;; (not-join [vars] ...)
-     (let [[_ vars & clauses] clause]
+     '[not-join [*] *]
+     (let [[_ vars & body] clause]
        (when (all-bound? context vars)
-         (let [join-rel (join-rels (:rels context))
-               resolved (-> context
-                            (assoc :rels [join-rel])
-                            (assoc :stats [])
-                            (limit-context vars)
-                            (resolve-context clauses))
-               ;; Satisfiability is decided on the FULL negation, before
-               ;; projecting to the join vars: `limit-context` drops every
-               ;; relation with no join-var column — including the EMPTY one
-               ;; that is the whole reason the body has no solution. Dropping it
-               ;; left the body looking satisfiable, so
-               ;; `(not-join [?g] [?g :name "a"] [999 :city ?c])` excluded ?g
-               ;; even though no ?c exists. A negation whose body has no
-               ;; solution excludes nothing.
-               unsatisfiable? (some #(zero? (count (:tuples %))) (:rels resolved))
-               negation-context (limit-context resolved vars)
-               negation-join-rel (when-not unsatisfiable?
-                                   (join-rels (:rels negation-context)))
-               negation (if negation-join-rel
-                          (subtract-rel join-rel negation-join-rel)
-                          join-rel)]
-           (cond-> (assoc context :rels [negation])
-             (:stats context) (assoc :tmp-stats {:type :not
-                                                 :branches (:stats negation-context)})))))
+         (resolve-negation context body vars)))
 
      '[*] ;; pattern
      (let [source rel/*implicit-source*

@@ -462,17 +462,6 @@
     ;; Put const-bindings first so synthetic vars are bound before body uses them
     (into const-bindings renamed)))
 
-(defn- recursive-input-vars
-  "Required lookup inputs a branch must receive from its caller. A lookup
-   cannot produce its own inputs. Locals must come from another body clause."
-  [branch-plan head-vars produced]
-  (let [inputs (into #{} (comp (mapcat :lookup-input-vars) (remove produced)) (:ops branch-plan))
-        missing (remove (set head-vars) inputs)]
-    (when (seq missing)
-      (throw (ex-info "Insufficient bindings in recursive rule"
-                      {:error :query/where :vars (set missing)})))
-    inputs))
-
 (defn plan-rule-op [db clause-info bound-vars rules scc-info]
   (let [[rule-name & call-args] (:clause clause-info)
         arguments (:arguments (get logical/*source-plans* logical/*implicit-source*))
@@ -695,7 +684,9 @@
                                                        produced (plan/branch-produced-vars p0)
                                                        pass-through (into #{} (remove produced)
                                                                           free-call-args)
-                                                       inputs (recursive-input-vars p0 free-call-args produced)
+                                                       inputs (plan/recursive-input-vars (:ops p0)
+                                                                                         (analyze/required-rule-params (ffirst rn-branches))
+                                                                                         (set free-call-args))
                                                        p (if (= pass-through (set branch-bound))
                                                            p0
                                                            (plan-via-ir db branch-clauses pass-through

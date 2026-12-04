@@ -998,6 +998,14 @@
           (is (thrown-with-msg? Throwable #"[Bb]indings|Cannot resolve"
                                 (d/q '[:find ?k :in $ % :where (outer ?k)] db
                                      (conj rules '[(outer ?k) (same ?k)])))))
+        (testing "a compound clause waits for its nested rule call"
+          (doseq [clause '[(and (same ?k))
+                           (or (same ?k) (same ?k))
+                           (or-join [?k] (same ?k) (same ?k))]]
+            (is (= #{[:a]} (d/q {:find '[?k] :in '[$ %] :where [clause '[?e :kw ?k]]}
+                                db rules)))
+            (is (thrown-with-msg? Throwable #"[Bb]indings|Cannot resolve"
+                                  (d/q {:find '[?e] :in '[$ %] :where [clause '[?e :kw _]]} db rules)))))
         (testing "a predicate waits for a deferred rule's result"
           (is (= #{[12] [13]} (d/q '[:find ?r :in $ % :where (outer ?r)] db
                                    '[[(outer ?r) (step ?k ?r) [(pos? ?r)] [_ :edge ?k]]
@@ -1007,6 +1015,11 @@
                         [(r [?x] ?y) (r ?y ?z) [?x :edge ?z]]]]
             (is (thrown-with-msg? Throwable #"[Bb]indings|Cannot resolve"
                                   (d/q '[:find ?y :in $ % :where (r 10 ?y)] db rules)))))
+        (testing "two recursive lookups cannot seed each other's required inputs"
+          (is (thrown-with-msg? Throwable #"[Bb]indings|Cannot resolve"
+                                (d/q '[:find ?y :in $ % :where (r 10 ?y)] db
+                                     '[[(r [?x] ?y) [?x :edge ?y]]
+                                       [(r [?x] ?y) (r ?a ?b) (r ?b ?a) [?x :kw ?y]]]))))
         (testing "branches agree on total arity as well as required inputs"
           (is (thrown-with-msg? Throwable #"Inconsistent rule signature"
                                 (d/q '[:find ?y :in $ % :where (r 10 ?y)] db
