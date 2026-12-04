@@ -286,6 +286,12 @@
          (or (analyze/quote-form? out)
              (and (not (symbol? out)) (not (sequential? out)))))))
 
+(defn- named-clause-head? [head]
+  (and (symbol? head)
+       (not (analyze/free-var? head))
+       (not= '_ head)
+       (not= \$ (first (name head)))))
+
 (defn- rule-call-args
   "The arguments of a rule call, or nil when `clause` is not one.
 
@@ -300,10 +306,7 @@
   (when (sequential? clause)
     (let [call (if (source-prefixed-clause? clause) (rest clause) clause)
           head (first call)]
-      (when (and (symbol? head)
-                 (not (analyze/free-var? head))
-                 (not= '_ head)
-                 (not= \$ (first (name head)))
+      (when (and (named-clause-head? head)
                  (not (#{'not 'not-join 'and 'or 'or-join} head)))
         (vec (rest call))))))
 
@@ -2621,7 +2624,7 @@
 
 (defn- resolve-attribute-slot [source a error-code]
   (let [attr (rel/attribute-slot-value source a nil)]
-    (if (and (nil? attr) (number? a))
+    (if (and (nil? attr) (some? a))
       (or error-code
           (throw (ex-info "Entity id does not name an attribute" {:attribute a})))
       attr)))
@@ -4430,9 +4433,11 @@
                       (= \$ (first s))))
                (let [src-sym (first clause)
                      src-db (if sources (get sources src-sym resolve-db) resolve-db)
-                     inner-pattern (vec (rest clause))
-                     resolved-inner (resolve-clause src-db inner-pattern)]
-                 (cons src-sym resolved-inner))
+                     ;; Lists and vectors are both valid surface forms. Walk
+                     ;; named operators and rules as calls, data patterns as vectors.
+                     body (rest clause)
+                     inner (if (named-clause-head? (first body)) (seq body) (vec body))]
+                 (cons src-sym (resolve-clause src-db inner)))
 
               ;; Data pattern: [e a v ...]
                (and (vector? clause) (not (sequential? (first clause))))
@@ -4850,12 +4855,6 @@
                new-arr))
     (assoc t idx v)))
 
-(defn- rel-lookup-ref-cols
-  "The [sym idx] columns of `rel` worth examining: those whose var is not read
-   by a foreign source."
-  [rel skip-vars]
-  (into [] (remove (fn [[sym _idx]] (contains? skip-vars sym))) (:attrs rel)))
-
 (defn- foreign-source-vars
   "The :in vars that some clause may read from a source other than `$`.
 
@@ -4898,11 +4897,9 @@
 ;; variable expects an entity, and leaves a variable used both ways to the
 ;; relational engine.
 
-(defn- input-value-kinds
-  "One pass over the :in relations: the variables bound to at least one
-   keyword (`:keyword-vars`) and the variables outside `skip-vars` bound
-   to something shaped like a lookup ref (`:lookup-vars`). One pass,
-   because with a large collection input every pass over it shows.
+(defn- entity-input-vars
+  "Input variables carrying a keyword or a lookup ref eligible for resolution
+   against the primary source.
 
    It looks at EVERY tuple. Looking at the first alone skipped resolution for
    `:in [?e ...]` with `[103 [:uid \"u100\"]]`: the raw vector was then joined
@@ -4924,14 +4921,13 @@
                 (let [[sym idx] (nth cols i)
                       x (if arr? (aget ^objects t idx) (get t idx))]
                   (recur (inc i)
-                         (cond
-                           (keyword? x) (update acc :keyword-vars conj sym)
-                           (and (lookup-ref-value? x) (not (contains? skip-vars sym)))
-                           (update acc :lookup-vars conj sym)
-                           :else acc)))))))
+                         (if (or (keyword? x)
+                                 (and (lookup-ref-value? x) (not (contains? skip-vars sym))))
+                           (conj acc sym)
+                           acc)))))))
         acc
         (:tuples rel))))
-   {:keyword-vars #{} :lookup-vars #{}}
+   #{}
    (:rels context-in)))
 
 (defn- input-values
@@ -5051,13 +5047,13 @@
               (into #{} (mapcat #(uses % v)) clauses))]
       (walk clauses v))))
 
-(defn- ident-input-plan
-  "Which keyword-valued :in variables the planner resolves to entities up
+(defn- entity-input-plan
+  "Which ident or lookup-ref :in variables the planner resolves to entities up
    front (`:resolve`), and whether some variable is used in a way only the
    relational engine resolves per pattern (`:mixed?`): both as an entity and
    as a plain value, or where the planner cannot tell before it sees rows."
-  [db context-in where-clauses skip-vars kw-vars]
-  (if (empty? kw-vars)
+  [db context-in where-clauses skip-vars input-vars]
+  (if (empty? input-vars)
     {:resolve #{} :mixed? false}
     (reduce (fn [acc v]
               (let [u (ident-uses db context-in where-clauses v)]
@@ -5069,7 +5065,7 @@
                   (assoc acc :mixed? true)
                   :else (update acc :resolve conj v))))
             {:resolve #{} :mixed? false}
-            kw-vars)))
+            input-vars)))
 
 (defn- resolve-input-entities
   "Replace each input value in the columns `col?` accepts by the entity id
@@ -5111,30 +5107,15 @@
       (vreset! ambiguous? true))
     [context-in' (not-empty @reverse-map) @ambiguous?]))
 
-(defn- resolve-ident-bindings
-  "Replace keywords in the columns of `vars` by the entities they name; see
-   `resolve-input-entities`. A keyword that names no entity is left as it is
-   and matches nothing."
+(defn- resolve-entity-bindings
+  "Only variables used as entities are eligible for input-wide resolution."
   [db context-in vars]
   (if (empty? vars)
     [context-in nil false]
-    (resolve-input-entities context-in vars #(when (keyword? %) (dbu/entid db %)))))
-
-(defn- resolve-lookup-ref-bindings
-  "Resolve lookup-ref values in :in binding relations to entity IDs for joining;
-   see `resolve-input-entities`. Returns [context-in nil false] when no
-   lookup refs are present (the common fast path).
-
-   Resolve only what the SCHEMA says is a lookup ref. Shape alone never proves
-   it: `[:limit 5]` and `[:db/ident :name]` are two-element keyword-led vectors
-   too, and calling entid on them threw and killed the query. A non-resolvable
-   value is left exactly as the caller supplied it."
-  [db context-in skip-vars lookup-refs?]
-  (if-not lookup-refs?
-    [context-in nil false]
-    (resolve-input-entities context-in
-                            #(not (contains? skip-vars %))
-                            #(resolved-lookup-ref-eid db %))))
+    (resolve-input-entities context-in vars
+                            #(if (keyword? %)
+                               (dbu/entid db %)
+                               (resolved-lookup-ref-eid db %)))))
 
 (defn- row-binding [clause source]
   (when (vector? clause)
@@ -5175,7 +5156,7 @@
                                                   (number? value) (or (not refs?)
                                                                       (nil? (dbi/-ident-for source-db value)))
                                                   (keyword? value) refs?
-                                                  :else false))
+                                                  :else (or (sequential? value) #?(:cljs (array? value) :clj false))))
                   other-clauses (remove #{producer} clauses)
                   produces-keyword? (and (free-var? var)
                                          (or ident-default? (keyword-attribute? source-db attr)))
@@ -5318,24 +5299,20 @@
           ordered? {:context (assoc context-in :ordered-bindings? true)}
           :else
           (let [skip (when multi-source? (foreign-source-vars clauses (:in query)))
-                {:keys [keyword-vars lookup-vars]}
-                (input-value-kinds context-in (if (= :all skip) #{} skip))
-                ident-plan (ident-input-plan db context-in clauses skip keyword-vars)]
+                entity-vars (entity-input-vars context-in (if (= :all skip) #{} skip))
+                input-plan (entity-input-plan db context-in clauses skip entity-vars)]
             (cond
-              (and (not multi-source?) (input-pattern-scan? db clauses (set/union keyword-vars lookup-vars)))
+              (and (not multi-source?) (input-pattern-scan? db clauses entity-vars))
               {:context (assoc context-in :input-pattern-scan? true)}
 
-              (:mixed? ident-plan)
-              {:reason "an ident input is used both as an entity and as a value, or where only the rows tell"}
+              (:mixed? input-plan)
+              {:reason "an entity-valued input is used both as an entity and as a value, or where only the rows tell"}
 
               :else
-              (let [[ctx lookup-refs amb1] (if (= :all skip)
-                                             [context-in nil false]
-                                             (resolve-lookup-ref-bindings db context-in skip (seq lookup-vars)))
-                    [ctx idents amb2] (resolve-ident-bindings db ctx (:resolve ident-plan))]
-                (if (or amb1 amb2)
+              (let [[ctx originals ambiguous?] (resolve-entity-bindings db context-in (:resolve input-plan))]
+                (if ambiguous?
                   {:reason "two inputs of one variable name the same entity"}
-                  {:context ctx :reverse-map (merge-with merge lookup-refs idents)})))))))))
+                  {:context ctx :reverse-map originals})))))))))
 
 (defn- create-plan-via-ir
   "Build a plan using the IR pipeline: logical IR → lowering.
@@ -7031,7 +7008,7 @@
           ;; Try paths in order of preference:
           ;; 1. Direct HashSet (non-aggregate simple queries)
             ;; Lookup-ref :in bindings were rewritten to eids in the rels
-            ;; (resolve-lookup-ref-bindings); only the relation path knows to
+            ;; (resolve-entity-bindings); only the relation path knows to
             ;; project the ORIGINAL lookup-ref value back out via
             ;; lookup-ref-reverse-map. The direct paths would leak raw eids.
             (if-let [direct-result (when-not (or ordered-bindings? lookup-ref-reverse-map (:input-pattern-scan? context-in))

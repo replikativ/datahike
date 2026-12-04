@@ -162,6 +162,47 @@
            (answers '[:find ?v :in $ ?a :where [[:uid "u0"] ?a ?v] [(identity :name) ?a]]
                     db :name)))))
 
+(deftest lookup-ref-inputs-keep-their-value-outside-entity-slots
+  (let [db (test-db)
+        x [:db/ident :person/carol]]
+    (is (= (same #{[x]}) (answers '[:find ?y :in $ ?x :where [(identity ?x) ?y]] db x)))
+    (is (= (same #{}) (answers '[:find ?e :in $ ?x :where [?e :friend ?f] [(= ?f ?x)]] db x)))
+    (is (= (same #{}) (answers '[:find ?e ?a :in $ ?x :where [?e ?a ?x]] db x)))
+    (is (= (same #{[1 x]})
+           (answers '[:find ?e ?y :in $ ?x :where [?e :friend ?x] [(identity ?x) ?y]] db x)))
+    ;; A single column can contain two different representations of one eid.
+    (is (= (same #{[x] [3]})
+           (answers '[:find ?y :in $ [?x ...] :where [(identity ?x) ?y]] db [x 3])))))
+
+(deftest lookup-ref-inputs-name-attributes-in-the-consuming-source
+  (let [lookup [:db/ident :uid]
+        schema [{:db/ident :uid :db/valueType :db.type/string
+                 :db/cardinality :db.cardinality/one :db/unique :db.unique/identity}]]
+    (doseq [refs? [false true]]
+      (let [db (-> (db/empty-db nil {:schema-flexibility :write :attribute-refs? refs?})
+                   (d/db-with schema)
+                   (d/db-with [{:uid "a"}]))]
+        (doseq [missing [[:db/ident :absent] [:uid "a"]]]
+          (is (= (same #{}) (answers '[:find ?v :in $ ?a :where [?e ?a ?v]] db missing))))
+        (doseq [[form input] [['?a lookup]
+                              ['[?a ...] [lookup]]
+                              ['[?a _] [lookup :unused]]
+                              ['[[?a]] [[lookup]]]]]
+          (let [query [:find '?a '?v :in '$ form :where '[?e ?a ?v]]]
+            (is (= (same #{[lookup "a"]}) (answers query db input)) (pr-str [refs? form]))
+            (is (= (same #{[lookup "a"]})
+                   (answers (conj query '[?e :uid "a"]) db input)) (pr-str [refs? form :join]))))))))
+
+(deftest source-qualified-patterns-accept-list-and-vector-spellings
+  (let [db (test-db)]
+    (doseq [pattern [#(apply list %) vec]]
+      (is (= (same #{[1]})
+             (answers [:find '?e :in '$ '$b :where (pattern '[$b ?e :friend [:db/ident :person/carol]])]
+                      db db)))
+      (is (= (same #{["alice"]})
+             (answers [:find '?name :in '$ '$b :where (pattern '[$b [:uid "u0"] :name ?name])]
+                      db db))))))
+
 (deftest ident-and-eid-inputs-retain-separate-rows
   (let [db (test-db)
         query '[:find ?k ?e :in $ [?k ...] :where [?e :friend ?k]]]
