@@ -260,15 +260,15 @@
      (index-type->cmp-quick index-type false)
      datoms)))
 
+(defn history-reads-current? [db attr]
+  (or (no-history? db attr) (multival? db attr)))
+
 (defn distinct-datoms
   ([db index-type current-datoms history-datoms]
    (if  (dbi/-keep-history? db)
      (merge-datoms
       index-type
-      (filter (fn [datom]
-                (let [a (:a datom)]
-                  (or (no-history? db a)
-                      (multival? db a))))
+      (filter #(history-reads-current? db (:a %))
               current-datoms)
       history-datoms)
      current-datoms)))
@@ -286,10 +286,7 @@
           rcmp (fn [a b] (cmp b a))]
       (merge-distinct-sorted-seqs
        rcmp
-       (filter (fn [datom]
-                 (let [a (:a datom)]
-                   (or (no-history? db a)
-                       (multival? db a))))
+       (filter #(history-reads-current? db (:a %))
                current-datoms)
        history-datoms))
     current-datoms))

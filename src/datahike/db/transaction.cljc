@@ -1102,7 +1102,7 @@
                        true (update-in [:db-after] write)
                        (and db-attr? (#{:db/ident :db/index :db/unique :db/valueType} a-ident))
                        (sync-new-attribute-index db (.-e datom))
-                       (and db-attr? (= :db/noHistory a-ident))
+                       (and db-attr? (#{:db/noHistory :db/cardinality} a-ident))
                        (update :db-after #(-> (follow-history-setting % db (.-e datom))
                                               (drop-history-setting db (.-e datom))))
                        collision? (update-in [:db-after :hash] + (hash old))
@@ -2242,22 +2242,16 @@
       report)))
 
 (defn- follow-history-setting
-  "After a `:db/noHistory` datom on attribute entity `e`: when the attribute
-   stopped being `:db/noHistory`, put its current values into the temporal
-   indexes. `db-before` is the database before that datom.
-
-   The history view reads a `:db/noHistory` attribute's values from the
-   current index, and a cardinality-one attribute's from the temporal one,
-   where each write puts its assertion. A value written while the flag was on
-   has no such assertion, so once the flag was off it was missing from
-   history, and an overwrite then recorded only its retraction. A history
-   export dropped a current value. Copied here, with their own transactions,
-   at the datom, so writes later in the same transaction find them."
+  "When a schema change starts keeping open assertions in temporal indexes,
+   copy the attribute's current datoms with their original transaction IDs.
+   The history view previously obtained those assertions from the current
+   index (cardinality-many or :db/noHistory). The next card-one overwrite
+   will record their retractions and expects the assertions to be present."
   [db-after db-before e]
-  (let [ident (let [x (get (dbi/-schema db-after) e)] (when (keyword? x) x))]
-    (if (and ident (dbi/-keep-history? db-after)
-             (dbu/no-history? db-before ident) (not (dbu/no-history? db-after ident))
-             (not (dbu/multival? db-after ident)))
+  (let [ident (get (dbi/-schema db-after) e)]
+    (if (and (keyword? ident) (dbi/-keep-history? db-after)
+             (dbu/history-reads-current? db-before ident)
+             (not (dbu/history-reads-current? db-after ident)))
       (let [indexing? (dbu/indexing? db-after ident)]
         (reduce (fn [db ^Datom d]
                   (let [n (:op-count db)]
@@ -3069,7 +3063,7 @@
             (recur (cond-> (transact-report report new-datom upsert?)
                      (contains? #{:db/index :db/unique :db/valueType} a-ident)
                      (update :db-after follow-index-setting (:db-after report) (.-e new-datom))
-                     (= :db/noHistory a-ident)
+                     (#{:db/noHistory :db/cardinality} a-ident)
                      (update :db-after #(-> (follow-history-setting % (:db-after report) (.-e new-datom))
                                             (drop-history-setting (:db-after report) (.-e new-datom)))))
                    entities
