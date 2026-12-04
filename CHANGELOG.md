@@ -10,6 +10,10 @@ When something is added, it's typically marked *Experimental*. When the API cont
   queries, including cyclic graphs and rules with required inputs. Positive
   recursive rules over datom patterns share answers between recursive calls.
 
+- Both query engines reject user rules named `not`, `not-join`, `or`,
+  `or-join`, or `and`. Rename the rule and its calls to a name such as
+  `app/not`.
+
 - Renaming an attribute in an `:attribute-refs?` database retires its old
   name for map and vector transactions. Its entity ID, values and indexes
   follow the new name. A new attribute can take the retired name in the same

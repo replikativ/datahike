@@ -464,18 +464,21 @@
         (d/transact conn [{:c/id "t1" :c/note "new"}])
         (is (= #{} (d/q q @conn ["t1"] old?)))))))
 
-(deftest a-rule-named-like-a-clause-invalidates
-  ;; The base engine resolves a supplied rule before the clause of that name.
-  (binding [dq/*disable-planner* true]
-    (with-temp-db label-schema
-      (fn [conn]
-        (d/transact conn [{:c/id "t1" :c/note "old"}])
-        (let [rules '[[(or ?unused) [_ :c/note "old"]]]
-              q '[:find ?n :in $ % :where [?e :c/id ?n] (or [?e :c/id ?n])]
-              before (d/q q @conn rules)]
-          (d/transact conn [{:c/id "t1" :c/note "new"}])
-          (is (= (cold-q q @conn rules) (d/q q @conn rules)))
-          (is (not= before (d/q q @conn rules))))))))
+(deftest rule-results-follow-changes-to-a-rule-body-attribute
+  ;; Only the rule body reads :c/note. Changing it must affect the same
+  ;; query even though the entity still matches the outer :c/id pattern.
+  (with-temp-db label-schema
+    (fn [conn]
+      (d/transact conn [{:c/id "t1" :c/note "old"}])
+      (let [rules '[[(app/or ?e) [?e :c/note "old"]]]
+            q '[:find ?n :in $ % :where [?e :c/id ?n] (app/or ?e)]]
+        (doseq [disable? [true false]]
+          (binding [dq/*disable-planner* disable?]
+            (is (= #{["t1"]} (d/q q @conn rules)))))
+        (d/transact conn [{:c/id "t1" :c/note "new"}])
+        (doseq [disable? [true false]]
+          (binding [dq/*disable-planner* disable?]
+            (is (= #{} (d/q q @conn rules)))))))))
 
 (deftest a-stored-lookup-ref-invalidates
   (binding [dq/*disable-planner* true]
