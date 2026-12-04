@@ -234,3 +234,24 @@
                                 [[source consumer binder] #{}]
                                 [[binder consumer source] #{}]]]
         (is (= (same result) (answers (into '[:find ?k ?ident :where] clauses) db)))))))
+
+(deftest literal-representations-survive-warm-query-caches
+  (let [db (test-db)
+        query '[:find ?v :in $ % :where (wrapper ?v)]
+        representation (fn [v] (if (seq? v) (list? v) (#?(:clj class :cljs type) v)))]
+    (doseq [cache? [false true] base? [false true]
+            arg [[:key 1] (list :key 1) [:key 1]
+                 #?@(:clj [(with-meta [:x] {:type :tagged}) (with-meta (list :x) {:type :tagged})])
+                 (with-meta [:x] {:tag :a}) (with-meta [:x] {:tag :b})
+                 (array-map :a 1 :b 2) (array-map :b 2 :a 1)
+                 #?@(:clj [1 1N (seq [:key 1.50M]) (list :key 1.50M) (seq [:key 1.50M])])]]
+      (let [clause [(list 'identity [arg]) '?v]
+            rules [[(list 'wrapper '?v) clause]]]
+        (binding [dq/*query-result-cache?* cache? dq/*disable-planner* base?]
+          (doseq [rows [(d/q query db rules)
+                        (d/q [:find '?v :where clause] db)
+                        (d/q '[:find ?v :in $ ?v] db [arg])]]
+            (is (= #{[[arg]]} rows))
+            (is (= (representation arg) (-> rows ffirst first representation)))
+            (when (map? arg) (is (= (seq arg) (-> rows ffirst first seq))))
+            (is (= (meta arg) (-> rows ffirst first meta)))))))))
