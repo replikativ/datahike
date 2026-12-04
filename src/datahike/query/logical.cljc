@@ -12,7 +12,9 @@
   (:require
    [datahike.query.analyze :as analyze]
    [datahike.query.ir :as ir]
-   [datahike.db.interface :as dbi]))
+   [datahike.db.interface :as dbi]
+   [datahike.db #?@(:cljs [:refer [DB SinceDB AsOfDB HistoricalDB]])])
+  #?(:clj (:import [datahike.db DB SinceDB AsOfDB HistoricalDB])))
 
 #?(:clj (set! *warn-on-reflection* true))
 
@@ -22,6 +24,34 @@
 (def ^:dynamic *implicit-source*
   "Source of unqualified scans while compiling a scoped subplan."
   '$)
+
+(def ^:dynamic *source-plans*
+  "Planning databases, resolved rules and literal arguments by source symbol."
+  nil)
+
+(defn planning-db
+  "For temporal wrappers, return the origin DB for plan creation (schema, indexes).
+   For regular DB, return as-is. Returns nil for nested temporal wrappers
+   (e.g. (d/history (d/as-of ...))) which should fall back to legacy."
+  [db]
+  (cond
+    (instance? DB db) db
+    (or (instance? SinceDB db) (instance? AsOfDB db) (instance? HistoricalDB db))
+    (let [origin (dbi/-origin db)]
+      (when (instance? DB origin) origin))
+    :else nil))
+
+(defn planning-sources [sources]
+  (reduce-kv (fn [m source view] (assoc m source {:db (planning-db view)})) {} sources))
+
+(defn source-db
+  "An unqualified operator uses its lexical db. A qualified collection source
+   has no planning database and contributes no index or schema statistics."
+  [db source]
+  (cond
+    (nil? source) db
+    *source-plans* (:db (get *source-plans* source))
+    (= source '$) db))
 
 (defn- make-scan
   "Build an LScan from a classified pattern clause."
@@ -244,9 +274,10 @@
                                            (= \$ (first (name s))))
                                   s))
                           e-var (second args)
+                          db (source-db db src)
                           raw-attr (nth args 2)
                           attr (if (and (keyword? raw-attr)
-                                        (:attribute-refs? (dbi/-config db)))
+                                        db (:attribute-refs? (dbi/-config db)))
                                  ;; :no-match — an undeclared attribute matches nothing, as it always has without :attribute-refs?
                                  (dbi/ref-for db raw-attr :no-match)
                                  raw-attr)

@@ -21,6 +21,7 @@
    [datahike.index.interface :as di]
    [replikativ.logging :as log]
    [datahike.query.analyze :as analyze]
+   [datahike.query.logical :as logical]
    [datahike.query.estimate :as estimate]
    [datahike.query.ir :as ir]))
 
@@ -98,6 +99,14 @@
         (map (fn [v] [v est]))
         (filter analyze/free-var? (:vars pattern-info))))
 
+(def default-in-collection-card
+  "Seed cardinality for an :in collection/relation binding whose size is unknown
+   at plan time. Matches the plain-function default used by op-cost /
+   plan-function-op (100): between a point lookup (1) and a full attribute scan,
+   so a join driven by a passed collection is ordered as a real multi-row source
+   instead of a singleton."
+  100)
+
 (defn plan-pattern-op
   "Create a plan operation for a pattern clause.
    `bound-var-cards` is a {var → cardinality} map of upstream-bound vars
@@ -118,8 +127,10 @@
         ;; existing assemble-entity-group pass-rate semantics (pass-rate is
         ;; merge-est / total-entities, which assumes merge-est is the full
         ;; attribute count, not a bound-aware filtered count).
-        base-est (or (estimate/estimate-pattern db pattern-info schema-info)
-                     (di/estimated-count (:index (dbi/-config db)) (:eavt db)))
+        base-est (if db
+                   (or (estimate/estimate-pattern db pattern-info schema-info)
+                       (di/estimated-count (:index (dbi/-config db)) (:eavt db)))
+                   default-in-collection-card)
         ;; Build a partial scan-op for sampling context
         scan-ctx {:clause (:clause pattern-info) :index index}
         est (if (seq effective-preds)
@@ -143,7 +154,7 @@
         v-bound? (and (analyze/free-var? v)
                       (contains? bound-var-cards v)
                       (let [vc (get bound-var-cards v)] (number? vc)))
-        bound-aware (when (seq bound-var-cards)
+        bound-aware (when (and db (seq bound-var-cards))
                       (estimate/estimate-pattern-with-bindings
                        db pattern-info schema-info bound-var-cards est))
         output-est (long (or bound-aware est))
@@ -212,7 +223,8 @@
           (some (fn [pop]
                   (when (and (= :pattern-scan (:op pop))
                              (contains? (:vars pop) pred-var))
-                    (estimate/sample-predicate-selectivity db pop op pred-var const-val)))
+                    (when-let [source-db (logical/source-db db (:source pop))]
+                      (estimate/sample-predicate-selectivity source-db pop op pred-var const-val))))
                 pattern-ops))))))
 
 (defn plan-predicate-op
@@ -279,14 +291,6 @@
               (catch Exception e
                 (log/debug :datahike/output-cardinality-meta-failed {:fn-sym fn-sym :error (.getMessage e)})
                 nil)))))
-
-(def default-in-collection-card
-  "Seed cardinality for an :in collection/relation binding whose size is unknown
-   at plan time. Matches the plain-function default used by op-cost /
-   plan-function-op (100): between a point lookup (1) and a full attribute scan,
-   so a join driven by a passed collection is ordered as a real multi-row source
-   instead of a singleton."
-  100)
 
 (declare args-free-vars)
 
@@ -693,7 +697,7 @@
                                       (not has-anti?)
                                       (not has-optional?))
                             :cljs false)
-        attr-refs? (:attribute-refs? (dbi/-config db))
+        attr-refs? (when db (:attribute-refs? (dbi/-config db)))
         fused-path (cond
                      (zero? n-merges) :scan-only
                      ;; card-many takes precedence: per-cursor-merge does a
@@ -1259,7 +1263,8 @@
                                (range n)))
                        (range n))
             ;; Per-group [pattern-info schema-info base] for bound-aware probes.
-             probe (when db (mapv group-probe-info groups))
+             probe (when db (mapv (fn [group]
+                                    [(logical/source-db db (:source group)) (group-probe-info group)]) groups))
              full (unchecked-dec (bit-shift-left 1 n))
              dp (object-array (unchecked-inc full))]
         ;; Base cases: each single group as a starting point. State carries a
@@ -1286,11 +1291,11 @@
                      (when connected?
                        (let [new-mask (bit-or mask (bit-shift-left 1 i))
                              i-card (long (aget cards i))
-                             [pinfo sinfo base] (when probe (nth probe i))
+                             [probe-db [pinfo sinfo base]] (when probe (nth probe i))
                             ;; Bound-aware join: a selective probe REDUCES rows
                             ;; (was always max(rows,i-card), never row-reducing).
                              join-rows (long (bound-aware-join-rows
-                                              db rows i-card cards-map pinfo sinfo base))
+                                              probe-db rows i-card cards-map pinfo sinfo base))
                              new-cost (+ cost join-rows)
                              new-cards (cap-cards cards-map (nth groups i) join-rows)
                              prev (aget dp (int new-mask))]
@@ -1984,10 +1989,9 @@
         bound-vars (into #{} (mapcat op-produced-vars) executed-ops)
         re-estimated (mapv (fn [op]
                              (if (= :pattern-scan (:op op))
-                               (let [new-est (estimate/estimate-pattern
-                                              db
-                                              (analyze/classify-clause (:clause op))
-                                              (:schema-info op))]
+                               (let [new-est (when-let [source-db (logical/source-db db (:source op))]
+                                               (estimate/estimate-pattern source-db (analyze/classify-clause (:clause op))
+                                                                          (:schema-info op)))]
                                  (assoc op :estimated-card (or new-est (:estimated-card op))))
                                op))
                            remaining-ops)

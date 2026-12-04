@@ -205,16 +205,21 @@ explicit arguments are literals. Their declared output columns identify entity i
 A source-qualified rule call such as `($archive named ?name)` expands in
 the invoking database. Its compiled subplan inherits that source through
 unqualified calls in the rule body. A database passed explicitly to a function still names its own
-source. The plan cache distinguishes the invoked sources by schema and
-resolved rule bodies. An explicit qualifier on a nested rule applies to that call. The
+source. Each qualified pattern, compound clause, and rule call selects its own
+planning database. The compiler uses that database for attribute references,
+index selection, and estimates, including when the scope contains no rule.
+A collection source has no database schema or index statistics. Physical
+operators keep source names so execution reads the supplied snapshots.
+The plan cache distinguishes source schemas, ident mappings and resolved rule bodies. An explicit qualifier on a nested rule applies to that call. The
 remaining clauses continue in the caller’s source. Recursive edges that the
 planner cannot lower to a fixpoint lookup use the relational evaluator.
 
-A literal rule argument retains its value in ordinary function calls. When
-all uses of a parameter agree on an entity or attribute slot, planning can
-resolve the literal in that source and include the resolved argument in the
-plan cache key. Mixed uses and comparisons in another source use per-clause
-resolution in the relational engine.
+A literal rule argument retains its value in ordinary function calls. Planning traces each parameter through forwarded
+rule calls to the patterns that consume it. When those uses agree on both
+the source and the slot, the compiler resolves the literal in the consuming
+source and includes the result in the plan cache key. When two sources
+interpret the same literal, or a function also needs its original value,
+the relational engine can resolve it separately at each use.
 
 A source-qualified `or-join` can still be planned. Each pattern in its
 branches resolves literal lookup refs against the source for that pattern.

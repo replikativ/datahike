@@ -12,6 +12,7 @@
    [datahike.index.interface :as di]
    [datahike.query.analyze :as analyze]
    [datahike.query.plan :as plan]
+   [datahike.query.logical :as logical]
    [datahike.query.relation :as rel]
    [datahike.query.resource :as resource]
    [datahike.query.resolve :as qr]
@@ -6597,7 +6598,11 @@
     (reduce (fn [ctx stage] (execute-plan stage ctx db)) context (:ordered-stages plan))
 
     :else
-    (let [replan-fn plan/replan
+    (let [replan-fn (if (or (next (:sources context)) (not (contains? (:sources context) '$)))
+                      (fn [plan idx actual _]
+                        (binding [logical/*source-plans* (logical/planning-sources (:sources context))]
+                          (plan/replan plan idx actual (logical/planning-db db))))
+                      plan/replan)
           ;; Re-promote attached-preds to standalone ops for the Relation engine.
           ;; Each group is followed by its attached predicate ops so var deps are met.
           plan (let [ops (:ops plan)

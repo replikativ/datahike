@@ -2652,16 +2652,18 @@
   ([source pattern] (resolve-pattern-lookup-refs source pattern nil))
   ([source pattern error-code]
    (if (dbu/db? source)
-     (dt/with-destructured-vector pattern
-       e (resolve-pattern-lookup-entity-id source e error-code)
-       a (resolve-attribute-slot source a (or error-code lookup-miss))
-       v (if (and v (rel/ref-slot? source a) (or (lookup-ref? v) (attr? v)))
-           (dbu/entid-strict source v error-code)
-           v)
-       tx (if (or (keyword? tx) (lookup-ref? tx))
-            (dbu/entid-strict source tx error-code)
-            tx)
-       added added)
+     (let [attr (when (< 1 (count pattern))
+                  (resolve-attribute-slot source (second pattern) (or error-code lookup-miss)))]
+       (dt/with-destructured-vector pattern
+         e (resolve-pattern-lookup-entity-id source e error-code)
+         a attr
+         v (if (and v (rel/ref-slot? source attr) (or (lookup-ref? v) (attr? v)))
+             (dbu/entid-strict source v error-code)
+             v)
+         tx (if (or (keyword? tx) (lookup-ref? tx))
+              (dbu/entid-strict source tx error-code)
+              tx)
+         added added))
      pattern)))
 
 (defn good-lookup-refs? [pattern]
@@ -4623,7 +4625,7 @@
   [b]
   (if (analyze/branch-group? b) (vec b) [b]))
 
-(declare planner-origin-db plan-rule-literals)
+(declare plan-rule-literals)
 
 (defn- nested-planner-scope
   "Check scoped execution requirements and record rules reached from this component."
@@ -4639,7 +4641,7 @@
                       rule (first call)
                       key [source rule]]
                   (cond
-                    (and (not= '$ source) (nil? (planner-origin-db (get (:sources context) source))))
+                    (and (not= '$ source) (nil? (logical/planning-db (get (:sources context) source))))
                     "rule source has no planner-eligible database"
 
                     (plan-rule-literals context source call arguments)
@@ -4958,24 +4960,14 @@
            (dbi/ident-for db value-type :allow-missing)
            value-type)))))
 
-(defn- ident-uses
-  "How `clauses` use variable `v`, as a set of:
-     :entity  — where a pattern on the default source expects an entity (entity
-                and tx positions, a ref attribute's value), so an ident names one;
-     :attribute — where a pattern expects an attribute;
-     :keyword-output — where a pattern can bind a declared keyword value;
-     :function-output — where a function can bind the variable (also :raw);
-     :raw     — anywhere a keyword stays a keyword;
-     :unknown — an entity-like use the planner cannot settle before it sees the
-                rows: a pattern on another source, or an attribute that is a
-                variable not bound to known :in values.
-   Rule calls are followed into the rule's branches through the argument's
-   position, each [rule position] once."
+(defn- scoped-ident-uses
+  "Trace a variable through clauses and rule heads. Each pattern use carries the
+   source that interprets its slots. An unqualified child inherits its caller."
   [db context-in clauses v]
   (let [rules (:rules context-in)
         seen (volatile! #{})]
     (letfn [(mentions? [form v] (some #(= v %) (tree-seq coll? seq form)))
-            (value-use [a]
+            (value-use [db a]
               (cond
                 (or (keyword? a) (number? a)) (if (dbu/ref? db a) :entity :raw)
                 (symbol? a) (let [attrs (input-values context-in a)]
@@ -4988,20 +4980,16 @@
                                                          attrs)) :entity
                                 :else :unknown))
                 :else :unknown))
-            (pattern-uses [[e a val tx] v]
-              (cond-> #{}
-                (= e v) (conj :entity)
-                (= tx v) (conj :entity)
-                (= a v) (conj :attribute)
-                (= val v) (conj :value-slot (value-use a))
-                (and (= val v) (keyword-attribute? db a)) (conj :keyword-output)))
-            (foreign-pattern-uses [source [e a val tx] v]
-              (cond-> #{}
-                (or (= e v) (= tx v) (= val v)) (conj :unknown)
-                (= a v) (conj :attribute)
-                (and (= val v) (keyword-attribute? (get (:sources context-in) source) a))
-                (conj :keyword-output)))
-            (rule-uses [clause v]
+            (pattern-uses [source [e a val tx] v]
+              (let [db (if source (get (:sources context-in) source) db)]
+                (into #{} (map (fn [role] [source role]))
+                      (cond-> #{}
+                        (= e v) (conj :entity)
+                        (= tx v) (conj :entity)
+                        (= a v) (conj :attribute)
+                        (= val v) (conj :value-slot (if (dbu/db? db) (value-use db a) :unknown))
+                        (and (= val v) (keyword-attribute? db a)) (conj :keyword-output)))))
+            (rule-uses [source clause v]
               (let [rule-name (first clause)
                     args (vec (rest clause))]
                 (if-let [branches (get rules rule-name)]
@@ -5009,56 +4997,59 @@
                         (mapcat
                          (fn [i]
                            (when (and (= v (nth args i))
-                                      (not (contains? @seen [rule-name i])))
-                             (vswap! seen conj [rule-name i])
+                                      (not (contains? @seen [source rule-name i])))
+                             (vswap! seen conj [source rule-name i])
                              (mapcat (fn [[head & body]]
                                        (let [params (vec (mapcat #(if (vector? %) % [%])
                                                                  (rest head)))]
                                          (when (< i (count params))
-                                           (walk body (nth params i)))))
+                                           (walk source body (nth params i)))))
                                      branches))))
                         (range (count args)))
-                  #{:raw})))
-            (uses [clause v]
+                  #{[source :raw]})))
+            (uses [source clause v]
               (cond
                 (not (mentions? clause v)) #{}
-                ;; data pattern
-                (analyze/data-pattern? clause)
-                (if (and (symbol? (first clause)) (source? (first clause)))
-                  (if (identical? db (get (:sources context-in) (first clause)))
-                    (pattern-uses (vec (rest clause)) v)
-                    (foreign-pattern-uses (first clause) (vec (rest clause)) v))
-                  (pattern-uses clause v))
+                (source? (first clause))
+                (let [inner (rest clause)]
+                  (uses (first clause) (if (named-clause-head? (first inner)) inner (vec inner)) v))
+                (analyze/data-pattern? clause) (pattern-uses source clause v)
                 (and (seq? clause) ('#{not or and} (first clause)))
-                (into #{} (mapcat #(branch-uses % v)) (rest clause))
+                (into #{} (mapcat #(branch-uses source % v)) (rest clause))
                 (and (seq? clause) ('#{not-join or-join} (first clause)))
-                (into #{} (mapcat #(branch-uses % v)) (drop 2 clause))
-                ;; source-prefixed rule call or negation: another source
-                (and (seq? clause) (source? (first clause)))
-                (if (identical? db (get (:sources context-in) (first clause)))
-                  (uses (rest clause) v)
-                  #{:unknown})
+                (into #{} (mapcat #(branch-uses source % v)) (drop 2 clause))
                 (and (seq? clause) (symbol? (first clause)))
-                (rule-uses clause v)
+                (rule-uses source clause v)
                 (and (vector? clause) (sequential? (first clause)))
                 (let [{:keys [type binding fn-sym args]} (analyze/classify-clause clause)]
                   (if (and (= :function type) (contains? (analyze/extract-vars binding) v))
                     (let [columns (:binding-columns (analyze/external-engine-meta fn-sym))]
                       (if (and (sequential? columns) (= :entity-id (first columns))
                                (= v (first (analyze/external-binding-vars binding))))
-                        (cond-> #{:entity} (mentions? args v) (conj :raw))
-                        #{:raw :function-output}))
-                    #{:raw}))
-                :else #{:raw}))
-            (branch-uses [c v]
+                        (cond-> #{[source :entity]} (mentions? args v) (conj [source :raw]))
+                        #{[source :raw] [source :function-output]}))
+                    #{[source :raw]}))
+                :else #{[source :raw]}))
+            (branch-uses [source c v]
               ;; an `or` branch may be a vector of clauses; a pattern whose
               ;; entity is a lookup ref also starts with a vector, of a keyword
               (if (analyze/branch-group? c)
-                (walk c v)
-                (uses c v)))
-            (walk [clauses v]
-              (into #{} (mapcat #(uses % v)) clauses))]
-      (walk clauses v))))
+                (walk source c v)
+                (uses source c v)))
+            (walk [source clauses v]
+              (into #{} (mapcat #(uses source % v)) clauses))]
+      (walk nil clauses v))))
+
+(defn- ident-uses
+  "Project scoped uses onto the input binding's database. Entity IDs and
+   ref values in another database require per-pattern comparison."
+  [db context clauses v]
+  (into #{}
+        (map (fn [[source role]]
+               (if (and source (not (identical? db (get (:sources context) source)))
+                        (#{:entity :value-slot} role))
+                 :unknown role)))
+        (scoped-ident-uses db context clauses v)))
 
 (defn- plan-rule-literals
   "Record a source-local constant only when every consuming branch agrees on
@@ -5069,15 +5060,19 @@
             (let [db (get (:sources context) source)
                   uses (into #{} (mapcat (fn [[head & body]]
                                            (let [params (mapcat #(if (vector? %) % [%]) (rest head))]
-                                             (ident-uses db context body (nth params i nil)))))
+                                             (scoped-ident-uses db context body (nth params i nil)))))
                              (get (:rules context) rule))
-                  roles (disj uses :value-slot)
-                  slot (cond
-                         (= roles #{:entity}) :entity
-                         (= roles #{:attribute}) :attribute)]
+                  roles (into #{} (map second) uses)
+                  consumers (into #{} (keep (fn [[src role]]
+                                              (when (#{:entity :attribute} role)
+                                                [(or src source) role]))) uses)
+                  [consumer slot] (when (and (= 1 (count consumers))
+                                             (= 1 (count (disj roles :value-slot))))
+                                    (first consumers))]
               (cond
                 slot
-                (let [value (when (dbu/db? db)
+                (let [db (get (:sources context) consumer)
+                      value (when (dbu/db? db)
                               (case slot
                                 :entity (let [v (rel/entity-slot-value db true true arg)]
                                           (when (number? v) v))
@@ -5089,7 +5084,7 @@
 
                 (some #{:unknown :entity :attribute} roles) true
                 ;; Datom value validation depends on the attribute schema.
-                (and (contains? uses :value-slot) (vector? arg) (not= 2 (count arg))) true
+                (and (contains? roles :value-slot) (vector? arg) (not= 2 (count arg))) true
                 :else false))))
         (map-indexed vector args)))
 
@@ -5534,8 +5529,9 @@
         ;; — which would otherwise collide on identical clauses + bound-vars.
          key-prefix (cond-> [clauses bound-vars rules (not-empty in-cards) ordered-bindings?]
                       source-plans (conj (reduce-kv (fn [m src {:keys [db rules arguments]}]
-                                                      (assoc m src [(dbi/-schema db) (:attribute-refs? (dbi/-config db))
-                                                                    rules arguments]))
+                                                      (assoc m src [(when db (dbi/-schema db))
+                                                                    (when db (:attribute-refs? (dbi/-config db)))
+                                                                    (:ident-ref-map db) rules arguments]))
                                                     {} source-plans)))
          cache-key (QueryFormKey. (conj key-prefix schema-hash qr/*symbol-resolver*))]
      (if-some [cached (get @plan-cache cache-key nil)]
@@ -5544,7 +5540,7 @@
          cached)
        (try
          (let [create-plan (if ordered-bindings? create-ordered-binding-plan create-plan-via-ir)
-               plan (-> (binding [lower/*rule-sources* source-plans]
+               plan (-> (binding [logical/*source-plans* source-plans]
                           (create-plan db clauses bound-vars rules in-cards))
                      ;; per-plan compiled-program slot: the direct executor
                      ;; caches its per-[find-vars consts-keys] compilation here
@@ -5568,14 +5564,14 @@
   (let [{:keys [sources rules plan-rule-scopes rule-arguments]} context
         by-source (when (seq plan-rule-scopes) (group-by first plan-rule-scopes))
         primary-rules (resolved-plan-rules sources rules db (get by-source '$))
-        foreign (dissoc by-source '$)
-        source-plans (when (or (seq foreign) rule-arguments)
+        source-plans (when (or (next sources) (not (contains? sources '$)) rule-arguments)
                        (reduce-kv (fn [m src scopes]
-                                    (let [view (get sources src)]
-                                      (assoc m src {:db (planner-origin-db view)
-                                                    :rules (resolved-plan-rules sources rules view scopes)
-                                                    :arguments (get rule-arguments src)})))
-                                  {'$ {:db plan-db :rules primary-rules :arguments (get rule-arguments '$)}} foreign))
+                                    (assoc m src {:db (get-in m [src :db])
+                                                  :rules (resolved-plan-rules sources rules (get sources src) scopes)
+                                                  :arguments (get rule-arguments src)}))
+                                  (assoc (logical/planning-sources sources)
+                                         '$ {:db plan-db :rules primary-rules :arguments (get rule-arguments '$)})
+                                  (dissoc by-source '$)))
         clauses (substitute-consts-with-lookup-refs db where (:consts context)
                                                     (when (next sources) sources))]
     (get-or-create-plan plan-db clauses (context-bound-vars context) primary-rules
@@ -5742,7 +5738,7 @@
          positive-limit? (take limit)
          true vec))))
 
-(declare planner-eligible-db? planner-origin-db connected-components)
+(declare planner-eligible-db? connected-components)
 
 (defn explain
   "Returns a human-readable string explaining the query plan.
@@ -5778,7 +5774,7 @@
                     (some (fn [[_k v]] (when (and (dbu/db? v) (planner-eligible-db? v)) v))
                           sources)))
            eligible? (and (some? db) (dbu/db? db) (planner-eligible-db? db)
-                          (some? (planner-origin-db db)))
+                          (some? (logical/planning-db db)))
            ;; as in raw-q*: some inputs only the relational engine resolves
            routing (when (and eligible? (empty? literal-bindings))
                      (resolve-planner-inputs db context-in query
@@ -5812,15 +5808,15 @@
          (str (header "legacy (relational)" nil)
               (cond
                 (nil? db) "no planner-eligible database source — clauses resolve via the relational fixpoint loop\n"
-                (nil? (planner-origin-db db)) "nested temporal wrapper (e.g. (history (as-of …))) — planner not applicable\n"
+                (nil? (logical/planning-db db)) "nested temporal wrapper (e.g. (history (as-of …))) — planner not applicable\n"
                 (:reason routing) (str (:reason routing) "\n")
                 :else "database not planner-eligible\n"))
 
          :else
          (let [;; Temporal wrappers (HistoricalDB/AsOfDB/SinceDB) carry no own
                ;; :eavt/:avet indexes; plan against the origin, mirroring
-               ;; execute-plan's (planner-origin-db …).
-               plan-db (planner-origin-db db)
+               ;; execute-plan's (logical/planning-db …).
+               plan-db (logical/planning-db db)
                ordered-bindings? (:ordered-bindings? (:context routing))
                plan (plan-for-context plan-db db (:where query) (:context routing) qin)
                find-elements (dpip/find-elements qfind)
@@ -6654,18 +6650,6 @@
       (instance? AsOfDB db)
       (instance? HistoricalDB db)))
 
-(defn- planner-origin-db
-  "For temporal wrappers, return the origin DB for plan creation (schema, indexes).
-   For regular DB, return as-is. Returns nil for nested temporal wrappers
-   (e.g. (d/history (d/as-of ...))) which should fall back to legacy."
-  [db]
-  (cond
-    (instance? DB db) db
-    (or (instance? SinceDB db) (instance? AsOfDB db) (instance? HistoricalDB db))
-    (let [origin (dbi/-origin db)]
-      (when (instance? DB origin) origin))
-    :else nil))
-
 (defn- execute-planned-direct
   "Direct HashSet path: write tuples directly, no Relations.
    Returns result set or nil if not eligible."
@@ -6941,7 +6925,7 @@
       (if-let [split-result
                (when (and use-planner?
                           (not (:ordered-bindings? context-in))
-                          (planner-origin-db primary-db)
+                          (logical/planning-db primary-db)
                           (instance? FindRel qfind)
                           (not qreturnmaps)
                           (not (:with query))
@@ -7074,7 +7058,7 @@
           (dhm/query-engine! :planner :cartesian)
           split-result)
 
-        (if-let [plan (when-let [plan-db (when use-planner? (planner-origin-db primary-db))]
+        (if-let [plan (when-let [plan-db (when use-planner? (logical/planning-db primary-db))]
                         (let [plan (plan-for-context plan-db primary-db (:where query) context-in qin)]
                           (when-not (:unsupported-op plan) plan)))]
           (let [db primary-db

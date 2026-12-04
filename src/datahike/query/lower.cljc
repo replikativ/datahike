@@ -25,11 +25,6 @@
 
 #?(:clj (set! *warn-on-reflection* true))
 
-(def ^:dynamic *rule-sources*
-  "Planning database and resolved rule definitions for each invoked source.
-   Bound only while building a plan. Physical operators retain source symbols."
-  nil)
-
 (def ^:dynamic *expanding-rules*
   "Calls currently being lowered. Supported recursive edges become LRuleLookup
    nodes. Re-entering an LRuleCall here means expansion would never finish."
@@ -46,24 +41,6 @@
 ;;
 ;; plan.cljc helpers expect classified clause maps. These converters
 ;; reconstruct them from IR record fields.
-
-(defn- scan-schema-info
-  "Schema facts for a scan's attribute, as seen by the database the scan will
-   actually run against.
-
-   A source-prefixed scan (`[$2 ?e :name \"x\"]`) runs against a DIFFERENT
-   database, whose schema this pass cannot see: the plan is built from — and
-   cached per — the primary db. Reading `:indexed?` off the primary picked
-   :avet for an attribute unique HERE but not indexed THERE, and the scan then
-   read an index that does not exist on that source: zero rows, silently.
-   Assume the weakest schema for a foreign source instead — no AVET, no
-   uniqueness, cardinality-many — which is valid against any database. Costs
-   an index choice on multi-source scans; those are off the fused path anyway
-   (`structurally-fusable?` rejects any op carrying a :source)."
-  [db ci source]
-  (let [info (analyze/pattern-schema-info db ci)]
-    (cond-> info
-      (and info source) (assoc :indexed? false :unique? false :card-one? false))))
 
 (defn- scan->classified
   "Convert an LScan or LOptionalScan back to a classified clause map for
@@ -484,7 +461,7 @@
 
 (defn plan-rule-op [db clause-info bound-vars rules scc-info]
   (let [[rule-name & call-args] (:clause clause-info)
-        arguments (:arguments (get *rule-sources* logical/*implicit-source*))
+        arguments (:arguments (get logical/*source-plans* logical/*implicit-source*))
         call-args (if arguments
                     (map-indexed (fn [i arg] (get arguments [rule-name i arg] arg)) call-args)
                     call-args)
@@ -927,7 +904,7 @@
   ([node db provenance] (estimate-node-output-cards node db provenance nil))
   ([node db provenance bound-var-cards]
    (cond
-     (ir/scan? node)
+     (and db (ir/scan? node))
      ;; `bound-var-cards` is what is already bound ENTERING this node, so the
      ;; output estimate reflects the probe rather than the attribute extent.
      (plan/source-cards {:kind :pattern :classified (scan->classified node) :db db
@@ -970,7 +947,7 @@
    - Applies DP merge ordering
    - Sorts anti-merges by selectivity
    - Computes output cardinality estimate"
-  [^datahike.query.ir.LEntityJoin ej db pushdowns consumed-acc bound-vars total-entities]
+  [^datahike.query.ir.LEntityJoin ej db pushdowns consumed-acc bound-vars]
   (let [scans (.-scans ej)
         anti-scans (.-anti_scans ej)
         source (.-source ej)
@@ -980,7 +957,7 @@
         (reduce
          (fn [acc scan]
            (let [ci (scan->classified scan)
-                 schema-info (scan-schema-info db ci source)
+                 schema-info (when db (analyze/pattern-schema-info db ci))
                  preds (get pushdowns (:clause ci) [])
                  [op consumed-preds] (plan/plan-pattern-op db ci schema-info preds bound-vars)]
              (-> acc
@@ -993,7 +970,7 @@
         anti-ops
         (mapv (fn [anti-scan]
                 (let [ci (scan->classified anti-scan)
-                      schema-info (scan-schema-info db ci source)
+                      schema-info (when db (analyze/pattern-schema-info db ci))
                       [op _] (plan/plan-pattern-op db ci schema-info [] bound-vars)]
                   (assoc op :anti? true)))
               anti-scans)
@@ -1002,7 +979,7 @@
         ;; and pipeline construction to the shared primitive.
         {:keys [op merge-lost-preds]}
         (plan/assemble-entity-group db (.-entity_var ej) source
-                                    scan-ops anti-ops total-entities)]
+                                    scan-ops anti-ops (if db (estimate/estimate-total-entities db) plan/default-in-collection-card))]
 
     {:op (assoc op :merge-lost-preds merge-lost-preds)
      :consumed new-consumed}))
@@ -1012,7 +989,7 @@
   [scan db pushdowns consumed-acc bound-vars]
   (let [ci (scan->classified scan)
         source (:source scan)
-        schema-info (scan-schema-info db ci source)
+        schema-info (when db (analyze/pattern-schema-info db ci))
         preds (get pushdowns (:clause ci) [])
         [op consumed-preds] (plan/plan-pattern-op db ci schema-info preds bound-vars)]
     {:op (cond-> (assoc op :pipeline (plan/build-pipeline op [] db))
@@ -1141,7 +1118,6 @@
 
         ;; ---------------------------------------------------------------
         ;; Step 2: Lower each node to physical op(s)
-        total-entities (estimate/estimate-total-entities db)
 
         ;; Per-node output-card estimates + initial bound-vars (Map form).
         ;; SOURCE-ORDER directional bvc: each node's bound-var-cards is the
@@ -1238,7 +1214,7 @@
         node->output-cards
         (:cards
          (reduce (fn [{:keys [bvc] :as acc} n]
-                   (let [outs (estimate-node-output-cards n db provenance bvc)]
+                   (let [outs (estimate-node-output-cards n (logical/source-db db (:source n)) provenance bvc)]
                      (-> acc
                          (assoc-in [:cards n] outs)
                          (assoc :bvc (cond-> bvc
@@ -1293,13 +1269,14 @@
         {:keys [ops actual-consumed not-ops]}
         (reduce
          (fn [acc node]
-           (let [bvc (get node->bvc node initial-bvc)]
+           (let [bvc (get node->bvc node initial-bvc)
+                 db (logical/source-db db (:source node))]
              (cond
                ;; LEntityJoin → entity-group op
                (instance? datahike.query.ir.LEntityJoin node)
                (let [{:keys [op consumed]}
                      (lower-entity-join node db pushdowns (:actual-consumed acc)
-                                        bvc total-entities)]
+                                        bvc)]
                  (-> acc
                      (update :ops conj op)
                      (update :actual-consumed into consumed)))
@@ -1341,13 +1318,13 @@
                (let [ci (rule-call->classified node)
                      source (:source node)
                      implicit (or source logical/*implicit-source*)
-                     scope (get *rule-sources* source)
+                     scope (get logical/*source-plans* source)
                      key [implicit (:rule-name node)]
                      op (if (contains? *expanding-rules* key)
                           (plan/plan-passthrough-op (assoc ci :type :unsupported-recursion))
                           (binding [logical/*implicit-source* implicit
                                     *expanding-rules* (conj *expanding-rules* key)]
-                            (plan-rule-op (or (:db scope) db) ci bvc
+                            (plan-rule-op db ci bvc
                                           (or (:rules scope) rules) scc-info)))]
                  (update acc :ops conj (cond-> op source (assoc :source source))))
 
@@ -1368,8 +1345,8 @@
                          inner-clause (vec (rest clause))
                          inner-ci (analyze/classify-clause inner-clause)
                          inner-ci (assoc inner-ci :source source-sym)
-                         scope (get *rule-sources* source-sym)
-                         db (or (:db scope) db)
+                         scope (get logical/*source-plans* source-sym)
+                         db (logical/source-db db source-sym)
                          rules (or (:rules scope) rules)]
                      (binding [logical/*implicit-source* source-sym]
                        (case (:type inner-ci)

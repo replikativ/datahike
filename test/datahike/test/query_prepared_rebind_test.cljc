@@ -490,3 +490,46 @@
             (is (= (representation arg) (-> rows ffirst first representation)))
             (when (map? arg) (is (= (seq arg) (-> rows ffirst first seq))))
             (is (= (meta arg) (-> rows ffirst first meta)))))))))
+
+(deftest planning-uses-the-database-of-each-pattern
+  (let [source (fn [id label]
+                 (-> (db/empty-db nil {:schema-flexibility :write :attribute-refs? true})
+                     (d/db-with [{:db/id id :db/ident :label :db/valueType :db.type/string :db/cardinality :db.cardinality/one}
+                                 {:db/id (inc id) :db/ident :other :db/valueType :db.type/string :db/cardinality :db.cardinality/one}
+                                 {:db/id (+ id 2) :db/ident :uid :db/valueType :db.type/string :db/cardinality :db.cardinality/one :db/unique :db.unique/identity}
+                                 {:db/id (+ id 3) :db/ident :friend :db/valueType :db.type/ref :db/cardinality :db.cardinality/one}])
+                     (d/db-with [{:db/id 10000 :label label :other "wrong attribute" :uid "a" :friend 10001}
+                                 {:db/id 10001 :uid "b"}])))
+        live (source 100 "live")
+        archive (source 99 "archive")
+        third (source 98 "third")
+        rules '[[(read-attr ?a ?v) [$c 10000 ?a ?v]]
+                [(forward ?a ?v) (read-attr ?a ?v)]
+                [(plain ?v) [$c 10000 :label ?v]]
+                [(compound ?v) ($c or-join [?v] [10000 :label ?v])]
+                [(optional ?v) ($c or-join [?v] (and [?e :uid "a"] [(get-else $c ?e :label "absent") ?v]))]]]
+    ;; Repeat the same plans with different assignments of the same schemas.
+    (doseq [[b c label] [[archive third "third"] [third archive "archive"] [archive third "third"]]
+            clause ['($b forward :label ?v) '($b forward [:db/ident :label] ?v)
+                    '($b plain ?v) '($b compound ?v) '($b optional ?v)
+                    '($c or-join [?v] [10000 :label ?v])]]
+      (let [query [:find '?v :in '$ '$b '$c '% :where clause]
+            routes (atom [])]
+        (binding [dq/*disable-planner* true dq/*query-result-cache?* false]
+          (is (= #{[label]} (d/q query live b c rules))))
+        (binding [dq/*disable-planner* false dq/*query-result-cache?* false]
+          (with-redefs [metrics/query-engine! (fn [engine _] (swap! routes conj engine))]
+            (is (= #{[label]} (d/q query live b c rules)) (pr-str clause))
+            (is (some #{:planner} @routes) (pr-str clause))))))
+    (testing "one argument used in two databases retains its original value for each consumer"
+      (let [q '[:find ?left ?right :in $ $c % :where (both :label ?left ?right)]
+            rules '[[(both ?a ?left ?right) [10000 ?a ?left] [$c 10000 ?a ?right]]]]
+        (is (= (same #{["live" "third"]}) (answers q live third rules)))))
+    (testing "a collection source can contain attributes absent from the primary schema"
+      (is (= (same #{["from collection"]})
+             (answers '[:find ?v :in $ $rows :where [$rows 1 98765 ?v]]
+                      live [[1 98765 "from collection"]]))))
+    (testing "the resolved attribute determines whether the value slot is a reference"
+      (let [q '[:find ?v :in $ $c ?v :where
+                ($c or-join [?v] [[:uid "a"] [:db/ident :friend] [:uid "b"]])]]
+        (is (= (same #{["hit"]}) (answers q live third "hit")))))))
