@@ -18,6 +18,7 @@
             [datahike.test.cljs-tiered-storage-test]
             [datahike.test.cljs-pattern-scan-test]
             [datahike.test.optimistic-test]
+            [datahike.test.purge-test]
             [datahike.test.reference-test]
             [datahike.test.purge-reference-test]
             [datahike.test.dependency-tracking-test]
@@ -43,6 +44,9 @@
             [datahike.test.query-resource-integration-test]
             [datahike.test.query-resource-additional-test]
             [datahike.test.query-probe-value-test]
+            [datahike.test.query-prepared-rebind-test]
+            [datahike.test.result-cache-eligibility-test]
+            [datahike.test.query-keyword-positions-test]
             [datahike.test.query-scan-resource-test]
             [datahike.test.query-lookup-resource-test]
             ;; Background GC (start-background-gc! / gc-storage!) — portable smoke.
@@ -260,6 +264,16 @@
                                                         {:name "Bob" :age 25}]))]
                    (is (:db-after tx-report) "Data transacted")
                    (is (pos? (count (:tx-data tx-report))) "Datoms were added"))
+
+            ;; A new file database compresses with zstd: recorded with the
+            ;; database, and byte 2 in the header of what it wrote
+                 (is (= {:type :zstd} (get-in @conn [:config :store :config :encoding :compressor]))
+                     "zstd recorded for the new database")
+                 (let [fs (js/require "fs")
+                       blobs (filter #(.endsWith % ".ksv") (js->clj (.readdirSync fs dir)))]
+                   (is (seq blobs) "blobs written")
+                   (is (= #{2} (set (map #(aget (.readFileSync fs (str dir "/" %)) 2) blobs)))
+                       "every blob is zstd"))
 
             ;; Verify data via datoms API
                  (let [all-datoms (vec (d/datoms @conn :eavt))
@@ -501,6 +515,8 @@
              (let [dir (tmp-dir)
                    cfg-no-gc {:store {:backend :file :path dir :id (random-uuid)}
                               :online-gc {:enabled? false}
+                              ;; online GC skips databases with commit records
+                              :commit-graph? false
                               :crypto-hash? false
                               :keep-history? false
                               :schema-flexibility :write}]
@@ -552,6 +568,8 @@
              (let [dir (tmp-dir)
                    cfg-no-gc {:store {:backend :file :path dir :id (random-uuid)}
                               :online-gc {:enabled? false}
+                              ;; online GC skips databases with commit records
+                              :commit-graph? false
                               :crypto-hash? false
                               :keep-history? false
                               :schema-flexibility :write}]
@@ -930,6 +948,7 @@
                'datahike.test.cljs-tiered-storage-test
                'datahike.test.cljs-pattern-scan-test
                'datahike.test.optimistic-test
+               'datahike.test.purge-test
                'datahike.test.reference-test
                'datahike.test.purge-reference-test
                'datahike.test.dependency-tracking-test
@@ -949,6 +968,9 @@
                'datahike.test.query-resource-integration-test
                'datahike.test.query-resource-additional-test
                'datahike.test.query-probe-value-test
+               'datahike.test.query-prepared-rebind-test
+               'datahike.test.result-cache-eligibility-test
+               'datahike.test.query-keyword-positions-test
                'datahike.test.query-scan-resource-test
                'datahike.test.query-lookup-resource-test
                'datahike.test.background-gc-test

@@ -15,6 +15,7 @@
             [datahike.config :as dc]
             [datahike.connections :as conns]
             [datahike.connector :as dcon]
+            [datahike.db :as db]
             [datahike.db.transaction :as dbtx]
             [datahike.index.secondary :as sec]
             [datahike.index.secondary.stratum]
@@ -1394,3 +1395,29 @@
             (is (= 2 (count (d/q (quote [:find ?e :where [?e :nm _]]) @conn)))))
           (d/release conn))
         (finally (try (d/delete-database cfg) (catch Exception _ nil)))))))
+
+(deftest a-reader-keeps-the-head-another-process-moved
+  (testing "after another process commits, repeated derefs return the same
+            rebuilt db (and so its query cache) until the head moves again"
+    (let [c (cfg "reread" :shared)]
+      (fresh-db! c)
+      (let [a (connect-as-separate-process c)
+            b (connect-as-separate-process c)
+            names (fn [db] (set (map :v (d/datoms db :aevt :name))))]
+        (try
+          (d/transact (:conn a) [{:db/id -1 :name "from-a"}])
+          (let [db1 @(:conn b)
+                db2 @(:conn b)]
+            (is (= #{"from-a"} (names db1)))
+            (is (identical? db1 db2) "an unmoved head comes back as the same db")
+            (is (identical? (:eavt db1) (:eavt db2)) "an unmoved head is not rebuilt on every deref")
+            (is (= (db/snapshot-id db1) (db/snapshot-id db2)) "so it keeps its query cache"))
+          (d/transact (:conn b) [{:db/id -1 :name "from-b"}])
+          (is (= #{"from-a" "from-b"} (names @(:conn b))) "a local commit is seen")
+          (d/transact (:conn a) [{:db/id -1 :name "from-a-2"}])
+          (let [db3 @(:conn b)]
+            (is (= #{"from-a" "from-b" "from-a-2"} (names db3)) "a moved head is picked up")
+            (is (identical? db3 @(:conn b))))
+          (finally
+            (release-separate-process a)
+            (release-separate-process b)))))))

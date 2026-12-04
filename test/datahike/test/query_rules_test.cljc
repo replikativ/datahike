@@ -972,3 +972,84 @@
                        '[:find ?n :in $ % :where
                          [?e :name ?n] (not-join [?e] (selfie ?e ?f) [(identity ?e) ?f])]
                        db rules))))
+
+(deftest required-rule-inputs
+  (let [db (d/db-with (db/empty-db)
+                      [{:db/id 10 :kw :a :kw2 :a :edge 11}
+                       {:db/id 11 :kw :b :kw2 :c :edge 12}])
+        rules '[[(same [?k]) [?x :kw2 ?k]]]
+        reach '[[(reach [?x] ?y) [?x :edge ?y]]
+                [(reach [?x] ?y) [?x :edge ?z] (reach ?z ?y)]]]
+    (doseq [disable? [false true]]
+      (binding [dq/*disable-planner* disable? dq/*query-result-cache?* false]
+        (testing "a required parameter consumes a caller binding in either clause order"
+          (doseq [where ['[[?e :kw ?k] (same ?k)] '[(same ?k) [?e :kw ?k]]]]
+            (is (= #{[10 :a]} (d/q {:find '[?e ?k] :in '[$ %] :where where} db rules))))
+          (is (= #{[:a]} (d/q '[:find ?k :in $ % [?k ...] :where (same ?k)]
+                              db rules [:a :b]))))
+        (testing "a body cannot supply its own caller input"
+          (is (thrown-with-msg? Throwable #"[Bb]indings|Cannot resolve"
+                                (d/q '[:find ?k :in $ % :where (same ?k)] db rules)))
+          (is (= #{[:a] [:c]} (d/q '[:find ?k :in $ % :where (same ?k)] db
+                                   '[[(same ?k) [?x :kw2 ?k]]]))))
+        (testing "nested calls obey the same input contract"
+          (is (= #{[:a]} (d/q '[:find ?k :in $ % :where (outer ?k)] db
+                              (conj rules '[(outer ?k) (same ?k) [?e :kw ?k]]))))
+          (is (thrown-with-msg? Throwable #"[Bb]indings|Cannot resolve"
+                                (d/q '[:find ?k :in $ % :where (outer ?k)] db
+                                     (conj rules '[(outer ?k) (same ?k)])))))
+        (testing "a compound clause waits for its nested rule call"
+          (doseq [clause '[(and (same ?k))
+                           (or (same ?k) (same ?k))
+                           (or-join [?k] (same ?k) (same ?k))]]
+            (is (= #{[:a]} (d/q {:find '[?k] :in '[$ %] :where [clause '[?e :kw ?k]]}
+                                db rules)))
+            (is (thrown-with-msg? Throwable #"[Bb]indings|Cannot resolve"
+                                  (d/q {:find '[?k] :in '[$ %] :where [clause '[(some? ?k)]]} db rules)))))
+        (testing "a predicate waits for a deferred rule's result"
+          (is (= #{[12] [13]} (d/q '[:find ?r :in $ % :where (outer ?r)] db
+                                   '[[(outer ?r) (step ?k ?r) [(pos? ?r)] [_ :edge ?k]]
+                                     [(step [?k] ?r) [(inc ?k) ?r]]]))))
+        (testing "an output used as a recursive input needs a caller or body producer"
+          (let [rules '[[(r [?x] ?y) [?x :edge ?y]]
+                        [(r [?x] ?y) (r ?y ?z) [?x :edge ?z]]]]
+            (is (thrown-with-msg? Throwable #"[Bb]indings|Cannot resolve"
+                                  (d/q '[:find ?y :in $ % :where (r 10 ?y)] db rules)))))
+        (testing "a filter of a recursive result does not require that result from the caller"
+          (let [rules '[[(r [?x] ?y ?z) [?x :edge ?y] [(identity ?y) ?z]]
+                        [(r [?x] ?y ?z) [?x :kw :a] (r ?y 12 ?z) [(pos? ?z)]]]]
+            (is (= #{[11] [12]} (d/q '[:find ?z :in $ % :where (r 10 11 ?z)] db rules)))))
+        (testing "two recursive lookups cannot seed each other's required inputs"
+          (is (thrown-with-msg? Throwable #"[Bb]indings|Cannot resolve"
+                                (d/q '[:find ?y :in $ % :where (r 10 ?y)] db
+                                     '[[(r [?x] ?y) [?x :edge ?y]]
+                                       [(r [?x] ?y) (r ?a ?b) (r ?b ?a) [?x :kw ?y]]]))))
+        (testing "branches agree on total arity as well as required inputs"
+          (is (thrown-with-msg? Throwable #"Inconsistent rule signature"
+                                (d/q '[:find ?y :in $ % :where (r 10 ?y)] db
+                                     '[[(r [?x] ?y) [?x :edge ?y]]
+                                       [(r [?x] ?y ?z) [?x :kw ?y] [?x :edge ?z]]]))))
+        (testing "the enclosing conjunction can supply a nested call's input"
+          (is (= #{[:a]} (d/q '[:find ?k :in $ % :where (outer ?k) [?e :kw ?k]] db
+                              (conj rules '[(outer ?k) (same ?k)])))))
+        (testing "a recursive accumulator cannot introduce a required local input"
+          (is (thrown-with-msg? Throwable #"[Bb]indings|Cannot resolve"
+                                (d/q '[:find ?y :in $ % :where (reach 10 ?y)] db
+                                     '[[(reach [?x] ?y) [?x :edge ?y]]
+                                       [(reach [?x] ?y) (reach ?missing ?y) [?x :edge _]]]))))
+        (testing "required arguments may repeat and functions may consume them"
+          (is (= #{[20]} (d/q '[:find ?v :in $ % ?n :where (sum ?n ?n ?v)] db
+                              '[[(sum [?x ?y] ?v) [(+ ?x ?y) ?v]]] 10))))
+        (testing "a recursive call consumes the value produced by its edge"
+          (is (= #{[11] [12]} (d/q '[:find ?y :in $ % :where (reach 10 ?y)] db reach))))
+        ;; This body recurs before consuming an edge. Its top-down proof
+        ;; tree has unbounded depth, including with an ordinary rule head.
+        (when-not disable?
+          (testing "a left-recursive fixpoint threads the required input"
+            (is (= #{[11] [12]} (d/q '[:find ?y :in $ % :where (reach 10 ?y)] db
+                                     '[[(reach [?x] ?y) [?x :edge ?y]]
+                                       [(reach [?x] ?y) (reach ?x ?z) [?z :edge ?y]]])))))
+        (testing "a nested call's ground input is local to that invocation"
+          (is (= #{[11 22]} (d/q '[:find ?a ?b :in $ % :where (outer 11 ?a ?b)] db
+                                 '[[(outer [?x] ?a ?b) (inner 22 ?b) [(identity ?x) ?a]]
+                                   [(inner [?x] ?v) [(identity ?x) ?v]]]))))))))

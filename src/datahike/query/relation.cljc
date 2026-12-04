@@ -5,8 +5,12 @@
   (:require
    [clojure.set :as set]
    [datahike.array :as arr]
+   [datahike.constants :as constants]
+   [datahike.query.analyze :as analyze]
+   [datahike.query.ir :as ir]
    [datahike.query.cancel :as cancel]
    [datahike.query.resource :as resource]
+   [datahike.db.interface :as dbi]
    [datahike.db.utils :as dbu]
    [datahike.tools :as dt]
    [replikativ.logging :as log]
@@ -34,6 +38,22 @@
 ;; ---------------------------------------------------------------------------
 ;; Set utilities
 
+(defn context-bound-vars
+  "Variables supplied by scalar constants and by columns of materialized relations."
+  [context]
+  (into (set (keys (:consts context)))
+        (mapcat (comp keys :attrs))
+        (:rels context)))
+
+(defn check-all-bound [context vars form]
+  (let [bound (context-bound-vars context)]
+    (when-not (set/subset? vars bound)
+      (let [missing (set/difference (set vars) bound)]
+        (log/raise "Insufficient bindings: " missing " not bound in " form
+                   {:error :query/where
+                    :form form
+                    :vars missing})))))
+
 (defn intersect-keys [attrs1 attrs2]
   (set/intersection (set (keys attrs1))
                     (set (keys attrs2))))
@@ -46,8 +66,8 @@
 ;; Dynamic vars
 
 (def ^{:dynamic true
-       :doc "List of symbols in current pattern that might potentially be resolved to refs"}
-  *lookup-attrs* nil)
+       :doc "Comparison slot by variable for the pattern being matched."}
+  *pattern-slots* nil)
 
 (def ^{:dynamic true
        :doc "Default pattern source. Lookup refs, patterns, rules will be resolved with it"}
@@ -64,18 +84,121 @@
     (aget ^objects tuple (int idx))
     (get tuple idx)))
 
+(defn tuple-call
+  "Bind static operands once for this execution. Only tuple columns vary by row.
+   Arguments retained by a user function stay valid after the next row."
+  [{:keys [consts sources literal-values]} attrs f args]
+  (let [readers (mapv (fn [a]
+                        (cond
+                          (not (symbol? a))
+                          (constantly (cond
+                                        (ir/literal-operand? a) (nth literal-values (:index a))
+                                        (analyze/quote-form? a) (second a)
+                                        :else a))
+                          (contains? consts a) (constantly (get consts a))
+                          (contains? sources a) (constantly (get sources a))
+                          :else (let [col (get attrs a)]
+                                  (if (some? col) #(tget % col) (constantly nil)))))
+                      args)
+        n (count readers)
+        [a b c] readers]
+    ;; Fixed arities do not allocate an argument collection per row.
+    (case n
+      0 (fn [_] (f))
+      1 (fn [row] (f (a row)))
+      2 (fn [row] (f (a row) (b row)))
+      3 (fn [row] (f (a row) (b row) (c row)))
+      (fn [row]
+        (let [argv (da/make-array n)]
+          (dotimes [i n]
+            (da/aset argv i ((nth readers i) row)))
+          (apply f argv))))))
+
+(defn ref-slot?
+  "Does the value of this concrete attribute hold an entity in this source?"
+  [source attr]
+  (and (or (keyword? attr) (string? attr)
+           (and (number? attr) (dbi/-ident-for source attr)))
+       (dbu/ref? source attr)))
+
+(defn- lookup-ref-shape? [v]
+  ;; the attribute by ident (a keyword, or a string), or by id under
+  ;; :attribute-refs?
+  (and (sequential? v) (= 2 (count v))
+       (let [a (first v)] (or (keyword? a) (number? a) (string? a)))))
+
+(defn entity-slot-value [db db? lookup-refs? eid]
+  (cond
+    (number? eid) eid                               ;; quick path to avoid fn call
+    ;; Only a value that can be a lookup ref is resolved: a tuple
+    ;; value such as [1 2 3] in a ref column is data that matches no
+    ;; entity, and asking entid for it threw.
+    (sequential? eid) (if (and lookup-refs? db? (lookup-ref-shape? eid)
+                               (dbu/is-attr? db (first eid) :db/unique))
+                        ;; a value that is not a resolvable lookup
+                        ;; ref stays what it is and matches nothing
+                        (or (try (dbu/entid db eid)
+                                 (catch #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo) e
+                                   ;; only a value that is not a resolvable
+                                   ;; lookup ref; any other failure (a missing
+                                   ;; index node, say) still propagates
+                                   (if (#{"lookup-ref" "entity-id"}
+                                        (some-> (:error (ex-data e)) namespace))
+                                     nil
+                                     (throw e))))
+                            eid)
+                        eid)
+    #?@(:cljs [(and lookup-refs? (array? eid))
+               (entity-slot-value db db? lookup-refs? (array-seq eid))])
+    ;; An ident names an entity where one is expected, as in Datomic:
+    ;; `:in $ ?i` with `:an/ident` joins `[?e :ref-attr ?i]` (#75).
+    (and db? (keyword? eid)) (or (dbu/entid db eid) eid)
+    :else eid))
+
+(defn attribute-slot-value
+  "Express a binding in the form this source stores in its attribute slot."
+  [db value missing]
+  (let [refs? (:attribute-refs? (dbi/-config db))]
+    (cond
+      (and refs? (keyword? value)) (dbi/ref-for db value :no-match)
+      (and refs? (number? value)) (if (dbi/-ident-for db value) value missing)
+      (and (not refs?) (number? value))
+      (or (when (and (integer? value) (<= 1 value constants/emax))
+            (:v (first (dbi/datoms db :eavt [value :db/ident]))))
+          missing)
+      (or (sequential? value) #?(:cljs (array? value) :clj false))
+      (let [eid (entity-slot-value db true true value)]
+        (if (number? eid) (attribute-slot-value db eid missing) missing))
+      :else value)))
+
+(defn attribute-value-getter
+  "Compare a value using the attribute in the same tuple."
+  [db attrs a v]
+  (let [ai (get attrs a)
+        vi (get attrs v)]
+    (fn [tuple]
+      (let [value (tget tuple vi)
+            attr (tget tuple ai)]
+        (if (and (or (keyword? value) (sequential? value) (da/array? value))
+                 (ref-slot? db (attribute-slot-value db attr nil)))
+          (entity-slot-value db true true value)
+          value)))))
+
 (defn getter-fn [attrs attr]
-  (let [idx (attrs attr)]
-    (if (contains? *lookup-attrs* attr)
-      (fn [tuple]
-        (let [eid (tget tuple idx)]
-          (cond
-            (number? eid) eid                               ;; quick path to avoid fn call
-            (sequential? eid) (dbu/entid *implicit-source* eid)
-            (da/array? eid) (dbu/entid *implicit-source* eid)
-            :else eid)))
-      (fn [tuple]
-        (tget tuple idx)))))
+  (let [idx (attrs attr)
+        slot (get *pattern-slots* attr)
+        db *implicit-source*]
+    (case slot
+      :attribute (fn [tuple]
+                   (let [value (tget tuple idx)]
+                     (attribute-slot-value db value value)))
+      (:entity :ident)
+      (let [lookup-refs? (= slot :entity)
+            db? (dbu/db? db)]
+        (fn [tuple] (entity-slot-value db db? lookup-refs? (tget tuple idx))))
+      (if (and (free-var? slot) (contains? attrs slot))
+        (attribute-value-getter db attrs slot attr)
+        (fn [tuple] (tget tuple idx))))))
 
 ;; THE key rule lives in datahike.array — see `value-key` there, and its twin
 ;; `native-key` for the planner's java.util/JS probe containers. A join hashes
@@ -386,7 +509,7 @@
    — this names the non-relational part they all need, it does not claim to be
    the only way a sub-plan may be constructed."
   [context rels]
-  (-> (select-keys context [:sources :consts :cancel :settings :rules
+  (-> (select-keys context [:sources :consts :cancel :settings :rules :literal-values
                             :rule-accumulators :entity-filters
                             ;; The recursive fixpoint's demand sink: a
                             ;; `:rule-lookup` inside a branch SUB-PLAN is where

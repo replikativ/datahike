@@ -13,6 +13,30 @@
 > - **Datahike backend measurement** (`:benchmark`) — the structured tool documented
 >   below, for measuring Datahike's own *in-memory* and *file* backends across index,
 >   history and cache configurations, with cross-version comparison.
+> - **Storage footprint gate** (`bb footprint`) — see [below](#storage-footprint).
+
+## Storage footprint
+
+`bb footprint` runs one seeded workload (20 000 entities, then 300 small
+commits) on the file backend for a few configurations — the default a new
+database gets, uncompressed, and without history — and reports per
+configuration: bytes and objects written while seeding and per commit, what
+the head references (bytes, objects, bytes per datom), the whole store, and
+the store after a GC that keeps only the head. Commit time and heap are
+reported but not compared: they depend on the machine.
+
+```bash
+bb footprint                   # print the results
+bb footprint --assert          # compare with benchmark/footprint-baseline.edn
+bb footprint --write-baseline  # accept the results as the new baseline
+```
+
+CI runs `--assert` on every change and fails when a byte or object count grows
+by more than 2% (`FOOTPRINT_TOLERANCE`). The counts repeat within about 0.3%
+between runs: the data is seeded, and node addresses are random but of fixed
+size. A change that makes the footprint smaller passes and says so; rewrite the
+baseline in that change to keep the gain. A change that grows it on purpose
+rewrites the baseline too, so the growth is visible in review.
 
 There is a small command line utility integrated in this project to measure the performance of our *in-memory* and our *file* backend. It is also capable of comparing benchmarking results.
 

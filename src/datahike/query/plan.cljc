@@ -19,8 +19,10 @@
    [datahike.db.interface :as dbi]
    [datahike.db.utils :as dbu]
    [datahike.index.interface :as di]
+   [datahike.tools :as dt]
    [replikativ.logging :as log]
    [datahike.query.analyze :as analyze]
+   [datahike.query.logical :as logical]
    [datahike.query.estimate :as estimate]
    [datahike.query.ir :as ir]))
 
@@ -98,6 +100,14 @@
         (map (fn [v] [v est]))
         (filter analyze/free-var? (:vars pattern-info))))
 
+(def default-in-collection-card
+  "Seed cardinality for an :in collection/relation binding whose size is unknown
+   at plan time. Matches the plain-function default used by op-cost /
+   plan-function-op (100): between a point lookup (1) and a full attribute scan,
+   so a join driven by a passed collection is ordered as a real multi-row source
+   instead of a singleton."
+  100)
+
 (defn plan-pattern-op
   "Create a plan operation for a pattern clause.
    `bound-var-cards` is a {var → cardinality} map of upstream-bound vars
@@ -118,8 +128,10 @@
         ;; existing assemble-entity-group pass-rate semantics (pass-rate is
         ;; merge-est / total-entities, which assumes merge-est is the full
         ;; attribute count, not a bound-aware filtered count).
-        base-est (or (estimate/estimate-pattern db pattern-info schema-info)
-                     (di/estimated-count (:index (dbi/-config db)) (:eavt db)))
+        base-est (if db
+                   (or (estimate/estimate-pattern db pattern-info schema-info)
+                       (di/estimated-count (:index (dbi/-config db)) (:eavt db)))
+                   default-in-collection-card)
         ;; Build a partial scan-op for sampling context
         scan-ctx {:clause (:clause pattern-info) :index index}
         est (if (seq effective-preds)
@@ -143,7 +155,7 @@
         v-bound? (and (analyze/free-var? v)
                       (contains? bound-var-cards v)
                       (let [vc (get bound-var-cards v)] (number? vc)))
-        bound-aware (when (seq bound-var-cards)
+        bound-aware (when (and db (seq bound-var-cards))
                       (estimate/estimate-pattern-with-bindings
                        db pattern-info schema-info bound-var-cards est))
         output-est (long (or bound-aware est))
@@ -212,7 +224,8 @@
           (some (fn [pop]
                   (when (and (= :pattern-scan (:op pop))
                              (contains? (:vars pop) pred-var))
-                    (estimate/sample-predicate-selectivity db pop op pred-var const-val)))
+                    (when-let [source-db (logical/source-db db (:source pop))]
+                      (estimate/sample-predicate-selectivity source-db pop op pred-var const-val))))
                 pattern-ops))))))
 
 (defn plan-predicate-op
@@ -227,20 +240,6 @@
       :vars (:vars pred-info)
       :estimated-selectivity sampled-sel
       :estimated-card nil})))
-
-(defn- resolve-external-engine-meta
-  "If fn-sym is a namespaced symbol the query function resolver admits and
-   that resolves to a var with
-   :datahike/external-engine metadata, return that metadata. Else nil."
-  [fn-sym]
-  #?(:cljs nil
-     :clj (when (and (symbol? fn-sym) (namespace fn-sym))
-            (try
-              (when-some [v (when (qr/*symbol-resolver* fn-sym) (resolve fn-sym))]
-                (:datahike/external-engine (meta v)))
-              (catch Exception e
-                (log/debug :datahike/external-engine-meta-failed {:fn-sym fn-sym :error (.getMessage e)})
-                nil)))))
 
 (defn binding-shape
   "Classify a function clause's :binding form:
@@ -293,14 +292,6 @@
               (catch Exception e
                 (log/debug :datahike/output-cardinality-meta-failed {:fn-sym fn-sym :error (.getMessage e)})
                 nil)))))
-
-(def default-in-collection-card
-  "Seed cardinality for an :in collection/relation binding whose size is unknown
-   at plan time. Matches the plain-function default used by op-cost /
-   plan-function-op (100): between a point lookup (1) and a full attribute scan,
-   so a join driven by a passed collection is ordered as a real multi-row source
-   instead of a singleton."
-  100)
 
 (declare args-free-vars)
 
@@ -418,10 +409,7 @@
   [binding-form engine-meta]
   (let [binding-cols (:binding-columns engine-meta)
         ;; binding-form is [[?e]] or [[?e ?score]] etc.
-        n-bound (if (and (sequential? binding-form)
-                         (sequential? (first binding-form)))
-                  (count (first binding-form))
-                  1)]
+        n-bound (count (analyze/external-binding-vars binding-form))]
     (cond
       ;; Dynamic binding columns (solver/aggregate) — check if entity-id is first
       (= :dynamic binding-cols)
@@ -448,10 +436,7 @@
         idx-ident (when idx-key (nth (vec args) idx-key nil))
         cost-fn (:cost-model engine-meta)
         binding-form (:binding fn-info)
-        n-bound (if (and (sequential? binding-form)
-                         (sequential? (first binding-form)))
-                  (count (first binding-form))
-                  1)
+        n-bound (count (analyze/external-binding-vars binding-form))
         cost (when cost-fn
                (try (cost-fn db idx-ident args n-bound)
                     (catch #?(:clj Exception :cljs js/Error) e
@@ -536,7 +521,7 @@
   ([fn-info] (plan-function-op fn-info nil nil))
   ([fn-info db] (plan-function-op fn-info db nil))
   ([fn-info db provenance]
-   (let [engine-meta (resolve-external-engine-meta (:fn-sym fn-info))]
+   (let [engine-meta (analyze/external-engine-meta (:fn-sym fn-info))]
      (if engine-meta
        (plan-external-engine-op fn-info engine-meta db)
        (let [out-cards (function-output-var-cards
@@ -713,7 +698,7 @@
                                       (not has-anti?)
                                       (not has-optional?))
                             :cljs false)
-        attr-refs? (:attribute-refs? (dbi/-config db))
+        attr-refs? (when db (:attribute-refs? (dbi/-config db)))
         fused-path (cond
                      (zero? n-merges) :scan-only
                      ;; card-many takes precedence: per-cursor-merge does a
@@ -933,7 +918,9 @@
                                  (long (* card pass-rate)))))
                            scan-card
                            merge-ops)
-        output-vars (into #{} (mapcat :vars) (into pattern-ops anti-ops))
+        ;; A successful anti-merge has no matching datom to project. Only
+        ;; positive patterns bind columns in the group's output relation.
+        output-vars (into #{} (mapcat :vars) pattern-ops)
         ;; Per-output-var cardinality. The group's output rel size is `group-card`,
         ;; which bounds every var the group produces. For tighter per-var bounds
         ;; we'd need to track which patterns produce which vars + their individual
@@ -1277,7 +1264,8 @@
                                (range n)))
                        (range n))
             ;; Per-group [pattern-info schema-info base] for bound-aware probes.
-             probe (when db (mapv group-probe-info groups))
+             probe (when db (mapv (fn [group]
+                                    [(logical/source-db db (:source group)) (group-probe-info group)]) groups))
              full (unchecked-dec (bit-shift-left 1 n))
              dp (object-array (unchecked-inc full))]
         ;; Base cases: each single group as a starting point. State carries a
@@ -1304,11 +1292,11 @@
                      (when connected?
                        (let [new-mask (bit-or mask (bit-shift-left 1 i))
                              i-card (long (aget cards i))
-                             [pinfo sinfo base] (when probe (nth probe i))
+                             [probe-db [pinfo sinfo base]] (when probe (nth probe i))
                             ;; Bound-aware join: a selective probe REDUCES rows
                             ;; (was always max(rows,i-card), never row-reducing).
                              join-rows (long (bound-aware-join-rows
-                                              db rows i-card cards-map pinfo sinfo base))
+                                              probe-db rows i-card cards-map pinfo sinfo base))
                              new-cost (+ cost join-rows)
                              new-cards (cap-cards cards-map (nth groups i) join-rows)
                              prev (aget dp (int new-mask))]
@@ -1437,7 +1425,9 @@
    a rule branch's pass-through head vars (the ones its body never binds,
    so their value can only come from the caller)."
   [sub-plan]
-  (reduce (fn [acc op] (clojure.set/union acc (op-produced-vars op)))
+  (reduce (fn [acc op] (let [produced (op-produced-vars op)
+                             inputs (or (:required-rule-vars op) (:lookup-input-vars op))]
+                         (into acc (if inputs (remove inputs produced) produced))))
           #{}
           (:ops sub-plan)))
 
@@ -1599,6 +1589,7 @@
     ;; var is bound (covers a collection/tuple :in root, seeded from bound-vars).
     (let [free-args (filterv analyze/free-var? (:call-args op))]
       (cond
+        (seq (:required-rule-vars op)) [(:required-rule-vars op) :all]
         (some #(not (analyze/free-var? %)) (:call-args op)) [#{} :none]
         (seq free-args)                                     [(set free-args) :any]
         :else                                               [#{} :none]))
@@ -1616,10 +1607,49 @@
                        (reduce clojure.set/intersection (map set per-branch))
                        #{})
           required   (clojure.set/difference join-vars covered)]
-      [required :all])
+      [(into required (:required-rule-vars op)) :all])
 
     ;; Unknown / passthrough — gate forever (caller must decide what to do).
     [#{} :all]))
+
+(defn- inputs-ready? [[required policy] bound]
+  (case policy
+    :none true
+    :all (every? #(contains? bound %) required)
+    :any (some #(contains? bound %) required)))
+
+(defn- unresolved-lookups [ops seeds]
+  (let [advance (fn [bound op]
+                  (let [required (cond
+                                   (:lookup-input-vars op) [(:lookup-input-vars op) :all]
+                                   ;; An ordinary fixpoint's :any requirement is a cost hint.
+                                   (and (= :recursive-rule (:op op))
+                                        (empty? (:required-rule-vars op))) [#{} :none]
+                                   :else (op-required-vars op))]
+                    (when (inputs-ready? required bound)
+                      (into bound (op-produced-vars op)))))
+        [_ pending] (dt/resolve-available advance seeds ops)]
+    (seq (filter :lookup-input-vars pending))))
+
+(defn recursive-branch-contract
+  "The fixpoint can seed declared inputs and pass-through columns from the
+   caller. Infer a conjunctive input requirement only when those columns are
+   sufficient and independently necessary. Alternative modes or a seed inside
+   a dependency cycle require goal-directed evaluation of the concrete call."
+  [ops head pass-through clause]
+  (when (some :lookup-input-vars ops)
+    (let [declared (set (analyze/required-rule-params head))]
+      (when (unresolved-lookups ops declared)
+        (let [all-head (set (analyze/rule-params head))
+              seeds (into declared pass-through)]
+          (when-let [blocked (first (unresolved-lookups ops all-head))]
+            (throw (ex-info "Insufficient bindings in recursive rule"
+                            {:error :query/where :form (:clause blocked)})))
+          (let [necessary (into #{} (filter #(unresolved-lookups ops (disj seeds %)))
+                                (remove declared pass-through))]
+            (if (unresolved-lookups ops (into declared necessary))
+              {:unsupported-op {:type :caller-dependent-recursion :clause clause}}
+              {:caller-inputs necessary})))))))
 
 (defn- op-output-cards
   "The {var → cardinality} an op contributes once it runs. Used to keep a
@@ -1645,12 +1675,7 @@
    would run on many input rows is deferred behind selective filters."
   ([op bound-vars] (op-cost op bound-vars {}))
   ([op bound-vars var-cards]
-   (let [[required policy] (op-required-vars op)
-         ready? (case policy
-                  :none true
-                  :all  (or (empty? required)
-                            (every? #(contains? bound-vars %) required))
-                  :any  (some #(contains? bound-vars %) required))]
+   (let [ready? (inputs-ready? (op-required-vars op) bound-vars)]
      (if-not ready?
        max-cost
        (case (:op op)
@@ -1731,7 +1756,7 @@
   "The op to emit when none is runnable, from `[op cost]` pairs.
 
    Cheapest first, as before, but among ops that are equally unrunnable a
-   RECURSIVE RULE goes first: its required vars are an ordering hint only
+   RECURSIVE RULE without declared input requirements goes first: its inferred vars are an ordering hint only
    (see `op-required-vars`), so it is correct as a pure producer, while any
    other op emitted with its inputs unbound raises at execute time. Without
    the preference the choice fell to the iteration order of a hash set, so
@@ -1739,7 +1764,7 @@
    and raised \"Cannot resolve any more clauses\" in another."
   [scored]
   (first (sort-by (fn [[op cost]]
-                    [cost (if (= :recursive-rule (:op op)) 0 1)])
+                    [cost (if (and (= :recursive-rule (:op op)) (empty? (:required-rule-vars op))) 0 1)])
                   scored)))
 
 (defn order-plan-ops
@@ -2002,10 +2027,9 @@
         bound-vars (into #{} (mapcat op-produced-vars) executed-ops)
         re-estimated (mapv (fn [op]
                              (if (= :pattern-scan (:op op))
-                               (let [new-est (estimate/estimate-pattern
-                                              db
-                                              (analyze/classify-clause (:clause op))
-                                              (:schema-info op))]
+                               (let [new-est (when-let [source-db (logical/source-db db (:source op))]
+                                               (estimate/estimate-pattern source-db (analyze/classify-clause (:clause op))
+                                                                          (:schema-info op)))]
                                  (assoc op :estimated-card (or new-est (:estimated-card op))))
                                op))
                            remaining-ops)

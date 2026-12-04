@@ -8,6 +8,7 @@
    - store-identity: Returns store UUID from config
    - ready-store: Tiered-specific initialization (populate cache from backend)"
   (:require [konserve.tiered :as kt]
+            [konserve.core :as k]
             [konserve.protocols :as kp]
             [datahike.index :as di]
             [konserve.cache :as kc]
@@ -21,6 +22,69 @@
 ;; =============================================================================
 ;; Cache and Handlers
 ;; =============================================================================
+
+(def ^:private default-compressor
+  "What a new database compresses with when its store config names no
+  compressor and its store can write it."
+  :zstd)
+
+(defn- compressor-in
+  "The compressor type one store config names, in `:config :encoding` or the
+  older `:config` spelling; nil when it names none."
+  [store-config]
+  (or (get-in store-config [:config :encoding :compressor :type])
+      (get-in store-config [:config :compressor :type])))
+
+(defn- store-configs
+  "`store-config` and every store config nested in it, tiers included."
+  [store-config]
+  (when store-config
+    (cons store-config
+          (mapcat store-configs [(:frontend-config store-config)
+                                 (:backend-config store-config)]))))
+
+(defn configured-compressor
+  "The compressor type `store-config` names, nil when it names none. A tiered
+  store config names one when it, or any tier in it, does: a compressor named
+  for one tier is a choice the default must not override."
+  [store-config]
+  (some compressor-in (store-configs store-config)))
+
+(defn with-compressor
+  "`store-config` naming compressor `type` for the store as a whole."
+  [store-config type]
+  (assoc-in store-config [:config :encoding :compressor] {:type type}))
+
+(defn with-default-compressor
+  "`config` for a new database on `raw-store`: when its store config names no
+  compressor and the store can write the default one, the store config names
+  that. The store config is stored with the database, so the choice is made
+  once, at creation; `connector` adopts it on every connect. Existing
+  databases, and stores that keep values as they are (memory, LMDB), name
+  none and write uncompressed as before."
+  [config raw-store]
+  (if (or (configured-compressor (:store config))
+          (not (contains? (k/supported-compressors raw-store) default-compressor)))
+    config
+    (update config :store with-compressor default-compressor)))
+
+(defn- apply-compressor
+  "`raw-store` writing new values with the compressor `store-config` names for
+  the store as a whole. konserve applies a compressor it is connected with
+  itself; this covers one adopted from the stored config after connecting, and
+  a tiered store, whose tiers konserve connects with their own configs."
+  [raw-store store-config]
+  (if-let [type (compressor-in store-config)]
+    (try
+      (k/assoc-compressor raw-store type)
+      (catch #?(:clj Exception :cljs :default) e
+        (throw (ex-info (str "This database writes with compressor " (pr-str type)
+                             ", which this store or platform cannot write. "
+                             (ex-message e))
+                        {:type :datahike/compressor-unavailable
+                         :compressor type}
+                        e))))
+    raw-store))
 
 (defn add-cache-and-handlers
   "Wrap a raw konserve store with LRU cache and Datahike BTSet handlers.
@@ -38,7 +102,7 @@
    (di/add-konserve-handlers
     config
     (kc/ensure-cache
-     raw-store
+     (apply-compressor raw-store (:store config))
      (atom (cache/lru-cache-factory {} :threshold (:store-cache-size config)))))
    ;; The key and the cell's shape (`{:key … :at …}`, or nil) are
    ;; `datahike.schema-cache`'s; spelled out here rather than required, because
@@ -90,20 +154,105 @@
   (async+sync (:sync? opts) *default-sync-translation*
               (go-try- true)))
 
-(defmethod ready-store :tiered [{:keys [opts frontend-config backend-config]} store]
+(defn- tiered-configs
+  "`store-config`, a tiered store config, and every tiered store config nested
+   in it."
+  [store-config]
+  (cons store-config
+        (mapcat #(when (= :tiered (:backend %)) (tiered-configs %))
+                [(:frontend-config store-config) (:backend-config store-config)])))
+
+(defn- check-opt-out-tiers!
+  "Refuse `:populate-on-connect? false` unless every tier in `tiers` reads
+   frontend-first and writes through.
+
+   Under `:read-policy :frontend-only` a key the frontend does not hold reads as
+   absent. Every tier must also keep the backend authoritative and the frontend
+   current at once. Under :write-behind and :frontend-only the frontend takes a
+   write first, and an update of a key it does not hold starts from nothing:
+   after a cold connect, adding a GC pin built a registry holding only the new
+   pin, and GC trusted it. Under :write-around the frontend copy is evicted after
+   the backend commit, asynchronously, so a GC can read the old registry in
+   between. A tier with such a policy, nested or enclosing, leaves a store stale
+   for the tier above it to read."
+  [tiers]
+  (doseq [tier tiers]
+    (when (= :frontend-only (:read-policy tier))
+      (throw (ex-info (str ":populate-on-connect? false needs :read-policy :frontend-first "
+                           "on every tiered store: under :frontend-only a key the frontend "
+                           "does not hold reads as absent.")
+                      {:type :store/tiered-populate-required
+                       :read-policy (:read-policy tier)})))
+    (when-not (= :write-through (get tier :write-policy :write-through))
+      (throw (ex-info (str ":populate-on-connect? false needs :write-policy :write-through "
+                           "on every tiered store; got " (pr-str (:write-policy tier))
+                           ". Other policies let the frontend go stale or start an "
+                           "update from nothing.")
+                      {:type :store/tiered-populate-required
+                       :write-policy (:write-policy tier)})))))
+
+(defn tiered-populate-on-connect?
+  "Whether tiered store config `store-config` copies the backend into its
+   frontend on connect (the default) — and refuse `:populate-on-connect?` where
+   it cannot be honored.
+
+   `false` (JVM only) makes the frontend fill by READ-THROUGH instead: under
+   `:read-policy :frontend-first` (the default) a key missing from the frontend
+   is read from the backend and cached. That is sound wherever the backend can
+   be read synchronously, which on the JVM every konserve backend can. It is
+   refused on ClojureScript, where the synchronous engine must never fall
+   through to an asynchronous backend, and unless every tier reads frontend-first
+   and writes through (`check-opt-out-tiers!`).
+
+   The policy is read from the CONFIG, the source of truth, not from the
+   cache-wrapped store record."
+  [store-config]
+  (let [v (get store-config :populate-on-connect? true)]
+    (when-not (boolean? v)
+      (throw (ex-info (str ":populate-on-connect? must be true or false; got " (pr-str v) ".")
+                      {:type :store/invalid-populate-on-connect :value v})))
+    (when-not v
+      #?(:cljs (throw (ex-info (str "A :tiered store must populate its frontend on connect on "
+                                    "ClojureScript: the synchronous engine cannot read through to "
+                                    "an asynchronous backend. Remove :populate-on-connect? false.")
+                               {:type :store/tiered-populate-required}))
+         :clj (check-opt-out-tiers! (tiered-configs store-config))))
+    v))
+
+(defn validate-tiered-config!
+  "Check `:populate-on-connect?` on a tiered store config and on every tiered
+   store nested in it, before anything is opened or reused: `ready-store`
+   checks each tier as it opens it, but a connection that is reused opens
+   nothing. A tier that opts out needs every tier of the tree to qualify, the
+   ones enclosing it too, which `ready-store` on that tier cannot see."
+  [store-config]
+  (when (= :tiered (:backend store-config))
+    (let [tiers (tiered-configs store-config)]
+      (run! tiered-populate-on-connect? tiers)
+      (when (some #(false? (get % :populate-on-connect? true)) tiers)
+        #?(:clj (check-opt-out-tiers! tiers)))))
+  nil)
+
+(defmethod ready-store :tiered [{:keys [opts frontend-config backend-config] :as store-config}
+                                store]
   "Populate tiered store frontend from backend and sync on connect.
 
    This ensures:
    1. Memory frontend has cached data for immediate queries
-   2. Subsequent sync handshakes send accurate timestamps (only fetch newer keys)"
+   2. Subsequent sync handshakes send accurate timestamps (only fetch newer keys)
+
+   `:populate-on-connect? false` (JVM only) skips the full copy; see
+   `tiered-populate-on-connect?`."
   (async+sync (:sync? (or opts {:sync? true})) *default-sync-translation*
               (go-try-
-               ;; Config uses :frontend-config/:backend-config (avoids collision with :backend :tiered)
-               ;; Store record uses :frontend-store/:backend-store (field names in TieredStore)
-               (<?- (ready-store (assoc frontend-config :opts opts) (:frontend-store store)))
-               (<?- (ready-store (assoc backend-config :opts opts) (:backend-store store)))
-               (<?- (kt/sync-on-connect store kt/populate-missing-strategy opts))
-               true)))
+               (let [populate? (tiered-populate-on-connect? store-config)]
+                 ;; Config uses :frontend-config/:backend-config (avoids collision with :backend :tiered)
+                 ;; Store record uses :frontend-store/:backend-store (field names in TieredStore)
+                 (<?- (ready-store (assoc frontend-config :opts opts) (:frontend-store store)))
+                 (<?- (ready-store (assoc backend-config :opts opts) (:backend-store store)))
+                 (when populate?
+                   (<?- (kt/sync-on-connect store kt/populate-missing-strategy opts)))
+                 true))))
 
 (defn refresh-tiered-frontend
   "Materialize every backend key that is still missing from a tiered frontend.

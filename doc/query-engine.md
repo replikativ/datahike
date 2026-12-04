@@ -166,6 +166,156 @@ dataset is ideal but not required.
 
 ## Architecture
 
+### Required rule inputs
+
+In `(reach [?from] ?to)`, the argument vector marks a required prefix.
+A call to `(reach ?root ?node)` can run once the caller supplies `?root`
+through a literal, an input binding, or another clause. A pattern inside
+`reach` that mentions `?from` constrains that value. It cannot supply
+the caller’s missing input. All branches of a rule share the same input
+positions, even when their local parameter names differ.
+
+Both engines use the same positional parameters for substitution. The
+relational resolver defers a call with unavailable inputs. The planner
+carries those input variables on the physical rule operation so ordering
+and execution can enforce the declaration. Rules with ordinary heads keep
+their existing scheduling heuristics.
+
+For recursive branches, the planner starts with the declared inputs and
+adds the outputs of each runnable operation until no further inputs become
+available. Two accumulator lookups cannot supply each other’s first input.
+A caller can also supply an optional head argument that a branch passes
+through. The planner checks which such arguments are necessary to run
+the lookups. If a branch needs an invocation-specific choice of seeds that
+the fixpoint cannot represent, it uses goal-directed relational evaluation.
+
+### Ident bindings
+
+A query binding carries the value used by ordinary predicates and projection.
+A pattern compares that value in the context of its source and slot. For
+example, a keyword in an entity slot resolves through that database view's
+`:db/ident`. The same keyword in an ordinary value slot compares as data.
+An explicitly numeric binding retains numeric equality across sources.
+
+Attribute positions compare in the source's stored representation. A numeric
+entity id can select the attribute whose ident it has in a keyword-attribute
+database. A keyword can select its attribute id in an attribute-ref database.
+Projection keeps the value that established the binding: a scan that first
+binds an attribute returns its keyword or id according to that database's
+configuration. A caller-supplied value remains what the caller supplied.
+
+For a single three-position pattern with a fixed keyword attribute on an
+ordinary database, the compiled relation executor can keep ident and lookup-ref
+input rows intact. For example, if `:color/red` names entity `100`, the JVM
+scan can use one index key for both inputs. The join still sees two input rows
+and can project each original value with its associated columns.
+
+When an input row binds both `?a` and `?v` in `[?e ?a ?v]`, the attribute
+in that row determines how the scan and join compare its value. For example,
+`[:color :color/red]` can select a reference while `[:db/ident :color/red]`
+selects a stored keyword. A single scan can consume both rows and project
+`?v` as `:color/red` for each match.
+
+An ordinary named function call with literal arguments supplies a binding to its
+conjunction. Evaluation uses the ordinary function evaluator, before the
+conjunction's scans, so a scan cannot overwrite a keyword binding with a
+source-local id. At the top level, the planner receives the realized input
+relations, and independent query components share those relations. For a
+nested conjunction containing such a binding, the planner uses the relational
+path. External-engine operators can consume the current relation even when all
+explicit arguments are literals. Their declared output columns identify entity ids. `explain` can list these binding expressions without evaluating them.
+
+A cached query form can supply an argument directly to a function. Cache
+hits must therefore preserve observable properties of embedded values,
+including the sign of floating zero and the comparator of a sorted
+collection. For example, two singleton sorted sets containing `1` can
+produce opposite iteration orders after `(conj s 2)`. On the JVM,
+`(int? x)` also distinguishes `1` from `1N`. A scalar `:in` binding can
+supply either integer to the same physical plan when the function consumes
+the argument as data. For an unqualified call such as `(kind ?n 1 ?v)`, the planner
+can also bind the embedded argument per execution. This applies to direct clauses in
+the query and in reached rule bodies on the default source when every branch
+of the called rule consists of ordinary, unqualified function or predicate
+clauses with no source arguments. The rule expansion still binds each
+argument at its original position. The cached plan identifies that position,
+and the execution context supplies the value.
+
+In a default-source query made up of patterns and ordinary calls,
+`[(vector ?age 1) ?out]` and `[(vector ?age 1N) ?out]` also share a
+physical plan. The fused and relation executors bind the current arguments
+before visiting the rows. This applies inside `and`, `not` and `not-join`.
+Range predicates retain their literal bounds for index selection and selectivity
+estimates. A scope that can expose producer arguments to a namespaced
+function's cost model retains those concrete arguments during planning.
+
+A source-qualified rule call such as `($archive named ?name)` expands in
+the invoking database. Its compiled subplan inherits that source through
+unqualified calls in the rule body. A database passed explicitly to a function still names its own
+source. Each qualified pattern, compound clause, and rule call selects its own
+planning database. The compiler uses that database for attribute references,
+index selection, and estimates, including when the scope contains no rule.
+A collection source has no database schema or index statistics. Physical
+operators keep source names so execution reads the supplied snapshots.
+The plan cache distinguishes source schemas, ident mappings and resolved rule bodies. An explicit qualifier on a nested rule applies to that call. The
+remaining clauses continue in the caller’s source. Recursive edges that the
+planner cannot lower to a fixpoint lookup use the relational evaluator.
+
+A literal rule argument retains its value in ordinary function calls. Planning traces each parameter through forwarded
+rule calls to the patterns that consume it. When those uses agree on both
+the source and the slot, the compiler resolves the literal in the consuming
+source and includes the result in the plan cache key. When two sources
+interpret the same literal, or a function also needs its original value,
+the relational engine can resolve it separately at each use.
+
+A source-qualified `or-join` can still be planned. Each pattern in its
+branches resolves literal lookup refs against the source for that pattern.
+The entity slot accepts both `[:uid "a"]` and `(:uid "a")`. Planning
+resolves that slot against the current source before consulting the plan cache.
+Reachable rule bodies use the same resolution, so their plan keys include
+the resolved constants. An input also used as ordinary data retains its
+original value for that use.
+
+A branch such as `[[:uid "a"]]` tests whether the entity named by that
+lookup ref exists. Two lookup refs in the entity and attribute positions
+also form one pattern. To group ambiguous clauses explicitly, write
+`(and [:joe :db/ident])`.
+
+An entity scan can establish a numeric binding. A later ordinary keyword
+comparison still compares that numeric value as data. Conversely, a keyword
+already supplied by a stored value or function can name an entity in a
+subsequent pattern. The tested Datomic cases distinguish these orders. The
+literal binding path applies to explicit inputs and leaves the order of
+row-dependent computations to the normal clause resolver.
+
+For a flat conjunction of supported scalar function bindings and fixed-attribute
+patterns on the default database, the planner can preserve binding order by
+assigning runnable clauses to stages before grouping scans. A function whose
+arguments are unbound waits until the next pass. Independent scans can share
+a stage and the planner can fuse them, select the cheapest index driver, and
+reorder remaining operations within the stage. A late filter on an established
+entity can run before a function. A late scan that may multiply the input rows
+stays after it. A competing function output
+and entity scan occupy different stages, so the next stage receives the
+established binding. The same stages handle a stored keyword that a later entity
+or ref pattern consumes. Reading the keyword first preserves it for projection.
+Reading the entity first establishes its numeric id, which can miss when
+compared to a stored keyword.
+
+A rule or disjunction can use the cost planner for ordinary entity joins.
+When a function produces an ident inside a branch, order can matter both inside
+that branch and after its result joins the parent. Nested plans currently receive
+the bound variable names without the binding stages or slot information that
+established them. These comparisons use the relational evaluator. A named-source
+comparison also needs the database of the consuming pattern, since one ident can
+name different entity ids in two databases.
+
+The planner can execute ordinary entity joins on either index. The direct
+fused executor uses persistent-set point lookups and forward cursors.
+Hitchhiker-tree executes those joins through the planner's relation path.
+Both backends support exact two-component prefix lookups in EAVT, AEVT, and AVET.
+
+### Planning and execution
+
 The query planner is a multi-phase compiler that transforms Datalog queries into fused B-tree scan plans:
 
 ```
@@ -231,6 +381,15 @@ These feed a single `{var → cardinality}` map that the orderer threads through
 - **Pattern** — attribute stats (above).
 - **Function bind** — a function's `:datahike/output-cardinality` (see *Function cost model* below), so a downstream join on the bind's output is bounded by it.
 - **`:in` input** — the binding's *shape*: a scalar/tuple seeds card 1, a collection/relation `[?x ...]` / `[[?a ?b]]` seeds a real multi-row default rather than 1.
+
+A cached plan records the index counts used to estimate pattern sizes. On a new
+source snapshot, the planner checks those counts before reusing the plan. It
+replans when the larger count is at least 16 and at least four times the
+smaller count, in either direction. Each comparison uses the counts from
+compilation, so a series of small writes can eventually trigger a replan.
+Repeated queries on the same marked snapshot skip the checks. Validation does
+not repeat value sampling, so a change in the distribution of unindexed values
+within a constant-size attribute can still go undetected.
 
 ### Function cost model (plan.cljc)
 
@@ -312,6 +471,32 @@ The logical IR enables optimization passes that reason over the full query struc
 2. **3+ group probe-chain planning** — The current probe-map propagation supports 2-group plans. For 3+ groups, an IR-level planner could thread values through intermediate probe-maps, choosing producer/consumer roles by cost.
 
 ## How Execution Works
+
+### Executor selection and fallback
+
+**An executor may decline a plan before it starts executing it. Once execution
+starts, the executor owns the result or the error.** Selection can inspect the
+plan, input bindings, index capabilities and resource limits. For example, a
+fused join that requires a PSS forward cursor can decline a Hitchhiker-tree
+index before opening a scan. The planner can then run the join over relations.
+
+Lowering propagates the first unsupported operator through disjunctions,
+negations, rule bodies and ordered stages. Before executing a component,
+engine selection checks its whole plan. A declined component runs on the
+relational engine with the original input bindings. An empty branch is a
+completed result and participates in the disjunction normally.
+
+Reading rows or invoking a user predicate commits the executor to that path.
+A scan that finds zero rows has completed successfully. An index failure, an
+exception propagated by a predicate, a cancellation or a resource-limit error
+must reach the caller. Retrying the query on another executor can invoke the
+same predicate twice and even turn its first exception into a successful answer.
+
+The fused relation executor checks the index before scanning and propagates
+execution errors. The columnar aggregate path still catches execution errors
+and can retry. The secondary-index aggregate path
+can also read filter rows before deciding whether it supports a predicate.
+These are known gaps in enforcement of this contract.
 
 ### Fused Scan+Merge (execute.cljc)
 
@@ -494,7 +679,39 @@ Column indices are 0-based: `0` names the first `:find` element, including an ag
 
 ## Query Result Cache
 
-Query results are cached automatically across transactions. When a transaction modifies attributes `:name` and `:age`, only cached queries that reference those attributes are invalidated — queries on unrelated attributes survive.
+Datahike can reuse a result when the database snapshot and the keyed input
+values determine the answer. Data patterns, pull, and deterministic built-ins
+such as `=`, `get-else`, and the `count` aggregate qualify. Results with known
+attribute dependencies can also survive a transaction that touches only other
+attributes.
+
+Caller-supplied functions, resolver calls, `identical?`, random operations,
+and queries taking rule definitions execute afresh. For example, a function
+passed through `:in` can tell two separately allocated equal vectors apart.
+Replaying the first answer for the second vector would skip that observation.
+These queries can still reuse physical plans.
+
+### Design constraints
+
+Each cache has a different condition for reuse.
+
+| Cached artifact | Condition for reuse |
+| --- | --- |
+| Normalized query or parsed expression | A reused artifact must deliver the current call's literal operands to the evaluator. An artifact that stores concrete operands can be shared for the same immutable form object. Structural reuse across freshly constructed forms requires rebinding every observable operand. |
+| Physical plan | The logical operators, binding structure, schema and planning assumptions must still apply. Runtime slots receive the current literals and inputs. Operators that specialize on a value must account for that value in plan selection. |
+| Completed answer on one snapshot | For every pair of invocations sharing a key, evaluating the query must produce the same answer. A deterministic function that observes object identity can violate this condition even on immutable inputs. |
+| Completed answer carried across a transaction | The same-snapshot condition holds and the transaction leaves every dependency of the answer unchanged. An unknown set of database dependencies requires invalidation on any relevant write. |
+
+Normalization keeps a bounded memo for repeated use of a query object. Parsed
+aggregates and physical plans can retain a literal argument directly. A hit
+checks the identity of such an operand. Variable names and runtime operand
+slots can still match structurally. Direct calls through a function variable
+and calls in ordinary function rules also bind literal slots per execution.
+Data-pattern constants match datoms by
+value. When an independent component uses a cached clause partition, it reads
+the clauses at those positions from the current query.
+
+The differential check for result reuse compares a warm answer with fresh evaluation of the **current** invocation. Turning off only the result cache still exercises the normalization and plan caches. To test operand binding, use two independently allocated equal inputs, repeat with the same values embedded in independently constructed query forms, and run both invocation orders on each engine.
 
 ### Configuration
 

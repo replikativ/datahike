@@ -287,6 +287,28 @@
 ;; collection — Clojure 1.13's `merge` goes through `into1`, so
 ;; `(merge db {...})` raised a ClassCastException (#1157). The transaction
 ;; path calls db-transient / db-persistent! by name instead.
+(defn new-snapshot
+  "Mark `db` as a finished database value of its own: one a transaction
+   produced (`with`, the writer, an import batch) or one read from storage.
+   Caches keyed on a snapshot (`datahike.query/db-cache-key`) need it because
+   nothing on the value identifies it: the additive `:hash` omits the tx and
+   collides (\"Aa\" and \"BB\" hash alike), and the commit id is derived from
+   that hash and is carried unchanged by a `with` result. Runtime only: record
+   metadata is never stored, is not part of equality, and is kept by `assoc`."
+  [db]
+  (vary-meta db assoc ::snapshot (random-uuid)))
+
+(defn without-snapshot
+  "`db` with no mark: a value a transaction is still changing."
+  [db]
+  (vary-meta db dissoc ::snapshot))
+
+(defn snapshot-id
+  "The mark `new-snapshot` gave `db`, or nil for a value that has none (a
+   transaction's value in progress, an empty db not yet transacted to)."
+  [db]
+  (::snapshot (meta db)))
+
 (defn db-transient [db]
   (-> db
       (update :eavt di/-transient)
@@ -1077,7 +1099,7 @@
 (defn get-max-tx [eavt]
   (transduce (map (fn [^Datom d] (datom-tx d))) max tx0 (di/-all eavt)))
 
-(def ref-datoms                                             ;; maps enums as well
+(defn- system-schema-datoms [system-schema]
   (let [idents (reduce (fn [m {:keys [db/ident db/id]}]
                          (assoc m ident id))
                        {}
@@ -1095,6 +1117,25 @@
              (dissoc i :db/id))))
          vec)))
 
+(def ref-datoms (system-schema-datoms system-schema))
+
+(def ^:private ref-datoms-hash
+  (reduce #(+ %1 (hash %2)) 0 ref-datoms))
+
+(defn restore-system-datom-hash
+  "Legacy attribute-ref databases started their running sum at zero. Recover
+   the missing term from the immutable system schema installed by the creating
+   release. Its attribute ids and definitions can differ from today's. The
+   bootstrap transaction itself has no ident and is absent from that schema."
+  [schema system-entities]
+  (let [bootstrap (some #(when (= tx0 (:db/id %)) %) system-schema)
+        entries (into [bootstrap]
+                      (keep (fn [[ident spec]]
+                              (when (and (map? spec) (contains? system-entities (:db/id spec)))
+                                (assoc spec :db/ident ident))))
+                      schema)]
+    (transduce (map hash) + 0 (system-schema-datoms entries))))
+
 (defn get-ident-ref-map
   "Maps IDs of system entities to their names (keyword) and attribute names to the attribute's specification"
   [schema]
@@ -1104,6 +1145,10 @@
        (assoc m a id)))
    {}
    schema))
+
+(defn- initial-meta [index attribute-refs?]
+  (cond-> (dii/mark-counts-complete (meta-data) index)
+    attribute-refs? (assoc :datahike/hash-includes-system-datoms? true)))
 
 (defn ^DB empty-db
   "Prefer create-database in api, schema only in index for attribute reference database."
@@ -1156,11 +1201,11 @@
         :avet avet
         :max-eid max-eid
         :max-tx max-tx
-        :hash 0
+        :hash (if attribute-refs? ref-datoms-hash 0)
         :system-entities system-entities
         :ref-ident-map ref-ident-map
         :ident-ref-map ident-ref-map
-        :meta (dii/mark-counts-complete (meta-data) index)
+        :meta (initial-meta index attribute-refs?)
         :op-count (if attribute-refs? (count ref-datoms) 0)}
        (when keep-history?                                  ;; no difference for attribute references since no update possible
          {:temporal-eavt eavt
@@ -1207,9 +1252,9 @@
                       :max-eid max-eid
                       :max-tx max-tx
                       :op-count op-count
-                      :hash (reduce #(+ %1 (hash %2)) 0 datoms)
+                      :hash (reduce #(+ %1 (hash %2)) (if attribute-refs? ref-datoms-hash 0) datoms)
                       :system-entities system-entities
-                      :meta (dii/mark-counts-complete (meta-data) index)
+                      :meta (initial-meta index attribute-refs?)
                       :ref-ident-map ref-ident-map
                       :ident-ref-map ident-ref-map}
                      (when keep-history?

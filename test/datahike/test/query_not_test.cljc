@@ -233,6 +233,67 @@
                     :where [?e :name ?n] (not [?e2 :age ?age])]
                   db 99))))))
 
+(deftest test-not-predicate-over-outer-var
+  ;; #938: a plain `not` whose body compares a local var with one bound
+  ;; outside it. The planner planned the body as if every var the query
+  ;; mentions were bound, the local ?v included, so the predicate ran before
+  ;; the scan that binds ?v, the body came out empty, and the negation
+  ;; excluded nothing.
+  (let [db (d/db-with (db/empty-db)
+                      [{:db/id 1 :x/val 10 :x/lim 10}
+                       {:db/id 2 :x/val 50 :x/lim 10}
+                       {:db/id 3 :x/lim 10}])
+        answer (fn [planner? query args]
+                 (binding [dq/*disable-planner* (not planner?)
+                           dq/*query-result-cache?* false]
+                   (set (apply d/q query db args))))]
+    (are [query args res]
+         (= {:planner res :base res}
+            {:planner (answer true query args) :base (answer false query args)})
+      '[:find ?e :where [?e :x/lim ?l] (not [?e :x/val ?v] [(= ?v ?l)])]
+      [] #{[2] [3]}
+
+      '[:find ?e :where [?e :x/lim ?l] (not [?e :x/val ?v] [(> ?v ?l)])]
+      [] #{[1] [3]}
+
+      '[:find ?e :in $ ?l :where [?e :x/lim _] (not [?e :x/val ?v] [(= ?v ?l)])]
+      [50] #{[1] [3]}
+
+      '[:find ?e ?l :in $ [?l ...] :where [?e :x/lim _] (not [?e :x/val ?v] [(= ?v ?l)])]
+      [[10 50]] #{[2 10] [3 10] [1 50] [3 50]}
+
+      '[:find ?e :where [?e :x/lim ?l0] [(* 5 ?l0) ?l] (not [?e :x/val ?v] [(= ?v ?l)])]
+      [] #{[1] [3]}
+
+      '[:find ?e :where [?e :x/lim ?l] (not [?e :x/val ?v] [(- ?v ?l) ?d] [(zero? ?d)])]
+      [] #{[2] [3]}
+
+      '[:find ?e :where [?e :x/lim ?l] (not [?e :x/val ?v] (not [(= ?v ?l)]))]
+      [] #{[1] [3]}
+
+      '[:find ?e :where [?e :x/lim ?l] (not [?e :x/val ?v] [(= ?v ?l)]) (not [?e :x/val ?v] [(> ?v 40)])]
+      [] #{[3]}
+
+      '[:find ?e :where [?e :x/lim ?l] (or-join [?e ?l] (and [?e :x/lim ?l] (not [?e :x/val ?v] [(= ?v ?l)])))]
+      [] #{[2] [3]}
+
+      '[:find ?e :in $ % :where [?e :x/lim ?l] (ok ?e ?l)]
+      ['[[(ok ?e ?l) (not [?e :x/val ?v] [(= ?v ?l)])]]] #{[2] [3]}
+
+      '[:find ?e :in $ :where [?e :x/lim ?l] ($ not [?e :x/val ?v] [(= ?v ?l)])]
+      [] #{[2] [3]}
+
+      ;; a source-prefixed or/or-join planned its branches with every query
+      ;; var bound, so a `not` inside one inherited ?v as bound
+      '[:find ?e :where [?e :x/lim ?l] ($ or-join [?e ?l] (and [?e :x/lim _] (not [?e :x/val ?v] [(= ?v ?l)])))]
+      [] #{[2] [3]}
+
+      '[:find ?e :where [?e :x/lim ?l] ($ or (and [?e :x/lim ?l] (not [?e :x/val ?v] [(= ?v ?l)])))]
+      [] #{[2] [3]}
+
+      '[:find ?e :where [?e :x/lim _] ($ or-join [?e] (and [?e :x/lim ?l] (not [?e :x/val ?v] [(= ?v ?l)])))]
+      [] #{[2] [3]})))
+
 (deftest test-not-join-join-var-not-bound-by-body
   ;; The fused anti-join runs the negation's sub-plan with NO outer bindings,
   ;; so the sub-plan has to bind every join var itself. Here it only READS
@@ -529,3 +590,19 @@
                                [(= ?m false)]
                                [?e :name]
                                [?o :city "Kyiv"])]))))))
+
+#?(:clj
+   (deftest numeric-not-join-uses-clojure-equality
+     (let [db (d/db-with (db/empty-db)
+                         (mapv #(hash-map :number % :label (str %)) (range 150)))
+           scalar '[:find ?n :in $ $rows :where [$rows ?n ?label]
+                    (not-join [?n] [_ :number ?n])]
+           composite '[:find ?n :in $ $rows :where [$rows ?n ?label]
+                       (not-join [?n ?label] [?e :number ?n] [?e :label ?label])]]
+       (binding [dq/*query-result-cache?* false]
+         (doseq [box [int long bigint]
+                 query [scalar composite]]
+           (let [rows [[(box 23) "23"] [(box 151) "151"]]
+                 expected #{[151]}]
+             (is (= expected (binding [dq/*disable-planner* true] (d/q query db rows))))
+             (is (= expected (binding [dq/*disable-planner* false] (d/q query db rows))))))))))

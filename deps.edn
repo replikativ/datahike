@@ -4,8 +4,8 @@
         ;; unchanged across the incognito bump; that was checked directly, since
         ;; a version bump under a hashing library is the kind that can move
         ;; stored data silently.
-        org.replikativ/hasch                        {:mvn/version "0.4.104"
-                                                     :exclusions [org.clojure/clojurescript]}
+        ;; 0.4.105 no longer declares the ClojureScript compiler (hasch#35).
+        org.replikativ/hasch                        {:mvn/version "0.4.105"}
         ;; 0.9.386 clears the reflective calls out of gc, mmap, the simulation
         ;; backings and the zstd compressor (konserve#184); 0.9.387 carries
         ;; incognito 0.3.71 (konserve#185), which is how the transit write
@@ -31,11 +31,36 @@
         ;; Windows native barrier (JDK 22+ on Windows; Unix JDK 21 unchanged).
         ;; 0.9.394 brings Geheimnis 0.2.40: runtime-only CSPRNG initialization
         ;; fixes the native-image heap failure without a direct dependency pin.
-        org.replikativ/konserve                     {:mvn/version "0.9.394"}
+        ;; 0.9.411: zstd on zstd-java, readable and written from ClojureScript
+        ;; (konserve#209), and stores that say which compressors they write
+        ;; (konserve#210), which new databases use to default to zstd. 0.9.414
+        ;; adds zstd on Jolt through libzstd (konserve#211, #212) and boring
+        ;; 0.1.42. 0.9.415 moves lz4 to at.yawk.lz4 1.15.0 (lz4-java 1.8.0 had
+        ;; CVEs) and incognito 0.3.73 (transit-clj 1.2.372, jackson 2.22.4).
+        ;; 0.9.416 (konserve#215) keeps the ClojureScript compiler off the JVM
+        ;; classpath: its ClojureScript-only libraries (fress, cljs-node-io,
+        ;; cljs-cache) stay runtime dependencies with the compiler excluded in
+        ;; its pom. msgpack is excluded here: transit-java brings it for
+        ;; transit's msgpack format, which nothing here reads or writes.
+        org.replikativ/konserve                     {:mvn/version "0.9.416"
+                                                     :exclusions [org.msgpack/msgpack-core]}
 
-        org.replikativ/superv.async                 {:mvn/version "0.3.51"
+        ;; 0.3.57 no longer declares the ClojureScript compiler (superv.async#34).
+        org.replikativ/superv.async                 {:mvn/version "0.3.57"}
+        ;; ClojureScript-only libraries datahike's cljs code reads (cljs.cache,
+        ;; transit). They are runtime dependencies so a cljs consumer gets them
+        ;; without listing them; on the JVM they are a few KB nothing loads.
+        ;; Only the ClojureScript compiler is kept out: cljs-cache declares it
+        ;; at run time (excluded here, and the exclusion travels in our pom),
+        ;; transit-cljs declares it `provided`.
+        com.github.pkpkpk/cljs-cache                {:mvn/version "1.0.21"
                                                      :exclusions [org.clojure/clojurescript]}
+        com.cognitect/transit-cljs                  {:mvn/version "0.8.280"}
         org.replikativ/datalog-parser               {:mvn/version "0.2.43"}
+        ;; datahike.cli (and the HTTP server's config) parse arguments with it.
+        ;; It used to arrive through incognito, whose 0.3.73 no longer ships it
+        ;; as a runtime dependency.
+        org.clojure/tools.cli                       {:mvn/version "1.4.256"}
         ;; canonical fressian node+root handlers + MST boundary (0.4.126); diff-buf write-buffering
         ;; (opt-in, Settings diffBufSize); 0.4.132 serializes the CACHED root count (may be -1) so
         ;; writing a storage-detached root never forces a recompute (cures the cljs side too);
@@ -54,7 +79,7 @@
         ;; `blob->branch` (persistent-sorted-set#27) — the deserialization path,
         ;; so the reflective lookup was paid per node on every cache miss. These
         ;; were the last two reflection warnings left in datahike's native build.
-        org.replikativ/persistent-sorted-set        {:mvn/version "0.5.149"}
+        org.replikativ/persistent-sorted-set        {:mvn/version "0.5.151"}
         ;; MAIN deps, not a test alias. `datahike.cbor` is src/, so boring is a
         ;; real runtime dependency: the dump codec and the kabel wire format
         ;; both go through it. It used to be declared only under :test, which
@@ -77,20 +102,20 @@
         ;; know that name: the remote CBOR codec refuses it (`:on-unknown-record
         ;; :error`), kabel and dump imports decode it SILENTLY as a tagged
         ;; literal. Both ends of a CBOR wire must be on 0.1.31+.
-        org.replikativ/boring                      {:mvn/version "0.1.31"}
+        ;; 0.1.42 (with konserve's) brings boring to Jolt; the JVM codec writes
+        ;; the same bytes.
+        org.replikativ/boring                      {:mvn/version "0.1.42"}
         ;; partial-cps moved to org.replikativ (namespaces unchanged:
         ;; is.simm.partial-cps.*).
-        org.replikativ/partial-cps                  {:mvn/version "0.1.68"}
+        org.replikativ/partial-cps                  {:mvn/version "0.1.74"}
         nrepl/bencode                               {:mvn/version "1.2.0"}
         org.replikativ/logging                      {:mvn/version "0.1.3"}
         org.replikativ/metrics                      {:mvn/version "0.1.4"}
-        junit/junit                                 {:mvn/version "4.13.2"}
         medley/medley                               {:mvn/version "1.4.0"}
         metosin/spec-tools                          {:mvn/version "0.10.8"}
         metosin/malli                               {:mvn/version "0.20.3"}
         org.babashka/http-client                    {:mvn/version "0.4.24"}
-        metosin/jsonista                            {:mvn/version "1.0.0"}
-        com.github.pkpkpk/cljs-cache                {:mvn/version "1.0.21"}
+        metosin/jsonista                            {:mvn/version "1.0.2"}
         org.roaringbitmap/RoaringBitmap             {:mvn/version "1.6.20"}}
 
  ;; These optional namespaces are also shipped in the release jar. Make them
@@ -107,6 +132,8 @@
 
            :1.10 {:override-deps {org.clojure/clojure {:mvn/version "1.10.0"}}}
 
+           ;; The ClojureScript toolchain; every cljs entry point (shadow-cljs,
+           ;; `bb test cljs-node`) resolves this alias.
            :cljs {:extra-deps {org.clojure/clojurescript {:mvn/version "1.12.145"}
                                thheller/shadow-cljs      {:mvn/version "3.4.12"}
                                ;; Optional `datahike/s3` browser entry. The
@@ -114,7 +141,7 @@
                                ;; namespace, so Closure keeps S3 signing code out.
                                ;; 0.1.39+: all 45 reflective S3 calls hinted
                                ;; (konserve-s3#19).
-                               org.replikativ/konserve-s3 {:mvn/version "0.1.42"}}
+                               org.replikativ/konserve-s3 {:mvn/version "0.1.49"}}
 
                   :extra-paths ["test"]}
 
@@ -135,10 +162,15 @@
                               hashp/hashp                 {:mvn/version "0.2.2"}
                               orchestra/orchestra         {:mvn/version "2021.01.01-1"}}}
 
-           :test {:extra-paths ["test" "bechmark/src" "benchmark/test" "http-server" "src-hitchhiker-tree" "src-kabel" "src-secondary"]
+           ;; target/test-classes holds the Java API tests (test-java/), which
+           ;; `bb jcompile-test` compiles; datahike.test.java-bindings-test runs
+           ;; them through JUnit.
+           :test {:extra-paths ["test" "bechmark/src" "benchmark/test" "http-server" "src-hitchhiker-tree" "src-kabel" "src-secondary"
+                                "target/test-classes"]
                   :jvm-opts ["-ea" "--add-modules" "jdk.incubator.vector"
                              "--enable-native-access=ALL-UNNAMED"]
                   :extra-deps {lambdaisland/kaocha         {:mvn/version "1.91.1392"}
+                               junit/junit                 {:mvn/version "4.13.2"}
                                ;; The http-server tests load datahike.http.nrepl.
                                ;; nrepl used to arrive transitively through
                                ;; distributed-scope's shadow-cljs dependency.
@@ -170,12 +202,12 @@
                                                      ;; upstream dev.eacl/eacl-datahike ships a jar that
                                                      ;; is not AOT-compiled for a newer JDK.
                                                      :exclusions [org.replikativ/datahike]}
-                               ring/ring-core                {:mvn/version "1.15.5"}
-                               ring/ring-jetty-adapter       {:mvn/version "1.15.5"}
+                               ring/ring-core                {:mvn/version "1.15.6"}
+                               ring/ring-jetty-adapter       {:mvn/version "1.15.6"}
                                metosin/reitit                {:mvn/version "0.10.1"}
                                ring-cors/ring-cors           {:mvn/version "0.1.13"}
                                org.clojure/tools.cli         {:mvn/version "1.4.256"}
-                               ch.qos.logback/logback-classic {:mvn/version "1.5.32"}
+                               ch.qos.logback/logback-classic {:mvn/version "1.5.38"}
 
                                ;; secondary index integrations (for testing)
                                org.replikativ/proximum       {:mvn/version "0.1.46"
@@ -190,27 +222,22 @@
                                ;; longer duplicated here: it is a main dep now,
                                ;; because declaring it twice is precisely how the
                                ;; tested and shipped versions came apart.
-                               org.replikativ/kabel          {:mvn/version "0.3.141"}
-                               org.replikativ/konserve-sync  {:mvn/version "0.1.40"}
-                               org.replikativ/geheimnis      {:mvn/version "0.2.40"
-                                                              :exclusions [org.clojure/clojurescript]}
+                               org.replikativ/kabel          {:mvn/version "0.3.146"}
+                               org.replikativ/konserve-sync  {:mvn/version "0.1.43"}
+                               org.replikativ/geheimnis      {:mvn/version "0.2.41"}
 
                                ;; Standalone-server backends. Keep these versions in sync with
                                ;; :http-server below: tests load the same registration namespace
                                ;; that the shipped server does.
-                               org.replikativ/konserve-s3    {:mvn/version "0.1.42"
-                                                              :exclusions [com.amazonaws/aws-xray-recorder-sdk-aws-sdk-v2]}
-                               org.replikativ/konserve-jdbc  {:mvn/version "0.2.101"}
-                               org.replikativ/konserve-dynamodb
-                               {:mvn/version "0.1.33"
-                                :exclusions [com.amazonaws/aws-xray-recorder-sdk-aws-sdk-v2]}
-                               org.replikativ/konserve-redis {:mvn/version "0.1.29"}
-                               org.replikativ/konserve-gcs
-                               {:mvn/version "0.1.20"}
+                               org.replikativ/konserve-s3    {:mvn/version "0.1.49"}
+                               org.replikativ/konserve-jdbc  {:mvn/version "0.2.104"}
+                               org.replikativ/konserve-dynamodb {:mvn/version "0.1.37"}
+                               org.replikativ/konserve-redis {:mvn/version "0.1.31"}
+                               org.replikativ/konserve-gcs   {:mvn/version "0.1.24"}
                                org.replikativ/konserve-azure-blob
-                               {:mvn/version "0.1.5"}
+                               {:mvn/version "0.1.6"}
                                org.postgresql/postgresql     {:mvn/version "42.7.13"}
-                               org.replikativ/pg-datahike    {:mvn/version "0.1.428"
+                               org.replikativ/pg-datahike    {:mvn/version "0.1.464"
                                                               :exclusions [org.replikativ/datahike]}}}
 
            ;; Datomic Pro peer API, for `datahike.migrate.datomic` and its
@@ -234,18 +261,8 @@
            :http-server {:extra-paths ["http-server"
                                        ;; the Kabel listener's handlers live in src-kabel
                                        "src-kabel"]
-                         ;; These libraries are cross-platform, but the standalone
-                         ;; server is JVM-only. Their ClojureScript compiler edges
-                         ;; are needed to build CLJS consumers, not to run the JVM
-                         ;; namespaces packaged below. Keep the exclusions scoped
-                         ;; to this artifact so Datahike's browser builds retain
-                         ;; their normal dependency graph.
-                         :override-deps {org.replikativ/konserve
-                                         {:mvn/version "0.9.394"
-                                          :exclusions [org.clojure/clojurescript]}
-                                         com.github.pkpkpk/cljs-cache
-                                         {:mvn/version "1.0.21"
-                                          :exclusions [org.clojure/clojurescript]}}
+                         ;; konserve's ClojureScript-only edges are excluded in
+                         ;; :deps itself, so the server needs no overrides here.
                          :extra-deps {io.github.whilo/eacl {:git/url "https://github.com/whilo/eacl.git"
                                                             :git/sha "c11c3f855a5f795a2b66a0293a64dde7fe82d898"
                                                             :deps/root "modules/eacl-datahike"
@@ -261,41 +278,40 @@
                                       org.clojure/core.cache   {:mvn/version "1.1.234"}
                                       instaparse/instaparse    {:mvn/version "1.5.0"}
                                       org.clojure/tools.logging {:mvn/version "1.3.0"}
-                                      ring/ring-core          {:mvn/version "1.15.5"}
-                                      ring/ring-jetty-adapter {:mvn/version "1.15.5"}
+                                      ring/ring-core          {:mvn/version "1.15.6"}
+                                      ring/ring-jetty-adapter {:mvn/version "1.15.6"}
                                       metosin/reitit          {:mvn/version "0.10.1"}
                                       ring-cors/ring-cors     {:mvn/version "0.1.13"}
                                       nrepl/bencode           {:mvn/version "1.2.0"}
                                       nrepl/nrepl             {:mvn/version "1.7.0"}
                                       org.clojure/tools.cli   {:mvn/version "1.4.256"}
-                                      ch.qos.logback/logback-classic {:mvn/version "1.5.32"}
-                                      org.replikativ/kabel          {:mvn/version "0.3.141"}
-                                      org.replikativ/konserve-sync  {:mvn/version "0.1.40"}
-                                      org.replikativ/geheimnis      {:mvn/version "0.2.40"
-                                                                     :exclusions [org.clojure/clojurescript]}
+                                      ch.qos.logback/logback-classic {:mvn/version "1.5.38"}
+                                      ;; 0.3.146 keeps the ClojureScript compiler off the
+                                      ;; JVM classpath (kabel#48).
+                                      org.replikativ/kabel          {:mvn/version "0.3.146"}
+                                      org.replikativ/konserve-sync  {:mvn/version "0.1.43"}
+                                      org.replikativ/geheimnis      {:mvn/version "0.2.41"}
 
                                       ;; Batteries included for the standalone server. File,
                                       ;; memory and tiered ship with Konserve itself. Cloud SDK
                                       ;; backends remain portable JVM bytecode; RocksDB/LMDB stay
                                       ;; separate because they add native and platform constraints.
                                       org.replikativ/konserve-s3
-                                      {:mvn/version "0.1.42"
-                                       :exclusions [com.amazonaws/aws-xray-recorder-sdk-aws-sdk-v2]}
+                                      {:mvn/version "0.1.49"}
                                       org.replikativ/konserve-jdbc
-                                      {:mvn/version "0.2.101"}
+                                      {:mvn/version "0.2.104"}
                                       org.replikativ/konserve-dynamodb
-                                      {:mvn/version "0.1.33"
-                                       :exclusions [com.amazonaws/aws-xray-recorder-sdk-aws-sdk-v2]}
+                                      {:mvn/version "0.1.37"}
                                       org.replikativ/konserve-redis
-                                      {:mvn/version "0.1.29"}
+                                      {:mvn/version "0.1.31"}
                                       org.replikativ/konserve-gcs
-                                      {:mvn/version "0.1.20"}
+                                      {:mvn/version "0.1.24"}
                                       org.replikativ/konserve-azure-blob
-                                      {:mvn/version "0.1.5"}
+                                      {:mvn/version "0.1.6"}
                                       org.postgresql/postgresql
-                                      {:mvn/version "42.7.13"}
+                                      {:mvn/version "42.7.15"}
                                       org.replikativ/pg-datahike
-                                      {:mvn/version "0.1.428"
+                                      {:mvn/version "0.1.464"
                                        :exclusions [org.replikativ/datahike]}}
                          :main-opts ["-m" "datahike.http.main"]}
 
@@ -307,12 +323,11 @@
            ;; fails to compile datahike.cli at all — which is what broke every
            ;; native leg after #1015, on a path #1015 never exercised.
            ;;
-           ;; X-Ray excluded, as in :native-cli — see the note there.
+           ;; (X-Ray: gone from konserve-s3 0.1.49 — see the note in :native-cli.)
            :libdatahike {:main-opts ["-e" "(set! *warn-on-reflection* true)"]
                          :extra-paths ["libdatahike/src"]
                          :extra-deps {org.replikativ/konserve-s3
-                                      {:mvn/version "0.1.42"
-                                       :exclusions [com.amazonaws/aws-xray-recorder-sdk-aws-sdk-v2]}}}
+                                      {:mvn/version "0.1.49"}}}
 
            ;; The dependencies the `dthk` binary ships — nothing else. The BUILD
            ;; is `bb ni-cli` (bb.edn), which AOT-compiles `config.edn`'s
@@ -334,7 +349,9 @@
                          ;; stops importing X-Ray's TracingInterceptor at namespace
                          ;; level, which is what makes the exclusion below possible.
                          ;;
-                         ;; X-Ray is EXCLUDED rather than deferred. It is opt-in
+                         ;; X-Ray: konserve-s3 0.1.49 no longer depends on it at
+                         ;; all (konserve-s3#29). Before that it was EXCLUDED here
+                         ;; rather than deferred. It is opt-in
                          ;; (`:x-ray?`), which dthk never sets, and its 2.x recorder
                          ;; reads a Jackson field this classpath no longer has —
                          ;; jsonista pulls Jackson to 2.21.x here, konserve-s3 alone
@@ -345,13 +362,12 @@
                          ;; loses differs by builder — the same source built on
                          ;; Oracle GraalVM 25.0.1 and failed on GraalVM Community in
                          ;; CI. Excluding the jar removes the question.
-                         org.replikativ/konserve-s3 {:mvn/version "0.1.42"
-                                                     :exclusions [com.amazonaws/aws-xray-recorder-sdk-aws-sdk-v2]}
-                         com.cognitect/transit-clj {:mvn/version "1.1.363"}
+                         org.replikativ/konserve-s3 {:mvn/version "0.1.49"}
+                         com.cognitect/transit-clj {:mvn/version "1.2.372"}
                          babashka/pods             {:git/url "https://github.com/babashka/pods"
                                                     :git/sha "ed5e1f3390b9dfca564f66b6e79c739c3cd82d78"}}}
 
-           :pod {:extra-deps {com.cognitect/transit-clj {:mvn/version "1.1.363"}
+           :pod {:extra-deps {com.cognitect/transit-clj {:mvn/version "1.2.372"}
                               babashka/pods             {:git/url "https://github.com/babashka/pods"
                                                          :git/sha "ed5e1f3390b9dfca564f66b6e79c739c3cd82d78"}}}
 

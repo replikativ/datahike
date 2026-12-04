@@ -75,6 +75,50 @@
   [schema a]
   (= :db.type/ref (:db/valueType (get schema a))))
 
+(defn tuple-ref-slots
+  "For a tuple attribute with ref elements, a vector with one boolean per
+   element, true where that element is an entity id; nil for any other
+   attribute.
+
+   A ref inside a tuple is an id exactly like a ref attribute's value, so it has
+   to move with the entity it names. Two schemas put one there:
+
+     :db/tupleTypes [:db.type/ref …]   heterogeneous, declared per element
+     :db/tupleAttrs [:some-ref …]      composite, derived from its components —
+                                       the stored value holds the component's
+                                       eid, not a lookup ref
+
+   A homogeneous `:db/tupleType :db.type/ref` is not covered: the transactor
+   files such an attribute under `:db.type/ref` and reads its value as a lookup
+   ref, so no database holds one to export.
+
+   `schema` is ident-keyed, as both a dump's manifest and a live db's
+   `-schema` are."
+  [schema a]
+  (let [m (get schema a)
+        slots (cond
+                (:db/tupleTypes m) (mapv #(= :db.type/ref %) (:db/tupleTypes m))
+                (:db/tupleAttrs m) (mapv #(ref-attr? schema %) (:db/tupleAttrs m)))]
+    (when (some true? slots) slots)))
+
+(defn tuple-refs
+  "The ids in tuple `v` at its ref `slots`.
+
+   Integers only. nil is an unset composite component, and the transactor's
+   `:db.type/id` spec lets anything else into a ref slot (a keyword, a string,
+   a fraction); none names an entity, so none is allocated or rewritten — the
+   tuple is carried as the source holds it, as before."
+  [slots v]
+  (when (vector? v)
+    (into [] (keep-indexed (fn [i x] (when (and (get slots i) (int? x)) x))) v)))
+
+(defn map-tuple-refs
+  "`v` with `f` applied to each id at a ref slot (integers only; see `tuple-refs`)."
+  [slots f v]
+  (if (vector? v)
+    (into [] (map-indexed (fn [i x] (if (and (get slots i) (int? x)) (f x) x))) v)
+    v))
+
 (defn build-mapping
   "Scan every record once and return the COMPLETE id mapping.
 
@@ -98,7 +142,8 @@
      t  transaction, always
      v  when the attribute is a ref — a ref value may point FORWARD to an entity
         whose own datoms appear later, so it must allocate on sight rather than
-        waiting to encounter it as an `e`"
+        waiting to encounter it as an `e`; and each ref element of a tuple,
+        for the same reason (`tuple-ref-slots`)"
   [{:keys [schema system-entities max-eid max-tx]} reduce-records]
   (let [sys (set system-entities)]
     (reduce-records
@@ -112,7 +157,13 @@
              ;; [tx :author "x"] mapped through :eids — splitting one entity in
              ;; two and orphaning the metadata onto an id nothing else references.
              ;; Comparing e to t is structural and needs no schema.
-             tx-entity? (= e t)
+             ;;
+             ;; Or an EARLIER transaction: a fact written later about a past
+             ;; transaction (Datomic allows `[:db/add old-tx :tx/note "x"]`)
+             ;; names it in `e`. Records arrive in `t` order, so it is already in
+             ;; `:tids`, and allocating it as an entity would put the fact on a
+             ;; new entity nothing else references.
+             tx-entity? (or (= e t) (contains? (:tids acc) e))
              alloc-e (fn [acc id]
                        (if (or (contains? (:eids acc) id) (contains? sys id))
                          acc
@@ -132,6 +183,14 @@
              acc (if (and (ref-attr? schema a) (number? v)
                           (not (contains? (:tids acc) v)))
                    (alloc-e acc v)
+                   acc)
+             ;; the same for each ref element of a tuple
+             acc (if-let [slots (tuple-ref-slots schema a)]
+                   (reduce (fn [acc x]
+                             (if (and (number? x) (not (contains? (:tids acc) x)))
+                               (alloc-e acc x)
+                               acc))
+                           acc (tuple-refs slots v))
                    acc)]
          acc))
      {:eids (into {} (map (fn [e] [e e])) sys)
@@ -149,12 +208,23 @@
    shape of the number."
   [{:keys [eids tids]} schema record]
   (let [[e a v t op] record
-        ;; structural, matching `build-mapping`: e names the transaction iff e = t
-        e' (if (= e t) (lookup-id tids e e) (lookup-id eids e e))
-        ;; a ref may point at a transaction, so :tids is consulted as a fallback
+        ;; structural, matching `build-mapping`: e names a transaction iff e = t,
+        ;; or e is an earlier transaction :tids knows
+        e' (if (or (= e t) (some? (lookup-id tids e nil)))
+             (lookup-id tids e e)
+             (lookup-id eids e e))
+        ;; a ref may point at a transaction. :tids answers first: an id is a
+        ;; transaction or an entity, never both, and an :eids that is a function
+        ;; answers for every number, transactions included
+        ref' (fn [x] (if (number? x)
+                       (let [t (lookup-id tids x nil)]
+                         (if (some? t) t (lookup-id eids x x)))
+                       x))
         v' (if (and (ref-attr? schema a) (number? v))
-             (lookup-id eids v (lookup-id tids v v))
-             v)
+             (ref' v)
+             (if-let [slots (tuple-ref-slots schema a)]
+               (map-tuple-refs slots ref' v)
+               v))
         t' (lookup-id tids t t)]
     [e' a v' t' op]))
 

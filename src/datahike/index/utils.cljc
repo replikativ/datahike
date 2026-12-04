@@ -23,15 +23,10 @@
                   first
                   (or 0))))
 
-(defn prefix-scan [cmp [e f g h]]
-  (let [datom-vec-compare (slice-datom-compare cmp)]
-    (fn [[i j k l]]
-      (< (cond (and e f g h)  (datom-vec-compare [i j k l] [e f g h])
-               (and e f g)    (datom-vec-compare [i j k] [e f g])
-               (and e f)      (datom-vec-compare [i j] [e f])
-               e              (cmp i e)
-               :else          0)
-         1))))
+(defn prefix-scan [cmp upper]
+  (let [compare-prefix (slice-datom-compare cmp)
+        prefix (take-while some? upper)]
+    (fn [key] (<= (compare-prefix key prefix) 0))))
 
 (defn equals-on-indices?
   "Returns true if 'k1' and 'k2' have the same value at positions indicated by 'indices'"

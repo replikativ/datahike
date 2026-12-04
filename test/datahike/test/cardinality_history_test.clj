@@ -13,8 +13,6 @@
    Not covered here.)"
   (:require [clojure.test :refer [deftest testing is]]
             [datahike.api :as d]
-            [datahike.constants :as c]
-            [datahike.db.interface :as dbi]
             [datahike.test.utils :as utils]))
 
 (defn- cfg [attribute-refs?]
@@ -32,18 +30,6 @@
   (let [h (d/history db)]
     (set (for [dm (d/datoms h :aevt :tag)] [(:v dm) (:added dm)]))))
 
-(defn- unmatched-retractions
-  "Retractions in history with no assertion of the same `[e a v]` at or before
-   them — impossible in a correct history."
-  [db]
-  (let [ds (d/datoms (d/history db) :eavt)
-        asserted (into #{} (comp (filter :added) (map (juxt :e :a :v))) ds)]
-    (into #{} (comp (remove :added)
-                    (filter #(> (:tx %) c/tx0))
-                    (remove #(asserted [(:e %) (:a %) (:v %)]))
-                    (map (juxt :e :a :v)))
-          ds)))
-
 (def ^:private schema
   [{:db/ident :name :db/valueType :db.type/string :db/cardinality :db.cardinality/one
     :db/unique :db.unique/identity}
@@ -58,22 +44,20 @@
       (let [conn (utils/setup-db (cfg attribute-refs?))]
         (try
           (d/transact conn (cond-> schema indexed? (assoc-in [1 :db/index] true)))
-          (d/transact conn [{:name "a" :tag [:x :y]}])
-          (d/transact conn [[:db/retract [:name "a"] :tag :y]])
-          (do
-            (if same-tx?
-              (d/transact conn [{:db/id :tag :db/cardinality :db.cardinality/one}
-                                {:name "a" :tag :z}])
-              (do (d/transact conn [{:db/id :tag :db/cardinality :db.cardinality/one}])
-                  (d/transact conn [{:name "a" :tag :z}])))
-            (is (= #{[:x true] [:x false] [:y true] [:y false] [:z true]}
-                   (tag-history @conn))
-                "the card-many-era assertion of :x survives its card-one overwrite")
-            (is (empty? (unmatched-retractions @conn)))
-            (is (= #{[:z]} (set (d/q '[:find ?t :where [_ :tag ?t]] @conn))))
-            (when indexed?
-              (is (= #{:x :y :z} (set (map :v (filter :added (d/datoms (d/history @conn) :avet :tag)))))
-                  "temporal AVET holds the assertion too")))
+          (let [created (:max-tx (:db-after (d/transact conn [{:name "a" :tag [:x :y]}])))
+                removed (:max-tx (:db-after (d/transact conn [[:db/retract [:name "a"] :tag :y]])))
+                change {:db/id :tag :db/cardinality :db.cardinality/one}
+                overwrite {:name "a" :tag :z}
+                _ (when-not same-tx? (d/transact conn [change]))
+                replaced (:max-tx (:db-after (d/transact conn (if same-tx? [change overwrite] [overwrite]))))
+                expected (frequencies [[:x created true] [:y created true] [:y removed false]
+                                       [:x replaced false] [:z replaced true]])
+                h (d/history @conn)]
+            (doseq [datoms (cond-> [(d/datoms h :aevt :tag)
+                                    (d/datoms h :eavt (:db/id (d/entity @conn [:name "a"])) :tag)]
+                             indexed? (conj (d/datoms h :avet :tag)))]
+              (is (= expected (frequencies (map (juxt :v :tx :added) datoms)))))
+            (is (= #{[:z]} (d/q '[:find ?t :where [_ :tag ?t]] @conn))))
           (finally (teardown conn)))))))
 
 (deftest one-to-many-and-back-is-unaffected
@@ -87,5 +71,4 @@
         (d/transact conn [{:db/id :tag :db/cardinality :db.cardinality/one}])
         (d/transact conn [{:name "a" :tag :w}])
         (is (= #{[:x true] [:x false] [:y true] [:y false] [:w true]} (tag-history @conn)))
-        (is (empty? (unmatched-retractions @conn)))
         (finally (teardown conn))))))

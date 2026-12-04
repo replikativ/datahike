@@ -50,6 +50,10 @@
                         :depends [prep]
                         :task (apply clojure "-M:bench" "-m" "benchmark.planner-regression" *command-line-args*)}
 
+         footprint {:doc "Storage footprint of a fixed workload per configuration. Pass --assert to gate against benchmark/footprint-baseline.edn, --write-baseline to accept the results."
+                    :depends [prep]
+                    :task (apply clojure "-M:bench" "-m" "benchmark.footprint" *command-line-args*)}
+
          join-bench {:doc "Ordered join kernels/query regression. Pass --query [--sum] [--scale] [--assert]."
                      :depends [prep]
                      :task (apply clojure "-M:bench" "-m" "benchmark.join-strategy" *command-line-args*)}
@@ -73,7 +77,7 @@
                      :task (reflection/check)}
 
          test {:doc "Run all tests or restrict to 'native-image', 'back-compat' or a kaocha test id (see tests.edn)"
-               :depends [jcompile]
+               :depends [jcompile-test]
                :task (apply test/-main config *command-line-args*)}
 
          kaocha {:doc "Run kaocha with arbitrary arguments"
@@ -96,7 +100,11 @@
                 :task (build/clean (-> config :build :clj))}
 
          prep {:doc "Prepare git dependencies (compile Java sources)"
-               :task (clojure "-X:deps" "prep" ":aliases" "[:test]")}
+               ;; -Sthreads covers CLI bootstrap. prep creates additional bases in its
+               ;; own JVM, where tools.deps sizes each resolver pool from availableProcessors.
+               ;; A single worker avoids Maven's concurrent DefaultModelValidator race.
+               :task (clojure "-Sthreads" "1" "-J-XX:ActiveProcessorCount=1"
+                              "-J-Dclojure.main.report=stderr" "-X:deps" "prep" ":aliases" "[:test]")}
 
          codegen-java {:doc "Generate Java API bindings from specification"
                        :depends [prep]
@@ -148,6 +156,10 @@
          jcompile {:doc "Compile java classes"
                    :depends [clean codegen-java]
                    :task (build/compile-java (-> config :build :clj))}
+
+         jcompile-test {:doc "Compile the Java API's JUnit tests into target/test-classes"
+                        :depends [jcompile]
+                        :task (build/compile-java-tests (-> config :build :test-java))}
 
          javadoc {:doc "Generate Javadoc for Java API (published to javadoc.io)"
                   :task (build/javadoc {})}

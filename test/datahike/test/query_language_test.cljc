@@ -13,6 +13,27 @@
               {:db/id 2 :id "b5" :flag true}
               {:db/id 3 :id "c4" :flag false}]))
 
+(deftest logical-clause-heads-are-reserved-rule-names
+  (let [db (query-db)
+        query '[:find ?e :in $ % :where [?e :id _] (not [?e :flag true])]]
+    (doseq [disable-planner? [true false]]
+      (binding [q/*disable-planner* disable-planner?]
+        (doseq [name '[not not-join or or-join and]
+                :let [rules [[(list name '?e) '[?e :flag true]]]]
+                input [rules (pr-str rules)]]
+          (let [error (try
+                        (d/q query db input)
+                        nil
+                        (catch #?(:clj clojure.lang.ExceptionInfo :cljs cljs.core/ExceptionInfo) e
+                          e))]
+            (is (= {:error :query/rules :rule name}
+                   (select-keys (ex-data error) [:error :rule])))
+            (is (some->> error ex-message (re-find #"reserved for a logical clause")))))
+        (is (= #{[1] [3]} (d/q query db [])))
+        (is (= #{[1] [3]}
+               (d/q '[:find ?e :in $ % :where (app/not ?e)] db
+                    '[[(app/not ?e) [?e :flag false]]])))))))
+
 (deftest blank-rule-arguments
   (let [db (d/db-with (db/empty-db {:from {:db/valueType :db.type/ref}
                                     :to {:db/valueType :db.type/ref}}
@@ -138,3 +159,24 @@
            (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Nested expression"
                                  (d/q '[:find ?e :where [?e :id ?id]
                                         [(= (subs ?id 1 2) "4")]] db))))))))
+
+(deftest missing-status-after-updating-either-entity
+  ;; #1116: missing? incorrectly kept the first of two entities created in
+  ;; one transaction when its status was added in a later transaction.
+  (let [items (-> (db/empty-db nil {:schema-flexibility :write :keep-history? false})
+                  (d/db-with [{:db/ident :item/name :db/valueType :db.type/string
+                               :db/cardinality :db.cardinality/one}
+                              {:db/ident :item/status :db/valueType :db.type/keyword
+                               :db/cardinality :db.cardinality/one}])
+                  (d/db-with [{:item/name "a"} {:item/name "b"}]))
+        by-name '[:find ?e . :in $ ?n :where [?e :item/name ?n]]
+        missing '[:find ?e :in $ ?n :where [?e :item/name ?n] [(missing? $ ?e :item/status)]]]
+    (doseq [disable? [false true]]
+      (binding [q/*disable-planner* disable? q/*query-result-cache?* false]
+        (doseq [[marked other] [["a" "b"] ["b" "a"]]]
+          (let [id (d/q by-name items marked)
+                other-id (d/q by-name items other)
+                updated (d/db-with items [{:db/id id :item/status :done}])]
+            (is (= :done (:item/status (d/entity updated id))))
+            (is (= #{} (d/q missing updated marked)))
+            (is (= #{[other-id]} (d/q missing updated other)))))))))

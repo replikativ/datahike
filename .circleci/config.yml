@@ -4,7 +4,7 @@ setup: true
 
 orbs:
   tools: replikativ/clj-tools@0
-  continuation: circleci/continuation@2.0
+  continuation: circleci/continuation@2.0.1
 
 jobs:
   setup:
@@ -166,6 +166,15 @@ jobs:
       - run:
           name: Planner regression (compiled-vs-base ratio gate)
           command: bb planner-bench --assert
+          no_output_timeout: 10m
+  footprint:
+    executor: tools/clojurecli
+    steps:
+      - attach_workspace:
+          at: /home/circleci
+      - run:
+          name: Storage footprint gate (bytes and objects against the baseline)
+          command: bb footprint --assert
           no_output_timeout: 10m
   hitchhiker-tree-test:
     executor: tools/clojurecli
@@ -429,7 +438,7 @@ jobs:
           command: bb http-server-clojars
   npm-publish:
     docker:
-      - image: cimg/node:22.14
+      - image: cimg/node:22.23.5
     working_directory: /home/circleci/replikativ
     steps:
       - attach_workspace:
@@ -511,6 +520,10 @@ workflows:
           context: ghcr-read-package
           requires:
             - build
+      - footprint:
+          context: ghcr-read-package
+          requires:
+            - build
       - hitchhiker-tree-test:
           context: ghcr-read-package
           requires:
@@ -565,6 +578,7 @@ workflows:
             - persistent-set-test
             - persistent-set-test-base-engine
             - planner-regression
+            - footprint
             - hitchhiker-tree-test
             - backward-compatibility-test
             - datomic-test

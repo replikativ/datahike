@@ -283,7 +283,7 @@
    holds a chunk."
   [encodings]
   #?(:clj
-     (let [total (reduce + (map alength ^objects (into-array encodings)))
+     (let [total (reduce (fn [^long n ^bytes e] (+ n (alength e))) 0 encodings)
            out (byte-array total)]
        (loop [es (seq encodings) off 0]
          (if es
