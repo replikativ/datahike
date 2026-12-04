@@ -2585,10 +2585,8 @@
      persistent-set only; hitchhiker-tree is deprecated.
 
    `:attribute-refs? true` — a fresh database of that shape already holds
-     `ref-datoms` in its indexes and counts NONE of them in `:hash`
-     (`db.cljc/empty-db`), while `export-records` filters them out of the dump.
-     The bulk build would therefore have to synthesise them, and its `:hash`
-     rule would need an exception. Left out rather than half-done.
+     implicit system datoms. `export-records` filters them out of the dump,
+     so the bulk builder would need to supply them when constructing the indexes.
 
    a secondary index in the dump's schema — `build-family!` builds the six
      primary trees and nothing else, and `db->stored` would then publish a db

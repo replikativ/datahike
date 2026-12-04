@@ -34,6 +34,7 @@
   (:require [clojure.test :refer [deftest testing is]]
             [datahike.api :as d]
             [datahike.db.interface :as dbi]
+            [datahike.writing :as writing]
             [datahike.test.utils :as utils]))
 
 (def ^:private schema
@@ -48,6 +49,27 @@
 
 (defn- sum-over-current [db]
   (reduce #(+ %1 (hash %2)) 0 (d/datoms db :eavt)))
+
+(deftest a-legacy-attribute-ref-hash-is-corrected-once
+  (let [cfg {:store {:backend :memory :id (random-uuid)}
+             :keep-history? false :attribute-refs? true :schema-flexibility :write}
+        conn (utils/setup-db cfg)]
+    (try
+      (let [initial (sum-over-current @conn)
+            _ (d/transact conn [{:db/ident :example/one}])
+            db @conn
+            store (:store db)
+            stored (second (writing/db->stored db false))
+            legacy (-> stored
+                       (update :hash - initial)
+                       (update :meta dissoc :datahike/hash-includes-system-datoms?))
+            restored (writing/stored->db legacy store)
+            after (d/db-with restored [{:db/ident :example/two}])
+            reopened (writing/stored->db (second (writing/db->stored after false)) store)]
+        (is (= db restored))
+        (is (= (:hash restored) (sum-over-current restored)))
+        (is (= (:hash reopened) (:hash after) (sum-over-current after))))
+      (finally (d/release conn) (d/delete-database cfg)))))
 
 (defn- with-conn [keep-history? f]
   (let [conn (utils/setup-db {:store {:backend :memory :id (java.util.UUID/randomUUID)}

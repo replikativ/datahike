@@ -676,6 +676,12 @@
                                         :commit-id       (get-in stored-db [:meta :datahike/commit-id])
                                         :branch          (get-in stored-db [:config :branch])}))))
         effective-schema (or (:schema schema-meta) schema)
+        legacy-hash? (and (:attribute-refs? config) (not (:datahike/hash-includes-system-datoms? meta)))
+        hash (if legacy-hash?
+               (+ hash (db/restore-system-datom-hash effective-schema
+                                                     (or (:system-entities schema-meta) system-entities)))
+               hash)
+        meta (cond-> meta legacy-hash? (assoc :datahike/hash-includes-system-datoms? true))
         ;; A partial key-map from an older release must not survive merely
         ;; because stored->db retained it for the carry-forward path.
         secondary-index-keys
