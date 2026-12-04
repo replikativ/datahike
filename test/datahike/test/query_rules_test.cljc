@@ -6,6 +6,7 @@
    [datahike.api :as d]
    [datahike.db :as db]
    [datahike.query :as dq]
+   [datahike.query.resource :as resource]
    [datahike.test.utils :as du]
    [datahike.test.async #?(:clj :refer :cljs :refer-macros) [deftest-async]]))
 
@@ -1089,3 +1090,53 @@
       (testing "a component with no seed reaches the empty fixpoint"
         (is (= #{} (d/q query db '[[(reach ?x ?y) (reach ?x ?z) [?z :edge ?y]]]
                         [10 20])))))))
+
+(deftest positive-recursion-preserves-bindings
+  (binding [dq/*disable-planner* true dq/*query-result-cache?* false]
+    (let [rules '[[(r ?x ?v) [?x :a ?v]]
+                  [(r ?x ?v) [?x :b ?v]]
+                  [(r ?x ?v) (r ?x ?v)]]]
+      (is (= #{[true] [false]}
+             (d/q '[:find ?shape :in $ % ?inspect :where (r 1 ?v) [(?inspect ?v) ?shape]]
+                  [[1 :a [1]] [1 :b '(1)]] rules vector?)))
+      #?(:clj
+         (let [a (Long. 1024) b (Long. 1024)]
+           (doseq [source [[[1 :a a] [1 :b b]]
+                           (d/db-with (db/empty-db) [[:db/add 1 :a a] [:db/add 1 :b b]])]]
+             (is (= #{[true] [false]}
+                    (d/q '[:find ?same :in $ % ?inspect :where (r 1 ?v) [(?inspect ?v) ?same]]
+                         source rules #(identical? a %)))))))
+      #?(:clj
+         (is (= #{["1.0"] ["1.00"]}
+                (d/q '[:find ?text :in $ % :where (r 1 ?v) [(str ?v) ?text]]
+                     (d/db-with (db/empty-db) [[:db/add 1 :a 1.0M] [:db/add 1 :b 1.00M]])
+                     rules)))))
+    #?(:clj
+       (let [a (byte-array [1]) b (byte-array [1])
+             rules [['(r ?x) (list 'p a '?x)] ['(r ?x) (list 'p b '?x)]
+                    '[(r ?x) (r ?x)] '[(p ?k ?x) [?x :a ?k]]]]
+         (is (= #{[1] [2]}
+                (d/q '[:find ?x :in $ % :where (r ?x)] [[1 :a a] [2 :a b]] rules)))))))
+
+(deftest deep-rule-dependencies
+  (let [names (mapv #(symbol (str "p" %)) (range 12000))
+        rules (into '[[(r ?x) [?x :a true]]]
+                    (map (fn [r s] [(list r '?x) (list s '?x)])
+                         names (conj (subvec names 1) (first names))))]
+    (binding [dq/*disable-planner* true dq/*query-result-cache?* false]
+      (is (= #{[1]} (d/q '[:find ?x :in $ % :where (r ?x)] [[1 :a true]] rules)))
+      (is (= #{} (d/q '[:find ?x :in $ % :where (p0 ?x)] [[1 :a true]] rules))))))
+
+(deftest positive-recursion-stable-source-cells
+  (binding [dq/*disable-planner* true dq/*query-result-cache?* false
+            resource/*max-intermediate-slots* 2000]
+    (let [query '[:find ?y :in $ % :where (r 1000 ?y)]
+          rules '[[(r ?x ?y) [?x _ ?y]]
+                  [(r ?x ?y) [?x _ ?z] (r ?z ?y)]]]
+      (is (= #{[1000]} (d/q query (eduction (map #(vector % 0 %)) [1000]) rules)))
+      #?(:clj (is (= #{[1000]} (d/q query [(long-array [1000 0 1000])] rules)))))
+    (let [source (d/db-with (db/empty-db) [[:db/add 1000 :edge 1000]])]
+      (is (= #{[:edge]}
+             (d/q '[:find ?a :in $ % :where (r ?a)] source
+                  '[[(r ?a) [1000 ?a _]]
+                    [(r ?a) (r ?b) [1000 ?a _]]]))))))

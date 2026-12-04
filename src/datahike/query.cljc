@@ -2016,7 +2016,7 @@
     ;; Merge user-supplied rules over the built-ins so consumers can
     ;; redefine `valid-at` etc. if they need to.
     (let [rules (merge (:rules context) (parse-rules value))]
-      (assoc context :rules rules ::tabled-rules (delay (rule-table/tabled-rules rules))))
+      (assoc context :rules rules ::tabled-rules (rule-table/tabled-rule-predicate rules)))
     (and (instance? BindScalar binding)
          (instance? Variable (:variable binding)))
     ;; A scalar input stays a binding: a one-row relation, the clauses keep the
@@ -2526,7 +2526,7 @@
 
 (defn- tabled-rule? [context clause]
   (when-let [eligible (::tabled-rules context)]
-    (contains? @eligible (if (source? (first clause)) (second clause) (first clause)))))
+    (eligible (if (source? (first clause)) (second clause) (first clause)))))
 
 (defn- solve-rule-prefix [context clause clauses]
   (let [run #(resolve-conjunction resolve-clause % clauses)]
@@ -3485,12 +3485,16 @@
         _ (when (and found resource/*max-intermediate-slots*)
             (resource/check-size! :ground-lookup-output (resource/tuple-slots 5)))
         tuples (if found
-                 (let [d found]
+                 (let [stable (::rule-table/datom-row context)
+                       row (when stable (stable found))
+                       e (if stable (rel/tget row 0) (.-e ^Datom found))
+                       v (if stable (rel/tget row 2) (.-v ^Datom found))
+                       tx (if stable (rel/tget row 3) (.-tx ^Datom found))]
                    (case lookup-type
-                     :ea [#?(:cljs (da/array e0 a0 (.-v ^Datom d) (.-tx ^Datom d) true)
-                             :clj [e0 a0 (.-v ^Datom d) (.-tx ^Datom d) true])]
-                     :av [#?(:cljs (da/array (.-e ^Datom d) a0 v0 (.-tx ^Datom d) true)
-                             :clj [(.-e ^Datom d) a0 v0 (.-tx ^Datom d) true])]))
+                     :ea [#?(:cljs (da/array e0 a0 v tx true)
+                             :clj [e0 a0 v tx true])]
+                     :av [#?(:cljs (da/array e a0 v0 tx true)
+                             :clj [e a0 v0 tx true])]))
                  [])
         new-rel (rel/->Relation var-map tuples)]
     ;; The point lookup compares stored tuples as data. Only ident keywords
@@ -3545,8 +3549,12 @@
 
                                  [])
 
-                        new-rel (relation-from-datoms
-                                 context orig-pattern datoms)]
+                        ;; Intern stored rows before substituting lookup refs or
+                        ;; projecting any of the caller's bound values.
+                        datoms (if-let [stable (::rule-table/datom-row context)]
+                                 (map stable datoms)
+                                 datoms)
+                        new-rel (relation-from-datoms context orig-pattern datoms)]
                     new-rel)
                   (lookup-pattern-coll source pattern1 orig-pattern))]
 

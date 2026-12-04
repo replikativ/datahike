@@ -23,6 +23,7 @@
    [replikativ.logging :as log]
    [datahike.query.analyze :as analyze]
    [datahike.query.logical :as logical]
+   [datahike.query.rule-graph :as rule-graph]
    [datahike.query.estimate :as estimate]
    [datahike.query.ir :as ir]))
 
@@ -1927,76 +1928,13 @@
 ;; ---------------------------------------------------------------------------
 ;; Rule SCC detection and expansion
 
-(defn- rule-call-graph
-  "Build a call graph from rules: {rule-name → #{called-rule-names}}"
-  [rules]
-  (into {}
-        (map (fn [[rule-name branches]]
-               [rule-name
-                (into #{}
-                      (comp (mapcat (fn [branch]
-                                      (let [[_head & body] branch]
-                                        (filter #(and (sequential? %)
-                                                      (symbol? (first %))
-                                                      (contains? rules (first %)))
-                                                body))))
-                            (map first))
-                      branches)]))
-        rules))
-
-(defn- tarjan-scc
-  "Tarjan's SCC algorithm. Returns SCCs in reverse topological order.
-   Each SCC is a set of rule names."
-  [graph]
-  (let [index (volatile! 0)
-        stack (volatile! [])
-        on-stack (volatile! #{})
-        indices (volatile! {})
-        lowlinks (volatile! {})
-        result (volatile! [])]
-    (letfn [(strong-connect [v]
-              (let [idx @index]
-                (vswap! indices assoc v idx)
-                (vswap! lowlinks assoc v idx)
-                (vswap! index inc)
-                (vswap! stack conj v)
-                (vswap! on-stack conj v)
-                (doseq [w (get graph v #{})]
-                  (cond
-                    (not (contains? @indices w))
-                    (do (strong-connect w)
-                        (vswap! lowlinks update v min (get @lowlinks w)))
-                    (contains? @on-stack w)
-                    (vswap! lowlinks update v min (get @indices w))))
-                (when (= (get @lowlinks v) (get @indices v))
-                  ;; v is root of an SCC — pop stack until v
-                  (loop [scc #{}]
-                    (let [w (peek @stack)]
-                      (vswap! stack pop)
-                      (vswap! on-stack disj w)
-                      (let [scc' (conj scc w)]
-                        (if (= w v)
-                          (vswap! result conj scc')
-                          (recur scc'))))))))]
-      (doseq [v (keys graph)]
-        (when-not (contains? @indices v)
-          (strong-connect v))))
-    @result))
-
 (defn compute-rule-sccs
-  "Compute SCCs for the rule graph. Returns a map:
-   {rule-name → {:scc #{rule-names} :recursive? bool}}"
+  "Map each rule to its strongly connected component and recursion flag."
   [rules]
-  (let [graph (rule-call-graph rules)
-        sccs (tarjan-scc graph)]
-    (into {}
-          (mapcat (fn [scc]
-                    (let [recursive? (or (> (count scc) 1)
-                                         ;; Single-node SCC that calls itself
-                                         (let [r (first scc)]
-                                           (contains? (get graph r #{}) r)))]
-                      (map (fn [r] [r {:scc scc :recursive? recursive?}]) scc))))
-          sccs)))
+  (reduce (fn [info group]
+            (let [entry {:scc group :recursive? (rule-graph/recursive-group? rules group)}]
+              (reduce #(assoc %1 %2 entry) info group)))
+          {} (rule-graph/components rules (keys rules))))
 
 (defn plan-rule-lookup-op
   "Create a plan op for a rule-call inside a recursive branch.

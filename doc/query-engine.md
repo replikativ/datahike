@@ -542,7 +542,7 @@ Recursive rules use a delta-clause strategy:
 2. Loop: evaluate recursive branches using only **new** tuples from the previous iteration (delta)
 3. Stop when delta is empty (fixpoint reached)
 
-SCC detection (Tarjan's algorithm) identifies mutually recursive rule groups. Magic-set optimization restricts base-case scans when the caller provides bound variables.
+SCC detection identifies mutually recursive rule groups. Magic-set optimization restricts base-case scans when the caller provides bound variables.
 
 ### Recursive rules in the relational engine
 
@@ -553,7 +553,18 @@ For example, in `(reach ?x ?z) [?z :edge ?y]`, each new `?z` resumes the edge
 lookup. A branch can issue another call as soon as its required inputs are
 available. Evaluation finishes when the work list is empty, including on cyclic
 graphs with finitely many demands and answers. Each invocation owns its tables
-in the scope of the caller's data source.
+in the scope of the caller's data source. The relational engine checks the
+dependencies reachable from the invoked rule. Both engines use the same
+stack-safe strongly connected component analysis.
+
+Matching a rule argument uses relational equality. Sharing work and publishing
+answers also have to preserve the values that later query functions can
+observe. For example, `(str ?amount)` distinguishes decimal scales, and a
+literal array can select a particular row in a JVM collection source. The
+tables use query-local identity keys. Each invocation reads a collection row's cells once
+and keeps one row per database fact it visits, identified by all five datom
+fields. Repeated scans can then rediscover an answer even when an index
+decodes fresh objects.
 
 This path accepts distinct variable formals with range-restricted outputs.
 Rules containing functions, negation, compound clauses, or source changes
