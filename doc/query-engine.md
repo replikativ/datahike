@@ -382,6 +382,15 @@ These feed a single `{var → cardinality}` map that the orderer threads through
 - **Function bind** — a function's `:datahike/output-cardinality` (see *Function cost model* below), so a downstream join on the bind's output is bounded by it.
 - **`:in` input** — the binding's *shape*: a scalar/tuple seeds card 1, a collection/relation `[?x ...]` / `[[?a ?b]]` seeds a real multi-row default rather than 1.
 
+A cached plan records the index counts used to estimate pattern sizes. On a new
+source snapshot, the planner checks those counts before reusing the plan. It
+replans when the larger count is at least 16 and at least four times the
+smaller count, in either direction. Each comparison uses the counts from
+compilation, so a series of small writes can eventually trigger a replan.
+Repeated queries on the same marked snapshot skip the checks. Validation does
+not repeat value sampling, so a change in the distribution of unindexed values
+within a constant-size attribute can still go undetected.
+
 ### Function cost model (plan.cljc)
 
 A function bind `[(f ?g $ ?x) [?n ...]]` can carry metadata the planner reads via `(meta (resolve fn-sym))`. This is the general mechanism graph algorithms use, and **any user function can opt in** by carrying the same keys:
