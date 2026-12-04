@@ -100,7 +100,11 @@
                 :task (build/clean (-> config :build :clj))}
 
          prep {:doc "Prepare git dependencies (compile Java sources)"
-               :task (clojure "-X:deps" "prep" ":aliases" "[:test]")}
+               ;; -Sthreads covers CLI bootstrap. prep creates additional bases in its
+               ;; own JVM, where tools.deps sizes each resolver pool from availableProcessors.
+               ;; A single worker avoids Maven's concurrent DefaultModelValidator race.
+               :task (clojure "-Sthreads" "1" "-J-XX:ActiveProcessorCount=1"
+                              "-J-Dclojure.main.report=stderr" "-X:deps" "prep" ":aliases" "[:test]")}
 
          codegen-java {:doc "Generate Java API bindings from specification"
                        :depends [prep]
