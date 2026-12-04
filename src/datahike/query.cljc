@@ -1559,22 +1559,24 @@
   ([x y] (not (a= x y)))
   ([x y & more] (not (apply value= x y more))))
 
-(def built-ins {'=          value=, '== ==, 'not= value-not=, '!= value-not=, '< lesser?, '> greater?, '<= lesser-equal?, '>= greater-equal?, '+ +, '- -
-                '*          *, '/ /, 'quot quot, 'rem rem, 'mod mod, 'inc inc, 'dec dec, 'max -max, 'min -min
-                'zero?      zero?, 'pos? pos?, 'neg? neg?, 'even? even?, 'odd? odd?, 'compare datom/compare-value
-                'rand       rand, 'rand-int rand-int
-                'true?      true?, 'false? false?, 'nil? nil?, 'some? some?, 'not not, 'and and-fn, 'or or-fn, 'if if-fn
-                'complement complement, 'identical? identical?
-                'identity   identity, 'meta meta, 'name name, 'namespace namespace, 'type type
-                'vector     vector, 'list list, 'set set, 'hash-map hash-map, 'array-map array-map
-                'count      count, 'range range, 'not-empty not-empty, 'empty? empty, 'contains? contains?
-                'str        str, 'pr-str pr-str, 'print-str print-str, 'println-str println-str, 'prn-str prn-str, 'subs subs
-                're-find    re-find, 're-matches re-matches, 're-seq re-seq
-                '-differ?   -differ?, 'get-else -get-else, 'get-some -get-some, 'missing? -missing?, 'ground identity, 'before? lesser?, 'after? greater?
-                'tuple vector, 'untuple identity
-                'q q
-                'datahike.query/q q
-                #'datahike.query/q q})
+(def ^:private value-built-ins
+  ;; These operations depend on the keyed values and the query's database.
+  {'= value=, '== ==, 'not= value-not=, '!= value-not=, '< lesser?, '> greater?, '<= lesser-equal?, '>= greater-equal?
+   '+ +, '- -, '* *, '/ /, 'quot quot, 'rem rem, 'mod mod, 'inc inc, 'dec dec, 'max -max, 'min -min
+   'zero? zero?, 'pos? pos?, 'neg? neg?, 'even? even?, 'odd? odd?, 'compare datom/compare-value
+   'true? true?, 'false? false?, 'nil? nil?, 'some? some?, 'not not, 'and and-fn, 'or or-fn, 'if if-fn
+   'identity identity, 'meta meta, 'name name, 'namespace namespace, 'type type
+   'vector vector, 'list list, 'set set, 'hash-map hash-map, 'array-map array-map
+   'count count, 'range range, 'not-empty not-empty, 'empty? empty, 'contains? contains?, 'subs subs
+   '-differ? -differ?, 'get-else -get-else, 'get-some -get-some, 'missing? -missing?, 'ground identity
+   'before? lesser?, 'after? greater?, 'tuple vector, 'untuple identity})
+
+(def built-ins
+  (merge value-built-ins
+         {'rand rand, 'rand-int rand-int, 'complement complement, 'identical? identical?
+          'str str, 'pr-str pr-str, 'print-str print-str, 'println-str println-str, 'prn-str prn-str
+          're-find re-find, 're-matches re-matches, 're-seq re-seq
+          'q q, 'datahike.query/q q, #'datahike.query/q q}))
 
 (def clj-core-built-ins
   "The functions a query may name without the caller binding
@@ -1656,7 +1658,7 @@
                      (+ (- v t) sum)))]
         (recur (next vs) t c)))))
 
-(def built-in-aggregates
+(def ^:private value-aggregates
   (letfn [(sum [coll]
             ;; Compensated for FLOATS, exact for everything else.
             ;; `(reduce + 0 coll)` over doubles loses terms that are
@@ -1696,13 +1698,15 @@
      'min            -min
      'max            -max
      'sum            sum
-     'rand           (fn
-                       ([coll] (rand-nth coll))
-                       ([n coll] (vec (repeatedly n #(rand-nth coll)))))
-     'sample         (fn [n coll]
-                       (vec (take n (shuffle coll))))
      'count          count
      'count-distinct (fn [coll] (count (distinct coll)))}))
+
+(def built-in-aggregates
+  (assoc value-aggregates
+         'rand (fn
+                 ([coll] (rand-nth coll))
+                 ([n coll] (vec (repeatedly n #(rand-nth coll)))))
+         'sample (fn [n coll] (vec (take n (shuffle coll))))))
 
 (defn parse-rules [rules]
   (let [rules (if (string? rules) (edn/read-string rules) rules) ;; for datahike.js interop
@@ -4208,15 +4212,6 @@
                 (when (seq child-entries)
                   (swap! query-result-cache assoc child-key child-entries))))))))))
 
-(def ^:private result-cache-functions
-  ;; Only engine-owned operations whose answer is determined by the keyed
-  ;; values. Resolver permissions say what may execute, not what may be reused.
-  '#{= == not= != < > <= >= + - * / quot rem mod inc dec max min
-     zero? pos? neg? even? odd? compare true? false? nil? some? not and or if
-     identity meta name namespace type vector list set hash-map array-map
-     count range not-empty empty? contains? subs -differ? get-else get-some
-     missing? ground before? after? tuple untuple})
-
 (defn- result-cache-clause? [clause]
   (cond
     (instance? Pattern clause)
@@ -4224,7 +4219,7 @@
           pattern (if (source-prefixed-clause? raw) (vec (rest raw)) raw)]
       (and (analyze/data-pattern? pattern) (not (analyze/branch-group? pattern))))
     (or (instance? Predicate clause) (instance? Function clause))
-    (contains? result-cache-functions (:symbol (:fn clause)))
+    (contains? value-built-ins (:symbol (:fn clause)))
     (or (instance? And clause) (instance? Or clause) (instance? Not clause))
     (every? result-cache-clause? (:clauses clause))
     :else false))
@@ -4238,7 +4233,7 @@
        (every? (fn [el]
                  (or (instance? Variable el) (instance? Pull el)
                      (and (instance? Aggregate el)
-                          (contains? '#{avg median variance stddev distinct min max sum count count-distinct}
+                          (contains? value-aggregates
                                      (:symbol (:fn el))))))
                (dpip/find-elements qfind))))
 
