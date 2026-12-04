@@ -238,8 +238,15 @@ the query and in reached rule bodies on the default source when every branch
 of the called rule consists of ordinary, unqualified function or predicate
 clauses with no source arguments. The rule expansion still binds each
 argument at its original position. The cached plan identifies that position,
-and the execution context supplies the value. Other embedded operands,
-including constants used for index selection, participate in the plan key.
+and the execution context supplies the value.
+
+In a default-source query made up of patterns and ordinary calls,
+`[(vector ?age 1) ?out]` and `[(vector ?age 1N) ?out]` also share a
+physical plan. The fused and relation executors bind the current arguments
+before visiting the rows. This applies inside `and`, `not` and `not-join`.
+Range predicates retain their literal bounds for index selection and selectivity
+estimates. A scope that can expose producer arguments to a namespaced
+function's cost model retains those concrete arguments during planning.
 
 A source-qualified rule call such as `($archive named ?name)` expands in
 the invoking database. Its compiled subplan inherits that source through

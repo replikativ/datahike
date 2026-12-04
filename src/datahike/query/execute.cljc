@@ -3186,8 +3186,8 @@
    Removes tuples that don't satisfy all predicates.
    Exception handling matches the Relation engine (filter-by-pred):
    only ClassCastException and IllegalArgumentException are caught."
-  [result-list pred-ops var-index]
-  (let [resolved (resolve-pred-fns pred-ops)
+  [result-list pred-ops var-index context]
+  (let [calls (mapv #(rel/tuple-call context var-index %1 (:args %2)) (resolve-pred-fns pred-ops) pred-ops)
         n (result-list-size result-list)]
     (loop [read-i (int 0)
            write-i (int 0)]
@@ -3196,17 +3196,8 @@
               pass? (loop [pi 0]
                       (if (>= pi (count pred-ops))
                         true
-                        (let [f (nth resolved pi)
-                              args (:args (nth pred-ops pi))
-                              argv (mapv (fn [a]
-                                           (cond
-                                             (and (symbol? a) (analyze/free-var? a))
-                                             (aget tuple (int (get var-index a)))
-                                             ;; (quote x) → constant x, matching -call-fn
-                                             (analyze/quote-form? a) (second a)
-                                             :else a))
-                                         args)]
-                          (if (try (apply f argv)
+                        (let [call (nth calls pi)]
+                          (if (try (call tuple)
                                    #?(:clj (catch ClassCastException _ false))
                                    #?(:clj (catch IllegalArgumentException _ false)
                                       :cljs (catch :default e
@@ -3334,11 +3325,11 @@
 
    No exception catching — matches the Relation engine (bind-by-fn) which lets
    exceptions propagate and only treats nil return as tuple filter."
-  [result-list fn-ops var-index consts]
+  [result-list fn-ops var-index consts context]
   (let [resolved (resolve-pred-fns fn-ops)]
     (reduce
      (fn [vi [fn-op f]]
-       (let [args (:args fn-op)
+       (let [call (rel/tuple-call context vi f (:args fn-op))
              bind-form (:binding fn-op)
              bvars (binding-vars bind-form)
              ;; Separate already-bound vars from new vars
@@ -3359,15 +3350,7 @@
                 write-i (int 0)]
            (if (< read-i n)
              (let [^objects tuple (result-list-get result-list read-i)
-                   argv (mapv (fn [a]
-                                (cond
-                                  (and (symbol? a) (analyze/free-var? a))
-                                  (aget tuple (int (get vi a)))
-                                  ;; (quote x) → constant x, matching -call-fn
-                                  (analyze/quote-form? a) (second a)
-                                  :else a))
-                              args)
-                   val (apply f argv)]
+                   val (call tuple)]
                (if (some? val)
                  ;; Check already-bound vars: function result must match existing value
                  ;; `val-eq?`, not `=`: the same value equality the merge kernels
@@ -3442,9 +3425,9 @@
   "Apply a group's attached predicates in-place on the result-list.
    The group emitted wide tuples (all group-vars). This filters by the predicates,
    then projects down to target-vars."
-  [result-list attached-preds group-vars target-vars consts]
+  [result-list attached-preds group-vars target-vars consts context]
   (let [var-index (into {} (map-indexed (fn [i v] [v i])) group-vars)]
-    (post-filter-preds result-list attached-preds var-index)
+    (post-filter-preds result-list attached-preds var-index context)
     (when (not= group-vars target-vars)
       (project-tuples result-list target-vars var-index consts))))
 
@@ -3993,7 +3976,7 @@
             (when (seq g-attached)
               (apply-attached-preds result-list g-attached
                                     (vec (or (:output-vars g) (:vars g)))
-                                    emit-vars consts)))
+                                    emit-vars consts outer-ctx)))
 
           ;; Multi-group — hash-probe value join
           ;; Execute groups in order, build probe-sets between them.
@@ -4077,7 +4060,7 @@
                                               :cancel cancel)
                         ;; Apply consumer attached-preds (if any)
                         (when (seq c-attached)
-                          (apply-attached-preds result-list c-attached c-all-vars c-all-vars consts))
+                          (apply-attached-preds result-list c-attached c-all-vars c-all-vars consts outer-ctx))
                         ;; Combine consumer tuples with producer values from probe-map
                         (when pmap
                           (let [probe-var (:probe-var pinfo)
@@ -4203,7 +4186,7 @@
                                                       :cancel cancel)
                               p-var-index (into {} (map-indexed (fn [i v] [v i])) p-all-vars)
                               _ (when (seq p-attached)
-                                  (post-filter-preds result-list (vec p-attached) p-var-index))
+                                  (post-filter-preds result-list (vec p-attached) p-var-index outer-ctx))
                               n-producer (result-list-size result-list)
                               ;; 2. For each unique probe-var: run the consumer scan
                               ;; against the producer's probe-set to get accepted
@@ -4237,7 +4220,7 @@
                                                          :pipeline (:pipeline consumer-g)
                                                          :cancel cancel)
                                    (when (seq c-attached)
-                                     (apply-attached-preds c-list c-attached c-all-vars c-all-vars consts))
+                                     (apply-attached-preds c-list c-attached c-all-vars c-all-vars consts outer-ctx))
                                    ;; Extract the probe-var values that the
                                    ;; consumer scan accepted.
                                    (let [c-var-index (into {} (map-indexed (fn [i v] [v i])) c-all-vars)
@@ -4302,7 +4285,7 @@
                                                 :cancel cancel)
                           (when (seq p-attached)
                             (let [var-idx (into {} (map-indexed (fn [i v] [v i])) p-all-vars)]
-                              (post-filter-preds result-list (vec p-attached) var-idx)))
+                              (post-filter-preds result-list (vec p-attached) var-idx outer-ctx)))
                           (let [p-var-index (into {} (map-indexed (fn [i v] [v i])) p-all-vars)
                                 {:keys [pinfo]} (first unique-probes)
                                 probe-var (:probe-var pinfo)
@@ -4366,9 +4349,9 @@
             (let [layout @emit-layout
                   var-index (into {} (map-indexed (fn [i v] [v i])) layout)]
               (when (and has-post-ops? (seq pred-ops))
-                (post-filter-preds result-list pred-ops var-index))
+                (post-filter-preds result-list pred-ops var-index outer-ctx))
               (let [var-index (if (and has-post-ops? (seq fn-ops))
-                                (post-apply-fns result-list fn-ops var-index consts)
+                                (post-apply-fns result-list fn-ops var-index consts outer-ctx)
                                 var-index)]
                 (when (or has-post-ops? (not= layout find-vars))
                   (project-tuples result-list find-vars var-index consts))))))
@@ -4377,11 +4360,11 @@
         (when (and (= 1 n-groups) has-post-ops?)
           (let [var-index (into {} (map-indexed (fn [i v] [v i])) all-group-vars)]
             (when (seq pred-ops)
-              (post-filter-preds result-list pred-ops var-index))
+              (post-filter-preds result-list pred-ops var-index outer-ctx))
             (when (seq not-join-ops)
               (post-filter-not-joins result-list not-join-ops var-index db outer-ctx))
             (let [var-index (if (seq fn-ops)
-                              (post-apply-fns result-list fn-ops var-index consts)
+                              (post-apply-fns result-list fn-ops var-index consts outer-ctx)
                               var-index)]
               (project-tuples result-list find-vars var-index consts))))
         ;; Convert result-list → final result with appropriate dedup strategy
@@ -4478,7 +4461,7 @@
 (defn- run-point-program
   "Execute a compiled point program with per-call consts: one AVET ground-value
    seek plus card-one same-entity EAVT lookups, straight into the final result."
-  [prog db consts max-results cancel]
+  [prog db consts max-results cancel outer-ctx]
   (let [{:keys [se sa sv-src merges attached group-vars emit-vars find-vars dedup]} prog
         [src x] sv-src
         sv (if (= :lit src) x (get consts x))
@@ -4533,7 +4516,7 @@
                   (result-list-add result-list out)))
               (recur (next ds) (if binds (inc emitted) emitted)))))))
     (when attached
-      (apply-attached-preds result-list attached group-vars find-vars consts))
+      (apply-attached-preds result-list attached group-vars find-vars consts outer-ctx))
     (finalize-direct-result result-list dedup)))
 
 (defn- direct-program
@@ -4580,7 +4563,7 @@
                                  (when (and (nil? (:dedup prog))
                                             (empty? (:attached prog)))
                                    max-results)
-                                 cancel))
+                                 cancel (assoc outer-ctx :consts consts)))
           (let [plan' (if (seq rel-consts) (bind-plan-consts plan rel-consts) plan)]
             (when plan'
               (execute-plan-direct plan' db find-vars max-results consts
@@ -4594,7 +4577,7 @@
    cancel: optional IDeref; see execute-plan-direct.
    Returns nil when the plan or index is ineligible. Once scanning starts,
    errors propagate to the caller so predicates are evaluated only once per attempt."
-  [plan db cancel]
+  [plan db cancel & [context]]
   (let [ops (:ops plan)
         groups (filterv #(#{:entity-group :pattern-scan} (:op %)) ops)]
     (when (and (nil? resource/*max-intermediate-slots*)
@@ -4628,7 +4611,7 @@
             ;; Apply attached predicates (group-level filters from Step 4c)
             (when-let [attached (seq (:attached-preds g))]
               (let [var-index (into {} (map-indexed (fn [i v] [v i])) all-vars)]
-                (post-filter-preds result-list (vec attached) var-index)))
+                (post-filter-preds result-list (vec attached) var-index context)))
             ;; Convert to Relation: attrs = {var-sym → column-index}, tuples = vec of Object[]
             (let [attrs (into {} (map-indexed (fn [i v] [v i]) all-vars))
                   tuples #?(:clj (vec (.toArray ^java.util.ArrayList result-list))
@@ -6997,7 +6980,7 @@
    find-elements: parsed find elements (Variable, Aggregate)
    cancel: optional IDeref; see execute-plan-direct.
    plan, db: as usual"
-     [plan db find-elements aggregate-fn cancel]
+     [plan db find-elements aggregate-fn cancel & [context]]
      (let [ops (:ops plan)]
        (when (and (nil? resource/*max-intermediate-slots*)
                   (not (:has-passthrough? plan))
@@ -7025,7 +7008,7 @@
            (when-let [attached (seq (:attached-preds g))]
              (apply-attached-preds result-list attached
                                    (vec (or (:output-vars g) (:vars g)))
-                                   all-vars nil))
+                                   all-vars nil context))
            (let [n (.size ^java.util.ArrayList result-list)]
              (when (pos? n)
                (let [attrs (into {} (map-indexed (fn [i v] [v i]) all-vars))
