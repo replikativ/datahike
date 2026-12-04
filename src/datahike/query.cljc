@@ -772,41 +772,38 @@
 
 ;; Reuse the persistent value's cached hash. Check form on an equality hit,
 ;; skipping shared subtrees, instead of copying a query or input on each call.
-(deftype QueryFormKey [value]
+(deftype QueryFormKey [value same-operands?]
   #?(:clj Object :cljs IEquiv)
   (#?(:clj equals :cljs -equiv) [_ other]
     (and (instance? QueryFormKey other)
+         (identical? same-operands? (.-same-operands? ^QueryFormKey other))
          (let [v (.-value ^QueryFormKey other)]
-           (and (= value v) (same-cached-form? value v)))))
+           (or (identical? value v)
+               (and (= value v) (same-cached-form? value v)
+                    (or (nil? same-operands?) (same-operands? value v)))))))
   #?@(:clj [(hashCode [_] (hash value))]
       :cljs [IHash (-hash [_] (hash value))]))
 
+(deftype FormIdentity [value]
+  #?(:clj Object :cljs IEquiv)
+  (#?(:clj equals :cljs -equiv) [_ other]
+    (and (instance? FormIdentity other) (identical? value (.-value ^FormIdentity other))))
+  #?@(:clj [(hashCode [_] (System/identityHashCode value))]
+      :cljs [IHash (-hash [_] (hash value))]))
+
+(defn- memoized-form-analysis [k f]
+  (if-some [value (get @form-analysis-cache k)]
+    value
+    (let [value (f)]
+      (vswap! form-analysis-cache assoc k value)
+      value)))
+
 (defn- form-memo [k f]
-  ;; Clojure's =/hash on BigDecimal are scale-INSENSITIVE, so forms
-  ;; differing only in constant scale (1.0M vs 1.00M) would alias one
-  ;; memo entry. Canonicalize such keys with scale-sensitive-key. The
-  ;; bigdec presence check is itself memoized under the scale-insensitive
-  ;; key — that collision is harmless because scale variants answer it
-  ;; identically. CLJS has no BigDecimal.
-  #?(:clj
-     (let [k (if (if-some [clean? (get @form-analysis-cache [::bd-free k] nil)]
-                   clean?
-                   (let [clean? (not (key-has-bigdec? k))]
-                     (vswap! form-analysis-cache assoc [::bd-free k] clean?)
-                     clean?))
-               k
-               (scale-sensitive-key k))]
-       (if-some [v (get @form-analysis-cache k nil)]
-         v
-         (let [v (f)]
-           (vswap! form-analysis-cache assoc k v)
-           v)))
-     :cljs
-     (if-some [v (get @form-analysis-cache k nil)]
-       v
-       (let [v (f)]
-         (vswap! form-analysis-cache assoc k v)
-         v))))
+  ;; Scale variants have the same answer to the presence check itself.
+  (let [k #?(:clj (if (memoized-form-analysis [::bd-free k] #(not (key-has-bigdec? k)))
+                    k (scale-sensitive-key k))
+             :cljs k)]
+    (memoized-form-analysis k f)))
 
 (def ^:private extra-ks
   [:offset :limit :order-by :stats? :count-fns? :settings :cancel :timeout])
@@ -905,6 +902,14 @@
     (when (and idx (sequential? args) (< idx (count args)))
       (check-rules-spelling! (nth (vec args) idx)))))
 
+(defn- normalize-query-form [form]
+  (let [form (if (string? form) (edn/read-string form) form)
+        form (if (= 'quote (first form)) (second form) form)
+        _ (run! check-clause-spelling! (raw-where-clauses form))
+        query (if (sequential? form) (dpi/query->map form) form)]
+    [(-> (apply dissoc query extra-ks) normalize-list-fn-clauses normalize-repeated-vars)
+     (extras-in-query query)]))
+
 (defn normalize-q-input
   "Turns input to q into a map with :query and :args fields.
    Also normalizes the query into a map representation."
@@ -913,37 +918,25 @@
         ;; (including the DB value); keying on the whole input would pin
         ;; database snapshots in the memo LRU and make every lookup hash
         ;; the argument values.
-        qform (or (and (map? query-input) (:query query-input)) query-input)
-        ;; Before the memo, which keys a list and a vector spelling as one.
-        ;; A string is its own spelling, so it is checked once it is read.
-        _     (when-not (string? qform)
-                (run! check-clause-spelling! (raw-where-clauses qform)))
-        query (form-memo
-               [::qnorm (QueryFormKey. qform)]
-               #(-> qform
-                    ((fn [q] (if (string? q)
-                               (let [q (edn/read-string q)]
-                                 (run! check-clause-spelling! (raw-where-clauses q))
-                                 q)
-                               q)))
-                    ((fn [q] (if (= 'quote (first q)) (second q) q)))
-                    ((fn [q] (if (sequential? q) (dpi/query->map q) q)))))
+        qform (if (map? query-input)
+                (or (:query query-input) (dissoc query-input :args))
+                query-input)
+        [query extras] (memoized-form-analysis (if (string? qform) qform (FormIdentity. qform))
+                                               #(normalize-query-form qform))
         args (if (and (map? query-input) (contains? query-input :args))
                (do (when (seq arg-inputs)
                      (log/warn :datahike/query-input-ignored {:query query}))
                    (:args query-input))
                arg-inputs)
         _    (check-rules-in-args! query args)]
-    (-> {:query (-> (apply dissoc query extra-ks)
-                    normalize-list-fn-clauses
-                    normalize-repeated-vars)
+    (-> {:query query
          ;; Rules ride in as the argument bound to `%`; normalise their
          ;; bodies too, or a self-join inside a rule stays wrong on BOTH
          ;; engines.
          :args (normalize-rules-in-args query args)}
         ;; Options may sit in the query itself, in either syntax. Explicit
         ;; options on an input envelope take precedence over nested options.
-        (merge (extras-in-query query))
+        (merge extras)
         (cond-> (map? query-input)
           (merge (select-keys query-input extra-ks)))
         ;; …except `:timeout`, where the envelope must not LOOSEN what
@@ -953,7 +946,7 @@
         ;; :timeout may shorten this limit but cannot extend it". The
         ;; plain merge let `{:query '[… :timeout 100] … :timeout 100000}`
         ;; run to completion.
-        (as-> m (let [a (:timeout (extras-in-query query))
+        (as-> m (let [a (:timeout extras)
                       b (when (map? query-input) (:timeout query-input))]
                   (if (and a b) (assoc m :timeout (min a b)) m)))
         auto-inject-built-in-rules)))
@@ -4237,8 +4230,74 @@
                                      (:symbol (:fn el))))))
                (dpip/find-elements qfind))))
 
+(defn- matching-items?
+  "Compare corresponding items in structurally equal forms, skipping shared tails."
+  [match? xs ys]
+  (loop [xs xs ys ys]
+    (or (identical? xs ys)
+        (empty? xs)
+        (and (match? (first xs) (first ys)) (recur (next xs) (next ys))))))
+
+(defn- same-plan-operand? [x y]
+  ;; Variables and operand slots are instructions. Every other argument is
+  ;; held by the physical plan and can be passed verbatim to a function.
+  (or #?(:clj (identical? x y) :cljs (js/Object.is x y))
+      (or (free-var? x) (source? x))
+      (ir/literal-operand? x)))
+
+(defn- same-clause-operands? [x y]
+  (or (identical? x y)
+      (if-not (sequential? x)
+        (same-plan-operand? x y)
+        (let [head (first x)]
+          (cond
+            (source? head) (same-clause-operands? (rest x) (rest y))
+            (and (sequential? head) (not (analyze/pattern-head? head)))
+            (matching-items? same-plan-operand? (rest head) (rest (first y)))
+            ;; Scan constants select datoms by value. Projections read the matched datom.
+            (or (vector? x) (not (named-clause-head? head))) true
+            :else
+            (case head
+              (not and) (matching-items? same-clause-operands? (rest x) (rest y))
+              not-join (matching-items? same-clause-operands? (drop 2 x) (drop 2 y))
+              (or or-join)
+              (let [branches (if (= head 'or) rest nnext)]
+                (matching-items? (fn [a b]
+                                   (if (analyze/branch-group? a)
+                                     (matching-items? same-clause-operands? a b)
+                                     (same-clause-operands? a b)))
+                                 (branches x) (branches y)))
+              (matching-items? same-plan-operand? (rest x) (rest y))))))))
+
+(defn- same-rule-operands? [rules other]
+  (or (identical? rules other)
+      (every? (fn [[name branches]]
+                (matching-items? (fn [a b]
+                                   (or (identical? a b)
+                                       (matching-items? same-clause-operands? (rest a) (rest b))))
+                                 branches (get other name)))
+              rules)))
+
+(defn- same-where-operands? [a b]
+  (matching-items? same-clause-operands? a b))
+
+(defn- same-find-operands? [a b]
+  (cond
+    (identical? a b) true
+    (and (sequential? a) (named-clause-head? (first a)))
+    (matching-items? same-plan-operand? (rest a) (rest b))
+    (sequential? a) (matching-items? same-find-operands? a b)
+    :else (same-plan-operand? a b)))
+
+(defn- same-query-operands? [a b]
+  (let [a (if (map? a) a (dpi/query->map a))
+        b (if (map? b) b (dpi/query->map b))]
+    (and (same-where-operands? (:where a) (:where b))
+         (matching-items? same-find-operands? (:find a) (:find b))
+         (matching-items? same-find-operands? (:having a) (:having b)))))
+
 (defn memoized-parse-query [q]
-  (let [k (QueryFormKey. q)]
+  (let [k (QueryFormKey. q same-query-operands?)]
     (if-some [cached (get @query-cache k nil)]
       cached
       (let [parsed (parse q)
@@ -5536,6 +5595,14 @@
                               {} @observations)]
     (vary-meta plan assoc ::statistics statistics :datahike.query.execute/program-cache (atom {}))))
 
+(defn- same-plan-operands? [[clauses rules sources] [other-clauses other-rules other-sources]]
+  (and (same-where-operands? clauses other-clauses)
+       (same-rule-operands? rules other-rules)
+       (or (identical? sources other-sources)
+           (every? (fn [[source scope]]
+                     (same-rule-operands? (:rules scope) (:rules (get other-sources source))))
+                   sources))))
+
 (defn- get-or-create-plan
   "Look up a plan by query form, binding shape and source schema. When a
    source snapshot changes, validate the index counts that informed the
@@ -5551,15 +5618,18 @@
         ;; but it distinguishes bindings the bound-var SET cannot — e.g. a tuple
         ;; [?a ?b] (#{?a ?b}, card 1) from a relation [[?a ?b]] (#{?a ?b}, many)
         ;; — which would otherwise collide on identical clauses + bound-vars.
-         key-prefix (cond-> [clauses bound-vars rules (not-empty in-cards) ordered-bindings?]
-                      source-plans (conj (reduce-kv (fn [m src {:keys [db rules arguments]}]
-                                                      (assoc m src [(when db (dbi/-schema db))
-                                                                    (when db (:attribute-refs? (dbi/-config db)))
-                                                                    (:ident-ref-map db) rules arguments]))
-                                                    {} source-plans)))
-         cache-key (QueryFormKey. (conj key-prefix schema-hash
-                                        (when (:attribute-refs? (dbi/-config db)) (:ident-ref-map db))
-                                        qr/*symbol-resolver*))
+         source-keys (when source-plans
+                       (reduce-kv (fn [m src {:keys [db rules arguments]}]
+                                    (assoc m src {:schema (when db (dbi/-schema db))
+                                                  :attribute-refs? (when db (:attribute-refs? (dbi/-config db)))
+                                                  :idents (:ident-ref-map db)
+                                                  :rules rules :arguments arguments}))
+                                  {} source-plans))
+         cache-key (QueryFormKey. [clauses rules source-keys bound-vars (not-empty in-cards)
+                                   ordered-bindings? schema-hash
+                                   (when (:attribute-refs? (dbi/-config db)) (:ident-ref-map db))
+                                   qr/*symbol-resolver*]
+                                  same-plan-operands?)
          cached (get @plan-cache cache-key)]
      (if (and cached (plan-counts-current? cached db source-plans))
        (do
@@ -5577,7 +5647,6 @@
 (defn- ordinary-call? [{:keys [type fn-sym args]}]
   (and (#{:predicate :function} type)
        (nil? (namespace fn-sym))
-       (not (free-var? fn-sym))
        (not-any? source? args)))
 
 (defn- function-rule? [branches]
@@ -6478,8 +6547,8 @@
 (defn- connected-components
   "Partition where-clauses into connected components by shared free vars.
 
-   Returns {:components [{:clauses [...], :find-vars [...]}, ...]
-            :post-filters [predicate-clause ...]}.
+   Returns {:components [{:indices [...], :find-vars [...]}, ...]
+            :post-filters [clause-index ...]}.
 
    `bound-vars` is the set of externally bound vars (from :in).
    `find-vars` is the original ordered seq of result-projection vars.
@@ -6581,7 +6650,6 @@
                                                       (= r no-var-root))))
                                     i))
                                 clause-roots))
-                 cs (mapv #(nth clauses %) own-idxs)
                  ;; :vars is read as "what this component can project" — by
                  ;; find-var assignment, post-filter var placement and the
                  ;; existence-component fallback below. Drop only the vars NO
@@ -6603,15 +6671,15 @@
                                          pairs)]
                       positive)
                  fvs (vec (filter vs find-vars))]
-             {:clauses cs :vars vs :find-vars fvs}))
+             {:indices own-idxs :vars vs :find-vars fvs}))
          (remove #(= no-var-root %) roots-in-order))
         ;; If there are ONLY no-var clauses (no real components), keep
         ;; them as one degenerate component so the user's query still runs.
         components (if (and (empty? components) (some #(= no-var-root %) roots-in-order))
-                     [{:clauses clauses :vars #{} :find-vars (vec find-vars)}]
+                     [{:indices (range (count clauses)) :vars #{} :find-vars (vec find-vars)}]
                      components)
         post-filters (vec (keep-indexed
-                           (fn [i c] (when (nth post-filter? i) c))
+                           (fn [i _] (when (nth post-filter? i) i))
                            clauses))]
     {:components components
      :post-filters post-filters}))
@@ -7071,7 +7139,7 @@
                        {:keys [components post-filters]}
                        ;; Pure function of form + binding SHAPE — memoized:
                        ;; ran on every call before (12% of point-query CPU).
-                       (form-memo [::components (QueryFormKey. (:where query)) in-bound-vars
+                       (form-memo [::components (QueryFormKey. (:where query) nil) in-bound-vars
                                    find-var-syms in-rel-var-sets]
                                   #(connected-components (:where query) in-bound-vars
                                                          find-var-syms in-rel-var-sets))]
@@ -7086,7 +7154,9 @@
                      ;; merged wide tuples carry every value the
                      ;; post-filter evaluator needs. After filtering, we
                      ;; project back down to the user's find layout.
-                     (let [post-filter-vars (into #{}
+                     (let [where (vec (:where query))
+                           post-filters (mapv where post-filters)
+                           post-filter-vars (into #{}
                                                   (mapcat (comp :vars analyze/classify-clause))
                                                   post-filters)
                            extended-find
@@ -7111,10 +7181,10 @@
                            component-inputs (some-> carried-inputs (dissoc :fn-counts))
                            sub-results
                            (mapv
-                            (fn [{:keys [clauses]} sub-find]
+                            (fn [{:keys [indices]} sub-find]
                               (let [sub-q (-> query
                                               (assoc :find sub-find)
-                                              (assoc :where (vec clauses)))
+                                              (assoc :where (mapv where indices)))
                                     sub-input (-> query-map
                                                   (assoc :query sub-q)
                                                   ;; offset/limit/order-by apply to
@@ -7381,7 +7451,7 @@
           (recorded :bypass uncached)
           (let [non-db-args (vec (rest args))
                 cache-key (QueryFormKey. [query non-db-args offset limit order-by
-                                          *disable-planner* qr/*symbol-resolver*])
+                                          *disable-planner* qr/*symbol-resolver*] nil)
                 entry (result-cache-get db cache-key)]
             (if entry
               (recorded :hit (fn [] (:result entry)))

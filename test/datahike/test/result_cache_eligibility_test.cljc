@@ -4,6 +4,7 @@
       :clj [clojure.test :refer [is deftest]])
    [datahike.api :as d]
    [datahike.db :as db]
+   [datahike.metrics :as metrics]
    [datahike.query :as dq]))
 
 (defn- test-db []
@@ -49,3 +50,44 @@
             callback (fn [_] (swap! calls inc))]
         (binding [dq/*disable-planner* legacy?]
           (is (= [1 2] (repeatedly 2 #(d/q query database callback)))))))))
+
+(deftest reconstructed-forms-deliver-the-current-literal
+  (let [database (test-db)
+        a (vector 4321) b (vector 4321)
+        observe (fn [_ x] (identical? a x))
+        via-call (fn [x] {:find '[?r .] :in '[$ ?f]
+                          :where ['[_ :c/id ?n] [(list '?f '?n x) '?r]]})
+        via-rule (fn [x] {:find '[?r .] :in '[$ % ?f]
+                          :where ['[_ :c/id ?n] (list 'check '?f '?n x '?r)]})
+        rules '[[(check ?f ?n ?x ?r) [(?f ?n ?x) ?r]]]
+        via-aggregate (fn [x] {:find [(list 'aggregate '?f x '?n) '.]
+                               :in '[$ ?f] :where '[[_ :c/id ?n]]})]
+    (doseq [legacy? [true false] cache? [true false]]
+      (binding [dq/*disable-planner* legacy? dq/*query-result-cache?* cache?]
+        (doseq [[form args] [[via-call [observe]] [via-rule [rules observe]]
+                             [via-aggregate [(fn [x _] (identical? a x))]]]]
+          (let [plans (atom [])]
+            (with-redefs [metrics/query-planning! (fn [_ event _] (swap! plans conj event))]
+              (is (= [true false true]
+                     (mapv #(apply d/q (form %) database args) [a b a]))))
+            (when (and (not legacy?) (or (identical? form via-call) (identical? form via-rule)))
+              (is (= [:hit :hit] (vec (rest @plans)))))))))))
+
+(deftest parsed-aggregate-preserves-fixed-arguments
+  (let [database (test-db)
+        query (fn [x] {:find [['aggregate '?f x '?n] '.]
+                       :in '[$ ?f] :where '[[_ :c/id ?n]]})]
+    (doseq [allocate [#(vector 1234) #(symbol "_")]]
+      (let [a (allocate) b (allocate)
+            observe (fn [x _] (identical? a x))]
+        (is (= [true false] (mapv #(d/q (query %) database observe) [a b])))))))
+
+(deftest independent-components-read-the-current-clauses
+  (let [database (d/db-with (test-db) [[:db/add 2 :c/other "other"]])
+        a (vector 4321) b (vector 4321)
+        observe (fn [_ x] (identical? a x))
+        query (fn [x] {:find '[?id ?r] :in '[$ ?f]
+                       :where ['[_ :c/id ?id] '[_ :c/other ?n] [(list '?f '?n x) '?r]]})]
+    (binding [dq/*disable-planner* false dq/*query-result-cache?* false]
+      (is (= [#{["t1" true]} #{["t1" false]}]
+             (mapv #(d/q (query %) database observe) [a b]))))))
