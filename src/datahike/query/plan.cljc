@@ -913,7 +913,9 @@
                                  (long (* card pass-rate)))))
                            scan-card
                            merge-ops)
-        output-vars (into #{} (mapcat :vars) (into pattern-ops anti-ops))
+        ;; A successful anti-merge has no matching datom to project. Only
+        ;; positive patterns bind columns in the group's output relation.
+        output-vars (into #{} (mapcat :vars) pattern-ops)
         ;; Per-output-var cardinality. The group's output rel size is `group-card`,
         ;; which bounds every var the group produces. For tighter per-var bounds
         ;; we'd need to track which patterns produce which vars + their individual

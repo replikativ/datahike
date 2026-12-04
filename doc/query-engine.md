@@ -399,8 +399,9 @@ exception propagated by a predicate, a cancellation or a resource-limit error
 must reach the caller. Retrying the query on another executor can invoke the
 same predicate twice and even turn its first exception into a successful answer.
 
-The fused relation and columnar aggregate paths still have broad exception
-handlers that can trigger such a retry. The secondary-index aggregate path
+The fused relation executor checks the index before scanning and propagates
+execution errors. The columnar aggregate path still catches execution errors
+and can retry. The secondary-index aggregate path
 can also read filter rows before deciding whether it supports a predicate.
 These are known gaps in enforcement of this contract.
 

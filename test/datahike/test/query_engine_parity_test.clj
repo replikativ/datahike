@@ -553,3 +553,26 @@
         path (if (= :datahike.index/persistent-set (:index (:config db))) "direct" "relation")]
     (is (= #{["red" :color/red]} (base query db) (planner query db)))
     (is (.contains (d/explain query db) (str "path: " path)))))
+
+(def ^:dynamic *predicate-calls* nil)
+
+(defn fail-on-first-call [_]
+  (if (= 1 (swap! *predicate-calls* inc))
+    (throw (ex-info "first predicate failure" {:reason ::predicate-failed}))
+    true))
+
+(deftest a-fused-relation-propagates-the-first-predicate-error
+  (let [conn (fresh-conn)]
+    (try
+      (d/transact conn [{:db/ident :score :db/valueType :db.type/long
+                         :db/cardinality :db.cardinality/one}])
+      (d/transact conn [{:score 42}])
+      (doseq [engine [base planner]]
+        (binding [*predicate-calls* (atom 0)]
+          (let [query '[:find ?v . :where [?e :score ?v]
+                        [(datahike.test.query-engine-parity-test/fail-on-first-call ?v)]]
+                error (try (engine query (d/db conn)) nil
+                           (catch clojure.lang.ExceptionInfo e (ex-data e)))]
+            (is (= ::predicate-failed (:reason error)))
+            (is (= 1 @*predicate-calls*)))))
+      (finally (d/release conn)))))

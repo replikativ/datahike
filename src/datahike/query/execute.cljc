@@ -4591,14 +4591,11 @@
    pull, :with, or other post-processing still get the fused scan speed
    instead of the slow per-clause Relation pipeline.
    cancel: optional IDeref; see execute-plan-direct.
-   Returns nil if the plan can't be fused."
+   Returns nil when the plan or index is ineligible. Once scanning starts,
+   errors propagate to the caller so predicates are evaluated only once per attempt."
   [plan db cancel]
   (let [ops (:ops plan)
         groups (filterv #(#{:entity-group :pattern-scan} (:op %)) ops)]
-    ;; Every ineligibility test is a GATE, not a thrown signal: the caller wraps
-    ;; this in a broad catch that turns any exception into "not fusable", so a
-    ;; throw here is indistinguishable from a genuine fused-scan failure — which
-    ;; would then surface as an unexplained slowdown instead of an error.
     (when (and (nil? resource/*max-intermediate-slots*)
                (not (:has-passthrough? plan))
                ;; direct-rel only handles pure group plans — no predicates/functions
@@ -4616,17 +4613,17 @@
                ;; annihilates the result. Hand those to execute-plan, which
                ;; represents the satisfied case as one empty tuple.
                (every? #(seq (:vars %)) groups))
-      (let [all-vars (vec (distinct (mapcat :vars groups)))]
-        (when (= 1 (count groups))
-          (let [g (first groups)
+      (let [ti (temporal-info db)]
+        (when (direct-index? (or (:origin-db ti) db))
+          (let [all-vars (vec (distinct (mapcat :vars groups)))
+                g (first groups)
                 scan-op (entity-group-scan-op g)
                 merge-ops (entity-group-merge-ops g)
                 result-list (make-result-list 4000)]
-            (let [ti (temporal-info db)]
-              (execute-group-direct db scan-op merge-ops all-vars nil
-                                    result-list nil 0 nil 0 -1 nil
-                                    :temporal ti :pipeline (:pipeline g)
-                                    :cancel cancel))
+            (execute-group-direct db scan-op merge-ops all-vars nil
+                                  result-list nil 0 nil 0 -1 nil
+                                  :temporal ti :pipeline (:pipeline g)
+                                  :cancel cancel)
             ;; Apply attached predicates (group-level filters from Step 4c)
             (when-let [attached (seq (:attached-preds g))]
               (let [var-index (into {} (map-indexed (fn [i v] [v i])) all-vars)]
