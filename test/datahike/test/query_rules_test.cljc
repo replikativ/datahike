@@ -459,6 +459,37 @@
         (is (= #{[1 2] [2 3]}
                (set (d/q '[:find ?a ?b :in $ % :where (p ?a ?b)] db rules))))))))
 
+(deftest swapped-recursive-endpoint
+  (let [graph (d/db-with (db/empty-db {:edge {:db/valueType :db.type/ref
+                                              :db/cardinality :db.cardinality/many}})
+                         [[:db/add 1 :edge 2] [:db/add 2 :edge 3]])
+        rules '[[(r ?a ?b) [?a :edge ?b]]
+                [(r ?a ?b) [?a :edge ?m] (r ?b ?m)]]]
+    (is (= #{[1] [2]} (d/q '[:find ?v :in $ % :where (r 1 ?v)] graph rules)))))
+
+(deftest grounded-edge-closure
+  (let [graph (d/db-with (db/empty-db {})
+                         [[:db/add 101 :from 1] [:db/add 101 :to 2]
+                          [:db/add 102 :from 2] [:db/add 102 :to 1]
+                          [:db/add 103 :from 2] [:db/add 103 :to 3]])
+        base '[(r ?a ?b) [?edge :from ?a] [?edge :to ?b]]]
+    (doseq [step '[[(r ?x ?y) [?e :from ?x] [?e :to ?m] (r ?m ?y)]
+                   [(r ?x ?y) (r ?x ?m) [?e :from ?m] [?e :to ?y]]]]
+      (let [rules [base step]]
+        (is (= #{[1] [2] [3]} (d/q '[:find ?v :in $ % :where (r 1 ?v)] graph rules)))
+        (is (= #{[1] [2]} (d/q '[:find ?v :in $ % :where (r ?v 3)] graph rules)))
+        (is (empty? (d/q '[:find ?v :in $ % :where (r 3 ?v)] graph rules)))))))
+
+#?(:clj
+   (deftest grounded-closure-preserves-observable-output
+     (let [graph (d/db-with (db/empty-db {})
+                            [[:db/add 101 :from 10] [:db/add 101 :to 1.0M]
+                             [:db/add 102 :from 10] [:db/add 102 :to 1.00M]])
+           rules '[[(r ?x ?y) [?e :from ?x] [?e :to ?y]]
+                   [(r ?x ?y) [?e :from ?x] [?e :to ?m] (r ?m ?y)]]]
+       (is (= #{["1.0"] ["1.00"]}
+              (d/q '[:find ?text :in $ % :where (r 10 ?v) [(str ?v) ?text]] graph rules))))))
+
 (deftest test-recursive-rule-filtered-traversal
   ;; A filtered traversal — the step is a SUBSET of the base relation — is one
   ;; of the most common recursive shapes. Demand harvested from the base case is

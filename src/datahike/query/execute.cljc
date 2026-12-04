@@ -5567,6 +5567,26 @@
         (when (.add demand-set v)
           (.add new-batch v))))))
 
+(defn- execute-ground-closure
+  "Evaluate E+ from one endpoint. Each round uses the planned edge relation to
+   extend the previous round's new endpoints. Only nonempty paths produce answers."
+  [db ctx plan head-vars call-args ground-pos]
+  (let [output-pos (- 1 ground-pos)
+        input (nth head-vars ground-pos)
+        output (nth head-vars output-pos)
+        body-ctx (assoc ctx :rels [] :consts {})
+        cancel (:cancel ctx)
+        seen #?(:clj (java.util.HashSet.) :cljs (js/Set.))]
+    (loop [frontier (values-rel input [(nth call-args ground-pos)])
+           answers []]
+      (check-cancel! cancel)
+      (let [edges (execute-branch-plans db [plan] (assoc body-ctx :rels [frontier]) head-vars)
+            fresh (:tuples (rel-dedup-into! edges [output] seen))]
+        (if (seq fresh)
+          (recur (rel-from-tuples [input] fresh) (into answers fresh))
+          (update ctx :rels rel/collapse-rels
+                  (rel-from-tuples [(nth call-args output-pos)] answers)))))))
+
 (defn- execute-recursive-rule
   "Execute a recursive rule via semi-naive fixpoint with clause versions.
    Uses Soufflé-style delta iteration:
@@ -5637,6 +5657,9 @@
                                               (:ops plan)))
                                       (:rec-clause-versions (get scc-rule-plans rn))))
                               scc-rule-names))
+        closure-domain (get-in scc-rule-plans [rule-name :closure-domain])
+        ground-pos (when (and closure-domain (= 1 (count (filter analyze/free-var? call-args))))
+                     (if (analyze/free-var? (first call-args)) 1 0))
         demand-head-vars (:demand-head-vars demand-lookup)
         demand-driven? (boolean (seq demand-head-vars))
         ;; A self-call that transforms an input var with NOTHING bounding it has
@@ -5651,13 +5674,21 @@
                                              (some :demand-unbounded? (:ops plan)))
                                            (:rec-clause-versions (get scc-rule-plans rn))))
                                    scc-rule-names)))]
-    (if (or (nil? scc-rule-plans) (= :unresolvable pass-rels) demand-unbounded?)
+    (cond
+      (and (some? ground-pos)
+           (or (= :value closure-domain) (integer? (nth call-args ground-pos)))
+           (nil? pass-rels)
+           (nil? resource/*max-intermediate-slots*))
+      (execute-ground-closure db ctx (first (:base-plans op)) head-vars call-args ground-pos)
+
+      (or (nil? scc-rule-plans) (= :unresolvable pass-rels) demand-unbounded?)
       ;; No pre-built plans — fall back to legacy
       (let [clause (:clause op)]
         (binding [rel/*implicit-source* db]
           (or (#?(:clj legacy/solve-rule :cljs (rel/get-legacy-fn :solve-rule)) ctx clause)
               (throw (ex-info "Cannot resolve any more clauses — insufficient rule bindings"
                               {:error :query/where :form clause})))))
+      :else
       ;; Semi-naive fixpoint over ALL SCC rules
       ;; Uses mutable HashSet for deduplication (avoids PersistentVector allocation)
       (let [;; The fixpoint computes the rule's relation INDEPENDENTLY of the call

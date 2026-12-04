@@ -544,6 +544,20 @@ Recursive rules use a delta-clause strategy:
 
 SCC detection identifies mutually recursive rule groups. Magic-set optimization restricts base-case scans when the caller provides bound variables.
 
+For a binary transitive closure with one fixed endpoint, the planner can keep a
+one-column delta. For example, to answer `(reach 10 ?y)`, it runs the edge plan
+from 10, then from each newly reached destination. A cycle adds 10 to the
+answers only if a nonempty path leads back to it. Fixing the other endpoint
+traverses the same edge relation in reverse.
+
+This requires the base and recursive step to describe the same datom patterns
+and the recursive call to carry one endpoint in the same argument position.
+Both endpoints must use a common comparison domain in the rule's source.
+For example, an ordinary value slot can store a lookup-ref vector literally,
+while an entity slot can resolve that vector to an ID. Such mixed rules use
+the general fixpoint. Queries with an intermediate-slot budget also use the
+general fixpoint for resource accounting.
+
 ### Recursive rules in the relational engine
 
 For a positive recursive group built from datom patterns and direct rule calls,
