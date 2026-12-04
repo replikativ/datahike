@@ -7342,6 +7342,10 @@
                          (dhm/query-engine! :secondary-index :aggregate)
                          (-post-process qfind result)))))))))))))
 
+(defn- query-failed! [started cache-status sampled? error]
+  (dhm/query! started cache-status :error sampled?)
+  (throw error))
+
 (defn- raw-q-unbounded [{:keys [query args stats? count-fns? offset limit order-by] :as query-map}]
   (let [sampled? (dhm/sample-query?)
         started (dhm/query-timer sampled?)
@@ -7351,8 +7355,7 @@
                        (dhm/query! started result-cache :success sampled?)
                        result)
                      (catch #?(:clj Exception :cljs :default) e
-                       (dhm/query! started result-cache :error sampled?)
-                       (throw e))))
+                       (query-failed! started result-cache sampled? e))))
         uncached (fn []
                    (binding [dhm/*record-query-metrics?* sampled?]
                      #?(:clj (or (when-not resource/*max-intermediate-slots*
@@ -7370,7 +7373,9 @@
             ;; One database input only: the key names that one by its mark,
             ;; and propagation follows writes to it alone.
             cacheable? (and (dbu/db? db) (instance? DB db) (ddb/snapshot-id db)
-                            (::result-cache? (memoized-parse-query query))
+                            (try (::result-cache? (memoized-parse-query query))
+                                 (catch #?(:clj Exception :cljs :default) e
+                                   (query-failed! started :miss sampled? e)))
                             (every? plain-input? (rest args)))]
         (if-not cacheable?
           (recorded :bypass uncached)
