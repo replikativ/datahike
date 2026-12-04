@@ -1260,15 +1260,17 @@
         rules '[[(r ?x ?y) [?e :from ?x] [?e :to ?y]]
                 [(r ?x ?y) [?e :from ?x] [?e :to ?m] (r ?m ?y)]]
         execute #'ex/execute-ground-closure
-        original @execute
-        sources (atom [])]
-    (binding [q/*query-result-cache?* false]
-      (with-redefs-fn {execute (fn [db & args]
-                                 (swap! sources conj db)
-                                 (apply original db args))}
-        (fn []
-          (is (= #{[2 3]}
-                 (d/q '[:find ?a ?b :in $ $other %
-                        :where (r 1 ?a) ($other r 1 ?b)]
-                      primary other rules))))))
-    (is (= [primary] @sources))))
+        original @execute]
+    (doseq [disable-planner? [false true]]
+      (let [sources (atom [])]
+        (binding [q/*disable-planner* disable-planner?
+                  q/*query-result-cache?* false]
+          (with-redefs-fn {execute (fn [db & args]
+                                     (swap! sources conj db)
+                                     (apply original db args))}
+            (fn []
+              (is (= #{[2 3]}
+                     (d/q '[:find ?a ?b :in $ $other %
+                            :where (r 1 ?a) ($other r 1 ?b)]
+                          primary other rules))))))
+        (is (= (if disable-planner? [] [primary]) @sources))))))
