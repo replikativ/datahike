@@ -286,6 +286,12 @@
          (or (analyze/quote-form? out)
              (and (not (symbol? out)) (not (sequential? out)))))))
 
+(defn- named-clause-head? [head]
+  (and (symbol? head)
+       (not (analyze/free-var? head))
+       (not= '_ head)
+       (not= \$ (first (name head)))))
+
 (defn- rule-call-args
   "The arguments of a rule call, or nil when `clause` is not one.
 
@@ -300,10 +306,7 @@
   (when (sequential? clause)
     (let [call (if (source-prefixed-clause? clause) (rest clause) clause)
           head (first call)]
-      (when (and (symbol? head)
-                 (not (analyze/free-var? head))
-                 (not= '_ head)
-                 (not= \$ (first (name head)))
+      (when (and (named-clause-head? head)
                  (not (#{'not 'not-join 'and 'or 'or-join} head)))
         (vec (rest call))))))
 
@@ -4430,9 +4433,10 @@
                       (= \$ (first s))))
                (let [src-sym (first clause)
                      src-db (if sources (get sources src-sym resolve-db) resolve-db)
-                     ;; A vector is a data pattern, while a list can be a
-                     ;; scoped clause or rule call with its own binding forms.
-                     inner (if (vector? clause) (vec (rest clause)) (rest clause))]
+                     ;; Lists and vectors are both valid surface forms. Walk
+                     ;; named operators and rules as calls, data patterns as vectors.
+                     body (rest clause)
+                     inner (if (named-clause-head? (first body)) (seq body) (vec body))]
                  (cons src-sym (resolve-clause src-db inner)))
 
               ;; Data pattern: [e a v ...]

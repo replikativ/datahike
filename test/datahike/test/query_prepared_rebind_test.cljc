@@ -193,6 +193,16 @@
             (is (= (same #{[lookup "a"]})
                    (answers (conj query '[?e :uid "a"]) db input)) (pr-str [refs? form :join]))))))))
 
+(deftest source-qualified-patterns-accept-list-and-vector-spellings
+  (let [db (test-db)]
+    (doseq [pattern [#(apply list %) vec]]
+      (is (= (same #{[1]})
+             (answers [:find '?e :in '$ '$b :where (pattern '[$b ?e :friend [:db/ident :person/carol]])]
+                      db db)))
+      (is (= (same #{["alice"]})
+             (answers [:find '?name :in '$ '$b :where (pattern '[$b [:uid "u0"] :name ?name])]
+                      db db))))))
+
 (deftest ident-and-eid-inputs-retain-separate-rows
   (let [db (test-db)
         query '[:find ?k ?e :in $ [?k ...] :where [?e :friend ?k]]]
