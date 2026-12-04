@@ -4430,9 +4430,10 @@
                       (= \$ (first s))))
                (let [src-sym (first clause)
                      src-db (if sources (get sources src-sym resolve-db) resolve-db)
-                     inner-pattern (vec (rest clause))
-                     resolved-inner (resolve-clause src-db inner-pattern)]
-                 (cons src-sym resolved-inner))
+                     ;; A vector is a data pattern, while a list can be a
+                     ;; scoped clause or rule call with its own binding forms.
+                     inner (if (vector? clause) (vec (rest clause)) (rest clause))]
+                 (cons src-sym (resolve-clause src-db inner)))
 
               ;; Data pattern: [e a v ...]
                (and (vector? clause) (not (sequential? (first clause))))
