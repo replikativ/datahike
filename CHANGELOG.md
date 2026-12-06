@@ -23,6 +23,17 @@ When something is added, it's typically marked *Experimental*. When the API cont
   over Kabel (transaction reports) still carry the sending process's config.
   (0.8, [#1268])
 
+- **Kabel no longer sends the sender's store credentials to peers** — a
+  database value or transaction report sent over Kabel carried the sending
+  process's full config, so a server broadcasting transactions to its clients,
+  browsers included, sent them its own store credentials and writer settings.
+  The wire now carries the same reduced config as a stored record. Peers look
+  their store up by `[:config :store :id]`, which is kept, and connections
+  already replace the received config with their own. Creating a database
+  over Kabel still sends the client's store config to the server on purpose.
+  Rotate credentials that a server's store config held inline.
+  (0.8, [#TODO])
+
 - The relational query engine terminates on finite left-recursive reachability
   queries, including cyclic graphs and rules with required inputs. Positive
   recursive rules over datom patterns share answers between recursive calls.
