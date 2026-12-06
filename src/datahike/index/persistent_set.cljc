@@ -281,6 +281,47 @@
               (recur (into pending (map #(vector % nil)) children) acc)))))
       (persistent! acc))))
 
+(defn durable-graph
+  "The stored branch nodes reachable from `pset`'s flushed root that `known?`
+   does not already hold, as `{address children}`, together with the root
+   address: `{:root address :nodes {address children}}`. Leaves are named as
+   children, never read.
+
+   A known address is not read and its children are not followed: a stored
+   node is immutable under its address, so its subtree is already known. That
+   is what lets an incremental collector read only the nodes a round has not
+   seen. It holds only while addresses are never reused (no freelist), which
+   the incremental collector's store gate requires; the shadow collector checks
+   it against a full walk.
+
+   The root may be fused into the commit record; then only `pset`'s seeded copy
+   has it, exactly as in `mark`."
+  [pset known?]
+  (let [address #?(:clj (.-_address ^PersistentSortedSet pset) :cljs (.-address pset))
+        storage #?(:clj (.-_storage ^PersistentSortedSet pset) :cljs (.-storage pset))
+        store (durable-store storage)]
+    (when-not address
+      (throw (ex-info "Index needs to be properly flushed before marking."
+                      {:type :flush-before-marking})))
+    (when-not store
+      (throw (ex-info "Index has no durable store to walk."
+                      {:type :datahike/gc-no-durable-store})))
+    (loop [pending [[address #?(:clj #(.root ^PersistentSortedSet pset) :cljs #(.-root pset))]]
+           acc (transient {})]
+      (if-let [[a node] (peek pending)]
+        (let [pending (pop pending)]
+          (if (or (known? a) (contains? acc a))
+            (recur pending acc)
+            (let [node (if (fn? node)
+                         (or (k/get store a nil {:sync? true}) (node))
+                         (k/get store a nil {:sync? true}))
+                  {:keys [level children]} (stored-child-addresses node a)
+                  acc (assoc! acc a children)]
+              (if (= 1 level)
+                (recur pending acc)
+                (recur (into pending (map #(vector % nil)) children) acc)))))
+        {:root address :nodes (persistent! acc)}))))
+
 (defn mark [pset]
   ;; The flushed root address is `_address` on the JVM PersistentSortedSet but
   ;; `address` on the cljs BTSet (see -merkle-root below) — reading the bare

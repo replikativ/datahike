@@ -1,6 +1,6 @@
 # Incremental GC: retention contract
 
-Status: draft v8, after seven review rounds and a survey of the
+Status: draft v9, after seven review rounds and a survey of the
 secondary-index providers. This page fixes **what** the incremental collector
 guarantees and **what** it requires from writers and providers. Each mechanism
 must name the failing schedule it prevents.
@@ -106,6 +106,48 @@ Both pointer types must be decodable from the primary indexes. A store-ref or
 commit-pointer attribute stored only in a secondary index is refused. A commit
 pointer requires a durable commit record (`:commit-graph? true`); a target
 without one is refused rather than published.
+
+## 1a. Retention policy and reader windows
+
+**Per-branch windows.** Retention is configured per branch, with a default:
+`{:default R, :branches {b R_b}}`. A window is a duration, or `:forever` for
+opt-in full history (for example an audit branch). The round's cutoff for
+branch `b` is `T₀ − R_b`; a `:forever` branch walks its whole ancestry. Each
+branch has its own durable high-water mark (section 4). A registry entry
+(pin, ref, checkpoint) is retained while present, and a ref walks its
+ancestry under the default window. Today's single `remove-before` is the
+special case of one window for all branches.
+
+**Reader guarantee.** A commit inside the window keeps each immediate parent,
+so a commit stays retained for `R_b` after the commit that **superseded** it,
+not after its own creation:
+
+> A snapshot that was a branch head at time `t` stays fully readable at least
+> until `t + R_b`, without any coordination with the collector, unless the
+> branch is deleted or reset past it in the meantime.
+
+This is what makes open-ended access to commit IDs and branches possible:
+- another party can hold a commit ID and read it at any time within that
+  window;
+- a party that needs longer takes a pin or ref, which lasts until released
+  (leases end only by reaping, section 4);
+- with `R_b = 0`, only the current head is retained, and a reader of a
+  superseded head has no guarantee: it must pin.
+
+A deployment chooses `R_b` to cover its slowest expected reader. Readers
+never write and never take intents.
+
+**Scheduling.** A round's cost is proportional to what changed since the
+previous round, plus a traversal of retained roots in memory. Its work is
+sliced, and progress persists at slice boundaries. So rounds can run at any
+interval: every few minutes, hourly or daily, from the background runner
+(`start-background-gc!`) as configuration. The interval trades reclamation
+latency against per-round overhead, never safety. Requirements on the
+interval:
+- reconciliation (the full listing) runs on its own, much longer interval;
+- the floor `F` must exceed `W + D + S` whatever the interval;
+- reclamation of an object takes at most one interval after it becomes
+  eligible.
 
 ## 2. Key classes
 
