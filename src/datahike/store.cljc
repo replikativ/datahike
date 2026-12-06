@@ -68,6 +68,49 @@
     config
     (update config :store with-compressor default-compressor)))
 
+;; =============================================================================
+;; Config as a stored record keeps it
+;; =============================================================================
+
+(def ^:private process-local-config-keys
+  "Top-level config keys that describe the process that connected, not the
+   database. Every 0.8 connect ignores them in a stored config
+   (`ensure-stored-config-consistency` drops the cache sizes and always drops
+   `:writer`; `:allow-unsafe-config` switches the comparison off), and readers
+   of a stored record default them when absent. `:writer` can carry a remote
+   writer's token.
+
+   A deny-list on purpose: a key connect compares that a record no longer
+   carried would make every connect naming it fail, on this release and on
+   earlier ones."
+  [:writer :search-cache-size :store-cache-size :allow-unsafe-config])
+
+(defn- store-config->stored
+  "The part of a store config a stored record keeps: `:backend` and `:id`, the
+   store's identity (audit, connect's identity check and GC read them from a
+   record), plus the compressor the database writes with, which connect
+   adopts when its own store config names none. Everything else — paths, hosts,
+   buckets, users, passwords, keys, tier configs, encryption settings — belongs
+   to the process that opens the store and is not written into it."
+  [store-config]
+  (when store-config
+    (let [compressor (configured-compressor store-config)]
+      (cond-> (select-keys store-config [:backend :id])
+        compressor (with-compressor compressor)))))
+
+(defn config->stored
+  "`config` as a record written into the store keeps it: head and commit
+   records, and GC root records copied from them. The record keeps the
+   settings the database was created with, which connect compares or adopts;
+   the connecting process's store access details (credentials included) and
+   its process-local settings stay out. Idempotent, so a record copied from
+   another record (`versioning/branch!`, a GC pin) can pass through it again;
+   nil stays nil."
+  [config]
+  (when config
+    (cond-> (apply dissoc config process-local-config-keys)
+      (contains? config :store) (update :store store-config->stored))))
+
 (defn- apply-compressor
   "`raw-store` writing new values with the compressor `store-config` names for
   the store as a whole. konserve applies a compressor it is connected with

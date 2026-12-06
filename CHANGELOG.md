@@ -11,13 +11,16 @@ When something is added, it's typically marked *Experimental*. When the API cont
   wrote it, including its `:store` map (paths, hosts, users, a JDBC
   `:password`, access keys) and its `:writer` (a remote writer's token). Anyone
   who could read the store, or a replica synced from it, could read them. A
-  record now keeps `:backend`, `:id` and the compressor of `:store`, and drops
-  `:writer`, `:search-cache-size` and `:store-cache-size`; the creation
-  settings connect checks and adopts are kept, and the commit id is unchanged.
-  Releases of 0.8 before this one open the new records, and this one opens the
-  old. Records already written are immutable and keep what they hold until
-  garbage collection removes them, so rotate any credentials that were passed
-  inline in a store config. (0.8, [#1268])
+  record, and a GC root copied from one, now keeps `:backend`, `:id` and the
+  compressor of `:store`, and drops `:writer`, `:search-cache-size`,
+  `:store-cache-size` and `:allow-unsafe-config`; the creation settings
+  connect checks and adopts are kept, and commit ids are unchanged. Connect on
+  earlier 0.8 releases already ignores the dropped keys, and records written
+  before this change open as before. Those records are immutable and keep
+  what they hold until garbage collection removes them, so rotate any
+  credentials that were passed inline in a store config. Database values sent
+  over Kabel (transaction reports) still carry the sending process's config.
+  (0.8, [#1268])
 
 - The relational query engine terminates on finite left-recursive reachability
   queries, including cyclic graphs and rules with required inputs. Positive

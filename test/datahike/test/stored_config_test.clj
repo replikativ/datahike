@@ -7,6 +7,7 @@
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest testing is]]
             [datahike.api :as d]
+            [datahike.gc-roots :as roots]
             [datahike.versioning :as v]
             [konserve.core :as k])
   (:import [datahike.datom Datom]
@@ -90,6 +91,8 @@
                       :config {:encoding {:compressor {:type :none}}}}
                      (get-in r [:config :store])))
               (is (not (contains? (:config r) :writer)))
+              (is (not (contains? (:config r) :search-cache-size)))
+              (is (not (contains? (:config r) :store-cache-size)))
               (is (not (contains-secret? r))))
             (testing "the creation settings stay"
               (is (= {:keep-history? true :schema-flexibility :read :branch :db}
@@ -152,23 +155,40 @@
   (let [dir (fresh-dir "legacy")
         id (random-uuid)
         cfg (config dir id {:password secret
-                            :config {:encoding {:compressor {:type :none}}}})]
+                            :config {:encoding {:compressor {:type :none}}}})
+        legacy-config (fn [record]
+                        ;; What an earlier release wrote: the writing
+                        ;; process's whole config.
+                        (assoc record :config (-> (:config record)
+                                                  (assoc :store (:store cfg)
+                                                         :writer (:writer cfg)
+                                                         :search-cache-size 5
+                                                         :store-cache-size 77))))
+        legacy-cid (atom nil)]
     (d/create-database cfg)
     (let [conn (d/connect cfg)]
       (d/transact conn [{:name "a"}])
-      ;; What an earlier release wrote: the writing process's whole config.
       (let [store (:store @conn)
-            head (k/get store :db nil {:sync? true})
-            legacy (assoc head :config (-> (:config head)
-                                           (assoc :store (:store cfg)
-                                                  :writer (:writer cfg)
-                                                  :search-cache-size 5
-                                                  :store-cache-size 77)))]
-        (k/assoc store :db legacy {:sync? true}))
+            [head commit] (head-and-commit conn)]
+        (reset! legacy-cid (get-in head [:meta :datahike/commit-id]))
+        (k/assoc store @legacy-cid (legacy-config commit) {:sync? true})
+        (k/assoc store :db (legacy-config head) {:sync? true})
+        (is (contains-secret? (k/get store :db nil {:sync? true}))
+            "the fixture holds the secret"))
       (d/release conn))
     (let [conn (d/connect (update cfg :store dissoc :password))]
       (testing "connect opens a legacy head"
         (is (= 1 (count (d/q '[:find ?e :where [?e :name _]] @conn)))))
+      (testing "a legacy commit opens as a db"
+        (is (= 1 (count (d/q '[:find ?e :where [?e :name _]]
+                             (v/commit-as-db conn @legacy-cid))))))
+      (testing "a GC pin copied from a legacy commit does not copy the credentials"
+        (let [root-id (roots/pin! @conn {} {:sync? true})
+              r (k/get (:store @conn) (roots/record-key root-id) nil {:sync? true})]
+          (is (= @legacy-cid (get-in r [:meta :datahike/commit-id])))
+          (is (not (contains-secret? r)))
+          (is (not (contains? (:config r) :writer)))
+          (roots/release! @conn root-id {:sync? true})))
       (testing "a branch made from it does not copy the credentials"
         (v/branch! conn :db :feature)
         (let [b (k/get (:store @conn) :feature nil {:sync? true})]
@@ -185,4 +205,29 @@
               db (v/commit-as-db conn cid)]
           (is (= 2 (count (d/q '[:find ?e :where [?e :name _]] db))))))
       (d/release conn))
+    (d/delete-database cfg)))
+
+(deftest force-branch-and-unsafe-flag
+  (let [dir (fresh-dir "force")
+        id (random-uuid)
+        cfg (assoc (config dir id {:password secret})
+                   :allow-unsafe-config true)]
+    (d/create-database cfg)
+    (let [conn (d/connect cfg)]
+      (d/transact conn [{:name "a"}])
+      (testing "force-branch! writes clean records"
+        (v/force-branch! @conn :forced #{:db})
+        (let [store (:store @conn)
+              head (k/get store :forced nil {:sync? true})
+              commit (k/get store (get-in head [:meta :datahike/commit-id]) nil {:sync? true})]
+          (doseq [r [head commit]]
+            (is (= :forced (get-in r [:config :branch])))
+            (is (not (contains-secret? r)))
+            (is (not (contains? (:config r) :writer)))
+            (is (not (contains? (:config r) :allow-unsafe-config))))))
+      (d/release conn))
+    (testing "a reconnect without :allow-unsafe-config is not refused for it"
+      (let [conn (d/connect (dissoc cfg :allow-unsafe-config))]
+        (is (= 1 (count (d/q '[:find ?e :where [?e :name _]] @conn))))
+        (d/release conn)))
     (d/delete-database cfg)))
