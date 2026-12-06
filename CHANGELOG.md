@@ -17,7 +17,7 @@ When something is added, it's typically marked *Experimental*. When the API cont
   Releases of 0.8 before this one open the new records, and this one opens the
   old. Records already written are immutable and keep what they hold until
   garbage collection removes them, so rotate any credentials that were passed
-  inline in a store config. (0.8, [#TODO])
+  inline in a store config. (0.8, [#1268])
 
 - The relational query engine terminates on finite left-recursive reachability
   queries, including cyclic graphs and rules with required inputs. Positive
@@ -1543,7 +1543,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 - generalize interface to indices
 - integration factui/reactive?
 
-[#TODO]: https://github.com/replikativ/datahike/pull/TODO
+[#1268]: https://github.com/replikativ/datahike/pull/1268
 [#1237]: https://github.com/replikativ/datahike/pull/1237
 [#1095]: https://github.com/replikativ/datahike/issues/1095
 [#1240]: https://github.com/replikativ/datahike/pull/1240
