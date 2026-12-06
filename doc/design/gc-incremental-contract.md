@@ -1,9 +1,13 @@
 # Incremental GC: retention contract
 
-Status: draft v5, after four review rounds and a survey of the secondary-index
+Status: draft v6, after five review rounds and a survey of the secondary-index
 providers. This page fixes **what** the incremental collector guarantees and
 **what** it requires from writers and providers. Each mechanism must name the
-failing schedule it prevents.
+failing schedule it prevents. The executable model in `formal/gcmodel` replays
+those schedules: every rule below that names a model switch is safe with the
+rule on and loses data with it off. The model does not yet cover intent and
+arm expiry, waiters, the retention high-water mark, time-bounded ancestry,
+pointer datoms or crash recovery.
 
 ## Starting point
 
@@ -26,42 +30,65 @@ Retention is reachability in a typed graph. Each edge type has a decoder:
 | tree | commit record → primary and temporal index roots, schema | commit record |
 | child | index node → children, including diff-buffer anchors | node |
 | store pointer | datom of a store-ref attribute → blob | schema and datom |
-| commit pointer | datom of a commit-pointer attribute → commit (snapshot only, not its ancestry) | schema and datom |
+| commit pointer | datom of a commit-pointer attribute → commit (snapshot mode) | schema and datom |
 | secondary | commit record → secondary generation → its pages in the same store | provider (section 6) |
 | external | commit record → secondary generation in another store | provider; the owner of that store collects it (section 6) |
-| parent | commit record → each parent commit, including explicit merge and reset parents | commit record |
+| parent | commit record → each parent commit, **with a mode** | commit record |
 | literal keys | checkpoint root → the keys it lists (e.g. an import's in-flight pages) | checkpoint record |
 
+**Traversal modes.** A commit is visited in one of two modes:
+- **snapshot**: its tree, secondary, external and pointer edges;
+- **ancestry**: all of that, plus each parent edge, which is then walked in the
+  mode the edge itself carries.
+
+Every other edge leads to a snapshot visit. A commit pointer retains its
+target's snapshot, never its ancestry.
+
+**A parent edge carries the mode of the handle it came from.** A branch head
+carries a mode too: ancestry normally, snapshot when the branch was forked
+from a snapshot root (a pin). The first commit on such a branch records its
+parent edge in snapshot mode, and so does a merge that takes that branch's
+head as a parent. The boundary therefore travels with the edge, through later
+commits, forks and merges, and never cuts another path's ancestry: if `C` is
+reached both through a snapshot edge and through a branch's own history, the
+ancestry path still retains `C`'s parents. (Model: `:typed-parents`.)
+
 A **retained root** is:
-1. the head of every branch in `:branches`;
-2. a commit reachable from such a head through the commit graph, down to the
-   round's retention cutoff;
-3. a durable root (pin, checkpoint, ref) whose lease has not expired, plus the
-   reap grace.
+1. the head of every branch in `:branches`, in the head's mode;
+2. a commit reachable from such a head in ancestry mode, down to the round's
+   retention cutoff. A commit inside the window keeps **each** of its
+   immediate parents, including every parent outside the window;
+3. a registry entry (pin, checkpoint, ref) that is **present**, in the mode
+   recorded in the entry (section 4 on leases).
 
 Everything reachable from a retained root is retained, **transitively through
 pointers**: a commit pointed to by a retained commit is retained, whatever its
-age. The retention boundary is the one the current walker uses: a commit inside
-the window keeps its first parent outside the window.
+age.
 
 Both pointer types must be decodable from the primary indexes. A store-ref or
 commit-pointer attribute stored only in a secondary index is refused. A commit
-pointer requires a durable commit record (`:commit-graph? true`).
+pointer requires a durable commit record (`:commit-graph? true`); a target
+without one is refused rather than published.
 
 ## 2. Key classes
 
 | Class | Examples | Deleted by the incremental collector? |
 |---|---|---|
-| **I. Fresh** | index nodes and secondary pages written by a fresh allocator (a new random UUID per write) | Yes, under section 7. A key never names two objects, so a replayed delete can only hit garbage. |
+| **I. Fresh** | index nodes and secondary pages written by a fresh allocator (a new random UUID per write) | Yes, under sections 5 and 7. A key never names two objects, so a replayed delete can only hit garbage. |
 | **II. Content-derived** | store-ref blobs, schema metadata, commit records, Scriptum blobs and snapshots, anything under `:crypto-hash? true` | No. A later writer can write the same key again, and Konserve deletes unconditionally. |
-| **III. Mutable** | branch heads, `:branches`, the root registry and root records, collector state | Never by any sweep. |
+| **III. Mutable** | branch heads, `:branches`, the root registry and root records, the control record, collector state | Never by any sweep. |
 
 A listed key is class I only with **allocation provenance**: fresh allocation
 writes into a recognizable key namespace (for example reserved UUID bits),
 enabled when a store is created. Keys without that marker are treated as
-class II. Existing stores become collectable incrementally after a one-time
-adoption pass, which runs the full collector. A conditional delete in Konserve
-(delete only the incarnation that was selected) would let class II join later.
+class II. A conditional delete in Konserve (delete only the incarnation that
+was selected) would let class II join later.
+
+**Adoption.** An existing store becomes collectable incrementally after a
+one-time adoption pass. That pass walks the **new typed graph** of section 1,
+including commit pointers into their targets' snapshots and literal checkpoint
+keys, under the capture rules of section 4. Today's `gc-storage!` walker does
+not follow commit pointers and must not be used for adoption.
 
 ## 3. Per-root closures
 
@@ -76,6 +103,8 @@ sorted sets of addresses that share pages between roots. A closure is computed
 - **Never by subtracting an edge's target.** Removing one pointer to `T` does
   not remove `closure(T)`: another datom, another root or an ancestor may still
   reach it. Membership is decided against all current edges.
+- **Per mode.** A commit's snapshot closure and its ancestry closure are
+  different sets. A root contributes the closure of its mode only.
 - **Shared by identity.** A secondary generation, a commit named by a pointer,
   and an immutable subtree are each one closure, reused by every root that
   reaches them.
@@ -85,86 +114,163 @@ sorted sets of addresses that share pages between roots. A closure is computed
 **Candidates** are addresses in closures of roots that left retention, minus
 the closures of all retained roots, with membership tested exactly (for an
 index node, by descending each live tree along the node's key range). A
-candidate that is still younger than the floor stays in a **persisted pending
-set** until it is old enough or reachable again; pending candidates are
-rechecked against the current capture on every resume.
+candidate that is still younger than the sweep cutoff stays in a **persisted
+pending set** until it is old enough or reachable again.
 
-A **periodic reconciliation** lists all class I objects and deletes those
-unreachable from the current capture and older than the floor. It catches
-crash orphans and anything the release-driven path missed (a checkpoint created
-and released between two captures). It is the only full scan; it runs rarely,
-in the background, and resumably.
+**Every delete batch is decided against its own capture.** A batch contains
+only candidates that are unreachable from that batch's coherent capture and
+older than that batch's persisted sweep cutoff. Pending candidates are
+rechecked against the current capture on every resume; a listing only
+proposes candidates.
+
+A **periodic reconciliation** lists all class I objects and proposes those
+unreachable from the current capture and older than the sweep cutoff, as
+candidates for a batch like any other. It catches crash orphans, half-written
+root operations and anything the release-driven path missed (a checkpoint
+created and released between two captures). It is the only full scan; it runs
+rarely, in the background, and resumably.
 
 ## 4. Root capture
 
 Every root source (each branch head, `:branches`, the root registry, each root
-record) has a Konserve revision, a token minted on every write that never
-repeats. A capture:
+record, and the control record of section 5) has a Konserve revision, a token
+minted on every write that never repeats. A capture:
 
-1. reads `:branches` and the registry with their revisions, then each listed
-   head and record with its own revision;
+1. reads the control record, `:branches` and the registry with their
+   revisions, then each listed head and record with its own revision;
 2. rereads every token;
 3. is **coherent** when every token is unchanged. The boundary between the two
    passes is the snapshot instant. The mark walks exactly the captured bytes.
 
 Because revisions never repeat, no chain of changes can return the state to
-an identical one unnoticed. A missing listed record, a store without
-revisions, or an exhausted retry budget prevents the next delete, also on
-resume. An absent registry is created empty once and never removed, so its
-absence cannot repeat.
+an identical one unnoticed (model: `:capture :revisions`; with value
+comparison the ABA chain of round 2 loses a page). A missing listed record, a
+store without revisions, or an exhausted retry budget prevents the next delete,
+also on resume. An absent registry is created empty once and never removed, so
+its absence cannot repeat.
 
-The retention cutoff and the sweep cutoff are fixed at the start of a round
-and persisted with its checkpoint before its first delete. Once a delete was
-issued, no later round may move the retention cutoff back behind it.
+**Leases end only by reaping.** A registry entry retains its targets while it
+is **present**, whether or not its lease has expired. Expiry only permits a
+reap: a revision-conditional removal of the entry. Renewal is a
+revision-conditional write, so it either lands before the reap (the entry
+stays) or fails. A capture never omits a present entry because of its expiry
+time: otherwise an entry omitted as expired and then renewed would retain
+pages the batch already deleted. The collector reaps before it captures.
+(Model: `:lease-by-presence`.)
 
-## 5. Root operations
+**Cutoffs.** The retention cutoff and the sweep cutoff are fixed at the start
+of a round and persisted with its checkpoint before its first delete. A
+**store-wide retention high-water mark**, a revisioned record, is advanced by
+CAS to the round's retention cutoff before the round issues its first delete.
+A round whose cutoff is behind the mark (an older round resumed after a newer
+one deleted history) is abandoned and restarted with a fresh capture; it
+never reinstates a wider window.
 
-Operations that can make an old object newly reachable are **root operations**:
+## 5. Root operations and the edge-introduction rule
 
-- fork, branch reset, branch deletion, and any commit with an **explicit
-  parent** (`merge!`, a parent UUID passed to `transact`);
-- pin, ref, checkpoint creation and update, root release;
-- a commit that **adds a pointer** to something its parent does not reach
-  directly (below).
+### The invariant
 
-Root operations and the collector's destructive phase exclude each other
-through **one control record** with a revision:
+For a delete batch `B` with capture instant `t_B` and sweep cutoff `T_B`, write
+`R(t_B)` for the set retained at `t_B`. The collector maintains:
 
-- A root operation registers an intent (a CAS on the control record), reads and
-  validates its source, writes its objects first and the pointer that makes
-  them reachable last, then clears the intent. A partial operation therefore
-  leaves only unreachable objects, never a visible half state.
-- The collector arms a delete batch by a CAS that finds no intent, takes a
-  coherent capture while armed, computes the batch, deletes, then disarms. An
-  intent registered after the arm loses its CAS and retries after the disarm.
-  Neither side waits while holding the record, so there is no deadlock; a
-  collector arms again only after a pending intent was given a turn, so a root
-  operation waits at most one batch.
-- Intents and armed batches carry the registering process's epoch and expire
-  at the floor, under the timing assumption of section 7. An operation that
-  finds its intent expired restarts from source validation.
+> **I(B).** At every instant after `t_B`, every object reachable from a
+> retained root, in the mode it is retained in, is in `R(t_B)` or was written
+> after `T_B`.
 
-**The key safety argument.** A batch only names objects unreachable from a
-capture taken with no root operation in flight. After it, a valid root
-operation can make reachable only objects retained in that capture or written
-fresh after it. Neither is in the batch. So a delete is harmless whenever it
-lands, including after collector takeover, and no bound on delete delivery is
-needed. This is the first statement to prove in the formal model.
+`B` contains only objects outside `R(t_B)` and written before `T_B`. So under
+`I(B)` no object of `B` is ever reachable again, and a delete of `B` is
+harmless **whenever it lands**: after the batch, after a disarm, after a
+collector takeover. No bound on delete delivery is needed. This is the
+statement to prove in the formal model; review round 5 showed that the
+stronger "anything newly reachable is retained or fresh" is false, because an
+ordinary commit may stage a page before `t_B` and publish it after.
 
-**Ordinary commits** (no explicit parents, no new pointers) never touch the
-control record. Branch deletion also writes the branch's head key, so a commit
-racing it fails its head CAS instead of being acknowledged on a withdrawn
-branch.
+`I(B)` holds at `t_B` by definition. A step can break it only by making
+something reachable, which happens in exactly three ways:
 
-**Pointer targets.** A commit may add a pointer, with no coordination, only to
-a target its parent already names **directly**: a datom of a pointer attribute
-in the parent with that value, found by an indexed lookup (pointer attributes
-must be indexed). Anything else, including a target reachable only through
-another pointer or through ancestry, must be given as a **handle**: a branch
-name, resolved to its head at publication, or a pin ID. That commit takes the
-root-operation path. A bare commit ID is refused, even if its bytes still
-exist. A branch created from a pin records that pin's commit as its ancestry
-boundary, which persists across its later commits.
+1. **Publishing an edge.** A head CAS, a registry write, a checkpoint update,
+   a pointer datom.
+2. **Reviving a root.** A renewal of an entry the capture did not retain.
+3. **Adding a retention mode.** Walking a retained commit's ancestry where it
+   was retained as a snapshot.
+
+### The edge-introduction rule
+
+> Every edge a publication introduces must point to an object that is
+>
+> - **covered**: reachable, in the mode the new edge will be walked in, from a
+>   source that is retained **at an instant inside the operation, with no
+>   capture between that instant and the publication landing**; or
+> - **fresh**: written by this operation within its window (section 7).
+
+Coverage by a retained source implies membership in `R(t_B) ∪ written after
+T_B` by `I(B)`, for every batch whose capture precedes that instant. No
+capture falls between that instant and the landing, so every later capture
+sees the publication itself. Freshness implies "written after `T_B`" under the
+timing assumption. Each operation below is an instance of the rule.
+
+**Ordinary commits** need no coordination. The source is the parent, which is
+the branch head at the instant of the head CAS, so the CAS itself supplies
+the "no capture between" condition. Inherited pages are covered by the parent
+in the parent's own mode. New pages are fresh. The rule therefore requires:
+- head fencing on every writer, with no unconditional head writes;
+- the fresh allocator with its freelist disabled;
+- no reuse of a page or generation the parent does not name (section 6).
+
+Branch deletion writes the branch's head key, so a commit racing it fails its
+head CAS instead of being acknowledged on a withdrawn branch.
+
+**Root operations** introduce edges whose source is not the destination head:
+- fork, branch reset, any commit with an **explicit parent** (`merge!`, a
+  parent passed to `transact`);
+- pin, ref, checkpoint creation and update;
+- a commit that adds a pointer its parent does not name directly.
+
+Such an operation registers an **intent** on the control record before it
+reads its source, and clears it after its publication lands. The collector
+captures only while no intent is registered, and the control record's revision
+is part of the capture. So no capture instant falls inside an operation. An
+operation writes its objects first and the edge that makes them reachable
+last, so a crash leaves only unreachable objects, which reconciliation finds.
+
+**What counts as coverage, per operation:**
+
+| Operation | Introduced edge | Covered when |
+|---|---|---|
+| fork from a branch or root | new head → source commit | the source is retained; the new head takes the **source's mode** |
+| merge, explicit parent | parent edge → source head | the source is named by a **handle** (a branch name resolved to its head, or a root ID), and the edge takes the handle's mode. Model: `:typed-parents` |
+| bare commit ID as parent | parent edge in ancestry mode | the ID's **ancestry closure** is retained, not merely the commit. In practice: refused, use a handle. Model: `:same-mode` |
+| pin, ref | entry → commit | the source is retained, and the entry's mode is **at most the source's mode**: a ref created from a snapshot pin is a snapshot. Model: `:mode-monotone` |
+| checkpoint update | entry → each listed key | each key is fresh, staged by this build within its window, or covered in snapshot mode. Existence of the key proves nothing. Model: `:key-proof` |
+| branch reset to a DB value | head → the value's commit | the value came from a handle (branch or root) that is retained; a bare value is refused |
+| commit pointer | datom → target commit (snapshot) | the parent has a datom **of a commit-pointer attribute** with that value (typed direct proof), or the target is given as a handle on the root-operation path. A store-ref datom with the same UUID proves nothing |
+| store-ref | datom → blob | blobs are class II and never deleted incrementally, so a first store-ref needs no proof. A fresh-allocated blob would need a checkpoint from upload to publication |
+| provider generation | commit → generation | the parent commit names that generation, or the generation is fresh (section 6). Reusing a sealed generation the parent does not name is refused. |
+
+**Withdrawals need no intent.** Root release, branch deletion and reaping
+only shrink retention; they change a revision, so a capture they overlap is
+incoherent and retries. (Model: withdrawals take no intent in the full rules.)
+
+**The collector is armed only for the capture.** It arms by a CAS that finds
+no live intent, captures, and disarms. It computes and issues the batch
+unarmed: by `I(B)`, root operations after the capture are harmless. A root
+operation therefore waits for at most **one capture**, never for a batch.
+(Model: `:arm-spans :capture`.)
+
+**Intents expire.** An intent records its owner's epoch and a stamp. Its
+window starts at the intent CAS: the operation checks, on its own clock,
+that at most `W` has passed before its final publication, or it discards its
+staged objects, re-registers and revalidates its source. The collector treats
+an intent as expired after `W + D + S` on its clock, and may then arm over it.
+Any publication of that operation has landed by then, or it will fail its
+window check. A crashed collector's arm expires the same way; root operations
+may take over an expired arm. A takeover is safe without timing, because a
+batch's capture either finished before the takeover or is incoherent (the
+control record's revision changed).
+
+**Fairness.** A root operation that finds the collector armed writes a
+**waiter** into the control record. The collector does not arm again while a
+waiter whose operation registered no intent yet is younger than `W`.
 
 ## 6. Provider contract
 
@@ -179,32 +285,44 @@ A secondary-index provider registers, in addition to today's descriptor:
   parent, so its closure follows from the parent's.
 - **Building generations** are covered by a validated checkpoint root, not by
   a store-wide sweep deferral (#1267).
-- **External generations.** After a coherent mark, the collector durably
-  publishes the retained external generations per external store, in a record
-  with a revision and its capture instant. The owner's collector retains that
-  set **plus every generation sealed after the capture instant**, so a
-  generation published after the last report is never swept before a later
-  report decides it (#1266).
-- **No native collection of a shared store.** A provider's own collector
-  refuses a store it does not exclusively own (stratum#45, scriptum#9).
+
+**Physical-page invariant.** Every class I page newly named by a commit is
+inherited from the generation its parent names, freshly written within the
+window, or covered by a validated checkpoint through publication. This holds
+for index nodes by construction. A provider that cannot guarantee it for a
+generation must rebuild the generation. Taking the root-operation path does
+not help: an intent excludes captures, but it proves no provenance. Generation
+markers, as Stratum and Scriptum expose them today, are not such a proof.
+
+**External generations.** A commit that publishes a generation in another
+store takes a **durable hold** on it in that store before the generation's first
+write. The hold is released only when Datahike has published a retention report
+whose capture started after the publication landed. After each coherent capture
+the collector publishes the retained external generations per external store, in
+a record with a revision and the capture's start. The owner's collector:
+1. reads the holds;
+2. reads the latest report;
+3. deletes only generations that are absent from the report, are not held, and
+   were written before its read of the holds.
+
+A seal time does not replace the hold. Suppose a generation is sealed before a
+capture, the capture misses it because the head does not name it yet, and the
+head names it afterwards. Nothing orders that generation against the report
+(#1266). (Model: `:ext-hold`.)
+
+**No native collection of a shared store.** A provider's own collector
+refuses a store it does not exclusively own (stratum#45, scriptum#9).
 
 No provider page may point at Datahike objects.
-
-**Physical-page invariant.** Every class I page newly named by an ordinary
-commit is inherited from its fenced parent, freshly written within the window,
-or covered by a validated checkpoint through publication. This holds for index
-nodes by construction. A provider must guarantee it for its generation, or
-the commit naming that generation takes the root-operation path. Incremental
-mode requires the fresh-key allocator with its freelist disabled, and head
-fencing on every writer (no unconditional head writes).
 
 ## 7. Timing assumption
 
 The sweep cutoff of a round is `T₀ − F`, taken on the collector's write clock
-before its capture, where `F` is the floor. Every publication, including
-staging steps of long builds and root operations, starts a window at its first
-write and checks its elapsed time on its own clock before publishing. Past `W`
-it discards the staged objects and restages.
+before its capture, where `F` is the floor. Every publication starts a window
+at its first write, or at its intent CAS for a root operation. This covers
+staging steps of long builds and root operations. Before publishing, it checks
+its elapsed time on its own clock. Past `W` it discards the staged objects and
+restages (and revalidates, for a root operation).
 
 > **Assumption:** `W + D + S < F`. `D` bounds the delay from passing the window
 > check to the publication landing (pauses, storage latency, retries). `S`
@@ -218,8 +336,8 @@ the assumption collects in its exclusive writer's process, where the safe point
 is exact.
 
 **Long builds** (`import-db`, bulk index builds, secondary backfills) keep
-their staged objects inside a registered checkpoint: each staging step lands in
-the checkpoint within `W` of its first write, and the final commit holds the
+their staged objects inside a registered checkpoint. Each staging step lands in
+the checkpoint within `W` of its first write. The final commit holds the
 checkpoint as its source through head publication. A build whose checkpoint
 cannot be registered aborts.
 
@@ -231,11 +349,14 @@ cannot be registered aborts.
   eventually deleted while collection keeps being scheduled and coherent
   captures succeed. An exact reconciliation runs at least once per configured
   interval, also on an idle store.
-- **Crash tolerance:** a resumed round reuses its persisted cutoffs, repeats
-  work, and never deletes what the interrupted run would not have.
+- **Crash tolerance:** a resumed round reuses its persisted cutoffs and its
+  batch membership, rechecked against its own capture, and never deletes what
+  the interrupted run would not have deleted from that capture. A round that
+  restarts with a fresh capture may legitimately select different garbage,
+  since roots may have been withdrawn in between.
 - **Writers:** ordinary commits read and write no collector state, take no
   locks and add only the window check. Root operations, which are rare, take
-  the control record.
+  the control record and wait for at most one capture.
 
 ## 9. Cost budgets
 
@@ -247,7 +368,7 @@ cannot be registered aborts.
 | Sweep | ∝ garbage produced; no store listing in steady state |
 | Orphan discovery | full listing, rare, background, resumable |
 | Writer, GC idle or active | p99 unchanged within noise |
-| Root operation during an armed batch | waits at most one batch |
+| Root operation during collection | waits at most one capture |
 
 Mark and sweep steps have a configurable bound on work per slice and persist
 progress at slice boundaries.
@@ -272,6 +393,10 @@ To be verified with repro tests before filing:
 5. `import-db` checkpoints: the cadence can skip a smaller family, creation and
    update fail open, a write does not check its registry entry is still live,
    and blob import names manifest IDs before restoring the bytes.
+6. `renew!` accepts a present entry after its expiry, while readers already
+   treat it as gone; a concurrent full GC can omit it and then see it renewed.
+7. A `:ref` created from a pin keeps the commit's parent edges, while the pin
+   strips them, so the ref retains ancestry the pin never protected.
 
 ## 11. Out of scope for the prototype
 
