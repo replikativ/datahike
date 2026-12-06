@@ -54,6 +54,13 @@ Datahike supports multiple storage backends via [konserve](https://github.com/re
 
 **For detailed backend selection guidance**, see [Storage Backends Documentation](./storage-backends.md).
 
+The database records its creation settings in each commit, so a later connect
+can check them. Of the `:store` map it records only `:backend`, `:id` and the
+compressor; paths, hosts, users, passwords and keys stay with the process that
+opens the store. Commits written by earlier releases hold the whole
+`:store` map of the process that wrote them and are immutable, so rotate any
+credentials that were passed inline.
+
 ### Environment Variable Configuration
 
 The database-default environment variables and equivalent Java system properties

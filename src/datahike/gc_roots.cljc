@@ -225,7 +225,10 @@
                           ;; record must not force every reader to guard nil.
                           (nil? (:datahike/created-at m)) (assoc :datahike/created-at stamp)
                           (nil? (:datahike/updated-at m)) (assoc :datahike/updated-at stamp))))
-        (cond-> (not= :ref kind) (update :meta dissoc :datahike/parents)))))
+        (cond-> (not= :ref kind) (update :meta dissoc :datahike/parents))
+        ;; A copy of a commit written by an earlier release would carry its
+        ;; writer's store credentials into a fresh key.
+        (cond-> (contains? record :config) (update :config ds/config->stored)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Lifecycle
@@ -337,7 +340,10 @@
    ;; record by VALUE, and two index trees holding the same datoms compare
    ;; equal even when their node addresses differ — without the stamp, a
    ;; rewritten checkpoint could look unchanged and its new nodes go unwalked.
-   (k/assoc (:store db) (record-key id) (assoc record :datahike.gc/rev (new-id)) opts)))
+   (k/assoc (:store db) (record-key id)
+            (cond-> (assoc record :datahike.gc/rev (new-id))
+              (contains? record :config) (update :config ds/config->stored))
+            opts)))
 
 (defn release!
   "Drop root `id`. Its record becomes ordinary garbage. Idempotent."

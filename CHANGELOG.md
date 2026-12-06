@@ -6,6 +6,23 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **Commits no longer record the connecting process's store credentials** —
+  every head and commit record stored the full config of the process that
+  wrote it, including its `:store` map (paths, hosts, users, a JDBC
+  `:password`, access keys) and its `:writer` (a remote writer's token). Anyone
+  who could read the store, or a replica synced from it, could read them. A
+  record, and a GC root copied from one, now keeps `:backend`, `:id` and the
+  compressor of `:store`, and drops `:writer`, `:remote-peer`,
+  `:search-cache-size` and `:store-cache-size`; the creation settings
+  connect checks and adopts are kept, and commit ids are unchanged. Connect on
+  earlier 0.8 releases already ignores the dropped keys, and records written
+  before this change open as before. Those records are immutable and keep
+  what they hold until garbage collection removes them, and replicas and
+  tiered caches copy them as they are, so rotate any
+  credentials that were passed inline in a store config. Database values sent
+  over Kabel (transaction reports) still carry the sending process's config.
+  (0.8, [#1268])
+
 - The relational query engine terminates on finite left-recursive reachability
   queries, including cyclic graphs and rules with required inputs. Positive
   recursive rules over datom patterns share answers between recursive calls.
@@ -1530,6 +1547,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 - generalize interface to indices
 - integration factui/reactive?
 
+[#1268]: https://github.com/replikativ/datahike/pull/1268
 [#1237]: https://github.com/replikativ/datahike/pull/1237
 [#1095]: https://github.com/replikativ/datahike/issues/1095
 [#1240]: https://github.com/replikativ/datahike/pull/1240

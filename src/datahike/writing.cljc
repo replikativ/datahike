@@ -1301,8 +1301,11 @@
                             _             (reset! primary-commit-id* cid)
                             _             (reset! secondary-index-keys* key-maps)
                             db            (assoc-in db [:meta :datahike/commit-id] cid)
-                            db-to-store   (assoc-in db-to-store-pre
-                                                    [:meta :datahike/commit-id] cid)
+                      ;; The record keeps no store credentials or process-local
+                      ;; settings (`ds/config->stored`); the cid never covered config.
+                            db-to-store   (-> db-to-store-pre
+                                              (assoc-in [:meta :datahike/commit-id] cid)
+                                              (update :config ds/config->stored))
                       ;; Root fusion: roots are inlined in db-to-store, so drop
                       ;; them from the separate-object writes.
                             fused-addrs   (fused-root-addresses config db-to-store)
@@ -1637,7 +1640,8 @@
                  :hash            hash
                  :merkle-roots    merkle-roots
                  :schema-meta-key schema-meta-key
-                 :config          (update config :initial-tx (comp not empty?))
+                 :config          (ds/config->stored
+                                   (update config :initial-tx (comp not empty?)))
                  :meta            meta
                  :eavt-key        (detach eavt')
                  :aevt-key        (detach aevt')
