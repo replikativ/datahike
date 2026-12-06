@@ -1,13 +1,18 @@
 # Incremental GC: retention contract
 
-Status: draft v6, after five review rounds and a survey of the secondary-index
+Status: draft v7, after six review rounds and a survey of the secondary-index
 providers. This page fixes **what** the incremental collector guarantees and
 **what** it requires from writers and providers. Each mechanism must name the
 failing schedule it prevents. The executable model in `formal/gcmodel` replays
 those schedules: every rule below that names a model switch is safe with the
-rule on and loses data with it off. The model does not yet cover intent and
-arm expiry, waiters, the retention high-water mark, time-bounded ancestry,
-pointer datoms or crash recovery.
+rule on and loses data with it off, and the legitimate operations of each
+scenario still publish. Its oracle checks, after every step, that no object
+reachable from a retained root is deleted **or has a delete pending**, and that
+no commit drops ancestry its parent promised. Capture reads one key per step;
+intents expire; root operations, collectors and an external owner run
+concurrently. The model does not yet cover waiters, the retention high-water
+mark, time-bounded ancestry, pointer datoms, reset, bulk installation or crash
+recovery.
 
 ## Starting point
 
@@ -53,6 +58,20 @@ commits, forks and merges, and never cuts another path's ancestry: if `C` is
 reached both through a snapshot edge and through a branch's own history, the
 ancestry path still retains `C`'s parents. (Model: `:typed-parents`.)
 
+Two edges to the same parent **combine to the stronger mode**: merging a
+snapshot-derived branch whose head is already in the destination's own history
+must not truncate that history. (Model: `:parent-join`; without it the model
+finds a commit that drops ancestry its parent promised.)
+
+**Compatibility.** The public parent-ID set (`:datahike/parents`) is unchanged;
+modes are stored beside it. A legacy record without modes decodes every edge as
+ancestry. Two readers become boundary-aware:
+- `branch-history` stops at a snapshot edge, deduplicates by commit, and
+  continues the other arms of a merge when one arm ends;
+- `commit-as-db` on a commit whose snapshot was collected (its record is
+  class II and can outlive its pages) fails with a specific "pruned" error
+  instead of reading missing pages.
+
 A **retained root** is:
 1. the head of every branch in `:branches`, in the head's mode;
 2. a commit reachable from such a head in ancestry mode, down to the round's
@@ -81,7 +100,9 @@ without one is refused rather than published.
 A listed key is class I only with **allocation provenance**: fresh allocation
 writes into a recognizable key namespace (for example reserved UUID bits),
 enabled when a store is created. Keys without that marker are treated as
-class II. A conditional delete in Konserve (delete only the incarnation that
+class II. The namespace is **reserved**: no other writer, legacy path or
+caller-supplied key may produce a key in it, and a store-ref value inside it
+is refused. A conditional delete in Konserve (delete only the incarnation that
 was selected) would let class II join later.
 
 **Adoption.** An existing store becomes collectable incrementally after a
@@ -173,9 +194,15 @@ never reinstates a wider window.
 For a delete batch `B` with capture instant `t_B` and sweep cutoff `T_B`, write
 `R(t_B)` for the set retained at `t_B`. The collector maintains:
 
-> **I(B).** At every instant after `t_B`, every object reachable from a
-> retained root, in the mode it is retained in, is in `R(t_B)` or was written
-> after `T_B`.
+> **I(B).** At every instant after `t_B`, every **local class I** object
+> reachable from a retained root, in the mode it is retained in, is in
+> `R(t_B)` or was written after `T_B`.
+
+Class II objects are outside the invariant: a blob may sit unreferenced
+through a capture and gain its first store-ref afterwards, which is harmless
+because no batch contains it. A class II object is still a conduit: a commit
+record or other envelope can make class I objects reachable, and every class I
+object newly reachable through it falls under the rule below.
 
 `B` contains only objects outside `R(t_B)` and written before `T_B`. So under
 `I(B)` no object of `B` is ever reachable again, and a delete of `B` is
@@ -196,7 +223,8 @@ something reachable, which happens in exactly three ways:
 
 ### The edge-introduction rule
 
-> Every edge a publication introduces must point to an object that is
+> Every edge a publication introduces, and every class I object it makes newly
+> reachable through fresh or class II envelopes, must be
 >
 > - **covered**: reachable, in the mode the new edge will be walked in, from a
 >   source that is retained **at an instant inside the operation, with no
@@ -227,7 +255,21 @@ head CAS instead of being acknowledged on a withdrawn branch.
 - a commit that adds a pointer its parent does not name directly.
 
 Such an operation registers an **intent** on the control record before it
-reads its source, and clears it after its publication lands. The collector
+reads its source, and clears it after its publication lands.
+
+**A source read must be coherent.** Concurrent intents exclude captures, not
+each other. So a handle is read like a capture:
+1. the branch head with its revision;
+2. the branch list;
+3. the head's revision again.
+
+The mode is bound to exactly those head bytes. A registry entry and its
+separate record are read the same way. Without the reread, the operation can
+read a stale head left under a withdrawn name. Another operation then
+re-creates the name, the list read sees the name, and the stale commit is
+published, although an earlier batch selected its pages. (Model:
+`:coherent-source`. Today `delete-branch!` only unregisters the name and leaves
+the head.) The collector
 captures only while no intent is registered, and the control record's revision
 is part of the capture. So no capture instant falls inside an operation. An
 operation writes its objects first and the edge that makes them reachable
@@ -239,10 +281,12 @@ last, so a crash leaves only unreachable objects, which reconciliation finds.
 |---|---|---|
 | fork from a branch or root | new head → source commit | the source is retained; the new head takes the **source's mode** |
 | merge, explicit parent | parent edge → source head | the source is named by a **handle** (a branch name resolved to its head, or a root ID), and the edge takes the handle's mode. Model: `:typed-parents` |
-| bare commit ID as parent | parent edge in ancestry mode | the ID's **ancestry closure** is retained, not merely the commit. In practice: refused, use a handle. Model: `:same-mode` |
+| bare commit ID as parent | parent edge in ancestry mode | the ID's **ancestry closure** is retained, not merely the commit: it is reached in ancestry mode from a retained root, found by a walk of the commit graph only. A commit retained only as a snapshot (a pin) is refused, so `branch!` and `merge!` keep accepting bare IDs that are in some retained branch's history. Model: `:same-mode` |
 | pin, ref | entry → commit | the source is retained, and the entry's mode is **at most the source's mode**: a ref created from a snapshot pin is a snapshot. Model: `:mode-monotone` |
 | checkpoint update | entry → each listed key | each key is fresh, staged by this build within its window, or covered in snapshot mode. Existence of the key proves nothing. Model: `:key-proof` |
-| branch reset to a DB value | head → the value's commit | the value came from a handle (branch or root) that is retained; a bare value is refused |
+| branch reset (`force-branch!`) | head → a **new** commit record built from a DB value and caller parents | the DB value came from a retained handle, and its trees and generations are those of the handle's commit or fresh; **each** supplied parent passes the explicit-parent row above. A bare value is refused |
+| bulk installation (import) | head → a commit with installed trees | the trees' pages are fresh and checkpoint-covered, **and** every typed edge in the installed datoms, including temporal datoms, passes its own row: a commit-pointer datom names a target through a handle or a pointer in a retained source |
+| root record write | registry entry → record → targets | a record key is fresh per incarnation, or replaced only by a revision-fenced write of the same incarnation. Writing a record is itself a publication when its entry already exists, so it takes the intent and passes the rows above. Caller-supplied commit-shaped records are validated edge by edge |
 | commit pointer | datom → target commit (snapshot) | the parent has a datom **of a commit-pointer attribute** with that value (typed direct proof), or the target is given as a handle on the root-operation path. A store-ref datom with the same UUID proves nothing |
 | store-ref | datom → blob | blobs are class II and never deleted incrementally, so a first store-ref needs no proof. A fresh-allocated blob would need a checkpoint from upload to publication |
 | provider generation | commit → generation | the parent commit names that generation, or the generation is fresh (section 6). Reusing a sealed generation the parent does not name is refused. |
@@ -258,7 +302,10 @@ operation therefore waits for at most **one capture**, never for a batch.
 (Model: `:arm-spans :capture`.)
 
 **Intents expire.** An intent records its owner's epoch and a stamp. Its
-window starts at the intent CAS: the operation checks, on its own clock,
+window starts at the intent CAS, not at its first staged write (model:
+`:window-from-intent`; otherwise an operation that validated its source,
+paused past expiry, and then staged and published within `W` publishes a
+source the collector has since deleted): the operation checks, on its own clock,
 that at most `W` has passed before its final publication, or it discards its
 staged objects, re-registers and revalidates its source. The collector treats
 an intent as expired after `W + D + S` on its clock, and may then arm over it.
@@ -284,7 +331,11 @@ A secondary-index provider registers, in addition to today's descriptor:
 - **`:delta`** (optional) — the pages a generation replaced relative to its
   parent, so its closure follows from the parent's.
 - **Building generations** are covered by a validated checkpoint root, not by
-  a store-wide sweep deferral (#1267).
+  a store-wide sweep deferral (#1267). A failed checkpoint update invalidates
+  the staging proof: the build aborts rather than warning and publishing.
+  Secondary backfill protects its private **output** pages durably by a
+  checkpoint, not only its input by a pin and its output by a process-local
+  guard.
 
 **Physical-page invariant.** Every class I page newly named by a commit is
 inherited from the generation its parent names, freshly written within the
@@ -299,7 +350,16 @@ store takes a **durable hold** on it in that store before the generation's first
 write. The hold is released only when Datahike has published a retention report
 whose capture started after the publication landed. After each coherent capture
 the collector publishes the retained external generations per external store, in
-a record with a revision and the capture's start. The owner's collector:
+a record with a revision and the capture's start. A report is installed **by CAS
+over an older capture epoch only**, also on recovery. Otherwise this schedule
+loses a generation:
+1. a collector captures, then pauses before reporting;
+2. a newer collector reports the new generation, and its hold is released;
+3. the first collector installs its stale report.
+
+(Model: `:report-epoch`.)
+
+The owner's collector:
 1. reads the holds;
 2. reads the latest report;
 3. deletes only generations that are absent from the report, are not held, and
@@ -397,6 +457,12 @@ To be verified with repro tests before filing:
    treat it as gone; a concurrent full GC can omit it and then see it renewed.
 7. A `:ref` created from a pin keeps the commit's parent edges, while the pin
    strips them, so the ref retains ancestry the pin never protected.
+8. `root!` accepts a caller-chosen ID and record; for an existing ID it
+   overwrites the live record before the registry write, and `set-record!`
+   replaces a live record independently.
+9. Secondary backfill protects its output pages only with a process-local
+   guard, so a collector in another process can sweep them before the
+   backfill publishes.
 
 ## 11. Out of scope for the prototype
 

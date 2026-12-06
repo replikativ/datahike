@@ -1,7 +1,15 @@
 (ns gcmodel.run
-  "Scenarios from the contract reviews. Each runs with the full rules (must be
-  safe) and with the rule it motivates switched off (must find a violation)."
+  "Scenarios from the contract reviews. Each runs with the full rules, which
+  must be safe and must let the actors in `:must-publish` publish in some
+  interleaving, and with the rule it motivates switched off, which must find a
+  violation. `:alone` lists switches that are also run one at a time, for
+  information: a scenario weakened by two switches at once does not show that
+  either alone is needed."
   (:require [gcmodel.core :as m]))
+
+;; C is a commit whose parent A owns page a; n is C's own page.
+(def ^:private pinned-history
+  {:n0 [] :c0 [:n0] :a [] :A [:a] :n [] :C {:refs [:n] :parents {:A :ancestry}}})
 
 (def scenarios
   [{:name "fork a pinned snapshot, then release the pin (round 1 #1)"
@@ -10,7 +18,10 @@
             :actors {:fork {:type :forker :source [:root :p] :dest :b}
                      :rel {:type :releaser :root :p}
                      :gc {:type :collector}}}
-    :weaken {:root-ops false :capture :single}}
+    :must-publish #{:fork}
+    ;; The intent alone prevents it; the reread alone does not.
+    :weaken {:root-ops false}
+    :alone [{:capture :single}]}
 
    {:name "handoff chain returns roots to equal values (round 2 #1, ABA)"
     :world {:objs {:n0 [] :c0 [:n0] :n1 [] :c1 [:n1]}
@@ -20,7 +31,9 @@
                      :pin2 {:type :rooter :source [:branch :b] :mode :snapshot :dest :q}
                      :del {:type :deleter :branch :b}
                      :gc {:type :collector}}}
-    :weaken {:root-ops false :capture :values}}
+    :must-publish #{:fork :pin2}
+    :weaken {:root-ops false :capture :values}
+    :alone [{:root-ops false} {:capture :values}]}
 
    {:name "merge names a deleted branch's commit as parent (round 4 #1)"
     :world {:objs {:n0 [] :c0 [:n0] :nx [] :cx [:nx]}
@@ -28,6 +41,7 @@
             :actors {:del {:type :deleter :branch :x}
                      :merge {:type :writer :branch :main :extra [:cx]}
                      :gc {:type :collector}}}
+    :must-publish #{:merge}
     :weaken {:root-ops false}}
 
    {:name "writer pauses between first write and head CAS (#960)"
@@ -36,6 +50,7 @@
             :actors {:w {:type :writer :branch :main}
                      :gc {:type :collector}}
             :params {:max-clock 7}}
+    :must-publish #{:w}
     :weaken {:window false}}
 
    {:name "sweep cutoff taken after the capture instead of before (round 1 #2)"
@@ -43,6 +58,7 @@
             :heads {:main :c0}
             :actors {:w {:type :writer :branch :main}
                      :gc {:type :collector}}}
+    :must-publish #{:w}
     :weaken {:frozen-cutoff false}}
 
    {:name "ordinary commits during capture (no root operation)"
@@ -51,29 +67,32 @@
             :actors {:w1 {:type :writer :branch :main}
                      :w2 {:type :writer :branch :main}
                      :gc {:type :collector}}}
+    :must-publish #{:w1 :w2}
     :weaken {:floor false}}
 
-   ;; v6: the edge-introduction rule. C is pinned snapshot-only; its parent A
-   ;; and A's page are unretained.
+   ;; v6: the edge-introduction rule.
    {:name "merge names a pinned commit by bare id (round 5 #1)"
-    :world {:objs {:n0 [] :c0 [:n0] :a [] :A [:a] :n [] :C {:refs [:n] :parents {:A :ancestry}}}
+    :world {:objs pinned-history
             :heads {:main :c0} :pins {:p :C}
             :actors {:merge {:type :writer :branch :main :extra [:C]}
                      :gc {:type :collector}}}
+    :must-publish #{}
     :weaken {:same-mode false}}
 
    {:name "merge from a branch forked from a pin (round 5 #1)"
-    :world {:objs {:n0 [] :c0 [:n0] :a [] :A [:a] :n [] :C {:refs [:n] :parents {:A :ancestry}}}
+    :world {:objs pinned-history
             :heads {:main :c0 :b [:C :snapshot]}
             :actors {:merge {:type :writer :branch :main :merge-from :b}
                      :gc {:type :collector}}}
+    :must-publish #{:merge}
     :weaken {:typed-parents false}}
 
    {:name "ref with ancestry created from a snapshot pin (round 5 #1)"
-    :world {:objs {:n0 [] :c0 [:n0] :a [] :A [:a] :n [] :C {:refs [:n] :parents {:A :ancestry}}}
+    :world {:objs pinned-history
             :heads {:main :c0} :pins {:p :C}
             :actors {:ref {:type :rooter :source [:root :p] :mode :ancestry :dest :r}
                      :gc {:type :collector}}}
+    :must-publish #{:ref}
     :weaken {:mode-monotone false}}
 
    {:name "checkpoint lists an old unreachable page (round 5 #2)"
@@ -81,6 +100,7 @@
             :heads {:main :c0}
             :actors {:ck {:type :rooter :source [:keys [:orphan]] :fresh 1 :dest :ck}
                      :gc {:type :collector}}}
+    :must-publish #{}
     :weaken {:key-proof false}}
 
    {:name "lease renewed after expiry (round 5 #3)"
@@ -89,6 +109,7 @@
             :roots {:p {:targets #{:c1} :mode :snapshot :expires 1}}
             :actors {:renew {:type :renewer :root :p :until 10}
                      :gc {:type :collector}}}
+    :must-publish #{:renew}
     :weaken {:lease-by-presence false}}
 
    {:name "external generation sealed before the capture (round 5 #4)"
@@ -97,13 +118,60 @@
             :actors {:ew {:type :ext-writer :branch :main}
                      :gc {:type :collector}
                      :owner {:type :owner}}}
-    :weaken {:ext-hold false}}])
+    :must-publish #{:ew}
+    :weaken {:ext-hold false}}
+
+   ;; v7
+   {:name "an older report overwrites the one that released a hold (round 6 P1)"
+    :world {:objs {:n0 [] :c0 [:n0]}
+            :heads {:main :c0}
+            :actors {:ew {:type :ext-writer :branch :main}
+                     :gc1 {:type :collector}
+                     :gc2 {:type :collector}
+                     :owner {:type :owner}}}
+    :must-publish #{:ew}
+    :weaken {:report-epoch false}}
+
+   {:name "merge reads a stale head under a withdrawn name (round 6 P1)"
+    :world {:objs {:n0 [] :c0 [:n0] :n [] :X [:n]}
+            :heads {:main :c0 :b :X} :stale #{:b}
+            :actors {:gc {:type :collector}
+                     :merge {:type :writer :branch :main :merge-from :b}
+                     :fork {:type :forker :source [:branch :main] :dest :b}}}
+    :must-publish #{:merge :fork}
+    :weaken {:coherent-source false}}
+
+   {:name "root operation publishes after its intent expired (round 6 model)"
+    :world {:objs {:n0 [] :c0 [:n0] :n [] :C [:n]}
+            :heads {:main :c0 :b :C}
+            :actors {:merge {:type :writer :branch :main :merge-from :b}
+                     :del {:type :deleter :branch :b}
+                     :gc {:type :collector}}}
+    :must-publish #{:merge}
+    :weaken {:window-from-intent false}}
+
+   {:name "merge of a branch whose head is already in the destination's history (round 6 P2)"
+    :world {:objs pinned-history
+            :heads {:main :C :b [:C :snapshot]}
+            :actors {:merge {:type :writer :branch :main :merge-from :b}}}
+    :must-publish #{:merge}
+    :weaken {:parent-join false}}
+
+   {:name "checkpoint lists a covered page (positive)"
+    :world {:objs {:n0 [] :c0 [:n0]}
+            :heads {:main :c0}
+            :actors {:ck {:type :rooter :source [:keys [:n0]] :fresh 1 :dest :ck}
+                     :gc {:type :collector}}}
+    :must-publish #{:ck}
+    :weaken nil}])
 
 (defn- summarize [r]
   (if (:violation r)
-    (str "VIOLATION (" (:violation r) " deleted while reachable) after "
-         (count (:trace r)) " steps")
-    (str "safe, " (:states r) " states")))
+    (str "VIOLATION " (pr-str (:violation r)) " after " (count (:trace r)) " steps")
+    (str "safe, " (:states r) " states, published " (pr-str (sort (:published r))))))
+
+(defn- run [world rules]
+  (m/explore (m/world (update world :rules merge rules))))
 
 (defn -main
   "Runs all scenarios, or those whose 1-based indices are given."
@@ -112,17 +180,24 @@
         pick (if (seq idx)
                (map #(nth scenarios (dec (parse-long %))) idx)
                scenarios)]
-    (doseq [{:keys [name world weaken]} pick]
-      (let [full (m/explore (m/world world))
-            weak (m/explore (m/world (update world :rules merge weaken)))]
+    (doseq [{:keys [name world weaken must-publish alone]} pick]
+      (let [full (run world {})]
         (println name)
         (println "  full rules:      " (summarize full))
-        (println "  without" (pr-str weaken) ":" (summarize weak))
         (when (:violation full)
           (reset! ok false)
           (println "  TRACE:" (pr-str (:trace full))))
-        (when-not (:violation weak)
+        (when-let [missing (and (not (:violation full))
+                                (seq (remove (:published full) must-publish)))]
           (reset! ok false)
-          (println "  expected a counterexample with the rule off"))))
+          (println "  expected to publish:" (pr-str missing)))
+        (when weaken
+          (let [weak (run world weaken)]
+            (println "  without" (pr-str weaken) ":" (summarize weak))
+            (when-not (:violation weak)
+              (reset! ok false)
+              (println "  expected a counterexample with the rule off"))))
+        (doseq [r alone]
+          (println "  only" (pr-str r) ":" (summarize (run world r))))))
     (shutdown-agents)
     (System/exit (if @ok 0 1))))
