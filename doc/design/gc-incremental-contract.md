@@ -714,3 +714,13 @@ through their validated source. `batch-never-reachable` concludes that a
 member of `B` (unreachable at the capture, `born ≤ T`) is unreachable in
 every later state. The theorem uses `born ≤ T` for the batch, matching the
 collector's `age ≥ F`.
+
+`formal/ib/src/gcproof/ib_floors.clj` generalizes it to the setting of
+section 1a and the model's v11 walk: visits are (object, mode, effective
+cutoff), seeds carry their own cutoffs, an ancestry parent edge raises the
+cutoff to its floor, an ancestry visit implies a snapshot visit, and a
+witness may dominate (any visit for a snapshot need, an ancestry visit at an
+earlier or equal cutoff for an ancestry need). Edges out of staged objects may
+also lead to class II leaves, which covers a fresh commit's first store-ref
+to an old blob. `batch-never-visited` is the same conclusion for class I
+objects.
