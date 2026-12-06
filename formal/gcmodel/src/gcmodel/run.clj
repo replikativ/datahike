@@ -128,7 +128,11 @@
             :actors {:ew {:type :ext-writer :branch :main}
                      :gc1 {:type :collector}
                      :gc2 {:type :collector}
-                     :owner {:type :owner}}}
+                     :owner {:type :owner}}
+            ;; Two collectors, an external writer and the owner exceed 90
+            ;; minutes at the default bound. The schedule is about report
+            ;; epochs, not ages, and the weakened rule fails at bound 3.
+            :params {:max-clock 3}}
     :must-publish #{:ew}
     :weaken {:report-epoch false}}
 
@@ -175,15 +179,60 @@
             :actors {:ck {:type :rooter :source [:keys [:n0]] :fresh 1 :dest :ck}
                      :gc {:type :collector}}}
     :must-publish #{:ck}
-    :weaken nil}])
+    :weaken nil}
+
+   ;; v10: arm takeover, the control record in the capture, clock skew
+   {:name "collector pauses past its arm's expiry; a fork takes the arm over (v10)"
+    :world {:objs {:n0 [] :c0 [:n0] :n1 [] :c1 [:n1]}
+            :heads {:main :c0} :pins {:p :c1}
+            :actors {:fork {:type :forker :source [:root :p] :dest :b}
+                     :rel {:type :releaser :root :p}
+                     :gc {:type :collector}}}
+    :must-publish #{:fork}
+    :weaken {:capture-control false}}
+
+   {:name "a crashed collector's arm is taken over (v10, positive)"
+    :world {:objs {:n0 [] :c0 [:n0] :n1 [] :c1 [:n1]}
+            :heads {:main :c0} :pins {:p :c1}
+            :control {:armed :crashed :armed-at 0}
+            :actors {:fork {:type :forker :source [:root :p] :dest :b}
+                     :gc {:type :collector}}}
+    :must-publish #{:fork}
+    :weaken nil
+    ;; without takeover the fork never publishes (no violation, no progress)
+    :alone [{:arm-takeover false}]}
+
+   {:name "a writer's clock runs S behind the collector's (v10)"
+    :world {:objs {:n0 [] :c0 [:n0]}
+            :heads {:main :c0}
+            :actors {:w {:type :writer :branch :main :off :behind}
+                     :gc {:type :collector}}
+            :params {:S 1 :F 4}}
+    :must-publish #{:w}
+    ;; W + D + S < F is the boundary: with F = 3 = W + D + S the writer's
+    ;; staged node looks old enough to the collector before its head lands
+    ;; (F = 3 is safe at S = 0, scenario 4)
+    :weaken-params {:F 3}}
+
+   {:name "a root operation's clock runs S behind the collector's (v10)"
+    :world {:objs {:n0 [] :c0 [:n0] :n [] :C [:n]}
+            :heads {:main :c0 :b :C}
+            :actors {:merge {:type :writer :branch :main :merge-from :b :off :behind}
+                     :del {:type :deleter :branch :b}
+                     :gc {:type :collector}}
+            :params {:S 2 :F 5}}
+    :must-publish #{:merge}
+    :weaken {:skew-margin false}}])
 
 (defn- summarize [r]
   (if (:violation r)
     (str "VIOLATION " (pr-str (:violation r)) " after " (count (:trace r)) " steps")
     (str "safe, " (:states r) " states, published " (pr-str (sort (:published r))))))
 
-(defn- run [world rules]
-  (m/explore (m/world (update world :rules merge rules))))
+(defn- run
+  ([world rules] (run world rules nil))
+  ([world rules params]
+   (m/explore (m/world (-> world (update :rules merge rules) (update :params merge params))))))
 
 (defn -main
   "Runs all scenarios, or those whose 1-based indices are given."
@@ -192,7 +241,7 @@
         pick (if (seq idx)
                (map #(nth scenarios (dec (parse-long %))) idx)
                scenarios)]
-    (doseq [{:keys [name world weaken must-publish alone]} pick]
+    (doseq [{:keys [name world weaken weaken-params must-publish alone]} pick]
       (let [full (run world {})]
         (println name)
         (println "  full rules:      " (summarize full))
@@ -203,9 +252,9 @@
                                 (seq (remove (:published full) must-publish)))]
           (reset! ok false)
           (println "  expected to publish:" (pr-str missing)))
-        (when weaken
-          (let [weak (run world weaken)]
-            (println "  without" (pr-str weaken) ":" (summarize weak))
+        (when (or weaken weaken-params)
+          (let [weak (run world weaken weaken-params)]
+            (println "  without" (pr-str (or weaken weaken-params)) ":" (summarize weak))
             (when-not (:violation weak)
               (reset! ok false)
               (println "  expected a counterexample with the rule off"))))

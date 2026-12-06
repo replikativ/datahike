@@ -22,20 +22,30 @@
 (defn- fresh-rev [w] [(update w :next-rev inc) (:next-rev w)])
 (defn- fresh-id [w] [(update w :next-id inc) (keyword (str "o" (:next-id w)))])
 
+(defn- rule [w k] (get-in w [:rules k]))
+(defn- param [w k] (get-in w [:params k]))
+
+(defn- lclock
+  "Actor `aid`'s clock: the global clock plus its offset. An offset is a number
+  or `:behind` / `:ahead` (minus or plus the skew bound `S`). Every stamp an
+  actor writes and every age it judges is on its own clock; `:checked-at`,
+  which bounds delivery, is on the global clock."
+  [w aid]
+  (let [o (get-in w [:actors aid :off] 0)]
+    (+ (:clock w) (case o :behind (- (param w :S)) :ahead (param w :S) o))))
+
 (defn- put-obj
-  "Write an immutable object. `parents` maps each parent commit to the mode its
-  edge is walked in. Only external objects carry a write revision (the owner
-  compares it with capture instants); minting one for every object would only
-  multiply equivalent states."
-  [w id {:keys [refs parents ext commit]}]
+  "Write an immutable object, stamped with the writer's clock (as Konserve
+  stamps a write with the writing process's clock). `parents` maps each parent
+  commit to the mode its edge is walked in. Only external objects carry a write
+  revision (the owner compares it with capture instants); minting one for
+  every object would only multiply equivalent states."
+  [w id {:keys [refs parents ext commit by]}]
   (let [[w r] (if ext (fresh-rev w) [w nil])]
-    (assoc-in w [:objs id] (cond-> {:born (:clock w)
+    (assoc-in w [:objs id] (cond-> {:born (if by (lclock w by) (:clock w))
                                     :refs (set refs) :parents (or parents {})}
                              ext (assoc :ext true :wrev r)
                              commit (assoc :commit true)))))
-
-(defn- rule [w k] (get-in w [:rules k]))
-(defn- param [w k] (get-in w [:params k]))
 
 (defn reach
   "Ids reachable from `seeds`, each [id mode]. Children and pointers are
@@ -111,19 +121,33 @@
   [w a b]
   (if (rule w :parent-join) (merge-with stronger a b) (merge a b)))
 
-;; The control record: intents {aid stamp} and an arm. An intent expires after
-;; W + D on the collector's clock (S = 0 in the model).
-(defn- intent-expired? [w stamp] (> (- (:clock w) stamp) (+ (param w :W) (param w :D))))
+;; The control record: intents {aid stamp}, an arm with its stamp, and a
+;; revision. A stamp is on its writer's clock; actor `judge` treats it as
+;; expired after W + D + S on its own clock (W + D without `:skew-margin`).
+(defn- expired? [w judge stamp]
+  (> (- (lclock w judge) stamp)
+     (+ (param w :W) (param w :D) (if (rule w :skew-margin) (param w :S) 0))))
+
+(defn- arm-free?
+  "Is the control record unarmed for `aid`: no arm, or (with `:arm-takeover`)
+  an arm that expired, as a crashed or paused collector's does."
+  [w aid]
+  (let [{:keys [armed armed-at]} (:control w)]
+    (or (nil? armed)
+        (and (rule w :arm-takeover) (expired? w aid armed-at)))))
 
 (defn- register-intent
   "Root operations take an intent on the control record, which fails while a
-  collector is armed (the operation retries later)."
+  collector is armed (the operation retries later). An expired arm is taken
+  over: the intent's write clears it."
   [w aid next-pc]
-  (when-not (get-in w [:control :armed])
+  (when (arm-free? w aid)
     (let [[w r] (fresh-rev w)]
-      (-> w (assoc-in [:control :intents aid] (:clock w))
+      (-> w (assoc-in [:control :intents aid] (lclock w aid))
+          (assoc-in [:control :armed] nil)
+          (assoc-in [:control :armed-at] nil)
           (assoc-in [:control :rev] r)
-          (goto aid next-pc :t-intent (:clock w))))))
+          (goto aid next-pc :t-intent (lclock w aid))))))
 
 (defn- clear-intent [w aid]
   (if (contains? (get-in w [:control :intents]) aid)
@@ -136,11 +160,12 @@
 (defn- finish [w aid root-op?] (if root-op? (clear-intent w aid) (done w aid)))
 
 (defn- window-ok?
-  "The window check before a publication. A root operation's window starts at
-  its intent with `:window-from-intent`, otherwise at its first staged write."
-  [w {:keys [t-intent t0]}]
+  "The window check before a publication, on the actor's own clock. A root
+  operation's window starts at its intent with `:window-from-intent`,
+  otherwise at its first staged write."
+  [w aid {:keys [t-intent t0]}]
   (or (not (rule w :window))
-      (<= (- (:clock w) (if (and t-intent (rule w :window-from-intent)) t-intent t0))
+      (<= (- (lclock w aid) (if (and t-intent (rule w :window-from-intent)) t-intent t0))
           (param w :W))))
 
 (defn- head-source
@@ -196,16 +221,16 @@
                   (goto w aid :write-node :merged (zipmap extra (repeat :ancestry)))
                   (finish w aid root-op?))
       :write-node (let [[w n] (fresh-id w)]
-                    (-> w (put-obj n {}) (goto aid :write-commit :node n :t0 (:clock w))))
+                    (-> w (put-obj n {:by aid}) (goto aid :write-commit :node n :t0 (lclock w aid))))
       :write-commit (let [[w k] (fresh-id w)
                           {:keys [base mode merged node]} locals
                           parents (join-parents w {base mode} merged)
-                          w (put-obj w k {:refs [node] :parents parents :commit true})
+                          w (put-obj w k {:refs [node] :parents parents :commit true :by aid})
                           ;; the new head promises everything the parent did
                           lost (remove (reach (:objs w) [[k :ancestry]])
                                        (reach (:objs w) [[base mode]]))]
                       (goto w aid :check :commit k :lost (first lost)))
-      :check (if (window-ok? w locals)
+      :check (if (window-ok? w aid locals)
                (goto w aid :cas :checked-at (:clock w))
                (finish w aid root-op?))
       :cas (if (= (:rev locals) (get-in w [:heads branch :rev]))
@@ -224,7 +249,7 @@
   (let [{:keys [pc locals source dest]} (get-in w [:actors aid])
         root-op? (rule w :root-ops)]
     (case pc
-      :start (if root-op? (register-intent w aid :read-source) (goto w aid :read-source :t0 (:clock w)))
+      :start (if root-op? (register-intent w aid :read-source) (goto w aid :read-source :t0 (lclock w aid)))
       :read-source (let [[kind id] source
                          [c m] (case kind
                                  :root (when-let [e (get-in w [:roots :val id])]
@@ -235,9 +260,9 @@
                                  ;; be retained under the durable cutoff
                                  :commit (when (covered? w id) [id :ancestry]))]
                      (if c
-                       (goto w aid :check :commit c :mode m :t0 (or (:t0 locals) (:clock w)))
+                       (goto w aid :check :commit c :mode m :t0 (or (:t0 locals) (lclock w aid)))
                        (finish w aid root-op?)))
-      :check (if (window-ok? w locals)
+      :check (if (window-ok? w aid locals)
                (goto w aid :write-head :checked-at (:clock w))
                (finish w aid root-op?))
       :write-head (let [[w r] (fresh-rev w)]
@@ -261,9 +286,9 @@
       :start (if root-op? (register-intent w aid :write-pages) (goto w aid :write-pages))
       :write-pages (let [[w ids] (reduce (fn [[w ids] _]
                                            (let [[w id] (fresh-id w)]
-                                             [(put-obj w id {}) (conj ids id)]))
+                                             [(put-obj w id {:by aid}) (conj ids id)]))
                                          [w #{}] (range (or fresh 0)))]
-                     (goto w aid :read-source :own ids :t0 (:clock w)))
+                     (goto w aid :read-source :own ids :t0 (lclock w aid)))
       :read-source (let [[kind x] source
                          monotone (fn [m] (if (rule w :mode-monotone) (weaker mode m) mode))
                          own (:own locals)
@@ -285,7 +310,7 @@
                      (if-let [[targets m] found]
                        (goto w aid :check :targets (into targets own) :m m)
                        (finish w aid root-op?)))
-      :check (if (window-ok? w locals)
+      :check (if (window-ok? w aid locals)
                (goto w aid :register :checked-at (:clock w))
                (finish w aid root-op?))
       :register (let [[w r] (fresh-rev w)
@@ -352,13 +377,13 @@
       :hold (let [[w r] (fresh-rev w)]
               (-> w (update-in [:holds :val] conj (:gen locals))
                   (assoc-in [:holds :rev] r) (goto aid :seal)))
-      :seal (-> w (put-obj (:gen locals) {:ext true})
-                (goto aid :write-commit :t0 (:clock w)))
+      :seal (-> w (put-obj (:gen locals) {:ext true :by aid})
+                (goto aid :write-commit :t0 (lclock w aid)))
       :write-commit (let [[w k] (fresh-id w)]
-                      (-> w (put-obj k {:refs [(:gen locals)] :commit true
+                      (-> w (put-obj k {:refs [(:gen locals)] :commit true :by aid
                                         :parents {(:base locals) (:mode locals)}})
                           (goto aid :check :commit k)))
-      :check (if (window-ok? w locals)
+      :check (if (window-ok? w aid locals)
                (goto w aid :cas :checked-at (:clock w))
                (goto w aid :unhold))
       :cas (if (= (:rev locals) (get-in w [:heads branch :rev]))
@@ -406,29 +431,41 @@
     :head (let [{:keys [commit rev mode]} (get-in w [:heads (second k)])]
             [[commit mode] rev])
     :roots [(into {} (filter (fn [[_ e]] (root-retained? w e))) (get-in w [:roots :val]))
-            (get-in w [:roots :rev])]))
+            (get-in w [:roots :rev])]
+    :control [(dissoc (:control w) :rev) (get-in w [:control :rev])]))
 
 (defn- captured-seeds [cap]
   (concat (for [[[kind] [v]] cap :when (= kind :head) :let [[c m] v] :when c] [c m])
           (for [[_ e] (first (get cap [:roots])) t (:targets e)] [t (:mode e)])))
 
 (defn- arm
-  "Arm by CAS when no live intent is registered; expired intents are dropped."
+  "Arm by CAS when no live intent is registered; expired intents are dropped,
+  and an expired arm is taken over. The arm's revision is kept: the capture
+  must see exactly it."
   [w aid]
   (let [intents (get-in w [:control :intents])]
-    (when (and (not (get-in w [:control :armed]))
-               (every? #(intent-expired? w %) (vals intents)))
+    (when (and (arm-free? w aid)
+               (every? #(expired? w aid %) (vals intents)))
       (let [[w r] (fresh-rev w)]
         (-> w (assoc-in [:control :armed] aid)
+            (assoc-in [:control :armed-at] (lclock w aid))
             (assoc-in [:control :intents] {})
-            (assoc-in [:control :rev] r))))))
+            (assoc-in [:control :rev] r)
+            (goto aid :start :arm-rev r))))))
 
-(defn- disarm [w]
-  (let [[w r] (fresh-rev w)]
-    (-> w (assoc-in [:control :armed] nil) (assoc-in [:control :rev] r))))
+(defn- disarm
+  "Release the arm by CAS on its revision: a collector whose arm was taken
+  over leaves the control record alone."
+  [w aid]
+  (if (= (get-in w [:control :rev]) (get-in w [:actors aid :locals :arm-rev]))
+    (let [[w r] (fresh-rev w)]
+      (-> w (assoc-in [:control :armed] nil) (assoc-in [:control :armed-at] nil)
+          (assoc-in [:control :rev] r)))
+    w))
 
 (defn- begin-pass [w aid attempt]
-  (goto w aid :read-branches :attempt attempt :cap {} :pass-start (:next-rev w)))
+  (goto w aid (if (and (rule w :root-ops) (rule w :capture-control)) :read-control :read-branches)
+        :attempt attempt :cap {} :pass-start (:next-rev w)))
 
 (defmethod step :collector [w aid]
   (let [{:keys [pc locals]} (get-in w [:actors aid])
@@ -442,8 +479,8 @@
         early? (and retention (rule w :hwm-before-capture))
         after-reap (fn [w] (if early? (goto w aid :advance) (begin-pass w aid 0)))
         start (fn [w]
-                (let [h (when retention (- (:clock w) retention))
-                      w (goto w aid :start :cutoff (:clock w) :h h)]
+                (let [h (when retention (- (lclock w aid) retention))
+                      w (goto w aid :start :cutoff (lclock w aid) :h h)]
                   (if reap? (goto w aid :reap) (after-reap w))))
         advance (fn [w]
                   (let [[w r] (fresh-rev w)]
@@ -453,7 +490,7 @@
                (some-> (arm w aid) start)
                (start w))
       ;; Reap expired entries (a write that changes the registry's revision).
-      :reap (let [dead (keep (fn [[id e]] (when (some-> (:expires e) (<= (:clock w))) id))
+      :reap (let [dead (keep (fn [[id e]] (when (some-> (:expires e) (<= (lclock w aid))) id))
                              (get-in w [:roots :val]))
                   w (if (seq dead)
                       (let [[w r] (fresh-rev w)]
@@ -462,9 +499,15 @@
                       w)]
               (after-reap w))
       :advance (-> w advance (begin-pass aid 0))
+      ;; With `:capture-control` the capture reads the control record first and
+      ;; must find its own arm; the reread then fails on any takeover.
+      :read-control (let [[{:keys [armed]} :as v] (read-key w [:control])]
+                      (if (= armed aid)
+                        (goto w aid :read-branches :cap {[:control] v})
+                        (done w aid)))
       :read-branches (let [[bs :as v] (read-key w [:branches])]
                        (goto w aid :read-head
-                             :cap {[:branches] v}
+                             :cap (assoc (:cap locals) [:branches] v)
                              :todo (vec (sort (map #(vector :head %) bs)))))
       :read-head (if-let [[k & more] (seq (:todo locals))]
                    (goto w aid :read-head
@@ -478,20 +521,23 @@
                 (let [part (case mode :values first :revisions second)]
                   (if (= (part (read-key w k)) (part (get (:cap locals) k)))
                     (goto w aid :reread :todo (vec more))
-                    (if (< (:attempt locals) 2)
-                      (begin-pass w aid (inc (:attempt locals)))
-                      (if root-op? (-> w disarm (done aid)) (done w aid)))))
+                    (cond
+                      ;; the arm changed hands: abandon the round
+                      (= k [:control]) (done w aid)
+                      (< (:attempt locals) 2) (begin-pass w aid (inc (:attempt locals)))
+                      root-op? (-> w (disarm aid) (done aid))
+                      :else (done w aid))))
                 (goto w aid :captured))
       ;; With `:arm-spans :capture`, the arm is released as soon as the capture
       ;; is coherent; deletes are computed and issued unarmed.
       :captured (if (and root-op? (= :capture (rule w :arm-spans)))
-                  (-> w disarm (goto aid :select :armed false))
+                  (-> w (disarm aid) (goto aid :select :armed false))
                   (goto w aid :select :armed root-op?))
       :select (let [lv (reach (:objs w) (captured-seeds (:cap locals)) (or (:h locals) (hwm w)))
                     F (param w :F)
                     ;; the sweep cutoff is taken before the capture (T0 - F);
                     ;; with :frozen-cutoff off it is taken at selection time
-                    t0 (if (rule w :frozen-cutoff) (:cutoff locals) (:clock w))
+                    t0 (if (rule w :frozen-cutoff) (:cutoff locals) (lclock w aid))
                     old? (fn [[_ {:keys [born]}]] (>= (- t0 born) F))
                     ;; commit records are class II: never in a batch
                     batch (->> (:objs w)
@@ -515,7 +561,7 @@
                                                 :start-rev (:pass-start locals)}
                                           :rev r})
                         (goto aid :disarm)))))
-      :disarm (if (:armed locals) (-> w disarm (done aid)) (done w aid)))))
+      :disarm (if (:armed locals) (-> w (disarm aid) (done aid)) (done w aid)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Exploration
@@ -588,7 +634,9 @@
    :report-epoch true :coherent-source true :window-from-intent true
    :parent-join true
    ;; v8
-   :hwm-before-capture true})
+   :hwm-before-capture true
+   ;; v10
+   :capture-control true :arm-takeover true :skew-margin true})
 
 (defn world
   "`objs`: {id refs} or {id {:refs .. :parents {id mode}}}, all old.
@@ -596,8 +644,8 @@
   in `stale` (a withdrawn name whose head bytes remain). `pins`: {pin commit}
   (snapshot registry entries); `roots`: {id {:targets .. :mode .. :expires ..}}.
   `actors`: {aid {:type ...}}."
-  [{:keys [objs heads stale pins roots actors rules params]}]
-  (let [params (merge {:F 3 :W 1 :D 1 :max-clock 6} params)
+  [{:keys [objs heads stale pins roots actors rules params control]}]
+  (let [params (merge {:F 3 :W 1 :D 1 :S 0 :max-clock 6} params)
         ;; commits: heads, pin and root targets, parents, objects with parents
         commit-ids (into #{}
                          (concat (map #(if (vector? %) (first %) %) (vals heads))
@@ -623,7 +671,7 @@
                    :rev 0}
            :holds {:val #{} :rev 0}
            :hwm {:val -100 :rev 0}
-           :control {:intents {} :armed nil :rev 0}
+           :control (merge {:intents {} :armed nil :armed-at nil} control {:rev 0})
            :inflight #{}
            :published #{}
            :actors (into {} (for [[aid a] actors] [aid (merge {:pc :start :locals {}} a)]))}]

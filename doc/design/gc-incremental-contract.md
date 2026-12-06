@@ -1,6 +1,6 @@
 # Incremental GC: retention contract
 
-Status: draft v9, after seven review rounds and a survey of the
+Status: draft v10, after seven review rounds and a survey of the
 secondary-index providers. This page fixes **what** the incremental collector
 guarantees and **what** it requires from writers and providers. Each mechanism
 must name the failing schedule it prevents.
@@ -17,13 +17,20 @@ step, that:
 
 Capture reads one key per step, intents expire, commit records are class II,
 ancestry is dated against a durable retention cutoff, and root operations,
-collectors and an external owner run concurrently. The large scenarios run
-with a fingerprinted visited set (`GCMODEL_FP=1`).
+collectors and an external owner run concurrently. Every actor has its own
+clock, offset from the collector's by up to `S`: objects are stamped and
+windows measured on the writer's clock, ages and expiries judged on the
+judge's. The capture reads the control record, and an expired arm can be
+taken over by a root operation or another collector while its collector is
+paused or crashed. The large scenarios run with a fingerprinted visited set
+(`GCMODEL_FP=1`); the two-collector report scenario runs at clock bound 3.
 
 Not modeled yet:
-- the control token in the capture, arm takeover and waiters;
+- waiters;
 - root records separate from registry entries;
-- pointer datoms, reset, bulk installation and crash recovery.
+- pointer datoms, reset, bulk installation and writer crash recovery (a
+  crashed writer is a writer paused forever, which the interleavings cover
+  for safety; recovery code is not modeled).
 
 ## Starting point
 
@@ -389,10 +396,19 @@ that at most `W` has passed before its final publication, or it discards its
 staged objects, re-registers and revalidates its source. The collector treats
 an intent as expired after `W + D + S` on its clock, and may then arm over it.
 Any publication of that operation has landed by then, or it will fail its
-window check. A crashed collector's arm expires the same way; root operations
-may take over an expired arm. A takeover is safe without timing, because a
-batch's capture either finished before the takeover or is incoherent (the
-control record's revision changed).
+window check. Without the `S` margin, an operation whose clock runs behind the
+collector's has its intent dropped while its publication is still in flight
+(model: `:skew-margin`). A crashed collector's arm carries a stamp and expires
+the same way; root operations and other collectors may take over an expired
+arm. A takeover is safe without timing, because a batch's capture either
+finished before the takeover or is incoherent: the capture reads the control
+record first, must find its own arm there, and rereads its revision with the
+other tokens. A collector that finds its arm gone abandons the round, and it
+disarms only by a CAS on its arm's revision, so a late collector never
+releases another's arm (model: `:capture-control`, `:arm-takeover`). A
+collector paused past its arm's expiry, then resumed after a fork took the arm
+over and its source pin was released, otherwise captures a coherent state
+between the fork's validation and its landing.
 
 **Fairness.** A root operation that finds the collector armed writes a
 **waiter** into the control record. The collector does not arm again while a
@@ -475,7 +491,9 @@ staging steps of long builds and root operations. Before publishing, it checks
 its elapsed time on its own clock. Past `W` it discards the staged objects and
 restages (and revalidates, for a root operation).
 
-> **Assumption:** `W + D + S < F`. `D` bounds the delay from passing the window
+> **Assumption:** `W + D + S < F`. The model shows the bound is tight:
+> with `W = D = S = 1`, `F = 4` is safe and `F = 3` lets a writer whose clock
+> runs `S` behind the collector's lose its staged node. `D` bounds the delay from passing the window
 > check to the publication landing (pauses, storage latency, retries). `S`
 > bounds the difference between any writer's clock and the collector's,
 > including forward steps of the collector's clock, since Konserve stamps
