@@ -73,17 +73,17 @@
 ;; =============================================================================
 
 (def ^:private process-local-config-keys
-  "Top-level config keys that describe the process that connected, not the
-   database. Every 0.8 connect ignores them in a stored config
-   (`ensure-stored-config-consistency` drops the cache sizes and always drops
-   `:writer`; `:allow-unsafe-config` switches the comparison off), and readers
-   of a stored record default them when absent. `:writer` can carry a remote
-   writer's token.
+  "Top-level config keys that describe the process, not the database. Every
+   0.8 connect ignores them in a stored config: `ensure-stored-config-consistency`
+   drops the cache sizes and always drops `:writer`, and `connect` strips
+   `:remote-peer` from its own config. Readers of a stored record default them
+   when absent. `:writer` and `:remote-peer` can carry a token.
 
    A deny-list on purpose: a key connect compares that a record no longer
    carried would make every connect naming it fail, on this release and on
-   earlier ones."
-  [:writer :search-cache-size :store-cache-size :allow-unsafe-config])
+   earlier ones. That is why `:allow-unsafe-config` stays (an explicit `false`
+   is compared) and so does `:online-gc` (compared before #1233)."
+  [:writer :remote-peer :search-cache-size :store-cache-size])
 
 (defn- store-config->stored
   "The part of a store config a stored record keeps: `:backend` and `:id`, the

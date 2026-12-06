@@ -12,8 +12,8 @@ When something is added, it's typically marked *Experimental*. When the API cont
   `:password`, access keys) and its `:writer` (a remote writer's token). Anyone
   who could read the store, or a replica synced from it, could read them. A
   record, and a GC root copied from one, now keeps `:backend`, `:id` and the
-  compressor of `:store`, and drops `:writer`, `:search-cache-size`,
-  `:store-cache-size` and `:allow-unsafe-config`; the creation settings
+  compressor of `:store`, and drops `:writer`, `:remote-peer`,
+  `:search-cache-size` and `:store-cache-size`; the creation settings
   connect checks and adopts are kept, and commit ids are unchanged. Connect on
   earlier 0.8 releases already ignores the dropped keys, and records written
   before this change open as before. Those records are immutable and keep

@@ -207,13 +207,20 @@
       (d/release conn))
     (d/delete-database cfg)))
 
-(deftest force-branch-and-unsafe-flag
+(deftest force-branch-and-connect-only-keys
   (let [dir (fresh-dir "force")
         id (random-uuid)
         cfg (assoc (config dir id {:password secret})
-                   :allow-unsafe-config true)]
-    (d/create-database cfg)
-    (let [conn (d/connect cfg)]
+                   :allow-unsafe-config false)]
+    (d/create-database (assoc cfg :remote-peer {:backend :datahike-server
+                                                :url "http://localhost:1"
+                                                :token secret}))
+    (let [conn (d/connect cfg)
+          [head commit] (head-and-commit conn)]
+      (testing "create does not record :remote-peer"
+        (doseq [r [head commit]]
+          (is (not (contains? (:config r) :remote-peer)))
+          (is (not (contains-secret? r)))))
       (d/transact conn [{:name "a"}])
       (testing "force-branch! writes clean records"
         (v/force-branch! @conn :forced #{:db})
@@ -223,11 +230,33 @@
           (doseq [r [head commit]]
             (is (= :forced (get-in r [:config :branch])))
             (is (not (contains-secret? r)))
-            (is (not (contains? (:config r) :writer)))
-            (is (not (contains? (:config r) :allow-unsafe-config))))))
+            (is (not (contains? (:config r) :writer))))))
       (d/release conn))
-    (testing "a reconnect without :allow-unsafe-config is not refused for it"
-      (let [conn (d/connect (dissoc cfg :allow-unsafe-config))]
+    (testing "an explicit :allow-unsafe-config false still reconnects"
+      (let [conn (d/connect cfg)]
         (is (= 1 (count (d/q '[:find ?e :where [?e :name _]] @conn))))
         (d/release conn)))
+    (d/delete-database cfg)))
+
+(deftest a-checkpoint-record-is-written-clean
+  (let [dir (fresh-dir "checkpoint")
+        id (random-uuid)
+        cfg (config dir id {:password secret})]
+    (d/create-database cfg)
+    (let [conn (d/connect cfg)
+          db @conn
+          [_ commit] (head-and-commit conn)
+          ;; a record carrying a legacy config, as a caller copying an old
+          ;; commit would hand it over
+          legacy (assoc commit :config (assoc (:config commit)
+                                              :store (:store cfg)
+                                              :writer (:writer cfg)))
+          root-id (roots/root! db {:kind :checkpoint :record legacy} {:sync? true})
+          read-record #(k/get (:store db) (roots/record-key root-id) nil {:sync? true})]
+      (is (not (contains-secret? (read-record))))
+      (roots/set-record! db root-id legacy {:sync? true})
+      (is (not (contains-secret? (read-record))))
+      (is (not (contains? (:config (read-record)) :writer)))
+      (roots/release! db root-id {:sync? true})
+      (d/release conn))
     (d/delete-database cfg)))
