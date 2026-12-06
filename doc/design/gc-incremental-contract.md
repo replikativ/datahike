@@ -673,3 +673,18 @@ Local safety of one arbitrary accepted batch, on a ghost graph:
 Coherent capture, witness validity and the clock bound are separate
 refinement obligations for later proofs. Konserve, provider reports and the
 correctness of closure diffs stay out of this first theorem.
+
+**Status: proved** in `formal/ib/src/gcproof/ib.clj`, kernel-checked by
+Ansatz (`cd formal/ib && clojure -M:check`). The ghost graph is a fixed edge
+function with typed edges (ref, snapshot parent, ancestry parent) and birth
+stamps; liveness is an inductive `Reach` under the state's seeds and cutoff;
+a trace is indexed from the capture. The edge-introduction rule enters as
+two hypotheses: every seed of state `k+1` was reachable in its mode at some
+state `j ≤ k` since the capture, or is staged fresh; every edge out of a
+staged object leads to a staged object or to something reachable in the
+edge's mode since the capture. Withdrawals satisfy it with `j = k`, ordinary
+commits through their parent (the head they replaced), root operations
+through their validated source. `batch-never-reachable` concludes that a
+member of `B` (unreachable at the capture, `born ≤ T`) is unreachable in
+every later state. The theorem uses `born ≤ T` for the batch, matching the
+collector's `age ≥ F`.
