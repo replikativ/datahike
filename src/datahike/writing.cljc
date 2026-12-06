@@ -312,6 +312,37 @@
               false)))
         false))))
 
+(def ^:private process-local-config-keys
+  "Top-level config keys that describe the process that connected, not the
+   database. Every Datahike 0.8 connect ignores them in the stored config
+   (`ensure-stored-config-consistency` drops the cache sizes and always drops
+   `:writer`), and every reader of a stored record defaults them when absent.
+   `:writer` can carry a remote writer's token."
+  [:writer :search-cache-size :store-cache-size])
+
+(defn- store-config->stored
+  "The part of a store config a stored record keeps: `:backend` and `:id`, the
+   store's identity (audit, connect's identity check and GC read them from a
+   record), plus the compressor the database writes with, which connect
+   adopts when its own store config names none. Everything else — paths, hosts,
+   buckets, users, passwords, keys, tier configs, encryption settings — belongs
+   to the process that opens the store, and is not written into the store."
+  [store-config]
+  (when store-config
+    (let [compressor (ds/configured-compressor store-config)]
+      (cond-> (select-keys store-config [:backend :id])
+        compressor (ds/with-compressor compressor)))))
+
+(defn config->stored
+  "`config` as a head or commit record stores it. The record keeps the
+   settings the database was created with and connect compares or adopts; the
+   connecting process's store access details (credentials included) and its
+   process-local settings stay out. Idempotent, so a record copied from
+   another record (`versioning/branch!`) can pass through it again."
+  [config]
+  (cond-> (apply dissoc config process-local-config-keys)
+    (contains? config :store) (update :store store-config->stored)))
+
 (defn- db->stored*
   "Maps memory db to storage layout. Durable secondary key-maps must already
    have been prepared; serialization never invokes an adapter."
@@ -1301,8 +1332,11 @@
                             _             (reset! primary-commit-id* cid)
                             _             (reset! secondary-index-keys* key-maps)
                             db            (assoc-in db [:meta :datahike/commit-id] cid)
-                            db-to-store   (assoc-in db-to-store-pre
-                                                    [:meta :datahike/commit-id] cid)
+                      ;; The record keeps no store credentials or process-local
+                      ;; settings (`config->stored`); the cid never covered config.
+                            db-to-store   (-> db-to-store-pre
+                                              (assoc-in [:meta :datahike/commit-id] cid)
+                                              (update :config config->stored))
                       ;; Root fusion: roots are inlined in db-to-store, so drop
                       ;; them from the separate-object writes.
                             fused-addrs   (fused-root-addresses config db-to-store)
@@ -1637,7 +1671,8 @@
                  :hash            hash
                  :merkle-roots    merkle-roots
                  :schema-meta-key schema-meta-key
-                 :config          (update config :initial-tx (comp not empty?))
+                 :config          (config->stored
+                                   (update config :initial-tx (comp not empty?)))
                  :meta            meta
                  :eavt-key        (detach eavt')
                  :aevt-key        (detach aevt')
