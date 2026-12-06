@@ -8,6 +8,7 @@
             [clojure.test :refer [deftest testing is]]
             [datahike.api :as d]
             [datahike.gc-roots :as roots]
+            [datahike.store :as ds]
             [datahike.versioning :as v]
             [konserve.core :as k])
   (:import [datahike.datom Datom]
@@ -127,6 +128,24 @@
         (is (= {:type :zstd} (get-in @conn [:config :store :config :encoding :compressor])))
         (d/release conn)))
     (d/delete-database cfg)))
+
+(deftest a-tier-compressor-is-kept-and-tier-details-are-not
+  (let [id (random-uuid)
+        tiered {:backend :tiered :id id
+                :frontend-config {:backend :memory :id id}
+                :backend-config {:backend :file :id id :path "/srv/db"
+                                 :password secret
+                                 :config {:encoding {:compressor {:type :lz4}}}}}
+        stored (ds/config->stored {:store tiered :keep-history? true
+                                   :writer {:backend :self} :store-cache-size 77})]
+    (is (= {:store {:backend :tiered :id id
+                    :config {:encoding {:compressor {:type :lz4}}}}
+            :keep-history? true}
+           stored))
+    (testing "connect adopts it as the configured compressor"
+      (is (= :lz4 (ds/configured-compressor (:store stored)))))
+    (testing "idempotent"
+      (is (= stored (ds/config->stored stored))))))
 
 (deftest connect-still-checks-the-creation-settings
   (let [dir (fresh-dir "consistency")

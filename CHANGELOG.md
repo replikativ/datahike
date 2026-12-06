@@ -17,7 +17,8 @@ When something is added, it's typically marked *Experimental*. When the API cont
   connect checks and adopts are kept, and commit ids are unchanged. Connect on
   earlier 0.8 releases already ignores the dropped keys, and records written
   before this change open as before. Those records are immutable and keep
-  what they hold until garbage collection removes them, so rotate any
+  what they hold until garbage collection removes them, and replicas and
+  tiered caches copy them as they are, so rotate any
   credentials that were passed inline in a store config. Database values sent
   over Kabel (transaction reports) still carry the sending process's config.
   (0.8, [#1268])
