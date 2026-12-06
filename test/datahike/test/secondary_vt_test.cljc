@@ -35,7 +35,8 @@
     (swap! seen conj (select-keys tx-report [:tx-meta :added?]))
     this))
 
-;; JVM-only: needs synchronous create-database/connect (both are async on cljs).
+;; JVM-only: written against the synchronous API. On cljs create-database
+;; returns a channel (and d/transact throws), so this needs an async port.
 #?(:clj
    (deftest tx-meta-flows-into-secondary-transact
      ;; Hook in a tiny adapter that records every tx-report it sees, then

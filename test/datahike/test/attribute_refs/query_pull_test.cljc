@@ -155,7 +155,8 @@
       (is (= (count (set ids))
              (count ids))))))
 
-;; JVM-only: needs synchronous create-database/connect (both are async on cljs).
+;; JVM-only: written against the synchronous API. On cljs create-database
+;; returns a channel (and d/transact throws), so this needs an async port.
 #?(:clj
    (deftest test-pull-retract-cache-invalidation
      (testing "Retracting an attr only referenced in pull invalidates the cache"

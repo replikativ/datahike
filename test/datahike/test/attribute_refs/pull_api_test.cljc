@@ -266,7 +266,8 @@
                           assoc :friend [{:db/id (+ ref-e0 4) :name "Lucy" :friend [{:db/id (+ ref-e0 5)}]}])
                (d/pull db '[:db/id :name {:friend ...}] (+ ref-e0 4))))))))
 
-;; JVM-only: needs synchronous create-database/connect (both are async on cljs).
+;; JVM-only: written against the synchronous API. On cljs create-database
+;; returns a channel (and d/transact throws), so this needs an async port.
 #?(:clj
    (deftest test-dual-recursion
      (let [_ (d/delete-database ref-config)

@@ -288,7 +288,8 @@
         (is (= (names db)
                #{:house1 :kitchen :bath :house2 :office :attic}))))))
 
-;; JVM-only: needs synchronous create-database/connect (both are async on cljs).
+;; JVM-only: written against the synchronous API. On cljs create-database
+;; returns a channel (and d/transact throws), so this needs an async port.
 #?(:clj
    (deftest test-transact!
      (let [conn (du/setup-db {:initial-tx [{:db/ident :aka :db/cardinality :db.cardinality/many}]})]
@@ -305,7 +306,8 @@
               #{["Devil"] ["Tupen"]}))
        (d/release conn))))
 
-;; JVM-only: needs synchronous create-database/connect (both are async on cljs).
+;; JVM-only: written against the synchronous API. On cljs create-database
+;; returns a channel (and d/transact throws), so this needs an async port.
 #?(:clj
    (deftest test-db-fn-cas
      (let [conn (du/setup-db)]
@@ -343,7 +345,8 @@
                                                          [:db.fn/cas -1 :attr nil :val]]})))
        (d/release conn))))
 
-;; JVM-only: needs synchronous create-database/connect (both are async on cljs).
+;; JVM-only: written against the synchronous API. On cljs create-database
+;; returns a channel (and d/transact throws), so this needs an async port.
 #?(:clj
    (deftest test-db-fn
      (let [conn (du/setup-db {:initial-tx [{:db/ident :aka :db/cardinality :db.cardinality/many}]})
@@ -399,7 +402,8 @@
         (is (= (:age e) 32))
         (is (:had-birthday e)))))
 
-;; JVM-only: needs synchronous create-database/connect (both are async on cljs).
+;; JVM-only: written against the synchronous API. On cljs create-database
+;; returns a channel (and d/transact throws), so this needs an async port.
 #?(:clj
    (deftest test-resolve-eid
      (let [conn (du/setup-db)
@@ -419,7 +423,8 @@
                      [?e :age ?a]] @conn)))
        (d/release conn))))
 
-;; JVM-only: needs synchronous create-database/connect (both are async on cljs).
+;; JVM-only: written against the synchronous API. On cljs create-database
+;; returns a channel (and d/transact throws), so this needs an async port.
 #?(:clj
    (deftest test-resolve-eid-refs
      (let [conn (du/setup-db {:initial-tx [{:db/ident :friend
@@ -491,7 +496,8 @@
                       #{[16 :foo/match id] [id :foo/match 16]}))
                (d/release conn))))))))
 
-;; JVM-only: needs synchronous create-database/connect (both are async on cljs).
+;; JVM-only: written against the synchronous API. On cljs create-database
+;; returns a channel (and d/transact throws), so this needs an async port.
 #?(:clj
    (deftest test-resolve-current-tx
      (doseq [tx-tempid [:db/current-tx "datomic.tx" "datahike.tx"]]
@@ -526,7 +532,8 @@
                     {:prop4 "prop4"})))
            (d/release conn))))))
 
-;; JVM-only: needs synchronous create-database/connect (both are async on cljs).
+;; JVM-only: written against the synchronous API. On cljs create-database
+;; returns a channel (and d/transact throws), so this needs an async port.
 #?(:clj
    (deftest test-tx-meta
      (testing "simple test"
@@ -645,7 +652,8 @@
 ;; out of the database — a value reconstructed from the wire, a file, or
 ;; another process failed the compare-and-swap with nothing wrong.
 
-;; JVM-only: needs synchronous create-database/connect (both are async on cljs).
+;; JVM-only: written against the synchronous API. On cljs create-database
+;; returns a channel (and d/transact throws), so this needs an async port.
 #?(:clj
    (deftest test-cas-on-array-values
      (let [cfg {:store {:backend :memory :id (random-uuid)}

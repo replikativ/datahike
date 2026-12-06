@@ -221,7 +221,8 @@
       (is (= 3 (count (d/datoms (d/history @conn) :eavt [:name "Alice"] :age)))))
     (d/release conn)))
 
-;; JVM-only: needs synchronous create-database/connect (both are async on cljs).
+;; JVM-only: written against the synchronous API. On cljs create-database
+;; returns a channel (and d/transact throws), so this needs an async port.
 #?(:clj
    (deftest temporal-history-mem
      (let [config {:store {:backend :memory :id #uuid "80000000-0000-0000-0000-000000000008"}
@@ -229,7 +230,8 @@
                    :keep-history? true}]
        (temporal-history-test config))))
 
-;; JVM-only: needs synchronous create-database/connect (both are async on cljs).
+;; JVM-only: written against the synchronous API. On cljs create-database
+;; returns a channel (and d/transact throws), so this needs an async port.
 #?(:clj
    (deftest temporal-history-file
      (let [config {:store {:backend :file :path (fs/temp-store-path! "dh-temp-hist-hht") :id #uuid "ab5e0000-0000-0000-0000-000000000001"}
@@ -237,7 +239,8 @@
                    :keep-history? true}]
        (temporal-history-test config))))
 
-;; JVM-only: needs synchronous create-database/connect (both are async on cljs).
+;; JVM-only: written against the synchronous API. On cljs create-database
+;; returns a channel (and d/transact throws), so this needs an async port.
 #?(:clj
    (deftest temporal-history-file-with-attr-refs
      (let [config {:store {:backend :file :path (fs/temp-store-path! "dh-temp-hist-attr-refs") :id #uuid "ab5e0000-0000-0000-0000-000000000002"}
@@ -246,7 +249,8 @@
                    :attribute-refs? true}]
        (temporal-history-test config))))
 
-;; JVM-only: needs synchronous create-database/connect (both are async on cljs).
+;; JVM-only: written against the synchronous API. On cljs create-database
+;; returns a channel (and d/transact throws), so this needs an async port.
 #?(:clj
    (deftest test-upsert-after-large-coll
      (let [ascii-ish (map char (concat (range 48 58) (range 65 91) (range 97 123)))

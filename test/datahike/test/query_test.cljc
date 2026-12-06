@@ -517,7 +517,8 @@
                                     [?e :age ?age]]}
                    :args [db]}))))))
 
-;; JVM-only: needs synchronous create-database/connect (both are async on cljs).
+;; JVM-only: written against the synchronous API. On cljs create-database
+;; returns a channel (and d/transact throws), so this needs an async port.
 #?(:clj
    (deftest test-zeros-in-pattern
      (let [cfg {:store {:backend :memory
@@ -541,7 +542,8 @@
        (d/release conn))))
 
 ;; https://github.com/replikativ/datahike/issues/471
-;; JVM-only: needs synchronous create-database/connect (both are async on cljs).
+;; JVM-only: written against the synchronous API. On cljs create-database
+;; returns a channel (and d/transact throws), so this needs an async port.
 #?(:clj
    (deftest keyword-keys-test
      (let [schema [{:db/ident       :name
@@ -998,7 +1000,8 @@
     (log/info :datahike/test-query-total {:count (count concept-map)})
     groups))
 
-;; JVM-only: needs synchronous create-database/connect (both are async on cljs).
+;; JVM-only: written against the synchronous API. On cljs create-database
+;; returns a channel (and d/transact throws), so this needs an async port.
 #?(:clj
    (deftest synthetic-ssyk-tree-test
 
@@ -1052,7 +1055,8 @@ In the second query, we provide two input ids."
              (is (= (expected-result-fn input-ids)
                     (set result)))))))))
 
-;; JVM-only: needs synchronous create-database/connect (both are async on cljs).
+;; JVM-only: written against the synchronous API. On cljs create-database
+;; returns a channel (and d/transact throws), so this needs an async port.
 #?(:clj
    (deftest synthetic-ssyk-tree-test2
 
@@ -1090,7 +1094,8 @@ trees. Then we we query for all (parent,child) pairs."
            (is (= (set result)
                   expected-result)))))))
 
-;; JVM-only: needs synchronous create-database/connect (both are async on cljs).
+;; JVM-only: written against the synchronous API. On cljs create-database
+;; returns a channel (and d/transact throws), so this needs an async port.
 #?(:clj
    (deftest synthetic-ssyk-tree-test3
      "We construct a labor market taxonomy of 200 trees where each root node has one child. Then

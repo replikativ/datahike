@@ -98,8 +98,8 @@
      (let [conn (setup-new-connection)
            max-eid (:max-eid @conn)]
        {:conn conn :db @conn :e0 max-eid})
-     ;; cljs: create-database/connect return channels, so a connection cannot
-     ;; be built synchronously at load time. Build the same attribute-refs db
+     ;; cljs: create-database returns a channel, so the database cannot be
+     ;; created synchronously at load time. Build the same attribute-refs db
      ;; storelessly; the connection-based tests are JVM-only.
      :cljs
      (let [db (d/db-with (db/empty-db nil (dissoc ref-config :store :writer))

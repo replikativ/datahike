@@ -117,11 +117,11 @@
             [datahike.test.migrate-fault-node-test]
             ;; Portable .cljc suites (DataScript-style, storeless `db-with`
             ;; databases). Their connection-based tests are wrapped in
-            ;; `#?(:clj ...)`: create-database/connect are async on cljs.
+            ;; `#?(:clj ...)`: they use the synchronous API, while on cljs
+            ;; create-database returns a channel and d/transact throws.
             ;; Not registered, and why:
-            ;;  - all or nearly all tests open a connection synchronously
-            ;;    (create-database/connect return channels on cljs; needs a
-            ;;    deftest-async port): api, as-of-resolution,
+            ;;  - all or nearly all tests use the synchronous connection API
+            ;;    (needs a deftest-async port): api, as-of-resolution,
             ;;    attribute-refs.{datoms,db,differences,temporal-search,
             ;;    transact,tuples}, audit-verify, cache, db-equality-symmetry,
             ;;    db-hash, delete-database, entity-spec, insert, listen,
