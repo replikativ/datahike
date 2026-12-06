@@ -242,6 +242,10 @@
     (try
       (d/transact conn schema)
       (let [store (:store @conn)]
+        (let [id (<?? S (roots/pin! @conn {:ttl-ms nil} {:sync? false}))]
+          (k/dissoc store (roots/record-key id) {:sync? true})
+          (is (thrown-with-msg? clojure.lang.ExceptionInfo #"record unreadable"
+                                (inc/capture store))))
         (k/assoc store :db nil {:sync? true})
         (is (thrown-with-msg? clojure.lang.ExceptionInfo #"head unreadable"
                               (inc/capture store)))

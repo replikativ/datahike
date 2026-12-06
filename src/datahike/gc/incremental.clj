@@ -120,8 +120,8 @@
   "A parent's record. A commit id names an immutable record, read once and
    cached. Any other key is mutable: a parent stored as a branch keyword (bug
    10 of the contract, `force-branch!`) follows that branch, as the durable
-   walker does; it resolves from the capture, or by a read that is never
-   cached."
+   walker does; it resolves from the capture, never from a later read. One the
+   capture does not hold is refused."
   [state store cap pid]
   (cond
     (uuid? pid) (or (get-in @state [:records pid])
@@ -129,7 +129,9 @@
                       (when r (swap! state assoc-in [:records pid] r))
                       r))
     (contains? (:heads cap) pid) (get-in cap [:heads pid])
-    :else (k/get store pid nil sync-opts)))
+    ;; a mutable key outside the capture cannot be read coherently with it
+    :else (throw (ex-info "A parent names a mutable key the capture does not hold; refusing."
+                          {:type :gc-mutable-parent-outside-capture :parent pid}))))
 
 (defn ancestry
   "`{key record}` for the records a seed retains: the seed itself, then parents

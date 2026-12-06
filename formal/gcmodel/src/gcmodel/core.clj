@@ -586,7 +586,12 @@
                             (assoc-in [:roots :rev] r)))
                       w)]
               (after-reap w))
-      :advance (-> w advance (begin-pass aid 0))
+      ;; The marks advance by CAS under the arm: a collector whose arm was
+      ;; taken over abandons the round instead.
+      :advance (if (and root-op? (rule w :capture-control)
+                        (not= (get-in w [:control :rev]) (:arm-rev locals)))
+                 (done w aid)
+                 (-> w advance (begin-pass aid 0)))
       ;; With `:capture-control` the capture reads the control record first and
       ;; must find its own arm; the reread then fails on any takeover.
       :read-control (let [[{:keys [armed]} :as v] (read-key w [:control])]
