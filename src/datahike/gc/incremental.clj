@@ -178,7 +178,7 @@
    hashing it would hash its index sets."
   [config record]
   (let [{:keys [schema-meta-key secondary-index-keys]} record]
-    [(:keep-history? config)
+    [(:keep-history? config) (:attribute-refs? config)
      (mapv (fn [[k r _]] [(some-> (get record k) audit/-merkle-root) (get record r)]) index-families)
      (set (:datahike.gc/keys record))
      (or schema-meta-key (:schema record))
@@ -188,9 +188,15 @@
   "What one record reaches directly, cached by the record's identity:
    `{:index-roots #{addr} :keys #{class-II keys} :secondary #{keys}
      :external #{roots}}`. Index node graphs are added to the state's node
-   cache as a side effect, reading only unseen nodes."
-  [state store config key record]
-  (let [cache-key (contents-key config record)]
+   cache as a side effect, reading only unseen nodes.
+
+   Store-ref values are scanned only with `store-refs?`. They name class II
+   blobs, which no incremental round deletes (contract section 2), and the
+   scan slices AEVT leaves, which the node cache does not cover, so it would
+   cost reads in proportion to the store-ref datoms on every new commit.
+   Reconciliation and the comparison with the durable walker scan them."
+  [state store config key record store-refs?]
+  (let [cache-key [store-refs? (contents-key config record)]]
     (or (get-in @state [:contents cache-key])
         (let [{:keys [schema-meta-key secondary-index-keys]} record
               sm (schema-meta state store schema-meta-key)
@@ -211,7 +217,7 @@
                                         (pss/durable-graph idx #(contains? (:nodes @state) %))]
                                     (swap! state update :nodes merge nodes)
                                     root)))
-              refs (if (and schema (:aevt-key bound))
+              refs (if (and store-refs? schema (:aevt-key bound))
                      (gc-store-refs config schema (:ident-ref-map sm)
                                     (:aevt-key bound) (:temporal-aevt-key bound))
                      #{})
@@ -258,15 +264,17 @@
   "Everything the capture retains: `{:records {key record} :nodes #{addr}
    :other #{key} :external #{root}}`. `:nodes` are index node addresses (class
    I once the store gate is on); `:other` are commit records, schema metadata,
-   store-refs, literal keys, secondary pages and the mutable keys."
-  [state store config cap retention]
+   store-refs (with `:store-refs?`), literal keys, secondary pages and the
+   mutable keys."
+  ([state store config cap retention] (live state store config cap retention {}))
+  ([state store config cap retention {:keys [store-refs?]}]
   (let [seeds (concat (for [b (:branches cap)] [b (get-in cap [:heads b]) (cutoff-for retention b)])
                       ;; registry entries: present = retained; a ref keeps its
                       ;; parents under the default window, pins and
                       ;; checkpoints carry none
                       (for [[rk rec] (:records cap)] [rk rec (:default retention)]))
         records (apply merge {} (for [[k r c] seeds] (ancestry state store cap k r c)))
-        cs (for [[k r] records] (contents state store config k r))
+        cs (for [[k r] records] (contents state store config k r store-refs?))
         index-roots (into #{} (mapcat :index-roots) cs)]
     {:records records
      :nodes (node-closure (:nodes @state) index-roots)
@@ -277,7 +285,7 @@
                 (into (mapcat :secondary) cs)
                 (into mutable-keys)
                 (into (keys (:records cap))))
-     :external (into #{} (mapcat :external) cs)}))
+     :external (into #{} (mapcat :external) cs)})))
 
 (defn new-state
   "Collector state, kept across rounds. Persisting it is a later step; a fresh
@@ -290,13 +298,15 @@
   "One shadow round. Captures, computes the live set, and proposes candidates:
    node addresses that were live in an earlier round (or pending) and are not
    live now. Deletes nothing. Returns `{:capture mode :live .. :candidates #{}}`
-   or `{:capture nil}` when no coherent capture was obtained."
-  [state store config retention]
+   or `{:capture nil}` when no coherent capture was obtained. `opts`:
+   `:store-refs?` also scans store-ref values (see `contents`)."
+  ([state store config retention] (round! state store config retention {}))
+  ([state store config retention opts]
   (when-not (= :datahike.index/persistent-set (:index config))
     (throw (ex-info "The shadow collector reads persistent-set indices only."
                     {:type :gc-index-unsupported :index (:index config)})))
   (if-let [cap (capture store)]
-    (let [lv (live state store config cap retention)]
+    (let [lv (live state store config cap retention opts)]
       (if (= :values (:mode cap))
         ;; A capture by values admits ABA (contract section 4): report the
         ;; live set, propose nothing, and keep the pending set as it was.
@@ -305,7 +315,7 @@
                                          (:nodes lv) (:other lv))]
           (swap! state assoc :prev-nodes (:nodes lv) :pending candidates)
           {:capture :revisions :live lv :candidates candidates})))
-    {:capture nil}))
+    {:capture nil})))
 
 (defn reconcile
   "The periodic reconciliation: every key in the store that the given live set

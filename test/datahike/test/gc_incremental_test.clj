@@ -103,7 +103,7 @@
                 (swap! pins disj id))
             9 (let [db @conn
                     store (:store db)
-                    r (inc/round! state store (:config db) (retention))
+                    r (inc/round! state store (:config db) (retention) {:store-refs? true})
                     cap (inc/capture store)]
                 (if-not (:capture r)
                   (swap! failures conj [:incoherent step])
@@ -122,13 +122,13 @@
                     ;; root by root, so one root cannot borrow another's closure
                     (doseq [b (:branches cap)
                             :let [one (assoc cap :branches #{b} :records {})
-                                  sh (inc/live state store (:config db) one (retention))
+                                  sh (inc/live state store (:config db) one (retention) {:store-refs? true})
                                   rf (reference-live db one (retention))]
                             :when (not= (set/union (:nodes sh) (:other sh)) rf)]
                       (swap! failures conj [:branch-live-differs step b]))
                     (doseq [rk (keys (:records cap))
                             :let [one (assoc cap :branches #{} :records (select-keys (:records cap) [rk]))
-                                  sh (inc/live state store (:config db) one (retention))
+                                  sh (inc/live state store (:config db) one (retention) {:store-refs? true})
                                   rf (reference-live db one (retention))]
                             :when (not= (set/union (:nodes sh) (:other sh)) rf)]
                       (swap! failures conj [:root-live-differs step rk]))))))))
@@ -137,7 +137,7 @@
       (when (not= :mid retention-kind)
         (let [db @conn
               store (:store db)
-              r (inc/round! state store (:config db) (retention))
+              r (inc/round! state store (:config db) (retention) {:store-refs? true})
               lv (:live r)
               remove-before (if (= :forever retention-kind) (Date. 0) (Date. Long/MAX_VALUE))]
           (let [before (into #{} (map :key) (k/keys store {:sync? true}))]
@@ -183,8 +183,11 @@
         conn (d/connect c)]
     (try
       (d/transact conn schema)
+      ;; many store-ref datoms: a store-ref scan would read their AEVT leaves
       (dotimes [i 20]
-        (d/transact conn (vec (for [j (range 50)] {:k (+ (* 50 i) j) :v i}))))
+        (d/transact conn (vec (for [j (range 50)]
+                                {:k (+ (* 50 i) j) :v i
+                                 :blob (java.util.UUID. 0 (+ (* 50 i) j))}))))
       (let [state (inc/new-state)
             store (:store @conn)
             config (:config @conn)
@@ -201,11 +204,20 @@
         (testing "an unchanged store costs only the capture"
           (is (= capture-keys (set (keys second-reads))))
           (is (= #{} (:candidates r2))))
-        (d/transact conn [{:k 5 :v 99}])
-        (let [[r3 third-reads] (counting-reads #(inc/round! state store config retention))
+        (let [old-keys (set/difference (into #{} (map :key) (k/keys store {:sync? true}))
+                                       capture-keys)
+              _ (d/transact conn [{:k 5 :v 99}])
+              [r3 third-reads] (counting-reads #(inc/round! state store config retention))
               new-nodes (set/difference (set (keys (:nodes @state))) (set (keys nodes-1)))
               read-nodes (set/intersection (set (keys third-reads)) (set (keys (:nodes @state))))]
           (testing "one commit later, only the new path is read"
+            ;; the previous head's record, now a parent, is read once by its
+            ;; commit id; nothing else that existed before is read again.
+            ;; Reads served by the index's storage cache are invisible here,
+            ;; so this does not detect a store-ref slice over warm leaves.
+            (is (empty? (set/difference (set/intersection (set (keys third-reads)) old-keys)
+                                        (set (keep #(get-in % [:meta :datahike/commit-id])
+                                                   (vals (:records (:live r2))))))))
             (is (seq new-nodes))
             (is (= new-nodes read-nodes))
             (is (< (count new-nodes) 20)))
