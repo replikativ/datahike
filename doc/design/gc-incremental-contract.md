@@ -26,6 +26,7 @@ paused or crashed. The large scenarios run with a fingerprinted visited set
 (`GCMODEL_FP=1`); the two-collector report scenario runs at clock bound 3.
 
 Not modeled yet:
+- per-branch windows and edge floors (the model has one store-wide mark);
 - waiters;
 - root records separate from registry entries;
 - pointer datoms, reset, bulk installation and writer crash recovery (a
@@ -125,13 +126,33 @@ branch has its own durable high-water mark (section 4). A registry entry
 ancestry under the default window. Today's single `remove-before` is the
 special case of one window for all branches.
 
+**Windows never widen through an edge.** Forking a short-window branch into a
+`:forever` audit branch must not bring back history the source's window has
+already released: a grandparent's page may already be in a batch. So every
+coverage check of section 5 yields a **floor**, the cutoff under which its
+witness reaches the target (the source branch's durable mark; none for a
+`:forever` source). The introduced edge persists that floor with its mode:
+a typed parent is `{commit [mode floor]}`, a ref records it beside its
+target. A walk through an edge uses the later of its own cutoff and the
+edge's floor, and passes that on along the edge's ancestry. An audit branch
+forked from a short-window branch therefore keeps its full history from the
+fork onward, and the source's window before it. Merging into an audit branch
+works the same way.
+
 **Reader guarantee.** A commit inside the window keeps each immediate parent,
 so a commit stays retained for `R_b` after the commit that **superseded** it,
 not after its own creation:
 
 > A snapshot that was a branch head at time `t` stays fully readable at least
-> until `t + R_b`, without any coordination with the collector, unless the
-> branch is deleted or reset past it in the meantime.
+> until `t + R_b − (W + D + S)`, without any coordination with the collector,
+> unless the branch is deleted or reset past it in the meantime.
+
+The slack is the publication delay of section 7. The walker dates a commit by
+its record's stamp, which its writer takes before the head CAS, so the
+superseding commit can carry a stamp up to `W + D` older than the moment it
+became head, and the collector's clock may differ from the writer's by `S`.
+Choose `R_b` with that margin. Reading by commit ID needs the commit record
+(`:commit-graph? true`).
 
 This is what makes open-ended access to commit IDs and branches possible:
 - another party can hold a commit ID and read it at any time within that
@@ -246,13 +267,16 @@ time: otherwise an entry omitted as expired and then renewed would retain
 pages the batch already deleted. The collector reaps before it captures.
 (Model: `:lease-by-presence`.)
 
-**Cutoffs.** The retention cutoff and the sweep cutoff are fixed at the start
-of a round and persisted with its checkpoint. A **store-wide retention
-high-water mark**, a revisioned record, is the durable retention cutoff. A
-round advances it by CAS to the round's cutoff **while armed, before its
-capture**. A capture that then fails leaves the mark advanced, which is only
-conservative. Every coverage check of section 5 that depends on ancestry
-(bare commit IDs) validates against the durable mark, read under its intent.
+**Cutoffs.** The retention cutoffs and the sweep cutoff are fixed at the start
+of a round and persisted with its checkpoint. A **retention high-water mark**
+per window (one per branch with its own window, one for the default), kept in
+one revisioned record, is the durable retention cutoff. A round advances the
+marks by CAS to its cutoffs **while armed, before its capture**. A capture that
+then fails leaves the marks advanced, which is only conservative. Every
+coverage check of section 5 that depends on ancestry (bare commit IDs, handles
+in ancestry mode) validates against the durable mark of the root that
+witnesses it, read under its intent, and that mark becomes the introduced
+edge's floor (section 1a).
 
 Advancing the mark after the capture loses data:
 1. the collector captures under the new cutoff `H1`, excludes an old commit
@@ -594,14 +618,20 @@ Each step is safe on its own; deletion comes last.
    opt-in test store, compare each derived per-root closure and each proposed
    batch with a full durable walk. Missing records, unknown decoders or an
    incomplete capture invalidate the comparison. Ships before any writer
-   change.
+   change. Status: `datahike.gc.incremental`, compared root by root with the
+   durable walker on seeded random histories; persistent-set only; captures
+   by value propose nothing. Open before step 5: store-ref slices reread old
+   AEVT leaves per new commit (cache store-refs per leaf address), external
+   generations are not yet compared, and the building-head sweep deferral of
+   `gc-storage!` is not reproduced.
 2. **Store-format gate.** New stores only: a reserved fresh namespace, no
    freelist reuse. Legacy full sweeps, online GC and provider-native deletion
    on shared stores are excluded. Every writer and collector entry point
    checks the gate.
 3. **Fenced heads and typed parents.** Fence every head write and bind branch
    registration and withdrawal to a head incarnation. Store parent IDs with
-   modes, join to the stronger mode, upgrade readers, and bind cached writer
+   modes and floors (section 1a), join to the stronger mode, upgrade readers,
+   and bind cached writer
    state to the fenced bytes. Start the ordinary writer's window at its first
    physical write, including provider preparation.
 4. **Intents and coherent sources.** Intent and arm epochs, coherent source
