@@ -139,7 +139,10 @@ revision-bearing read as the head's commit (a later head may have moved that
 floor onto an edge; model: `:bound-floor`); for a bare commit ID, the cutoff
 of the walk's ancestry visit to that commit, the earliest if several roots
 witness it, never merely the witnessing root's mark (model:
-`:target-cutoff`); none for a `:forever` source. The introduced edge persists that floor with its mode:
+`:target-cutoff`). A `:forever` branch has no mark of its own, but a floor it
+inherited (it was forked from a short-window branch) stays in force: its
+effective cutoff is that floor, and an edge from it carries the floor on.
+Only a source with neither a mark nor an inherited floor yields no floor. The introduced edge persists that floor with its mode:
 a typed parent is `{commit [mode floor]}`, a ref records it beside its
 target. A walk through an edge uses the later of its own cutoff and the
 edge's floor, and passes that on along the edge's ancestry. An audit branch
@@ -420,8 +423,8 @@ last, so a crash leaves only unreachable objects, which reconciliation finds.
 | bare commit ID as parent | parent edge in ancestry mode | the ID's **ancestry closure** is retained, not merely the commit: it is reached in ancestry mode from a retained root, found by a walk of the commit graph only. A commit retained only as a snapshot (a pin) is refused, so `branch!` and `merge!` keep accepting bare IDs that are in some retained branch's history. Model: `:same-mode` |
 | pin, ref | entry → commit | the source is retained, and the entry's mode is **at most the source's mode**: a ref created from a snapshot pin is a snapshot. Model: `:mode-monotone` |
 | checkpoint update | entry → each listed key | each key is fresh, staged by this build within its window, or covered in snapshot mode. Existence of the key proves nothing. Model: `:key-proof` |
-| branch reset (`force-branch!`) | head → a **new** commit record built from a DB value and caller parents | the DB value came from a retained handle, and its trees and generations are those of the handle's commit or fresh; **each** supplied parent passes the explicit-parent row above and is **resolved to an immutable commit ID and mode** before serialization (today a parent like `:db` is stored as the keyword, so it silently follows that branch). A bare value is refused |
-| bulk installation (import) | head → a commit with installed trees | the trees' pages are fresh and checkpoint-covered, **and** every typed edge in the installed datoms, including temporal datoms, passes its own row: a commit-pointer datom names a target through a handle or a pointer in a retained source |
+| branch reset (`force-branch!`) | head → a **new** commit record built from a DB value and caller parents | the DB value came from a retained handle, and its trees and generations are those of the handle's commit or fresh; **each** supplied parent passes the explicit-parent row above and is **resolved to an immutable commit ID, mode and effective floor** before serialization (today a parent like `:db` is stored as the keyword, so it silently follows that branch). A bare value is refused |
+| bulk installation (import) | head → a commit with installed trees | the destination head's floor, read with its fenced revision, moves onto the base edge as for any commit; the trees' pages are fresh and checkpoint-covered, **and** every typed edge in the installed datoms, including temporal datoms, passes its own row: a commit-pointer datom names a target through a handle or a pointer in a retained source |
 | root record write | registry entry → record → targets | a record key is fresh per incarnation, or replaced only by a revision-fenced write of the same incarnation. Writing a record is itself a publication when its entry already exists, so it takes the intent and passes the rows above. Caller-supplied commit-shaped records are validated edge by edge |
 | commit pointer | datom → target commit (snapshot) | the parent has a datom **of a commit-pointer attribute** with that value (typed direct proof), or the target is given as a handle on the root-operation path. A store-ref datom with the same UUID proves nothing |
 | store-ref | datom → blob | blobs are class II and never deleted incrementally, so a first store-ref needs no proof. A fresh-allocated blob would need a checkpoint from upload to publication |
@@ -650,7 +653,10 @@ Each step is safe on its own; deletion comes last.
    AEVT leaves per new commit (cache store-refs per leaf address), external
    generations are not yet compared, and the building-head sweep deferral of
    `gc-storage!` is not reproduced.
-2. **Store-format gate.** New stores only: a reserved fresh namespace, no
+2. **Store-format gate.** New stores only, with `:commit-graph? true`: a
+   reader holding a superseded head is promised its window (section 1a), and
+   without the parent's immutable record the walk stops at the head and a
+   replaced page becomes garbage at once. A reserved fresh namespace, no
    freelist reuse. Legacy full sweeps, online GC and provider-native deletion
    on shared stores are excluded. Every writer and collector entry point
    checks the gate.
@@ -659,7 +665,9 @@ Each step is safe on its own; deletion comes last.
    modes and floors (section 1a), join to the stronger mode, upgrade readers,
    and bind cached writer
    state to the fenced bytes. Start the ordinary writer's window at its first
-   physical write, including provider preparation.
+   physical write, including provider preparation. Test the incarnation race:
+   pause `delete-branch!` after its tombstone, recreate and register the name,
+   then resume the old unregister; it must not withdraw the new incarnation.
 4. **Intents and coherent sources.** Intent and arm epochs, coherent source
    reads, and advancing the cutoff before the capture. Cover fork, reset,
    explicit parents, pointer introduction, registry-record writes, import and
@@ -713,7 +721,19 @@ commits through their parent (the head they replaced), root operations
 through their validated source. `batch-never-reachable` concludes that a
 member of `B` (unreachable at the capture, `born ≤ T`) is unreachable in
 every later state. The theorem uses `born ≤ T` for the batch, matching the
-collector's `age ≥ F`.
+collector's `age ≥ F`. Cutoffs are discrete there and in the model: a
+commit is kept when `born ≥ h`, where `h` is the contract's cutoff plus one
+tick (the contract and the durable walker keep a stamp strictly after the
+cutoff); captures and coverage checks use the same conversion, and no cutoff
+is `h = 0` after shifting all stamps above zero.
+
+Refinement obligations beyond the edge-introduction rule itself: the ghost
+graph is immutable, so a root record rewritten in place (a checkpoint whose
+targets change under one key) is modeled as a new identity per revision, or
+its validated targets are projected into seeds directly; and one edge
+function cannot carry both a snapshot pointer and an ancestry parent to the
+same commit, so such a commit is split into a parent edge and a pointer
+through an intermediate identity.
 
 `formal/ib/src/gcproof/ib_floors.clj` generalizes it to the setting of
 section 1a and the model's v11 walk: visits are (object, mode, effective

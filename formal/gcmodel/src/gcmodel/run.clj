@@ -284,7 +284,16 @@
                      :gc {:type :collector}}
             :params {:windows {:audit :forever :y :forever}}}
     :must-publish #{:fork}
-    :weaken {:target-cutoff false}}])
+    :weaken {:target-cutoff false}}
+
+   {:name "fork a :forever branch that inherited a floor (round 10 P1)"
+    :world {:objs audit-history
+            :heads {:audit [:C :ancestry -2]}
+            :actors {:fork {:type :forker :source [:branch :audit] :dest :audit2}
+                     :gc {:type :collector}}
+            :params {:windows {:audit :forever :audit2 :forever}}}
+    :must-publish #{:fork}
+    :weaken {:edge-floor false}}])
 
 (defn- summarize [r]
   (if (:violation r)
