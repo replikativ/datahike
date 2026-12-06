@@ -1,6 +1,6 @@
 # Incremental GC: retention contract
 
-Status: draft v4, after three review rounds and a survey of the secondary-index
+Status: draft v5, after four review rounds and a survey of the secondary-index
 providers. This page fixes **what** the incremental collector guarantees and
 **what** it requires from writers and providers. Each mechanism must name the
 failing schedule it prevents.
@@ -29,6 +29,8 @@ Retention is reachability in a typed graph. Each edge type has a decoder:
 | commit pointer | datom of a commit-pointer attribute → commit (snapshot only, not its ancestry) | schema and datom |
 | secondary | commit record → secondary generation → its pages in the same store | provider (section 6) |
 | external | commit record → secondary generation in another store | provider; the owner of that store collects it (section 6) |
+| parent | commit record → each parent commit, including explicit merge and reset parents | commit record |
+| literal keys | checkpoint root → the keys it lists (e.g. an import's in-flight pages) | checkpoint record |
 
 A **retained root** is:
 1. the head of every branch in `:branches`;
@@ -39,7 +41,12 @@ A **retained root** is:
 
 Everything reachable from a retained root is retained, **transitively through
 pointers**: a commit pointed to by a retained commit is retained, whatever its
-age.
+age. The retention boundary is the one the current walker uses: a commit inside
+the window keeps its first parent outside the window.
+
+Both pointer types must be decodable from the primary indexes. A store-ref or
+commit-pointer attribute stored only in a secondary index is refused. A commit
+pointer requires a durable commit record (`:commit-graph? true`).
 
 ## 2. Key classes
 
@@ -60,21 +67,33 @@ adoption pass, which runs the full collector. A conditional delete in Konserve
 
 The collector keeps, per retained root, the closure it reaches, as persistent
 sorted sets of addresses that share pages between roots. A closure is computed
-**by the collector**, never by a writer:
+**by the collector**, never by a writer, and always **exactly**:
 
-- **Lazily from structural diffs.** A commit's closure is its parent's closure
-  minus the replaced nodes plus the new ones, computed from the index diff
-  (the existing new-side walk) when the collector first needs it.
+- **From durable edges.** A commit's closure follows from its parent's by an
+  index diff over both durable edge sets, so a changed child that still
+  cold-reads from its old diff-buffer anchor keeps that anchor, and roots
+  inlined into the commit (fused roots) are seeded from the record.
+- **Never by subtracting an edge's target.** Removing one pointer to `T` does
+  not remove `closure(T)`: another datom, another root or an ancestor may still
+  reach it. Membership is decided against all current edges.
 - **Shared by identity.** A secondary generation, a commit named by a pointer,
   and an immutable subtree are each one closure, reused by every root that
   reaches them.
-- **Candidates** for a round are the closures of roots that left retention
-  since the last round, minus the closures of all retained roots. An address in
-  a released closure can be tested against a live tree by descending that tree
-  along the node's key range. No round lists the store.
+- **Checked against a full durable walk** in tests and as the fallback whenever
+  a derivation step is unsupported.
 
-A slow background listing finds crash orphans (objects written by a publication
-that never landed). It is the only full scan, and it only proposes candidates.
+**Candidates** are addresses in closures of roots that left retention, minus
+the closures of all retained roots, with membership tested exactly (for an
+index node, by descending each live tree along the node's key range). A
+candidate that is still younger than the floor stays in a **persisted pending
+set** until it is old enough or reachable again; pending candidates are
+rechecked against the current capture on every resume.
+
+A **periodic reconciliation** lists all class I objects and deletes those
+unreachable from the current capture and older than the floor. It catches
+crash orphans and anything the release-driven path missed (a checkpoint created
+and released between two captures). It is the only full scan; it runs rarely,
+in the background, and resumably.
 
 ## 4. Root capture
 
@@ -102,39 +121,50 @@ issued, no later round may move the retention cutoff back behind it.
 
 Operations that can make an old object newly reachable are **root operations**:
 
-- fork, branch reset, branch deletion;
+- fork, branch reset, branch deletion, and any commit with an **explicit
+  parent** (`merge!`, a parent UUID passed to `transact`);
 - pin, ref, checkpoint creation and update, root release;
-- a commit that **adds a pointer** to something its parent does not reach.
+- a commit that **adds a pointer** to something its parent does not reach
+  directly (below).
 
 Root operations and the collector's destructive phase exclude each other
 through **one control record** with a revision:
 
-- A root operation registers an intent (a CAS on the control record), performs
-  its writes, then clears the intent. While a delete batch is armed, it waits.
-- The collector arms a delete batch only by a CAS that finds no intent, takes a
-  coherent capture while armed, deletes, then disarms.
-- An intent or armed batch older than the floor counts as dead, under the same
-  timing assumption as section 7. A stalled operation that resumes past that
-  age must re-register before writing.
+- A root operation registers an intent (a CAS on the control record), reads and
+  validates its source, writes its objects first and the pointer that makes
+  them reachable last, then clears the intent. A partial operation therefore
+  leaves only unreachable objects, never a visible half state.
+- The collector arms a delete batch by a CAS that finds no intent, takes a
+  coherent capture while armed, computes the batch, deletes, then disarms. An
+  intent registered after the arm loses its CAS and retries after the disarm.
+  Neither side waits while holding the record, so there is no deadlock; a
+  collector arms again only after a pending intent was given a turn, so a root
+  operation waits at most one batch.
+- Intents and armed batches carry the registering process's epoch and expire
+  at the floor, under the timing assumption of section 7. An operation that
+  finds its intent expired restarts from source validation.
 
-Within a root operation, the source must be retained **through** its
-publication: a branch head, a live pin or ref, or a commit inside retention.
-A pin retains a snapshot without its parent edges, so a branch or ref created
-from a pin retains only that snapshot. No rollback is ever needed, because no
-delete can run while the operation's intent is registered.
+**The key safety argument.** A batch only names objects unreachable from a
+capture taken with no root operation in flight. After it, a valid root
+operation can make reachable only objects retained in that capture or written
+fresh after it. Neither is in the batch. So a delete is harmless whenever it
+lands, including after collector takeover, and no bound on delete delivery is
+needed. This is the first statement to prove in the formal model.
 
-**Ordinary commits** (no new pointers) never touch the control record. Branch
-deletion writes the branch's head key as well, so a commit racing it fails its
-head CAS instead of being acknowledged on a withdrawn branch.
+**Ordinary commits** (no explicit parents, no new pointers) never touch the
+control record. Branch deletion also writes the branch's head key, so a commit
+racing it fails its head CAS instead of being acknowledged on a withdrawn
+branch.
 
-**Pointer targets.** A commit may add a pointer only to:
-- something its parent snapshot already reaches (an ancestor within retention,
-  or a target its data already points to; pointer attributes must be indexed
-  so this is a lookup), with no coordination; or
-- a commit given as a **handle**: a branch name, resolved to its head at
-  publication, or a pin ID. That commit takes the root-operation path.
-
-A bare commit ID outside retention is refused, even if its bytes still exist.
+**Pointer targets.** A commit may add a pointer, with no coordination, only to
+a target its parent already names **directly**: a datom of a pointer attribute
+in the parent with that value, found by an indexed lookup (pointer attributes
+must be indexed). Anything else, including a target reachable only through
+another pointer or through ancestry, must be given as a **handle**: a branch
+name, resolved to its head at publication, or a pin ID. That commit takes the
+root-operation path. A bare commit ID is refused, even if its bytes still
+exist. A branch created from a pin records that pin's commit as its ancestry
+boundary, which persists across its later commits.
 
 ## 6. Provider contract
 
@@ -151,14 +181,22 @@ A secondary-index provider registers, in addition to today's descriptor:
   a store-wide sweep deferral (#1267).
 - **External generations.** After a coherent mark, the collector durably
   publishes the retained external generations per external store, in a record
-  with a revision. The owner's collector takes that record as its root set,
-  under the same floor and window (#1266).
+  with a revision and its capture instant. The owner's collector retains that
+  set **plus every generation sealed after the capture instant**, so a
+  generation published after the last report is never swept before a later
+  report decides it (#1266).
 - **No native collection of a shared store.** A provider's own collector
   refuses a store it does not exclusively own (stratum#45, scriptum#9).
 
-No provider page may point at Datahike objects. A store-ref attribute that is
-only stored in a secondary index is refused, because the primary indexes would
-not carry the edge.
+No provider page may point at Datahike objects.
+
+**Physical-page invariant.** Every class I page newly named by an ordinary
+commit is inherited from its fenced parent, freshly written within the window,
+or covered by a validated checkpoint through publication. This holds for index
+nodes by construction. A provider must guarantee it for its generation, or
+the commit naming that generation takes the root-operation path. Incremental
+mode requires the fresh-key allocator with its freelist disabled, and head
+fencing on every writer (no unconditional head writes).
 
 ## 7. Timing assumption
 
