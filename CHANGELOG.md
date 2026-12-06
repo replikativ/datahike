@@ -20,18 +20,21 @@ When something is added, it's typically marked *Experimental*. When the API cont
   what they hold until garbage collection removes them, and replicas and
   tiered caches copy them as they are, so rotate any
   credentials that were passed inline in a store config. Database values sent
-  over Kabel (transaction reports) still carry the sending process's config.
+  over Kabel are cleaned the same way since [#1270].
   (0.8, [#1268])
 
-- **Kabel no longer sends the sender's store credentials to peers** — a
-  database value or transaction report sent over Kabel carried the sending
-  process's full config, so a server broadcasting transactions to its clients,
-  browsers included, sent them its own store credentials and writer settings.
-  The wire now carries the same reduced config as a stored record. Peers look
-  their store up by `[:config :store :id]`, which is kept, and connections
-  already replace the received config with their own. Creating a database
-  over Kabel still sends the client's store config to the server on purpose.
-  Rotate credentials that a server's store config held inline.
+- **Kabel no longer sends the sender's store access details in database
+  values** — a database value or transaction report encoded for Kabel carried
+  the sending process's full config, so a server broadcasting transactions to
+  its clients, browsers included, sent them its own store config (paths,
+  credentials) and writer settings (tokens). So did the server's reply to a
+  Kabel create-database request. Both now carry the same reduced config as a
+  stored record. Peers look their store up by `[:config :store :id]`, which is
+  kept, and synced connection heads already take the client's own config.
+  Branch heads written before [#1268] still hold the old config and are synced
+  as they are until the branch commits again. Creating a database over Kabel
+  still sends the client's store config to the server, on purpose. Rotate
+  credentials and writer tokens that a server's config held inline.
   (0.8, [#1270])
 
 - The relational query engine terminates on finite left-recursive reachability

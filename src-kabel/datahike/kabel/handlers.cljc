@@ -22,6 +22,7 @@
    ```"
   (:require [datahike.api :as d]
             #?(:cljs [datahike.db :refer [TxReport]])
+            [datahike.store :as ds]
             [datahike.writer :as writer]
             [datahike.writing :as w]
             [kabel.remote :as remote]
@@ -222,7 +223,10 @@
                   _ (tx-broadcast/register-tx-report-topic! peer store-id)]
 
               (log/info "Database created and registered" {:store-id store-id})
-              {:success true :store-id store-id :config server-config}))))
+              ;; The reply goes to the client: the server's store access
+              ;; details (paths, credentials from `store-config-fn`) stay
+              ;; here, as in a stored record.
+              {:success true :store-id store-id :config (ds/config->stored server-config)}))))
 
 (defn- make-delete-database-handler
   "Create a delete-database handler that closes over the store-config-fn.

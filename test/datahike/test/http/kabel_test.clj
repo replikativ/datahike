@@ -256,9 +256,13 @@
         (let [late-conn (http-client/connect (assoc store-config :remote-peer http-peer))]
           (<?? S (remote/invoke peer server-id 'datahike.kabel/delete-database
                                 {:config {:store {:id store-id}}}))
-          (<?? S (remote/invoke peer server-id 'datahike.kabel/create-database
-                                {:config {:store {:id store-id}
-                                          :schema-flexibility :read}}))
+          (let [created (<?? S (remote/invoke peer server-id 'datahike.kabel/create-database
+                                              {:config {:store {:id store-id}
+                                                        :schema-flexibility :read}}))]
+            (is (= store-id (get-in created [:config :store :id])))
+            (is (every? #{:backend :id :compressor} (keys (get-in created [:config :store])))
+                "the create reply carries the store's identity, not the server's store access details")
+            (is (nil? (get-in created [:config :writer]))))
           (http-client/release late-conn)
           (let [result (<?? S (remote/invoke
                                peer server-id 'datahike.kabel/dispatch

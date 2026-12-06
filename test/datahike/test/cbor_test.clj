@@ -303,8 +303,15 @@
                            (update :db-after with-secrets))
                 bs (boring/encode report {:registry reg})]
             (is (not (bytes-contain? bs secret)))
-            (is (= store-id (get-in (boring/decode bs {:registry reg})
-                                    [:db-after :config :store :id])))))
+            (let [back (boring/decode bs {:registry reg})]
+              (doseq [k [:db-before :db-after]]
+                (testing (str k)
+                  (let [c (get-in back [k :config])]
+                    (is (= store-id (get-in c [:store :id])))
+                    (is (= :file (get-in c [:store :backend])))
+                    (is (= (:branch (:config @conn)) (:branch c)) "branch kept")
+                    (is (every? #(not (contains? c %))
+                                [:writer :remote-peer :store-cache-size :search-cache-size]))))))))
         (finally
           (dcbor/unregister-store! store-config)
           (d/release conn))))))
