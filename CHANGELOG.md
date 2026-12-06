@@ -8,7 +8,7 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 - On ClojureScript, the query predicates `<`, `>`, `<=` and `>=` compare
   strings, booleans and other non-numeric values as they do on the JVM.
-  They previously threw `No protocol method CollectionOrder...`. ([#TODO])
+  They previously threw `No protocol method CollectionOrder...`. ([#1269])
 
 - The relational query engine terminates on finite left-recursive reachability
   queries, including cyclic graphs and rules with required inputs. Positive
@@ -1761,3 +1761,4 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1164]: https://github.com/replikativ/datahike/pull/1164
 [#1166]: https://github.com/replikativ/datahike/pull/1166
 [#1203]: https://github.com/replikativ/datahike/pull/1203
+[#1269]: https://github.com/replikativ/datahike/pull/1269
