@@ -191,16 +191,16 @@
     :must-publish #{:fork}
     :weaken {:capture-control false}}
 
-   {:name "a crashed collector's arm is taken over (v10, positive)"
+   {:name "a root operation takes over a crashed collector's arm (v10, progress)"
     :world {:objs {:n0 [] :c0 [:n0] :n1 [] :c1 [:n1]}
             :heads {:main :c0} :pins {:p :c1}
             :control {:armed :crashed :armed-at 0}
-            :actors {:fork {:type :forker :source [:root :p] :dest :b}
-                     :gc {:type :collector}}}
+            ;; no live collector: only the fork's own takeover can unblock it
+            :actors {:fork {:type :forker :source [:root :p] :dest :b}}}
     :must-publish #{:fork}
     :weaken nil
-    ;; without takeover the fork never publishes (no violation, no progress)
-    :alone [{:arm-takeover false}]}
+    ;; a progress property, not safety: without takeover nothing publishes
+    :blocked-without {:arm-takeover false}}
 
    {:name "a writer's clock runs S behind the collector's (v10)"
     :world {:objs {:n0 [] :c0 [:n0]}
@@ -241,7 +241,7 @@
         pick (if (seq idx)
                (map #(nth scenarios (dec (parse-long %))) idx)
                scenarios)]
-    (doseq [{:keys [name world weaken weaken-params must-publish alone]} pick]
+    (doseq [{:keys [name world weaken weaken-params must-publish alone blocked-without]} pick]
       (let [full (run world {})]
         (println name)
         (println "  full rules:      " (summarize full))
@@ -258,6 +258,12 @@
             (when-not (:violation weak)
               (reset! ok false)
               (println "  expected a counterexample with the rule off"))))
+        (when blocked-without
+          (let [r (run world blocked-without)]
+            (println "  without" (pr-str blocked-without) ":" (summarize r))
+            (when (or (:violation r) (seq (filter (:published r) must-publish)))
+              (reset! ok false)
+              (println "  expected no violation and no publication with the rule off"))))
         (doseq [r alone]
           (println "  only" (pr-str r) ":" (summarize (run world r))))))
     (shutdown-agents)

@@ -23,7 +23,10 @@ windows measured on the writer's clock, ages and expiries judged on the
 judge's. The capture reads the control record, and an expired arm can be
 taken over by a root operation or another collector while its collector is
 paused or crashed. The large scenarios run with a fingerprinted visited set
-(`GCMODEL_FP=1`); the two-collector report scenario runs at clock bound 3.
+(`GCMODEL_FP=1`); the two-collector report scenario runs at clock bound 3
+(26.5 million states). One scenario is a progress check, not a safety check:
+a root operation takes over a crashed collector's arm, and without takeover
+nothing publishes.
 
 Not modeled yet:
 - per-branch windows and edge floors (the model has one store-wide mark);

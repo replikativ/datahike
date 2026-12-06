@@ -27,7 +27,10 @@
 
 (defn- lclock
   "Actor `aid`'s clock: the global clock plus its offset. An offset is a number
-  or `:behind` / `:ahead` (minus or plus the skew bound `S`). Every stamp an
+  or `:behind` / `:ahead` (minus or plus the skew bound `S`). Collectors run at
+  offset 0 in every scenario, so `S` bounds each actor's difference from the
+  collectors' clock, as the contract's assumption does; two writers may
+  differ by 2S, which no rule depends on. Every stamp an
   actor writes and every age it judges is on its own clock; `:checked-at`,
   which bounds delivery, is on the global clock."
   [w aid]
@@ -229,9 +232,10 @@
                           ;; the new head promises everything the parent did
                           lost (remove (reach (:objs w) [[k :ancestry]])
                                        (reach (:objs w) [[base mode]]))]
-                      (goto w aid :check :commit k :lost (first lost)))
+                      (goto w aid :check :commit k :lost (first lost)
+                            :base nil :mode nil :merged nil :node nil :src nil :src-rev nil))
       :check (if (window-ok? w aid locals)
-               (goto w aid :cas :checked-at (:clock w))
+               (goto w aid :cas :checked-at (:clock w) :t0 nil :t-intent nil)
                (finish w aid root-op?))
       :cas (if (= (:rev locals) (get-in w [:heads branch :rev]))
              (let [[w r] (fresh-rev w)
@@ -263,7 +267,7 @@
                        (goto w aid :check :commit c :mode m :t0 (or (:t0 locals) (lclock w aid)))
                        (finish w aid root-op?)))
       :check (if (window-ok? w aid locals)
-               (goto w aid :write-head :checked-at (:clock w))
+               (goto w aid :write-head :checked-at (:clock w) :t0 nil :t-intent nil)
                (finish w aid root-op?))
       :write-head (let [[w r] (fresh-rev w)]
                     (-> w (assoc-in [:heads dest] {:commit (:commit locals) :rev r
@@ -311,7 +315,7 @@
                        (goto w aid :check :targets (into targets own) :m m)
                        (finish w aid root-op?)))
       :check (if (window-ok? w aid locals)
-               (goto w aid :register :checked-at (:clock w))
+               (goto w aid :register :checked-at (:clock w) :t0 nil :t-intent nil :own nil)
                (finish w aid root-op?))
       :register (let [[w r] (fresh-rev w)
                       w (-> w (assoc-in [:roots :val dest]
@@ -544,13 +548,17 @@
                                (remove (fn [[id o]] (or (lv id) (:ext o) (:commit o))))
                                (filter (if (rule w :floor) old? (constantly true)))
                                (map key) set)]
+                ;; The capture is dead from here on. Dropping dead locals is a
+                ;; sound reduction: states differing only in them merge.
                 (goto w aid (if (and retention (not early?)) :advance-late :issue)
+                      :cap nil :todo nil :attempt nil
                       :batch batch
                       :ext-live (set (filter #(get-in w [:objs % :ext]) lv))))
       :advance-late (-> w advance (goto aid :issue))
       ;; Deletes are issued now and land at any later point.
       :issue (goto (update w :inflight into (:batch locals)) aid
-                   (if (some (comp :ext val) (:objs w)) :report :disarm))
+                   (if (some (comp :ext val) (:objs w)) :report :disarm)
+                   :batch nil :cutoff nil :h nil)
       ;; Publish the external generations the capture retained. With
       ;; `:report-epoch`, only over an older report (a CAS on the epoch).
       :report (let [cur (get-in w [:report :val :start-rev])]
