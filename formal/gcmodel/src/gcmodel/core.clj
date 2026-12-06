@@ -50,25 +50,37 @@
                              ext (assoc :ext true :wrev r)
                              commit (assoc :commit true)))))
 
+(defn- later
+  "The later of two cutoffs; nil is no cutoff."
+  [a b] (cond (nil? a) b (nil? b) a :else (max a b)))
+
+(defn- edge-mode [v] (if (vector? v) (first v) v))
+(defn- edge-floor [v] (when (vector? v) (second v)))
+
 (defn reach
-  "Ids reachable from `seeds`, each [id mode]. Children and pointers are
-  followed in snapshot mode. Parent edges are followed only from an
-  ancestry-mode visit, each in the mode its edge carries, and only from a
-  commit born at or after the retention cutoff `h` (nil: no cutoff): a commit
-  inside the window keeps each immediate parent. Ids of deleted objects are
-  included, so a caller can see that something reachable is gone."
+  "Ids reachable from `seeds`, each [id mode] or [id mode cutoff] (the
+  seed's own window; `h` otherwise, nil: no cutoff). Children and pointers
+  are followed in snapshot mode. Parent edges are followed only from an
+  ancestry-mode visit to a commit born at or after the visit's cutoff: a
+  commit inside the window keeps each immediate parent. A parent edge is
+  `mode` or `[mode floor]`; walking it raises the cutoff to its floor, so a
+  window never widens through an edge (contract section 1a). Ids of deleted
+  objects are included, so a caller can see that something reachable is
+  gone."
   ([objs seeds] (reach objs seeds nil))
   ([objs seeds h]
-  (loop [todo (vec seeds) seen #{}]
-    (if-let [[[x m :as s] & more] (seq todo)]
+  (loop [todo (mapv (fn [[x m c :as s]] [x m (if (= 3 (count s)) c h)]) seeds) seen #{}]
+    (if-let [[[x m c :as s] & more] (seq todo)]
       (if (seen s)
         (recur (vec more) seen)
         (let [o (get objs x)]
           (recur (-> (vec more)
-                     (into (for [r (:refs o)] [r :snapshot]))
+                     (into (for [r (:refs o)] [r :snapshot nil]))
                      (into (when (and (= m :ancestry)
-                                      (or (nil? h) (nil? (:born o)) (>= (:born o) h)))
-                             (:parents o))))
+                                      (or (nil? c) (nil? (:born o)) (>= (:born o) c)))
+                             (for [[p v] (:parents o)
+                                   :let [pm (edge-mode v)]]
+                               [p pm (when (= pm :ancestry) (later c (edge-floor v)))]))))
                  (conj seen s))))
       (into #{} (map first) seen)))))
 
@@ -79,18 +91,33 @@
   [w {:keys [expires]}]
   (or (rule w :lease-by-presence) (nil? expires) (> expires (:clock w))))
 
+(defn- hwm [w] (get-in w [:hwm :val]))
+
+(defn- cutoff-of
+  "The durable retention cutoff of branch `b`: its own mark when it has a
+  window (`:windows` parameter, a span or `:forever`), the default mark
+  otherwise."
+  [w b]
+  (if (contains? (param w :windows) b)
+    (get-in w [:hwm :by b] -100)
+    (hwm w)))
+
+(defn- head-cutoff
+  "The cutoff a head is walked under: its branch's, raised to the floor the
+  head was introduced with."
+  [w b]
+  (later (cutoff-of w b) (get-in w [:heads b :floor])))
+
 (defn retained-seeds [w]
   (concat
    (for [b (get-in w [:branches :val])
          :let [{:keys [commit mode]} (get-in w [:heads b])]
          :when commit]
-     [commit mode])
+     [commit mode (head-cutoff w b)])
    (for [[_ e] (get-in w [:roots :val])
          :when (root-retained? w e)
          t (:targets e)]
-     [t (:mode e)])))
-
-(defn- hwm [w] (get-in w [:hwm :val]))
+     [t (:mode e) (later (hwm w) (:floor e))])))
 
 (defn live
   "Retained now, under the durable retention cutoff."
@@ -118,11 +145,24 @@
 (defn- stronger [a b] (if (or (= a :ancestry) (= b :ancestry)) :ancestry :snapshot))
 (defn- weaker [a b] (if (and (= a :ancestry) (= b :ancestry)) :ancestry :snapshot))
 
+(defn- join-edge
+  "Two edges to the same parent: the stronger mode; between equal modes the
+  earlier floor, which retains more."
+  [a b]
+  (let [ma (edge-mode a) mb (edge-mode b)]
+    (cond (not= ma mb) (if (= ma :ancestry) a b)
+          (and (nil? (edge-floor a)) (nil? (edge-floor b))) ma
+          :else [ma (if (or (nil? (edge-floor a)) (nil? (edge-floor b)))
+                      nil
+                      (min (edge-floor a) (edge-floor b)))])))
+
+(defn- edge [mode floor] (if floor [mode floor] mode))
+
 (defn- join-parents
   "Two edges to the same parent combine to the stronger mode. Without
   `:parent-join` the later edge overwrites the earlier."
   [w a b]
-  (if (rule w :parent-join) (merge-with stronger a b) (merge a b)))
+  (if (rule w :parent-join) (merge-with join-edge a b) (merge a b)))
 
 ;; The control record: intents {aid stamp}, an arm with its stamp, and a
 ;; revision. A stamp is on its writer's clock; actor `judge` treats it as
@@ -178,7 +218,9 @@
   [w b]
   (when (contains? (get-in w [:branches :val]) b)
     (let [{:keys [commit mode]} (get-in w [:heads b])]
-      (when commit [commit mode]))))
+      (when commit [commit mode (head-cutoff w b)]))))
+
+(defn- floor-if [w f] (when (rule w :edge-floor) f))
 
 (defn- covered?
   "The edge-introduction check for a bare commit id given as a parent: every
@@ -199,7 +241,9 @@
         root-op? (and (or (seq extra) merge-from) (rule w :root-ops))]
     (case pc
       :start (if root-op? (register-intent w aid :read-head) (goto w aid :read-head))
-      :read-head (let [{:keys [commit rev mode]} (get-in w [:heads branch])]
+      :read-head (let [{:keys [commit rev mode floor]} (get-in w [:heads branch])
+                       ;; the base edge keeps the floor its head was introduced with
+                       mode (edge mode floor)]
                    (cond (nil? commit) (finish w aid root-op?)
                          merge-from (goto w aid :src-head :base commit :rev rev :mode mode)
                          (seq extra) (goto w aid :validate :base commit :rev rev :mode mode)
@@ -216,12 +260,15 @@
       :src-recheck (if (= (:src-rev locals) (get-in w [:heads merge-from :rev]))
                      (goto w aid :src-ok)
                      (finish w aid root-op?))
-      :src-ok (let [[c m] (:src locals)]
-                (goto w aid :write-node :merged {c (if (rule w :typed-parents) m :ancestry)}))
+      :src-ok (let [[c m] (:src locals)
+                    m (if (rule w :typed-parents) m :ancestry)]
+                (goto w aid :write-node
+                      :merged {c (edge m (floor-if w (head-cutoff w merge-from)))}))
       ;; Under an intent no capture can run, so a source retained now is
       ;; covered by every earlier capture (the edge-introduction invariant).
       :validate (if (every? #(covered? w %) extra)
-                  (goto w aid :write-node :merged (zipmap extra (repeat :ancestry)))
+                  (goto w aid :write-node
+                        :merged (zipmap extra (repeat (edge :ancestry (floor-if w (hwm w))))))
                   (finish w aid root-op?))
       :write-node (let [[w n] (fresh-id w)]
                     (-> w (put-obj n {:by aid}) (goto aid :write-commit :node n :t0 (lclock w aid))))
@@ -230,8 +277,8 @@
                           parents (join-parents w {base mode} merged)
                           w (put-obj w k {:refs [node] :parents parents :commit true :by aid})
                           ;; the new head promises everything the parent did
-                          lost (remove (reach (:objs w) [[k :ancestry]])
-                                       (reach (:objs w) [[base mode]]))]
+                          lost (remove (reach (:objs w) [[k :ancestry nil]])
+                                       (reach (:objs w) [[base (edge-mode mode) (edge-floor mode)]]))]
                       (goto w aid :check :commit k :lost (first lost)
                             :base nil :mode nil :merged nil :node nil :src nil :src-rev nil))
       :check (if (window-ok? w aid locals)
@@ -255,23 +302,25 @@
     (case pc
       :start (if root-op? (register-intent w aid :read-source) (goto w aid :read-source :t0 (lclock w aid)))
       :read-source (let [[kind id] source
-                         [c m] (case kind
-                                 :root (when-let [e (get-in w [:roots :val id])]
-                                         (when (root-retained? w e)
-                                           [(first (:targets e)) (:mode e)]))
-                                 :branch (head-source w id)
-                                 ;; a bare commit id: its ancestry closure must
-                                 ;; be retained under the durable cutoff
-                                 :commit (when (covered? w id) [id :ancestry]))]
+                         [c m f] (case kind
+                                   :root (when-let [e (get-in w [:roots :val id])]
+                                           (when (root-retained? w e)
+                                             [(first (:targets e)) (:mode e) (later (hwm w) (:floor e))]))
+                                   :branch (head-source w id)
+                                   ;; a bare commit id: its ancestry closure must
+                                   ;; be retained under the durable cutoff
+                                   :commit (when (covered? w id) [id :ancestry (hwm w)]))]
                      (if c
-                       (goto w aid :check :commit c :mode m :t0 (or (:t0 locals) (lclock w aid)))
+                       (goto w aid :check :commit c :mode m :floor (floor-if w f)
+                             :t0 (or (:t0 locals) (lclock w aid)))
                        (finish w aid root-op?)))
       :check (if (window-ok? w aid locals)
                (goto w aid :write-head :checked-at (:clock w) :t0 nil :t-intent nil)
                (finish w aid root-op?))
       :write-head (let [[w r] (fresh-rev w)]
-                    (-> w (assoc-in [:heads dest] {:commit (:commit locals) :rev r
-                                                   :mode (:mode locals)})
+                    (-> w (assoc-in [:heads dest] (cond-> {:commit (:commit locals) :rev r
+                                                           :mode (:mode locals)}
+                                                    (:floor locals) (assoc :floor (:floor locals))))
                         (goto aid :register)))
       :register (let [[w r] (fresh-rev w)
                       w (-> w (update-in [:branches :val] conj dest)
@@ -299,9 +348,9 @@
                          found (case kind
                                  :root (when-let [e (get-in w [:roots :val x])]
                                          (when (root-retained? w e)
-                                           [(:targets e) (monotone (:mode e))]))
-                                 :branch (when-let [[c m] (head-source w x)]
-                                           [#{c} (monotone m)])
+                                           [(:targets e) (monotone (:mode e)) (later (hwm w) (:floor e))]))
+                                 :branch (when-let [[c m f] (head-source w x)]
+                                           [#{c} (monotone m) f])
                                  ;; Literal keys: each must be covered now in
                                  ;; snapshot mode or staged by this operation.
                                  ;; Without `:key-proof`, existence suffices.
@@ -311,8 +360,8 @@
                                                    #(contains? (:objs w) %))]
                                          (when (every? ok? x) [(set x) :snapshot]))
                                  nil (when (seq own) [#{} :snapshot]))]
-                     (if-let [[targets m] found]
-                       (goto w aid :check :targets (into targets own) :m m)
+                     (if-let [[targets m f] found]
+                       (goto w aid :check :targets (into targets own) :m m :floor (floor-if w f))
                        (finish w aid root-op?)))
       :check (if (window-ok? w aid locals)
                (goto w aid :register :checked-at (:clock w) :t0 nil :t-intent nil :own nil)
@@ -320,7 +369,8 @@
       :register (let [[w r] (fresh-rev w)
                       w (-> w (assoc-in [:roots :val dest]
                                         (cond-> {:targets (:targets locals) :mode (:m locals)}
-                                          expires (assoc :expires expires)))
+                                          expires (assoc :expires expires)
+                                          (:floor locals) (assoc :floor (:floor locals))))
                             (assoc-in [:roots :rev] r)
                             (published aid))]
                   (finish w aid root-op?)))))
@@ -432,15 +482,20 @@
 (defn- read-key [w k]
   (case (first k)
     :branches [(get-in w [:branches :val]) (get-in w [:branches :rev])]
-    :head (let [{:keys [commit rev mode]} (get-in w [:heads (second k)])]
-            [[commit mode] rev])
+    :head (let [{:keys [commit rev mode floor]} (get-in w [:heads (second k)])]
+            [[commit mode floor] rev])
     :roots [(into {} (filter (fn [[_ e]] (root-retained? w e))) (get-in w [:roots :val]))
             (get-in w [:roots :rev])]
     :control [(dissoc (:control w) :rev) (get-in w [:control :rev])]))
 
-(defn- captured-seeds [cap]
-  (concat (for [[[kind] [v]] cap :when (= kind :head) :let [[c m] v] :when c] [c m])
-          (for [[_ e] (first (get cap [:roots])) t (:targets e)] [t (:mode e)])))
+(defn- captured-seeds
+  "Seeds of a capture, each with its cutoff: `cut` gives a branch's cutoff
+  for the round, `h` the default one."
+  [cap cut h]
+  (concat (for [[[kind b] [v]] cap :when (= kind :head) :let [[c m f] v] :when c]
+            [c m (later (cut b) f)])
+          (for [[_ e] (first (get cap [:roots])) t (:targets e)]
+            [t (:mode e) (later h (:floor e))])))
 
 (defn- arm
   "Arm by CAS when no live intent is registered; expired intents are dropped,
@@ -480,15 +535,20 @@
         ;; retention cutoff to T0 - retention: with `:hwm-before-capture` while
         ;; armed before its capture, otherwise after its capture.
         retention (param w :retention)
-        early? (and retention (rule w :hwm-before-capture))
+        windows (param w :windows)
+        advancing? (or retention (some number? (vals windows)))
+        early? (and advancing? (rule w :hwm-before-capture))
         after-reap (fn [w] (if early? (goto w aid :advance) (begin-pass w aid 0)))
         start (fn [w]
                 (let [h (when retention (- (lclock w aid) retention))
-                      w (goto w aid :start :cutoff (lclock w aid) :h h)]
+                      hs (into {} (for [[b r] windows :when (number? r)] [b (- (lclock w aid) r)]))
+                      w (goto w aid :start :cutoff (lclock w aid) :h h :hs hs)]
                   (if reap? (goto w aid :reap) (after-reap w))))
         advance (fn [w]
                   (let [[w r] (fresh-rev w)]
-                    (assoc w :hwm {:val (max (hwm w) (:h locals)) :rev r})))]
+                    (assoc w :hwm {:val (if (:h locals) (max (hwm w) (:h locals)) (hwm w))
+                                   :by (merge-with max (get-in w [:hwm :by]) (:hs locals))
+                                   :rev r})))]
     (case pc
       :start (if root-op?
                (some-> (arm w aid) start)
@@ -537,7 +597,11 @@
       :captured (if (and root-op? (= :capture (rule w :arm-spans)))
                   (-> w (disarm aid) (goto aid :select :armed false))
                   (goto w aid :select :armed root-op?))
-      :select (let [lv (reach (:objs w) (captured-seeds (:cap locals)) (or (:h locals) (hwm w)))
+      :select (let [h (or (:h locals) (hwm w))
+                    cut (fn [b] (if (contains? windows b)
+                                  (or (get-in locals [:hs b]) (cutoff-of w b))
+                                  h))
+                    lv (reach (:objs w) (captured-seeds (:cap locals) cut h))
                     F (param w :F)
                     ;; the sweep cutoff is taken before the capture (T0 - F);
                     ;; with :frozen-cutoff off it is taken at selection time
@@ -550,7 +614,7 @@
                                (map key) set)]
                 ;; The capture is dead from here on. Dropping dead locals is a
                 ;; sound reduction: states differing only in them merge.
-                (goto w aid (if (and retention (not early?)) :advance-late :issue)
+                (goto w aid (if (and advancing? (not early?)) :advance-late :issue)
                       :cap nil :todo nil :attempt nil
                       :batch batch
                       :ext-live (set (filter #(get-in w [:objs % :ext]) lv))))
@@ -558,7 +622,7 @@
       ;; Deletes are issued now and land at any later point.
       :issue (goto (update w :inflight into (:batch locals)) aid
                    (if (some (comp :ext val) (:objs w)) :report :disarm)
-                   :batch nil :cutoff nil :h nil)
+                   :batch nil :cutoff nil :h nil :hs nil)
       ;; Publish the external generations the capture retained. With
       ;; `:report-epoch`, only over an older report (a CAS on the epoch).
       :report (let [cur (get-in w [:report :val :start-rev])]
@@ -644,7 +708,9 @@
    ;; v8
    :hwm-before-capture true
    ;; v10
-   :capture-control true :arm-takeover true :skew-margin true})
+   :capture-control true :arm-takeover true :skew-margin true
+   ;; v11
+   :edge-floor true})
 
 (defn world
   "`objs`: {id refs} or {id {:refs .. :parents {id mode}}}, all old.
@@ -652,7 +718,7 @@
   in `stale` (a withdrawn name whose head bytes remain). `pins`: {pin commit}
   (snapshot registry entries); `roots`: {id {:targets .. :mode .. :expires ..}}.
   `actors`: {aid {:type ...}}."
-  [{:keys [objs heads stale pins roots actors rules params control]}]
+  [{:keys [objs heads stale pins roots actors rules params control marks]}]
   (let [params (merge {:F 3 :W 1 :D 1 :S 0 :max-clock 6} params)
         ;; commits: heads, pin and root targets, parents, objects with parents
         commit-ids (into #{}
@@ -678,7 +744,7 @@
                                roots)
                    :rev 0}
            :holds {:val #{} :rev 0}
-           :hwm {:val -100 :rev 0}
+           :hwm {:val -100 :by (or marks {}) :rev 0}
            :control (merge {:intents {} :armed nil :armed-at nil} control {:rev 0})
            :inflight #{}
            :published #{}

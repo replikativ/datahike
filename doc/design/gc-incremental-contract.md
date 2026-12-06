@@ -20,7 +20,8 @@ ancestry is dated against a durable retention cutoff, and root operations,
 collectors and an external owner run concurrently. Every actor has its own
 clock, offset from the collector's by up to `S`: objects are stamped and
 windows measured on the writer's clock, ages and expiries judged on the
-judge's. The capture reads the control record, and an expired arm can be
+judge's. Branches have their own windows and marks, and introduced edges
+carry floors. The capture reads the control record, and an expired arm can be
 taken over by a root operation or another collector while its collector is
 paused or crashed. The large scenarios run with a fingerprinted visited set
 (`GCMODEL_FP=1`); the two-collector report scenario runs at clock bound 3
@@ -29,7 +30,6 @@ a root operation takes over a crashed collector's arm, and without takeover
 nothing publishes.
 
 Not modeled yet:
-- per-branch windows and edge floors (the model has one store-wide mark);
 - waiters;
 - root records separate from registry entries;
 - pointer datoms, reset, bulk installation and writer crash recovery (a
@@ -140,7 +140,9 @@ target. A walk through an edge uses the later of its own cutoff and the
 edge's floor, and passes that on along the edge's ancestry. An audit branch
 forked from a short-window branch therefore keeps its full history from the
 fork onward, and the source's window before it. Merging into an audit branch
-works the same way.
+works the same way. (Model: `:edge-floor`; forking or merging a short-window
+branch into a `:forever` branch otherwise deletes a grandparent's page that
+the new edge reaches.)
 
 **Reader guarantee.** A commit inside the window keeps each immediate parent,
 so a commit stays retained for `R_b` after the commit that **superseded** it,

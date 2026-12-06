@@ -222,7 +222,34 @@
                      :gc {:type :collector}}
             :params {:S 2 :F 5}}
     :must-publish #{:merge}
-    :weaken {:skew-margin false}}])
+    :weaken {:skew-margin false}}
+
+   ;; v11: per-branch windows
+   {:name "fork a short-window branch into a :forever audit branch (round 8 P1)"
+    :world {:objs {:n0 [] :c0 [:n0]
+                   :g {:born -10} :G {:refs [:g] :born -10}
+                   :n1 {:born -5} :C1 {:refs [:n1] :parents {:G :ancestry} :born -5}
+                   :n {:born 0} :C {:refs [:n] :parents {:C1 :ancestry} :born 0}}
+            :heads {:main :c0 :b :C}
+            :marks {:b -2}
+            :actors {:fork {:type :forker :source [:branch :b] :dest :audit}
+                     :gc {:type :collector}}
+            :params {:windows {:b 2 :audit :forever}}}
+    :must-publish #{:fork}
+    :weaken {:edge-floor false}}
+
+   {:name "merge a short-window branch into a :forever audit branch (round 8 P1)"
+    :world {:objs {:n0 [] :c0 [:n0]
+                   :g {:born -10} :G {:refs [:g] :born -10}
+                   :n1 {:born -5} :C1 {:refs [:n1] :parents {:G :ancestry} :born -5}
+                   :n {:born 0} :C {:refs [:n] :parents {:C1 :ancestry} :born 0}}
+            :heads {:audit :c0 :b :C}
+            :marks {:b -2}
+            :actors {:merge {:type :writer :branch :audit :merge-from :b}
+                     :gc {:type :collector}}
+            :params {:windows {:b 2 :audit :forever}}}
+    :must-publish #{:merge}
+    :weaken {:edge-floor false}}])
 
 (defn- summarize [r]
   (if (:violation r)
