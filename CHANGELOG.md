@@ -32,7 +32,7 @@ When something is added, it's typically marked *Experimental*. When the API cont
   already replace the received config with their own. Creating a database
   over Kabel still sends the client's store config to the server on purpose.
   Rotate credentials that a server's store config held inline.
-  (0.8, [#TODO])
+  (0.8, [#1270])
 
 - The relational query engine terminates on finite left-recursive reachability
   queries, including cyclic graphs and rules with required inputs. Positive
@@ -1558,6 +1558,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 - generalize interface to indices
 - integration factui/reactive?
 
+[#1270]: https://github.com/replikativ/datahike/pull/1270
 [#1268]: https://github.com/replikativ/datahike/pull/1268
 [#1237]: https://github.com/replikativ/datahike/pull/1237
 [#1095]: https://github.com/replikativ/datahike/issues/1095
