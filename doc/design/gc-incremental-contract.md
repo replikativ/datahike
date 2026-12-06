@@ -132,15 +132,26 @@ special case of one window for all branches.
 **Windows never widen through an edge.** Forking a short-window branch into a
 `:forever` audit branch must not bring back history the source's window has
 already released: a grandparent's page may already be in a batch. So every
-coverage check of section 5 yields a **floor**, the cutoff under which its
-witness reaches the target (the source branch's durable mark; none for a
-`:forever` source). The introduced edge persists that floor with its mode:
+coverage check of section 5 yields a **floor**, the effective cutoff at which
+its witness reaches the target: for a handle, the source branch's durable mark
+raised to the floor its head carries, both taken from the same
+revision-bearing read as the head's commit (a later head may have moved that
+floor onto an edge; model: `:bound-floor`); for a bare commit ID, the cutoff
+of the walk's ancestry visit to that commit, the earliest if several roots
+witness it, never merely the witnessing root's mark (model:
+`:target-cutoff`); none for a `:forever` source. The introduced edge persists that floor with its mode:
 a typed parent is `{commit [mode floor]}`, a ref records it beside its
 target. A walk through an edge uses the later of its own cutoff and the
 edge's floor, and passes that on along the edge's ancestry. An audit branch
 forked from a short-window branch therefore keeps its full history from the
 fork onward, and the source's window before it. Merging into an audit branch
-works the same way. (Model: `:edge-floor`; forking or merging a short-window
+works the same way. A commit on a head that carries a floor moves the floor
+onto its parent edge, and so does every other commit-writing path, provider
+generation commits included (model: `:floor-on-base`). Two edges to the same
+parent join to the stronger mode, and between equal modes to the earlier
+floor, since each edge is independently covered. A walker indexes its visits
+by commit, mode and effective cutoff: a commit reached again at an earlier
+cutoff is expanded again, in GC and in `branch-history` alike. (Model: `:edge-floor`; forking or merging a short-window
 branch into a `:forever` branch otherwise deletes a grandparent's page that
 the new edge reaches.)
 
@@ -156,8 +167,16 @@ The slack is the publication delay of section 7. The walker dates a commit by
 its record's stamp, which its writer takes before the head CAS, so the
 superseding commit can carry a stamp up to `W + D` older than the moment it
 became head, and the collector's clock may differ from the writer's by `S`.
-Choose `R_b` with that margin. Reading by commit ID needs the commit record
-(`:commit-graph? true`).
+Choose `R_b` with that margin. The stamp the walker dates by must be taken
+inside the superseding commit's publication window: a path that copies an
+older stamp (today a secondary-index installation copies the old
+`txInstant` into `updated-at`) would let the next round skip the parent at
+once, so retention dates come from a dedicated publication stamp. A commit is
+inside the window when its stamp is strictly after the cutoff, as in the
+durable walker (the model's discrete `born ≥ h` is the same rule). Reading
+by commit ID needs the commit record (`:commit-graph? true`), and a check
+that a snapshot's roots exist does not certify a lazy read that crosses the
+window's end: the guarantee is the window, not the check.
 
 This is what makes open-ended access to commit IDs and branches possible:
 - another party can hold a commit ID and read it at any time within that
@@ -258,7 +277,9 @@ minted on every write that never repeats. A capture:
 
 Because revisions never repeat, no chain of changes can return the state to
 an identical one unnoticed (model: `:capture :revisions`; with value
-comparison the ABA chain of round 2 loses a page). A missing listed record, a
+comparison and without intents the ABA chain of round 2 loses a page; with
+intents that schedule is already safe, so revisions are the second line of
+defense there, and the only one for heads that change without an intent). A missing listed record, a
 store without revisions, or an exhausted retry budget prevents the next delete,
 also on resume. An absent registry is created empty once and never removed, so
 its absence cannot repeat.
@@ -279,9 +300,9 @@ one revisioned record, is the durable retention cutoff. A round advances the
 marks by CAS to its cutoffs **while armed, before its capture**. A capture that
 then fails leaves the marks advanced, which is only conservative. Every
 coverage check of section 5 that depends on ancestry (bare commit IDs, handles
-in ancestry mode) validates against the durable mark of the root that
-witnesses it, read under its intent, and that mark becomes the introduced
-edge's floor (section 1a).
+in ancestry mode) validates against the durable marks, read under its intent, and the effective
+cutoff of the witnessing visit becomes the introduced edge's floor (section
+1a).
 
 Advancing the mark after the capture loses data:
 1. the collector captures under the new cutoff `H1`, excludes an old commit

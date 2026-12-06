@@ -57,6 +57,8 @@
 (defn- edge-mode [v] (if (vector? v) (first v) v))
 (defn- edge-floor [v] (when (vector? v) (second v)))
 
+(declare reach-visits)
+
 (defn reach
   "Ids reachable from `seeds`, each [id mode] or [id mode cutoff] (the
   seed's own window; `h` otherwise, nil: no cutoff). Children and pointers
@@ -68,7 +70,11 @@
   objects are included, so a caller can see that something reachable is
   gone."
   ([objs seeds] (reach objs seeds nil))
-  ([objs seeds h]
+  ([objs seeds h] (into #{} (map first) (reach-visits objs seeds h))))
+
+(defn reach-visits
+  "The visits of `reach`: each [id mode cutoff]."
+  [objs seeds h]
   (loop [todo (mapv (fn [[x m c :as s]] [x m (if (= 3 (count s)) c h)]) seeds) seen #{}]
     (if-let [[[x m c :as s] & more] (seq todo)]
       (if (seen s)
@@ -82,7 +88,7 @@
                                    :let [pm (edge-mode v)]]
                                [p pm (when (= pm :ancestry) (later c (edge-floor v)))]))))
                  (conj seen s))))
-      (into #{} (map first) seen)))))
+      seen)))
 
 (defn- root-retained?
   "A registry entry retains its targets. With leases by presence (the contract)
@@ -222,15 +228,26 @@
 
 (defn- floor-if [w f] (when (rule w :edge-floor) f))
 
-(defn- covered?
-  "The edge-introduction check for a bare commit id given as a parent: every
-  object the new edge reaches, walked in ancestry mode, is retained now. With
-  `:same-mode` off, only the target itself is checked."
+(defn- earliest
+  "The earliest of some cutoffs; nil (no cutoff) is earliest."
+  [cs] (if (some nil? cs) nil (apply min cs)))
+
+(defn- covered
+  "The edge-introduction check for a bare commit id given as a parent: the
+  walk from the retained roots must visit `x` in ancestry mode. Returns
+  `[:ok floor]`, the effective cutoff of that visit (the earliest, when
+  several roots witness it), or nil when not covered. The new edge carries
+  that floor, so it reaches exactly what the witnessing visit reaches.
+  Without `:target-cutoff` the floor is the default mark instead; without
+  `:same-mode`, any visit of `x` suffices."
   [w x]
-  (let [lv (live w)]
-    (if (rule w :same-mode)
-      (every? lv (reach (:objs w) [[x :ancestry]] (hwm w)))
-      (contains? lv x))))
+  (let [visits (reach-visits (:objs w) (retained-seeds w) (hwm w))
+        anc (for [[y m c] visits :when (and (= y x) (= m :ancestry))] c)]
+    (cond
+      (not (rule w :same-mode)) (when (some #(= x (first %)) visits) [:ok (hwm w)])
+      (empty? anc) nil
+      (rule w :target-cutoff) [:ok (earliest anc)]
+      :else [:ok (hwm w)])))
 
 (defmulti step (fn [w aid] (get-in w [:actors aid :type])))
 
@@ -243,16 +260,16 @@
       :start (if root-op? (register-intent w aid :read-head) (goto w aid :read-head))
       :read-head (let [{:keys [commit rev mode floor]} (get-in w [:heads branch])
                        ;; the base edge keeps the floor its head was introduced with
-                       mode (edge mode floor)]
+                       mode (edge mode (when (rule w :floor-on-base) floor))]
                    (cond (nil? commit) (finish w aid root-op?)
                          merge-from (goto w aid :src-head :base commit :rev rev :mode mode)
                          (seq extra) (goto w aid :validate :base commit :rev rev :mode mode)
                          :else (goto w aid :write-node :base commit :rev rev :mode mode)))
       ;; A handle is read in three storage reads: the head (with its revision),
       ;; the branch list, and with `:coherent-source` the head's revision again.
-      :src-head (let [{:keys [commit rev mode]} (get-in w [:heads merge-from])]
+      :src-head (let [{:keys [commit rev mode floor]} (get-in w [:heads merge-from])]
                   (if commit
-                    (goto w aid :src-list :src [commit mode] :src-rev rev)
+                    (goto w aid :src-list :src [commit mode] :src-rev rev :src-floor floor)
                     (finish w aid root-op?)))
       :src-list (cond (not (contains? (get-in w [:branches :val]) merge-from)) (finish w aid root-op?)
                       (rule w :coherent-source) (goto w aid :src-recheck)
@@ -262,14 +279,20 @@
                      (finish w aid root-op?))
       :src-ok (let [[c m] (:src locals)
                     m (if (rule w :typed-parents) m :ancestry)]
+                ;; The floor comes from the same read as the commit (a later
+                ;; head may have moved it onto an edge). The source's mark is
+                ;; stable under the intent: marks advance only while armed.
                 (goto w aid :write-node
-                      :merged {c (edge m (floor-if w (head-cutoff w merge-from)))}))
+                      :merged {c (edge m (floor-if w (if (rule w :bound-floor)
+                                                       (later (cutoff-of w merge-from) (:src-floor locals))
+                                                       (head-cutoff w merge-from))))}))
       ;; Under an intent no capture can run, so a source retained now is
       ;; covered by every earlier capture (the edge-introduction invariant).
-      :validate (if (every? #(covered? w %) extra)
-                  (goto w aid :write-node
-                        :merged (zipmap extra (repeat (edge :ancestry (floor-if w (hwm w))))))
-                  (finish w aid root-op?))
+      :validate (let [cs (map #(covered w %) extra)]
+                  (if (every? some? cs)
+                    (goto w aid :write-node
+                          :merged (zipmap extra (for [[_ f] cs] (edge :ancestry (floor-if w f)))))
+                    (finish w aid root-op?)))
       :write-node (let [[w n] (fresh-id w)]
                     (-> w (put-obj n {:by aid}) (goto aid :write-commit :node n :t0 (lclock w aid))))
       :write-commit (let [[w k] (fresh-id w)
@@ -280,7 +303,7 @@
                           lost (remove (reach (:objs w) [[k :ancestry nil]])
                                        (reach (:objs w) [[base (edge-mode mode) (edge-floor mode)]]))]
                       (goto w aid :check :commit k :lost (first lost)
-                            :base nil :mode nil :merged nil :node nil :src nil :src-rev nil))
+                            :base nil :mode nil :merged nil :node nil :src nil :src-rev nil :src-floor nil))
       :check (if (window-ok? w aid locals)
                (goto w aid :cas :checked-at (:clock w) :t0 nil :t-intent nil)
                (finish w aid root-op?))
@@ -309,7 +332,7 @@
                                    :branch (head-source w id)
                                    ;; a bare commit id: its ancestry closure must
                                    ;; be retained under the durable cutoff
-                                   :commit (when (covered? w id) [id :ancestry (hwm w)]))]
+                                   :commit (when-let [[_ f] (covered w id)] [id :ancestry f]))]
                      (if c
                        (goto w aid :check :commit c :mode m :floor (floor-if w f)
                              :t0 (or (:t0 locals) (lclock w aid)))
@@ -424,10 +447,11 @@
   (let [{:keys [pc locals branch]} (get-in w [:actors aid])
         hold? (rule w :ext-hold)]
     (case pc
-      :start (let [{:keys [commit rev mode]} (get-in w [:heads branch])
+      :start (let [{:keys [commit rev mode floor]} (get-in w [:heads branch])
                    [w g] (fresh-id w)]
                (when commit
-                 (goto w aid (if hold? :hold :seal) :base commit :rev rev :mode mode :gen g)))
+                 (goto w aid (if hold? :hold :seal) :base commit :rev rev
+                       :mode (edge mode (when (rule w :floor-on-base) floor)) :gen g)))
       :hold (let [[w r] (fresh-rev w)]
               (-> w (update-in [:holds :val] conj (:gen locals))
                   (assoc-in [:holds :rev] r) (goto aid :seal)))
@@ -710,7 +734,7 @@
    ;; v10
    :capture-control true :arm-takeover true :skew-margin true
    ;; v11
-   :edge-floor true})
+   :edge-floor true :bound-floor true :floor-on-base true :target-cutoff true})
 
 (defn world
   "`objs`: {id refs} or {id {:refs .. :parents {id mode}}}, all old.
@@ -750,8 +774,8 @@
            :published #{}
            :actors (into {} (for [[aid a] actors] [aid (merge {:pc :start :locals {}} a)]))}]
     (reduce (fn [w [b spec]]
-              (let [[c m] (if (vector? spec) spec [spec :ancestry])
+              (let [[c m f] (if (vector? spec) spec [spec :ancestry])
                     [w r] (fresh-rev w)]
-                (cond-> (assoc-in w [:heads b] {:commit c :rev r :mode m})
+                (cond-> (assoc-in w [:heads b] (cond-> {:commit c :rev r :mode m} f (assoc :floor f)))
                   (not (contains? (set stale) b)) (update-in [:branches :val] conj b))))
             w heads)))

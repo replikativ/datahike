@@ -7,6 +7,12 @@
   either alone is needed."
   (:require [gcmodel.core :as m]))
 
+;; G <- C1 <- C, dated: under a cutoff of -2, C keeps C1 but not G's page g.
+(def ^:private audit-history
+  {:g {:born -10} :G {:refs [:g] :born -10}
+   :n1 {:born -5} :C1 {:refs [:n1] :parents {:G :ancestry} :born -5}
+   :n {:born 0} :C {:refs [:n] :parents {:C1 :ancestry} :born 0}})
+
 ;; C is a commit whose parent A owns page a; n is C's own page.
 (def ^:private pinned-history
   {:n0 [] :c0 [:n0] :a [] :A [:a] :n [] :C {:refs [:n] :parents {:A :ancestry}}})
@@ -249,7 +255,36 @@
                      :gc {:type :collector}}
             :params {:windows {:b 2 :audit :forever}}}
     :must-publish #{:merge}
-    :weaken {:edge-floor false}}])
+    :weaken {:edge-floor false}}
+
+   ;; round 9: an audit head that already carries a floor of -2 at C
+   {:name "merge binds the floor read after its source head moved (round 9 P1)"
+    :world {:objs (assoc audit-history :c0 [:n0] :n0 [])
+            :heads {:audit [:C :ancestry -2] :x :c0}
+            :actors {:merge {:type :writer :branch :x :merge-from :audit}
+                     :w {:type :writer :branch :audit}
+                     :gc {:type :collector}}
+            :params {:windows {:audit :forever :x :forever}}}
+    :must-publish #{:merge :w}
+    :weaken {:bound-floor false}}
+
+   {:name "an external generation commit drops its head's floor (round 9 P1)"
+    :world {:objs audit-history
+            :heads {:audit [:C :ancestry -2]}
+            :actors {:ew {:type :ext-writer :branch :audit}
+                     :gc {:type :collector}}
+            :params {:windows {:audit :forever}}}
+    :must-publish #{:ew}
+    :weaken {:floor-on-base false}}
+
+   {:name "bare-id fork of a commit reached through a floored edge (round 9 P1)"
+    :world {:objs (assoc audit-history :nN [] :N {:refs [:nN] :parents {:C [:ancestry -2]}})
+            :heads {:audit :N}
+            :actors {:fork {:type :forker :source [:commit :C] :dest :y}
+                     :gc {:type :collector}}
+            :params {:windows {:audit :forever :y :forever}}}
+    :must-publish #{:fork}
+    :weaken {:target-cutoff false}}])
 
 (defn- summarize [r]
   (if (:violation r)
