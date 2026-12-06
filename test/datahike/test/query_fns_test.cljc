@@ -6,9 +6,9 @@
    [datahike.db :as db]
    [datahike.query :as dq]
    [datahike.query.resolve :as qr])
-  (:import [java.util UUID Date])
   #?(:clj
-     (:import [clojure.lang ExceptionInfo])))
+     (:import [java.util UUID Date]
+              [clojure.lang ExceptionInfo])))
 
 (deftest test-query-fns
   (testing "predicate without free variables"
@@ -146,18 +146,22 @@
              #{["a" 1] ["abc" 3]})))
 
     (testing "Clojure core built-ins"
-      (is (= #{[:age] [:parent] [:height]}
-             (d/q '[:find ?attr
-                    :where
-                    [_ ?attr ?a]
-                    [(int? ?a)]]
-                  db)))
-      (is (= #{[:Ivan] [:Petr] [:Slava]}
-             (d/q '[:find ?k
-                    :where
-                    [_ :name ?n]
-                    [(keyword ?n) ?k]]
-                  db)))
+      ;; JVM-only: `int?` and `keyword` are not query built-ins; only the
+      ;; permissive resolver (the JVM default) falls back to clojure.core.
+      #?(:clj
+         (is (= #{[:age] [:parent] [:height]}
+                (d/q '[:find ?attr
+                       :where
+                       [_ ?attr ?a]
+                       [(int? ?a)]]
+                     db))))
+      #?(:clj
+         (is (= #{[:Ivan] [:Petr] [:Slava]}
+                (d/q '[:find ?k
+                       :where
+                       [_ :name ?n]
+                       [(keyword ?n) ?k]]
+                     db))))
 
       (is (= #{[16] [23] [38]}
              (d/q '[:find ?na
@@ -547,8 +551,10 @@
                       :where [(datahike.test.query-fns-test/sample-query-fn) ?x]])))))
 
 (deftest test-built-in-predicates-types
-  (let [uuids (sort (repeatedly 3 #(UUID/randomUUID)))
-        dates (map #(-> (Date.) .getTime (+ (* % 86400 1000)) Date.) (range 3))
+  (let [uuids (sort (repeatedly 3 #?(:clj #(UUID/randomUUID) :cljs random-uuid)))
+        dates (map #(-> #?(:clj (Date.) :cljs (js/Date.)) .getTime (+ (* % 86400 1000))
+                        #?(:clj Date. :cljs js/Date.))
+                   (range 3))
         entities [{:db/id 1 :uuid (nth uuids 0) :birthday (nth dates 0) :symbol 'a :name "Alek" :age 20
                    :group :a :collegues [1 2] :married? false}
                   {:db/id 2 :uuid (nth uuids 1) :birthday (nth dates 1) :symbol 'i :name "Ivan" :age 30

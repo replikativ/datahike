@@ -11,8 +11,7 @@
   (:require #?(:cljs [cljs.test :as t :refer-macros [is deftest testing]]
                :clj  [clojure.test :as t :refer [is deftest testing]])
             [datahike.api :as d]
-            [datahike.index.secondary :as sec])
-  #?(:clj (:import [java.util Date])))
+            [datahike.index.secondary :as sec]))
 
 (defn- fresh-conn []
   (let [cfg {:store {:backend :memory :id (random-uuid)}
@@ -36,39 +35,41 @@
     (swap! seen conj (select-keys tx-report [:tx-meta :added?]))
     this))
 
-(deftest tx-meta-flows-into-secondary-transact
-  ;; Hook in a tiny adapter that records every tx-report it sees, then
-  ;; transact two vt-bearing txes and confirm tx-meta reached the
-  ;; adapter on each user-datom write.
-  (sec/register-index-type! ::recording
-                            (fn [_config _db] (->RecordingIndex (atom []))))
-  (let [conn (fresh-conn)]
-    (d/transact conn [{:db/ident :emp/salary
-                       :db/valueType :db.type/long
-                       :db/cardinality :db.cardinality/one}
-                      {:db/ident :idx/employees
-                       :db.secondary/type ::recording
-                       :db.secondary/attrs [:emp/salary]
-                       :db.secondary/config {}
-                       :db.secondary/status :ready}])
-    (d/transact conn {:tx-data [{:db/id -1 :emp/salary 100000}]
-                      :tx-meta {:db.valid/from #inst "2024-01-01"
-                                :db.valid/to   #inst "2024-07-01"}})
-    (d/transact conn {:tx-data [{:db/id -1 :emp/salary 110000}]
-                      :tx-meta {:db.valid/from #inst "2024-07-01"}})
-    (let [idx (get-in (d/db conn) [:secondary-indices :idx/employees])
-          seen @(.-seen idx)
-          ;; The transactor may invoke `-transact` more than once per
-          ;; user-datom (retract-old-then-add pattern under upsert); we
-          ;; assert on the set of distinct :db.valid/from values seen
-          ;; with a tx-meta payload, not a strict count.
-          vt-events (filter #(get-in % [:tx-meta :db.valid/from]) seen)
-          vt-froms (set (map #(get-in % [:tx-meta :db.valid/from]) vt-events))]
-      (testing "the adapter saw at least one :transact call per user write"
-        (is (>= (count seen) 2)))
-      (testing "vt-bearing :transact calls covered both txes' tx-meta"
-        (is (contains? vt-froms #inst "2024-01-01"))
-        (is (contains? vt-froms #inst "2024-07-01"))))))
+;; JVM-only: needs synchronous create-database/connect (both are async on cljs).
+#?(:clj
+   (deftest tx-meta-flows-into-secondary-transact
+     ;; Hook in a tiny adapter that records every tx-report it sees, then
+     ;; transact two vt-bearing txes and confirm tx-meta reached the
+     ;; adapter on each user-datom write.
+     (sec/register-index-type! ::recording
+                               (fn [_config _db] (->RecordingIndex (atom []))))
+     (let [conn (fresh-conn)]
+       (d/transact conn [{:db/ident :emp/salary
+                          :db/valueType :db.type/long
+                          :db/cardinality :db.cardinality/one}
+                         {:db/ident :idx/employees
+                          :db.secondary/type ::recording
+                          :db.secondary/attrs [:emp/salary]
+                          :db.secondary/config {}
+                          :db.secondary/status :ready}])
+       (d/transact conn {:tx-data [{:db/id -1 :emp/salary 100000}]
+                         :tx-meta {:db.valid/from #inst "2024-01-01"
+                                   :db.valid/to   #inst "2024-07-01"}})
+       (d/transact conn {:tx-data [{:db/id -1 :emp/salary 110000}]
+                         :tx-meta {:db.valid/from #inst "2024-07-01"}})
+       (let [idx (get-in (d/db conn) [:secondary-indices :idx/employees])
+             seen @(.-seen idx)
+             ;; The transactor may invoke `-transact` more than once per
+             ;; user-datom (retract-old-then-add pattern under upsert); we
+             ;; assert on the set of distinct :db.valid/from values seen
+             ;; with a tx-meta payload, not a strict count.
+             vt-events (filter #(get-in % [:tx-meta :db.valid/from]) seen)
+             vt-froms (set (map #(get-in % [:tx-meta :db.valid/from]) vt-events))]
+         (testing "the adapter saw at least one :transact call per user write"
+           (is (>= (count seen) 2)))
+         (testing "vt-bearing :transact calls covered both txes' tx-meta"
+           (is (contains? vt-froms #inst "2024-01-01"))
+           (is (contains? vt-froms #inst "2024-07-01")))))))
 
 ;; ============================================================================
 ;; Default fallback: ISecondaryIndex without IValidTimeAware stays correct
@@ -122,8 +123,8 @@
           at (get-in temporal-request [:valid :at])]
       (into #{}
             (keep (fn [{:keys [e vf vt]}]
-                    (when (and (not (.before ^Date at ^Date vf))
-                               (.before ^Date at ^Date vt))
+                    (when (and (not (neg? (compare at vf)))
+                               (neg? (compare at vt)))
                       e)))
             windows))))
 

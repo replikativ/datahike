@@ -8,7 +8,7 @@
    [datahike.impl.entity :as de]
    [datahike.constants :as const]
    [datahike.test.core-test :as tdc])
-  (:import [java.util UUID]))
+  #?(:clj (:import [java.util UUID])))
 
 #?(:cljs
    (def Throwable js/Error))
@@ -221,144 +221,152 @@
       (is (= 3 (count (d/datoms (d/history @conn) :eavt [:name "Alice"] :age)))))
     (d/release conn)))
 
-(deftest temporal-history-mem
-  (let [config {:store {:backend :memory :id #uuid "80000000-0000-0000-0000-000000000008"}
-                :schema-flexibility :write
-                :keep-history? true}]
-    (temporal-history-test config)))
+;; JVM-only: needs synchronous create-database/connect (both are async on cljs).
+#?(:clj
+   (deftest temporal-history-mem
+     (let [config {:store {:backend :memory :id #uuid "80000000-0000-0000-0000-000000000008"}
+                   :schema-flexibility :write
+                   :keep-history? true}]
+       (temporal-history-test config))))
 
-(deftest temporal-history-file
-  (let [config {:store {:backend :file :path (fs/temp-store-path! "dh-temp-hist-hht") :id #uuid "ab5e0000-0000-0000-0000-000000000001"}
-                :schema-flexibility :write
-                :keep-history? true}]
-    (temporal-history-test config)))
+;; JVM-only: needs synchronous create-database/connect (both are async on cljs).
+#?(:clj
+   (deftest temporal-history-file
+     (let [config {:store {:backend :file :path (fs/temp-store-path! "dh-temp-hist-hht") :id #uuid "ab5e0000-0000-0000-0000-000000000001"}
+                   :schema-flexibility :write
+                   :keep-history? true}]
+       (temporal-history-test config))))
 
-(deftest temporal-history-file-with-attr-refs
-  (let [config {:store {:backend :file :path (fs/temp-store-path! "dh-temp-hist-attr-refs") :id #uuid "ab5e0000-0000-0000-0000-000000000002"}
-                :schema-flexibility :write
-                :keep-history? true
-                :attribute-refs? true}]
-    (temporal-history-test config)))
+;; JVM-only: needs synchronous create-database/connect (both are async on cljs).
+#?(:clj
+   (deftest temporal-history-file-with-attr-refs
+     (let [config {:store {:backend :file :path (fs/temp-store-path! "dh-temp-hist-attr-refs") :id #uuid "ab5e0000-0000-0000-0000-000000000002"}
+                   :schema-flexibility :write
+                   :keep-history? true
+                   :attribute-refs? true}]
+       (temporal-history-test config))))
 
-(deftest test-upsert-after-large-coll
-  (let [ascii-ish (map char (concat (range 48 58) (range 65 91) (range 97 123)))
-        file-cfg {:store {:backend :file
-                          :path (fs/temp-store-path! "dh-upsert-large-test")
-                          :id #uuid "ab5e0000-0000-0000-0000-000000000003"}}
-        file-pss-cfg {:store {:backend :file
-                              :index :datahike.index/persistent-set
-                              :path    (fs/temp-store-path! "dh-upsert-large-pss-test")
-                              :id #uuid "ab5e0000-0000-0000-0000-000000000004"}}
-        mem-cfg {:store {:backend :memory
-                         :id #uuid "90000000-0000-0000-0000-000000000009"}}
-        _ (if (d/database-exists? file-cfg)
-            (do
-              (d/delete-database file-cfg)
-              (d/create-database file-cfg))
-            (d/create-database file-cfg))
-        _ (if (d/database-exists? file-pss-cfg)
-            (do
-              (d/delete-database file-pss-cfg)
-              (d/create-database file-pss-cfg))
-            (d/create-database file-pss-cfg))
-        _ (if (d/database-exists? mem-cfg)
-            (do
-              (d/delete-database mem-cfg)
-              (d/create-database mem-cfg))
-            (d/create-database mem-cfg))
-        file-conn (d/connect file-cfg)
-        file-pss-conn (d/connect file-pss-cfg)
-        mem-conn (d/connect mem-cfg)
-        initial-active-count 8
-        inactive-count 5
-        space-taker-count 1000]
-    (letfn [(ident-eid [db ident]
-              (d/q '[:find ?e .
-                     :in $ ?ident
-                     :where [?e :db/ident ?ident]]
-                   db ident))
-            (random-uuid []
-              (UUID/randomUUID))
-            (random-char []
-              (rand-nth ascii-ish))
-            (random-string [length]
-              (apply str (repeatedly length random-char)))
-            (ent-ids [db]
-              (d/q '[:find [?e ...]
-                     :where
-                     [?e :ent/id]]
-                   db))
-            (active-count [db]
-              (d/q '[:find (count ?e) .
-                     :where
-                     [?e :ent/active? true]]
-                   db))
-            (init-data [conn]
-              (d/transact conn {:tx-data [{:db/ident       :ent/id
-                                           :db/valueType   :db.type/uuid
-                                           :db/cardinality :db.cardinality/one
-                                           :db/unique      :db.unique/identity
-                                           :db/doc         "The entity ID."}
-                                          {:db/ident       :ent/active?
-                                           :db/valueType   :db.type/boolean
-                                           :db/cardinality :db.cardinality/one
-                                           :db/doc         "Whether the entity is active."}
-                                          {:db/ident       :meta/space-taker
-                                           :db/valueType   :db.type/string
-                                           :db/cardinality :db.cardinality/one
-                                           :db/doc         "Takes up some space in the db"}]})
+;; JVM-only: needs synchronous create-database/connect (both are async on cljs).
+#?(:clj
+   (deftest test-upsert-after-large-coll
+     (let [ascii-ish (map char (concat (range 48 58) (range 65 91) (range 97 123)))
+           file-cfg {:store {:backend :file
+                             :path (fs/temp-store-path! "dh-upsert-large-test")
+                             :id #uuid "ab5e0000-0000-0000-0000-000000000003"}}
+           file-pss-cfg {:store {:backend :file
+                                 :index :datahike.index/persistent-set
+                                 :path    (fs/temp-store-path! "dh-upsert-large-pss-test")
+                                 :id #uuid "ab5e0000-0000-0000-0000-000000000004"}}
+           mem-cfg {:store {:backend :memory
+                            :id #uuid "90000000-0000-0000-0000-000000000009"}}
+           _ (if (d/database-exists? file-cfg)
+               (do
+                 (d/delete-database file-cfg)
+                 (d/create-database file-cfg))
+               (d/create-database file-cfg))
+           _ (if (d/database-exists? file-pss-cfg)
+               (do
+                 (d/delete-database file-pss-cfg)
+                 (d/create-database file-pss-cfg))
+               (d/create-database file-pss-cfg))
+           _ (if (d/database-exists? mem-cfg)
+               (do
+                 (d/delete-database mem-cfg)
+                 (d/create-database mem-cfg))
+               (d/create-database mem-cfg))
+           file-conn (d/connect file-cfg)
+           file-pss-conn (d/connect file-pss-cfg)
+           mem-conn (d/connect mem-cfg)
+           initial-active-count 8
+           inactive-count 5
+           space-taker-count 1000]
+       (letfn [(ident-eid [db ident]
+                 (d/q '[:find ?e .
+                        :in $ ?ident
+                        :where [?e :db/ident ?ident]]
+                      db ident))
+               (random-uuid []
+                 (UUID/randomUUID))
+               (random-char []
+                 (rand-nth ascii-ish))
+               (random-string [length]
+                 (apply str (repeatedly length random-char)))
+               (ent-ids [db]
+                 (d/q '[:find [?e ...]
+                        :where
+                        [?e :ent/id]]
+                      db))
+               (active-count [db]
+                 (d/q '[:find (count ?e) .
+                        :where
+                        [?e :ent/active? true]]
+                      db))
+               (init-data [conn]
+                 (d/transact conn {:tx-data [{:db/ident       :ent/id
+                                              :db/valueType   :db.type/uuid
+                                              :db/cardinality :db.cardinality/one
+                                              :db/unique      :db.unique/identity
+                                              :db/doc         "The entity ID."}
+                                             {:db/ident       :ent/active?
+                                              :db/valueType   :db.type/boolean
+                                              :db/cardinality :db.cardinality/one
+                                              :db/doc         "Whether the entity is active."}
+                                             {:db/ident       :meta/space-taker
+                                              :db/valueType   :db.type/string
+                                              :db/cardinality :db.cardinality/one
+                                              :db/doc         "Takes up some space in the db"}]})
 
-              (d/transact conn {:tx-data (map (fn [_]
-                                                {:ent/id (random-uuid)})
-                                              (range initial-active-count))})
+                 (d/transact conn {:tx-data (map (fn [_]
+                                                   {:ent/id (random-uuid)})
+                                                 (range initial-active-count))})
 
-              (d/transact conn {:tx-data (map (fn [_]
-                                                {:meta/space-taker (random-string 250)})
-                                              (range space-taker-count))})
+                 (d/transact conn {:tx-data (map (fn [_]
+                                                   {:meta/space-taker (random-string 250)})
+                                                 (range space-taker-count))})
 
-              (d/transact conn {:tx-data (map (fn [eid]
-                                                {:db/id      eid
-                                                 :ent/active? true})
-                                              (ent-ids @conn))})
+                 (d/transact conn {:tx-data (map (fn [eid]
+                                                   {:db/id      eid
+                                                    :ent/active? true})
+                                                 (ent-ids @conn))})
 
-              (d/transact conn {:tx-data (->> (ent-ids @conn)
-                                              sort
-                                              (take inactive-count)
-                                              (map (fn [eid]
-                                                     [:db/add eid :ent/active? false])))}))]
-      (testing "File upsert"
-        (init-data file-conn)
-        (let [cached-db @file-conn
-              fresh-conn (d/connect file-cfg)
-              fresh-db @fresh-conn
-              actual-count (- initial-active-count inactive-count)
-              cached-count (active-count cached-db)
-              fresh-count (active-count fresh-db)]
-          (is (= actual-count cached-count))
-          (is (= cached-count fresh-count))
-          (d/release fresh-conn)))
-      (testing "File pss upsert"
-        (init-data file-pss-conn)
-        (let [cached-db    @file-pss-conn
-              fresh-conn   (d/connect file-pss-cfg)
-              fresh-db     @fresh-conn
-              actual-count (- initial-active-count inactive-count)
-              cached-count (active-count cached-db)
-              fresh-count  (active-count fresh-db)]
-          (is (= actual-count cached-count))
-          (is (= cached-count fresh-count))
-          (d/release fresh-conn)))
-      (testing "Mem upsert"
-        (init-data mem-conn)
-        (let [cached-db @mem-conn
-              fresh-conn (d/connect mem-cfg)
-              fresh-db @fresh-conn
-              actual-count (- initial-active-count inactive-count)
-              cached-count (active-count cached-db)
-              fresh-count (active-count fresh-db)]
-          (is (= actual-count cached-count))
-          (is (= cached-count fresh-count))
-          (d/release fresh-conn))))
-    (d/release file-conn)
-    (d/release file-pss-conn)
-    (d/release mem-conn)))
+                 (d/transact conn {:tx-data (->> (ent-ids @conn)
+                                                 sort
+                                                 (take inactive-count)
+                                                 (map (fn [eid]
+                                                        [:db/add eid :ent/active? false])))}))]
+         (testing "File upsert"
+           (init-data file-conn)
+           (let [cached-db @file-conn
+                 fresh-conn (d/connect file-cfg)
+                 fresh-db @fresh-conn
+                 actual-count (- initial-active-count inactive-count)
+                 cached-count (active-count cached-db)
+                 fresh-count (active-count fresh-db)]
+             (is (= actual-count cached-count))
+             (is (= cached-count fresh-count))
+             (d/release fresh-conn)))
+         (testing "File pss upsert"
+           (init-data file-pss-conn)
+           (let [cached-db    @file-pss-conn
+                 fresh-conn   (d/connect file-pss-cfg)
+                 fresh-db     @fresh-conn
+                 actual-count (- initial-active-count inactive-count)
+                 cached-count (active-count cached-db)
+                 fresh-count  (active-count fresh-db)]
+             (is (= actual-count cached-count))
+             (is (= cached-count fresh-count))
+             (d/release fresh-conn)))
+         (testing "Mem upsert"
+           (init-data mem-conn)
+           (let [cached-db @mem-conn
+                 fresh-conn (d/connect mem-cfg)
+                 fresh-db @fresh-conn
+                 actual-count (- initial-active-count inactive-count)
+                 cached-count (active-count cached-db)
+                 fresh-count (active-count fresh-db)]
+             (is (= actual-count cached-count))
+             (is (= cached-count fresh-count))
+             (d/release fresh-conn))))
+       (d/release file-conn)
+       (d/release file-pss-conn)
+       (d/release mem-conn))))

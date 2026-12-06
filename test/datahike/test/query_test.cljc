@@ -405,14 +405,15 @@
       (is (= #{["Charlie"] ["Alice"] ["Bob"]}
              (d/q {:query '[:find ?name :where [_ :name ?name]]
                    :args [db]}))))
+    ;; The result is unordered; its seq order is hash order and differs on cljs.
     (testing "returns map with key return-map"
-      (is (= [{:foo 3} {:foo 2} {:foo 1}]
-             (d/q {:query '[:find ?e :keys foo :where [?e :name _]]
-                   :args [db]}))))
+      (is (= #{{:foo 3} {:foo 2} {:foo 1}}
+             (set (d/q {:query '[:find ?e :keys foo :where [?e :name _]]
+                        :args [db]})))))
     (testing "returns map with string return-map"
-      (is (= [{"foo" "Charlie"} {"foo" "Alice"} {"foo" "Bob"}]
-             (d/q {:query '[:find ?name :strs foo :where [?e :name ?name]]
-                   :args [db]}))))
+      (is (= #{{"foo" "Charlie"} {"foo" "Alice"} {"foo" "Bob"}}
+             (set (d/q {:query '[:find ?name :strs foo :where [?e :name ?name]]
+                        :args [db]})))))
     (testing "return map with keys using multiple find vars"
       (is (= #{["Bob" {:age 37 :db/id 2}]
                ["Charlie" {:age 37 :db/id 3}]
@@ -522,75 +523,79 @@
                                     [?e :age ?age]]}
                    :args [db]}))))))
 
-(deftest test-zeros-in-pattern
-  (let [cfg {:store {:backend :memory
-                     :id #uuid "b0000000-0000-0000-0000-00000000000b"}
-             :schema-flexibility :write
-             :attribute-refs? false}
-        conn (do
-               (d/delete-database cfg)
-               (d/create-database cfg)
-               (d/connect cfg))]
-    (d/transact conn [{:db/ident :version/id
-                       :db/valueType :db.type/long
-                       :db/cardinality :db.cardinality/one
-                       :db/unique :db.unique/identity}
-                      {:version/id 0}
-                      {:version/id 1}])
-    (is (= 1
-           (count (d/q '[:find ?t :in $ :where
-                         [?t :version/id 0]]
-                       @conn))))
-    (d/release conn)))
+;; JVM-only: needs synchronous create-database/connect (both are async on cljs).
+#?(:clj
+   (deftest test-zeros-in-pattern
+     (let [cfg {:store {:backend :memory
+                        :id #uuid "b0000000-0000-0000-0000-00000000000b"}
+                :schema-flexibility :write
+                :attribute-refs? false}
+           conn (do
+                  (d/delete-database cfg)
+                  (d/create-database cfg)
+                  (d/connect cfg))]
+       (d/transact conn [{:db/ident :version/id
+                          :db/valueType :db.type/long
+                          :db/cardinality :db.cardinality/one
+                          :db/unique :db.unique/identity}
+                         {:version/id 0}
+                         {:version/id 1}])
+       (is (= 1
+              (count (d/q '[:find ?t :in $ :where
+                            [?t :version/id 0]]
+                          @conn))))
+       (d/release conn))))
 
 ;; https://github.com/replikativ/datahike/issues/471
-(deftest keyword-keys-test
-  (let [schema [{:db/ident       :name
-                 :db/cardinality :db.cardinality/one
-                 :db/index       true
-                 :db/unique      :db.unique/identity
-                 :db/valueType   :db.type/string}
-                {:db/ident       :parents
-                 :db/cardinality :db.cardinality/many
-                 :db/valueType   :db.type/ref}
-                {:db/ident       :age
-                 :db/cardinality :db.cardinality/one
-                 :db/valueType   :db.type/long}]
-        cfg    {:store              {:backend :memory
-                                     :id      #uuid "c0000000-0000-0000-0000-00000000000c"}
-                :schema-flexibility :write
-                :attribute-refs?    true}
-        conn   (utils/setup-db cfg)]
-    (d/transact conn schema)
-    (d/transact conn [{:name "Alice"
-                       :age  25}
-                      {:name "Bob"
-                       :age  35}])
-    (d/transact conn [{:name    "Charlie"
-                       :age     5
-                       :parents [[:name "Alice"] [:name "Bob"]]}])
-    (let [db             @conn
-          keyword-result (into #{} (d/q '[:find ?n ?a
-                                          :keys :name :age
-                                          :where
-                                          [?e :name ?n]
-                                          [?e :age ?a]]
-                                        db))
-          symbol-result  (into #{} (d/q '[:find ?n ?a
-                                          :keys name age
-                                          :where
-                                          [?e :name ?n]
-                                          [?e :age ?a]]
-                                        db))]
-      (testing "keyword result keys"
-        (is (= #{{:name "Alice" :age 25}
-                 {:name "Charlie" :age 5}
-                 {:name "Bob" :age 35}}
-               keyword-result)))
-      (testing "keyword equals symbol keys"
-        (is (= symbol-result
-               keyword-result))))
-    (d/release conn)))
+;; JVM-only: needs synchronous create-database/connect (both are async on cljs).
+#?(:clj
+   (deftest keyword-keys-test
+     (let [schema [{:db/ident       :name
+                    :db/cardinality :db.cardinality/one
+                    :db/index       true
+                    :db/unique      :db.unique/identity
+                    :db/valueType   :db.type/string}
+                   {:db/ident       :parents
+                    :db/cardinality :db.cardinality/many
+                    :db/valueType   :db.type/ref}
+                   {:db/ident       :age
+                    :db/cardinality :db.cardinality/one
+                    :db/valueType   :db.type/long}]
+           cfg    {:store              {:backend :memory
+                                        :id      #uuid "c0000000-0000-0000-0000-00000000000c"}
+                   :schema-flexibility :write
+                   :attribute-refs?    true}
+           conn   (utils/setup-db cfg)]
+       (d/transact conn schema)
+       (d/transact conn [{:name "Alice"
+                          :age  25}
+                         {:name "Bob"
+                          :age  35}])
+       (d/transact conn [{:name    "Charlie"
+                          :age     5
+                          :parents [[:name "Alice"] [:name "Bob"]]}])
+       (let [db             @conn
+             keyword-result (into #{} (d/q '[:find ?n ?a
+                                             :keys :name :age
+                                             :where
+                                             [?e :name ?n]
+                                             [?e :age ?a]]
+                                           db))
+             symbol-result  (into #{} (d/q '[:find ?n ?a
+                                             :keys name age
+                                             :where
+                                             [?e :name ?n]
+                                             [?e :age ?a]]
+                                           db))]
+         (testing "keyword result keys"
+           (is (= #{{:name "Alice" :age 25}
+                    {:name "Charlie" :age 5}
+                    {:name "Bob" :age 35}}
+                  keyword-result)))
+         (testing "keyword equals symbol keys"
+           (is (= symbol-result
+                  keyword-result))))
+       (d/release conn))))
 
 (deftest test-normalize-q-input
   (testing "query as vector"
@@ -914,7 +919,8 @@
     (is (= #{[1 :k 4] [5 :xyz 6]} (set result)))))
 
 (defn concept-id [index]
-  (let [s (format "%010d" index)]
+  (let [n (str index)
+        s (str (apply str (repeat (- 10 (count n)) "0")) n)]
     (str (subs s 0 4) "_" (subs s 4 7) "_" (subs s 7 10))))
 
 (defn temp-id [x]
@@ -998,9 +1004,11 @@
     (log/info :datahike/test-query-total {:count (count concept-map)})
     groups))
 
-(deftest synthetic-ssyk-tree-test
+;; JVM-only: needs synchronous create-database/connect (both are async on cljs).
+#?(:clj
+   (deftest synthetic-ssyk-tree-test
 
-  "In this test we construct a labor market taxonomy of occupations. Given
+     "In this test we construct a labor market taxonomy of occupations. Given
 some concept ids, we look up broader concepts. The queries in this test will
 include clauses with up to two unknown variables.
 
@@ -1009,118 +1017,122 @@ look up concepts broader than that id.
 
 In the second query, we provide two input ids."
 
-  (testing "Given some concepts, query concepts that are broader."
-    (let [conn (initialize-test-db0)
-          ssyk-data (make-forest
-                     [3 "ssyk-level-1"
-                      5 "ssyk-level-2"
-                      30 "ssyk-level-3"
-                      5 "ssyk-level-4"
-                      2 "occupation-name"])
-          ssyk-concept-map (:concept-map ssyk-data)
-          _ (d/transact conn {:tx-data (:tx-data ssyk-data)})
-          concepts-per-type (group-concepts-by-type ssyk-concept-map)
-          ssyk-level-3-ids (concepts-per-type "ssyk-level-3")
-          expected-result-fn (fn [concept-ids]
-                               (into #{}
-                                     (map (fn [cid]
-                                            {:from_id cid
-                                             :id (get-in ssyk-concept-map
-                                                         [cid :parent-id])}))
-                                     concept-ids))
+     (testing "Given some concepts, query concepts that are broader."
+       (let [conn (initialize-test-db0)
+             ssyk-data (make-forest
+                        [3 "ssyk-level-1"
+                         5 "ssyk-level-2"
+                         30 "ssyk-level-3"
+                         5 "ssyk-level-4"
+                         2 "occupation-name"])
+             ssyk-concept-map (:concept-map ssyk-data)
+             _ (d/transact conn {:tx-data (:tx-data ssyk-data)})
+             concepts-per-type (group-concepts-by-type ssyk-concept-map)
+             ssyk-level-3-ids (concepts-per-type "ssyk-level-3")
+             expected-result-fn (fn [concept-ids]
+                                  (into #{}
+                                        (map (fn [cid]
+                                               {:from_id cid
+                                                :id (get-in ssyk-concept-map
+                                                            [cid :parent-id])}))
+                                        concept-ids))
 
-          related-query '{:find [?from-id ?id],
-                          :keys [from_id id],
-                          :in [$ [?from-id ...]],
-                          :where
-                          [[?c :concept/id ?from-id]
-                           [?c :concept/broader ?related-c]
-                           [?related-c :concept/id ?id]]}]
-      (testing "Query for 1 input concept id."
-        (let [input-concept-id (first ssyk-level-3-ids)
-              _ (is (string? input-concept-id))
-              result (d/q {:query related-query
-                           :args [(d/db conn) #{input-concept-id}]})]
-          (is (= (expected-result-fn [input-concept-id])
-                 (set result)))))
-      (testing "Query for 2 input ids."
-        (let [input-ids (set (take 2 ssyk-level-3-ids))
-              result (d/q {:query related-query
-                           :args [(d/db conn) input-ids]})]
-          (is (= (expected-result-fn input-ids)
-                 (set result))))))))
+             related-query '{:find [?from-id ?id],
+                             :keys [from_id id],
+                             :in [$ [?from-id ...]],
+                             :where
+                             [[?c :concept/id ?from-id]
+                              [?c :concept/broader ?related-c]
+                              [?related-c :concept/id ?id]]}]
+         (testing "Query for 1 input concept id."
+           (let [input-concept-id (first ssyk-level-3-ids)
+                 _ (is (string? input-concept-id))
+                 result (d/q {:query related-query
+                              :args [(d/db conn) #{input-concept-id}]})]
+             (is (= (expected-result-fn [input-concept-id])
+                    (set result)))))
+         (testing "Query for 2 input ids."
+           (let [input-ids (set (take 2 ssyk-level-3-ids))
+                 result (d/q {:query related-query
+                              :args [(d/db conn) input-ids]})]
+             (is (= (expected-result-fn input-ids)
+                    (set result)))))))))
 
-(deftest synthetic-ssyk-tree-test2
+;; JVM-only: needs synchronous create-database/connect (both are async on cljs).
+#?(:clj
+   (deftest synthetic-ssyk-tree-test2
 
-  "We construct a forest of four trees with each tree having 2000 subnodes each. We then pick the ids
+     "We construct a forest of four trees with each tree having 2000 subnodes each. We then pick the ids
 of two of the root nodes of the trees and the ids from three of the children of one 
 trees. Then we we query for all (parent,child) pairs."
 
-  (let [conn (initialize-test-db0)
-        ssyk-data (make-forest [4 "ssyk-level-1" 2000 "ssyk-level-2"])
-        ssyk-concept-map (:concept-map ssyk-data)
-        _ (d/transact conn {:tx-data (:tx-data ssyk-data)})
-        concepts-per-type (group-concepts-by-type ssyk-concept-map)]
-    (testing "Query (parent,child) pairs from a *small* set of possible combinations in a labour market taxonomy."
-      (let [parent-ids (take 2 (concepts-per-type "ssyk-level-1"))
-            parent-id (first parent-ids)
-            child-ids (take 3 (get-in ssyk-concept-map [parent-id :child-ids]))
-            _ (is (= 2 (count parent-ids)))
-            _ (is (= 3 (count child-ids)))
-            result (d/q {:query '{:find [?parent-id ?child-id]
-                                  :keys [parent_id child_id]
-                                  :in [$
-                                       [?parent-id ...]
-                                       [?child-id ...]],
-                                  :where
-                                  [[?pc :concept/id ?parent-id]
-                                   [?cc :concept/id ?child-id]
-                                   [?cc :concept/broader ?pc]]}
-                         :args [(d/db conn)
-                                parent-ids
-                                child-ids]})
-            expected-result (into #{}
-                                  (map (fn [child-id] {:parent_id parent-id :child_id child-id}))
-                                  child-ids)]
-        (is (= 3 (count expected-result)))
-        (is (= (set result)
-               expected-result))))))
+     (let [conn (initialize-test-db0)
+           ssyk-data (make-forest [4 "ssyk-level-1" 2000 "ssyk-level-2"])
+           ssyk-concept-map (:concept-map ssyk-data)
+           _ (d/transact conn {:tx-data (:tx-data ssyk-data)})
+           concepts-per-type (group-concepts-by-type ssyk-concept-map)]
+       (testing "Query (parent,child) pairs from a *small* set of possible combinations in a labour market taxonomy."
+         (let [parent-ids (take 2 (concepts-per-type "ssyk-level-1"))
+               parent-id (first parent-ids)
+               child-ids (take 3 (get-in ssyk-concept-map [parent-id :child-ids]))
+               _ (is (= 2 (count parent-ids)))
+               _ (is (= 3 (count child-ids)))
+               result (d/q {:query '{:find [?parent-id ?child-id]
+                                     :keys [parent_id child_id]
+                                     :in [$
+                                          [?parent-id ...]
+                                          [?child-id ...]],
+                                     :where
+                                     [[?pc :concept/id ?parent-id]
+                                      [?cc :concept/id ?child-id]
+                                      [?cc :concept/broader ?pc]]}
+                            :args [(d/db conn)
+                                   parent-ids
+                                   child-ids]})
+               expected-result (into #{}
+                                     (map (fn [child-id] {:parent_id parent-id :child_id child-id}))
+                                     child-ids)]
+           (is (= 3 (count expected-result)))
+           (is (= (set result)
+                  expected-result)))))))
 
-(deftest synthetic-ssyk-tree-test3
-  "We construct a labor market taxonomy of 200 trees where each root node has one child. Then
+;; JVM-only: needs synchronous create-database/connect (both are async on cljs).
+#?(:clj
+   (deftest synthetic-ssyk-tree-test3
+     "We construct a labor market taxonomy of 200 trees where each root node has one child. Then
 we query all (parent, child) pairs."
 
-  (let [conn (initialize-test-db0)
-        ssyk-data (make-forest [200 "ssyk-level-1" 1 "ssyk-level-2"])
-        ssyk-concept-map (:concept-map ssyk-data)
-        _ (d/transact conn {:tx-data (:tx-data ssyk-data)})
+     (let [conn (initialize-test-db0)
+           ssyk-data (make-forest [200 "ssyk-level-1" 1 "ssyk-level-2"])
+           ssyk-concept-map (:concept-map ssyk-data)
+           _ (d/transact conn {:tx-data (:tx-data ssyk-data)})
 
-        ;; Adding some extra data here also makes `expand-once` perform better than
-        ;; `identity` and `select-simple`. If we remove these two lines, then
-        ;; `expand-once`, `identity` and `select-simple` will perform roughly the same.
-        extra-data (make-forest [100 "skill-headline" 100 "skill"] (count ssyk-concept-map))
-        _ (d/transact conn {:tx-data (:tx-data extra-data)})
+           ;; Adding some extra data here also makes `expand-once` perform better than
+           ;; `identity` and `select-simple`. If we remove these two lines, then
+           ;; `expand-once`, `identity` and `select-simple` will perform roughly the same.
+           extra-data (make-forest [100 "skill-headline" 100 "skill"] (count ssyk-concept-map))
+           _ (d/transact conn {:tx-data (:tx-data extra-data)})
 
-        _concepts-per-type (group-concepts-by-type ssyk-concept-map)]
-    (testing "Query (parent,child) pairs from a *large* set of possible combinations in a labour market taxonomy."
-      (let [result (d/q {:query '{:find [?parent-id ?child-id]
-                                  :keys [parent_id child_id]
-                                  :in [$ %],
-                                  :where
-                                  [[?pc :concept/type "ssyk-level-1"]
-                                   [?cc :concept/type "ssyk-level-2"]
-                                   [?cc :concept/broader ?pc]
-                                   [?pc :concept/id ?parent-id]
-                                   [?cc :concept/id ?child-id]]}
-                         :args [(d/db conn)]})
-            expected-result (into #{}
-                                  (keep (fn [[child-id {:keys [parent-id]}]]
-                                          (when parent-id
-                                            {:child_id child-id :parent_id parent-id})))
-                                  ssyk-concept-map)]
-        (is (= 200 (count expected-result)))
-        (is (= expected-result
-               (set result)))))))
+           _concepts-per-type (group-concepts-by-type ssyk-concept-map)]
+       (testing "Query (parent,child) pairs from a *large* set of possible combinations in a labour market taxonomy."
+         (let [result (d/q {:query '{:find [?parent-id ?child-id]
+                                     :keys [parent_id child_id]
+                                     :in [$ %],
+                                     :where
+                                     [[?pc :concept/type "ssyk-level-1"]
+                                      [?cc :concept/type "ssyk-level-2"]
+                                      [?cc :concept/broader ?pc]
+                                      [?pc :concept/id ?parent-id]
+                                      [?cc :concept/id ?child-id]]}
+                            :args [(d/db conn)]})
+               expected-result (into #{}
+                                     (keep (fn [[child-id {:keys [parent-id]}]]
+                                             (when parent-id
+                                               {:child_id child-id :parent_id parent-id})))
+                                     ssyk-concept-map)]
+           (is (= 200 (count expected-result)))
+           (is (= expected-result
+                  (set result))))))))
 
 (deftest basic-index-selector-test
   (let [f (dq/basic-index-selector 5)]

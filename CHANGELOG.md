@@ -6,6 +6,10 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- On ClojureScript, the query predicates `<`, `>`, `<=` and `>=` compare
+  strings, booleans and other non-numeric values as they do on the JVM.
+  They previously threw `No protocol method CollectionOrder...`. ([#TODO])
+
 - The relational query engine terminates on finite left-recursive reachability
   queries, including cyclic graphs and rules with required inputs. Positive
   recursive rules over datom patterns share answers between recursive calls.

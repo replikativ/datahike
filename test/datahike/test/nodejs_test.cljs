@@ -114,7 +114,59 @@
             [datahike.test.bulk-build-node-test]
             ;; export/import ON NODE — the point of the whole conversion.
             [datahike.test.migrate-node-test]
-            [datahike.test.migrate-fault-node-test]))
+            [datahike.test.migrate-fault-node-test]
+            ;; Portable .cljc suites (DataScript-style, storeless `db-with`
+            ;; databases). Their connection-based tests are wrapped in
+            ;; `#?(:clj ...)`: create-database/connect are async on cljs.
+            ;; Not registered, and why:
+            ;;  - all or nearly all tests open a connection synchronously
+            ;;    (create-database/connect return channels on cljs; needs a
+            ;;    deftest-async port): api, as-of-resolution,
+            ;;    attribute-refs.{datoms,db,differences,temporal-search,
+            ;;    transact,tuples}, audit-verify, cache, db-equality-symmetry,
+            ;;    db-hash, delete-database, entity-spec, insert, listen,
+            ;;    net-effect, online-gc, prepared-execution, query-cache,
+            ;;    query-cartesian, query-cyclic-join, query-ident-input,
+            ;;    query-merge-slot, query-nonground-value, query-scoped-input,
+            ;;    query-stats, redundant-assertion, schema-ident-rename, schema,
+            ;;    store, stress, temporal-insert, tuples, versioning
+            ;;  - JVM-only: gc (blocking <??, java.util.Date), json (jsonista),
+            ;;    upsert-impl (hitchhiker-tree internals)
+            ;;  - cljs bug: unstructured (datahike.experimental.unstructured
+            ;;    uses clojure.core/bytes?, which cljs lacks; does not compile)
+            [datahike.test.attribute-refs.entity-test]
+            [datahike.test.attribute-refs.pull-api-test]
+            [datahike.test.attribute-refs.query-find-specs-test]
+            [datahike.test.attribute-refs.query-fns-test]
+            [datahike.test.attribute-refs.query-interop-test]
+            [datahike.test.attribute-refs.query-not-test]
+            [datahike.test.attribute-refs.query-or-test]
+            [datahike.test.attribute-refs.query-pull-test]
+            [datahike.test.attribute-refs.query-rules-test]
+            [datahike.test.attribute-refs.query-test]
+            [datahike.test.components-test]
+            [datahike.test.config-test]
+            [datahike.test.core-test]
+            [datahike.test.datom-test]
+            [datahike.test.db-test]
+            [datahike.test.entity-test]
+            [datahike.test.env-test]
+            [datahike.test.explode-test]
+            [datahike.test.filter-test]
+            [datahike.test.ident-test]
+            [datahike.test.lookup-refs-test]
+            [datahike.test.lru-test]
+            [datahike.test.pull-api-test]
+            [datahike.test.query-find-specs-test]
+            [datahike.test.query-fns-test]
+            [datahike.test.query-interop-test]
+            [datahike.test.query-pull-test]
+            [datahike.test.query-test]
+            [datahike.test.secondary-vt-test]
+            [datahike.test.specification-test]
+            [datahike.test.transact-test]
+            [datahike.test.upsert-test]
+            [datahike.test.validation-test]))
 
 ;; Hook cljs.test's end-of-run callback so the Node process exits with
 ;; status 0 only when all tests pass. The previous setup always exited
@@ -988,4 +1040,37 @@
                'datahike.test.lru-weighted-property-test
                'datahike.test.attr-preds-test
                'datahike.test.tx-preds-test
-               'datahike.test.listener-ack-test))
+               'datahike.test.listener-ack-test
+               'datahike.test.attribute-refs.entity-test
+               'datahike.test.attribute-refs.pull-api-test
+               'datahike.test.attribute-refs.query-find-specs-test
+               'datahike.test.attribute-refs.query-fns-test
+               'datahike.test.attribute-refs.query-interop-test
+               'datahike.test.attribute-refs.query-not-test
+               'datahike.test.attribute-refs.query-or-test
+               'datahike.test.attribute-refs.query-pull-test
+               'datahike.test.attribute-refs.query-rules-test
+               'datahike.test.attribute-refs.query-test
+               'datahike.test.components-test
+               'datahike.test.config-test
+               'datahike.test.core-test
+               'datahike.test.datom-test
+               'datahike.test.db-test
+               'datahike.test.entity-test
+               'datahike.test.env-test
+               'datahike.test.explode-test
+               'datahike.test.filter-test
+               'datahike.test.ident-test
+               'datahike.test.lookup-refs-test
+               'datahike.test.lru-test
+               'datahike.test.pull-api-test
+               'datahike.test.query-find-specs-test
+               'datahike.test.query-fns-test
+               'datahike.test.query-interop-test
+               'datahike.test.query-pull-test
+               'datahike.test.query-test
+               'datahike.test.secondary-vt-test
+               'datahike.test.specification-test
+               'datahike.test.transact-test
+               'datahike.test.upsert-test
+               'datahike.test.validation-test))

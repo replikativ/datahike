@@ -228,9 +228,10 @@
              (set (d/q {:query '[:find ?e :keys foo :where [?e :name _]]
                         :args [db]})))))
     (testing "returns map with string return-map"
-      (is (= [{"foo" "Charlie"} {"foo" "Alice"} {"foo" "Bob"}]
-             (d/q {:query '[:find ?name :strs foo :where [?e :name ?name]]
-                   :args [db]}))))
+      ;; unordered result: compare as a set, as the :keys case above does
+      (is (= #{{"foo" "Charlie"} {"foo" "Alice"} {"foo" "Bob"}}
+             (set (d/q {:query '[:find ?name :strs foo :where [?e :name ?name]]
+                        :args [db]})))))
     (testing "return map with keys using multiple find vars"
       (is (= #{["Bob" {:age 37 :db/id  (+ ref-e0 2)}]
                ["Charlie" {:age 37 :db/id  (+ ref-e0 3)}]

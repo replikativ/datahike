@@ -266,40 +266,42 @@
                           assoc :friend [{:db/id (+ ref-e0 4) :name "Lucy" :friend [{:db/id (+ ref-e0 5)}]}])
                (d/pull db '[:db/id :name {:friend ...}] (+ ref-e0 4))))))))
 
-(deftest test-dual-recursion
-  (let [_ (d/delete-database ref-config)
-        _ (d/create-database ref-config)
-        conn (d/connect ref-config)
-        schema [{:db/ident :part
-                 :db/cardinality :db.cardinality/one
-                 :db/valueType :db.type/ref}
-                {:db/ident :spec
-                 :db/cardinality :db.cardinality/one
-                 :db/valueType :db.type/ref}]
-        _ (d/transact conn schema)
-        test-e0 (:max-eid @conn)
-        db (d/db-with @conn (wrap-ref-datoms @conn test-e0 :db/add
-                                             [[1 :part 2]
-                                              [2 :part 3]
-                                              [3 :part 1]
-                                              [1 :spec 2]
-                                              [2 :spec 1]]))]
-    (is (= (d/pull db '[:db/id {:part ...} {:spec ...}] (+ test-e0 1))
-           {:db/id (+ test-e0 1),
-            :spec {:db/id (+ test-e0 2)
-                   :spec {:db/id (+ test-e0 1),
-                          :spec {:db/id (+ test-e0 2)}, :part {:db/id (+ test-e0 2)}}
-                   :part {:db/id (+ test-e0 3),
-                          :part {:db/id (+ test-e0 1),
-                                 :spec {:db/id (+ test-e0 2)},
-                                 :part {:db/id (+ test-e0 2)}}}}
-            :part {:db/id (+ test-e0 2)
-                   :spec {:db/id (+ test-e0 1), :spec {:db/id (+ test-e0 2)}, :part {:db/id (+ test-e0 2)}}
-                   :part {:db/id (+ test-e0 3),
-                          :part {:db/id (+ test-e0 1),
-                                 :spec {:db/id (+ test-e0 2)},
-                                 :part {:db/id (+ test-e0 2)}}}}}))
-    (d/release conn)))
+;; JVM-only: needs synchronous create-database/connect (both are async on cljs).
+#?(:clj
+   (deftest test-dual-recursion
+     (let [_ (d/delete-database ref-config)
+           _ (d/create-database ref-config)
+           conn (d/connect ref-config)
+           schema [{:db/ident :part
+                    :db/cardinality :db.cardinality/one
+                    :db/valueType :db.type/ref}
+                   {:db/ident :spec
+                    :db/cardinality :db.cardinality/one
+                    :db/valueType :db.type/ref}]
+           _ (d/transact conn schema)
+           test-e0 (:max-eid @conn)
+           db (d/db-with @conn (wrap-ref-datoms @conn test-e0 :db/add
+                                                [[1 :part 2]
+                                                 [2 :part 3]
+                                                 [3 :part 1]
+                                                 [1 :spec 2]
+                                                 [2 :spec 1]]))]
+       (is (= (d/pull db '[:db/id {:part ...} {:spec ...}] (+ test-e0 1))
+              {:db/id (+ test-e0 1),
+               :spec {:db/id (+ test-e0 2)
+                      :spec {:db/id (+ test-e0 1),
+                             :spec {:db/id (+ test-e0 2)}, :part {:db/id (+ test-e0 2)}}
+                      :part {:db/id (+ test-e0 3),
+                             :part {:db/id (+ test-e0 1),
+                                    :spec {:db/id (+ test-e0 2)},
+                                    :part {:db/id (+ test-e0 2)}}}}
+               :part {:db/id (+ test-e0 2)
+                      :spec {:db/id (+ test-e0 1), :spec {:db/id (+ test-e0 2)}, :part {:db/id (+ test-e0 2)}}
+                      :part {:db/id (+ test-e0 3),
+                             :part {:db/id (+ test-e0 1),
+                                    :spec {:db/id (+ test-e0 2)},
+                                    :part {:db/id (+ test-e0 2)}}}}}))
+       (d/release conn))))
 
 (deftest test-deep-recursion
   (let [start 100
