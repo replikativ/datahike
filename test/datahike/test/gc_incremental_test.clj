@@ -19,7 +19,7 @@
             [datahike.migrate.fs :as fs]
             [datahike.versioning :as v]
             [konserve.core :as k]
-            [superv.async :refer [<??]])
+            [superv.async :refer [<?? S]])
   (:import [java.util Date]))
 
 (def ^:private schema
@@ -62,7 +62,8 @@
         conn (d/connect c)
         _ (d/transact conn schema)
         rnd (java.util.Random. seed)
-        pick (fn [coll] (when (seq coll) (nth (vec coll) (.nextInt rnd (count coll)))))
+        rint (fn [n] (long (.nextInt rnd (int n))))
+        pick (fn [coll] (when (seq coll) (nth (vec coll) (rint (count coll)))))
         conns (atom {:db conn})
         pins (atom #{})
         state (inc/new-state)
@@ -72,30 +73,33 @@
                       :forever {:default :forever}
                       :none {:default nil}
                       :mid {:default @mid :branches {:db :forever}}))
-        failures (atom [])]
+        failures (atom [])
+        stats (atom {})
+        tally! (fn [k n] (swap! stats update k (fnil + 0) n))]
     (try
       (dotimes [step 60]
         (when (= step 25) (reset! mid (Date.)))
-        (let [op (.nextInt rnd 10)
+        (let [op (rint 10)
               [b bconn] (pick @conns)]
+          (tally! op 1)
           (case op
             (0 1 2 3)
-            (let [blob (java.util.UUID. 0 (.nextInt rnd 1000))]
+            (let [blob (java.util.UUID. 0 (rint 1000))]
               (k/assoc (:store @bconn) blob {:bytes step} {:sync? true})
-              (d/transact bconn (vec (for [_ (range (inc (.nextInt rnd 40)))]
-                                       {:k (.nextInt rnd 200) :v step :blob blob}))))
+              (d/transact bconn (vec (for [_ (range (inc (rint 40)))]
+                                       {:k (rint 200) :v step :blob blob}))))
             4 (let [nb (keyword (str "b" step))]
                 (v/branch! bconn b nb)
                 (swap! conns assoc nb (d/connect (assoc c :branch nb))))
             5 (when-let [[ob _] (pick (dissoc @conns b))]
-                (v/merge! bconn #{ob} [{:k (.nextInt rnd 200) :v -1}]))
+                (v/merge! bconn #{ob} [{:k (rint 200) :v -1}]))
             6 (when (and (not= b :db) (> (count @conns) 1))
                 (v/delete-branch! bconn b)
                 (d/release bconn)
                 (swap! conns dissoc b))
-            7 (swap! pins conj (<?? (roots/pin! @bconn {:ttl-ms nil} {:sync? false})))
+            7 (swap! pins conj (<?? S (roots/pin! @bconn {:ttl-ms nil} {:sync? false})))
             8 (when-let [id (pick @pins)]
-                (<?? (roots/release! @bconn id {:sync? false}))
+                (<?? S (roots/release! @bconn id {:sync? false}))
                 (swap! pins disj id))
             9 (let [db @conn
                     store (:store db)
@@ -104,6 +108,9 @@
                 (if-not (:capture r)
                   (swap! failures conj [:incoherent step])
                   (let [lv (:live r)
+                        _ (tally! :rounds 1)
+                        _ (tally! :candidates (count (:candidates r)))
+                        _ (tally! :live-nodes (count (:nodes lv)))
                         shadow (set/union (:nodes lv) (:other lv))
                         ref (reference-live db cap (retention))]
                     (when-not (= shadow ref)
@@ -120,7 +127,7 @@
               r (inc/round! state store (:config db) (retention))
               lv (:live r)
               remove-before (if (= :forever retention-kind) (Date. 0) (Date. Long/MAX_VALUE))]
-          (<?? (gc/gc-storage! db remove-before {:min-age-ms 0}))
+          (tally! :swept (count (<?? S (gc/gc-storage! db remove-before {:min-age-ms 0}))))
           (let [left (into #{} (map :key) (k/keys store {:sync? true}))
                 shadow (set/union (:nodes lv) (:other lv))]
             (when-not (= left (set/intersection shadow left))
@@ -128,7 +135,7 @@
                                     (take 5 (set/difference left shadow))]))
             (when-let [lost (seq (set/difference (:nodes lv) left))]
               (swap! failures conj [:swept-retained-node (take 5 lost)])))))
-      @failures
+      {:failures @failures :stats @stats}
       (finally
         (doseq [[_ cn] @conns] (d/release cn))
         (d/delete-database c)))))
@@ -138,4 +145,58 @@
           keep-history? [true false]
           retention-kind [:forever :none :mid]]
     (testing (str "seed " seed " keep-history " keep-history? " retention " retention-kind)
-      (is (= [] (run-history seed keep-history? retention-kind))))))
+      (is (= [] (:failures (run-history seed keep-history? retention-kind)))))))
+
+(defn- counting-reads
+  "Runs `f`, counting `k/get` calls by key. Returns `[result {key n}]`."
+  [f]
+  (let [orig k/get
+        reads (atom {})]
+    (with-redefs [k/get (fn [& args]
+                          (swap! reads update (second args) (fnil inc 0))
+                          (apply orig args))]
+      [(f) @reads])))
+
+(deftest a-round-reads-only-what-changed
+  (let [path (fs/temp-store-path! "dh-gc-incremental-reads")
+        c (cfg path true)
+        _ (d/delete-database c)
+        _ (d/create-database c)
+        conn (d/connect c)]
+    (try
+      (d/transact conn schema)
+      (dotimes [i 20]
+        (d/transact conn (vec (for [j (range 50)] {:k (+ (* 50 i) j) :v i}))))
+      (let [state (inc/new-state)
+            store (:store @conn)
+            config (:config @conn)
+            retention {:default :forever}
+            [_ first-reads] (counting-reads #(inc/round! state store config retention))
+            nodes-1 (:nodes @state)
+            [r2 second-reads] (counting-reads #(inc/round! state store config retention))
+            ;; the capture's own reads: :branches, the head, the registry
+            capture-keys #{:branches :db roots/registry-key}]
+        (testing "the first round reads the whole graph once"
+          (is (< 20 (count nodes-1)))
+          (is (every? #(<= % 2) (vals (apply dissoc first-reads capture-keys)))
+              "no node or record is read more than twice in one round"))
+        (testing "an unchanged store costs only the capture"
+          (is (= capture-keys (set (keys second-reads))))
+          (is (= #{} (:candidates r2))))
+        (d/transact conn [{:k 5 :v 99}])
+        (let [[r3 third-reads] (counting-reads #(inc/round! state store config retention))
+              new-nodes (set/difference (set (keys (:nodes @state))) (set (keys nodes-1)))
+              read-nodes (set/intersection (set (keys third-reads)) (set (keys (:nodes @state))))]
+          (testing "one commit later, only the new path is read"
+            (is (seq new-nodes))
+            (is (= new-nodes read-nodes))
+            (is (< (count new-nodes) 20)))
+          (testing "keep-history retains the replaced nodes"
+            (is (= #{} (:candidates r3))))
+          (let [[r4 _] (counting-reads #(inc/round! state store config {:default nil}))]
+            (testing "dropping history makes the replaced path a candidate"
+              (is (seq (:candidates r4)))
+              (is (empty? (set/intersection (:candidates r4) (:nodes (:live r4)))))))))
+      (finally
+        (d/release conn)
+        (d/delete-database c)))))

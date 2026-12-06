@@ -32,7 +32,7 @@
             [konserve.core :as k])
   (:import [java.util Date]))
 
-(def ^:private sync {:sync? true})
+(def ^:private sync-opts {:sync? true})
 
 ;; ---------------------------------------------------------------------------
 ;; Capture
@@ -46,15 +46,15 @@
    deletion; the shadow collector reports it)."
   [store key]
   (if (revisioned? store)
-    (let [[v r] (k/get store key nil (assoc sync :with-revision? true))]
+    (let [[v r] (k/get store key nil (assoc sync-opts :with-revision? true))]
       [v [:rev r]])
-    (let [v (k/get store key nil sync)]
+    (let [v (k/get store key nil sync-opts)]
       [v [:val v]])))
 
 (defn- token [store key]
   (if (revisioned? store)
-    [:rev (k/revision store key sync)]
-    [:val (k/get store key nil sync)]))
+    [:rev (k/revision store key sync-opts)]
+    [:val (k/get store key nil sync-opts)]))
 
 (defn capture
   "One coherent capture of the root sources: `:branches`, each branch head, the
@@ -109,7 +109,7 @@
   [state store cid]
   (if-let [r (get-in @state [:records cid])]
     r
-    (let [r (k/get store cid nil sync)]
+    (let [r (k/get store cid nil sync-opts)]
       (when r (swap! state assoc-in [:records cid] r))
       r)))
 
@@ -145,7 +145,7 @@
   (when key
     (if-let [sm (get-in @state [:schema-meta key])]
       sm
-      (let [sm (k/get store key nil sync)]
+      (let [sm (k/get store key nil sync-opts)]
         (when (nil? sm)
           (throw (ex-info "Schema metadata missing; cannot decide which attributes hold store-refs."
                           {:type :schema-meta-missing :key key})))
@@ -271,5 +271,5 @@
   "The periodic reconciliation: every key in the store that the given live set
    does not retain. A full listing; rare, and for comparison in shadow mode."
   [store lv]
-  (let [all (into #{} (map :key) (k/keys store sync))]
+  (let [all (into #{} (map :key) (k/keys store sync-opts))]
     (set/difference all (:nodes lv) (:other lv))))
