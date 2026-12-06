@@ -564,8 +564,10 @@
         early? (and advancing? (rule w :hwm-before-capture))
         after-reap (fn [w] (if early? (goto w aid :advance) (begin-pass w aid 0)))
         start (fn [w]
-                (let [h (when retention (- (lclock w aid) retention))
-                      hs (into {} (for [[b r] windows :when (number? r)] [b (- (lclock w aid) r)]))
+                ;; The contract keeps a stamp strictly after T0 - R; the
+                ;; model keeps born >= h, so h is one tick later.
+                (let [h (when retention (inc (- (lclock w aid) retention)))
+                      hs (into {} (for [[b r] windows :when (number? r)] [b (inc (- (lclock w aid) r))]))
                       w (goto w aid :start :cutoff (lclock w aid) :h h :hs hs)]
                   (if reap? (goto w aid :reap) (after-reap w))))
         advance (fn [w]

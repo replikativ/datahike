@@ -668,6 +668,10 @@ Each step is safe on its own; deletion comes last.
    physical write, including provider preparation. Test the incarnation race:
    pause `delete-branch!` after its tombstone, recreate and register the name,
    then resume the old unregister; it must not withdraw the new incarnation.
+   `commit-as-db` cannot certify a snapshot by its roots: a fused root can
+   outlive a pruned child page. Opening succeeds whenever the record exists,
+   and the first read of a missing page raises the `pruned` error; test it
+   with a fused root over a deleted leaf.
 4. **Intents and coherent sources.** Intent and arm epochs, coherent source
    reads, and advancing the cutoff before the capture. Cover fork, reset,
    explicit parents, pointer introduction, registry-record writes, import and
