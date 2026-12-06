@@ -260,7 +260,7 @@
                                               {:config {:store {:id store-id}
                                                         :schema-flexibility :read}}))]
             (is (= store-id (get-in created [:config :store :id])))
-            (is (every? #{:backend :id :compressor} (keys (get-in created [:config :store])))
+            (is (every? #{:backend :id :config} (keys (get-in created [:config :store])))
                 "the create reply carries the store's identity, not the server's store access details")
             (is (nil? (get-in created [:config :writer]))))
           (http-client/release late-conn)

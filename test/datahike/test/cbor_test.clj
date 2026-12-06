@@ -272,6 +272,7 @@
   (-> db
       (assoc-in [:config :store :password] secret)
       (assoc-in [:config :writer] {:backend :self :token secret})
+      (assoc-in [:config :remote-peer] {:token secret})
       (assoc-in [:config :store-cache-size] 4242)))
 
 (deftest the-wire-never-carries-the-senders-store-access-or-writer

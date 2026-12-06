@@ -27,9 +27,9 @@ When something is added, it's typically marked *Experimental*. When the API cont
   values** — a database value or transaction report encoded for Kabel carried
   the sending process's full config, so a server broadcasting transactions to
   its clients, browsers included, sent them its own store config (paths,
-  credentials) and writer settings (tokens). So did the server's reply to a
-  Kabel create-database request. Both now carry the same reduced config as a
-  stored record. Peers look their store up by `[:config :store :id]`, which is
+  credentials) and writer settings (tokens). The server's reply to a Kabel
+  create-database request also returned its store config. Both now carry the
+  same reduced config as a stored record. Peers look their store up by `[:config :store :id]`, which is
   kept, and synced connection heads already take the client's own config.
   Branch heads written before [#1268] still hold the old config and are synced
   as they are until the branch commits again. Creating a database over Kabel
