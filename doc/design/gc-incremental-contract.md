@@ -1,211 +1,243 @@
-# Incremental GC: retention contract (Phase 0)
+# Incremental GC: retention contract
 
-Status: draft v3, after two review rounds. This page fixes **what** the
-incremental collector guarantees and **what it requires** from writers.
-Mechanisms come later, and each one must name the failing schedule it prevents.
+Status: draft v4, after three review rounds and a survey of the secondary-index
+providers. This page fixes **what** the incremental collector guarantees and
+**what** it requires from writers and providers. Each mechanism must name the
+failing schedule it prevents.
 
 ## Starting point
 
-The runtime collector (`datahike.gc/gc-storage!`) is a mark-and-sweep over the
-whole store:
+The runtime collector (`datahike.gc/gc-storage!`) marks from the branch heads in
+`:branches`, their commit ancestry back to `remove-before`, and durable roots
+(`datahike.gc-roots`: pins, checkpoints, refs with leases). It sweeps unmarked
+objects whose Konserve `:last-write` is older than `min(safe-point, now −
+min-age-ms)` on the write clock. It skips the sweep while a retained head has a
+building secondary index (#1267), and exempts `:branches` and the root registry.
 
-- **Mark roots:** the branch heads listed in `:branches`, their commit ancestry
-  back to `remove-before`, and durable roots (`datahike.gc-roots`: pins,
-  checkpoints, refs, each with a lease).
-- **Sweep cutoff:** an unmarked object is deleted only if its Konserve
-  `:last-write` is older than `min(safe-point, now − min-age-ms)` on the write
-  clock. The safe point (`datahike.gc-guard`) is exact for writers in the
-  collector's process. `min-age-ms` defaults to 15 minutes under shared writers
-  and to zero for an exclusive local writer.
-- **Deferral:** while a retained head has a `:building` secondary index, the
-  sweep is skipped.
-- **Exempt keys:** the branch list and the root registry are never swept.
+Every pass marks and lists the whole store, and cannot be resumed. Review found
+races in it that this design must not inherit (section 10).
 
-Its cost grows with the store, not with the change, and a pass cannot be
-resumed. Review also found that a single pass can miss a root that moves from
-one source to another between its reads (section 4); this affects the
-current collector as well.
+## 1. The reference graph
 
-## 1. What is retained
+Retention is reachability in a typed graph. Each edge type has a decoder:
 
-An object must survive while it is reachable from a **retained root**:
+| Edge | From → to | Decoder |
+|---|---|---|
+| tree | commit record → primary and temporal index roots, schema | commit record |
+| child | index node → children, including diff-buffer anchors | node |
+| store pointer | datom of a store-ref attribute → blob | schema and datom |
+| commit pointer | datom of a commit-pointer attribute → commit (snapshot only, not its ancestry) | schema and datom |
+| secondary | commit record → secondary generation → its pages in the same store | provider (section 6) |
+| external | commit record → secondary generation in another store | provider; the owner of that store collects it (section 6) |
 
+A **retained root** is:
 1. the head of every branch in `:branches`;
-2. commits reachable from such a head through the commit graph, down to the
+2. a commit reachable from such a head through the commit graph, down to the
    round's retention cutoff;
-3. every durable root whose lease has not expired, plus the reap grace the
-   collector grants after expiry.
+3. a durable root (pin, checkpoint, ref) whose lease has not expired, plus the
+   reap grace.
 
-"Reachable" is the closure the full mark computes today: primary and temporal
-index trees including diff-buffer anchors, schema, store-refs named by datoms,
-and same-store secondary-index state. External stores are their owner's
-responsibility.
+Everything reachable from a retained root is retained, **transitively through
+pointers**: a commit pointed to by a retained commit is retained, whatever its
+age.
 
 ## 2. Key classes
 
-The sweep treats keys according to how they are produced:
-
-| Class | Examples | May the sweep delete it? |
+| Class | Examples | Deleted by the incremental collector? |
 |---|---|---|
-| **I. Fresh** | primary and temporal PSS nodes, including diff-buffer anchors, written by the fresh allocator (a new `squuid` per write, address recycling off) | Yes, under section 5. A key never names two different objects, so a replayed delete can only hit garbage. |
-| **II. Content-derived** | store-ref blobs (caller-chosen or content UUIDs), schema metadata, commit records (`squuid` of content), nodes under `:crypto-hash? true`, same-store secondary keys (adapter-defined) | Not by the incremental collector. A later writer can write the same key again, and Konserve deletes unconditionally. |
-| **III. Mutable** | branch heads, `:branches`, the root registry and root records, collector state | Never by the sweep. |
+| **I. Fresh** | index nodes and secondary pages written by a fresh allocator (a new random UUID per write) | Yes, under section 7. A key never names two objects, so a replayed delete can only hit garbage. |
+| **II. Content-derived** | store-ref blobs, schema metadata, commit records, Scriptum blobs and snapshots, anything under `:crypto-hash? true` | No. A later writer can write the same key again, and Konserve deletes unconditionally. |
+| **III. Mutable** | branch heads, `:branches`, the root registry and root records, collector state | Never by any sweep. |
 
-A key is class I only if its **allocation provenance** is established, i.e. the
-collector can tell it was produced by the fresh allocator. Unknown and legacy
-keys are treated as class II and skipped. The incremental collector refuses to
-run on a store with address recycling or `:crypto-hash? true`.
+A listed key is class I only with **allocation provenance**: fresh allocation
+writes into a recognizable key namespace (for example reserved UUID bits),
+enabled when a store is created. Keys without that marker are treated as
+class II. Existing stores become collectable incrementally after a one-time
+adoption pass, which runs the full collector. A conditional delete in Konserve
+(delete only the incarnation that was selected) would let class II join later.
 
-Consequence for coverage: the incremental collector reclaims obsolete index
-nodes, usually the bulk of garbage by count. Commit records, blobs, schema
-metadata and secondary keys stay with the full collector, which needs its own
-fix first (section 9). Making commit IDs fresh for new stores is a possible
-format change for 0.9.
+## 3. Per-root closures
 
-## 3. What publications may reference
+The collector keeps, per retained root, the closure it reaches, as persistent
+sorted sets of addresses that share pages between roots. A closure is computed
+**by the collector**, never by a writer:
 
-A publication (commit, branch creation or reset, pin, ref, checkpoint) may make
-a class I object reachable only if it is:
+- **Lazily from structural diffs.** A commit's closure is its parent's closure
+  minus the replaced nodes plus the new ones, computed from the index diff
+  (the existing new-side walk) when the collector first needs it.
+- **Shared by identity.** A secondary generation, a commit named by a pointer,
+  and an immutable subtree are each one closure, reused by every root that
+  reaches them.
+- **Candidates** for a round are the closures of roots that left retention
+  since the last round, minus the closures of all retained roots. An address in
+  a released closure can be tested against a live tree by descending that tree
+  along the node's key range. No round lists the store.
 
-- **Inherited** from a source that stays retained **through the publication
-  point**, or
-- **Freshly allocated** by this publication within its window `W` (section 5).
-
-Index writes satisfy this by construction: a new tree consists of fresh nodes
-and nodes of the tree it was derived from. What needs enforcement is that the
-source stays retained. Every root source carries a **non-repeating revision**
-(section 4). A publication:
-
-1. reads the source's revision `r` before it starts deriving;
-2. publishes (head CAS, registry write, record write);
-3. rereads the source's revision. If it is still `r`, the source was
-   continuously retained across the handoff. Otherwise it rolls back what it
-   published and fails.
-
-This covers forks from branches, pins and refs, commits whose branch is
-withdrawn meanwhile (the commit must not be acknowledged), lease expiry
-(reaping changes the registry revision), and checkpoint updates whose entry
-was reaped (the build aborts). Because a rolled-back publication was briefly
-visible, the destination of a fork or branch reset must be unreadable until its
-validation completes.
-
-Consequences:
-
-- **No resurrection.** A bare commit ID outside retention is refused, even if
-  its bytes still exist.
-- **Long builds** (`import-db`, bulk index builds, secondary backfills) keep
-  their staged objects inside a **registered, validated** checkpoint: each
-  staging step lands in a checkpoint within `W` of its first write, and the
-  final commit holds that checkpoint as its source through head publication.
-  A build that cannot validate its checkpoint aborts. Until a backfill's
-  output is checkpointed, the `:building` and `:avet-build` deferrals stay,
-  and a stalled build must eventually release them.
+A slow background listing finds crash orphans (objects written by a publication
+that never landed). It is the only full scan, and it only proposes candidates.
 
 ## 4. Root capture
 
-Every root source (each branch head, `:branches`, the root registry and each
-root record) has a revision that changes on every write and never repeats. A
-round captures its roots by reading all of them, then reading all revisions
-again; the capture is **coherent** when every revision is unchanged. This is
-the double-collect snapshot, which is sound only with non-repeating
-revisions: with values instead, a chain of handoffs can return the state to
-an identical one between the reads. The mark walks exactly the captured
-versions. A collector that cannot get a coherent capture after a bounded
-number of attempts gives up the round; it never sweeps on an incoherent one.
+Every root source (each branch head, `:branches`, the root registry, each root
+record) has a Konserve revision, a token minted on every write that never
+repeats. A capture:
 
-A handoff that completes after a coherent capture is safe for class I
-objects: by section 3 its source was retained in the capture, so the objects
-it can reach were marked, and anything new is younger than the floor. Before
-each sweep batch the collector takes a new coherent capture and marks newly
-seen roots first.
+1. reads `:branches` and the registry with their revisions, then each listed
+   head and record with its own revision;
+2. rereads every token;
+3. is **coherent** when every token is unchanged. The boundary between the two
+   passes is the snapshot instant. The mark walks exactly the captured bytes.
 
-The retention cutoff (`remove-before`) and the sweep cutoff are fixed when a
-round starts and persisted with its checkpoint, so a resumed round uses the
-same values. Once a round has issued its first delete, the retention cutoff
-of any later round may not move back behind it.
+Because revisions never repeat, no chain of changes can return the state to
+an identical one unnoticed. A missing listed record, a store without
+revisions, or an exhausted retry budget prevents the next delete, also on
+resume. An absent registry is created empty once and never removed, so its
+absence cannot repeat.
 
-## 5. Timing assumption and deletion
+The retention cutoff and the sweep cutoff are fixed at the start of a round
+and persisted with its checkpoint before its first delete. Once a delete was
+issued, no later round may move the retention cutoff back behind it.
 
-The sweep cutoff of a round is `T₀ − F`, taken on the write clock **before**
-the round's root capture, where `F` is the floor.
+## 5. Root operations
 
-A publication starts its window at its first write. Before its final CAS it
-checks elapsed time on its own clock; past `W`, it discards the staged
-objects and restages.
+Operations that can make an old object newly reachable are **root operations**:
 
-The stated assumption, like Iceberg's `olderThan` and Delta's `VACUUM`
-retention:
+- fork, branch reset, branch deletion;
+- pin, ref, checkpoint creation and update, root release;
+- a commit that **adds a pointer** to something its parent does not reach.
 
-> `W + D + S < F`, where `D` bounds the delay from passing the window check
-> to the CAS landing (pauses, storage latency, retries) and `S` bounds the
-> clock difference between any writer and the collector.
+Root operations and the collector's destructive phase exclude each other
+through **one control record** with a revision:
 
-Defaults keep `F` in hours and `W` in seconds to minutes. A deployment that
-cannot accept the assumption collects only in its exclusive writer's process,
-where the safe point is exact.
+- A root operation registers an intent (a CAS on the control record), performs
+  its writes, then clears the intent. While a delete batch is armed, it waits.
+- The collector arms a delete batch only by a CAS that finds no intent, takes a
+  coherent capture while armed, deletes, then disarms.
+- An intent or armed batch older than the floor counts as dead, under the same
+  timing assumption as section 7. A stalled operation that resumes past that
+  age must re-register before writing.
 
-Collecting class II keys would additionally require deleting only the
-incarnation that was selected, which Konserve 0.9.416 cannot express. A
-conditional delete (compare a revision at execution) is the Konserve
-extension this design would ask for.
+Within a root operation, the source must be retained **through** its
+publication: a branch head, a live pin or ref, or a commit inside retention.
+A pin retains a snapshot without its parent edges, so a branch or ref created
+from a pin retains only that snapshot. No rollback is ever needed, because no
+delete can run while the operation's intent is registered.
 
-## 6. What the collector guarantees
+**Ordinary commits** (no new pointers) never touch the control record. Branch
+deletion writes the branch's head key as well, so a commit racing it fails its
+head CAS instead of being acknowledged on a withdrawn branch.
+
+**Pointer targets.** A commit may add a pointer only to:
+- something its parent snapshot already reaches (an ancestor within retention,
+  or a target its data already points to; pointer attributes must be indexed
+  so this is a lookup), with no coordination; or
+- a commit given as a **handle**: a branch name, resolved to its head at
+  publication, or a pin ID. That commit takes the root-operation path.
+
+A bare commit ID outside retention is refused, even if its bytes still exist.
+
+## 6. Provider contract
+
+A secondary-index provider registers, in addition to today's descriptor:
+
+- **`:allocation`** — `:fresh` or `:content` for its pages. Only fresh pages,
+  written in the fresh-key namespace, are collected incrementally.
+- **A generation closure** keyed by the generation descriptor. Generations are
+  immutable, so the closure is computed once and shared by every commit naming
+  it.
+- **`:delta`** (optional) — the pages a generation replaced relative to its
+  parent, so its closure follows from the parent's.
+- **Building generations** are covered by a validated checkpoint root, not by
+  a store-wide sweep deferral (#1267).
+- **External generations.** After a coherent mark, the collector durably
+  publishes the retained external generations per external store, in a record
+  with a revision. The owner's collector takes that record as its root set,
+  under the same floor and window (#1266).
+- **No native collection of a shared store.** A provider's own collector
+  refuses a store it does not exclusively own (stratum#45, scriptum#9).
+
+No provider page may point at Datahike objects. A store-ref attribute that is
+only stored in a secondary index is refused, because the primary indexes would
+not carry the edge.
+
+## 7. Timing assumption
+
+The sweep cutoff of a round is `T₀ − F`, taken on the collector's write clock
+before its capture, where `F` is the floor. Every publication, including
+staging steps of long builds and root operations, starts a window at its first
+write and checks its elapsed time on its own clock before publishing. Past `W`
+it discards the staged objects and restages.
+
+> **Assumption:** `W + D + S < F`. `D` bounds the delay from passing the window
+> check to the publication landing (pauses, storage latency, retries). `S`
+> bounds the difference between any writer's clock and the collector's,
+> including forward steps of the collector's clock, since Konserve stamps
+> writes with `max(wall clock, previous stamp)`.
+
+Defaults keep `F` in hours and `W` in seconds to minutes, as Iceberg's
+`olderThan` and Delta's `VACUUM` retention do. A deployment that cannot accept
+the assumption collects in its exclusive writer's process, where the safe point
+is exact.
+
+**Long builds** (`import-db`, bulk index builds, secondary backfills) keep
+their staged objects inside a registered checkpoint: each staging step lands in
+the checkpoint within `W` of its first write, and the final commit holds the
+checkpoint as its source through head publication. A build whose checkpoint
+cannot be registered aborts.
+
+## 8. What the collector guarantees
 
 - **Safety:** after any completed or interrupted step, every object reachable
-  from a retained root still exists, under sections 2–5.
-- **Liveness, weak:** an unreachable **class I** object older than the floor is
+  from a retained root still exists, under sections 2–7.
+- **Liveness, weak:** an unreachable class I object older than the floor is
   eventually deleted while collection keeps being scheduled and coherent
-  captures keep succeeding. An exact reconciliation runs
-  at least once per configured interval, also on an idle store, so stale
-  marks cannot hold garbage forever. Reclamation may lag; it never runs ahead
-  of reachability.
-- **Crash tolerance:** a resumed round reuses its persisted cutoffs and
-  repeats work, but never deletes what the interrupted run would not have.
-- **Little effect on writers:** ordinary commits read and write no collector
-  state and take no extra locks. They add the window check and one revision
-  reread of their branch's membership after the head CAS.
+  captures succeed. An exact reconciliation runs at least once per configured
+  interval, also on an idle store.
+- **Crash tolerance:** a resumed round reuses its persisted cutoffs, repeats
+  work, and never deletes what the interrupted run would not have.
+- **Writers:** ordinary commits read and write no collector state, take no
+  locks and add only the window check. Root operations, which are rare, take
+  the control record.
 
-## 7. Cost budgets
+## 9. Cost budgets
 
 | Operation | Budget |
 |---|---|
 | Round after sparse edits | ∝ pages changed since the last round |
-| Round with nothing changed and an unchanged retention cutoff | ∝ number of roots (the capture reads), no index reads |
-| Branch or pin withdrawal | ∝ that root's private closure |
-| Sweep | ∝ garbage produced since the last sweep; no full store listing in steady state |
-| Orphan discovery (crashed writers) | full listing, rare, background, resumable |
+| Round with nothing changed | ∝ number of roots (the capture), no index reads |
+| Root withdrawal | ∝ that root's private closure |
+| Sweep | ∝ garbage produced; no store listing in steady state |
+| Orphan discovery | full listing, rare, background, resumable |
 | Writer, GC idle or active | p99 unchanged within noise |
+| Root operation during an armed batch | waits at most one batch |
 
 Mark and sweep steps have a configurable bound on work per slice and persist
 progress at slice boundaries.
 
-## 8. Out of scope for the prototype
+## 10. Existing bugs found while reviewing
 
-- Collecting class II keys (until Konserve supports conditional deletes).
-- Same-store secondary-index keys, whose allocation the adapter defines.
-- External secondary generations owned by another store.
+Code-evident and filed:
+- stratum#45, scriptum#9: provider collectors delete Datahike's data on a
+  shared store.
+- #1266: Proximum's external store is never collected.
+- #1267: a building secondary index pauses all sweeps.
+
+To be verified with repro tests before filing:
+1. `gc-storage!` reads `:branches` once and rereads only the root registry; a
+   fork from a pin followed by releasing the pin can fall between its reads.
+2. Konserve's sweep deletes unconditionally after selecting from its listing,
+   so a blob or schema-metadata key rewritten in between loses its new
+   incarnation under a concurrent full GC.
+3. `force-branch!` registers the name before replacing its head, briefly
+   republishing a withdrawn name's stale head.
+4. A commit racing branch deletion passes its head CAS and is acknowledged.
+5. `import-db` checkpoints: the cadence can skip a smaller family, creation and
+   update fail open, a write does not check its registry entry is still live,
+   and blob import names manifest IDs before restoring the bytes.
+
+## 11. Out of scope for the prototype
+
+- Class II collection (needs a conditional delete in Konserve).
 - Exactness without a timing bound: the fixed-round prototype on
   `formal/gc-publication` remains the reference for that.
-- Online migration of stores with active older collectors.
-
-## 9. Existing bugs found while reviewing
-
-To be verified with repro tests and fixed independently of the prototype:
-
-1. **Root handoff between reads.** `gc-storage!` reads `:branches` once and
-   rereads only the root registry, so a fork from a pinned snapshot followed by
-   releasing the pin can fall between its reads.
-2. **Content-addressed keys under concurrent collection.** Konserve's sweep
-   selects a key from its listing and deletes it unconditionally later. A blob
-   or schema-metadata key rewritten in between loses its new incarnation.
-3. **`force-branch!` registers the name before replacing its head.** Reusing a
-   withdrawn name briefly republishes its stale head, whose nodes may already
-   have been swept.
-4. **A commit to a concurrently withdrawn branch** can pass its head CAS,
-   because withdrawal only changes `:branches`; the commit is acknowledged and
-   its objects later swept.
-5. **`import-db` checkpoints:** the capture cadence remembers the previous key
-   count across family completion, so a smaller next family can go unfolded;
-   checkpoint creation and update fail open with a warning; a checkpoint write
-   does not check that its registry entry is still live; blob import publishes
-   a checkpoint naming manifest IDs before restoring the bytes.
+- Online migration of stores with older collectors still running.
