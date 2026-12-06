@@ -7,6 +7,7 @@
    [datahike.test.core-test :as core-test]
    [datahike.test.utils :as utils]
    [datahike.query :as dq]
+   [datalog.parser.type :as dpt]
    [replikativ.logging :as log])
   #?(:clj
      (:import [clojure.lang ExceptionInfo])))
@@ -405,15 +406,20 @@
       (is (= #{["Charlie"] ["Alice"] ["Bob"]}
              (d/q {:query '[:find ?name :where [_ :name ?name]]
                    :args [db]}))))
-    ;; The result is unordered; its seq order is hash order and differs on cljs.
+    ;; The rows come in hash order, which differs on cljs: compare them as a
+    ;; multiset, and check the result shape separately.
     (testing "returns map with key return-map"
-      (is (= #{{:foo 3} {:foo 2} {:foo 1}}
-             (set (d/q {:query '[:find ?e :keys foo :where [?e :name _]]
-                        :args [db]})))))
+      (let [res (d/q {:query '[:find ?e :keys foo :where [?e :name _]]
+                      :args [db]})]
+        (is (sequential? res))
+        (is (= (frequencies [{:foo 3} {:foo 2} {:foo 1}])
+               (frequencies res)))))
     (testing "returns map with string return-map"
-      (is (= #{{"foo" "Charlie"} {"foo" "Alice"} {"foo" "Bob"}}
-             (set (d/q {:query '[:find ?name :strs foo :where [?e :name ?name]]
-                        :args [db]})))))
+      (let [res (d/q {:query '[:find ?name :strs foo :where [?e :name ?name]]
+                      :args [db]})]
+        (is (sequential? res))
+        (is (= (frequencies [{"foo" "Charlie"} {"foo" "Alice"} {"foo" "Bob"}])
+               (frequencies res)))))
     (testing "return map with keys using multiple find vars"
       (is (= #{["Bob" {:age 37 :db/id 2}]
                ["Charlie" {:age 37 :db/id 3}]
@@ -428,58 +434,46 @@
     (is (= nil
            (:qreturnmap (dq/memoized-parse-query '[:find ?e :where [?e :name]])))))
   (testing "key map return"
-    (is (= '#datalog.parser.type.ReturnMaps{:mapping-type :keys, :mapping-keys (#datalog.parser.type.MappingKey{:mapping-key foo})}
+    (is (= (dpt/->ReturnMaps :keys (list (dpt/->MappingKey 'foo)))
            (:qreturnmaps (dq/memoized-parse-query '[:find ?e :keys foo :where [?e :name]])))))
   (testing "key map return multiple"
-    (is (= '#datalog.parser.type.ReturnMaps{:mapping-type :keys, :mapping-keys (#datalog.parser.type.MappingKey{:mapping-key foo}, #datalog.parser.type.MappingKey{:mapping-key bar})}
+    (is (= (dpt/->ReturnMaps :keys (list (dpt/->MappingKey 'foo) (dpt/->MappingKey 'bar)))
            (:qreturnmaps (dq/memoized-parse-query '[:find ?e ?f :keys foo bar :where [?e :name ?f]])))))
   (testing "string map return multiple"
-    (is (= '#datalog.parser.type.ReturnMaps{:mapping-type :strs, :mapping-keys (#datalog.parser.type.MappingKey{:mapping-key foo}, #datalog.parser.type.MappingKey{:mapping-key bar})}
+    (is (= (dpt/->ReturnMaps :strs (list (dpt/->MappingKey 'foo) (dpt/->MappingKey 'bar)))
            (:qreturnmaps (dq/memoized-parse-query '[:find ?e ?f :strs foo bar :where [?e :name ?f]])))))
   (testing "symbol map return multiple"
-    (is (= '#datalog.parser.type.ReturnMaps{:mapping-type :syms, :mapping-keys (#datalog.parser.type.MappingKey{:mapping-key foo}, #datalog.parser.type.MappingKey{:mapping-key bar})}
+    (is (= (dpt/->ReturnMaps :syms (list (dpt/->MappingKey 'foo) (dpt/->MappingKey 'bar)))
            (:qreturnmaps (dq/memoized-parse-query '[:find ?e ?f :syms foo bar :where [?e :name ?f]]))))))
 
 (deftest test-convert-to-return-maps
   (testing "converting keys"
     (is (= [{:foo 3} {:foo 2} {:foo 1}]
-           (dq/convert-to-return-maps '#datalog.parser.type.ReturnMaps{:mapping-type :keys,
-                                                                       :mapping-keys (#datalog.parser.type.MappingKey{:mapping-key foo})}
+           (dq/convert-to-return-maps (dpt/->ReturnMaps :keys (list (dpt/->MappingKey 'foo)))
                                       #{[1] [2] [3]}))))
   (testing "converting strs"
     (is (= [{"foo" 3} {"foo" 2} {"foo" 1}]
-           (dq/convert-to-return-maps '#datalog.parser.type.ReturnMaps{:mapping-type :strs,
-                                                                       :mapping-keys (#datalog.parser.type.MappingKey{:mapping-key foo})}
+           (dq/convert-to-return-maps (dpt/->ReturnMaps :strs (list (dpt/->MappingKey 'foo)))
                                       #{[1] [2] [3]}))))
   (testing "converting syms"
     (is (= [{'foo 3} {'foo 2} {'foo 1}]
-           (dq/convert-to-return-maps '#datalog.parser.type.ReturnMaps{:mapping-type :syms,
-                                                                       :mapping-keys (#datalog.parser.type.MappingKey{:mapping-key foo})}
+           (dq/convert-to-return-maps (dpt/->ReturnMaps :syms (list (dpt/->MappingKey 'foo)))
                                       #{[1] [2] [3]}))))
   (testing "converting keys"
     (is (= '[{:foo 1, :bar 11, :baz "Ivan"} {:foo 3, :bar 21, :baz "Petr"} {:foo 3, :bar 31, :baz "Ivan"}]
-           (dq/convert-to-return-maps '#datalog.parser.type.ReturnMaps{:mapping-type :keys,
-                                                                       :mapping-keys (#datalog.parser.type.MappingKey{:mapping-key foo},
-                                                                                      #datalog.parser.type.MappingKey{:mapping-key bar},
-                                                                                      #datalog.parser.type.MappingKey{:mapping-key baz})}
+           (dq/convert-to-return-maps (dpt/->ReturnMaps :keys (list (dpt/->MappingKey 'foo) (dpt/->MappingKey 'bar) (dpt/->MappingKey 'baz)))
                                       #{[1 11 "Ivan"]
                                         [3 31 "Ivan"]
                                         [3 21 "Petr"]}))))
   (testing "converting strs"
     (is (= '[{"foo" 1, "bar" 11, "baz" "Ivan"} {"foo" 3, "bar" 21, "baz" "Petr"} {"foo" 3, "bar" 31, "baz" "Ivan"}]
-           (dq/convert-to-return-maps '#datalog.parser.type.ReturnMaps{:mapping-type :strs,
-                                                                       :mapping-keys (#datalog.parser.type.MappingKey{:mapping-key foo},
-                                                                                      #datalog.parser.type.MappingKey{:mapping-key bar},
-                                                                                      #datalog.parser.type.MappingKey{:mapping-key baz})}
+           (dq/convert-to-return-maps (dpt/->ReturnMaps :strs (list (dpt/->MappingKey 'foo) (dpt/->MappingKey 'bar) (dpt/->MappingKey 'baz)))
                                       #{[1 11 "Ivan"]
                                         [3 31 "Ivan"]
                                         [3 21 "Petr"]}))))
   (testing "converting syms"
     (is (= '[{foo 1, bar 11, baz "Ivan"} {foo 3, bar 21, baz "Petr"} {foo 3, bar 31, baz "Ivan"}]
-           (dq/convert-to-return-maps '#datalog.parser.type.ReturnMaps{:mapping-type :syms,
-                                                                       :mapping-keys (#datalog.parser.type.MappingKey{:mapping-key foo},
-                                                                                      #datalog.parser.type.MappingKey{:mapping-key bar},
-                                                                                      #datalog.parser.type.MappingKey{:mapping-key baz})}
+           (dq/convert-to-return-maps (dpt/->ReturnMaps :syms (list (dpt/->MappingKey 'foo) (dpt/->MappingKey 'bar) (dpt/->MappingKey 'baz)))
                                       #{[1 11 "Ivan"]
                                         [3 31 "Ivan"]
                                         [3 21 "Petr"]})))))

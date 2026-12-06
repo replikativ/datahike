@@ -130,6 +130,10 @@
             ;;    query-merge-slot, query-nonground-value, query-scoped-input,
             ;;    query-stats, redundant-assertion, schema-ident-rename, schema,
             ;;    store, stress, temporal-insert, tuples, versioning
+            ;;    (attribute-refs.differences, attribute-refs.transact and
+            ;;    tuples each hold a few storeless tests that do pass here:
+            ;;    test-with, test-retract-fns, test-read-schema,
+            ;;    test-schema-declaration, test-validation, test-indexes)
             ;;  - JVM-only: gc (blocking <??, java.util.Date), json (jsonista),
             ;;    upsert-impl (hitchhiker-tree internals)
             ;;  - cljs bug: unstructured (datahike.experimental.unstructured

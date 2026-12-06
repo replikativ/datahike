@@ -228,10 +228,13 @@
              (set (d/q {:query '[:find ?e :keys foo :where [?e :name _]]
                         :args [db]})))))
     (testing "returns map with string return-map"
-      ;; unordered result: compare as a set, as the :keys case above does
-      (is (= #{{"foo" "Charlie"} {"foo" "Alice"} {"foo" "Bob"}}
-             (set (d/q {:query '[:find ?name :strs foo :where [?e :name ?name]]
-                        :args [db]})))))
+      ;; The rows come in hash order, which differs on cljs: compare them as a
+      ;; multiset, and check the result shape separately.
+      (let [res (d/q {:query '[:find ?name :strs foo :where [?e :name ?name]]
+                      :args [db]})]
+        (is (sequential? res))
+        (is (= (frequencies [{"foo" "Charlie"} {"foo" "Alice"} {"foo" "Bob"}])
+               (frequencies res)))))
     (testing "return map with keys using multiple find vars"
       (is (= #{["Bob" {:age 37 :db/id  (+ ref-e0 2)}]
                ["Charlie" {:age 37 :db/id  (+ ref-e0 3)}]
