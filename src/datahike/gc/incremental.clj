@@ -26,6 +26,7 @@
   (:require [clojure.set :as set]
             [datahike.gc]
             [datahike.gc-roots :as roots]
+            [datahike.index.audit :as audit]
             [datahike.index.interface :as di]
             [datahike.index.persistent-set :as pss]
             [datahike.index.secondary :as sec]
@@ -78,6 +79,17 @@
                                (update-vals heads second)
                                (update-vals records second))
              coherent? (every? (fn [[key t]] (= t (token store key))) first-pass)]
+         ;; Incomplete input is a refusal, never an empty root set: an
+         ;; unreadable branch list or head would make every page a candidate.
+         (when-not (and (coll? branches) (seq branches))
+           (throw (ex-info "Store names no branches; refusing to capture."
+                           {:type :gc-branches-unreadable :branches branches})))
+         (doseq [[b [record]] heads :when (nil? record)]
+           (throw (ex-info "Branch head unreadable; refusing to capture."
+                           {:type :gc-branch-head-unreadable :branch b})))
+         (doseq [[rk [record]] records :when (nil? record)]
+           (throw (ex-info "Registered root record unreadable; refusing to capture."
+                           {:type :gc-root-record-unreadable :key rk})))
          (if coherent?
            {:branches (set branches)
             :heads (update-vals heads first)
@@ -104,20 +116,26 @@
                 (> (.getTime d) (.getTime ^Date cutoff))
                 false)))
 
-(defn- cached-record
-  "A commit record by its id, read once: commit records are immutable."
-  [state store cid]
-  (if-let [r (get-in @state [:records cid])]
-    r
-    (let [r (k/get store cid nil sync-opts)]
-      (when r (swap! state assoc-in [:records cid] r))
-      r)))
+(defn- parent-record
+  "A parent's record. A commit id names an immutable record, read once and
+   cached. Any other key is mutable: a parent stored as a branch keyword (bug
+   10 of the contract, `force-branch!`) follows that branch, as the durable
+   walker does; it resolves from the capture, or by a read that is never
+   cached."
+  [state store cap pid]
+  (cond
+    (uuid? pid) (or (get-in @state [:records pid])
+                    (let [r (k/get store pid nil sync-opts)]
+                      (when r (swap! state assoc-in [:records pid] r))
+                      r))
+    (contains? (:heads cap) pid) (get-in cap [:heads pid])
+    :else (k/get store pid nil sync-opts)))
 
 (defn ancestry
   "`{key record}` for the records a seed retains: the seed itself, then parents
    followed from every in-window record. Missing parent records end that line
    (already collected, or `:commit-graph? false`)."
-  [state store seed-key seed-record cutoff]
+  [state store cap seed-key seed-record cutoff]
   (loop [todo [[seed-key seed-record]] seen {}]
     (if-let [[[key record] & more] (seq todo)]
       (cond
@@ -126,7 +144,7 @@
         :else (recur (concat more
                              (when (in-window? record cutoff)
                                (for [p (get-in record [:meta :datahike/parents])]
-                                 [p (cached-record state store p)])))
+                                 [p (parent-record state store cap p)])))
                      (assoc seen key record)))
       seen)))
 
@@ -152,21 +170,36 @@
         (swap! state assoc-in [:schema-meta key] sm)
         sm))))
 
+(defn- contents-key
+  "Everything `contents` depends on, as immutable identities: each index's
+   root address, the literal keys, the schema (by its key, or inline) and the
+   secondary key maps. Never the commit id: a checkpoint copied from a commit
+   keeps its id while adding keys or trees. Never the record map itself:
+   hashing it would hash its index sets."
+  [config record]
+  (let [{:keys [schema-meta-key secondary-index-keys]} record]
+    [(:keep-history? config)
+     (mapv (fn [[k r _]] [(some-> (get record k) audit/-merkle-root) (get record r)]) index-families)
+     (set (:datahike.gc/keys record))
+     (or schema-meta-key (:schema record))
+     secondary-index-keys]))
+
 (defn- contents
   "What one record reaches directly, cached by the record's identity:
    `{:index-roots #{addr} :keys #{class-II keys} :secondary #{keys}
      :external #{roots}}`. Index node graphs are added to the state's node
    cache as a side effect, reading only unseen nodes."
   [state store config key record]
-  ;; Cached by commit id only: a commit record is immutable under it. Records
-  ;; without one (checkpoints, rewritten in place) are recomputed each round,
-  ;; which still reads only unseen nodes. Never key a cache by the record map
-  ;; itself: hashing it would hash its index sets.
-  (let [cache-key (get-in record [:meta :datahike/commit-id])]
-    (or (when cache-key (get-in @state [:contents cache-key]))
+  (let [cache-key (contents-key config record)]
+    (or (get-in @state [:contents cache-key])
         (let [{:keys [schema-meta-key secondary-index-keys]} record
               sm (schema-meta state store schema-meta-key)
               schema (or (:schema sm) (:schema record))
+              ;; as the durable walker: a schema key without a schema would
+              ;; silently drop every store-ref
+              _ (when (and schema-meta-key (nil? schema))
+                  (throw (ex-info "Schema metadata has no schema; cannot decide which attributes hold store-refs."
+                                  {:type :schema-meta-missing :key schema-meta-key})))
               bound (into {}
                           (for [[k r temporal?] index-families
                                 :let [idx (get record k)]
@@ -196,7 +229,7 @@
                          schema-meta-key (conj schema-meta-key))
                  :secondary sec-keys
                  :external external}]
-          (when cache-key (swap! state assoc-in [:contents cache-key] c))
+          (swap! state assoc-in [:contents cache-key] c)
           c))))
 
 (defn- node-closure
@@ -232,7 +265,7 @@
                       ;; parents under the default window, pins and
                       ;; checkpoints carry none
                       (for [[rk rec] (:records cap)] [rk rec (:default retention)]))
-        records (apply merge {} (for [[k r c] seeds] (ancestry state store k r c)))
+        records (apply merge {} (for [[k r c] seeds] (ancestry state store cap k r c)))
         cs (for [[k r] records] (contents state store config k r))
         index-roots (into #{} (mapcat :index-roots) cs)]
     {:records records
@@ -259,12 +292,19 @@
    live now. Deletes nothing. Returns `{:capture mode :live .. :candidates #{}}`
    or `{:capture nil}` when no coherent capture was obtained."
   [state store config retention]
+  (when-not (= :datahike.index/persistent-set (:index config))
+    (throw (ex-info "The shadow collector reads persistent-set indices only."
+                    {:type :gc-index-unsupported :index (:index config)})))
   (if-let [cap (capture store)]
-    (let [lv (live state store config cap retention)
-          candidates (set/difference (set/union (:prev-nodes @state) (:pending @state))
-                                     (:nodes lv))]
-      (swap! state assoc :prev-nodes (:nodes lv) :pending candidates)
-      {:capture (:mode cap) :live lv :candidates candidates})
+    (let [lv (live state store config cap retention)]
+      (if (= :values (:mode cap))
+        ;; A capture by values admits ABA (contract section 4): report the
+        ;; live set, propose nothing, and keep the pending set as it was.
+        {:capture :values :live lv :candidates nil}
+        (let [candidates (set/difference (set/union (:prev-nodes @state) (:pending @state))
+                                         (:nodes lv) (:other lv))]
+          (swap! state assoc :prev-nodes (:nodes lv) :pending candidates)
+          {:capture :revisions :live lv :candidates candidates})))
     {:capture nil}))
 
 (defn reconcile

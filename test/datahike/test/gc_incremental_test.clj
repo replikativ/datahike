@@ -118,7 +118,20 @@
                                             {:shadow-only (take 5 (set/difference shadow ref))
                                              :reference-only (take 5 (set/difference ref shadow))}]))
                     (when-let [bad (seq (set/intersection (:candidates r) ref))]
-                      (swap! failures conj [:candidate-reachable step (take 5 bad)]))))))))
+                      (swap! failures conj [:candidate-reachable step (take 5 bad)]))
+                    ;; root by root, so one root cannot borrow another's closure
+                    (doseq [b (:branches cap)
+                            :let [one (assoc cap :branches #{b} :records {})
+                                  sh (inc/live state store (:config db) one (retention))
+                                  rf (reference-live db one (retention))]
+                            :when (not= (set/union (:nodes sh) (:other sh)) rf)]
+                      (swap! failures conj [:branch-live-differs step b]))
+                    (doseq [rk (keys (:records cap))
+                            :let [one (assoc cap :branches #{} :records (select-keys (:records cap) [rk]))
+                                  sh (inc/live state store (:config db) one (retention))
+                                  rf (reference-live db one (retention))]
+                            :when (not= (set/union (:nodes sh) (:other sh)) rf)]
+                      (swap! failures conj [:root-live-differs step rk]))))))))
       ;; Finally: a real collection with the same retention leaves exactly the
       ;; shadow live set (exclusive writer, no floor).
       (when (not= :mid retention-kind)
@@ -127,7 +140,12 @@
               r (inc/round! state store (:config db) (retention))
               lv (:live r)
               remove-before (if (= :forever retention-kind) (Date. 0) (Date. Long/MAX_VALUE))]
-          (tally! :swept (count (<?? S (gc/gc-storage! db remove-before {:min-age-ms 0}))))
+          (let [before (into #{} (map :key) (k/keys store {:sync? true}))]
+            (tally! :swept (count (<?? S (gc/gc-storage! db remove-before {:min-age-ms 0}))))
+            (let [left (into #{} (map :key) (k/keys store {:sync? true}))
+                  lost (set/difference (set/intersection before (set/union (:nodes lv) (:other lv))) left)]
+              (when (seq lost)
+                (swap! failures conj [:swept-retained-key (take 5 lost)]))))
           (let [left (into #{} (map :key) (k/keys store {:sync? true}))
                 shadow (set/union (:nodes lv) (:other lv))]
             (when-not (= left (set/intersection shadow left))
@@ -200,3 +218,56 @@
       (finally
         (d/release conn)
         (d/delete-database c)))))
+
+(defn- fresh-conn [label]
+  (let [c (cfg (fs/temp-store-path! label) true)]
+    (d/delete-database c)
+    (d/create-database c)
+    [c (d/connect c)]))
+
+(deftest incomplete-input-is-refused
+  (let [[c conn] (fresh-conn "dh-gc-incremental-refuse")]
+    (try
+      (d/transact conn schema)
+      (let [store (:store @conn)]
+        (k/assoc store :db nil {:sync? true})
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"head unreadable"
+                              (inc/capture store)))
+        (k/assoc store :branches nil {:sync? true})
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"no branches"
+                              (inc/capture store))))
+      (finally (d/release conn) (d/delete-database c)))))
+
+(deftest literal-keys-and-copied-records
+  (let [[c conn] (fresh-conn "dh-gc-incremental-literal")]
+    (try
+      (d/transact conn schema)
+      (dotimes [i 5] (d/transact conn (vec (for [j (range 50)] {:k (+ (* 50 i) j) :v i}))))
+      (let [state (inc/new-state)
+            store (:store @conn)
+            config (:config @conn)
+            retention {:default nil}
+            r1 (inc/round! state store config retention)
+            nodes (:nodes (:live r1))
+            head (k/get store :db nil {:sync? true})
+            ;; a root record copied from the head, with one more literal key:
+            ;; same commit id, different contents
+            blob (java.util.UUID/randomUUID)
+            _ (k/assoc store blob {:bytes 1} {:sync? true})]
+        (<?? S (roots/root! @conn {:kind :checkpoint
+                                   :record (-> (apply dissoc head
+                                                    (mapcat (fn [f] [(keyword (str f "-key")) (keyword (str f "-root"))])
+                                                            ["eavt" "aevt" "avet" "temporal-eavt" "temporal-aevt" "temporal-avet"]))
+                                             (assoc :datahike.gc/keys (conj (vec nodes) blob)))}
+                            {:sync? false}))
+        (let [r2 (inc/round! state store config retention)]
+          (testing "a copied record's extra key is not hidden by a cache"
+            (is (contains? (:other (:live r2)) blob)))
+          ;; the trees move on; their old nodes stay retained as literal keys
+          (dotimes [i 5] (d/transact conn (vec (for [j (range 50)] {:k (+ (* 50 i) j) :v (+ 10 i)}))))
+          (let [r3 (inc/round! state store config retention)]
+            (testing "a node retained only as a literal key is not a candidate"
+              (is (seq (set/difference nodes (:nodes (:live r3))))
+                  "some listed node left every tree")
+              (is (empty? (set/intersection (:candidates r3) nodes)))))))
+      (finally (d/release conn) (d/delete-database c)))))
