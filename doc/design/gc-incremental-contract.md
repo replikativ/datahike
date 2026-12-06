@@ -1,18 +1,29 @@
 # Incremental GC: retention contract
 
-Status: draft v7, after six review rounds and a survey of the secondary-index
-providers. This page fixes **what** the incremental collector guarantees and
-**what** it requires from writers and providers. Each mechanism must name the
-failing schedule it prevents. The executable model in `formal/gcmodel` replays
-those schedules: every rule below that names a model switch is safe with the
-rule on and loses data with it off, and the legitimate operations of each
-scenario still publish. Its oracle checks, after every step, that no object
-reachable from a retained root is deleted **or has a delete pending**, and that
-no commit drops ancestry its parent promised. Capture reads one key per step;
-intents expire; root operations, collectors and an external owner run
-concurrently. The model does not yet cover waiters, the retention high-water
-mark, time-bounded ancestry, pointer datoms, reset, bulk installation or crash
-recovery.
+Status: draft v8, after seven review rounds and a survey of the
+secondary-index providers. This page fixes **what** the incremental collector
+guarantees and **what** it requires from writers and providers. Each mechanism
+must name the failing schedule it prevents.
+
+**The executable model** in `formal/gcmodel` replays those schedules. For
+each rule below that names a model switch, its scenario is safe with the rule
+on and loses data with it off, and the scenario's legitimate operations still
+publish in some interleaving. That is evidence for those schedules, at those
+sizes, not a proof of the rule in general. The oracle checks, after every
+step, that:
+- no class I object reachable from a retained root is deleted **or has a
+  delete pending**;
+- no published commit drops ancestry its parent promised.
+
+Capture reads one key per step, intents expire, commit records are class II,
+ancestry is dated against a durable retention cutoff, and root operations,
+collectors and an external owner run concurrently. The large scenarios run
+with a fingerprinted visited set (`GCMODEL_FP=1`).
+
+Not modeled yet:
+- the control token in the capture, arm takeover and waiters;
+- root records separate from registry entries;
+- pointer datoms, reset, bulk installation and crash recovery.
 
 ## Starting point
 
@@ -70,7 +81,14 @@ ancestry. Two readers become boundary-aware:
   continues the other arms of a merge when one arm ends;
 - `commit-as-db` on a commit whose snapshot was collected (its record is
   class II and can outlive its pages) fails with a specific "pruned" error
-  instead of reading missing pages.
+  instead of reading missing pages. It establishes readability by reading the
+  record's index roots before it constructs the DB.
+
+**Walkers upgrade modes.** In a diamond, a commit first visited as a snapshot
+must still be expanded when an ancestry path reaches it later. A walker
+emits each commit once, tracks the strongest mode it expanded, and expands
+again on an upgrade. A reused ancestry closure is keyed by commit, mode
+**and** retention cutoff.
 
 A **retained root** is:
 1. the head of every branch in `:branches`, in the head's mode;
@@ -180,12 +198,23 @@ pages the batch already deleted. The collector reaps before it captures.
 (Model: `:lease-by-presence`.)
 
 **Cutoffs.** The retention cutoff and the sweep cutoff are fixed at the start
-of a round and persisted with its checkpoint before its first delete. A
-**store-wide retention high-water mark**, a revisioned record, is advanced by
-CAS to the round's retention cutoff before the round issues its first delete.
+of a round and persisted with its checkpoint. A **store-wide retention
+high-water mark**, a revisioned record, is the durable retention cutoff. A
+round advances it by CAS to the round's cutoff **while armed, before its
+capture**. A capture that then fails leaves the mark advanced, which is only
+conservative. Every coverage check of section 5 that depends on ancestry
+(bare commit IDs) validates against the durable mark, read under its intent.
+
+Advancing the mark after the capture loses data:
+1. the collector captures under the new cutoff `H1`, excludes an old commit
+   `C` beyond the window, selects `C`'s page, and disarms;
+2. `branch!` validates bare `C` under the still-durable `H0` and publishes it
+   as a head;
+3. the mark advances and the delete lands. (Model: `:hwm-before-capture`.)
+
 A round whose cutoff is behind the mark (an older round resumed after a newer
-one deleted history) is abandoned and restarted with a fresh capture; it
-never reinstates a wider window.
+one deleted history) is abandoned and restarted with a fresh capture; it never
+reinstates a wider window.
 
 ## 5. Root operations and the edge-introduction rule
 
@@ -237,7 +266,15 @@ capture falls between that instant and the landing, so every later capture
 sees the publication itself. Freshness implies "written after `T_B`" under the
 timing assumption. Each operation below is an instance of the rule.
 
-**Ordinary commits** need no coordination. The source is the parent, which is
+**Ordinary commits** need no coordination, provided the writer's cached state
+is bound to the fenced bytes. The head's mode and branch incarnation come from
+the same revision-bearing read as its revision, **also when the commit ID is
+unchanged**. Today's reload reuses the cached DB when the commit ID matches,
+and stamps it with the new revision. After a delete and re-creation from a
+pin at the same commit, that would publish an ancestry edge the new head never
+had.
+
+For an ordinary commit the source is the parent, which is
 the branch head at the instant of the head CAS, so the CAS itself supplies
 the "no capture between" condition. Inherited pages are covered by the parent
 in the parent's own mode. New pages are fresh. The rule therefore requires:
@@ -284,7 +321,7 @@ last, so a crash leaves only unreachable objects, which reconciliation finds.
 | bare commit ID as parent | parent edge in ancestry mode | the ID's **ancestry closure** is retained, not merely the commit: it is reached in ancestry mode from a retained root, found by a walk of the commit graph only. A commit retained only as a snapshot (a pin) is refused, so `branch!` and `merge!` keep accepting bare IDs that are in some retained branch's history. Model: `:same-mode` |
 | pin, ref | entry → commit | the source is retained, and the entry's mode is **at most the source's mode**: a ref created from a snapshot pin is a snapshot. Model: `:mode-monotone` |
 | checkpoint update | entry → each listed key | each key is fresh, staged by this build within its window, or covered in snapshot mode. Existence of the key proves nothing. Model: `:key-proof` |
-| branch reset (`force-branch!`) | head → a **new** commit record built from a DB value and caller parents | the DB value came from a retained handle, and its trees and generations are those of the handle's commit or fresh; **each** supplied parent passes the explicit-parent row above. A bare value is refused |
+| branch reset (`force-branch!`) | head → a **new** commit record built from a DB value and caller parents | the DB value came from a retained handle, and its trees and generations are those of the handle's commit or fresh; **each** supplied parent passes the explicit-parent row above and is **resolved to an immutable commit ID and mode** before serialization (today a parent like `:db` is stored as the keyword, so it silently follows that branch). A bare value is refused |
 | bulk installation (import) | head → a commit with installed trees | the trees' pages are fresh and checkpoint-covered, **and** every typed edge in the installed datoms, including temporal datoms, passes its own row: a commit-pointer datom names a target through a handle or a pointer in a retained source |
 | root record write | registry entry → record → targets | a record key is fresh per incarnation, or replaced only by a revision-fenced write of the same incarnation. Writing a record is itself a publication when its entry already exists, so it takes the intent and passes the rows above. Caller-supplied commit-shaped records are validated edge by edge |
 | commit pointer | datom → target commit (snapshot) | the parent has a datom **of a commit-pointer attribute** with that value (typed direct proof), or the target is given as a handle on the root-operation path. A store-ref datom with the same UUID proves nothing |
@@ -333,9 +370,10 @@ A secondary-index provider registers, in addition to today's descriptor:
 - **Building generations** are covered by a validated checkpoint root, not by
   a store-wide sweep deferral (#1267). A failed checkpoint update invalidates
   the staging proof: the build aborts rather than warning and publishing.
-  Secondary backfill protects its private **output** pages durably by a
-  checkpoint, not only its input by a pin and its output by a process-local
-  guard.
+  Secondary backfill and the AVET backfill coordinator protect their private
+  **output** pages durably by a checkpoint through installation, not only
+  their input by a pin and their output by a process-local guard. Until they
+  do, those paths keep the store-wide build deferral.
 
 **Physical-page invariant.** Every class I page newly named by a commit is
 inherited from the generation its parent names, freshly written within the
@@ -358,6 +396,17 @@ loses a generation:
 3. the first collector installs its stale report.
 
 (Model: `:report-epoch`.)
+
+**Ordering across stores.** The model orders publications, capture starts and
+external writes on one global revision sequence. Real stores have per-key
+tokens only, so the implementation needs explicit witnesses:
+- a **monotone capture epoch** in Datahike's store, sampled after the head
+  publication is acknowledged; the hold stays until a report from a strictly
+  later epoch;
+- a **store-local ordering witness** in the external store, so the owner can
+  tell writes after its hold read from writes before it.
+
+External deletion stays disabled until both exist.
 
 The owner's collector:
 1. reads the holds;
@@ -464,9 +513,73 @@ To be verified with repro tests before filing:
    guard, so a collector in another process can sweep them before the
    backfill publishes.
 
+10. `force-branch!` stores caller parents such as `:db` as keywords in
+    `:datahike/parents`, so the stored parent follows that branch later;
+    resetting a withdrawn name registers it before replacing its old head.
+11. The AVET backfill coordinator checks its source pin but protects its
+    output pages only with a process-local guard.
+
 ## 11. Out of scope for the prototype
 
 - Class II collection (needs a conditional delete in Konserve).
 - Exactness without a timing bound: the fixed-round prototype on
   `formal/gc-publication` remains the reference for that.
 - Online migration of stores with older collectors still running.
+
+## 12. Implementation order
+
+Each step is safe on its own; deletion comes last.
+
+1. **Shadow collector.** A read-only typed walker and revision capture. On an
+   opt-in test store, compare each derived per-root closure and each proposed
+   batch with a full durable walk. Missing records, unknown decoders or an
+   incomplete capture invalidate the comparison. Ships before any writer
+   change.
+2. **Store-format gate.** New stores only: a reserved fresh namespace, no
+   freelist reuse. Legacy full sweeps, online GC and provider-native deletion
+   on shared stores are excluded. Every writer and collector entry point
+   checks the gate.
+3. **Fenced heads and typed parents.** Fence every head write and bind branch
+   registration and withdrawal to a head incarnation. Store parent IDs with
+   modes, join to the stronger mode, upgrade readers, and bind cached writer
+   state to the fenced bytes. Start the ordinary writer's window at its first
+   physical write, including provider preparation.
+4. **Intents and coherent sources.** Intent and arm epochs, coherent source
+   reads, and advancing the cutoff before the capture. Cover fork, reset,
+   explicit parents, pointer introduction, registry-record writes, import and
+   both backfills. Fence release, renewal and replacement by incarnation.
+   Operations whose publication path does not yet satisfy section 5 are
+   disabled on gated stores.
+5. **Local class I deletion.** Persist cutoffs and batch identity, keep
+   deferred candidates apart from issued deletes, recheck candidates per
+   capture, and route reconciliation through the same batch path. External
+   deletion and adoption of existing stores follow independently.
+
+## 13. First proof target
+
+Local safety of one arbitrary accepted batch, on a ghost graph:
+- **State:**
+  - allocated identities, each with an immutable class and birth stamp;
+  - typed edges;
+  - a set of physically present objects;
+  - mode-bearing roots;
+  - a monotone retention cutoff `H`;
+  - staged publications carrying source witnesses.
+- **`L(s)`:** exact local class I reachability at `H(s)`. Deletion changes
+  only physical presence, so it cannot hide a counterexample from `L`.
+- **Steps:**
+  - fresh allocation and staging;
+  - withdrawal and cutoff advancement;
+  - fenced publication, which must carry, for every newly reachable class I
+    identity, either a witness of prior reachability in a sufficient mode
+    within the capture interval, or an operation-owned fresh write within the
+    window;
+  - delayed or repeated delivery of deletes of `B`.
+- **Theorem:** at a coherent capture `c`, freeze `R = L(c)` and the sweep
+  cutoff `T`, and choose any `B ⊆ {x ∈ I | x ∉ R ∧ born(x) < T}`. Then every
+  later state satisfies `L(s) ⊆ R ∪ {x ∈ I | born(x) > T}`, so `B ∩ L(s) = ∅`
+  at selection, issue, replay and landing.
+
+Coherent capture, witness validity and the clock bound are separate
+refinement obligations for later proofs. Konserve, provider reports and the
+correctness of closure diffs stay out of this first theorem.

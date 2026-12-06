@@ -157,6 +157,18 @@
     :must-publish #{:merge}
     :weaken {:parent-join false}}
 
+   ;; v8
+   {:name "bare-id fork validated under the old retention cutoff (round 7 P1)"
+    :world {:objs {:p {:born -5} :C {:refs [:p] :born -5}
+                   :n1 {:born -3} :c1 {:refs [:n1] :parents {:C :ancestry} :born -3}
+                   :n2 {:born 0} :c2 {:refs [:n2] :parents {:c1 :ancestry} :born 0}}
+            :heads {:main :c2}
+            :actors {:fork {:type :forker :source [:commit :C] :dest :b}
+                     :gc {:type :collector}}
+            :params {:retention 2}}
+    :must-publish #{:fork}
+    :weaken {:hwm-before-capture false}}
+
    {:name "checkpoint lists a covered page (positive)"
     :world {:objs {:n0 [] :c0 [:n0]}
             :heads {:main :c0}

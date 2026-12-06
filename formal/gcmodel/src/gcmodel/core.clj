@@ -27,11 +27,12 @@
   edge is walked in. Only external objects carry a write revision (the owner
   compares it with capture instants); minting one for every object would only
   multiply equivalent states."
-  [w id {:keys [refs parents ext]}]
+  [w id {:keys [refs parents ext commit]}]
   (let [[w r] (if ext (fresh-rev w) [w nil])]
     (assoc-in w [:objs id] (cond-> {:born (:clock w)
                                     :refs (set refs) :parents (or parents {})}
-                             ext (assoc :ext true :wrev r)))))
+                             ext (assoc :ext true :wrev r)
+                             commit (assoc :commit true)))))
 
 (defn- rule [w k] (get-in w [:rules k]))
 (defn- param [w k] (get-in w [:params k]))
@@ -39,9 +40,12 @@
 (defn reach
   "Ids reachable from `seeds`, each [id mode]. Children and pointers are
   followed in snapshot mode. Parent edges are followed only from an
-  ancestry-mode visit, each in the mode its edge carries. Ids of deleted
-  objects are included, so a caller can see that something reachable is gone."
-  [objs seeds]
+  ancestry-mode visit, each in the mode its edge carries, and only from a
+  commit born at or after the retention cutoff `h` (nil: no cutoff): a commit
+  inside the window keeps each immediate parent. Ids of deleted objects are
+  included, so a caller can see that something reachable is gone."
+  ([objs seeds] (reach objs seeds nil))
+  ([objs seeds h]
   (loop [todo (vec seeds) seen #{}]
     (if-let [[[x m :as s] & more] (seq todo)]
       (if (seen s)
@@ -49,9 +53,11 @@
         (let [o (get objs x)]
           (recur (-> (vec more)
                      (into (for [r (:refs o)] [r :snapshot]))
-                     (into (when (= m :ancestry) (:parents o))))
+                     (into (when (and (= m :ancestry)
+                                      (or (nil? h) (nil? (:born o)) (>= (:born o) h)))
+                             (:parents o))))
                  (conj seen s))))
-      (into #{} (map first) seen))))
+      (into #{} (map first) seen)))))
 
 (defn- root-retained?
   "A registry entry retains its targets. With leases by presence (the contract)
@@ -71,7 +77,11 @@
          t (:targets e)]
      [t (:mode e)])))
 
-(defn live [w] (reach (:objs w) (retained-seeds w)))
+(defn- hwm [w] (get-in w [:hwm :val]))
+
+(defn live
+  "Retained now, under the durable retention cutoff."
+  [w] (reach (:objs w) (retained-seeds w) (hwm w)))
 
 (defn violation
   "What is wrong in `w`, or nil: a reachable object that is deleted or has a
@@ -149,7 +159,7 @@
   [w x]
   (let [lv (live w)]
     (if (rule w :same-mode)
-      (every? lv (reach (:objs w) [[x :ancestry]]))
+      (every? lv (reach (:objs w) [[x :ancestry]] (hwm w)))
       (contains? lv x))))
 
 (defmulti step (fn [w aid] (get-in w [:actors aid :type])))
@@ -190,19 +200,19 @@
       :write-commit (let [[w k] (fresh-id w)
                           {:keys [base mode merged node]} locals
                           parents (join-parents w {base mode} merged)
-                          w (put-obj w k {:refs [node] :parents parents})
+                          w (put-obj w k {:refs [node] :parents parents :commit true})
                           ;; the new head promises everything the parent did
                           lost (remove (reach (:objs w) [[k :ancestry]])
                                        (reach (:objs w) [[base mode]]))]
-                      (cond-> (goto w aid :check :commit k)
-                        (seq lost) (assoc :semantic [:ancestry-lost (first lost)])))
+                      (goto w aid :check :commit k :lost (first lost)))
       :check (if (window-ok? w locals)
                (goto w aid :cas :checked-at (:clock w))
                (finish w aid root-op?))
       :cas (if (= (:rev locals) (get-in w [:heads branch :rev]))
              (let [[w r] (fresh-rev w)
-                   w (-> w (assoc-in [:heads branch] {:commit (:commit locals) :rev r :mode :ancestry})
-                         (published aid))]
+                   w (cond-> (-> w (assoc-in [:heads branch] {:commit (:commit locals) :rev r :mode :ancestry})
+                                 (published aid))
+                       (:lost locals) (assoc :semantic [:ancestry-lost (:lost locals)]))]
                (finish w aid root-op?))
              (finish w aid root-op?)))))
 
@@ -220,7 +230,10 @@
                                  :root (when-let [e (get-in w [:roots :val id])]
                                          (when (root-retained? w e)
                                            [(first (:targets e)) (:mode e)]))
-                                 :branch (head-source w id))]
+                                 :branch (head-source w id)
+                                 ;; a bare commit id: its ancestry closure must
+                                 ;; be retained under the durable cutoff
+                                 :commit (when (covered? w id) [id :ancestry]))]
                      (if c
                        (goto w aid :check :commit c :mode m :t0 (or (:t0 locals) (:clock w)))
                        (finish w aid root-op?)))
@@ -265,7 +278,7 @@
                                  ;; Without `:key-proof`, existence suffices.
                                  :keys (let [lv (live w)
                                              ok? (if (rule w :key-proof)
-                                                   #(or (own %) (every? lv (reach (:objs w) [[% :snapshot]])))
+                                                   #(or (own %) (every? lv (reach (:objs w) [[% :snapshot]] (hwm w))))
                                                    #(contains? (:objs w) %))]
                                          (when (every? ok? x) [(set x) :snapshot]))
                                  nil (when (seq own) [#{} :snapshot]))]
@@ -342,7 +355,7 @@
       :seal (-> w (put-obj (:gen locals) {:ext true})
                 (goto aid :write-commit :t0 (:clock w)))
       :write-commit (let [[w k] (fresh-id w)]
-                      (-> w (put-obj k {:refs [(:gen locals)]
+                      (-> w (put-obj k {:refs [(:gen locals)] :commit true
                                         :parents {(:base locals) (:mode locals)}})
                           (goto aid :check :commit k)))
       :check (if (window-ok? w locals)
@@ -422,9 +435,19 @@
         root-op? (rule w :root-ops)
         mode (rule w :capture)
         reap? (some :expires (vals (get-in w [:roots :val])))
-        start (fn [w] (if reap?
-                        (goto w aid :reap :cutoff (:clock w))
-                        (-> w (goto aid :read-branches :cutoff (:clock w)) (begin-pass aid 0))))]
+        ;; With a `:retention` parameter the round advances the durable
+        ;; retention cutoff to T0 - retention: with `:hwm-before-capture` while
+        ;; armed before its capture, otherwise after its capture.
+        retention (param w :retention)
+        early? (and retention (rule w :hwm-before-capture))
+        after-reap (fn [w] (if early? (goto w aid :advance) (begin-pass w aid 0)))
+        start (fn [w]
+                (let [h (when retention (- (:clock w) retention))
+                      w (goto w aid :start :cutoff (:clock w) :h h)]
+                  (if reap? (goto w aid :reap) (after-reap w))))
+        advance (fn [w]
+                  (let [[w r] (fresh-rev w)]
+                    (assoc w :hwm {:val (max (hwm w) (:h locals)) :rev r})))]
     (case pc
       :start (if root-op?
                (some-> (arm w aid) start)
@@ -437,7 +460,8 @@
                         (-> w (update-in [:roots :val] #(apply dissoc % dead))
                             (assoc-in [:roots :rev] r)))
                       w)]
-              (begin-pass w aid 0))
+              (after-reap w))
+      :advance (-> w advance (begin-pass aid 0))
       :read-branches (let [[bs :as v] (read-key w [:branches])]
                        (goto w aid :read-head
                              :cap {[:branches] v}
@@ -463,18 +487,21 @@
       :captured (if (and root-op? (= :capture (rule w :arm-spans)))
                   (-> w disarm (goto aid :select :armed false))
                   (goto w aid :select :armed root-op?))
-      :select (let [lv (reach (:objs w) (captured-seeds (:cap locals)))
+      :select (let [lv (reach (:objs w) (captured-seeds (:cap locals)) (or (:h locals) (hwm w)))
                     F (param w :F)
                     ;; the sweep cutoff is taken before the capture (T0 - F);
                     ;; with :frozen-cutoff off it is taken at selection time
                     t0 (if (rule w :frozen-cutoff) (:cutoff locals) (:clock w))
                     old? (fn [[_ {:keys [born]}]] (>= (- t0 born) F))
+                    ;; commit records are class II: never in a batch
                     batch (->> (:objs w)
-                               (remove (fn [[id o]] (or (lv id) (:ext o))))
+                               (remove (fn [[id o]] (or (lv id) (:ext o) (:commit o))))
                                (filter (if (rule w :floor) old? (constantly true)))
                                (map key) set)]
-                (goto w aid :issue :batch batch
+                (goto w aid (if (and retention (not early?)) :advance-late :issue)
+                      :batch batch
                       :ext-live (set (filter #(get-in w [:objs % :ext]) lv))))
+      :advance-late (-> w advance (goto aid :issue))
       ;; Deletes are issued now and land at any later point.
       :issue (goto (update w :inflight into (:batch locals)) aid
                    (if (some (comp :ext val) (:objs w)) :report :disarm))
@@ -514,23 +541,37 @@
               (or (not (rule w :window)) (in-flight-ok? w)))
      [[[:tick] (update w :clock inc)]])))
 
+(defn- fingerprint
+  "64 bits from two structural hashes, Clojure's hasheq and Java's hashCode.
+  Both are independent of insertion order and cached on persistent
+  collections. Distinct states can share a fingerprint, which would prune an
+  unvisited state; the risk is small but not negligible in the way a
+  cryptographic fingerprint's is, since the two hashes are not independent."
+  ^long [w]
+  (bit-or (bit-shift-left (long (hash w)) 32)
+          (bit-and (long (.hashCode ^Object w)) 0xffffffff)))
+
 (defn explore
   "Depth-first search over all interleavings. Returns {:violation v :trace
   steps} for the first violation, else {:states n :published actors}: the
-  actors that published in some interleaving."
+  actors that published in some interleaving. With the environment variable
+  GCMODEL_FP=1 the visited set keeps 64-bit fingerprints instead of states
+  (as TLC does), which cuts memory by an order of magnitude at a negligible
+  risk of pruning an unvisited state."
   [w0]
-  (let [seen (volatile! #{})
+  (let [fp? (= "1" (System/getenv "GCMODEL_FP"))
+        seen (java.util.HashSet.)
+        key-of (if fp? fingerprint identity)
         pub (volatile! #{})]
     (letfn [(go [w trace]
               (let [v (violation w)]
                 (cond
                   v {:violation v :trace (reverse trace)}
-                  (@seen w) nil
-                  :else (do (vswap! seen conj w)
-                            (vswap! pub into (:published w))
+                  (not (.add seen (key-of w))) nil
+                  :else (do (vswap! pub into (:published w))
                             (some (fn [[label w']] (go w' (cons label trace)))
                                   (successors w))))))]
-      (or (go w0 ()) {:states (count @seen) :published @pub}))))
+      (or (go w0 ()) {:states (.size seen) :published @pub}))))
 
 ;; ---------------------------------------------------------------------------
 ;; Building worlds
@@ -545,7 +586,9 @@
    :withdrawals-take-intent false :arm-spans :capture
    ;; v7
    :report-epoch true :coherent-source true :window-from-intent true
-   :parent-join true})
+   :parent-join true
+   ;; v8
+   :hwm-before-capture true})
 
 (defn world
   "`objs`: {id refs} or {id {:refs .. :parents {id mode}}}, all old.
@@ -555,19 +598,31 @@
   `actors`: {aid {:type ...}}."
   [{:keys [objs heads stale pins roots actors rules params]}]
   (let [params (merge {:F 3 :W 1 :D 1 :max-clock 6} params)
+        ;; commits: heads, pin and root targets, parents, objects with parents
+        commit-ids (into #{}
+                         (concat (map #(if (vector? %) (first %) %) (vals heads))
+                                 (vals pins)
+                                 (mapcat :targets (vals roots))
+                                 (mapcat (fn [[id spec]]
+                                           (when (map? spec)
+                                             (cond-> (keys (:parents spec))
+                                               (seq (:parents spec)) (conj id))))
+                                         objs)))
         w {:clock 0 :next-id 0 :next-rev 1000
            :rules (merge full-rules rules)
            :params params
            :objs (into {} (for [[id spec] objs
-                                :let [{:keys [refs parents ext]} (if (map? spec) spec {:refs spec})]]
-                            [id (cond-> {:born (- (:F params))
+                                :let [{:keys [refs parents ext born]} (if (map? spec) spec {:refs spec})]]
+                            [id (cond-> {:born (or born (- (:F params)))
                                          :refs (set refs) :parents (or parents {})}
-                                  ext (assoc :ext true :wrev 0))]))
+                                  ext (assoc :ext true :wrev 0)
+                                  (commit-ids id) (assoc :commit true))]))
            :heads {} :branches {:val #{} :rev 0}
            :roots {:val (merge (update-vals (or pins {}) (fn [c] {:targets #{c} :mode :snapshot}))
                                roots)
                    :rev 0}
            :holds {:val #{} :rev 0}
+           :hwm {:val -100 :rev 0}
            :control {:intents {} :armed nil :rev 0}
            :inflight #{}
            :published #{}
