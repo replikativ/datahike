@@ -68,6 +68,7 @@
             [datahike.datom :as dd]
             [datahike.db.utils :as dbu]
             [datahike.writing :as dw]
+            [datahike.store :as ds]
             [datahike.store-registry :as store-registry]
             [org.replikativ.persistent-sorted-set.cbor :as pss-cbor]
             [org.replikativ.persistent-sorted-set.impl.nodes :as pss-nodes]
@@ -132,6 +133,17 @@
     (dw/stored->db stored store)
     stored))
 
+(defn- db->wire
+  "A DB in stored form, as it goes on the wire. The config is reduced to what
+  the database was created with (`datahike.store/config->stored`), exactly as
+  in a stored record: the sending process's store access details (credentials
+  included), writer and cache settings stay home. A peer looks its store up by
+  `[:config :store :id]`, which is kept, and connections replace the config
+  with their own."
+  [db]
+  (-> (second (dw/db->stored db false))
+      (update :config ds/config->stored)))
+
 (defn- tx-report->wire
   "A TxReport with both DBs projected to stored form.
 
@@ -139,7 +151,7 @@
   can carry a plain map where a DB belongs, and `db->stored` raises on that,
   turning a serialisation concern into a failure somewhere unrelated."
   [tx-report]
-  (let [->stored (fn [db] (if (dbu/db? db) (second (dw/db->stored db false)) db))]
+  (let [->stored (fn [db] (if (dbu/db? db) (db->wire db) db))]
     (-> (into {} tx-report)
         (update :db-before ->stored)
         (update :db-after ->stored))))
@@ -162,7 +174,7 @@
   [reg]
   (-> reg
       (boring/register-tag 27 DB
-                           (fn [db] [db-name (second (dw/db->stored db false))])
+                           (fn [db] [db-name (db->wire db)])
                            nil)
       (boring/register-record db-name reconstruct-db)
       (boring/register-tag 27 TxReport
