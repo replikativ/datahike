@@ -4,6 +4,7 @@
             [datahike.readers :as readers]
             [datahike.connector]
             [datahike.datom :as dd]
+            [konserve.secret :as secret]
             [cognitect.transit :as transit])
   #?(:clj
      (:import [datahike.datom Datom]
@@ -11,7 +12,9 @@
               [datahike.db HistoricalDB AsOfDB SinceDB])))
 
 (def read-handlers
-  {"datahike/Connection"
+  {"konserve.secret/Secret" (transit/read-handler secret/refuse-serialization)
+   "konserve/secret" (transit/read-handler secret/data-ref)
+   "datahike/Connection"
    (transit/read-handler datahike.readers/connection-from-reader)
    "datahike/Datom"
    (transit/read-handler datahike.readers/datom-from-reader)
@@ -40,7 +43,11 @@
      :max-tx    max-tx}))
 
 (def write-handlers
-  {datahike.connector.Connection
+  {konserve.secret.Secret
+   (transit/write-handler "konserve.secret/Secret" secret/refuse-serialization)
+   konserve.secret.SecretRef
+   (transit/write-handler "konserve/secret" secret/ref-data)
+   datahike.connector.Connection
    (transit/write-handler "datahike/Connection"
                           #(config->store-id (:config @(:wrapped-atom %))))
 

@@ -18,8 +18,12 @@
             [datahike.http.stores :as stores]
             [datahike.kabel.cbor-handlers :as cbor]
             [datahike.kabel.handlers :as handlers]
+            [datahike.kabel.credentials :as credentials]
+            [datahike.credentials :as dh-credentials]
             [kabel.auth.websocket :as auth]
             [kabel.remote :as remote]
+            [kabel.ring-ws :as ring-ws]
+            [ring.adapter.jetty :as jetty]
             [kabel.http-kit :refer [create-http-kit-handler!]]
             [kabel.peer :as peer]
             [konserve-sync.core :as sync]
@@ -45,7 +49,7 @@
                                   (assoc data :type :datahike.kabel/invalid-config))))]
       (when-not (map? kabel)
         (fail ":kabel must be a map" {:kabel kabel}))
-      (let [{:keys [port jwt]} kabel
+      (let [{:keys [port jwt tls]} kabel
             host    (or (:host kabel) (:host config) "127.0.0.1")
             peer-id (or (:peer-id kabel) default-peer-id)
             store   (or (:store kabel) {:backend :file :path "data/kabel"})]
@@ -64,6 +68,8 @@
         (when (and (= :file (:backend store))
                    (or (not (string? (:path store))) (str/blank? (:path store))))
           (fail "A Kabel :file store requires a nonblank :path" {}))
+        (when (and (some? tls) (not (and (map? tls) (:keystore tls))))
+          (fail ":kabel :tls requires Jetty keystore options" {}))
         (assoc config :kabel (assoc kabel :host host :peer-id peer-id :store store))))))
 
 (defn- store-config-fn
@@ -73,6 +79,16 @@
   [{:keys [kabel create-database]}]
   (let [{:keys [store]} kabel]
     (fn [store-id client-config]
+      ;; This server chooses where and how a database is stored. A client's
+      ;; store credentials or encryption settings would be dropped silently,
+      ;; and an unencrypted store created for a client that asked for one, so
+      ;; refuse them instead.
+      (when (or (dh-credentials/protected-config? (dh-credentials/wrap-config client-config))
+                (some #(and (map? %) (contains? % :encryptor))
+                      (tree-seq coll? seq (:store client-config))))
+        (throw (ex-info "The standalone Kabel server chooses the store; it does not accept store credentials or encryption settings from clients."
+                        {:type :datahike.http/unsupported-client-store
+                         :store-id store-id})))
       (let [listener-store
             (case (:backend store)
               :memory {:backend :memory :id store-id}
@@ -97,8 +113,8 @@
   [fn-name arg-map]
   (case (remote-name fn-name)
     datahike.kabel/dispatch        (if (= 'gc-storage! (get-in arg-map [:arg-map :op])) :admin :transact)
-    datahike.kabel/create-database :create
-    datahike.kabel/delete-database :delete
+    (datahike.kabel/create-database datahike.kabel/create-database-credentials) :create
+    (datahike.kabel/delete-database datahike.kabel/delete-database-credentials) :delete
     nil))
 
 (defn- remote-store-id
@@ -152,7 +168,12 @@
         (boolean
          (cond
            (remote-op sym arg-map)
-           (allowed? config (remote-op sym arg-map) principal (remote-store-id sym arg-map) arg-map)
+           (allowed? config (remote-op sym arg-map) principal (remote-store-id sym arg-map)
+                     (if (map? (:config arg-map))
+                       (-> arg-map
+                           (select-keys [:config])
+                           (update :config dissoc :datahike.credentials/store))
+                       arg-map))
 
            ;; Nothing else under Datahike's own namespace is served; refuse any
            ;; spelling of it rather than asking the host about it.
@@ -206,25 +227,40 @@
               (log/warn :datahike/kabel-database-reopen-failed
                         {:store-id store-id :error (ex-message t)}))))))))
 
+(defn- tls-handler [url peer-id host port tls]
+  (ring-ws/create-ws-handler!
+   S url peer-id (atom {}) (atom {})
+   {:run-server (fn [handler {:keys [max-ws]}]
+                  (let [server (jetty/run-jetty handler
+                                                (merge tls {:host host :http? false :ssl? true
+                                                            :ssl-port port :join? false
+                                                            :ws-max-text-size max-ws
+                                                            :ws-max-binary-size max-ws}))]
+                    (fn [& _] (.stop server))))}))
+
 (defn start!
   "Start the configured Kabel listener. Returns an owned peer resource or nil."
   [config]
-  (when-let [{:keys [host port peer-id jwt] :as kabel}
+  (when-let [{:keys [host port peer-id jwt tls] :as kabel}
              (:kabel (validate-config config))]
     (let [connections (or (get config routes/connections-key) *connections*)
           bus-state (get config routes/report-bus-key)
-          url     (str "ws://" host ":" port)
-          handler (create-http-kit-handler! S url peer-id (atom {}) (atom {})
-                                            {:server-opts {:ip host}})
+          url     (str (if tls "wss://" "ws://") host ":" port)
+          handler (if tls
+                    (tls-handler url peer-id host port tls)
+                    (create-http-kit-handler! S url peer-id (atom {}) (atom {})
+                                              {:server-opts {:ip host}}))
           server  (peer/server-peer
                    S handler peer-id
                    (comp (sync/server-middleware {:authorize (authorize-sync config)})
                          remote/middleware
+                         (if tls credentials/server-middleware identity)
                          (auth/auth-middleware {:validate {:jwt jwt}}))
                    cbor/datahike-cbor-middleware)
           served  (remote/serve server {:authorize (authorize-remote config)})]
       (handlers/register-global-handlers!
        server {:store-config-fn (store-config-fn (assoc config :kabel kabel))
+               :allow-store-secret-ref (:allow-store-secret-ref config)
                :on-connect (when bus-state
                              #(routes/register-report-listener! config bus-state %))
                :on-report (when bus-state

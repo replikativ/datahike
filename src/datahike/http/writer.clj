@@ -2,8 +2,9 @@
   "Remote writer implementation for datahike.http.server through datahike.http.client."
   (:require [datahike.writer :refer [PWriter create-writer create-database delete-database]]
             [datahike.connections :refer [invalidate-store-connections!]]
-            [datahike.http.client :refer [request-cbor] :as client]
+            [datahike.http.client :as client]
             [datahike.connector :as connector]
+            [datahike.credentials :as credentials]
             [datahike.store :as ds]
             [datahike.tools :as dt :refer [throwable-promise]]
             [replikativ.logging :as log]
@@ -35,11 +36,11 @@
               ;; `!kw`/`!date` tagged-string encoding, the re-entrant
               ;; `write-to-generator`, and the server-side schema lookup that
               ;; re-infers types JSON could not carry. CBOR carries them.
-              ;; `:writer` holds the token; the server strips it anyway.
-                (request-cbor :post
-                              (str op "-writer")
-                              remote-peer
-                              (vec (concat [(dissoc config :writer)] args)))
+              ;; `:writer` holds the token; the server strips it anyway. The
+              ;; server keeps no store access between calls, so a config with
+              ;; credentials travels on the secret transport with each call.
+                (client/request-lifecycle :transact "transact!-writer" remote-peer
+                                          (vec (concat [(dissoc config :writer)] args)))
                 ;; Throwable: an Error on this thread must still deliver, or
                 ;; the caller waits on the promise forever.
                 (catch Throwable e
@@ -53,20 +54,34 @@
   (log/debug :datahike/http-writer-create {:config (dissoc config :token)})
   (->DatahikeServerWriter config connection))
 
+(defn- with-caller-access
+  "The server replies without the store's access details. The caller holds them,
+   and the public create API connects with the result to apply `:initial-tx`, so
+   put the caller's own access back when the reply names the same store. Only
+   the access: the reply's identity and settings, such as a path the server
+   assigned, stay. As before, the result carries no writer."
+  [config result]
+  (if (and (map? result)
+           (map? (:store result))
+           (= (ds/store-identity (:store result)) (ds/store-identity (:store config))))
+    (credentials/with-access result config)
+    result))
+
 (defmethod create-database :datahike-server
   [& args]
   (let [p (throwable-promise)
         {:keys [writer] :as config} (first args)]
     ;; redirect call to remote-peer as writer config
-    (deliver p (try (->
-                     (request-cbor :post
-                                   "create-database-writer"
-                                   writer
-                                   (vec (concat [(-> config
-                                                     (assoc :remote-peer (dissoc writer :token :headers-fn))
-                                                     (dissoc :writer))]
-                                                (rest args))))
-                     (dissoc :remote-peer))
+    (deliver p (try (->>
+                     (-> (client/request-lifecycle :create-database
+                                                   "create-database-writer"
+                                                   writer
+                                                   (vec (concat [(-> config
+                                                                     (assoc :remote-peer (dissoc writer :token :headers-fn))
+                                                                     (dissoc :writer))]
+                                                                (rest args))))
+                         (dissoc :remote-peer))
+                     (with-caller-access config))
                     (catch Exception e
                       e)))
     p))
@@ -77,13 +92,13 @@
         {:keys [writer] :as config} (first args)]
     ;; redirect call to remote-peer as writer config
     (let [result (try
-                   (-> (request-cbor :post
-                                     "delete-database-writer"
-                                     writer
-                                     (vec (concat [(-> config
-                                                       (assoc :remote-peer (dissoc writer :token :headers-fn))
-                                                       (dissoc :writer))]
-                                                  (rest args))))
+                   (-> (client/request-lifecycle :delete-database
+                                                 "delete-database-writer"
+                                                 writer
+                                                 (vec (concat [(-> config
+                                                                   (assoc :remote-peer (dissoc writer :token :headers-fn))
+                                                                   (dissoc :writer))]
+                                                              (rest args))))
                        (dissoc :remote-peer))
                    (catch Exception e
                      e))]

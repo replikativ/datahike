@@ -6,7 +6,7 @@
    connection by store-id and branch and forward operations to its writer.
 
    Design:
-   - Three global handlers: dispatch, create-database, delete-database
+   - Global dispatch, create, and delete operations, with dedicated credential requests
    - Store-id and branch are passed in the request payload, not in the handler name
    - The store-registry maps [store-id branch] -> {:conn connection :peer peer-atom}
 
@@ -20,7 +20,9 @@
 
    ;; Now clients can send transactions to this store via KabelWriter
    ```"
-  (:require [datahike.api :as d]
+  (:require [datahike.credentials :as credentials]
+            [datahike.kabel.credentials :as kabel-credentials]
+            [datahike.api :as d]
             #?(:cljs [datahike.db :refer [TxReport]])
             [datahike.store :as ds]
             [datahike.writer :as writer]
@@ -179,10 +181,11 @@
 
    The client sends logical config (schema-flexibility, keep-history?, etc.)
    and the store-id. The server uses store-config-fn to determine the actual store backend."
-  [peer store-config-fn on-connect]
-  (fn [{:keys [config]}]
+  [peer store-config-fn on-connect operation allow-ref]
+  (fn [request]
     (go-try S
-            (let [store-id (-> config :store :id)  ;; Extract UUID from store config
+            (let [config (kabel-credentials/accept-config request operation allow-ref)
+                  store-id (-> config :store :id)  ;; Extract UUID from store config
                   _ (when-not (uuid? store-id)
                       (throw (ex-info "A browser database is identified by a UUID"
                                       {:type :datahike.kabel/invalid-store-id :store-id store-id})))
@@ -196,13 +199,19 @@
                            ;; Preserve logical config from client
                                  :schema-flexibility (or (:schema-flexibility config) :write)
                                  :keep-history? (get config :keep-history? false)}
-                  _ (<? S (w/create-database server-config))
+                  _ (try
+                      (<? S (w/create-database server-config))
+                      (catch #?(:clj Exception :cljs :default) e
+                        (throw (credentials/store-error server-config e))))
                   _ (log/trace "Database created" {:store-id store-id})
 
             ;; Connect and register for remote access. Asynchronously: this
             ;; handler runs inside a go block on some servers, and a blocking
             ;; connect there holds one of the dispatch pool's few threads.
-                  conn (<? S (d/connect server-config {:sync? false}))
+                  conn (try
+                         (<? S (d/connect server-config {:sync? false}))
+                         (catch #?(:clj Exception :cljs :default) e
+                           (throw (credentials/store-error server-config e))))
                   _ (log/trace "Connected" {:store-id store-id})
                   _ (when on-connect (on-connect conn))
 
@@ -241,10 +250,11 @@
 
    The client sends store-id. The server uses store-config-fn to determine
    which store to delete."
-  [_peer store-config-fn on-delete]  ;; peer looked up from store-registry
-  (fn [{:keys [config]}]
+  [store-config-fn on-delete operation allow-ref]
+  (fn [request]
     (go-try S
-            (let [store-id (-> config :store :id)  ;; Extract UUID from store config
+            (let [config (kabel-credentials/accept-config request operation allow-ref)
+                  store-id (-> config :store :id)  ;; Extract UUID from store config
                   _ (when-not (uuid? store-id)
                       (throw (ex-info "A browser database is identified by a UUID"
                                       {:type :datahike.kabel/invalid-store-id :store-id store-id})))
@@ -276,7 +286,10 @@
                   (log/trace "Connection released" {:store-id store-id})))
 
         ;; Delete database using server-side config
-              (<? S (w/delete-database server-config))
+              (try
+                (<? S (w/delete-database server-config))
+                (catch #?(:clj Exception :cljs :default) e
+                  (throw (credentials/store-error server-config e))))
               (log/info "Database deleted" {:store-id store-id})
 
               {:success true :store-id store-id}))))
@@ -326,14 +339,19 @@
          wrap            (or (:wrap-handler opts) identity)
          on-report       (:on-report opts)
          on-connect      (:on-connect opts)
-         on-delete       (:on-delete opts)]
+         on-delete       (:on-delete opts)
+         allow-ref       (:allow-store-secret-ref opts)]
      (log/trace "Registering global datahike.kabel handlers" {:peer-id (some-> @peer :id)})
      (remote/register! 'datahike.kabel/dispatch
                        (wrap #(dispatch-handler % on-report)))
      (remote/register! 'datahike.kabel/create-database
-                       (wrap (make-create-database-handler peer store-config-fn on-connect)))
+                       (wrap (make-create-database-handler peer store-config-fn on-connect nil nil)))
+     (remote/register! 'datahike.kabel/create-database-credentials
+                       (wrap (make-create-database-handler peer store-config-fn on-connect :create-database allow-ref)))
      (remote/register! 'datahike.kabel/delete-database
-                       (wrap (make-delete-database-handler peer store-config-fn on-delete)))
+                       (wrap (make-delete-database-handler store-config-fn on-delete nil nil)))
+     (remote/register! 'datahike.kabel/delete-database-credentials
+                       (wrap (make-delete-database-handler store-config-fn on-delete :delete-database allow-ref)))
      (log/info "Registered global datahike.kabel handlers" {:peer-id (some-> @peer :id)}))))
 
 ;; =============================================================================

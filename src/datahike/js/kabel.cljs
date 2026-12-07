@@ -9,6 +9,7 @@
             [datahike.kabel.connector]
             [datahike.kabel.writer]
             [kabel.auth.websocket :as auth]
+            [datahike.kabel.credentials :as credentials]
             [kabel.peer :as peer]
             [kabel.remote :as remote]
             [konserve-sync.core :as sync]
@@ -22,22 +23,13 @@
         ;; CLJS option names for callers that construct config-shaped objects.
         on-auth (or (:onAuth options) (:on-auth options))
         on-error (or (:onError options) (:on-error options))
-        auth-options (when token
-                       ;; A function, or a promise-returning function, is read
-                       ;; at every connection and for refreshes; see
-                       ;; kabel.auth.websocket/authenticate-middleware.
-                       {:authenticate {:token token
-                                       :on-auth on-auth
-                                       :on-error on-error}
-                        ;; Browser clients authenticate to the server. They do
-                        ;; not accept incoming transport connections themselves.
-                        :permissive true})]
-    (if auth-options
-      (comp remote/middleware
-            (sync/client-middleware)
-            (auth/auth-middleware auth-options))
-      (comp remote/middleware
-            (sync/client-middleware)))))
+        ;; Callable tokens are fetched on each connection and refresh.
+        authenticate (when token
+                       (credentials/client-middleware
+                        {:token token :on-auth on-auth :on-error on-error}))]
+    (comp remote/middleware
+          (sync/client-middleware)
+          (or authenticate identity))))
 
 (defn ^:export createKabelPeer
   "Create a Kabel client peer and start serving remote functions on it.

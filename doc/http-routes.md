@@ -819,3 +819,59 @@ atom, and bind it where the host connects. The server's `app` now takes
 Credit: the embedding mode, its documentation shape and the security
 checklist grew out of Alex Oloo's proposal in
 [#755](https://github.com/replikativ/datahike/pull/755).
+
+
+### Store credentials in create and delete requests
+
+Datahike wraps strings under known store credential keys. For new configs, use
+`(konserve.secret/secret value)` or `(konserve.secret/ref {:env "DB_PASSWORD"})`.
+The HTTP clients send credential-bearing `create-database`, `delete-database`,
+`connect` and `database-exists?` requests over HTTPS with an Authorization
+header. The requests use CBOR regardless of the peer's usual format. The client
+uses dedicated endpoints (`create-database-credentials`,
+`delete-database-credentials`, `connect-credentials`,
+`database-exists-credentials`) and disables redirects. A server that predates
+these endpoints rejects the request; a client that predates them sends
+credentials to the ordinary endpoints, which refuse them. The server must see
+an HTTPS Ring request and an authenticated principal. Development
+authentication does not qualify.
+
+The server keeps no store credentials between requests, beyond the configs of
+the connections it holds open, and never writes them to the catalog. Each request that needs a store's access carries it: a
+`:datahike-server` writer sends its credentials with every transaction, on
+`transact!-writer-credentials`, under the same transport rules.
+
+A lifecycle or writer request is refused with 403 when its store id is known
+(from the catalog or an open connection on any of its branches) with another
+backend, or when it names a different location (path, bucket, host). Backend
+defaults are filled in before comparing. A request naming only backend and id
+is refused when a location is known, unless an open connection will serve a
+connect or writer call. Such calls reuse an open connection to the same store
+id without opening the store again, whatever access they name. A location held
+only inside a credential (a JDBC URL, connection string or URI with userinfo)
+never reaches a reply or the catalog, so only an open connection can check it;
+a request may not leave such a location out while one is open, and a value an
+older release replaced with "REDACTED" counts as unknown.
+Catalog entries keep the store's identity and settings, such as a file store's
+`:path`, so the pg listener can reopen databases that need no
+credentials.
+
+Over Kabel, use `datahike.kabel.credentials/client-middleware` with the client's
+authentication options inside `kabel.remote/middleware`. The middleware encodes
+credentials on the selected WSS connection after Kabel confirms authentication.
+Dedicated RPC names keep the payload out of older lifecycle handlers. An
+embedded Kabel server that opens stores from the client's config can install
+`datahike.kabel.credentials/server-middleware` after authentication on a
+TLS-only listener. The standalone Kabel listener chooses each database's store
+itself, so it refuses store credentials and encryption settings from clients.
+
+The server refuses incoming credential refs by default. Supply
+`:allow-store-secret-ref` as a function of the requested config and the ref
+descriptor. Return an approved credential for the identified store and its
+destination, or return nil to deny it. Embedded Kabel handlers take the same
+option. A function-backed client ref stays in its originating process.
+
+Create replies and catalog entries carry the database's identity and creation
+settings, without access. After a restart, a client sends its credentials
+again on connect, or the deployment supplies store access through its own
+configuration (for the pg listener, `:database-overrides`).

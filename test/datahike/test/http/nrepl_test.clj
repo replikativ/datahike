@@ -26,7 +26,7 @@
         status (server-nrepl/status-atom)
         config {:nrepl {:port 0 :bind "127.0.0.1"}}
         resource (server-nrepl/start! config
-                                      {:nrepl (:nrepl config) :token "REDACTED"}
+                                      {:token "REDACTED"}
                                       connections status)]
     (try
       (is (= :tcp (:transport @status)))
