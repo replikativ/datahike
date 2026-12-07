@@ -5,7 +5,7 @@
                       [jsonista.core :as j]
                       [datahike.json :as json :refer [json-base-handlers]]])
             [datahike.datom :as dd]
-            [konserve.secret :as secret])
+            #?(:clj [konserve.secret :as secret]))
   #?(:clj
      (:import [clojure.lang IDeref]
               [datahike.datom Datom]

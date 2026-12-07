@@ -128,7 +128,7 @@
   (or (:sub principal) "unknown"))
 
 (defn- stored-config [config]
-  (pr-str (cond-> (store/config->stored config)
+  (pr-str (cond-> (dissoc (store/config->stored config) ::store-access-required?)
             (credentials/protected-config? config) (assoc ::store-access-required? true))))
 
 (defn register!

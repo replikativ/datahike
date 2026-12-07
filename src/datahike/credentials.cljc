@@ -46,7 +46,7 @@
                    (when-not (or (string? approved) (secret/credential? approved))
                      (throw (ex-info "This store credential reference is not allowed."
                                      {:type ::ref-refused})))
-                   (secret/secret (secret/reveal approved)))
+                   (if (string? approved) (secret/secret approved) approved))
                  x))
              store))))
 
@@ -56,7 +56,8 @@
    credential for an approved target and nil otherwise."
   [config connection allow-ref]
   (let [config (if (contains? config ::store)
-                 (let [store (secret-cbor/decode-request (::store config) connection)]
+                 (let [_ (require-secure! connection)
+                       store (secret-cbor/decode-request (::store config) connection)]
                    (when-not (= (:store config) (select-keys store [:id :backend]))
                      (throw (ex-info "Store identity differs from the authorized identity."
                                      {:type ::store-mismatch})))

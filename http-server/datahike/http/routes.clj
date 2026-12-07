@@ -80,6 +80,7 @@
   [x]
   (cond
     (secret/credential? x) (secret/redact x)
+    (instance? Datom x) (assoc x :v (redact (:v x)))
     (map? x) (into {} (map (fn [[k v]]
                              [(redact k) (if (or (secret-keys k)
                                                  (and (= :uri k) (secret/uri-userinfo? v)))
@@ -621,7 +622,7 @@
                   (cond (= f #'api/create-database)
                         (with-exclusive state
                           (fn []
-                            (let [incoming (request-config config request :create-database (first body))
+                            (let [incoming (request-config config request (::credential-operation request) (first body))
                                   requested (stores/assign (:create-database config) incoming)
                                   principal (:datahike/principal request)]
                               (try
@@ -640,7 +641,7 @@
                         (= f #'api/delete-database)
                         (with-exclusive state
                           (fn []
-                            (let [requested (request-config config request :delete-database (first body))
+                            (let [requested (request-config config request (::credential-operation request) (first body))
                                   cfg       (with-store-access state requested)
                                   id        (first (conn-id cfg))
                                   principal (:datahike/principal request)]
@@ -669,6 +670,13 @@
                         (let [cfg (with-store-access state (request-config config request nil (first body)))]
                           (try
                             (granted! config state (apply f cfg (rest body)))
+                            (catch Exception e
+                              (throw (credentials/store-error cfg e)))))
+
+                        (= f #'api/database-exists?)
+                        (let [cfg (with-store-access state (request-config config request nil (first body)))]
+                          (try
+                            (apply f cfg (rest body))
                             (catch Exception e
                               (throw (credentials/store-error cfg e)))))
 
@@ -893,6 +901,19 @@
             :operationId "transact"},
      :swagger {:tags ["Internal"]}}]])
 
+(defn- credential-lifecycle-routes [config state]
+  ;; Separate paths make older servers reject the request before decoding its
+  ;; contents. An old create handler can persist unknown fields on a config.
+  (mapv (fn [[op operation f]]
+          (let [handler (generic-handler config state op false f)]
+            [(str "/" (name operation) "-credentials")
+             {:post {:parameters {:body [:sequential :any]}
+                     :metric-op op
+                     :no-doc true
+                     :handler #(handler (assoc % ::credential-operation operation))}}]))
+        [[:create :create-database #'api/create-database]
+         [:delete :delete-database #'api/delete-database]]))
+
 ;; ---------------------------------------------------------------------------
 ;; The embeddable surface
 ;; ---------------------------------------------------------------------------
@@ -913,7 +934,8 @@
                                      :summary "Listen for committed changes."
                                      :handler (listen-handler config state)}}]]
                             (create-routes config state)
-                            (internal-writer-routes config state)))]
+                            (internal-writer-routes config state)
+                            (credential-lifecycle-routes config state)))]
     (ring/router (if-let [p (normalize-prefix prefix)] [p routes] routes)
                  (default-route-opts muuntaja-with-opts))))
 

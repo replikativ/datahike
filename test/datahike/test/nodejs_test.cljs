@@ -2,6 +2,9 @@
   (:require [cljs.test :refer [deftest is async testing] :as t]
             [cljs.reader]
             [datahike.api :as d]
+            [datahike.config :as config]
+            [konserve.secret :as secret]
+            [clojure.string :as str]
             [datahike.index.audit :as ia]
             [datahike.audit :as audit]
             [datahike.online-gc :as online-gc]
@@ -980,6 +983,16 @@
                (is false (str "xhost-fress-probe error: " (.-message e))))
              (finally
                (done))))))
+
+(deftest cljs-config-wraps-legacy-credentials
+  (let [value "node-fixture-credential"
+        cfg (config/load-config {:store {:backend :memory :id (random-uuid) :password value}})
+        uri (config/uri->config (str "datahike:pg://user:" value "@localhost/db"))]
+    (is (= value (secret/reveal (get-in cfg [:store :password]))))
+    (is (= value (secret/reveal (:password uri))))
+    (is (= "localhost" (:host uri)))
+    (is (secret/secret? (:uri uri)))
+    (is (not (str/includes? (pr-str [cfg uri]) value)))))
 
 (defn -main []
   ;; Most test namespaces use the Clojure API directly, so the npm wrapper's
