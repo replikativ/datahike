@@ -7,6 +7,8 @@
   (:require
    [datahike.api :as d]
    [datahike.connections :as connections]
+   [datahike.credentials :as credentials]
+   [datahike.http.stores :as stores]
    [datahike.http.system :as system]
    [datahike.pg.server :as pg]
    [datahike.store :as store]
@@ -36,8 +38,15 @@
 (defn- store-id [config]
   (some-> config :store store/store-identity str))
 
-(defn- effective-config [{:keys [database-overrides]} entry]
-  (let [base     (:config entry)
+(defn- effective-config [{:keys [database-overrides create-database]} entry]
+  (let [base (:config entry)
+        access-required? (::system/store-access-required? base)
+        base (cond-> (dissoc base ::system/store-access-required?)
+               (and (not access-required?)
+                    (= :file (get-in base [:store :backend]))
+                    (= :file (get-in create-database [:store :backend]))
+                    (nil? (get-in base [:store :path])))
+               (->> (stores/assign create-database)))
         override (or (get database-overrides (:name entry))
                      (get database-overrides (:store-id entry))
                      (when-let [name (:name entry)]
@@ -45,7 +54,8 @@
                      {})
         config   (deep-merge base override)
         unresolved (vec (redacted-paths config))]
-    (when (seq unresolved)
+    (when (or (seq unresolved)
+              (and access-required? (not (seq (:store override)))))
       (throw (ex-info
               (str "Database " (pr-str (:name entry))
                    " needs deployment-side secret overrides before pg-datahike can connect")
@@ -110,7 +120,7 @@
                          (validate-name! entry)
                          (if-let [existing (get @opened name)]
                            (:conn existing)
-                           (let [config (effective-config listener-config entry)
+                           (let [config (effective-config (assoc listener-config :create-database (:create-database config)) entry)
                                  conn   (connect! connections config)]
                              (try
                                (when-let [server @runtime]
@@ -144,7 +154,7 @@
                            ;; failed HTTP create/rollback; expose the degraded
                            ;; listener loudly and retry on the next server start.
                            (log/error :datahike/pg-catalog-add-failed
-                                      (ex-message e)
+                                      (ex-message (credentials/store-error (:config entry) e))
                                       {:event event
                                        :database (:name entry)
                                        :store-id (:store-id entry)

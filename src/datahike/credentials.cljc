@@ -14,8 +14,8 @@
 (defn protected-config? [config]
   (secret/contains-credential? (:store config)))
 
-(defn- require-secure! [{:keys [authenticated? encrypted?]}]
-  (when-not (and authenticated? encrypted?)
+(defn- require-secure! [{:keys [operation authenticated? encrypted?]}]
+  (when-not (and (#{:create-database :delete-database} operation) authenticated? encrypted?)
     (throw (ex-info "Store credentials require an authenticated, encrypted connection."
                     {:type ::transport-refused}))))
 
@@ -39,7 +39,10 @@
              (fn [x]
                (if (secret/ref? x)
                  (let [approved (when-let [descriptor (secret/descriptor x)]
-                                  (when allow-ref (allow-ref config descriptor)))]
+                                  (when allow-ref
+                                    (try
+                                      (allow-ref config descriptor)
+                                      (catch #?(:clj Exception :cljs :default) _ nil))))]
                    (when-not (or (string? approved) (secret/credential? approved))
                      (throw (ex-info "This store credential reference is not allowed."
                                      {:type ::ref-refused})))

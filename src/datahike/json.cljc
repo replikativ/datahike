@@ -15,6 +15,7 @@
      (:import [datahike.datom Datom]
               [datahike.impl.entity Entity]
               [com.fasterxml.jackson.core JsonGenerator]
+              [com.fasterxml.jackson.databind JsonSerializer]
               [com.fasterxml.jackson.databind.module SimpleModule]
               [datahike.db HistoricalDB AsOfDB SinceDB])))
 
@@ -94,7 +95,10 @@
   ^SimpleModule [handlers]
   (reduce (fn [^SimpleModule module ^Class c]
             (.addSerializer module c (jt/serializer "!list" jt/encode-collection)))
-          (jt/module {:handlers handlers})
+          (doto ^SimpleModule (jt/module {:handlers handlers})
+            (.addKeySerializer konserve.secret.Secret
+                               (proxy [JsonSerializer] []
+                                 (serialize [x _ _] (secret/refuse-serialization x)))))
           list-classes))
 
 (def mapper-opts

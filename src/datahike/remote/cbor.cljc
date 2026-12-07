@@ -204,7 +204,7 @@
      [reg]
      (-> reg
          elements/install-element-handlers
-      secret-cbor/install
+         secret-cbor/install
 
          (boring/register-tag 27 datahike.connector.Connection
                               (fn [c] [connection-name

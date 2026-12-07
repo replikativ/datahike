@@ -208,30 +208,30 @@
            temporal-index true}}]
   {:store (ks/wrap-credentials
            (merge {:backend backend}
-                 (case backend
-                   :memory {:id (or id
-                                    (when (or host path)
+                  (case backend
+                    :memory {:id (or id
+                                     (when (or host path)
+                                       #?(:clj (java.util.UUID/nameUUIDFromBytes
+                                                (.getBytes ^String (str (or host path)) "UTF-8"))
+                                          :cljs (uuid (str (or host path))))))}
+                    :pg {:username username
+                         :password password
+                         :path path
+                         :host host
+                         :port port
+                         :id (or id #?(:clj (java.util.UUID/randomUUID) :cljs (random-uuid)))}
+                    :level {:path path
+                            :id (or id
+                                    (when path
                                       #?(:clj (java.util.UUID/nameUUIDFromBytes
-                                               (.getBytes ^String (str (or host path)) "UTF-8"))
-                                         :cljs (uuid (str (or host path))))))}
-                   :pg {:username username
-                        :password password
-                        :path path
-                        :host host
-                        :port port
-                        :id (or id #?(:clj (java.util.UUID/randomUUID) :cljs (random-uuid)))}
-                   :level {:path path
+                                               (.getBytes ^String (str path) "UTF-8"))
+                                         :cljs (uuid path))))}
+                    :file {:path path
                            :id (or id
                                    (when path
                                      #?(:clj (java.util.UUID/nameUUIDFromBytes
                                               (.getBytes ^String (str path) "UTF-8"))
-                                        :cljs (uuid path))))}
-                   :file {:path path
-                          :id (or id
-                                  (when path
-                                    #?(:clj (java.util.UUID/nameUUIDFromBytes
-                                             (.getBytes ^String (str path) "UTF-8"))
-                                       :cljs (uuid path))))})))
+                                        :cljs (uuid path))))})))
    :index index
    :index-config (di/default-index-config index)
    :keep-history? temporal-index

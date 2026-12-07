@@ -1,12 +1,13 @@
 (ns datahike.http.system
   "The standalone server's durable catalog and permission database.
 
-   Catalog configs are deliberately redacted before storage: credentials stay
-   in deployment configuration, not in the database they protect."
+   Catalog configs use the same reduced representation as database records.
+   Access settings stay in the process or deployment configuration."
   (:require
    [clojure.string :as str]
    [clojure.edn :as edn]
    [datahike.api :as d]
+   [datahike.credentials :as credentials]
    [datahike.http.routes :as routes]
    [datahike.store :as store]
    [eacl.datahike.schema :as eschema]))
@@ -127,15 +128,14 @@
   (or (:sub principal) "unknown"))
 
 (defn- stored-config [config]
-  (-> config
-      (dissoc :remote-peer :writer)
-      routes/redact
-      pr-str))
+  (pr-str (cond-> (store/config->stored config)
+            (credentials/protected-config? config) (assoc ::store-access-required? true))))
 
 (defn register!
   "Upsert an active catalog entry after a database was created successfully."
   [conn listeners config principal]
-  (let [id (or (store-id config)
+  (let [config (credentials/wrap-config config)
+        id (or (store-id config)
                (throw (ex-info "A cataloged database needs a stable store id"
                                {:type :datahike.http/missing-database-id})))
         lookup [:datahike.system.database/id id]

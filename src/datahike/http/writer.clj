@@ -4,6 +4,7 @@
             [datahike.connections :refer [invalidate-store-connections!]]
             [datahike.http.client :refer [request-cbor] :as client]
             [datahike.connector :as connector]
+            [datahike.credentials :as credentials]
             [datahike.store :as ds]
             [datahike.tools :as dt :refer [throwable-promise]]
             [replikativ.logging :as log]
@@ -39,7 +40,8 @@
                 (request-cbor :post
                               (str op "-writer")
                               remote-peer
-                              (vec (concat [(dissoc config :writer)] args)))
+                              (vec (concat [(cond-> (dissoc config :writer)
+                                              (credentials/protected-config? config) ds/config->stored)] args)))
                 ;; Throwable: an Error on this thread must still deliver, or
                 ;; the caller waits on the promise forever.
                 (catch Throwable e
@@ -59,13 +61,13 @@
         {:keys [writer] :as config} (first args)]
     ;; redirect call to remote-peer as writer config
     (deliver p (try (->
-                     (request-cbor :post
-                                   "create-database-writer"
-                                   writer
-                                   (vec (concat [(-> config
-                                                     (assoc :remote-peer (dissoc writer :token :headers-fn))
-                                                     (dissoc :writer))]
-                                                (rest args))))
+                     (client/request-lifecycle :create-database
+                                               "create-database-writer"
+                                               writer
+                                               (vec (concat [(-> config
+                                                                 (assoc :remote-peer (dissoc writer :token :headers-fn))
+                                                                 (dissoc :writer))]
+                                                            (rest args))))
                      (dissoc :remote-peer))
                     (catch Exception e
                       e)))
@@ -77,13 +79,13 @@
         {:keys [writer] :as config} (first args)]
     ;; redirect call to remote-peer as writer config
     (let [result (try
-                   (-> (request-cbor :post
-                                     "delete-database-writer"
-                                     writer
-                                     (vec (concat [(-> config
-                                                       (assoc :remote-peer (dissoc writer :token :headers-fn))
-                                                       (dissoc :writer))]
-                                                  (rest args))))
+                   (-> (client/request-lifecycle :delete-database
+                                                 "delete-database-writer"
+                                                 writer
+                                                 (vec (concat [(-> config
+                                                                   (assoc :remote-peer (dissoc writer :token :headers-fn))
+                                                                   (dissoc :writer))]
+                                                              (rest args))))
                        (dissoc :remote-peer))
                    (catch Exception e
                      e))]

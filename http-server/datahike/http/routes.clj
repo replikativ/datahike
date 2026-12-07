@@ -27,7 +27,11 @@
    [datahike.connections :refer [*connections*]]
    [datahike.connector :as connector]
    [datahike.db.utils :as dbu]
-   [datahike.store]
+   [datahike.store :as store]
+   [datahike.credentials :as credentials]
+   [konserve.secret :as secret]
+   [konserve.protocols :as kp]
+   [clojure.walk :as walk]
    [reitit.core :as reitit]
    [datahike.api.specification :refer [api-specification ->url]]
    [datahike.api.types :as types]
@@ -41,7 +45,6 @@
    [datahike.kabel.handlers :as kabel-handlers]
    [datahike.kabel.tx-broadcast :as tx-broadcast]
    [datahike.api :refer :all :as api]
-   [datahike.writing]
    [datahike.writer]
    [reitit.ring :as ring]
    [reitit.coercion.malli]
@@ -68,16 +71,22 @@
 
 (def ^:private secret-keys
   "Config keys whose values must never leave the server in an error body."
-  #{:token :secret :access-key :secret-key :password
-    :account-key :api-key :client-secret :connection-string
-    :credential :credentials :private-key :sas-token})
+  (into kp/credential-keys
+        #{:account-key :client-secret :connection-string :credential :sas-token
+          :keystore-password :key-password :truststore-password}))
 
 (defn redact
   "`x` with secret-valued keys blanked, at any depth."
   [x]
-  (cond (map? x)  (into {} (map (fn [[k v]] [k (if (secret-keys k) "REDACTED" (redact v))])) x)
-        (coll? x) (into (empty x) (map redact) x)
-        :else     x))
+  (cond
+    (secret/credential? x) (secret/redact x)
+    (map? x) (into {} (map (fn [[k v]]
+                             [(redact k) (if (or (secret-keys k)
+                                                 (and (= :uri k) (secret/uri-userinfo? v)))
+                                           "REDACTED"
+                                           (redact v))])) x)
+    (coll? x) (walk/walk redact identity x)
+    :else x))
 
 (defn error-response
   "The 500 body the clients decode into a throwable: message plus ex-data,
@@ -99,7 +108,8 @@
 
 (defn- throwable-response [e]
   (case (:type (ex-data e))
-    :datahike.http/store-refused (store-refused e)
+    (:datahike.http/store-refused ::credentials/ref-refused ::credentials/transport-refused
+                                  ::credentials/store-mismatch) (store-refused e)
     :datahike/query-timeout (query-timeout-response e)
     (error-response e)))
 
@@ -330,7 +340,23 @@
    :connections connections
    :subscribers (atom {})
    :heads (atom {})
+   :store-access (atom {})
    :listener-keys (atom {})})
+
+(defn- with-store-access
+  "Reuse the credentials supplied when this process created the database."
+  [{:keys [store-access]} config]
+  (let [store-config (get @store-access (first (conn-id config)))]
+    (if (and store-config (= (:backend store-config) (get-in config [:store :backend])))
+      (assoc config :store store-config)
+      config)))
+
+(defn- request-config [server request operation config]
+  (credentials/accept-config (dissoc config :remote-peer :writer)
+                             {:operation operation
+                              :encrypted? (= :https (:scheme request))
+                              :authenticated? (::authenticated? request)}
+                             (:allow-store-secret-ref server)))
 
 (defn- with-connection
   "Run `f` with a connection to `cfg`'s database, pinned for the duration.
@@ -344,7 +370,8 @@
    shutdown, a delete drops it. The call holds the read side of the lock, so
    a delete (`with-exclusive`) waits for it."
   [cfg {:keys [leases ^ReentrantReadWriteLock lock] :as state} config f]
-  (let [id (conn-id cfg)]
+  (let [cfg (with-store-access state (credentials/wrap-config cfg))
+        id (conn-id cfg)]
     (.lock (.readLock lock))
     (try
       (locking leases
@@ -354,6 +381,8 @@
       (let [conn (register-report-listener! config state (api/connect cfg))]
         (try (f conn)
              (finally (api/release conn))))
+      (catch Exception e
+        (throw (credentials/store-error cfg e)))
       (finally (.unlock (.readLock lock))))))
 
 (defn- with-exclusive
@@ -398,7 +427,9 @@
                         (:connections state)
                         handler-or-connections)]
     (when state
-      (detach-report-listeners! state (constantly true)))
+      (detach-report-listeners! state (constantly true))
+      (when-let [store-access (:store-access state)]
+        (reset! store-access {})))
     (binding [*connections* connections]
       (doseq [[_ {:keys [conn]}] @connections]
         (when conn
@@ -581,54 +612,65 @@
              :keys [headers params]
              method :request-method} request]
         (log/trace :datahike/http-handler-request {:handler f :op op})
-        (or (authorize config request op body)
-            ;; The server IS the writer: a config's :writer names a client's
-            ;; way to reach one (possibly this very server, which would loop
-            ;; back over HTTP into a lock this route holds), never the
-            ;; server's own. :remote-peer likewise.
-            (let [local    (fn [cfg] (dissoc cfg :remote-peer :writer))
-                  ret-body
+        (or (authorize config request op
+                       (if (and (#{:create :delete} op) (map? (first body)))
+                         (cons (-> (first body) (dissoc ::credentials/store) credentials/wrap-config)
+                               (rest body))
+                         body))
+            (let [ret-body
                   (cond (= f #'api/create-database)
                         (with-exclusive state
                           (fn []
-                            ;; Remove remote-peer while this server creates the
-                            ;; physical store, then restore it in the response.
-                            (let [requested (stores/assign (:create-database config) (local (first body)))
+                            (let [incoming (request-config config request :create-database (first body))
+                                  requested (stores/assign (:create-database config) incoming)
                                   principal (:datahike/principal request)]
-                              (when-let [prepare! (:datahike.http.system/prepare-register! config)]
-                                (prepare! requested principal))
-                              (let [created (apply f requested (rest body))]
-                                (when-let [register! (:datahike.http.system/register! config)]
-                                  (register! created principal))
-                                (assoc created :remote-peer (:remote-peer (first body)))))))
+                              (try
+                                (when-let [prepare! (:datahike.http.system/prepare-register! config)]
+                                  (prepare! requested principal))
+                                (let [created (apply f requested (rest body))
+                                      protected? (credentials/protected-config? created)]
+                                  (when protected?
+                                    (swap! (:store-access state) assoc (first (conn-id created)) (:store created)))
+                                  (when-let [register! (:datahike.http.system/register! config)]
+                                    (register! created principal))
+                                  (if protected? (store/config->stored created) created))
+                                (catch Exception e
+                                  (throw (credentials/store-error requested e)))))))
 
                         (= f #'api/delete-database)
                         (with-exclusive state
                           (fn []
-                            (let [id           (conn-id (first body))
-                                  local-config (local (first body))
-                                  principal    (:datahike/principal request)]
-                              (when-let [prepare! (:datahike.http.system/prepare-delete! config)]
-                                (prepare! local-config principal))
-                              (let [result
-                                    (try
-                                      (apply f local-config (rest body))
-                                      (catch Throwable e
-                                        (when-let [cancel! (:datahike.http.system/cancel-delete! config)]
-                                          (try
-                                            (cancel! local-config principal)
-                                            (catch Throwable cleanup-error
-                                              (log/error :datahike/catalog-delete-rollback-failed
-                                                         (ex-message cleanup-error)
-                                                         {:error-class (.getName (class cleanup-error))}))))
-                                        (throw e)))]
-                                (when-let [deleted! (:datahike.http.system/delete! config)]
-                                  (deleted! local-config principal))
-                                (forget-database! config state (first id))
-                                result))))
+                            (let [requested (request-config config request :delete-database (first body))
+                                  cfg       (with-store-access state requested)
+                                  id        (first (conn-id cfg))
+                                  principal (:datahike/principal request)]
+                              (try
+                                (when-let [prepare! (:datahike.http.system/prepare-delete! config)]
+                                  (prepare! cfg principal))
+                                (let [result (try
+                                               (apply f cfg (rest body))
+                                               (catch Throwable e
+                                                 (when-let [cancel! (:datahike.http.system/cancel-delete! config)]
+                                                   (try
+                                                     (cancel! cfg principal)
+                                                     (catch Throwable cleanup-error
+                                                       (log/error :datahike/catalog-delete-rollback-failed
+                                                                  {:error-class (.getName (class cleanup-error))}))))
+                                                 (throw e)))]
+                                  (swap! (:store-access state) dissoc id)
+                                  (when-let [deleted! (:datahike.http.system/delete! config)]
+                                    (deleted! cfg principal))
+                                  (forget-database! config state id)
+                                  result)
+                                (catch Exception e
+                                  (throw (credentials/store-error cfg e)))))))
 
                         (= f #'api/connect)
-                        (granted! config state (apply f (cons (local (first body)) (rest body))))
+                        (let [cfg (with-store-access state (request-config config request nil (first body)))]
+                          (try
+                            (granted! config state (apply f cfg (rest body)))
+                            (catch Exception e
+                              (throw (credentials/store-error cfg e)))))
 
                         ;; One caller releases one lease of its own.
                         ;; `release-all?` would close a connection the host
@@ -823,24 +865,7 @@
             :metric-op   :delete
             :summary     "Internal endpoint. DO NOT USE!"
             :no-doc      true
-            :handler     (fn [{{:keys [body]} :parameters :as request}]
-                           ;; Deletion is process-wide by nature: it releases
-                           ;; and invalidates every connection to the store,
-                           ;; the host's included. A host sharing the atom
-                           ;; must treat it as such.
-                           (let [cfg (dissoc (first body) :remote-peer :writer)]
-                             (or (authorize config request :delete (cons cfg (rest body)))
-                                 (try
-                                   (with-exclusive state
-                                     (fn []
-                                       (try
-                                         (api/release (api/connect cfg) true)
-                                         (catch Exception _))
-                                       (let [result (async/<!! (apply datahike.writing/delete-database cfg (rest body)))]
-                                         (forget-database! config state (first (conn-id cfg)))
-                                         {:status 200 :body result})))
-                                   (catch Exception e
-                                     (error-response e))))))
+            :handler     (generic-handler config state :delete false #'api/delete-database)
             :operationId "delete-database"},
      :swagger {:tags ["Internal"]}}]
    ["/create-database-writer"
@@ -848,16 +873,7 @@
             :metric-op   :create
             :summary     "Internal endpoint. DO NOT USE!"
             :no-doc      true
-            :handler     (fn [{{:keys [body]} :parameters :as request}]
-                           (let [cfg (dissoc (first body) :remote-peer :writer)]
-                             (or (authorize config request :create (cons cfg (rest body)))
-                                 (try
-                                   {:status 200
-                                    :body   (async/<!! (apply datahike.writing/create-database
-                                                              (stores/assign (:create-database config) cfg)
-                                                              (rest body)))}
-                                   (catch Exception e
-                                     (throwable-response e))))))
+            :handler     (generic-handler config state :create false #'api/create-database)
             :operationId "create-database"},
      :swagger {:tags ["Internal"]}}]
    ["/transact!-writer"
@@ -866,7 +882,7 @@
             :summary     "Internal endpoint. DO NOT USE!"
             :no-doc      true
             :handler     (fn [{{:keys [body]} :parameters :as request}]
-                           (let [cfg (dissoc (first body) :remote-peer :writer)]
+                           (let [cfg (request-config config request nil (first body))]
                              (or (authorize config request :transact (cons cfg (rest body)))
                                  (try
                                    {:status 200
@@ -969,7 +985,13 @@
                         {:status 401 :body "Not authorized"})
 
                     :else
-                    (ring-handler (assoc (buffered) :datahike/principal principal)))))]
+                    (ring-handler (assoc (buffered)
+                                         :datahike/principal principal
+                                         ::authenticated? (boolean
+                                                           (and principal
+                                                                (not (:dev-mode config))
+                                                                (or (not= :upstream (:auth config))
+                                                                    (:datahike/principal request)))))))))]
           (when started
             (metrics/http-request! metric-op (:status response) started))
           response)))))
