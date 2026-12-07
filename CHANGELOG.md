@@ -20,8 +20,22 @@ When something is added, it's typically marked *Experimental*. When the API cont
   what they hold until garbage collection removes them, and replicas and
   tiered caches copy them as they are, so rotate any
   credentials that were passed inline in a store config. Database values sent
-  over Kabel (transaction reports) still carry the sending process's config.
+  over Kabel are cleaned the same way since [#1270].
   (0.8, [#1268])
+
+- **Kabel no longer sends the sender's store access details in database
+  values** — a database value or transaction report encoded for Kabel carried
+  the sending process's full config, so a server broadcasting transactions to
+  its clients, browsers included, sent them its own store config (paths,
+  credentials) and writer settings (tokens). The server's reply to a Kabel
+  create-database request also returned its store config. Both now carry the
+  same reduced config as a stored record. Peers look their store up by `[:config :store :id]`, which is
+  kept, and synced connection heads already take the client's own config.
+  Branch heads written before [#1268] still hold the old config and are synced
+  as they are until the branch commits again. Creating a database over Kabel
+  still sends the client's store config to the server, on purpose. Rotate
+  credentials and writer tokens that a server's config held inline.
+  (0.8, [#1270])
 
 - The relational query engine terminates on finite left-recursive reachability
   queries, including cyclic graphs and rules with required inputs. Positive
@@ -1547,6 +1561,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 - generalize interface to indices
 - integration factui/reactive?
 
+[#1270]: https://github.com/replikativ/datahike/pull/1270
 [#1268]: https://github.com/replikativ/datahike/pull/1268
 [#1237]: https://github.com/replikativ/datahike/pull/1237
 [#1095]: https://github.com/replikativ/datahike/issues/1095
