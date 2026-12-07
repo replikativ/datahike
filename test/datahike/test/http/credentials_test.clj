@@ -86,6 +86,20 @@
           (d/release conn))
         (finally (d/delete-database raw))))))
 
+(deftest caller-access-restores-only-access
+  (let [id (random-uuid)
+        reply {:store {:backend :file :id id :path "/server/assigned"
+                       :config {:encoding {:encryptor {:type :aes}}}}}
+        caller {:store {:backend :file :id id :path "/client/chosen" :password password
+                        :config {:encoding {:encryptor {:type :aes :key password}}}}}
+        restored (credentials/with-access reply caller)]
+    (is (= "/server/assigned" (get-in restored [:store :path])))
+    (is (= password (secret/reveal (get-in restored [:store :password]))))
+    (is (= password (secret/reveal (get-in restored [:store :config :encoding :encryptor :key]))))
+    (is (= :aes (get-in restored [:store :config :encoding :encryptor :type])))
+    (testing "a caller without credentials changes nothing"
+      (is (= reply (credentials/with-access reply (update caller :store dissoc :password :config)))))))
+
 (deftest approved-transport-ref-stays-deferred
   (let [calls (atom 0)
         channel {:operation :create-database :encrypted? true :authenticated? true}
@@ -167,33 +181,52 @@
             (is (not (d/database-exists? db-config)))))
         (testing "the writer uses the lifecycle transport and the server keeps credentials in process"
           (let [created @(writer/create-database (assoc db-config :writer peer))
-                conn (client/connect (assoc created :remote-peer peer))
-                catalog (d/connect system-config)]
-            (try
-              (is (= id (first (:store-id conn))))
-              (is (client/database-exists? (assoc created :remote-peer peer)))
-              (is (not (contains-password? created)))
-              (testing "the caller keeps its own access"
-                (is (= password (secret/reveal (get-in created [:store :password])))))
-              (testing "the catalog keeps identity and settings such as the path, never access"
-                (let [entry (some #(when (= (str id) (:store-id %)) %) (system/entries catalog))
-                      stored (get-in entry [:config :store])]
-                  (is (= (select-keys (:store db-config) [:backend :id :path])
-                         (select-keys stored [:backend :id :path])))
-                  (is (not (contains? stored :password)))
-                  (is (nil? (get-in stored [:config :encoding :encryptor :key])))
-                  (is (not (contains-password? entry)))))
-              (let [duplicate (error-of #(client/create-database (assoc db-config :remote-peer peer)))]
-                (is (some? duplicate))
-                (is (not (contains-password? duplicate))))
-              (finally
-                (client/release conn)
-                (d/release catalog))))
+                cfg (assoc db-config :remote-peer peer)
+                other-path (str dir "/other")]
+            (testing "another caller's access serves only its own request"
+              (testing "a wrong key fails and leaves the kept access in place"
+                (is (some? (error-of #(client/connect (assoc-in cfg [:store :config :encoding :encryptor :key]
+                                                                "another-key-of-same-size-000")))))
+                (let [conn (client/connect (update cfg :store dissoc :password :config))]
+                  (is (= id (first (:store-id conn))))
+                  (client/release conn)))
+              (testing "the same store id at another destination is refused"
+                (doseq [f [#(client/connect (assoc-in cfg [:store :path] other-path))
+                           #(client/database-exists? (assoc-in cfg [:store :path] other-path))
+                           #(client/delete-database (assoc-in cfg [:store :path] other-path))]]
+                  (is (= :datahike.http/store-mismatch (:type (ex-data (error-of f))))))
+                (is (not (fs/exists? other-path)))
+                (is (d/database-exists? db-config))))
+            (let [conn (client/connect (assoc created :remote-peer peer))
+                  catalog (d/connect system-config)]
+              (try
+                (is (= id (first (:store-id conn))))
+                (is (client/database-exists? (assoc created :remote-peer peer)))
+                (is (not (contains-password? created)))
+                (testing "the caller keeps its own access"
+                  (is (= password (secret/reveal (get-in created [:store :password])))))
+                (testing "the catalog keeps identity and settings such as the path, never access"
+                  (let [entry (some #(when (= (str id) (:store-id %)) %) (system/entries catalog))
+                        stored (get-in entry [:config :store])]
+                    (is (= (select-keys (:store db-config) [:backend :id :path])
+                           (select-keys stored [:backend :id :path])))
+                    (is (not (contains? stored :password)))
+                    (is (nil? (get-in stored [:config :encoding :encryptor :key])))
+                    (is (not (contains-password? entry)))))
+                (let [duplicate (error-of #(client/create-database (assoc db-config :remote-peer peer)))]
+                  (is (some? duplicate))
+                  (is (not (contains-password? duplicate))))
+                (finally
+                  (client/release conn)
+                  (d/release catalog)))))
           (testing "after a restart, a client that sends its credentials reopens the database"
             (server/stop-server @app)
             (reset! app (start!))
             (let [peer (peer-of @app)
                   cfg (assoc db-config :remote-peer peer)]
+              (testing "an existence check with credentials keeps no access"
+                (is (client/database-exists? cfg))
+                (is (some? (error-of #(client/connect (update cfg :store dissoc :password :config))))))
               (testing "without its credentials, the encrypted store stays closed"
                 (is (some? (error-of #(client/connect (update cfg :store dissoc :password :config))))))
               (let [conn (client/connect cfg)]
@@ -323,14 +356,27 @@
   (testing "the pg listener's users keep their names, not their passwords"
     (let [redacted (routes/redact {:pg-listener {:users {"app" "pg-fixture-password"}}})]
       (is (= {"app" "REDACTED"} (get-in redacted [:pg-listener :users])))))
+  (testing "deployment overrides keep neither a raw encryption key nor an Azure secret"
+    (let [redacted (routes/redact {:databases [{:store {:backend :file :path "/data/a"
+                                                        :client-secret "azure-fixture-secret"
+                                                        :config {:encoding {:encryptor {:type :aes-gcm
+                                                                                        :key "fixture-raw-aes-key"}}}}}]
+                                   :kabel {:tls {:key-password "tls-fixture-password"}}})
+          text (pr-str redacted)]
+      (is (= "/data/a" (get-in redacted [:databases 0 :store :path])))
+      (is (= :aes-gcm (get-in redacted [:databases 0 :store :config :encoding :encryptor :type])))
+      (doseq [s ["fixture-raw-aes-key" "azure-fixture-secret" "tls-fixture-password"]]
+        (is (not (str/includes? text s))))))
   (testing "a mixed-peer error carries neither tokens nor credentials"
     (let [e (error-of #(client/get-remote
                         [{:store {:backend :memory :id (random-uuid) :password password}
-                          :remote-peer {:backend :datahike-server :url "https://a.invalid" :token "token-a"}}
+                          :remote-peer {:backend :datahike-server :url "https://user:url-secret@a.invalid" :token "token-a"}}
                          (reify datahike.remote/PRemotePeer
                            (-remote-peer [_] {:backend :datahike-server :url "https://b.invalid" :token "token-b"}))]))
           text (pr-str (ex-data e))]
       (is (some? e))
       (is (not (str/includes? text "token-a")))
       (is (not (str/includes? text "token-b")))
+      (is (not (str/includes? text "url-secret")))
+      (is (contains? (:remotes (ex-data e)) {:backend :datahike-server :url "https://a.invalid"}))
       (is (not (contains-password? (ex-data e)))))))

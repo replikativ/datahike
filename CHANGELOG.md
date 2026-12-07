@@ -7,18 +7,24 @@ When something is added, it's typically marked *Experimental*. When the API cont
 ## 0.8
 
 - **Store credentials redact in connection configs** — Datahike wraps inline
-  credentials, refuses literal secrets in data codecs, and accepts them only in
-  create and delete requests over authenticated HTTPS or WSS, and in connect
-  requests over authenticated HTTPS. These
-  use dedicated `-credentials` endpoints and Kabel RPC names: a server that
-  predates them rejects such a request, and a client that predates them sends
-  credentials on the old endpoints, which a new server refuses. The server
-  keeps received credentials in memory only, so after a restart a client sends
-  them again on connect. Catalog entries keep the store's identity and
-  settings, such as a file store's path, without credentials. References a
-  request names are resolved only through the server's
-  `:allow-store-secret-ref`. The standalone Kabel server refuses client store
-  credentials and encryption settings, since it chooses the store itself.
+  credentials (konserve's credential keys), refuses literal secrets in data
+  codecs, and accepts them only in `create-database` and `delete-database`
+  requests over authenticated HTTPS or WSS, and in `connect` and
+  `database-exists?` requests over authenticated HTTPS. These use dedicated
+  `-credentials` endpoints and Kabel RPC names: a server that predates them
+  rejects such a request, and a client that predates them sends credentials
+  on the old endpoints, which a new server refuses. Over Kabel, only an
+  embedded server that opens stores from client configs accepts them; the
+  standalone Kabel server chooses the store itself and refuses client store
+  credentials and encryption settings. The HTTP server keeps credentials in
+  memory only, for a store id at the destination its catalog or an earlier
+  request already knows; a request naming that id at another destination is
+  refused, and access is kept only from a connect that opened the store.
+  After a restart a client sends its credentials again on connect. Catalog
+  entries keep the store's identity and settings, such as a file store's
+  path, without credentials; the pg listener reopens such entries, but a
+  credentialed one still needs a deployment override. References a request
+  names are resolved only through the server's `:allow-store-secret-ref`.
   Backends that have not adopted `konserve.secret` still receive plain
   strings, and their own error messages can still contain them.
   (0.8.NNNN, [#1272])

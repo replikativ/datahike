@@ -1,5 +1,6 @@
 (ns datahike.test.http.pg-test
   (:require
+   [clojure.string :as str]
    [clojure.test :refer [deftest is testing]]
    [datahike.api :as d]
    [datahike.connections :as connections]
@@ -108,7 +109,25 @@
                  registry)]
             (is (= "deployment-secret" (get-in @connected [:store :password])))
             (listener/stop! runtime)
-            (is (= 1 @released)))))
+            (is (= 1 @released))))
+        (testing "a store that fails to open at startup does not expose the override"
+          (with-redefs [d/connect (fn [config]
+                                    (throw (ex-info (str "cannot open with " (get-in config [:store :password]))
+                                                    {:config config})))
+                        pg/start-server (fn [initial _] {:registry-atom (atom initial)})
+                        pg/stop-server (constantly nil)]
+            (let [e (try
+                      (listener/start!
+                       (assoc system-config
+                              :pg-listener
+                              {:port 0
+                               :database-overrides
+                               {"accounts" {:store {:password "deployment-secret"}}}})
+                       registry)
+                      nil
+                      (catch Throwable e e))]
+              (is (some? e))
+              (is (not (str/includes? (pr-str [(ex-message e) (ex-data e)]) "deployment-secret")))))))
       (finally
         (system/close! system-config)))))
 

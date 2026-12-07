@@ -192,7 +192,14 @@
                        nil))]
       (try
         (doseq [entry (active-entries config)]
-          (add! entry))
+          (try
+            (add! entry)
+            (catch Throwable e
+              ;; The listener's own refusal names paths, never values; an
+              ;; error from opening the store may hold what a backend saw.
+              (throw (if (= :datahike.http/unresolved-database-secrets (:type (ex-data e)))
+                       e
+                       (credentials/store-error (sanitizing-config entry) e))))))
         (let [registry (into {} (map (fn [[name {:keys [conn]}]] [name conn]) @opened))
               options  (dissoc listener-config :database-overrides :enabled?)
               server   (pg/start-server registry options)

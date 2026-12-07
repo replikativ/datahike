@@ -58,13 +58,14 @@
 (defn- with-caller-access
   "The server replies without the store's access details. The caller holds them,
    and the public create API connects with the result to apply `:initial-tx`, so
-   restore the caller's own store config when the reply names the same store.
-   As before, the result carries no writer."
+   put the caller's own access back when the reply names the same store. Only
+   the access: the reply's identity and settings, such as a path the server
+   assigned, stay. As before, the result carries no writer."
   [config result]
   (if (and (map? result)
            (map? (:store result))
            (= (ds/store-identity (:store result)) (ds/store-identity (:store config))))
-    (assoc result :store (:store (credentials/wrap-config config)))
+    (credentials/with-access result config)
     result))
 
 (defmethod create-database :datahike-server

@@ -396,7 +396,11 @@
                  (doto (async/promise-chan)
                    (async/put! e)))))))
 
-(declare without-credentials)
+(defn- peer-name
+  "A peer as an error may name it: its backend and URL, without userinfo."
+  [peer]
+  (cond-> (select-keys peer [:backend :url])
+    (string? (:url peer)) (update :url str/replace #"^([A-Za-z][A-Za-z0-9+.-]*://)[^/?#]*@" "$1")))
 
 (defn get-remote [args]
   (let [remotes (remove nil?
@@ -413,11 +417,10 @@
         ;; count as two peers. It adds headers; it does not name a peer.
         peers   (set (map #(dissoc % :headers-fn) remotes))]
     (if (> (count peers) 1)
-      ;; The error names the peers by their URLs and the arguments as they
-      ;; would be sent: no tokens, and credentials wrapped.
+      ;; The error names the peers by backend and URL only: no tokens, no
+      ;; URL userinfo, and none of the arguments, which can hold credentials.
       (throw (ex-info "Arguments refer to more than one remote-peer."
-                      {:remotes (set (map #(dissoc % :token) peers))
-                       :args (without-credentials (vec args))}))
+                      {:remotes (set (map peer-name peers))}))
       (first remotes))))
 
 (defn- without-credentials

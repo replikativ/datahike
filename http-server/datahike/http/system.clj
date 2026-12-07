@@ -17,6 +17,7 @@
 (def prepare-delete-key ::prepare-delete!)
 (def delete-key ::delete!)
 (def cancel-delete-key ::cancel-delete!)
+(def stored-store-key ::stored-store)
 (def conn-key ::conn)
 (def listeners-key ::listeners)
 
@@ -230,6 +231,14 @@
     (edn/read-string value)
     (catch Exception _ nil)))
 
+(defn stored-store
+  "The store config, without access, that the active catalog entry for
+   `store-id` keeps; nil if there is none."
+  [conn store-id]
+  (let [entry (d/entity @conn [:datahike.system.database/id (str store-id)])]
+    (when (= :active (:datahike.system.database/state entry))
+      (:store (parse-stored-config (:datahike.system.database/config entry))))))
+
 (defn- entry-ref [{:keys [e store-id name state]}]
   {:e e :store-id store-id :name name :state state})
 
@@ -336,7 +345,8 @@
                  register-key (partial register! conn listeners)
                  prepare-delete-key (partial prepare-delete! conn listeners)
                  delete-key (partial mark-deleted! conn listeners)
-                 cancel-delete-key (partial cancel-delete! conn listeners))))
+                 cancel-delete-key (partial cancel-delete! conn listeners)
+                 stored-store-key (partial stored-store conn))))
     config))
 
 (defn close! [config]

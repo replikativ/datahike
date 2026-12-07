@@ -21,17 +21,10 @@
    not hold, for example after a restart."
   #{:create-database :delete-database :connect-database})
 
-(def secret-keys
-  "Store config keys whose values are secret: konserve's credential keys plus
-   keys of backends konserve does not know, such as Azure's. Diagnostics redact
-   them and `without-access` removes them."
-  (into kp/credential-keys
-        #{:account-key :client-secret :connection-string :credential :sas-token
-          :keystore-password :key-password :truststore-password}))
-
 (defn without-access
   "`config` with its store access removed at any depth: konserve's credential
-   keys, the encryption key, and any other wrapped credential. Identity and
+   keys (the one list of store credential keys), the encryption key, and any
+   other wrapped credential. Identity and
    settings, such as `:id`, `:backend`, `:path` and the compressor, stay, so a
    catalog entry or reply still names where the database lives."
   [config]
@@ -41,9 +34,31 @@
                      (walk/postwalk
                       (fn [x]
                         (if (map? x)
-                          (into {} (remove (fn [[k v]] (or (secret-keys k) (secret/credential? v)))) x)
+                          (into {} (remove (fn [[_ v]] (secret/credential? v))) x)
                           x))
                       (kp/strip-credentials (ks/wrap-credentials store)))))))
+
+(defn- access-only
+  "The access part of a wrapped store config: the paths to its credentials."
+  [store]
+  (reduce-kv (fn [m k v]
+               (cond
+                 (secret/credential? v) (assoc m k v)
+                 (map? v) (let [sub (access-only v)] (cond-> m (seq sub) (assoc k sub)))
+                 :else m))
+             {} store))
+
+(defn- deep-merge [a b]
+  (merge-with (fn [x y] (if (and (map? x) (map? y)) (deep-merge x y) y)) a b))
+
+(defn with-access
+  "`config` with the access in `access-config`'s store put back into its own
+   store, and nothing else of that store: identity and settings stay as
+   `config` has them."
+  [config access-config]
+  (let [access (access-only (:store (wrap-config access-config)))]
+    (cond-> config
+      (and (map? (:store config)) (seq access)) (update :store deep-merge access))))
 
 (defn- require-secure! [{:keys [operation authenticated? encrypted?]}]
   (when-not (and (lifecycle-operations operation) authenticated? encrypted?)

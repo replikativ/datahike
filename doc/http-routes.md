@@ -837,9 +837,13 @@ an HTTPS Ring request and an authenticated principal. Development
 authentication does not qualify.
 
 The server keeps credentials it receives in memory, for later calls on the same
-database, and never writes them to the catalog. After a restart it holds none:
-a client that sent credentials when it created a database sends them again
-when it connects. Catalog entries keep the store's identity and settings, such
+database, and never writes them to the catalog. It keeps them from a create,
+or from a connect that opened the store, and only for the destination it
+already knows for that store id, from its catalog or an earlier request. A
+request that names the same store id at another destination (path, bucket,
+host) is refused. An existence check uses the caller's credentials for that
+request only. After a restart the server holds none: a client that sent
+credentials when it created a database sends them again when it connects. Catalog entries keep the store's identity and settings, such
 as a file store's `:path`, so the pg listener can reopen databases that need no
 credentials.
 
