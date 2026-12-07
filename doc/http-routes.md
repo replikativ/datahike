@@ -853,7 +853,7 @@ caller's own kept access cannot supply it; a connect or writer call may then
 use an open connection instead. Such calls reuse an open connection to the
 same store id without opening the store again, whatever access they name. A location held only inside a
 credential (a JDBC URL, connection string or URI with userinfo) never reaches a
-reply or the catalog, so only an open connection can check it; a value an
+reply or the catalog, so only an open connection or kept access can check it; a request may not leave such a location out when one of those knows it; a value an
 older release replaced with "REDACTED" counts as unknown. After a restart the
 server holds no access: a client sends its credentials again when it connects.
 Catalog entries keep the store's identity and settings, such as a file store's

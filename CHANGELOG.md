@@ -34,7 +34,9 @@ When something is added, it's typically marked *Experimental*. When the API cont
   the same store id without opening the store again, whatever access it
   names; for a store whose location is only in a credential, give the
   server its access through deployment configuration rather than trusting
-  the first client to connect after a restart. A legacy AES key that is not a
+  the first client to connect after a restart. A create reply no longer carries
+  `:initial-tx`, which the server has applied, so a public create through
+  the HTTP writer applies it once. A legacy AES key that is not a
   string also counts as access. After a restart a client sends its credentials again on connect. Catalog
   entries keep the store's identity and settings, such as a file store's
   path, without credentials; the pg listener reopens such entries, but a

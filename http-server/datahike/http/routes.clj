@@ -387,8 +387,9 @@
   ([{:keys [store-access]} principal cfg conn]
    (when (and (credentials/protected-config? cfg)
               (or (nil? conn)
-                  (= (credentials/access (:store cfg))
-                     (credentials/access (:store (:config @conn))))))
+                  (let [theirs (:store (:config @conn))]
+                    (and (= (credentials/access (:store cfg)) (credentials/access theirs))
+                         (= (credentials/destination (:store cfg)) (credentials/destination theirs))))))
      (when-let [k (access-key principal (first (conn-id cfg)))]
        (swap! store-access assoc k (:store cfg))))))
 
@@ -398,11 +399,22 @@
   (swap! store-access (fn [m] (into {} (remove (fn [[[_ id] _]] (= id store-id))) m))))
 
 (defn- open-connection
-  "A connection the registry holds on any branch of `store-id`, or nil."
-  [{:keys [connections]} store-id]
-  (some (fn [[[id _] {:keys [conn]}]]
-          (when (and conn (= id store-id)) conn))
-        (some-> connections deref)))
+  "A connection the registry holds on `branch` of `store-id`, or on any of
+   its branches without one, or nil."
+  ([state store-id] (open-connection state store-id nil))
+  ([{:keys [connections]} store-id branch]
+   (some (fn [[[id b] {:keys [conn]}]]
+           (when (and conn (= id store-id) (or (nil? branch) (= b branch))) conn))
+         (some-> connections deref))))
+
+(defn- located-paths
+  "The paths in a destination to locations only a credential holds."
+  ([destination] (located-paths [] destination))
+  ([path m]
+   (into #{} (mapcat (fn [[k v]]
+                       (cond (secret/credential? v) [(conj path k)]
+                             (map? v) (located-paths (conj path k) v)))
+                     m))))
 
 (defn- without-legacy-markers
   "A stored store config without values older releases replaced by
@@ -462,10 +474,13 @@
         locates? (or (credentials/protected-config? cfg) (names-location? caller))]
     (doseq [d known]
       (when (not= (:backend d) (:backend caller)) (mismatch!))
-      (when (and locates? (not (same-destination? d caller))) (mismatch!)))
+      (when (and locates? (not (same-destination? d caller))) (mismatch!))
+      ;; Leaving out a location the server knows only from a credential
+      ;; would fall back to the backend's default.
+      (when (and locates? (not (every? (located-paths caller) (located-paths d)))) (mismatch!)))
     (when (and (not locates?)
                (some names-location? known)
-               (not (and reuse? connection))
+               (not (and reuse? (open-connection state store-id (second (conn-id cfg)))))
                (not (some->> (access-key principal store-id) (contains? @(:store-access state)))))
       (mismatch!))))
 
@@ -728,6 +743,11 @@
                          @connections)
              peer (some-> (get config kabel-peer-key) deref)]
          (delete-subscribers! state matches?)
+         ;; Kabel's teardown runs before its physical delete; dropping kept
+         ;; access now costs a failed delete a resend of credentials, while
+         ;; keeping it would refuse a new store under the id.
+         (when-not branch
+           (forget-access! state store-id))
          (swap! leases (fn [entries]
                          (reduce (fn [result id]
                                    (if (matches? id) (dissoc result id) result))
@@ -776,7 +796,10 @@
                                     (keep-access! state principal created))
                                   (when-let [register! (:datahike.http.system/register! config)]
                                     (register! created principal))
-                                  (if protected? (credentials/without-access created) created))
+                                  ;; The server applied `:initial-tx`; a caller
+                                  ;; that sees it in the reply would apply it again.
+                                  (dissoc (if protected? (credentials/without-access created) created)
+                                          :initial-tx))
                                 (catch Exception e
                                   (throw (credentials/store-error requested e)))))))
 
@@ -1050,7 +1073,7 @@
                                     :body   (with-connection cfg state config (:datahike/principal request)
                                               (fn [conn] @(apply datahike.writer/transact! conn (rest body))))}
                                    (catch Exception e
-                                     (error-response e))))))
+                                     (throwable-response e))))))
             :operationId "transact"},
      :swagger {:tags ["Internal"]}}]])
 

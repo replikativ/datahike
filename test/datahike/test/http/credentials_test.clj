@@ -149,6 +149,14 @@
       (is (= ::credentials/store-mismatch (check {:sub "bob"} {:store {:backend :file :id id :path "/data/b"}})))
       (is (= ::credentials/store-mismatch (check {:sub "bob"} {:store {:backend :file :id id}})))
       (is (= :ok (check {:sub "alice"} {:store {:backend :file :id id}})))
+      (testing "a request may not leave out a location only a credential holds"
+        (let [jdbc-id (random-uuid)]
+          (#'routes/keep-access! state {:sub "alice"}
+                                 (credentials/wrap-config {:store {:backend :jdbc :id jdbc-id :dbname "app"
+                                                                   :jdbcUrl "jdbc:postgresql://db-a/app?password=p"}}))
+          (is (= ::credentials/store-mismatch
+                 (check {:sub "bob"} (credentials/wrap-config {:store {:backend :jdbc :id jdbc-id :dbname "app"
+                                                                       :password "p"}}))))))
       (testing "equal subjects from different issuers are different principals"
         (is (= ::credentials/store-mismatch
                (check {:sub "alice" :iss "https://other.example"} {:store {:backend :file :id id}}))))))
@@ -335,7 +343,12 @@
             (try
               (let [created (d/create-database cfg)]
                 (is (not (contains-password? created)))
-                (is (= password (secret/reveal (get-in created [:store :password])))))
+                (is (= password (secret/reveal (get-in created [:store :password]))))
+                (testing "exactly once"
+                  (let [conn (d/connect (dissoc created :writer))]
+                    (try
+                      (is (= 1 (count (d/q '[:find ?e :where [?e :credential/probe "initial"]] @conn))))
+                      (finally (d/release conn))))))
               (finally (d/delete-database (dissoc cfg :writer))))))
         (testing "an Azure connection string travels only through the credential transport"
           (let [account-key "AccountKey=credential-fixture-azure-key"
