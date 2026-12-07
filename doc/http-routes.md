@@ -819,3 +819,32 @@ atom, and bind it where the host connects. The server's `app` now takes
 Credit: the embedding mode, its documentation shape and the security
 checklist grew out of Alex Oloo's proposal in
 [#755](https://github.com/replikativ/datahike/pull/755).
+
+
+### Store credentials in create and delete requests
+
+Datahike wraps strings under known store credential keys. For new configs, use
+`(konserve.secret/secret value)` or `(konserve.secret/ref {:env "DB_PASSWORD"})`.
+The HTTP clients send credential-bearing create and delete requests over HTTPS
+with an Authorization header. The requests use CBOR regardless of the peer's
+usual format, and the client disables redirects for these requests. The server
+must see an HTTPS Ring request and an authenticated principal. Development
+authentication does not qualify.
+
+For Kabel, configure the standalone listener with `:kabel {:tls {:keystore
+... :key-password ...}}` alongside its JWT configuration. Use
+`datahike.kabel.credentials/client-middleware` with the client's authentication
+options inside `kabel.remote/middleware`. The middleware encodes credentials
+on the selected WSS connection after Kabel confirms authentication. Embedded
+Kabel servers can install `datahike.kabel.credentials/server-middleware` after
+authentication on a TLS-only listener.
+
+The server refuses incoming credential refs by default. Supply
+`:allow-store-secret-ref` as a function of the requested config and the ref
+descriptor. Return an approved credential for the identified store and its
+destination, or return nil to deny it. Embedded Kabel handlers take the same
+option. A function-backed client ref stays in its originating process.
+
+The server keeps credentials from these requests in memory. Create replies
+and catalog entries carry the database's identity and creation settings.
+After a restart, supply store access through deployment configuration.

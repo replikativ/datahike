@@ -6,6 +6,12 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **Store credentials redact in connection configs** — Datahike wraps inline
+  credentials, refuses literal secrets in data codecs, and accepts them in
+  authenticated HTTPS and WSS create/delete requests. The server keeps the
+  credentials in memory, and catalog entries keep the reduced database config.
+  (0.8.NNNN, [#TODO])
+
 - **Commits no longer record the connecting process's store credentials** —
   every head and commit record stored the full config of the process that
   wrote it, including its `:store` map (paths, hosts, users, a JDBC
