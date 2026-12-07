@@ -129,6 +129,22 @@
             config {:datahike.http.system/stored-store
                     (fn [sid] (when (= sid mem-id) {:backend :memory :id mem-id}))}]
         (is (nil? (#'routes/check-destination! config state {:store {:id mem-id}})))))
+    (testing "an open connection on another branch locates the store too"
+      (let [fid (random-uuid)
+            open {:backend :file :id fid :path "/data/a"}
+            state (#'routes/new-state (atom {[fid :feature] {:conn (atom {:config {:store open :branch :feature}})}}))
+            check (fn [cfg & opts]
+                    (try (apply #'routes/check-destination! {} state cfg opts)
+                         :ok
+                         (catch Exception e (:type (ex-data e)))))]
+        (is (= mismatch (check {:store (assoc open :path "/data/b")})))
+        (is (= :ok (check {:store open})))
+        (testing "but serves only requests on its own branch"
+          (is (= mismatch (check {:store {:backend :file :id fid}} :reuse? true)))
+          (is (= :ok (check {:store {:backend :file :id fid} :branch :feature} :reuse? true))))))
+    (testing "a URI string is accepted as a config"
+      (is (= :memory (get-in (#'routes/request-config {} {:scheme :https} nil "datahike:mem://uri-config")
+                             [:store :backend]))))
     (testing "a reused connection must be the one the check admitted"
       (let [admitted {:backend :jdbc :id id :dbname "app"}
             conn (atom {:config {:store {:backend :jdbc :id id :dbname "other"}}})]

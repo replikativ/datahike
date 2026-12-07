@@ -836,13 +836,13 @@ credentials to the ordinary endpoints, which refuse them. The server must see
 an HTTPS Ring request and an authenticated principal. Development
 authentication does not qualify.
 
-The server keeps no store credentials between requests and never writes them
-to the catalog. Each request that needs a store's access carries it: a
+The server keeps no store credentials between requests, beyond the configs of
+the connections it holds open, and never writes them to the catalog. Each request that needs a store's access carries it: a
 `:datahike-server` writer sends its credentials with every transaction, on
 `transact!-writer-credentials`, under the same transport rules.
 
 A lifecycle or writer request is refused with 403 when its store id is known
-(from the catalog or an open connection on the requested branch) with another
+(from the catalog or an open connection on any of its branches) with another
 backend, or when it names a different location (path, bucket, host). Backend
 defaults are filled in before comparing. A request naming only backend and id
 is refused when a location is known, unless an open connection will serve a

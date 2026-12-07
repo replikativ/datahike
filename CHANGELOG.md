@@ -18,11 +18,11 @@ When something is added, it's typically marked *Experimental*. When the API cont
   embedded server that opens stores from client configs accepts them; the
   standalone Kabel server chooses the store itself and refuses client store
   credentials and encryption settings. The HTTP server keeps no store
-  credentials between requests: each request that needs a store's access
-  carries it, and a `:datahike-server` writer sends its credentials with
+  credentials between requests beyond the configs of the connections it
+  holds open: each request that needs a store's access carries it, and a `:datahike-server` writer sends its credentials with
   each transaction on a dedicated `transact!-writer-credentials` endpoint.
   A lifecycle or writer request for a store id the server knows (its
-  catalog entry, or an open connection on the requested branch) with
+  catalog entry, or an open connection on any of its branches) with
   another backend, or naming another location (path, bucket, host), is
   refused with 403, and so is one naming only backend and id when a
   location is known, unless an open connection will serve a connect or

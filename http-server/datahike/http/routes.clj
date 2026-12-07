@@ -386,7 +386,8 @@
 
 (defn- known-destinations
   "What this server knows of where `store-id` is: its catalog entry
-   (`:catalog`) and an open connection on `branch` (`:connection`). A
+   (`:catalog`) and an open connection on any branch (`:connection`), all
+   branches sharing one store; `:reusable` is one on `branch`. A
    catalog entry never holds a location only a credential says, such as a
    JDBC URL."
   [config state store-id branch]
@@ -395,8 +396,11 @@
    :connection (try
                  ;; No lease is held: a concurrent release may close it,
                  ;; which only means it says nothing.
-                 (some-> (open-connection state store-id branch) deref :config :store credentials/destination)
-                 (catch Exception _ nil))})
+                 (some-> (open-connection state store-id) deref :config :store credentials/destination)
+                 (catch Exception _ nil))
+   :reusable (try
+               (some-> (open-connection state store-id branch) deref :config :store credentials/destination)
+               (catch Exception _ nil))})
 
 (defn- same-destination?
   "Whether two destinations of one store id agree wherever both say
@@ -437,7 +441,7 @@
   [config state cfg & {:keys [reuse?]}]
   (let [store-id (first (conn-id cfg))
         caller (credentials/destination (normalized-store cfg))
-        {:keys [catalog connection]} (known-destinations config state store-id (second (conn-id cfg)))
+        {:keys [catalog connection reusable]} (known-destinations config state store-id (second (conn-id cfg)))
         known (remove nil? [catalog connection])
         mismatch! #(throw (store-mismatch store-id))
         locates? (or (credentials/protected-config? cfg)
@@ -449,7 +453,7 @@
       ;; would fall back to the backend's default.
       (when (and locates? (not (every? (located-paths caller) (located-paths d)))) (mismatch!)))
     (when (and (not locates?) (some names-location? known))
-      (if (and reuse? connection) connection (mismatch!)))))
+      (if (and reuse? reusable) reusable (mismatch!)))))
 
 (defn- reused!
   "`conn`, once it is the connection `admitted` (from `check-destination!`)
@@ -471,7 +475,8 @@
        (finally (.unlock (.readLock lock)))))
 
 (defn- request-config [server request operation config]
-  (credentials/accept-config (dissoc config :remote-peer :writer)
+  ;; A URI string is a config too, as on main.
+  (credentials/accept-config (dissoc (cond-> config (string? config) (-> dc/uri->config dc/load-config)) :remote-peer :writer)
                              {:operation operation
                               :encrypted? (= :https (:scheme request))
                               :authenticated? (::authenticated? request)}
