@@ -17,9 +17,11 @@ When something is added, it's typically marked *Experimental*. When the API cont
   embedded server that opens stores from client configs accepts them; the
   standalone Kabel server chooses the store itself and refuses client store
   credentials and encryption settings. The HTTP server keeps credentials in
-  memory only, for a store id at the destination its catalog or an earlier
-  request already knows; a request naming that id at another destination is
-  refused, and access is kept only from a connect that opened the store.
+  memory only, from a create or from a connect whose connection uses exactly
+  those credentials, until the database is deleted or the server stops. A
+  lifecycle request naming a known store id at another destination (path,
+  bucket, or the host of a JDBC URL, connection string or URI) is refused
+  with 403. A legacy AES key that is not a string also counts as access.
   After a restart a client sends its credentials again on connect. Catalog
   entries keep the store's identity and settings, such as a file store's
   path, without credentials; the pg listener reopens such entries, but a

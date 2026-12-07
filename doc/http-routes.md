@@ -838,11 +838,15 @@ authentication does not qualify.
 
 The server keeps credentials it receives in memory, for later calls on the same
 database, and never writes them to the catalog. It keeps them from a create,
-or from a connect that opened the store, and only for the destination it
-already knows for that store id, from its catalog or an earlier request. A
-request that names the same store id at another destination (path, bucket,
-host) is refused. An existence check uses the caller's credentials for that
-request only. After a restart the server holds none: a client that sent
+and from a connect whose connection uses exactly those credentials, for a
+destination it already knew (from its catalog, kept access or an open
+connection). It drops them when the database is deleted or the server stops.
+An existence check uses the caller's credentials for that request only. A
+lifecycle request whose store config names more than backend and id must
+name the destination the server knows for that store id, if it knows one;
+otherwise it is refused with 403. For a JDBC URL, connection string or URI,
+the destination is the value without userinfo and secret parameters, so a
+URL whose remaining text could still hold a secret is not compared. After a restart the server holds none: a client that sent
 credentials when it created a database sends them again when it connects. Catalog entries keep the store's identity and settings, such
 as a file store's `:path`, so the pg listener can reopen databases that need no
 credentials.
@@ -862,6 +866,7 @@ descriptor. Return an approved credential for the identified store and its
 destination, or return nil to deny it. Embedded Kabel handlers take the same
 option. A function-backed client ref stays in its originating process.
 
-The server keeps credentials from these requests in memory. Create replies
-and catalog entries carry the database's identity and creation settings.
-After a restart, supply store access through deployment configuration.
+Create replies and catalog entries carry the database's identity and creation
+settings, without access. After a restart, a client sends its credentials
+again on connect, or the deployment supplies store access through its own
+configuration (for the pg listener, `:database-overrides`).

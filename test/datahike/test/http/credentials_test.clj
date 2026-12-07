@@ -86,6 +86,25 @@
           (d/release conn))
         (finally (d/delete-database raw))))))
 
+(deftest destinations-keep-locators-not-secrets
+  (let [store (fn [url] {:store {:backend :jdbc :id #uuid "00000000-0000-0000-0000-000000000001"
+                                 :jdbcUrl url}})
+        a (credentials/without-access (store "jdbc:postgresql://user:pw-a@db-a.internal/app?password=pw-q&ssl=true"))
+        b (credentials/without-access (store "jdbc:postgresql://db-b.internal/app"))]
+    (is (= "jdbc:postgresql://db-a.internal/app?&ssl=true" (get-in a [:store :jdbcUrl])))
+    (is (not= (:store a) (:store b)))
+    (is (not (str/includes? (pr-str a) "pw-")))
+    (testing "the locator is stable when applied to its own output"
+      (is (= a (credentials/without-access a))))
+    (testing "an Azure connection string keeps its account, not its key"
+      (let [c (credentials/without-access {:store {:backend :azure :id (random-uuid)
+                                                   :connection-string "AccountName=acct;AccountKey=azure-k;EndpointSuffix=core.windows.net"}})]
+        (is (str/includes? (get-in c [:store :connection-string]) "AccountName=acct"))
+        (is (not (str/includes? (pr-str c) "azure-k")))))
+    (testing "a raw legacy encryption key counts as access"
+      (is (credentials/protected-config? {:store {:backend :memory :id (random-uuid)
+                                                  :config {:encryptor {:type :aes :key (byte-array 16)}}}})))))
+
 (deftest caller-access-restores-only-access
   (let [id (random-uuid)
         reply {:store {:backend :file :id id :path "/server/assigned"
@@ -194,7 +213,7 @@
                 (doseq [f [#(client/connect (assoc-in cfg [:store :path] other-path))
                            #(client/database-exists? (assoc-in cfg [:store :path] other-path))
                            #(client/delete-database (assoc-in cfg [:store :path] other-path))]]
-                  (is (= :datahike.http/store-mismatch (:type (ex-data (error-of f))))))
+                  (is (= ::credentials/store-mismatch (:type (ex-data (error-of f))))))
                 (is (not (fs/exists? other-path)))
                 (is (d/database-exists? db-config))))
             (let [conn (client/connect (assoc created :remote-peer peer))
@@ -229,6 +248,16 @@
                 (is (some? (error-of #(client/connect (update cfg :store dissoc :password :config))))))
               (testing "without its credentials, the encrypted store stays closed"
                 (is (some? (error-of #(client/connect (update cfg :store dissoc :password :config))))))
+              (testing "the server keeps access a connect proved, for the destination its catalog knows"
+                (client/release (client/connect cfg))
+                (let [conn (client/connect (update cfg :store dissoc :password :config))]
+                  (is (= id (first (:store-id conn))))
+                  (client/release conn))
+                (testing "a credential-free request naming another path is refused"
+                  (is (= ::credentials/store-mismatch
+                         (:type (ex-data (error-of #(client/connect (-> cfg
+                                                                        (update :store dissoc :password :config)
+                                                                        (assoc-in [:store :path] (str dir "/other")))))))))))
               (let [conn (client/connect cfg)]
                 (try
                   (is (client/database-exists? cfg))
