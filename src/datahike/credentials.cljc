@@ -1,7 +1,6 @@
 (ns ^:no-doc datahike.credentials
   "Credential handling shared by the two database lifecycle transports."
-  (:require [clojure.string :as str]
-            [clojure.walk :as walk]
+  (:require [clojure.walk :as walk]
             [konserve.protocols :as kp]
             [konserve.secret :as secret]
             [konserve.secret.cbor :as secret-cbor]
@@ -38,46 +37,47 @@
    connection string, a URI with userinfo."
   [:jdbcUrl :jdbc-url :connection-uri :connection-string :uri])
 
-(defn- locator
-  "Where a location-bearing credential string points, without its secrets:
-   userinfo and any parameter whose name marks a secret are removed. nil if
-   what remains could still hold one."
-  [s]
-  (let [l (-> s
-              (str/replace #"(?i)^((?:[a-z][a-z0-9+.-]*:)+//)[^/?#]*@" "$1")
-              (str/replace #"(?i)(^|[;?&])[^;?&=]*(password|pwd|key|signature|sig|secret|token|credential)[^;?&=]*=[^;&]*"
-                           "$1"))]
-    (when-not (or (str/blank? l) (str/includes? l "@")) l)))
-
-(defn- literal-string [v]
-  (cond (string? v) v
-        (secret/secret? v) (secret/reveal v)))
-
 (defn- strip-map
-  "One map of a wrapped store config without its own access, its
-   location-bearing credentials replaced by their locators. Nested maps are
+  "One map of a wrapped store config without its own access. Nested maps are
    left to the caller's walk."
   [m]
-  (let [locators (into {} (keep (fn [k] (when-let [l (some-> (get m k) literal-string locator)] [k l])))
-                       location-keys)]
-    (merge (into {} (remove (fn [[_ v]] (secret/credential? v)))
-                 (cond-> (apply dissoc m kp/credential-keys)
-                   (map? (:encryptor m)) (update :encryptor dissoc :key)
-                   (or (secret/credential? (:uri m)) (secret/uri-userinfo? (:uri m))) (dissoc :uri)))
-           locators)))
+  (into {} (remove (fn [[_ v]] (secret/credential? v)))
+        (cond-> (apply dissoc m kp/credential-keys)
+          (map? (:encryptor m)) (update :encryptor dissoc :key)
+          (or (secret/credential? (:uri m)) (secret/uri-userinfo? (:uri m))) (dissoc :uri))))
 
 (defn without-access
   "`config` with its store access removed at any depth: konserve's credential
    keys (the one list of store credential keys), the encryption key, and any
    other wrapped credential. Identity and settings, such as `:id`,
-   `:backend`, `:path` and the compressor, stay, and so does where a JDBC
-   URL, connection string or URI points, without its userinfo and secret
-   parameters. A catalog entry or reply still names where the database lives."
+   `:backend`, `:path` and the compressor, stay, so a catalog entry or reply
+   still names where the database lives, unless only a credential says so
+   (a JDBC URL, connection string or URI with userinfo)."
   [config]
   (cond-> config
     (map? (:store config))
     (update :store #(walk/postwalk (fn [x] (if (map? x) (strip-map x) x))
                                    (ks/wrap-credentials %)))))
+
+(defn destination
+  "Where a store config points, to compare two configs naming one store id:
+   the config without its access and without konserve's `:config` settings
+   (such as the compressor a new database adopts). A JDBC URL, connection
+   string or URI with userinfo says where the store is and holds a secret
+   too: it stays as its wrapped value, which compares by value and prints
+   redacted. A destination from a catalog entry or reply lacks it."
+  [store]
+  (walk/postwalk (fn [x]
+                   (if (map? x)
+                     (dissoc (merge (strip-map x) (select-keys x location-keys)) :config)
+                     x))
+                 (ks/wrap-credentials store)))
+
+(defn without-located-secrets
+  "A destination without the parts only a credential says."
+  [destination]
+  (walk/postwalk (fn [x] (if (map? x) (into {} (remove (fn [[_ v]] (secret/credential? v))) x) x))
+                 destination))
 
 (defn access
   "The access part of a wrapped store config: the paths to its credentials

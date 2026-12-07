@@ -86,21 +86,22 @@
           (d/release conn))
         (finally (d/delete-database raw))))))
 
-(deftest destinations-keep-locators-not-secrets
-  (let [store (fn [url] {:store {:backend :jdbc :id #uuid "00000000-0000-0000-0000-000000000001"
-                                 :jdbcUrl url}})
-        a (credentials/without-access (store "jdbc:postgresql://user:pw-a@db-a.internal/app?password=pw-q&ssl=true"))
-        b (credentials/without-access (store "jdbc:postgresql://db-b.internal/app"))]
-    (is (= "jdbc:postgresql://db-a.internal/app?&ssl=true" (get-in a [:store :jdbcUrl])))
-    (is (not= (:store a) (:store b)))
-    (is (not (str/includes? (pr-str a) "pw-")))
-    (testing "the locator is stable when applied to its own output"
-      (is (= a (credentials/without-access a))))
-    (testing "an Azure connection string keeps its account, not its key"
-      (let [c (credentials/without-access {:store {:backend :azure :id (random-uuid)
-                                                   :connection-string "AccountName=acct;AccountKey=azure-k;EndpointSuffix=core.windows.net"}})]
-        (is (str/includes? (get-in c [:store :connection-string]) "AccountName=acct"))
-        (is (not (str/includes? (pr-str c) "azure-k")))))
+(deftest destinations-compare-located-secrets-by-value
+  (let [id #uuid "00000000-0000-0000-0000-000000000001"
+        store (fn [url] {:backend :jdbc :id id :dbname "app" :jdbcUrl url})
+        a "jdbc:postgresql://db-a.internal/app?password=first;tail"
+        b "jdbc:postgresql://db-b.internal/app?password=first;tail"]
+    (testing "replies and catalogs keep no part of a location-bearing secret"
+      (let [reduced (credentials/without-access {:store (store a)})]
+        (is (= {:backend :jdbc :id id :dbname "app"} (:store reduced)))
+        (is (not (str/includes? (pr-str reduced) "tail")))))
+    (testing "destinations differ by the location a credential holds, and print redacted"
+      (is (= (credentials/destination (store a)) (credentials/destination (store a))))
+      (is (not= (credentials/destination (store a)) (credentials/destination (store b))))
+      (is (not (str/includes? (pr-str (credentials/destination (store a))) "db-a"))))
+    (testing "a catalog destination lacks the located secret"
+      (is (= (credentials/destination (:store (credentials/without-access {:store (store a)})))
+             (credentials/without-located-secrets (credentials/destination (store a))))))
     (testing "a raw legacy encryption key counts as access"
       (is (credentials/protected-config? {:store {:backend :memory :id (random-uuid)
                                                   :config {:encryptor {:type :aes :key (byte-array 16)}}}})))))

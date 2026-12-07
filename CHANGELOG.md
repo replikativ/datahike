@@ -18,10 +18,13 @@ When something is added, it's typically marked *Experimental*. When the API cont
   standalone Kabel server chooses the store itself and refuses client store
   credentials and encryption settings. The HTTP server keeps credentials in
   memory only, from a create or from a connect whose connection uses exactly
-  those credentials, until the database is deleted or the server stops. A
-  lifecycle request naming a known store id at another destination (path,
-  bucket, or the host of a JDBC URL, connection string or URI) is refused
-  with 403. A legacy AES key that is not a string also counts as access.
+  those credentials and that destination, until the database is deleted
+  over HTTP or the server stops. A lifecycle request naming a known store id
+  at another destination (path, bucket, host) is refused with 403. A
+  location held only inside a credential (a JDBC URL, connection string or
+  URI with userinfo) is compared only against access the server keeps or an
+  open connection, since catalog entries and replies never store it; the
+  server keeps such access only after verifying it against one of those. A legacy AES key that is not a string also counts as access.
   After a restart a client sends its credentials again on connect. Catalog
   entries keep the store's identity and settings, such as a file store's
   path, without credentials; the pg listener reopens such entries, but a

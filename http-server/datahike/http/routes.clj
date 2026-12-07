@@ -367,14 +367,6 @@
       (assoc config :store store-config)
       config)))
 
-(defn- destination
-  "Where a store config points: the config without its access and without
-   konserve's `:config` settings, such as the compressor a new database
-   adopts. A JDBC URL, connection string or URI stays as its locator."
-  [store]
-  (walk/postwalk (fn [x] (if (map? x) (dissoc x :config) x))
-                 (:store (credentials/without-access {:store store}))))
-
 (defn- open-connection
   "A connection the registry holds on any branch of `store-id`, or nil."
   [{:keys [connections]} store-id]
@@ -383,56 +375,83 @@
         (some-> connections deref)))
 
 (defn- known-destination
-  "The destination this server already knows for `store-id`: its catalog
-   entry, the access it keeps, or an open connection; nil if none."
+  "What this server already knows of where `store-id` is, and from where:
+   `{:destination d :source s}` for the access it keeps (`:kept`), an open
+   connection (`:connection`) or the catalog (`:catalog`); nil if nothing.
+   Only the first two know a location a credential holds, such as a JDBC
+   URL; a catalog entry never stores it."
   [config {:keys [store-access] :as state} store-id]
-  (or (when-let [stored-store (:datahike.http.system/stored-store config)]
-        (some-> (stored-store store-id) destination))
-      (some-> (get @store-access store-id) destination)
-      (some-> (open-connection state store-id) deref :config :store destination)))
+  (or (some->> (get @store-access store-id) credentials/destination
+               (hash-map :source :kept :destination))
+      (some->> (open-connection state store-id) deref :config :store credentials/destination
+               (hash-map :source :connection :destination))
+      (when-let [stored-store (:datahike.http.system/stored-store config)]
+        (some->> (stored-store store-id) credentials/destination
+                 (hash-map :source :catalog :destination)))))
 
-(defn- check-destination!
-  "Refuse a request for a store id this server knows at another destination:
-   the caller chooses the id and the destination both."
-  [config state cfg]
-  (when-let [known (known-destination config state (first (conn-id cfg)))]
-    (when-not (= known (destination (:store cfg)))
-      (throw (ex-info "This store id names a different store on this server."
-                      {:type ::credentials/store-mismatch
-                       :store-id (first (conn-id cfg))})))))
+(defn- same-destination?
+  "Whether two destinations of one store id agree wherever both say
+   something: a location only a credential holds is compared when both
+   have it."
+  [a b]
+  (let [a' (credentials/without-located-secrets a)
+        b' (credentials/without-located-secrets b)]
+    (and (= a' b')
+         (or (= a b) (= a a') (= b b')))))
 
 (defn- names-location?
-  "Whether a store config says more about its store than backend and id."
-  [store]
-  (seq (dissoc (destination store) :backend :id)))
+  "Whether a destination says more about its store than backend and id."
+  [destination]
+  (seq (dissoc destination :backend :id)))
+
+(defn- check-destination!
+  "Refuse a request naming a store id this server knows at another
+   destination: the caller chooses the id and the destination both. A
+   request without access that names only backend and id is checked when
+   the server knows the store from its catalog alone, since opening it
+   would fall back to the backend's default location."
+  [config state cfg]
+  (let [store-id (first (conn-id cfg))
+        caller (credentials/destination (:store cfg))
+        {known :destination source :source} (known-destination config state store-id)]
+    (when (and known
+               (or (credentials/protected-config? cfg)
+                   (names-location? caller)
+                   (= :catalog source))
+               (not (same-destination? known caller)))
+      (throw (ex-info "This store id names a different store on this server."
+                      {:type ::credentials/store-mismatch
+                       :store-id store-id})))))
 
 (defn- request-access
-  "The config for one lifecycle request. A config that names more than its
-   backend and id must name the destination the server knows for that store
-   id, if it knows one. A caller that sent access then uses it; a caller
-   without gets the access the server keeps, if any. The caller's access
-   serves this request only; `remember-access!` keeps it after a connect."
+  "The config for one lifecycle request, once `check-destination!` passes:
+   a caller that sent access uses it, for this request only; a caller
+   without gets the access the server keeps, if any. `remember-access!`
+   keeps a caller's access after a connect."
   [config state cfg]
-  (when (or (credentials/protected-config? cfg) (names-location? (:store cfg)))
-    (check-destination! config state cfg))
+  (check-destination! config state cfg)
   (if (credentials/protected-config? cfg)
     cfg
     (with-store-access state cfg)))
 
 (defn- remember-access!
   "Keep a caller's access for later calls on the database once a connect
-   shows it works: the connection it got uses exactly that access. A
-   connect can return a connection someone else opened, without opening the
-   store again, so the caller's own access proves nothing unless it is the
-   one the connection opened with. Only for a destination the server knew
-   before the connect. Holding the read lock keeps a delete from running
-   between the check and the update."
+   shows it works: the connection it got opened that destination with
+   exactly that access. A connect can return a connection someone else
+   opened, without opening the store again, so the caller's access proves
+   nothing unless the connection's own matches it. The destination must
+   equal, in full, the one the server knew before the connect: a catalog
+   entry cannot vouch for a location only a credential holds. Holding the
+   read lock keeps a delete from running between the check and the update."
   [state cfg known conn]
-  (let [mine (credentials/access (:store cfg))]
+  (let [mine (credentials/access (:store cfg))
+        theirs (:store (:config @conn))
+        caller (credentials/destination (:store cfg))]
     (when (and known
                (seq mine)
-               (= known (destination (:store cfg)))
-               (= mine (credentials/access (:store (:config @conn)))))
+               (= known caller)
+               (= caller (credentials/destination theirs))
+               (= mine (credentials/access theirs)))
       (swap! (:store-access state) assoc (first (conn-id cfg)) (:store cfg)))))
 
 (defn- with-shared
@@ -678,9 +697,6 @@
                          @connections)
              peer (some-> (get config kabel-peer-key) deref)]
          (delete-subscribers! state matches?)
-         ;; Access the server keeps lasts as long as it knows the store.
-         (when-not branch
-           (some-> (:store-access state) (swap! dissoc store-id)))
          (swap! leases (fn [entries]
                          (reduce (fn [result id]
                                    (if (matches? id) (dissoc result id) result))
@@ -719,8 +735,7 @@
                             (let [incoming (request-config config request (::credential-operation request) (first body))
                                   requested (stores/assign (:create-database config) incoming)
                                   principal (:datahike/principal request)]
-                              (when (credentials/protected-config? requested)
-                                (check-destination! config state requested))
+                              (check-destination! config state requested)
                               (try
                                 (when-let [prepare! (:datahike.http.system/prepare-register! config)]
                                   (prepare! requested principal))
@@ -767,7 +782,7 @@
                           (fn []
                             (let [requested (request-config config request (::credential-operation request) (first body))
                                   known (when (credentials/protected-config? requested)
-                                          (known-destination config state (first (conn-id requested))))
+                                          (:destination (known-destination config state (first (conn-id requested)))))
                                   cfg (request-access config state requested)]
                               (try
                                 (let [conn (granted! config state (apply f cfg (rest body)))]

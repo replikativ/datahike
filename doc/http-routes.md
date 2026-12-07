@@ -838,15 +838,20 @@ authentication does not qualify.
 
 The server keeps credentials it receives in memory, for later calls on the same
 database, and never writes them to the catalog. It keeps them from a create,
-and from a connect whose connection uses exactly those credentials, for a
-destination it already knew (from its catalog, kept access or an open
-connection). It drops them when the database is deleted or the server stops.
-An existence check uses the caller's credentials for that request only. A
-lifecycle request whose store config names more than backend and id must
-name the destination the server knows for that store id, if it knows one;
-otherwise it is refused with 403. For a JDBC URL, connection string or URI,
-the destination is the value without userinfo and secret parameters, so a
-URL whose remaining text could still hold a secret is not compared. After a restart the server holds none: a client that sent
+and from a connect whose connection uses exactly those credentials at exactly
+the destination it already knew (from kept access, an open connection or its
+catalog). It drops them when the database is deleted over HTTP or the server
+stops. An existence check uses the caller's credentials for that request only.
+
+A lifecycle request that carries credentials or names a location must name
+the destination the server knows for that store id, if it knows one;
+otherwise it is refused with 403. So must a request that names only backend
+and id when the server knows the store from its catalog alone. A location
+held only inside a credential (a JDBC URL, connection string or URI with
+userinfo) never reaches the catalog. It is compared against access the
+server keeps or an open connection, and a catalog entry cannot verify it:
+after a restart, every caller of such a store sends its own credentials,
+and the server keeps none of them. After a restart the server holds none: a client that sent
 credentials when it created a database sends them again when it connects. Catalog entries keep the store's identity and settings, such
 as a file store's `:path`, so the pg listener can reopen databases that need no
 credentials.
