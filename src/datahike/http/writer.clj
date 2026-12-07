@@ -55,20 +55,33 @@
   (log/debug :datahike/http-writer-create {:config (dissoc config :token)})
   (->DatahikeServerWriter config connection))
 
+(defn- with-caller-access
+  "The server replies without the store's access details. The caller holds them,
+   and the public create API connects with the result to apply `:initial-tx`, so
+   restore the caller's own store config when the reply names the same store.
+   As before, the result carries no writer."
+  [config result]
+  (if (and (map? result)
+           (map? (:store result))
+           (= (ds/store-identity (:store result)) (ds/store-identity (:store config))))
+    (assoc result :store (:store (credentials/wrap-config config)))
+    result))
+
 (defmethod create-database :datahike-server
   [& args]
   (let [p (throwable-promise)
         {:keys [writer] :as config} (first args)]
     ;; redirect call to remote-peer as writer config
-    (deliver p (try (->
-                     (client/request-lifecycle :create-database
-                                               "create-database-writer"
-                                               writer
-                                               (vec (concat [(-> config
-                                                                 (assoc :remote-peer (dissoc writer :token :headers-fn))
-                                                                 (dissoc :writer))]
-                                                            (rest args))))
-                     (dissoc :remote-peer))
+    (deliver p (try (->>
+                     (-> (client/request-lifecycle :create-database
+                                                   "create-database-writer"
+                                                   writer
+                                                   (vec (concat [(-> config
+                                                                     (assoc :remote-peer (dissoc writer :token :headers-fn))
+                                                                     (dissoc :writer))]
+                                                                (rest args))))
+                         (dissoc :remote-peer))
+                     (with-caller-access config))
                     (catch Exception e
                       e)))
     p))

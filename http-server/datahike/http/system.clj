@@ -127,8 +127,14 @@
 (defn- principal-id [principal]
   (or (:sub principal) "unknown"))
 
-(defn- stored-config [config]
-  (pr-str (cond-> (dissoc (store/config->stored config) ::store-access-required?)
+(defn- stored-config
+  "The config a catalog entry keeps: everything but how to reach the server and
+   the store's access details. Identity and settings, such as a file store's
+   `:path`, stay, so the pg listener can reopen the database after a restart."
+  [config]
+  (pr-str (cond-> (-> config
+                      (dissoc :remote-peer :writer ::store-access-required?)
+                      credentials/without-access)
             (credentials/protected-config? config) (assoc ::store-access-required? true))))
 
 (defn register!

@@ -45,7 +45,7 @@
    konserve.secret.SecretRef
    {:tag "!konserve/secret"
     :encode (write-to-generator secret/ref-data)
-    :decode secret/ref}
+    :decode secret/data-ref}
 
    clojure.lang.Keyword
    {:tag    "!kw"

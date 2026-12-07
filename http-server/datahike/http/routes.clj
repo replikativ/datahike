@@ -30,7 +30,6 @@
    [datahike.store :as store]
    [datahike.credentials :as credentials]
    [konserve.secret :as secret]
-   [konserve.protocols :as kp]
    [clojure.walk :as walk]
    [reitit.core :as reitit]
    [datahike.api.specification :refer [api-specification ->url]]
@@ -71,9 +70,14 @@
 
 (def ^:private secret-keys
   "Config keys whose values must never leave the server in an error body."
-  (into kp/credential-keys
-        #{:account-key :client-secret :connection-string :credential :sas-token
-          :keystore-password :key-password :truststore-password}))
+  credentials/secret-keys)
+
+(defn- redact-pg-users
+  "The pg listener's `:users` maps login names to passwords: keep the names."
+  [x]
+  (if (and (map? x) (map? (get-in x [:pg-listener :users])))
+    (update-in x [:pg-listener :users] #(into {} (map (fn [[user _]] [user "REDACTED"])) %))
+    x))
 
 (defn redact
   "`x` with secret-valued keys blanked, at any depth."
@@ -85,7 +89,7 @@
                              [(redact k) (if (or (secret-keys k)
                                                  (and (= :uri k) (secret/uri-userinfo? v)))
                                            "REDACTED"
-                                           (redact v))])) x)
+                                           (redact v))])) (redact-pg-users x))
     (coll? x) (walk/walk redact identity x)
     :else x))
 
@@ -352,6 +356,16 @@
       (assoc config :store store-config)
       config)))
 
+(defn- store-access!
+  "A config for this request's database: with the access its caller sent over
+   the credential transport, which the server keeps (in memory only) for later
+   calls on the database, or else with access kept from an earlier request."
+  [{:keys [store-access] :as state} config]
+  (if (credentials/protected-config? config)
+    (do (swap! store-access assoc (first (conn-id config)) (:store config))
+        config)
+    (with-store-access state config)))
+
 (defn- request-config [server request operation config]
   (credentials/accept-config (dissoc config :remote-peer :writer)
                              {:operation operation
@@ -614,7 +628,7 @@
              method :request-method} request]
         (log/trace :datahike/http-handler-request {:handler f :op op})
         (or (authorize config request op
-                       (if (and (#{:create :delete} op) (map? (first body)))
+                       (if (and (::credential-operation request) (map? (first body)))
                          (cons (-> (first body) (dissoc ::credentials/store) credentials/wrap-config)
                                (rest body))
                          body))
@@ -634,7 +648,7 @@
                                     (swap! (:store-access state) assoc (first (conn-id created)) (:store created)))
                                   (when-let [register! (:datahike.http.system/register! config)]
                                     (register! created principal))
-                                  (if protected? (store/config->stored created) created))
+                                  (if protected? (credentials/without-access created) created))
                                 (catch Exception e
                                   (throw (credentials/store-error requested e)))))))
 
@@ -667,14 +681,14 @@
                                   (throw (credentials/store-error cfg e)))))))
 
                         (= f #'api/connect)
-                        (let [cfg (with-store-access state (request-config config request nil (first body)))]
+                        (let [cfg (store-access! state (request-config config request (::credential-operation request) (first body)))]
                           (try
                             (granted! config state (apply f cfg (rest body)))
                             (catch Exception e
                               (throw (credentials/store-error cfg e)))))
 
                         (= f #'api/database-exists?)
-                        (let [cfg (with-store-access state (request-config config request nil (first body)))]
+                        (let [cfg (store-access! state (request-config config request (::credential-operation request) (first body)))]
                           (try
                             (apply f cfg (rest body))
                             (catch Exception e
@@ -904,15 +918,17 @@
 (defn- credential-lifecycle-routes [config state]
   ;; Separate paths make older servers reject the request before decoding its
   ;; contents. An old create handler can persist unknown fields on a config.
-  (mapv (fn [[op operation f]]
+  (mapv (fn [[op operation f endpoint]]
           (let [handler (generic-handler config state op false f)]
-            [(str "/" (name operation) "-credentials")
+            [(str "/" endpoint "-credentials")
              {:post {:parameters {:body [:sequential :any]}
                      :metric-op op
                      :no-doc true
                      :handler #(handler (assoc % ::credential-operation operation))}}]))
-        [[:create :create-database #'api/create-database]
-         [:delete :delete-database #'api/delete-database]]))
+        [[:create :create-database #'api/create-database "create-database"]
+         [:delete :delete-database #'api/delete-database "delete-database"]
+         [:read :connect-database #'api/connect "connect"]
+         [:read :connect-database #'api/database-exists? "database-exists"]]))
 
 ;; ---------------------------------------------------------------------------
 ;; The embeddable surface

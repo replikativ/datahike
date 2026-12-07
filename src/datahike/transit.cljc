@@ -13,7 +13,7 @@
 
 (def read-handlers
   {"konserve.secret/Secret" (transit/read-handler secret/refuse-serialization)
-   "konserve/secret" (transit/read-handler secret/ref)
+   "konserve/secret" (transit/read-handler secret/data-ref)
    "datahike/Connection"
    (transit/read-handler datahike.readers/connection-from-reader)
    "datahike/Datom"

@@ -1,6 +1,7 @@
 (ns ^:no-doc datahike.credentials
   "Credential handling shared by the two database lifecycle transports."
   (:require [clojure.walk :as walk]
+            [konserve.protocols :as kp]
             [konserve.secret :as secret]
             [konserve.secret.cbor :as secret-cbor]
             [konserve.store :as ks]))
@@ -14,8 +15,38 @@
 (defn protected-config? [config]
   (secret/contains-credential? (:store config)))
 
+(def lifecycle-operations
+  "The requests that may carry store credentials: creating and deleting a
+   database, and connecting to (or checking) one whose access the server does
+   not hold, for example after a restart."
+  #{:create-database :delete-database :connect-database})
+
+(def secret-keys
+  "Store config keys whose values are secret: konserve's credential keys plus
+   keys of backends konserve does not know, such as Azure's. Diagnostics redact
+   them and `without-access` removes them."
+  (into kp/credential-keys
+        #{:account-key :client-secret :connection-string :credential :sas-token
+          :keystore-password :key-password :truststore-password}))
+
+(defn without-access
+  "`config` with its store access removed at any depth: konserve's credential
+   keys, the encryption key, and any other wrapped credential. Identity and
+   settings, such as `:id`, `:backend`, `:path` and the compressor, stay, so a
+   catalog entry or reply still names where the database lives."
+  [config]
+  (cond-> config
+    (map? (:store config))
+    (update :store (fn [store]
+                     (walk/postwalk
+                      (fn [x]
+                        (if (map? x)
+                          (into {} (remove (fn [[k v]] (or (secret-keys k) (secret/credential? v)))) x)
+                          x))
+                      (kp/strip-credentials (ks/wrap-credentials store)))))))
+
 (defn- require-secure! [{:keys [operation authenticated? encrypted?]}]
-  (when-not (and (#{:create-database :delete-database} operation) authenticated? encrypted?)
+  (when-not (and (lifecycle-operations operation) authenticated? encrypted?)
     (throw (ex-info "Store credentials require an authenticated, encrypted connection."
                     {:type ::transport-refused}))))
 
@@ -73,7 +104,8 @@
   "Do not forward a legacy backend's exception from a credential-bearing
    operation. It may have received plain strings from konserve's shim."
   [config error]
-  (if (protected-config? config)
+  (if (or (protected-config? (wrap-config config))
+          (:datahike.http.system/store-access-required? config))
     (let [type (:type (ex-data error))]
       (ex-info "A credential-bearing store operation failed."
                (cond-> {:store-id (get-in config [:store :id])}

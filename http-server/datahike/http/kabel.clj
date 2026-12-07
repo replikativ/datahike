@@ -19,6 +19,7 @@
             [datahike.kabel.cbor-handlers :as cbor]
             [datahike.kabel.handlers :as handlers]
             [datahike.kabel.credentials :as credentials]
+            [datahike.credentials :as dh-credentials]
             [kabel.auth.websocket :as auth]
             [kabel.remote :as remote]
             [kabel.ring-ws :as ring-ws]
@@ -78,6 +79,16 @@
   [{:keys [kabel create-database]}]
   (let [{:keys [store]} kabel]
     (fn [store-id client-config]
+      ;; This server chooses where and how a database is stored. A client's
+      ;; store credentials or encryption settings would be dropped silently,
+      ;; and an unencrypted store created for a client that asked for one, so
+      ;; refuse them instead.
+      (when (or (dh-credentials/protected-config? (dh-credentials/wrap-config client-config))
+                (some #(and (map? %) (contains? % :encryptor))
+                      (tree-seq coll? seq (:store client-config))))
+        (throw (ex-info "The standalone Kabel server chooses the store; it does not accept store credentials or encryption settings from clients."
+                        {:type :datahike.http/unsupported-client-store
+                         :store-id store-id})))
       (let [listener-store
             (case (:backend store)
               :memory {:backend :memory :id store-id}

@@ -825,21 +825,32 @@ checklist grew out of Alex Oloo's proposal in
 
 Datahike wraps strings under known store credential keys. For new configs, use
 `(konserve.secret/secret value)` or `(konserve.secret/ref {:env "DB_PASSWORD"})`.
-The HTTP clients send credential-bearing create and delete requests over HTTPS
-with an Authorization header. The requests use CBOR regardless of the peer's
-usual format. The client uses dedicated credential endpoints and disables
-redirects. A server that predates these endpoints rejects the request. The server
-must see an HTTPS Ring request and an authenticated principal. Development
+The HTTP clients send credential-bearing `create-database`, `delete-database`,
+`connect` and `database-exists?` requests over HTTPS with an Authorization
+header. The requests use CBOR regardless of the peer's usual format. The client
+uses dedicated endpoints (`create-database-credentials`,
+`delete-database-credentials`, `connect-credentials`,
+`database-exists-credentials`) and disables redirects. A server that predates
+these endpoints rejects the request; a client that predates them sends
+credentials to the ordinary endpoints, which refuse them. The server must see
+an HTTPS Ring request and an authenticated principal. Development
 authentication does not qualify.
 
-For Kabel, configure the standalone listener with `:kabel {:tls {:keystore
-... :key-password ...}}` alongside its JWT configuration. Use
-`datahike.kabel.credentials/client-middleware` with the client's authentication
-options inside `kabel.remote/middleware`. The middleware encodes credentials
-on the selected WSS connection after Kabel confirms authentication. Dedicated
-RPC names keep the payload out of older lifecycle handlers. Embedded
-Kabel servers can install `datahike.kabel.credentials/server-middleware` after
-authentication on a TLS-only listener.
+The server keeps credentials it receives in memory, for later calls on the same
+database, and never writes them to the catalog. After a restart it holds none:
+a client that sent credentials when it created a database sends them again
+when it connects. Catalog entries keep the store's identity and settings, such
+as a file store's `:path`, so the pg listener can reopen databases that need no
+credentials.
+
+Over Kabel, use `datahike.kabel.credentials/client-middleware` with the client's
+authentication options inside `kabel.remote/middleware`. The middleware encodes
+credentials on the selected WSS connection after Kabel confirms authentication.
+Dedicated RPC names keep the payload out of older lifecycle handlers. An
+embedded Kabel server that opens stores from the client's config can install
+`datahike.kabel.credentials/server-middleware` after authentication on a
+TLS-only listener. The standalone Kabel listener chooses each database's store
+itself, so it refuses store credentials and encryption settings from clients.
 
 The server refuses incoming credential refs by default. Supply
 `:allow-store-secret-ref` as a function of the requested config and the ref

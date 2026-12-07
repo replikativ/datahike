@@ -7,12 +7,21 @@ When something is added, it's typically marked *Experimental*. When the API cont
 ## 0.8
 
 - **Store credentials redact in connection configs** — Datahike wraps inline
-  credentials, refuses literal secrets in data codecs, and accepts them in
-  authenticated HTTPS and WSS create/delete requests. These requests use
-  dedicated `-credentials` endpoints and Kabel RPC names, so a server that
-  predates them rejects the request instead of storing the credentials. The
-  server keeps the credentials in memory, and catalog entries keep the reduced
-  database config. (0.8.NNNN, [#1272])
+  credentials, refuses literal secrets in data codecs, and accepts them only in
+  create and delete requests over authenticated HTTPS or WSS, and in connect
+  requests over authenticated HTTPS. These
+  use dedicated `-credentials` endpoints and Kabel RPC names: a server that
+  predates them rejects such a request, and a client that predates them sends
+  credentials on the old endpoints, which a new server refuses. The server
+  keeps received credentials in memory only, so after a restart a client sends
+  them again on connect. Catalog entries keep the store's identity and
+  settings, such as a file store's path, without credentials. References a
+  request names are resolved only through the server's
+  `:allow-store-secret-ref`. The standalone Kabel server refuses client store
+  credentials and encryption settings, since it chooses the store itself.
+  Backends that have not adopted `konserve.secret` still receive plain
+  strings, and their own error messages can still contain them.
+  (0.8.NNNN, [#1272])
 
 - **Commits no longer record the connecting process's store credentials** —
   every head and commit record stored the full config of the process that

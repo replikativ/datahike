@@ -174,7 +174,7 @@
                                   datahike.remote.RemoteEntity       (transit/write-handler "datahike/Entity" map-without-remote)})
 
      (def transit-read-handlers {"konserve.secret/Secret" (transit/read-handler secret/refuse-serialization)
-                                 "konserve/secret" (transit/read-handler secret/ref)
+                                 "konserve/secret" (transit/read-handler secret/data-ref)
                                  "datahike/Connection"   (transit/read-handler remote-connection)
                                  "datahike/Datom"        (transit/read-handler datom-from-vec)
                                  "datahike/TxReport"     (transit/read-handler datahike.db/map->TxReport)

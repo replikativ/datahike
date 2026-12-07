@@ -146,6 +146,13 @@
                              (pg/remove-database! server name))
                            (swap! opened dissoc name)
                            (release! connections conn)))))
+          ;; Errors are sanitized against the config the listener opened with,
+          ;; which includes the deployment's overrides, not the catalog entry.
+          sanitizing-config (fn [entry]
+                              (try
+                                (effective-config (assoc listener-config :create-database (:create-database config)) entry)
+                                (catch Throwable _
+                                  (assoc (:config entry) ::system/store-access-required? true))))
           add-event! (fn [entry event]
                        (try
                          (add! entry)
@@ -155,7 +162,7 @@
                            ;; failed HTTP create/rollback; expose the degraded
                            ;; listener loudly and retry on the next server start.
                            (log/error :datahike/pg-catalog-add-failed
-                                      (ex-message (credentials/store-error (:config entry) e))
+                                      (ex-message (credentials/store-error (sanitizing-config entry) e))
                                       {:event event
                                        :database (:name entry)
                                        :store-id (:store-id entry)

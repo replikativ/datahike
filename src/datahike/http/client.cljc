@@ -58,11 +58,21 @@
            (lower base)
            (when token {"authorization" (str "token " (secret/reveal token))}))))
 
+(def ^:private credential-endpoints
+  "For each call that may carry store credentials, by its ordinary endpoint: the
+   dedicated endpoint it uses when it does, and the operation its frame names.
+   A server that predates these endpoints rejects the request."
+  {"create-database"        ["create-database-credentials" :create-database]
+   "create-database-writer" ["create-database-credentials" :create-database]
+   "delete-database"        ["delete-database-credentials" :delete-database]
+   "delete-database-writer" ["delete-database-credentials" :delete-database]
+   "connect"                ["connect-credentials" :connect-database]
+   "database-exists"        ["database-exists-credentials" :connect-database]})
+
 (defn- lifecycle-payload [operation method endpoint url headers data]
   (when-not (and (= :post method)
-                 (#{:create-database :delete-database} operation)
-                 (= endpoint (str (name operation) "-credentials")))
-    (throw (ex-info "Secret transport is limited to database create and delete endpoints."
+                 (some #{[endpoint operation]} (vals credential-endpoints)))
+    (throw (ex-info "Secret transport is limited to database create, delete and connect endpoints."
                     {:type ::credentials/transport-refused})))
   (let [https? (try
                  (= "https" #?(:clj (some-> (java.net.URI. url) .getScheme str/lower-case)
@@ -367,19 +377,26 @@
         out))))
 
 (defn request-lifecycle
-  "Send a database create or delete request. Credential-bearing configs use
-   CBOR over HTTPS with an authorization header and redirects disabled."
-  [operation endpoint remote-peer data]
+  "Send a database create, delete or connect request. Credential-bearing configs
+   use the dedicated endpoint, CBOR over HTTPS with an authorization header and
+   redirects disabled. `_operation` is kept for callers; the endpoint decides."
+  [_operation endpoint remote-peer data]
   (let [protected? (credential-config? data)
-        endpoint (if protected? (str (name operation) "-credentials") endpoint)
-        request #(request-cbor :post endpoint remote-peer data @cbor-registry
-                               (when protected? operation))]
+        [secure-endpoint operation] (get credential-endpoints endpoint)
+        request #(if protected?
+                   (if secure-endpoint
+                     (request-cbor :post secure-endpoint remote-peer data @cbor-registry operation)
+                     (throw (ex-info "This call cannot carry store credentials."
+                                     {:type ::credentials/transport-refused})))
+                   (request-cbor :post endpoint remote-peer data @cbor-registry nil))]
     #?(:clj (request)
        :cljs (try
                (request)
                (catch :default e
                  (doto (async/promise-chan)
                    (async/put! e)))))))
+
+(declare without-credentials)
 
 (defn get-remote [args]
   (let [remotes (remove nil?
@@ -396,8 +413,11 @@
         ;; count as two peers. It adds headers; it does not name a peer.
         peers   (set (map #(dissoc % :headers-fn) remotes))]
     (if (> (count peers) 1)
-      (throw (ex-info "Arguments refer to more than one remote-peer." {:remotes peers
-                                                                       :args args}))
+      ;; The error names the peers by their URLs and the arguments as they
+      ;; would be sent: no tokens, and credentials wrapped.
+      (throw (ex-info "Arguments refer to more than one remote-peer."
+                      {:remotes (set (map #(dissoc % :token) peers))
+                       :args (without-credentials (vec args))}))
       (first remotes))))
 
 (defn- without-credentials
@@ -648,7 +668,7 @@
                                                    :cbor request-cbor} (or ~'format :cbor))
                                                  ~(if referentially-transparent? :get :post)
                                                  ~(api/->url n) remote/*remote-peer* ~'data)]
-                                   (if (#{'create-database 'delete-database} n)
+                                   (if (#{'create-database 'delete-database 'connect 'database-exists?} n)
                                      `(if (credential-config? ~'data)
                                         (request-lifecycle ~(keyword n) ~(api/->url n)
                                                            remote/*remote-peer* ~'data)
@@ -668,7 +688,7 @@
      [method end-point args operation]
      (let [remote-peer (get-remote args)
            data (without-credentials (vec args))
-           result (if operation
+           result (if (and operation (credential-config? data))
                     (request-lifecycle operation end-point remote-peer data)
                     (request-cbor method end-point remote-peer data))]
        (if (= :create-database operation)
@@ -922,7 +942,7 @@
             `(defn ~(with-meta n {:arglists (list 'quote (api/malli-schema->argslist args)) :doc doc})
                [& ~'args]
                ~(if supports-remote?
-                  `(remote-call ~(if referentially-transparent? :get :post) ~(api/->url n) ~'args ~(when (#{'create-database 'delete-database} n) (keyword n)))
+                  `(remote-call ~(if referentially-transparent? :get :post) ~(api/->url n) ~'args ~(when (#{'create-database 'delete-database 'connect 'database-exists?} n) (keyword n)))
                   `(throw (ex-info (str ~(str n) " is not supported for remote connections.")
                                    {:type :remote-not-supported :function ~(str n)}))))))))
 

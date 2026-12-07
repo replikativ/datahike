@@ -64,7 +64,10 @@
     (is (not (contains-password? cfg)))
     (is (every? #(some? (error-of (fn [] (% cfg)))) formatters))
     (is (some? (error-of #(j/write-value-as-string {s :value} json/mapper))))
-    (is (= r (j/read-value (j/write-value-as-string r json/mapper) json/mapper)))
+    (testing "a reference read back from the wire keeps its descriptor but is untrusted"
+      (let [decoded (j/read-value (j/write-value-as-string r json/mapper) json/mapper)]
+        (is (= (secret/data-ref (secret/descriptor r)) decoded))
+        (is (not (secret/trusted-ref? decoded)))))
     (let [error (routes/error-response (ex-info "test error" {:arbitrary [s] :ref r
                                                               :datom (datom/datom 1 :credential s 2 true)}))]
       (is (not (contains-password? error)))
@@ -126,16 +129,18 @@
         id (get-in db-config [:store :id])
         token "http-test-auth"
         allowed-ref {:env "DATAHIKE_TEST_PASSWORD"}
-        app (server/start-server
-             (merge keystore {:host "127.0.0.1" :http? false :ssl-port 0 :join? false
-                              :metrics false :token token :system-db system-config
-                              :allow-store-secret-ref
-                              (fn [cfg descriptor]
-                                (when (and (= id (get-in cfg [:store :id]))
-                                           (= allowed-ref descriptor))
-                                  (secret/secret password)))}))
+        start! #(server/start-server
+                 (merge keystore {:host "127.0.0.1" :http? false :ssl-port 0 :join? false
+                                  :metrics false :token token :system-db system-config
+                                  :allow-store-secret-ref
+                                  (fn [cfg descriptor]
+                                    (when (and (= id (get-in cfg [:store :id]))
+                                               (= allowed-ref descriptor))
+                                      (secret/secret password)))}))
+        app (atom (start!))
         tls-client (http/client (assoc http/default-client-opts :ssl-context tls :follow-redirects :never))
-        peer {:backend :datahike-server :url (str "https://127.0.0.1:" (local-port app)) :token token}
+        peer-of (fn [app] {:backend :datahike-server :url (str "https://127.0.0.1:" (local-port app)) :token token})
+        peer (peer-of @app)
         request http/request]
     (try
       (with-redefs [http/request (fn [opts]
@@ -168,34 +173,65 @@
               (is (= id (first (:store-id conn))))
               (is (client/database-exists? (assoc created :remote-peer peer)))
               (is (not (contains-password? created)))
-              ;; The reply and the catalog keep identity and settings (such as
-              ;; the compressor), never access details.
-              (is (= (select-keys (:store db-config) [:id :backend])
-                     (select-keys (:store created) [:id :backend])))
-              (is (empty? (dissoc (:store created) :id :backend :config)))
-              (let [entry (some #(when (= (str id) (:store-id %)) %) (system/entries catalog))
-                    stored (get-in entry [:config :store])]
-                (is (= {:backend :file :id id} (select-keys stored [:backend :id])))
-                (is (empty? (dissoc stored :id :backend :config)))
-                (is (not (contains-password? entry))))
+              (testing "the caller keeps its own access"
+                (is (= password (secret/reveal (get-in created [:store :password])))))
+              (testing "the catalog keeps identity and settings such as the path, never access"
+                (let [entry (some #(when (= (str id) (:store-id %)) %) (system/entries catalog))
+                      stored (get-in entry [:config :store])]
+                  (is (= (select-keys (:store db-config) [:backend :id :path])
+                         (select-keys stored [:backend :id :path])))
+                  (is (not (contains? stored :password)))
+                  (is (nil? (get-in stored [:config :encoding :encryptor :key])))
+                  (is (not (contains-password? entry)))))
               (let [duplicate (error-of #(client/create-database (assoc db-config :remote-peer peer)))]
                 (is (some? duplicate))
                 (is (not (contains-password? duplicate))))
               (finally
                 (client/release conn)
                 (d/release catalog))))
-          (is (nil? @(writer/delete-database (assoc db-config :writer peer))))
+          (testing "after a restart, a client that sends its credentials reopens the database"
+            (server/stop-server @app)
+            (reset! app (start!))
+            (let [peer (peer-of @app)
+                  cfg (assoc db-config :remote-peer peer)]
+              (testing "without its credentials, the encrypted store stays closed"
+                (is (some? (error-of #(client/connect (update cfg :store dissoc :password :config))))))
+              (let [conn (client/connect cfg)]
+                (try
+                  (is (client/database-exists? cfg))
+                  (is (= id (first (:store-id conn))))
+                  (is (some? (client/transact conn [{:db/ident :credential/after-restart}])))
+                  (finally (client/release conn))))))
+          (is (nil? @(writer/delete-database (assoc db-config :writer (peer-of @app)))))
           (is (not (d/database-exists? db-config))))
+        (testing "the public create API applies :initial-tx through the HTTP writer"
+          (let [cfg (assoc (database-config) :writer (peer-of @app)
+                           :schema-flexibility :read
+                           :initial-tx [{:db/id -1 :credential/probe "initial"}])]
+            (try
+              (let [created (d/create-database cfg)]
+                (is (not (contains-password? created)))
+                (is (= password (secret/reveal (get-in created [:store :password])))))
+              (finally (d/delete-database (dissoc cfg :writer))))))
+        (testing "an Azure connection string travels only through the credential transport"
+          (let [account-key "AccountKey=credential-fixture-azure-key"
+                cfg {:store {:backend :memory :id (random-uuid) :connection-string account-key}
+                     :remote-peer (peer-of @app)}
+                created (client/create-database cfg)]
+            (try
+              (is (not (str/includes? (pr-str created) account-key)))
+              (is (not (contains? (:store created) :connection-string)))
+              (finally (client/delete-database cfg)))))
         (testing "the public HTTP client sends refs only through the allowlist"
           (let [cfg (-> db-config
-                        (assoc :remote-peer peer)
+                        (assoc :remote-peer (peer-of @app))
                         (assoc-in [:store :password] (secret/ref allowed-ref)))
                 created (client/create-database cfg)]
             (is (= id (get-in created [:store :id])))
             (is (not (contains-password? created)))
             (is (nil? (client/delete-database cfg))))))
       (finally
-        (server/stop-server app)
+        (server/stop-server @app)
         (d/delete-database db-config)
         (d/delete-database system-config)
         (fs/delete! dir)))))
@@ -242,3 +278,59 @@
             (<?? S (peer/stop client))
             (http-kabel/stop! server)
             (d/delete-database db-config)))))))
+
+(deftest standalone-kabel-refuses-client-store-credentials
+  ;; The shipped factory, not a replaced one: the listener chooses the store.
+  (let [[keystore tls] (tls-fixture)
+        port (with-open [socket (ServerSocket. 0)] (.getLocalPort socket))
+        jwt-key "kabel-tls-fixture-signing-key"
+        token (jwt/sign-hs256 jwt-key {:sub "tester" :exp (+ (quot (System/currentTimeMillis) 1000) 300)})
+        server-id (random-uuid)
+        client (peer/client-peer
+                S (random-uuid)
+                (comp kabel-remote/middleware
+                      (kabel-credentials/client-middleware {:token token}))
+                kabel-cbor/datahike-cbor-middleware)
+        writer-config {:backend :kabel :peer-id server-id :local-peer client}
+        manager (ClientManager/createClient)
+        connect! kabel-client/client-connect!]
+    (.put (.getProperties manager) ClientProperties/SSL_ENGINE_CONFIGURATOR
+          (SslEngineConfigurator. tls true false false))
+    (with-redefs [kabel-client/client-connect! (fn [S url id rd wr] (connect! S url id rd wr manager))]
+      (let [server (http-kabel/start! {:kabel {:host "127.0.0.1" :port port :peer-id server-id
+                                               :jwt {:alg :HS256 :secret jwt-key}
+                                               :tls keystore :store {:backend :memory}}})]
+        (try
+          (<?? S (kabel-remote/connect S client (:url server)))
+          (doseq [store [{:backend :memory :id (random-uuid) :password password}
+                         {:backend :memory :id (random-uuid)
+                          :config {:encoding {:encryptor {:type :aes-gcm :key (apply str (repeat 64 "b"))}}}}]]
+            (let [e (error-of #(deref (writer/create-database {:store store :writer writer-config})))]
+              (is (some? e))
+              (is (str/includes? (str (ex-message e) (pr-str (ex-data e))) "does not accept store credentials"))
+              (is (not (contains-password? e)))
+              (is (nil? (handlers/get-connection-for-store (:id store))))))
+          (testing "a client without store settings still creates its database"
+            (let [id (random-uuid)
+                  reply @(writer/create-database {:store {:backend :memory :id id} :writer writer-config})]
+              (is (= true (:success reply)))
+              (is (:success @(writer/delete-database {:store {:backend :memory :id id} :writer writer-config})))))
+          (finally
+            (<?? S (peer/stop client))
+            (http-kabel/stop! server)))))))
+
+(deftest diagnostics-redact-pg-users-and-mixed-peer-errors
+  (testing "the pg listener's users keep their names, not their passwords"
+    (let [redacted (routes/redact {:pg-listener {:users {"app" "pg-fixture-password"}}})]
+      (is (= {"app" "REDACTED"} (get-in redacted [:pg-listener :users])))))
+  (testing "a mixed-peer error carries neither tokens nor credentials"
+    (let [e (error-of #(client/get-remote
+                        [{:store {:backend :memory :id (random-uuid) :password password}
+                          :remote-peer {:backend :datahike-server :url "https://a.invalid" :token "token-a"}}
+                         (reify datahike.remote/PRemotePeer
+                           (-remote-peer [_] {:backend :datahike-server :url "https://b.invalid" :token "token-b"}))]))
+          text (pr-str (ex-data e))]
+      (is (some? e))
+      (is (not (str/includes? text "token-a")))
+      (is (not (str/includes? text "token-b")))
+      (is (not (contains-password? (ex-data e)))))))
