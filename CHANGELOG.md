@@ -46,7 +46,7 @@ When something is added, it's typically marked *Experimental*. When the API cont
   The pg-datahike listener then asks for a deployment-side override for it
   before connecting, as it already does for other redacted values. Catalog
   entries written before this change keep what they hold.
-  (0.8, [#TODO])
+  (0.8, [#1271])
 
 - The relational query engine terminates on finite left-recursive reachability
   queries, including cyclic graphs and rules with required inputs. Positive
@@ -1572,6 +1572,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 - generalize interface to indices
 - integration factui/reactive?
 
+[#1271]: https://github.com/replikativ/datahike/pull/1271
 [#1270]: https://github.com/replikativ/datahike/pull/1270
 [#1268]: https://github.com/replikativ/datahike/pull/1268
 [#1237]: https://github.com/replikativ/datahike/pull/1237
