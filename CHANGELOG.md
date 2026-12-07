@@ -8,9 +8,11 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 - **Store credentials redact in connection configs** — Datahike wraps inline
   credentials, refuses literal secrets in data codecs, and accepts them in
-  authenticated HTTPS and WSS create/delete requests. The server keeps the
-  credentials in memory, and catalog entries keep the reduced database config.
-  (0.8.NNNN, [#1272])
+  authenticated HTTPS and WSS create/delete requests. These requests use
+  dedicated `-credentials` endpoints and Kabel RPC names, so a server that
+  predates them rejects the request instead of storing the credentials. The
+  server keeps the credentials in memory, and catalog entries keep the reduced
+  database config. (0.8.NNNN, [#1272])
 
 - **Commits no longer record the connecting process's store credentials** —
   every head and commit record stored the full config of the process that
