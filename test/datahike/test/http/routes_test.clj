@@ -413,3 +413,24 @@
         (is (= 5 (get-in body [:ex-data :timeout-ms]))))
       (finally
         (.stop server)))))
+
+(deftest redact-blanks-secret-keys-and-embedded-credentials
+  (testing "credentials inside strings, under any key, blank the whole string"
+    (doseq [s ["jdbc:postgresql://db.example.com/app?user=u&password=pw"
+               "jdbc:sqlserver://db.example.com;databaseName=app;password=pw"
+               "postgresql://user:pw@db.example.com:5432/app"
+               "redis://:pw@cache.example.com:6379"
+               "https://account.blob.core.windows.net/c?sv=2024&sig=abc"]]
+      (testing s
+        (is (= "REDACTED" (routes/redact s)))
+        (is (= {:store {:uri "REDACTED"}} (routes/redact {:store {:uri s}}))))))
+  (testing "strings without a credential are kept"
+    (doseq [s ["jdbc:postgresql://db.example.com:5432/app?user=u"
+               "http://localhost:8080/path@segment"
+               "redis://cache.example.com:6379"
+               "/var/lib/datahike/db"
+               "s3://bucket/prefix"]]
+      (is (= s (routes/redact s)) s)))
+  (testing "secret keys, including S3 session tokens"
+    (is (= {:store {:backend :s3 :access-key "REDACTED" :secret "REDACTED" :session-token "REDACTED"}}
+           (routes/redact {:store {:backend :s3 :access-key "a" :secret "b" :session-token "c"}})))))

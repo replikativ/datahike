@@ -13,7 +13,9 @@
                     :store {:backend :jdbc
                             :id store-id
                             :password "database-password"
-                            :client-secret "cloud-secret"}
+                            :client-secret "cloud-secret"
+                            :jdbcUrl "jdbc:postgresql://db.example.com/accounts?user=app&password=url-secret"
+                            :session-token "session-secret"}
                     :remote-peer {:token "remote-token"}
                     :writer {:token "writer-token"}}]
     (try
@@ -28,6 +30,12 @@
         (is (inst? (:created-at entry)))
         (is (= "REDACTED" (get-in entry [:config :store :password])))
         (is (= "REDACTED" (get-in entry [:config :store :client-secret])))
+        (is (= "REDACTED" (get-in entry [:config :store :jdbcUrl]))
+            "a password inside a URL redacts the whole URL")
+        (is (= "REDACTED" (get-in entry [:config :store :session-token])))
+        (is (not-any? #(.contains (pr-str (:config entry)) ^String %)
+                      ["database-password" "cloud-secret" "url-secret" "session-secret"])
+            "no credential value survives anywhere in the catalog entry")
         (is (not (contains? (:config entry) :remote-peer)))
         (is (not (contains? (:config entry) :writer))))
 

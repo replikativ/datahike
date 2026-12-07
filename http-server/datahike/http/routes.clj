@@ -70,14 +70,29 @@
   "Config keys whose values must never leave the server in an error body."
   #{:token :secret :access-key :secret-key :password
     :account-key :api-key :client-secret :connection-string
-    :credential :credentials :private-key :sas-token})
+    :credential :credentials :private-key :sas-token :session-token})
+
+(def ^:private embedded-secret
+  "A string that carries a credential inside it, whatever key it sits under:
+   URL userinfo with a password (`redis://:pw@host`, `postgresql://u:pw@h/db`)
+   or a password-like parameter (`jdbc:postgresql://h/db?user=u&password=pw`,
+   `jdbc:sqlserver://h;password=pw`). konserve-jdbc's `:jdbcUrl` and
+   konserve-redis's `:uri` take both forms."
+  #"(?i)(://[^/@\s:]*:[^/@\s]+@|[?&;](password|pwd|pass|secret|token|sig|signature)=)")
+
+(defn- embeds-secret? [s]
+  (boolean (re-find embedded-secret s)))
 
 (defn redact
-  "`x` with secret-valued keys blanked, at any depth."
+  "`x` with secrets blanked, at any depth: the values of secret keys, and any
+   string with a credential embedded in it. Either becomes the whole string
+   \"REDACTED\", the marker the pg-datahike listener asks deployment overrides
+   to resolve before it connects."
   [x]
-  (cond (map? x)  (into {} (map (fn [[k v]] [k (if (secret-keys k) "REDACTED" (redact v))])) x)
-        (coll? x) (into (empty x) (map redact) x)
-        :else     x))
+  (cond (map? x)    (into {} (map (fn [[k v]] [k (if (secret-keys k) "REDACTED" (redact v))])) x)
+        (coll? x)   (into (empty x) (map redact) x)
+        (string? x) (if (embeds-secret? x) "REDACTED" x)
+        :else       x))
 
 (defn error-response
   "The 500 body the clients decode into a throwable: message plus ex-data,
