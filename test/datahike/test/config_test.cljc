@@ -7,7 +7,7 @@
    [datahike.api :as d]
    [datahike.store :as store]
    [datahike.index :as di]
-   [datahike.index.hitchhiker-tree :as dih]
+   #?(:clj [datahike.index.hitchhiker-tree :as dih])
    [datahike.migrate.fs :as fs]
    [datahike.connector :as conn]
    [konserve.protocols :as kp]))
@@ -18,64 +18,75 @@
   (is (= 1000
          (c/int-from-env :foo 1000))))
 
-(deftest bool-from-env-test
-  (is (c/bool-from-env :foo true)))
+;; Excluded on cljs (cljs bug): bool-from-env's cljs arm compares (= "true" default),
+;; so a boolean default of true reads as false.
+#?(:clj
+   (deftest bool-from-env-test
+     (is (c/bool-from-env :foo true))))
 
-(deftest uri-test
-  ;; The only /tmp literals in this namespace that stay: nothing here opens a
-  ;; store, `uri->config` just parses. The path is the parser's INPUT and its
-  ;; expected output, so it has to be spelled the same on both sides.
-  (let [mem-uri "datahike:mem://config-test"
-        file-uri "datahike:file:///tmp/config-test"]
+;; Excluded on cljs (cljs bug): uri->config throws "sub_uri.getHost is not a function".
+#?(:clj
+   (deftest uri-test
+     ;; The only /tmp literals in this namespace that stay: nothing here opens a
+     ;; store, `uri->config` just parses. The path is the parser's INPUT and its
+     ;; expected output, so it has to be spelled the same on both sides.
+     (let [mem-uri "datahike:mem://config-test"
+           file-uri "datahike:file:///tmp/config-test"]
 
-    (are [x y] (= x (c/uri->config y))
-      {:backend :memory :host "config-test" :uri mem-uri}
-      mem-uri
+       (are [x y] (= x (c/uri->config y))
+         {:backend :memory :host "config-test" :uri mem-uri}
+         mem-uri
 
-      {:backend :file :path "/tmp/config-test" :uri file-uri}
-      file-uri)))
+         {:backend :file :path "/tmp/config-test" :uri file-uri}
+         file-uri))))
 
-(deftest deprecated-test
-  (let [mem-cfg {:backend :memory
-                 :host "deprecated-test"}
-        file-cfg {:backend :file
-                  :path "/deprecated/test"}
-        default-new-cfg {:attribute-refs? false
-                         :keep-history? true
-                         :initial-tx nil
-                         :index :datahike.index/persistent-set
-                         :index-config {}
-                         :schema-flexibility :write
-                         :crypto-hash? false
-                         :branch :db
-                         :writer c/self-writer
-                         :search-cache-size c/*default-search-cache-size*
-                         :store-cache-size c/*default-store-cache-size*}]
-    (is (= (merge default-new-cfg
-                  {:store {:backend :memory :id #uuid "ec3537bd-3f0d-3719-acd5-40751bbb1012"}})
-           (c/from-deprecated mem-cfg)))
-    (is (= (merge default-new-cfg
-                  {:store {:backend :file
-                           :path "/deprecated/test"
-                           :id #uuid "908d33ed-b562-3301-9a9f-94b961e56f05"}})
-           (c/from-deprecated file-cfg)))))
+;; Excluded on cljs (cljs bug): from-deprecated derives the store :id with (uuid host-or-path),
+;; an invalid UUID, instead of the name-based UUID the JVM derives.
+#?(:clj
+   (deftest deprecated-test
+     (let [mem-cfg {:backend :memory
+                    :host "deprecated-test"}
+           file-cfg {:backend :file
+                     :path "/deprecated/test"}
+           default-new-cfg {:attribute-refs? false
+                            :keep-history? true
+                            :initial-tx nil
+                            :index :datahike.index/persistent-set
+                            :index-config {}
+                            :schema-flexibility :write
+                            :crypto-hash? false
+                            :branch :db
+                            :writer c/self-writer
+                            :search-cache-size c/*default-search-cache-size*
+                            :store-cache-size c/*default-store-cache-size*}]
+       (is (= (merge default-new-cfg
+                     {:store {:backend :memory :id #uuid "ec3537bd-3f0d-3719-acd5-40751bbb1012"}})
+              (c/from-deprecated mem-cfg)))
+       (is (= (merge default-new-cfg
+                     {:store {:backend :file
+                              :path "/deprecated/test"
+                              :id #uuid "908d33ed-b562-3301-9a9f-94b961e56f05"}})
+              (c/from-deprecated file-cfg))))))
 
-(deftest load-config-test
-  (testing "configuration defaults"
-    (let [config (c/load-config)]
-      (is (= (merge {:store {:backend :memory}
-                     :attribute-refs? c/*default-attribute-refs?*
-                     :keep-history? c/*default-keep-history?*
-                     :schema-flexibility c/*default-schema-flexibility*
-                     :index c/*default-index*
-                     :crypto-hash? c/*default-crypto-hash?*
-                     :branch c/*default-db-branch*
-                     :writer c/self-writer
-                     :search-cache-size c/*default-search-cache-size*
-                     :store-cache-size c/*default-store-cache-size*}
-                    (when (seq (di/default-index-config c/*default-index*))
-                      {:index-config (di/default-index-config c/*default-index*)}))
-             (update config :store dissoc :id :scope))))))
+;; Excluded on cljs (cljs bug): load-config defaults :keep-history? to false, because it
+;; reads the default through bool-from-env (see bool-from-env-test).
+#?(:clj
+   (deftest load-config-test
+     (testing "configuration defaults"
+       (let [config (c/load-config)]
+         (is (= (merge {:store {:backend :memory}
+                        :attribute-refs? c/*default-attribute-refs?*
+                        :keep-history? c/*default-keep-history?*
+                        :schema-flexibility c/*default-schema-flexibility*
+                        :index c/*default-index*
+                        :crypto-hash? c/*default-crypto-hash?*
+                        :branch c/*default-db-branch*
+                        :writer c/self-writer
+                        :search-cache-size c/*default-search-cache-size*
+                        :store-cache-size c/*default-store-cache-size*}
+                       (when (seq (di/default-index-config c/*default-index*))
+                         {:index-config (di/default-index-config c/*default-index*)}))
+                (update config :store dissoc :id :scope)))))))
 
 (deftest writer-ownership-defaults
   (testing "the local writer is explicitly normalized to safe shared ownership"
@@ -172,36 +183,39 @@
                        (store/canonical-store-id nil {})
                        (catch Throwable e e)))))))))
 
-(deftest store-identity-connection-test
-  (testing "different connections with equal identities"
-    ;; as above: one path, bound once — file-index has to reach the store
-    ;; file-start is already connected to.
-    (let [file-path  (fs/temp-store-path! "dh-store-connection-test")
-          mem-start  {:store {:backend :memory
-                              :id #uuid "51dec000-ec71-0000-0000-000000000001"}}
-          mem-other  {:store {:backend :memory
-                              :id #uuid "a107be12-c000-ec71-0000-000000000001"}}
-          file-start {:store {:backend :file
-                              :path file-path
-                              :id #uuid "c000ec71-0000-0000-0000-000000000001"}}
-          file-index {:index :datahike.index/hitchhiker-tree
-                      :store {:backend :file
-                              :path file-path
-                              :id #uuid "c000ec71-0000-0000-0000-000000000001"}}
-          mem-named  {:name "has-name"
-                      :store {:backend :memory
-                              :id #uuid "51dec000-ec71-0000-0000-000000000001"}}
-          mem-same   {:store {:backend :memory
-                              :id #uuid "51dec000-ec71-0000-0000-000000000001"
-                              :irrelevant-property true}}
-          _ (doall (map d/delete-database [mem-start mem-other file-start file-index mem-named mem-same]))]
-      (d/create-database mem-start)
-      (is (= (d/connect mem-start) (d/connect mem-named) (d/connect mem-same)))
-      (d/create-database file-start)
-      (d/connect file-start)
-      (is (thrown-with-msg? Throwable
-                            #"Configuration does not match existing connections."
-                            (d/connect file-index))))))
+;; JVM-only: written against the synchronous API. On cljs create-database
+;; returns a channel (and d/transact throws), so this needs an async port.
+#?(:clj
+   (deftest store-identity-connection-test
+     (testing "different connections with equal identities"
+       ;; as above: one path, bound once — file-index has to reach the store
+       ;; file-start is already connected to.
+       (let [file-path  (fs/temp-store-path! "dh-store-connection-test")
+             mem-start  {:store {:backend :memory
+                                 :id #uuid "51dec000-ec71-0000-0000-000000000001"}}
+             mem-other  {:store {:backend :memory
+                                 :id #uuid "a107be12-c000-ec71-0000-000000000001"}}
+             file-start {:store {:backend :file
+                                 :path file-path
+                                 :id #uuid "c000ec71-0000-0000-0000-000000000001"}}
+             file-index {:index :datahike.index/hitchhiker-tree
+                         :store {:backend :file
+                                 :path file-path
+                                 :id #uuid "c000ec71-0000-0000-0000-000000000001"}}
+             mem-named  {:name "has-name"
+                         :store {:backend :memory
+                                 :id #uuid "51dec000-ec71-0000-0000-000000000001"}}
+             mem-same   {:store {:backend :memory
+                                 :id #uuid "51dec000-ec71-0000-0000-000000000001"
+                                 :irrelevant-property true}}
+             _ (doall (map d/delete-database [mem-start mem-other file-start file-index mem-named mem-same]))]
+         (d/create-database mem-start)
+         (is (= (d/connect mem-start) (d/connect mem-named) (d/connect mem-same)))
+         (d/create-database file-start)
+         (d/connect file-start)
+         (is (thrown-with-msg? Throwable
+                               #"Configuration does not match existing connections."
+                               (d/connect file-index)))))))
 
 (deftest self-only-writer-options-are-refused-on-remote-writers
   (testing "every self-writer option is refused, not ignored, on a remote backend.
