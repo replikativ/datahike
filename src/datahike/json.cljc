@@ -9,7 +9,8 @@
             [datahike.db.interface :as dbi]
             [datahike.schema :as s]
             [jsonista.core :as j]
-            [jsonista.tagged :as jt])
+            [jsonista.tagged :as jt]
+            [konserve.secret :as secret])
   #?(:clj
      (:import [datahike.datom Datom]
               [datahike.impl.entity Entity]
@@ -35,7 +36,17 @@
     (.writeRawValue gen (j/write-value-as-string (f x) mapper))))
 
 (def json-base-handlers
-  {clojure.lang.Keyword
+  {konserve.secret.Secret
+   {:tag "!konserve.secret/Secret"
+    :encode (fn [x _] (secret/refuse-serialization x))
+    :decode secret/refuse-serialization}
+
+   konserve.secret.SecretRef
+   {:tag "!konserve/secret"
+    :encode (write-to-generator secret/ref-data)
+    :decode secret/ref}
+
+   clojure.lang.Keyword
    {:tag    "!kw"
     :encode jt/encode-keyword
     :decode keyword}

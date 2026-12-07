@@ -126,7 +126,10 @@
                  :alias :build
                  :fn prep-lib}
 
- :aliases {;; Development
+ :aliases {;; Development override while the credentials API awaits a release.
+           :dev-secret {:override-deps {org.replikativ/konserve
+                                        {:local/root "../../../../konserve/.claude/worktrees/secret"}}}
+           ;; Development
 
            :1.9 {:override-deps {org.clojure/clojure {:mvn/version "1.9.0"}}}
 

@@ -4,9 +4,12 @@
             [clojure.string :as str]
             [clojure.spec.alpha :as s]
             [datahike.env :refer [env]]
+            [datahike.credentials :as credentials]
             [datahike.tools :as dt]
             [datahike.store :as ds]
             [datahike.index :as di]
+            [konserve.secret :as secret]
+            [konserve.store :as ks]
             [replikativ.logging :as log])
   (:import #?(:clj [java.net URI]
               :cljs [goog.Uri])))
@@ -203,7 +206,8 @@
       :or {schema-on-read false
            index *default-index*
            temporal-index true}}]
-  {:store (merge {:backend backend}
+  {:store (ks/wrap-credentials
+           (merge {:backend backend}
                  (case backend
                    :memory {:id (or id
                                     (when (or host path)
@@ -227,7 +231,7 @@
                                   (when path
                                     #?(:clj (java.util.UUID/nameUUIDFromBytes
                                              (.getBytes ^String (str path) "UTF-8"))
-                                       :cljs (uuid path))))}))
+                                       :cljs (uuid path))))})))
    :index index
    :index-config (di/default-index-config index)
    :keep-history? temporal-index
@@ -255,7 +259,8 @@
 
 (defn map-from-env [key default]
   (try
-    (edn/read-string (get env key (str default)))
+    (edn/read-string {:readers {'konserve/secret secret/read-secret}}
+                     (get env key (str default)))
     (catch #?(:clj Exception :cljs js/Error) _ default)))
 
 (defn validate-config-attribute [attribute value config]
@@ -366,6 +371,7 @@
                          (apply from-deprecated config-as-arg (first opts))
                          config-as-arg)
          ;; Store config now provided by user - konserve validates :id requirement
+         config-as-arg (credentials/wrap-config config-as-arg)
          raw-store-config (merge
                            {:backend (keyword (:datahike-store-backend env *default-store*))}
                            (:store config-as-arg))
@@ -411,7 +417,7 @@
 ;; deprecation begin
 (s/def ::backend-depr keyword?)
 (s/def ::username-depr string?)
-(s/def ::password-depr string?)
+(s/def ::password-depr #(or (string? %) (secret/credential? %)))
 (s/def ::path-depr string?)
 (s/def ::host-depr string?)
 (s/def ::port-depr int?)
@@ -420,18 +426,24 @@
 (s/def :datahike/config-depr (s/keys :req-un [::backend]
                                      :opt-un [::username ::password ::path ::host ::port]))
 
+(defn- parse-uri [uri]
+  (try
+    (#?(:clj URI. :cljs goog.Uri.) uri)
+    (catch #?(:clj Exception :cljs :default) _
+      (throw (ex-info "Invalid Datahike URI." {:type ::invalid-uri})))))
+
 (defn uri->config [uri]
   (log/warn :datahike/deprecated-uri-config "Migrate to map-based configuration format")
-  (let [base-uri (#?(:clj URI. :cljs goog.Uri.) uri)
+  (let [base-uri (parse-uri uri)
         _ (when-not (= (.getScheme base-uri) "datahike")
-            (throw (ex-info "URI scheme is not datahike conform." {:uri uri})))
-        sub-uri #?(:clj (URI. (.getSchemeSpecificPart base-uri))
-                   :cljs (goog.Uri. (.getScheme base-uri)))
+            (throw (ex-info "URI scheme is not datahike conform." {:type ::invalid-uri})))
+        sub-uri (parse-uri #?(:clj (.getRawSchemeSpecificPart base-uri)
+                              :cljs (subs uri (inc (count "datahike")))))
         backend-raw (keyword (.getScheme sub-uri))
         ;; Normalize :mem to :memory for backward compatibility
         backend (if (= backend-raw :mem) :memory backend-raw)
         [username password] (when-let [user-info (.getUserInfo sub-uri)]
-                              (str/split user-info #":"))
+                              (str/split user-info #":" 2))
         credentials (when-not (and (nil? username) (nil? password))
                       {:username username
                        :password password})
@@ -448,11 +460,11 @@
                       #?(:clj (try (java.util.UUID/fromString id-str)
                                    (catch Exception e
                                      (throw (ex-info "Invalid UUID format in ?id= query parameter"
-                                                     {:uri uri :id-str id-str :error (.getMessage e)}))))
+                                                     {:type ::invalid-uri}))))
                          :cljs (try (uuid id-str)
                                     (catch js/Error e
                                       (throw (ex-info "Invalid UUID format in ?id= query parameter"
-                                                      {:uri uri :id-str id-str :error (.-message e)})))))))
+                                                      {:type ::invalid-uri})))))))
         config (merge
                 {:backend backend
                  :uri uri}
@@ -465,9 +477,9 @@
                   {:port port})
                 (when parsed-id
                   {:id parsed-id}))]
-    config))
+    (ks/wrap-credentials config)))
 
 (defn validate-config-depr [config]
   (when-not (s/valid? :datahike/config-depr config)
-    (throw (ex-info "Invalid datahike configuration." config))))
+    (throw (ex-info "Invalid datahike configuration." (ks/wrap-credentials config)))))
 ;; deprecation end

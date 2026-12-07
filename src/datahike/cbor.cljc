@@ -64,6 +64,7 @@
 
   That is why only the one dominant type pays it."
   (:require [boring.core :as boring]
+            [konserve.secret.cbor :as secret-cbor]
             [datahike.cbor.elements :as elements]
             [datahike.datom :as dd]
             [datahike.db.utils :as dbu]
@@ -192,6 +193,7 @@
   ([reg] (install reg {}))
   ([reg opts]
    (-> reg
+       secret-cbor/install
        (pss-cbor/install
         (merge {:default-bf      DEFAULT_BRANCHING_FACTOR
                 :resolve-storage (fn [m] (some-> (pss-nodes/registered-storage

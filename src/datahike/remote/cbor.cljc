@@ -70,6 +70,7 @@
   `datahike.test.remote-cbor-test` asserts that by enumerating the record types
   in those namespaces rather than repeating a list that can go stale."
   (:require [boring.core :as boring]
+            [konserve.secret.cbor :as secret-cbor]
             [datahike.cbor.elements :as elements]
             [datahike.remote :as remote]
             ;; The server half resolves handles into live objects; a peer that
@@ -157,6 +158,7 @@
   [reg]
   (-> reg
       elements/install-element-handlers
+      secret-cbor/install
 
       (boring/register-tag 27 #?(:clj datahike.remote.RemoteConnection :cljs remote/RemoteConnection)
                            (fn [c] [connection-name (:store-id c)]) nil)
@@ -202,6 +204,7 @@
      [reg]
      (-> reg
          elements/install-element-handlers
+      secret-cbor/install
 
          (boring/register-tag 27 datahike.connector.Connection
                               (fn [c] [connection-name
