@@ -106,6 +106,51 @@
       (is (credentials/protected-config? {:store {:backend :memory :id (random-uuid)
                                                   :config {:encryptor {:type :aes :key (byte-array 16)}}}})))))
 
+(deftest kept-access-and-destination-checks
+  (let [id (random-uuid)
+        state (#'routes/new-state (atom {}))
+        catalog {:backend :file :id id :path "/data/a"}
+        config {:datahike.http.system/stored-store (fn [sid] (when (= sid id) catalog))}
+        alice {:sub "alice"}
+        bob {:sub "bob"}
+        check (fn [principal cfg]
+                (try (#'routes/check-destination! config state principal cfg)
+                     :ok
+                     (catch Exception e (:type (ex-data e)))))
+        mismatch ::credentials/store-mismatch]
+    (testing "a request about another store cannot touch this one"
+      (is (= :ok (check alice {:store catalog})))
+      (is (= mismatch (check alice {:store {:backend :memory :id id}})))
+      (is (= mismatch (check alice {:store {:backend :file :id id :path "/data/b"}}))))
+    (testing "a request naming only backend and id needs the location from somewhere"
+      (is (= mismatch (check alice {:store {:backend :file :id id}})))
+      (#'routes/keep-access! state alice (credentials/wrap-config {:store (assoc catalog :password password)}))
+      (is (= :ok (check alice {:store {:backend :file :id id}})))
+      (is (= mismatch (check bob {:store {:backend :file :id id}}))))
+    (testing "kept access serves only the principal that sent it"
+      (let [cfg {:store {:backend :file :id id}}]
+        (is (= password (secret/reveal (get-in (#'routes/with-store-access state alice cfg) [:store :password]))))
+        (is (= cfg (#'routes/with-store-access state bob cfg)))
+        (is (= cfg (#'routes/with-store-access state nil cfg)))))
+    (testing "a delete forgets every principal's access"
+      (#'routes/keep-access! state bob (credentials/wrap-config {:store (assoc catalog :password password)}))
+      (#'routes/forget-access! state id)
+      (is (empty? @(:store-access state)))))
+  (testing "a legacy catalog marker says nothing about the location"
+    (let [id (random-uuid)
+          state (#'routes/new-state (atom {}))
+          config {:datahike.http.system/stored-store
+                  (fn [_] {:backend :jdbc :id id :dbname "app" :jdbcUrl "REDACTED"})}]
+      (is (nil? (#'routes/check-destination!
+                 config state {:sub "alice"}
+                 (credentials/wrap-config {:store {:backend :jdbc :id id :dbname "app"
+                                                   :jdbcUrl "jdbc:postgresql://db/app?password=p"}}))))
+      (is (thrown? Exception
+                   (#'routes/check-destination!
+                    config state {:sub "alice"}
+                    (credentials/wrap-config {:store {:backend :jdbc :id id :dbname "other"
+                                                      :jdbcUrl "jdbc:postgresql://db/app?password=p"}})))))))
+
 (deftest caller-access-restores-only-access
   (let [id (random-uuid)
         reply {:store {:backend :file :id id :path "/server/assigned"

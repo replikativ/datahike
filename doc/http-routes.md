@@ -836,24 +836,25 @@ credentials to the ordinary endpoints, which refuse them. The server must see
 an HTTPS Ring request and an authenticated principal. Development
 authentication does not qualify.
 
-The server keeps credentials it receives in memory, for later calls on the same
-database, and never writes them to the catalog. It keeps them from a create,
-and from a connect whose connection uses exactly those credentials at exactly
-the destination it already knew (from kept access, an open connection or its
-catalog). It drops them when the database is deleted over HTTP or the server
-stops. An existence check uses the caller's credentials for that request only.
+The server keeps credentials it receives in memory, per principal, and never
+writes them to the catalog. Access a caller sent with a create or a
+successful connect serves that caller's later requests on the database,
+its HTTP-writer calls included, and no one else's: another principal sends
+its own credentials, or the deployment provides access. The server drops kept
+access when the database is deleted over HTTP or the server stops. An
+existence check keeps no access.
 
-A lifecycle request that carries credentials or names a location must name
-the destination the server knows for that store id, if it knows one;
-otherwise it is refused with 403. So must a request that names only backend
-and id when the server knows the store from its catalog alone. A location
-held only inside a credential (a JDBC URL, connection string or URI with
-userinfo) never reaches the catalog. It is compared against access the
-server keeps or an open connection, and a catalog entry cannot verify it:
-after a restart, every caller of such a store sends its own credentials,
-and the server keeps none of them. After a restart the server holds none: a client that sent
-credentials when it created a database sends them again when it connects. Catalog entries keep the store's identity and settings, such
-as a file store's `:path`, so the pg listener can reopen databases that need no
+A lifecycle request is refused with 403 when its store id is known (from the
+catalog or an open connection) with another backend, or when it names a
+different location (path, bucket, host). So is a request naming only backend
+and id when the catalog knows the location and neither an open connection nor
+the caller's kept access can supply it. A location held only inside a
+credential (a JDBC URL, connection string or URI with userinfo) never reaches a
+reply or the catalog, so only an open connection can check it; a value an
+older release replaced with "REDACTED" counts as unknown. After a restart the
+server holds no access: a client sends its credentials again when it connects.
+Catalog entries keep the store's identity and settings, such as a file store's
+`:path`, so the pg listener can reopen databases that need no
 credentials.
 
 Over Kabel, use `datahike.kabel.credentials/client-middleware` with the client's

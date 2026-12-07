@@ -359,13 +359,34 @@
    :store-access (atom {})
    :listener-keys (atom {})})
 
+(defn- access-key
+  "Kept access belongs to one principal: whoever sent it. It serves only that
+   principal's later requests, so a caller can redirect or downgrade no one
+   but itself."
+  [principal store-id]
+  (when-let [sub (:sub principal)]
+    [sub store-id]))
+
 (defn- with-store-access
-  "Reuse the access this server keeps for the database."
-  [{:keys [store-access]} config]
-  (let [store-config (get @store-access (first (conn-id config)))]
+  "`config` with the access `principal` sent earlier for this database, if
+   the server keeps some for it and the backend agrees."
+  [{:keys [store-access]} principal config]
+  (let [store-config (some->> (access-key principal (first (conn-id config))) (get @store-access))]
     (if (and store-config (= (:backend store-config) (get-in config [:store :backend])))
       (assoc config :store store-config)
       config)))
+
+(defn- keep-access!
+  "Keep the access `principal` sent with `cfg`, for its own later requests."
+  [{:keys [store-access]} principal cfg]
+  (when (credentials/protected-config? cfg)
+    (when-let [k (access-key principal (first (conn-id cfg)))]
+      (swap! store-access assoc k (:store cfg)))))
+
+(defn- forget-access!
+  "Drop every principal's kept access for `store-id`."
+  [{:keys [store-access]} store-id]
+  (swap! store-access (fn [m] (into {} (remove (fn [[[_ id] _]] (= id store-id))) m))))
 
 (defn- open-connection
   "A connection the registry holds on any branch of `store-id`, or nil."
@@ -374,20 +395,29 @@
           (when (and conn (= id store-id)) conn))
         (some-> connections deref)))
 
-(defn- known-destination
-  "What this server already knows of where `store-id` is, and from where:
-   `{:destination d :source s}` for the access it keeps (`:kept`), an open
-   connection (`:connection`) or the catalog (`:catalog`); nil if nothing.
-   Only the first two know a location a credential holds, such as a JDBC
-   URL; a catalog entry never stores it."
-  [config {:keys [store-access] :as state} store-id]
-  (or (some->> (get @store-access store-id) credentials/destination
-               (hash-map :source :kept :destination))
-      (some->> (open-connection state store-id) deref :config :store credentials/destination
-               (hash-map :source :connection :destination))
-      (when-let [stored-store (:datahike.http.system/stored-store config)]
-        (some->> (stored-store store-id) credentials/destination
-                 (hash-map :source :catalog :destination)))))
+(defn- without-legacy-markers
+  "A stored store config without values older releases replaced by
+   \"REDACTED\": they say nothing about where the store is."
+  [store]
+  (walk/postwalk (fn [x] (if (map? x) (into {} (remove (fn [[_ v]] (= "REDACTED" v))) x) x))
+                 store))
+
+(defn- known-destinations
+  "What this server knows of where `store-id` is: its catalog entry
+   (`:catalog`) and an open connection (`:connection`), each a destination
+   or absent. A catalog entry never holds a location only a credential says,
+   such as a JDBC URL."
+  [config state store-id]
+  (cond-> {}
+    (:datahike.http.system/stored-store config)
+    (assoc :catalog (some-> ((:datahike.http.system/stored-store config) store-id)
+                            without-legacy-markers credentials/destination))
+    true
+    (assoc :connection (try
+                         ;; No lease is held: a concurrent release may close
+                         ;; it, which only means it says nothing.
+                         (some-> (open-connection state store-id) deref :config :store credentials/destination)
+                         (catch Exception _ nil)))))
 
 (defn- same-destination?
   "Whether two destinations of one store id agree wherever both say
@@ -405,54 +435,38 @@
   (seq (dissoc destination :backend :id)))
 
 (defn- check-destination!
-  "Refuse a request naming a store id this server knows at another
-   destination: the caller chooses the id and the destination both. A
-   request without access that names only backend and id is checked when
-   the server knows the store from its catalog alone, since opening it
-   would fall back to the backend's default location."
-  [config state cfg]
+  "Refuse a request that cannot be about the store this server knows by its
+   id, so it cannot touch that store's catalog entry, connections or kept
+   access: a different backend always, and a different location when the
+   request names one. A request naming only backend and id is refused when
+   neither the caller's kept access nor an open connection can supply the
+   location the catalog knows, since opening it would fall back to the
+   backend's default location."
+  [config state principal cfg]
   (let [store-id (first (conn-id cfg))
         caller (credentials/destination (:store cfg))
-        {known :destination source :source} (known-destination config state store-id)]
-    (when (and known
-               (or (credentials/protected-config? cfg)
-                   (names-location? caller)
-                   (= :catalog source))
-               (not (same-destination? known caller)))
-      (throw (ex-info "This store id names a different store on this server."
-                      {:type ::credentials/store-mismatch
-                       :store-id store-id})))))
+        {:keys [catalog connection]} (known-destinations config state store-id)
+        mismatch! #(throw (ex-info "This store id names a different store on this server."
+                                   {:type ::credentials/store-mismatch
+                                    :store-id store-id}))
+        locates? (or (credentials/protected-config? cfg) (names-location? caller))]
+    (doseq [known [catalog connection] :when known]
+      (when (not= (:backend known) (:backend caller)) (mismatch!))
+      (when (and locates? (not (same-destination? known caller))) (mismatch!)))
+    (when (and catalog (not locates?) (names-location? catalog)
+               (not connection)
+               (not (some->> (access-key principal store-id) (contains? @(:store-access state)))))
+      (mismatch!))))
 
 (defn- request-access
   "The config for one lifecycle request, once `check-destination!` passes:
-   a caller that sent access uses it, for this request only; a caller
-   without gets the access the server keeps, if any. `remember-access!`
-   keeps a caller's access after a connect."
-  [config state cfg]
-  (check-destination! config state cfg)
+   a caller that sent access uses it; one that did not gets its own kept
+   access, if any."
+  [config state principal cfg]
+  (check-destination! config state principal cfg)
   (if (credentials/protected-config? cfg)
     cfg
-    (with-store-access state cfg)))
-
-(defn- remember-access!
-  "Keep a caller's access for later calls on the database once a connect
-   shows it works: the connection it got opened that destination with
-   exactly that access. A connect can return a connection someone else
-   opened, without opening the store again, so the caller's access proves
-   nothing unless the connection's own matches it. The destination must
-   equal, in full, the one the server knew before the connect: a catalog
-   entry cannot vouch for a location only a credential holds. Holding the
-   read lock keeps a delete from running between the check and the update."
-  [state cfg known conn]
-  (let [mine (credentials/access (:store cfg))
-        theirs (:store (:config @conn))
-        caller (credentials/destination (:store cfg))]
-    (when (and known
-               (seq mine)
-               (= known caller)
-               (= caller (credentials/destination theirs))
-               (= mine (credentials/access theirs)))
-      (swap! (:store-access state) assoc (first (conn-id cfg)) (:store cfg)))))
+    (with-store-access state principal cfg)))
 
 (defn- with-shared
   "Run `f` holding the read side of the lock, so no delete runs meanwhile."
@@ -479,8 +493,8 @@
    requests instead of being rebuilt for each; `release-all!` drops it on
    shutdown, a delete drops it. The call holds the read side of the lock, so
    a delete (`with-exclusive`) waits for it."
-  [cfg {:keys [leases ^ReentrantReadWriteLock lock] :as state} config f]
-  (let [cfg (with-store-access state (credentials/wrap-config cfg))
+  [cfg {:keys [leases ^ReentrantReadWriteLock lock] :as state} config principal f]
+  (let [cfg (with-store-access state principal (credentials/wrap-config cfg))
         id (conn-id cfg)]
     (.lock (.readLock lock))
     (try
@@ -735,14 +749,14 @@
                             (let [incoming (request-config config request (::credential-operation request) (first body))
                                   requested (stores/assign (:create-database config) incoming)
                                   principal (:datahike/principal request)]
-                              (check-destination! config state requested)
+                              (check-destination! config state principal requested)
                               (try
                                 (when-let [prepare! (:datahike.http.system/prepare-register! config)]
                                   (prepare! requested principal))
                                 (let [created (apply f requested (rest body))
                                       protected? (credentials/protected-config? created)]
                                   (when protected?
-                                    (swap! (:store-access state) assoc (first (conn-id created)) (:store created)))
+                                    (keep-access! state principal created))
                                   (when-let [register! (:datahike.http.system/register! config)]
                                     (register! created principal))
                                   (if protected? (credentials/without-access created) created))
@@ -753,9 +767,9 @@
                         (with-exclusive state
                           (fn []
                             (let [requested (request-config config request (::credential-operation request) (first body))
-                                  cfg       (request-access config state requested)
-                                  id        (first (conn-id cfg))
-                                  principal (:datahike/principal request)]
+                                  principal (:datahike/principal request)
+                                  cfg       (request-access config state principal requested)
+                                  id        (first (conn-id cfg))]
                               (try
                                 (when-let [prepare! (:datahike.http.system/prepare-delete! config)]
                                   (prepare! cfg principal))
@@ -769,7 +783,7 @@
                                                        (log/error :datahike/catalog-delete-rollback-failed
                                                                   {:error-class (.getName (class cleanup-error))}))))
                                                  (throw e)))]
-                                  (swap! (:store-access state) dissoc id)
+                                  (forget-access! state id)
                                   (when-let [deleted! (:datahike.http.system/delete! config)]
                                     (deleted! cfg principal))
                                   (forget-database! config state id)
@@ -781,20 +795,21 @@
                         (with-shared state
                           (fn []
                             (let [requested (request-config config request (::credential-operation request) (first body))
-                                  known (when (credentials/protected-config? requested)
-                                          (:destination (known-destination config state (first (conn-id requested)))))
-                                  cfg (request-access config state requested)]
+                                  principal (:datahike/principal request)
+                                  cfg (request-access config state principal requested)]
                               (try
                                 (let [conn (granted! config state (apply f cfg (rest body)))]
-                                  (remember-access! state cfg known conn)
+                                  ;; The caller's access serves only the
+                                  ;; caller, so keeping it needs no proof.
+                                  (keep-access! state principal cfg)
                                   conn)
                                 (catch Exception e
                                   (throw (credentials/store-error cfg e)))))))
 
-                        ;; An existence check proves nothing about access;
-                        ;; it never updates the kept access.
+                        ;; An existence check keeps no access.
                         (= f #'api/database-exists?)
-                        (let [cfg (request-access config state (request-config config request (::credential-operation request) (first body)))]
+                        (let [cfg (request-access config state (:datahike/principal request)
+                                                  (request-config config request (::credential-operation request) (first body)))]
                           (try
                             (apply f cfg (rest body))
                             (catch Exception e
@@ -1014,7 +1029,7 @@
                              (or (authorize config request :transact (cons cfg (rest body)))
                                  (try
                                    {:status 200
-                                    :body   (with-connection cfg state config
+                                    :body   (with-connection cfg state config (:datahike/principal request)
                                               (fn [conn] @(apply datahike.writer/transact! conn (rest body))))}
                                    (catch Exception e
                                      (error-response e))))))
