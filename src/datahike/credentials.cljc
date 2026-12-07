@@ -28,9 +28,9 @@
 
 (def lifecycle-operations
   "The requests that may carry store credentials: creating and deleting a
-   database, and connecting to (or checking) one whose access the server does
-   not hold, for example after a restart."
-  #{:create-database :delete-database :connect-database})
+   database, connecting to or checking one, and an HTTP writer's
+   transaction. The server keeps no store access between requests."
+  #{:create-database :delete-database :connect-database :transact})
 
 (def ^:private location-keys
   "Credential keys whose values also say where the store is: a JDBC URL, a

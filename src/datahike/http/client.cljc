@@ -67,12 +67,13 @@
    "delete-database"        ["delete-database-credentials" :delete-database]
    "delete-database-writer" ["delete-database-credentials" :delete-database]
    "connect"                ["connect-credentials" :connect-database]
-   "database-exists"        ["database-exists-credentials" :connect-database]})
+   "database-exists"        ["database-exists-credentials" :connect-database]
+   "transact!-writer"       ["transact!-writer-credentials" :transact]})
 
 (defn- lifecycle-payload [operation method endpoint url headers data]
   (when-not (and (= :post method)
                  (some #{[endpoint operation]} (vals credential-endpoints)))
-    (throw (ex-info "Secret transport is limited to database create, delete and connect endpoints."
+    (throw (ex-info "Secret transport is limited to database create, delete, connect and writer transact endpoints."
                     {:type ::credentials/transport-refused})))
   (let [https? (try
                  (= "https" #?(:clj (some-> (java.net.URI. url) .getScheme str/lower-case)

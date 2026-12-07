@@ -10,34 +10,34 @@ When something is added, it's typically marked *Experimental*. When the API cont
   credentials (konserve's credential keys), refuses literal secrets in data
   codecs, and accepts them only in `create-database` and `delete-database`
   requests over authenticated HTTPS or WSS, and in `connect` and
-  `database-exists?` requests over authenticated HTTPS. These use dedicated
+  `database-exists?` requests and HTTP-writer transactions over
+  authenticated HTTPS. These use dedicated
   `-credentials` endpoints and Kabel RPC names: a server that predates them
   rejects such a request, and a client that predates them sends credentials
   on the old endpoints, which a new server refuses. Over Kabel, only an
   embedded server that opens stores from client configs accepts them; the
   standalone Kabel server chooses the store itself and refuses client store
-  credentials and encryption settings. The HTTP server keeps credentials in
-  memory only, per principal: access a caller sent with a create or a
-  successful connect serves that caller's later requests (its HTTP-writer
-  calls included) until the database is deleted over HTTP or the server
-  stops; a principal is its issuer and subject. Another principal sends its
-  own credentials, or the deployment provides access. A lifecycle request
-  for a store id the server knows (catalog, an open connection, kept
-  access) with another backend, or naming another location (path, bucket,
-  host), is refused with 403, and so is one naming only backend and id
-  whose location only another principal's access or the catalog knows. A
-  location held only inside a credential (a JDBC URL, connection string or
-  URI with userinfo) never reaches a reply or the catalog, so the catalog
-  cannot check it; an open connection or kept access can, which also means
-  a rotated key inside such a string is refused while the old value is in
-  use. As before, a connect or writer call reuses an open connection to
-  the same store id without opening the store again, whatever access it
-  names; for a store whose location is only in a credential, give the
-  server its access through deployment configuration rather than trusting
-  the first client to connect after a restart. A create reply no longer carries
-  `:initial-tx`, which the server has applied, so a public create through
-  the HTTP writer applies it once. A legacy AES key that is not a
-  string also counts as access. After a restart a client sends its credentials again on connect. Catalog
+  credentials and encryption settings. The HTTP server keeps no store
+  credentials between requests: each request that needs a store's access
+  carries it, and a `:datahike-server` writer sends its credentials with
+  each transaction on a dedicated `transact!-writer-credentials` endpoint.
+  A lifecycle or writer request for a store id the server knows (its
+  catalog entry, or an open connection on the requested branch) with
+  another backend, or naming another location (path, bucket, host), is
+  refused with 403, and so is one naming only backend and id when a
+  location is known, unless an open connection will serve a connect or
+  writer call; backend defaults are filled in before comparing. A location
+  held only inside a credential (a JDBC URL, connection string or URI with
+  userinfo) never reaches a reply or the catalog, so only an open
+  connection can check it, and a rotated key inside such a string is
+  refused while a connection with the old value is open. As before, a
+  connect or writer call reuses an open connection to the same store id
+  without opening the store again, whatever access it names. A create
+  reply no longer carries `:initial-tx`: the server's create applies it,
+  so a public create through the HTTP writer applies it once (an earlier
+  revision of this change applied it twice); a consumer of the reply no
+  longer sees the field. A legacy AES key that is not a string also counts
+  as access. After a restart a client sends its credentials again. Catalog
   entries keep the store's identity and settings, such as a file store's
   path, without credentials; the pg listener reopens such entries, but a
   credentialed one still needs a deployment override. References a request

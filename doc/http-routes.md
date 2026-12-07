@@ -836,26 +836,22 @@ credentials to the ordinary endpoints, which refuse them. The server must see
 an HTTPS Ring request and an authenticated principal. Development
 authentication does not qualify.
 
-The server keeps credentials it receives in memory, per principal (issuer and
-subject), and never writes them to the catalog. Access a caller sent with a
-create, or with a connect whose connection uses exactly that access, serves
-that caller's later requests on the database, its HTTP-writer calls
-included, and no one else's: another principal sends its own credentials, or
-the deployment provides access. The server drops kept access when the
-database is deleted over HTTP or the server stops. An existence check keeps
-no access.
+The server keeps no store credentials between requests and never writes them
+to the catalog. Each request that needs a store's access carries it: a
+`:datahike-server` writer sends its credentials with every transaction, on
+`transact!-writer-credentials`, under the same transport rules.
 
 A lifecycle or writer request is refused with 403 when its store id is known
-(from the catalog, an open connection or any principal's kept access) with
-another backend, or when it names a different location (path, bucket, host).
-So is a request naming only backend and id when a location is known and the
-caller's own kept access cannot supply it; a connect or writer call may then
-use an open connection instead. Such calls reuse an open connection to the
-same store id without opening the store again, whatever access they name. A location held only inside a
-credential (a JDBC URL, connection string or URI with userinfo) never reaches a
-reply or the catalog, so only an open connection or kept access can check it; a request may not leave such a location out when one of those knows it; a value an
-older release replaced with "REDACTED" counts as unknown. After a restart the
-server holds no access: a client sends its credentials again when it connects.
+(from the catalog or an open connection on the requested branch) with another
+backend, or when it names a different location (path, bucket, host). Backend
+defaults are filled in before comparing. A request naming only backend and id
+is refused when a location is known, unless an open connection will serve a
+connect or writer call. Such calls reuse an open connection to the same store
+id without opening the store again, whatever access they name. A location held
+only inside a credential (a JDBC URL, connection string or URI with userinfo)
+never reaches a reply or the catalog, so only an open connection can check it;
+a request may not leave such a location out while one is open, and a value an
+older release replaced with "REDACTED" counts as unknown.
 Catalog entries keep the store's identity and settings, such as a file store's
 `:path`, so the pg listener can reopen databases that need no
 credentials.

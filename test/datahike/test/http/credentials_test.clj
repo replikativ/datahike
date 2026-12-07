@@ -106,72 +106,50 @@
       (is (credentials/protected-config? {:store {:backend :memory :id (random-uuid)
                                                   :config {:encryptor {:type :aes :key (byte-array 16)}}}})))))
 
-(deftest kept-access-and-destination-checks
+(deftest destination-checks
   (let [id (random-uuid)
         state (#'routes/new-state (atom {}))
         catalog {:backend :file :id id :path "/data/a"}
         config {:datahike.http.system/stored-store (fn [sid] (when (= sid id) catalog))}
-        alice {:sub "alice"}
-        bob {:sub "bob"}
-        check (fn [principal cfg]
-                (try (#'routes/check-destination! config state principal cfg)
+        check (fn [cfg & opts]
+                (try (apply #'routes/check-destination! config state cfg opts)
                      :ok
                      (catch Exception e (:type (ex-data e)))))
         mismatch ::credentials/store-mismatch]
     (testing "a request about another store cannot touch this one"
-      (is (= :ok (check alice {:store catalog})))
-      (is (= mismatch (check alice {:store {:backend :memory :id id}})))
-      (is (= mismatch (check alice {:store {:backend :file :id id :path "/data/b"}}))))
-    (testing "a request naming only backend and id needs the location from somewhere"
-      (is (= mismatch (check alice {:store {:backend :file :id id}})))
-      (#'routes/keep-access! state alice (credentials/wrap-config {:store (assoc catalog :password password)}))
-      (is (= :ok (check alice {:store {:backend :file :id id}})))
-      (is (= mismatch (check bob {:store {:backend :file :id id}}))))
-    (testing "kept access serves only the principal that sent it"
-      (let [cfg {:store {:backend :file :id id}}]
-        (is (= password (secret/reveal (get-in (#'routes/with-store-access state alice cfg) [:store :password]))))
-        (is (= cfg (#'routes/with-store-access state bob cfg)))
-        (is (= cfg (#'routes/with-store-access state nil cfg)))))
-    (testing "a delete forgets every principal's access"
-      (#'routes/keep-access! state bob (credentials/wrap-config {:store (assoc catalog :password password)}))
-      (#'routes/forget-access! state id)
-      (is (empty? @(:store-access state)))))
-  (testing "without a catalog, kept access is what the server knows"
-    (let [id (random-uuid)
-          state (#'routes/new-state (atom {}))
-          stored {:backend :file :id id :path "/data/a"}
-          check (fn [principal cfg]
-                  (try (#'routes/check-destination! {} state principal cfg)
-                       :ok
-                       (catch Exception e (:type (ex-data e)))))]
-      (#'routes/keep-access! state {:sub "alice"} (credentials/wrap-config {:store (assoc stored :password password)}))
-      (is (= ::credentials/store-mismatch (check {:sub "bob"} {:store {:backend :memory :id id}})))
-      (is (= ::credentials/store-mismatch (check {:sub "bob"} {:store {:backend :file :id id :path "/data/b"}})))
-      (is (= ::credentials/store-mismatch (check {:sub "bob"} {:store {:backend :file :id id}})))
-      (is (= :ok (check {:sub "alice"} {:store {:backend :file :id id}})))
-      (testing "a request may not leave out a location only a credential holds"
-        (let [jdbc-id (random-uuid)]
-          (#'routes/keep-access! state {:sub "alice"}
-                                 (credentials/wrap-config {:store {:backend :jdbc :id jdbc-id :dbname "app"
-                                                                   :jdbcUrl "jdbc:postgresql://db-a/app?password=p"}}))
-          (is (= ::credentials/store-mismatch
-                 (check {:sub "bob"} (credentials/wrap-config {:store {:backend :jdbc :id jdbc-id :dbname "app"
-                                                                       :password "p"}}))))))
-      (testing "equal subjects from different issuers are different principals"
-        (is (= ::credentials/store-mismatch
-               (check {:sub "alice" :iss "https://other.example"} {:store {:backend :file :id id}}))))))
+      (is (= :ok (check {:store catalog})))
+      (is (= :ok (check (credentials/wrap-config {:store (assoc catalog :password password)}))))
+      (is (= mismatch (check {:store {:backend :memory :id id}})))
+      (is (= mismatch (check {:store {:backend :file :id id :path "/data/b"}}))))
+    (testing "a request naming only backend and id would open the backend's default location"
+      (is (= mismatch (check {:store {:backend :file :id id}})))
+      (is (= mismatch (check {:store {:backend :file :id id}} :reuse? true))))
+    (testing "backend defaults are filled in before comparing"
+      (let [mem-id (random-uuid)
+            config {:datahike.http.system/stored-store
+                    (fn [sid] (when (= sid mem-id) {:backend :memory :id mem-id}))}]
+        (is (nil? (#'routes/check-destination! config state {:store {:id mem-id}})))))
+    (testing "a reused connection must be the one the check admitted"
+      (let [admitted {:backend :jdbc :id id :dbname "app"}
+            conn (atom {:config {:store {:backend :jdbc :id id :dbname "other"}}})]
+        (with-redefs [datahike.api/release (fn [& _])]
+          (is (= mismatch (try (#'routes/reused! admitted conn)
+                               (catch Exception e (:type (ex-data e))))))
+          (is (= conn (#'routes/reused! nil conn))))))))
+
+(deftest legacy-destination-checks
   (testing "a legacy catalog marker says nothing about the location"
     (let [id (random-uuid)
           state (#'routes/new-state (atom {}))
           config {:datahike.http.system/stored-store
                   (fn [_] {:backend :jdbc :id id :dbname "app" :jdbcUrl "REDACTED"})}]
       (is (nil? (#'routes/check-destination!
-                 config state {:sub "alice"}
+                 config state
                  (credentials/wrap-config {:store {:backend :jdbc :id id :dbname "app"
                                                    :jdbcUrl "jdbc:postgresql://db/app?password=p"}}))))
       (is (thrown? Exception
                    (#'routes/check-destination!
-                    config state {:sub "alice"}
+                    config state
                     (credentials/wrap-config {:store {:backend :jdbc :id id :dbname "other"
                                                       :jdbcUrl "jdbc:postgresql://db/app?password=p"}})))))))
 
@@ -268,24 +246,22 @@
                 e (error-of #(client/request-cbor :post "create-database" peer [protected]))]
             (is (= ::credentials/transport-refused (:type (ex-data e))))
             (is (not (d/database-exists? db-config)))))
-        (testing "the writer uses the lifecycle transport and the server keeps credentials in process"
+        (testing "the writer uses the lifecycle transport and the server keeps no credentials"
           (let [created @(writer/create-database (assoc db-config :writer peer))
                 cfg (assoc db-config :remote-peer peer)
                 other-path (str dir "/other")]
-            (testing "another caller's access serves only its own request"
-              (testing "a wrong key fails and leaves the kept access in place"
-                (is (some? (error-of #(client/connect (assoc-in cfg [:store :config :encoding :encryptor :key]
-                                                                "another-key-of-same-size-000")))))
-                (let [conn (client/connect (update cfg :store dissoc :password :config))]
-                  (is (= id (first (:store-id conn))))
-                  (client/release conn)))
-              (testing "the same store id at another destination is refused"
-                (doseq [f [#(client/connect (assoc-in cfg [:store :path] other-path))
-                           #(client/database-exists? (assoc-in cfg [:store :path] other-path))
-                           #(client/delete-database (assoc-in cfg [:store :path] other-path))]]
-                  (is (= ::credentials/store-mismatch (:type (ex-data (error-of f))))))
-                (is (not (fs/exists? other-path)))
-                (is (d/database-exists? db-config))))
+            (testing "a wrong key fails"
+              (is (some? (error-of #(client/connect (assoc-in cfg [:store :config :encoding :encryptor :key]
+                                                              "another-key-of-same-size-000"))))))
+            (testing "without its credentials, the encrypted store stays closed"
+              (is (some? (error-of #(client/connect (update cfg :store dissoc :password :config))))))
+            (testing "the same store id at another destination is refused"
+              (doseq [f [#(client/connect (assoc-in cfg [:store :path] other-path))
+                         #(client/database-exists? (assoc-in cfg [:store :path] other-path))
+                         #(client/delete-database (assoc-in cfg [:store :path] other-path))]]
+                (is (= ::credentials/store-mismatch (:type (ex-data (error-of f))))))
+              (is (not (fs/exists? other-path)))
+              (is (d/database-exists? db-config)))
             (let [conn (client/connect (assoc created :remote-peer peer))
                   catalog (d/connect system-config)]
               (try
@@ -308,26 +284,22 @@
                 (finally
                   (client/release conn)
                   (d/release catalog)))))
-          (testing "after a restart, a client that sends its credentials reopens the database"
+          (testing "after a restart, a cold writer transacts with the credentials it sends"
             (server/stop-server @app)
             (reset! app (start!))
             (let [peer (peer-of @app)
                   cfg (assoc db-config :remote-peer peer)]
-              (testing "an existence check with credentials keeps no access"
-                (is (client/database-exists? cfg))
-                (is (some? (error-of #(client/connect (update cfg :store dissoc :password :config))))))
               (testing "without its credentials, the encrypted store stays closed"
                 (is (some? (error-of #(client/connect (update cfg :store dissoc :password :config))))))
-              (testing "the server keeps access a connect proved, for the destination its catalog knows"
-                (client/release (client/connect cfg))
-                (let [conn (client/connect (update cfg :store dissoc :password :config))]
-                  (is (= id (first (:store-id conn))))
-                  (client/release conn))
-                (testing "a credential-free request naming another path is refused"
-                  (is (= ::credentials/store-mismatch
-                         (:type (ex-data (error-of #(client/connect (-> cfg
-                                                                        (update :store dissoc :password :config)
-                                                                        (assoc-in [:store :path] (str dir "/other")))))))))))
+              (let [conn (d/connect (assoc db-config :writer peer))]
+                (try
+                  (is (some? (d/transact conn [{:db/ident :credential/writer-after-restart}])))
+                  (finally (d/release conn))))
+              (testing "a credential-free request naming another path is refused"
+                (is (= ::credentials/store-mismatch
+                       (:type (ex-data (error-of #(client/connect (-> cfg
+                                                                      (update :store dissoc :password :config)
+                                                                      (assoc-in [:store :path] (str dir "/other"))))))))))
               (let [conn (client/connect cfg)]
                 (try
                   (is (client/database-exists? cfg))

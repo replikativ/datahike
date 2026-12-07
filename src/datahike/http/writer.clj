@@ -2,7 +2,7 @@
   "Remote writer implementation for datahike.http.server through datahike.http.client."
   (:require [datahike.writer :refer [PWriter create-writer create-database delete-database]]
             [datahike.connections :refer [invalidate-store-connections!]]
-            [datahike.http.client :refer [request-cbor] :as client]
+            [datahike.http.client :as client]
             [datahike.connector :as connector]
             [datahike.credentials :as credentials]
             [datahike.store :as ds]
@@ -36,12 +36,11 @@
               ;; `!kw`/`!date` tagged-string encoding, the re-entrant
               ;; `write-to-generator`, and the server-side schema lookup that
               ;; re-infers types JSON could not carry. CBOR carries them.
-              ;; `:writer` holds the token; the server strips it anyway.
-                (request-cbor :post
-                              (str op "-writer")
-                              remote-peer
-                              (vec (concat [(cond-> (dissoc config :writer)
-                                              (credentials/protected-config? config) ds/config->stored)] args)))
+              ;; `:writer` holds the token; the server strips it anyway. The
+              ;; server keeps no store access between calls, so a config with
+              ;; credentials travels on the secret transport with each call.
+                (client/request-lifecycle :transact "transact!-writer" remote-peer
+                                          (vec (concat [(dissoc config :writer)] args)))
                 ;; Throwable: an Error on this thread must still deliver, or
                 ;; the caller waits on the promise forever.
                 (catch Throwable e
