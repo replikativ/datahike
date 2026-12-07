@@ -20,16 +20,21 @@ When something is added, it's typically marked *Experimental*. When the API cont
   memory only, per principal: access a caller sent with a create or a
   successful connect serves that caller's later requests (its HTTP-writer
   calls included) until the database is deleted over HTTP or the server
-  stops. Another principal sends its own credentials, or the deployment
-  provides access. This changes behaviour: before, credentials sat in the
-  catalog and every principal could use them. A lifecycle request for a
-  known store id with another backend, or naming another location (path,
-  bucket, host), is refused with 403, so it cannot touch that database's
-  catalog entry. A location held only inside a credential (a JDBC URL,
-  connection string or URI with userinfo) never reaches a reply or the
-  catalog, so the catalog cannot check it; an open connection can, which
-  also means a rotated key inside such a string is refused while a
-  connection with the old value is open. A legacy AES key that is not a
+  stops; a principal is its issuer and subject. Another principal sends its
+  own credentials, or the deployment provides access. A lifecycle request
+  for a store id the server knows (catalog, an open connection, kept
+  access) with another backend, or naming another location (path, bucket,
+  host), is refused with 403, and so is one naming only backend and id
+  whose location only another principal's access or the catalog knows. A
+  location held only inside a credential (a JDBC URL, connection string or
+  URI with userinfo) never reaches a reply or the catalog, so the catalog
+  cannot check it; an open connection or kept access can, which also means
+  a rotated key inside such a string is refused while the old value is in
+  use. As before, a connect or writer call reuses an open connection to
+  the same store id without opening the store again, whatever access it
+  names; for a store whose location is only in a credential, give the
+  server its access through deployment configuration rather than trusting
+  the first client to connect after a restart. A legacy AES key that is not a
   string also counts as access. After a restart a client sends its credentials again on connect. Catalog
   entries keep the store's identity and settings, such as a file store's
   path, without credentials; the pg listener reopens such entries, but a

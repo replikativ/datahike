@@ -136,6 +136,22 @@
       (#'routes/keep-access! state bob (credentials/wrap-config {:store (assoc catalog :password password)}))
       (#'routes/forget-access! state id)
       (is (empty? @(:store-access state)))))
+  (testing "without a catalog, kept access is what the server knows"
+    (let [id (random-uuid)
+          state (#'routes/new-state (atom {}))
+          stored {:backend :file :id id :path "/data/a"}
+          check (fn [principal cfg]
+                  (try (#'routes/check-destination! {} state principal cfg)
+                       :ok
+                       (catch Exception e (:type (ex-data e)))))]
+      (#'routes/keep-access! state {:sub "alice"} (credentials/wrap-config {:store (assoc stored :password password)}))
+      (is (= ::credentials/store-mismatch (check {:sub "bob"} {:store {:backend :memory :id id}})))
+      (is (= ::credentials/store-mismatch (check {:sub "bob"} {:store {:backend :file :id id :path "/data/b"}})))
+      (is (= ::credentials/store-mismatch (check {:sub "bob"} {:store {:backend :file :id id}})))
+      (is (= :ok (check {:sub "alice"} {:store {:backend :file :id id}})))
+      (testing "equal subjects from different issuers are different principals"
+        (is (= ::credentials/store-mismatch
+               (check {:sub "alice" :iss "https://other.example"} {:store {:backend :file :id id}}))))))
   (testing "a legacy catalog marker says nothing about the location"
     (let [id (random-uuid)
           state (#'routes/new-state (atom {}))
