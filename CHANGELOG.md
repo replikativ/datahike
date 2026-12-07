@@ -10,7 +10,7 @@ When something is added, it's typically marked *Experimental*. When the API cont
   credentials, refuses literal secrets in data codecs, and accepts them in
   authenticated HTTPS and WSS create/delete requests. The server keeps the
   credentials in memory, and catalog entries keep the reduced database config.
-  (0.8.NNNN, [#TODO])
+  (0.8.NNNN, [#1272])
 
 - **Commits no longer record the connecting process's store credentials** —
   every head and commit record stored the full config of the process that
@@ -1567,6 +1567,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 - generalize interface to indices
 - integration factui/reactive?
 
+[#1272]: https://github.com/replikativ/datahike/pull/1272
 [#1270]: https://github.com/replikativ/datahike/pull/1270
 [#1268]: https://github.com/replikativ/datahike/pull/1268
 [#1237]: https://github.com/replikativ/datahike/pull/1237
