@@ -37,6 +37,17 @@ When something is added, it's typically marked *Experimental*. When the API cont
   credentials and writer tokens that a server's config held inline.
   (0.8, [#1270])
 
+- **The HTTP server redacts credentials embedded in strings** — the catalog
+  behind `/databases` and admin status, error bodies, and the logged and nREPL
+  startup configs blanked secrets only by key name. A password inside a URL,
+  such as konserve-jdbc's `:jdbcUrl` (`…?password=…`) or konserve-redis's
+  `:uri` (`redis://:pw@host`), passed through, and so did S3's
+  `:session-token`. Such a string is now replaced by `"REDACTED"` as a whole.
+  The pg-datahike listener then asks for a deployment-side override for it
+  before connecting, as it already does for other redacted values. Catalog
+  entries written before this change keep what they hold.
+  (0.8, [#TODO])
+
 - The relational query engine terminates on finite left-recursive reachability
   queries, including cyclic graphs and rules with required inputs. Positive
   recursive rules over datom patterns share answers between recursive calls.
