@@ -93,13 +93,14 @@
   "`jt/module` for `handlers`, which also tags `list-classes` as \"!list\".
    `jt/module` takes one handler per tag, so these are added to it directly."
   ^SimpleModule [handlers]
-  (reduce (fn [^SimpleModule module ^Class c]
-            (.addSerializer module c (jt/serializer "!list" jt/encode-collection)))
-          (doto ^SimpleModule (jt/module {:handlers handlers})
-            (.addKeySerializer konserve.secret.Secret
+  (let [module (jt/module {:handlers handlers})]
+    #?(:clj (.addKeySerializer ^SimpleModule module konserve.secret.Secret
                                (proxy [JsonSerializer] []
                                  (serialize [x _ _] (secret/refuse-serialization x)))))
-          list-classes))
+    (reduce (fn [^SimpleModule module ^Class c]
+              (.addSerializer module c (jt/serializer "!list" jt/encode-collection)))
+            module
+            list-classes)))
 
 (def mapper-opts
   {:encode-key-fn true

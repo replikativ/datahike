@@ -358,7 +358,9 @@
       (try
         (kabel-credentials/require-client-transport! local-peer remote-config)
         (let [result (<?- (remote/invoke local-peer peer-id
-                                         'datahike.kabel/create-database
+                                         (if (credentials/protected-config? remote-config)
+                                           'datahike.kabel/create-database-credentials
+                                           'datahike.kabel/create-database)
                                          {:config remote-config}))]
           (#?(:clj deliver :cljs put!) p result))
         (catch #?(:clj Exception :cljs js/Error) e
@@ -375,7 +377,9 @@
       (try
         (kabel-credentials/require-client-transport! local-peer remote-config)
         (let [result (<?- (remote/invoke local-peer peer-id
-                                         'datahike.kabel/delete-database
+                                         (if (credentials/protected-config? remote-config)
+                                           'datahike.kabel/delete-database-credentials
+                                           'datahike.kabel/delete-database)
                                          {:config remote-config}))]
           ;; Same reason as the :datahike-server backend: the delete happened on
           ;; the remote peer, so nothing here has touched THIS process's

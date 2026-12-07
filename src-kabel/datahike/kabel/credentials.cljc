@@ -9,14 +9,17 @@
 (defn- lifecycle-operation [{:keys [type fn-name]}]
   (when (#{:kabel.remote/invoke :is.simm.distributed-scope/invoke} type)
     (case (str fn-name)
-      "datahike.kabel/create-database" :create-database
-      "datahike.kabel/delete-database" :delete-database
+      "datahike.kabel/create-database-credentials" :create-database
+      "datahike.kabel/delete-database-credentials" :delete-database
       nil)))
 
 (defn- auth-valid? [principal]
-  (and (map? principal) (some? (:sub principal))
-       (or (nil? (:exp principal))
-           (> (:exp principal) (/ #?(:clj (System/currentTimeMillis) :cljs (.now js/Date)) 1000)))))
+  (let [{:keys [sub exp]} principal
+        now #?(:clj (System/currentTimeMillis) :cljs (.now js/Date))]
+    (and (map? principal)
+         (some? sub)
+         (or (nil? exp)
+             (and (number? exp) (> exp (/ now 1000)))))))
 
 (defn- tls-address? [url]
   (and (string? url) (str/starts-with? (str/lower-case url) "wss://")))

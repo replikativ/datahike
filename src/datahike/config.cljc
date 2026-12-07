@@ -434,22 +434,23 @@
 
 (defn uri->config [uri]
   (log/warn :datahike/deprecated-uri-config "Migrate to map-based configuration format")
-  (let [base-uri (parse-uri uri)
+  (let [#?(:clj ^URI base-uri :cljs ^goog.Uri base-uri) (parse-uri uri)
         _ (when-not (= (.getScheme base-uri) "datahike")
             (throw (ex-info "URI scheme is not datahike conform." {:type ::invalid-uri})))
-        sub-uri (parse-uri #?(:clj (.getRawSchemeSpecificPart base-uri)
-                              :cljs (subs uri (inc (count "datahike")))))
+        #?(:clj ^URI sub-uri :cljs ^goog.Uri sub-uri)
+        (parse-uri #?(:clj (.getRawSchemeSpecificPart base-uri)
+                      :cljs (subs uri (inc (count "datahike")))))
         backend-raw (keyword (.getScheme sub-uri))
         ;; Normalize :mem to :memory for backward compatibility
         backend (if (= backend-raw :mem) :memory backend-raw)
-        [username password] (when-let [user-info (.getUserInfo sub-uri)]
+        [username password] (when-let [user-info (not-empty (.getUserInfo sub-uri))]
                               (str/split user-info #":" 2))
         credentials (when-not (and (nil? username) (nil? password))
                       {:username username
                        :password password})
         port (.getPort sub-uri)
         path (.getPath sub-uri)
-        host (.getHost sub-uri)
+        host #?(:clj (.getHost sub-uri) :cljs (not-empty (.getDomain sub-uri)))
         ;; Parse query parameters to extract id if present
         query-string #?(:clj (.getQuery sub-uri)
                         :cljs (when-let [qd (.getQueryData sub-uri)]
@@ -458,11 +459,11 @@
         parsed-id (when query-string
                     (when-let [[_ id-str] (re-find #"id=([0-9a-fA-F-]+)" query-string)]
                       #?(:clj (try (java.util.UUID/fromString id-str)
-                                   (catch Exception e
+                                   (catch Exception _
                                      (throw (ex-info "Invalid UUID format in ?id= query parameter"
                                                      {:type ::invalid-uri}))))
                          :cljs (try (uuid id-str)
-                                    (catch js/Error e
+                                    (catch js/Error _
                                       (throw (ex-info "Invalid UUID format in ?id= query parameter"
                                                       {:type ::invalid-uri})))))))
         config (merge
@@ -473,7 +474,7 @@
                   {:host host})
                 (when-not (empty? path)
                   {:path path})
-                (when (<= 0 port)
+                (when (and (some? port) (<= 0 port))
                   {:port port})
                 (when parsed-id
                   {:id parsed-id}))]

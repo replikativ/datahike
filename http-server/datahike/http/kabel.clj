@@ -102,8 +102,8 @@
   [fn-name arg-map]
   (case (remote-name fn-name)
     datahike.kabel/dispatch        (if (= 'gc-storage! (get-in arg-map [:arg-map :op])) :admin :transact)
-    datahike.kabel/create-database :create
-    datahike.kabel/delete-database :delete
+    (datahike.kabel/create-database datahike.kabel/create-database-credentials) :create
+    (datahike.kabel/delete-database datahike.kabel/delete-database-credentials) :delete
     nil))
 
 (defn- remote-store-id

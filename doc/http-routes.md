@@ -827,7 +827,8 @@ Datahike wraps strings under known store credential keys. For new configs, use
 `(konserve.secret/secret value)` or `(konserve.secret/ref {:env "DB_PASSWORD"})`.
 The HTTP clients send credential-bearing create and delete requests over HTTPS
 with an Authorization header. The requests use CBOR regardless of the peer's
-usual format, and the client disables redirects for these requests. The server
+usual format. The client uses dedicated credential endpoints and disables
+redirects. A server that predates these endpoints rejects the request. The server
 must see an HTTPS Ring request and an authenticated principal. Development
 authentication does not qualify.
 
@@ -835,7 +836,8 @@ For Kabel, configure the standalone listener with `:kabel {:tls {:keystore
 ... :key-password ...}}` alongside its JWT configuration. Use
 `datahike.kabel.credentials/client-middleware` with the client's authentication
 options inside `kabel.remote/middleware`. The middleware encodes credentials
-on the selected WSS connection after Kabel confirms authentication. Embedded
+on the selected WSS connection after Kabel confirms authentication. Dedicated
+RPC names keep the payload out of older lifecycle handlers. Embedded
 Kabel servers can install `datahike.kabel.credentials/server-middleware` after
 authentication on a TLS-only listener.
 

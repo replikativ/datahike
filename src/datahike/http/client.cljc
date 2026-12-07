@@ -60,11 +60,8 @@
 
 (defn- lifecycle-payload [operation method endpoint url headers data]
   (when-not (and (= :post method)
-                 (contains? (case operation
-                              :create-database #{"create-database" "create-database-writer"}
-                              :delete-database #{"delete-database" "delete-database-writer"}
-                              #{})
-                            endpoint))
+                 (#{:create-database :delete-database} operation)
+                 (= endpoint (str (name operation) "-credentials")))
     (throw (ex-info "Secret transport is limited to database create and delete endpoints."
                     {:type ::credentials/transport-refused})))
   (let [https? (try
@@ -373,7 +370,16 @@
   "Send a database create or delete request. Credential-bearing configs use
    CBOR over HTTPS with an authorization header and redirects disabled."
   [operation endpoint remote-peer data]
-  (request-cbor :post endpoint remote-peer data @cbor-registry operation))
+  (let [protected? (credential-config? data)
+        endpoint (if protected? (str (name operation) "-credentials") endpoint)
+        request #(request-cbor :post endpoint remote-peer data @cbor-registry
+                               (when protected? operation))]
+    #?(:clj (request)
+       :cljs (try
+               (request)
+               (catch :default e
+                 (doto (async/promise-chan)
+                   (async/put! e)))))))
 
 (defn get-remote [args]
   (let [remotes (remove nil?
@@ -401,7 +407,7 @@
   [args]
   (mapv (fn [a]
           (if (map? a)
-            (cond-> (if (map? (:store a)) (credentials/wrap-config a) a)
+            (cond-> (if (and (map? (:store a)) (map? (:remote-peer a))) (credentials/wrap-config a) a)
               (map? (:remote-peer a)) (update :remote-peer dissoc :token :headers-fn)
               (map? (:writer a))      (update :writer dissoc :token :headers-fn))
             a))

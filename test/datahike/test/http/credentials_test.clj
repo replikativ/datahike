@@ -9,6 +9,7 @@
             [datahike.cbor :as cbor]
             [datahike.config :as config]
             [datahike.credentials :as credentials]
+            [datahike.datom :as datom]
             [datahike.http.client :as client]
             [datahike.http.kabel :as http-kabel]
             [datahike.http.routes :as routes]
@@ -20,6 +21,7 @@
             [datahike.kabel.credentials :as kabel-credentials]
             [datahike.kabel.handlers :as handlers]
             [datahike.kabel.writer]
+            [datahike.migrate.fs :as fs]
             [datahike.remote :as remote]
             [datahike.transit :as dt]
             [datahike.writer :as writer]
@@ -63,7 +65,8 @@
     (is (every? #(some? (error-of (fn [] (% cfg)))) formatters))
     (is (some? (error-of #(j/write-value-as-string {s :value} json/mapper))))
     (is (= r (j/read-value (j/write-value-as-string r json/mapper) json/mapper)))
-    (let [error (routes/error-response (ex-info "test error" {:arbitrary [s] :ref r}))]
+    (let [error (routes/error-response (ex-info "test error" {:arbitrary [s] :ref r
+                                                           :datom (datom/datom 1 :credential s 2 true)}))]
       (is (not (contains-password? error)))
       (is (every? #(nil? (error-of (fn [] (% (:body error))))) formatters)))
     (let [deprecated (config/from-deprecated {:backend :pg :username "db" :password password})
@@ -79,6 +82,24 @@
           (is (not (contains-password? (:config @conn))))
           (d/release conn))
         (finally (d/delete-database raw))))))
+
+(deftest approved-transport-ref-stays-deferred
+  (let [calls (atom 0)
+        channel {:operation :create-database :encrypted? true :authenticated? true}
+        descriptor {:env "DEPLOYMENT_PASSWORD"}
+        cfg (assoc-in (database-config) [:store :password] (secret/ref descriptor))
+        encoded (credentials/encode-config cfg channel)
+        received (credentials/accept-config
+                  encoded channel
+                  (fn [requested source]
+                    (when (and (= (get-in cfg [:store :id]) (get-in requested [:store :id]))
+                               (= descriptor source))
+                      (secret/from-fn #(do (swap! calls inc) password)))))
+        approved (get-in received [:store :password])]
+    (is (zero? @calls))
+    (is (secret/ref? approved))
+    (is (= password (secret/reveal approved)))
+    (is (= 1 @calls))))
 
 (defn- tls-fixture []
   ;; A test-only localhost identity trusted by these clients for this test.
@@ -98,7 +119,10 @@
 (deftest authenticated-https-lifecycle-with-credentials
   (let [[keystore tls] (tls-fixture)
         system-config {:store {:backend :memory :id (random-uuid)}}
-        db-config (database-config)
+        dir (fs/temp-dir! "dh-credential-tls-")
+        db-config {:store {:backend :file :id (random-uuid) :path (str dir "/store")
+                           :password password
+                           :config {:encoding {:encryptor {:type :aes :key password}}}}}
         id (get-in db-config [:store :id])
         token "http-test-auth"
         allowed-ref {:env "DATAHIKE_TEST_PASSWORD"}
@@ -130,17 +154,24 @@
                                                  (assoc :remote-peer peer)
                                                  (assoc-in [:store :password]
                                                            (secret/ref {:file "/unapproved"}))))))))))
+        (testing "an ordinary create endpoint refuses the credential envelope"
+          (let [protected (credentials/encode-config db-config {:operation :create-database
+                                                               :encrypted? true :authenticated? true})
+                e (error-of #(client/request-cbor :post "create-database" peer [protected]))]
+            (is (= ::credentials/transport-refused (:type (ex-data e))))
+            (is (not (d/database-exists? db-config)))))
         (testing "the writer uses the lifecycle transport and the server keeps credentials in process"
           (let [created @(writer/create-database (assoc db-config :writer peer))
                 conn (client/connect (assoc created :remote-peer peer))
                 catalog (d/connect system-config)]
             (try
               (is (= id (first (:store-id conn))))
+              (is (client/database-exists? (assoc created :remote-peer peer)))
               (is (not (contains-password? created)))
               (is (= (select-keys (:store db-config) [:id :backend])
                      (:store created)))
               (let [entry (some #(when (= (str id) (:store-id %)) %) (system/entries catalog))]
-                (is (= {:backend :memory :id id} (get-in entry [:config :store])))
+                (is (= {:backend :file :id id} (get-in entry [:config :store])))
                 (is (not (contains-password? entry))))
               (let [duplicate (error-of #(client/create-database (assoc db-config :remote-peer peer)))]
                 (is (some? duplicate))
@@ -161,7 +192,8 @@
       (finally
         (server/stop-server app)
         (d/delete-database db-config)
-        (d/delete-database system-config)))))
+        (d/delete-database system-config)
+        (fs/delete! dir)))))
 
 (deftest authenticated-wss-lifecycle-with-credentials
   (let [[keystore tls] (tls-fixture)
