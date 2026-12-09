@@ -172,14 +172,25 @@ bb release libdatahike")
   [change-set regexes]
   (some? (some #(not (irrelevant-change? % regexes)) change-set)))
 
+(defn make-noop-config []
+  (ordered-map
+   :version 2.1
+   :jobs {:skip-native-images
+          {:docker [{:image "cimg/base:stable"}]
+           :resource_class "small"
+           :steps [(run "Skip native images" "echo 'Only skip-listed paths changed'")]}}
+   :workflows {:native-images {:jobs ["skip-native-images"]}}))
+
 (defn main
   []
   (let [{:keys [skip-if-only]} skip-config
         changed-files          (get-changes)]
-    (when (anything-relevant? changed-files skip-if-only)
-      (-> (make-config)
-          (yaml/generate-string :dumper-options {:flow-style :block})
-          println))))
+    ;; An empty continuation config errors the whole pipeline.
+    (-> (if (anything-relevant? changed-files skip-if-only)
+          (make-config)
+          (make-noop-config))
+        (yaml/generate-string :dumper-options {:flow-style :block})
+        println)))
 
 (when (= *file* (System/getProperty "babashka.file"))
   (main))
