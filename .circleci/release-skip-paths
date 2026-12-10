@@ -1,0 +1,9 @@
+# A commit that changes only paths matching these extended regexes (grep -E,
+# one per line) is not released, by CircleCI or GitHub Actions. Build tooling
+# (bb/) and CI config stay off this list: changing how artifacts are built has
+# to produce artifacts to prove it works.
+^doc/
+^dev/
+^examples/
+^test/
+\.md$

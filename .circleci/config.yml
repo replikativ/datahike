@@ -6,6 +6,19 @@ orbs:
   tools: replikativ/clj-tools@0
   continuation: circleci/continuation@2.0.1
 
+commands:
+  halt-unless-release-relevant:
+    steps:
+      - run:
+          name: Skip release when only skip-listed paths changed
+          command: |
+            cd /home/circleci/replikativ
+            relevant=$(.circleci/scripts/release-relevant.sh)
+            if [ "$relevant" != "true" ]; then
+              echo "Only paths defined in .circleci/release-skip-paths changed; no release."
+              circleci-agent step halt
+            fi
+
 jobs:
   setup:
     executor: tools/clojurecli
@@ -430,6 +443,7 @@ jobs:
     steps:
       - attach_workspace:
           at: /home/circleci
+      - halt-unless-release-relevant
       - run:
           name: Deploy to clojars
           command: bb clojars
@@ -443,6 +457,7 @@ jobs:
     steps:
       - attach_workspace:
           at: /home/circleci
+      - halt-unless-release-relevant
       - run:
           name: Install OIDC-capable npm CLI
           command: sudo npm install --global npm@^11.5.1
@@ -464,6 +479,7 @@ jobs:
     steps:
       - attach_workspace:
           at: /home/circleci
+      - halt-unless-release-relevant
       - run:
           name: Release jar on GitHub
           command: |
