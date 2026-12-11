@@ -2267,6 +2267,17 @@
   [rels]
   (if (seq rels) (reduce hash-join rels) (prod-rel)))
 
+(defn- split-rels-by-vars
+  "Split `rels` into [related unrelated]. A relation is related when it has a
+   column for at least one var in `vars`. `not` and `not-join` join and subtract
+   only the related relations. The others are not about the negated vars, so
+   they pass through untouched. Joining them in made a cross product: every row
+   of the negation's relation was repeated once per row of an unrelated one."
+  [rels vars]
+  (let [vars (set vars)
+        related? (fn [rel] (boolean (some vars (keys (:attrs rel)))))]
+    [(filterv related? rels) (filterv (complement related?) rels)]))
+
 (defn- ctx-bound-vars [context]
   (set (concat (mapcat #(keys (:attrs %)) (:rels context))
                (keys (:consts context)))))
@@ -3035,21 +3046,23 @@
          ;; is the identity here, and it makes the negation behave as the gate
          ;; it is: subtract leaves the tuple when the body has no solution and
          ;; removes it when it has one.
-         (let [join-rel (join-rels (:rels context))
+         (let [[related unrelated] (split-rels-by-vars (:rels context) negation-vars)
+               join-rel (join-rels related)
                negation-context (-> context
                                     (assoc :rels [join-rel])
                                     (assoc :stats [])
                                     (resolve-context clauses))
                negation-join-rel (join-rels (:rels negation-context))
                negation (subtract-rel join-rel negation-join-rel)]
-           (cond-> (assoc context :rels [negation])
+           (cond-> (assoc context :rels (conj unrelated negation))
              (:stats context) (assoc :tmp-stats {:type :not
                                                  :branches (:stats negation-context)})))))
 
      '[not-join [*] *] ;; (not-join [vars] ...)
      (let [[_ vars & clauses] clause]
        (when (all-bound? context vars)
-         (let [join-rel (join-rels (:rels context))
+         (let [[related unrelated] (split-rels-by-vars (:rels context) vars)
+               join-rel (join-rels related)
                resolved (-> context
                             (assoc :rels [join-rel])
                             (assoc :stats [])
@@ -3070,7 +3083,7 @@
                negation (if negation-join-rel
                           (subtract-rel join-rel negation-join-rel)
                           join-rel)]
-           (cond-> (assoc context :rels [negation])
+           (cond-> (assoc context :rels (conj unrelated negation))
              (:stats context) (assoc :tmp-stats {:type :not
                                                  :branches (:stats negation-context)})))))
 

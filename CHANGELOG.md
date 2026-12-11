@@ -6,6 +6,13 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **`not` and `not-join` leave unrelated relations alone ([#1274]).** A `not`
+  inside a rule joined every relation of the calling query, not only the ones
+  that bind its variables. An unrelated relation, for example from a rule whose
+  body is a `ground`, was crossed with the rule's rows. The rule result then
+  held each row many times, and later joins multiplied the copies until the
+  query ran out of memory, with the planner on or off. `not` and `not-join` now
+  join and subtract only the relations that bind their variables. Fixes [#1273].
 - **A proximum `knn` after clauses that match nothing returns no rows
   ([#1148]).** When the clauses before `knn` bound no entity, the empty entity
   filter reached Proximum as `nil`. A top-k search threw "search-filtered
@@ -974,3 +981,5 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1105]: https://github.com/replikativ/datahike/issues/1105
 [#1148]: https://github.com/replikativ/datahike/pull/1148
 [#1144]: https://github.com/replikativ/datahike/issues/1144
+[#1273]: https://github.com/replikativ/datahike/issues/1273
+[#1274]: https://github.com/replikativ/datahike/pull/1274
