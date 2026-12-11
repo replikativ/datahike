@@ -2740,8 +2740,10 @@
       (free-var? a) (assoc a :attribute))))
 
 (defn limit-rel [rel vars]
-  (when-some [attrs' (not-empty (select-keys (:attrs rel) vars))]
-    (assoc rel :attrs attrs')))
+  (let [attrs (select-keys (:attrs rel) vars)]
+    ;; An empty relation still makes a branch false after projection.
+    (when (or (seq attrs) (empty? (:tuples rel)))
+      (assoc rel :attrs attrs))))
 
 (defn limit-context [context vars]
   (assoc context

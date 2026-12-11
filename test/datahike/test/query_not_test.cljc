@@ -709,3 +709,24 @@
                 (set (d/q {:query '[:find ?n ?row :in $ % [?g ...]
                                     :where (stored ?m ?row) (group ?p ?g) (claim ?s ?p ?m ?o) (label ?o ?n)]
                            :args [db not-in-rule-rules ["name of 21"]]}))))))))
+
+(deftest test-or-join-with-scalar-negation
+  (let [db (d/db-with (db/empty-db)
+                      [{:db/id 1 :name "alice" :age 10}
+                       {:db/id 2 :name "bob" :weight 10}])]
+    ;; An attribute-position input is kept as a constant, so the negation
+    ;; has no input relation and its empty result has no columns.
+    (doseq [negation ['(not [?other ?attr 10])
+                      '(not-join [?attr] [?other ?attr 10])]
+            disable-planner? [false true]]
+      (testing (str negation " with *disable-planner* " disable-planner?)
+        (let [branch (list 'and '[?e :name _] negation)
+              query (conj '[:find ?e :in $ ?attr :where [?e :name _]]
+                          (list 'or-join '[?e ?attr]
+                                branch
+                                '(and [?e :name "bob"] [(= ?attr :age)])))]
+          (binding [dq/*disable-planner* disable-planner?
+                    dq/*query-result-cache?* false]
+            (is (= #{[2]} (d/q query db :age)))
+            (is (= #{} (d/q query db :weight)))
+            (is (= #{[1] [2]} (d/q query db :height)))))))))
