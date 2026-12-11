@@ -662,15 +662,15 @@
                :let [o (:stmt/obj-item s)]]
            [(label-of o) (dec m)]))))
 
+(def ^:private not-in-rule-query
+  '[:find ?n ?row :in $ % [?g ...]
+    :where (stored ?m ?row) (group ?p ?g) (claim ?s ?p ?m ?o) (label ?o ?n)])
+
 #?(:clj
    (defn- not-in-rule-run
-     "Run the query with the base engine. Returns the answer and the size of the
-      largest relation that any join built."
-     [rules]
-     (let [db (d/db-with (db/empty-db) not-in-rule-data)
-           q '[:find ?n ?row :in $ % [?g ...]
-               :where (stored ?m ?row) (group ?p ?g) (claim ?s ?p ?m ?o) (label ?o ?n)]
-           largest (atom 0)
+     "Return the base engine's answer and its largest hash join result."
+     [query args]
+     (let [largest (atom 0)
            hash-join dq/hash-join]
        (with-redefs [dq/hash-join (fn [r1 r2]
                                     (let [res (hash-join r1 r2)]
@@ -678,13 +678,15 @@
                                       res))]
          (binding [dq/*disable-planner* true
                    dq/*query-result-cache?* false]
-           {:answer (set (d/q {:query q :args [db rules ["name of 21"]]}))
+           {:answer (set (d/q {:query query :args args}))
             :largest @largest})))))
 
 #?(:clj
    (deftest test-not-in-rule-leaves-unrelated-relations-alone
-     (let [expected (not-in-rule-expected "name of 21")
-           {:keys [answer largest]} (not-in-rule-run not-in-rule-rules)]
+     (let [db (d/db-with (db/empty-db) not-in-rule-data)
+           expected (not-in-rule-expected "name of 21")
+           {:keys [answer largest]} (not-in-rule-run not-in-rule-query
+                                                     [db not-in-rule-rules ["name of 21"]])]
        (is (seq expected) "the fixture has an answer")
        (is (= expected answer))
        ;; Before the fix `not` crossed `stored` (30 rows) with the rule's rows,
@@ -693,11 +695,10 @@
 
 #?(:clj
    (deftest test-not-join-in-rule-leaves-unrelated-relations-alone
-     (let [rules (mapv (fn [r] (if (= 'current (ffirst r))
-                                 '[(current ?s) [?s :stmt/id] (not-join [?s] [?s :stmt/rank :deprecated])]
-                                 r))
-                       not-in-rule-rules)
-           {:keys [answer largest]} (not-in-rule-run rules)]
+     (let [db (d/db-with (db/empty-db) not-in-rule-data)
+           rules (assoc not-in-rule-rules 0
+                        '[(current ?s) [?s :stmt/id] (not-join [?s] [?s :stmt/rank :deprecated])])
+           {:keys [answer largest]} (not-in-rule-run not-in-rule-query [db rules ["name of 21"]])]
        (is (= (not-in-rule-expected "name of 21") answer))
        (is (< largest 200) "no join builds a relation larger than the data needs"))))
 
@@ -706,9 +707,55 @@
      (let [db (d/db-with (db/empty-db) not-in-rule-data)]
        (binding [dq/*query-result-cache?* false]
          (is (= (not-in-rule-expected "name of 21")
-                (set (d/q {:query '[:find ?n ?row :in $ % [?g ...]
-                                    :where (stored ?m ?row) (group ?p ?g) (claim ?s ?p ?m ?o) (label ?o ?n)]
+                (set (d/q {:query not-in-rule-query
                            :args [db not-in-rule-rules ["name of 21"]]}))))))))
+
+#?(:clj
+   (deftest test-nested-negation-join-shapes
+     ;; Small inputs keep the unchecked Cartesian products small enough to
+     ;; report a test failure even if the regression returns.
+     (let [db (d/db-with (db/empty-db) not-in-rule-data)
+           rows (mapv #(vector % (dec %)) (range 1 17 3))
+           row-ids (set (map second rows))
+           ground-clause [(list 'ground rows) '[[?m ?row]]]
+           [group-call claim-call] '[(group ?p ?g) (claim ?s ?p ?m ?o)]
+           expected (into {}
+                          (for [group-name ["name of 21" "name of 22"]]
+                            [group-name (into #{} (filter #(row-ids (second %)))
+                                              (not-in-rule-expected group-name))]))]
+       (is (every? seq (vals expected)))
+       (doseq [negation ['(not [?s :stmt/rank :deprecated])
+                         '(not-join [?s] [?s :stmt/rank :deprecated])]
+               relation-source [:rule :ground :input]
+               claim-first? [false true]
+               label-rule? [false true]
+               [group-name answer] expected]
+         (testing (pr-str [negation relation-source claim-first? label-rule? group-name])
+           (let [rules (assoc not-in-rule-rules
+                              0 (conj '[(current ?s) [?s :stmt/id]] negation)
+                              4 ['(stored ?m ?row) ground-clause])
+                 inputs (cond-> '[$ % [?g ...]] (= :input relation-source) (conj '[[?m ?row]]))
+                 relation-clause (case relation-source
+                                   :rule '[(stored ?m ?row)]
+                                   :ground [ground-clause]
+                                   :input [])
+                 ordered-calls (if claim-first? [claim-call group-call] [group-call claim-call])
+                 label-clauses (if label-rule?
+                                 '[(label ?o ?n)]
+                                 '[[?t :term/item ?o] [?t :term/text ?n]])
+                 query {:find '[?n ?row]
+                        :in inputs
+                        :where (into relation-clause (concat ordered-calls label-clauses))}
+                 args (cond-> [db rules [group-name]] (= :input relation-source) (conj rows))
+                 base (not-in-rule-run query args)]
+             (is (= answer (:answer base)))
+             ;; With group first, the stored rows are still in an independent
+             ;; relation when the nested negation runs.
+             (when-not claim-first?
+               (is (< (:largest base) 200) "negation does not amplify unrelated bindings"))
+             (binding [dq/*disable-planner* false
+                       dq/*query-result-cache?* false]
+               (is (= answer (set (d/q {:query query :args args})))))))))))
 
 (deftest test-or-join-with-scalar-negation
   (let [db (d/db-with (db/empty-db)
