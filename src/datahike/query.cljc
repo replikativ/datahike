@@ -2819,6 +2819,15 @@
   [rels]
   (if (seq rels) (reduce hash-join rels) (prod-rel)))
 
+(defn- split-rels-by-vars
+  "Split relations into those that bind a negated var and those that can
+   pass through independently. Joining the latter would multiply every
+   candidate row of the negation."
+  [rels vars]
+  (let [vars (set vars)
+        related? (fn [rel] (boolean (some vars (keys (:attrs rel)))))]
+    [(filterv related? rels) (filterv (complement related?) rels)]))
+
 (defn all-bound?
   "True iff every var in `vars` is currently bound in `context`."
   [context vars]
@@ -3592,16 +3601,17 @@
                                     {:type :or-join :branches (mapv #(first (:stats %)) results)}
                                     {:type :or :branches (mapv :stats results)})))))))
 
-(defn- resolve-negation [context clauses join-vars]
-  (let [outer (join-rels (:rels context))
-        start (cond-> (assoc context :rels [outer] :stats []) join-vars (limit-context join-vars))]
+(defn- resolve-negation [context clauses vars project?]
+  (let [[related unrelated] (split-rels-by-vars (:rels context) vars)
+        outer (join-rels related)
+        start (cond-> (assoc context :rels [outer] :stats []) project? (limit-context vars))]
     (when-let [result (resolve-body start clauses)]
       ;; Decide satisfiability before projection. An empty relation without a
       ;; join column still makes the whole inner conjunction unsatisfiable.
       (let [empty-body? (some #(empty? (:tuples %)) (:rels result))
-            result (cond-> result join-vars (limit-context join-vars))
+            result (cond-> result project? (limit-context vars))
             rows (if empty-body? outer (subtract-rel outer (join-rels (:rels result))))]
-        (cond-> (assoc context :rels [rows])
+        (cond-> (assoc context :rels (conj unrelated rows))
           (:stats context) (assoc :tmp-stats {:type :not :branches (:stats result)}))))))
 
 (defn -resolve-clause*
@@ -3648,14 +3658,15 @@
          (resolve-body context clauses)))
 
      '[not *]
-     (let [body (rest clause)]
-       (when (some-bound? context (collect-vars body))
-         (resolve-negation context body nil)))
+     (let [body (rest clause)
+           vars (collect-vars body)]
+       (when (some-bound? context vars)
+         (resolve-negation context body vars false)))
 
      '[not-join [*] *]
      (let [[_ vars & body] clause]
        (when (all-bound? context vars)
-         (resolve-negation context body vars)))
+         (resolve-negation context body vars true)))
 
      '[*] ;; pattern
      (let [source rel/*implicit-source*

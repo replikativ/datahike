@@ -6,6 +6,11 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **Negation in nested rules avoids unrelated joins** — `not` and `not-join`
+  now join only the relations that bind their variables. Crossing unrelated
+  relations multiplied rows in later rule calls and could exhaust the heap
+  with either query engine. Fixes [#1273]. (0.8, [#1274])
+
 - **Commits no longer record the connecting process's store credentials** —
   every head and commit record stored the full config of the process that
   wrote it, including its `:store` map (paths, hosts, users, a JDBC
@@ -1790,3 +1795,5 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1164]: https://github.com/replikativ/datahike/pull/1164
 [#1166]: https://github.com/replikativ/datahike/pull/1166
 [#1203]: https://github.com/replikativ/datahike/pull/1203
+[#1273]: https://github.com/replikativ/datahike/issues/1273
+[#1274]: https://github.com/replikativ/datahike/pull/1274
