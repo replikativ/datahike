@@ -1,0 +1,51 @@
+{:as-of
+ {#inst "2020-01-01T00:01:00.000-00:00" 8
+  #inst "2020-01-01T00:02:00.000-00:00" 13
+  #inst "2020-01-01T00:03:00.000-00:00" 15
+  #inst "2020-01-01T00:04:00.000-00:00" 19}
+ :config {:attribute-refs? false, :keep-history? true, :schema-flexibility :write}
+ :counts {:current 19, :history 21, :txs 4}
+ :current
+ [[[:db/ident :emp/name] :db/cardinality :db.cardinality/one]
+  [[:db/ident :emp/name] :db/ident :emp/name]
+  [[:db/ident :emp/name] :db/unique :db.unique/identity]
+  [[:db/ident :emp/name] :db/valueType :db.type/string]
+  [[:db/ident :emp/salary] :db/cardinality :db.cardinality/one]
+  [[:db/ident :emp/salary] :db/ident :emp/salary]
+  [[:db/ident :emp/salary] :db/valueType :db.type/long]
+  [[:emp/name "alice"] :emp/name "alice"]
+  [[:emp/name "alice"] :emp/salary 80000]
+  [[:emp/name "bob"] :emp/name "bob"]
+  [[:emp/name "bob"] :emp/salary 110000]
+  [[:tx #inst "2020-01-01T00:01:00.000-00:00"] :db/txInstant #inst "2020-01-01T00:01:00.000-00:00"]
+  [[:tx #inst "2020-01-01T00:02:00.000-00:00"] :db.valid/from #inst "2024-01-01T00:00:00.000-00:00"]
+  [[:tx #inst "2020-01-01T00:02:00.000-00:00"] :db.valid/to #inst "2024-07-01T00:00:00.000-00:00"]
+  [[:tx #inst "2020-01-01T00:02:00.000-00:00"] :db/txInstant #inst "2020-01-01T00:02:00.000-00:00"]
+  [[:tx #inst "2020-01-01T00:03:00.000-00:00"] :db.valid/from #inst "2024-07-01T00:00:00.000-00:00"]
+  [[:tx #inst "2020-01-01T00:03:00.000-00:00"] :db/txInstant #inst "2020-01-01T00:03:00.000-00:00"]
+  [[:tx #inst "2020-01-01T00:04:00.000-00:00"] :db.valid/from #inst "2024-01-01T00:00:00.000-00:00"]
+  [[:tx #inst "2020-01-01T00:04:00.000-00:00"] :db/txInstant #inst "2020-01-01T00:04:00.000-00:00"]]
+ :history
+ [[#inst "2020-01-01T00:01:00.000-00:00" [:db/ident :emp/name] :db/cardinality :db.cardinality/one true]
+  [#inst "2020-01-01T00:01:00.000-00:00" [:db/ident :emp/name] :db/ident :emp/name true]
+  [#inst "2020-01-01T00:01:00.000-00:00" [:db/ident :emp/name] :db/unique :db.unique/identity true]
+  [#inst "2020-01-01T00:01:00.000-00:00" [:db/ident :emp/name] :db/valueType :db.type/string true]
+  [#inst "2020-01-01T00:01:00.000-00:00" [:db/ident :emp/salary] :db/cardinality :db.cardinality/one true]
+  [#inst "2020-01-01T00:01:00.000-00:00" [:db/ident :emp/salary] :db/ident :emp/salary true]
+  [#inst "2020-01-01T00:01:00.000-00:00" [:db/ident :emp/salary] :db/valueType :db.type/long true]
+  [#inst "2020-01-01T00:01:00.000-00:00" [:tx #inst "2020-01-01T00:01:00.000-00:00"] :db/txInstant #inst "2020-01-01T00:01:00.000-00:00" true]
+  [#inst "2020-01-01T00:02:00.000-00:00" [:emp/name "bob"] :emp/name "bob" true]
+  [#inst "2020-01-01T00:02:00.000-00:00" [:emp/name "bob"] :emp/salary 100000 true]
+  [#inst "2020-01-01T00:02:00.000-00:00" [:tx #inst "2020-01-01T00:02:00.000-00:00"] :db.valid/from #inst "2024-01-01T00:00:00.000-00:00" true]
+  [#inst "2020-01-01T00:02:00.000-00:00" [:tx #inst "2020-01-01T00:02:00.000-00:00"] :db.valid/to #inst "2024-07-01T00:00:00.000-00:00" true]
+  [#inst "2020-01-01T00:02:00.000-00:00" [:tx #inst "2020-01-01T00:02:00.000-00:00"] :db/txInstant #inst "2020-01-01T00:02:00.000-00:00" true]
+  [#inst "2020-01-01T00:03:00.000-00:00" [:emp/name "bob"] :emp/salary 100000 false]
+  [#inst "2020-01-01T00:03:00.000-00:00" [:emp/name "bob"] :emp/salary 110000 true]
+  [#inst "2020-01-01T00:03:00.000-00:00" [:tx #inst "2020-01-01T00:03:00.000-00:00"] :db.valid/from #inst "2024-07-01T00:00:00.000-00:00" true]
+  [#inst "2020-01-01T00:03:00.000-00:00" [:tx #inst "2020-01-01T00:03:00.000-00:00"] :db/txInstant #inst "2020-01-01T00:03:00.000-00:00" true]
+  [#inst "2020-01-01T00:04:00.000-00:00" [:emp/name "alice"] :emp/name "alice" true]
+  [#inst "2020-01-01T00:04:00.000-00:00" [:emp/name "alice"] :emp/salary 80000 true]
+  [#inst "2020-01-01T00:04:00.000-00:00" [:tx #inst "2020-01-01T00:04:00.000-00:00"] :db.valid/from #inst "2024-01-01T00:00:00.000-00:00" true]
+  [#inst "2020-01-01T00:04:00.000-00:00" [:tx #inst "2020-01-01T00:04:00.000-00:00"] :db/txInstant #inst "2020-01-01T00:04:00.000-00:00" true]]
+ :queries [{:name "valid at 2023-06-01T00:00:00Z", :query [:find ?s :where [?e :emp/salary ?s ?tx true]], :result [], :valid-at #inst "2023-06-01T00:00:00.000-00:00"} {:name "valid at 2024-04-15T00:00:00Z", :query [:find ?s :where [?e :emp/salary ?s ?tx true]], :result [[100000] [80000]], :valid-at #inst "2024-04-15T00:00:00.000-00:00"} {:name "valid at 2024-08-15T00:00:00Z", :query [:find ?s :where [?e :emp/salary ?s ?tx true]], :result [[110000] [80000]], :valid-at #inst "2024-08-15T00:00:00.000-00:00"}]
+ :schema {:emp/name {:db/cardinality :db.cardinality/one, :db/ident :emp/name, :db/unique :db.unique/identity, :db/valueType :db.type/string}, :emp/salary {:db/cardinality :db.cardinality/one, :db/ident :emp/salary, :db/valueType :db.type/long}}}

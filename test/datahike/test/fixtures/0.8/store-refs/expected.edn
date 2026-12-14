@@ -1,11 +1,7 @@
-{:config {:keep-history? true, :attribute-refs? false, :schema-flexibility :write}
- :schema
- {:doc/file {:db/cardinality :db.cardinality/one, :db/ident :doc/file, :db/valueType :db.type/store-ref}
-  :doc/files {:db/cardinality :db.cardinality/many, :db/ident :doc/files, :db/valueType :db.type/store-ref}
-  :doc/links {:db/cardinality :db.cardinality/many, :db/ident :doc/links, :db/isComponent true, :db/valueType :db.type/ref}
-  :doc/name {:db/cardinality :db.cardinality/one, :db/ident :doc/name, :db/unique :db.unique/identity, :db/valueType :db.type/string}
-  :link/key {:db/cardinality :db.cardinality/one, :db/ident :link/key, :db/unique :db.unique/identity, :db/valueType :db.type/string}}
- :counts {:current 39, :txs 3, :history 41}
+{:as-of {#inst "2020-01-01T00:01:00.000-00:00" 19, #inst "2020-01-01T00:02:00.000-00:00" 40, #inst "2020-01-01T00:03:00.000-00:00" 41}
+ :blobs {#uuid "04419c8c-ce0e-557d-9464-ca6d0925e2e7" "the first blob payload", #uuid "05f8148d-9e36-529d-96d0-2b0e5460edc9" "a payload only history still names", #uuid "119d038c-cdbd-531d-96b9-ffd2a608a64c" "a second, different payload"}
+ :config {:attribute-refs? false, :keep-history? true, :schema-flexibility :write}
+ :counts {:current 41, :history 45, :txs 3}
  :current
  [[[:db/ident :doc/file] :db/cardinality :db.cardinality/one]
   [[:db/ident :doc/file] :db/ident :doc/file]
@@ -30,6 +26,8 @@
   [[:doc/name "both"] :doc/links [:link/key "living"]]
   [[:doc/name "both"] :doc/links [:link/key "record"]]
   [[:doc/name "both"] :doc/name "both"]
+  [[:doc/name "draft"] :doc/file #uuid "04419c8c-ce0e-557d-9464-ca6d0925e2e7"]
+  [[:doc/name "draft"] :doc/name "draft"]
   [[:doc/name "one"] :doc/file #uuid "119d038c-cdbd-531d-96b9-ffd2a608a64c"]
   [[:doc/name "one"] :doc/name "one"]
   [[:link/key "living"] :dh.ref/attr :entity/uuid]
@@ -46,7 +44,6 @@
   [[:tx #inst "2020-01-01T00:01:00.000-00:00"] :db/txInstant #inst "2020-01-01T00:01:00.000-00:00"]
   [[:tx #inst "2020-01-01T00:02:00.000-00:00"] :db/txInstant #inst "2020-01-01T00:02:00.000-00:00"]
   [[:tx #inst "2020-01-01T00:03:00.000-00:00"] :db/txInstant #inst "2020-01-01T00:03:00.000-00:00"]]
- :queries [{:name "files", :query [:find ?n ?f :where [?e :doc/name ?n] [?e :doc/file ?f]], :result [["one" #uuid "119d038c-cdbd-531d-96b9-ffd2a608a64c"]]} {:name "many files", :query [:find ?n ?f :where [?e :doc/name ?n] [?e :doc/files ?f]], :result [["both" #uuid "04419c8c-ce0e-557d-9464-ca6d0925e2e7"] ["both" #uuid "119d038c-cdbd-531d-96b9-ffd2a608a64c"]]} {:name "references by type", :query [:find ?k ?db ?attr ?v ?type ?temporal :where [?l :dh.ref/type ?type] [?l :link/key ?k] [?l :dh.ref/db ?db] [?l :dh.ref/attr ?attr] [?l :dh.ref/value ?v] [(get-else $ ?l :dh.ref/temporal "-") ?temporal]], :result [["living" #uuid "0000aaaa-0000-0000-0000-000000000001" :entity/uuid "uuid:0000bbbb-0000-0000-0000-000000000002" :derived-from "-"] ["record" #uuid "0000aaaa-0000-0000-0000-000000000001" :doc/title "str:Roadmap" :cites "tx=536871113"]]}]
  :history
  [[#inst "2020-01-01T00:01:00.000-00:00" [:db/ident :doc/file] :db/cardinality :db.cardinality/one true]
   [#inst "2020-01-01T00:01:00.000-00:00" [:db/ident :doc/file] :db/ident :doc/file true]
@@ -72,6 +69,8 @@
   [#inst "2020-01-01T00:02:00.000-00:00" [:doc/name "both"] :doc/links [:link/key "living"] true]
   [#inst "2020-01-01T00:02:00.000-00:00" [:doc/name "both"] :doc/links [:link/key "record"] true]
   [#inst "2020-01-01T00:02:00.000-00:00" [:doc/name "both"] :doc/name "both" true]
+  [#inst "2020-01-01T00:02:00.000-00:00" [:doc/name "draft"] :doc/file #uuid "05f8148d-9e36-529d-96d0-2b0e5460edc9" true]
+  [#inst "2020-01-01T00:02:00.000-00:00" [:doc/name "draft"] :doc/name "draft" true]
   [#inst "2020-01-01T00:02:00.000-00:00" [:doc/name "one"] :doc/file #uuid "04419c8c-ce0e-557d-9464-ca6d0925e2e7" true]
   [#inst "2020-01-01T00:02:00.000-00:00" [:doc/name "one"] :doc/name "one" true]
   [#inst "2020-01-01T00:02:00.000-00:00" [:link/key "living"] :dh.ref/attr :entity/uuid true]
@@ -86,8 +85,15 @@
   [#inst "2020-01-01T00:02:00.000-00:00" [:link/key "record"] :dh.ref/value "str:Roadmap" true]
   [#inst "2020-01-01T00:02:00.000-00:00" [:link/key "record"] :link/key "record" true]
   [#inst "2020-01-01T00:02:00.000-00:00" [:tx #inst "2020-01-01T00:02:00.000-00:00"] :db/txInstant #inst "2020-01-01T00:02:00.000-00:00" true]
+  [#inst "2020-01-01T00:03:00.000-00:00" [:doc/name "draft"] :doc/file #uuid "04419c8c-ce0e-557d-9464-ca6d0925e2e7" true]
+  [#inst "2020-01-01T00:03:00.000-00:00" [:doc/name "draft"] :doc/file #uuid "05f8148d-9e36-529d-96d0-2b0e5460edc9" false]
   [#inst "2020-01-01T00:03:00.000-00:00" [:doc/name "one"] :doc/file #uuid "04419c8c-ce0e-557d-9464-ca6d0925e2e7" false]
   [#inst "2020-01-01T00:03:00.000-00:00" [:doc/name "one"] :doc/file #uuid "119d038c-cdbd-531d-96b9-ffd2a608a64c" true]
   [#inst "2020-01-01T00:03:00.000-00:00" [:tx #inst "2020-01-01T00:03:00.000-00:00"] :db/txInstant #inst "2020-01-01T00:03:00.000-00:00" true]]
- :as-of {#inst "2020-01-01T00:01:00.000-00:00" 19, #inst "2020-01-01T00:02:00.000-00:00" 38, #inst "2020-01-01T00:03:00.000-00:00" 39}
- :blobs {#uuid "04419c8c-ce0e-557d-9464-ca6d0925e2e7" "the first blob payload", #uuid "119d038c-cdbd-531d-96b9-ffd2a608a64c" "a second, different payload"}}
+ :queries [{:name "files", :query [:find ?n ?f :where [?e :doc/name ?n] [?e :doc/file ?f]], :result [["draft" #uuid "04419c8c-ce0e-557d-9464-ca6d0925e2e7"] ["one" #uuid "119d038c-cdbd-531d-96b9-ffd2a608a64c"]]} {:name "many files", :query [:find ?n ?f :where [?e :doc/name ?n] [?e :doc/files ?f]], :result [["both" #uuid "04419c8c-ce0e-557d-9464-ca6d0925e2e7"] ["both" #uuid "119d038c-cdbd-531d-96b9-ffd2a608a64c"]]} {:name "references by type", :query [:find ?k ?db ?attr ?v ?type ?temporal :where [?l :dh.ref/type ?type] [?l :link/key ?k] [?l :dh.ref/db ?db] [?l :dh.ref/attr ?attr] [?l :dh.ref/value ?v] [(get-else $ ?l :dh.ref/temporal "-") ?temporal]], :result [["living" #uuid "0000aaaa-0000-0000-0000-000000000001" :entity/uuid "uuid:0000bbbb-0000-0000-0000-000000000002" :derived-from "-"] ["record" #uuid "0000aaaa-0000-0000-0000-000000000001" :doc/title "str:Roadmap" :cites "tx=536871113"]]}]
+ :schema
+ {:doc/file {:db/cardinality :db.cardinality/one, :db/ident :doc/file, :db/valueType :db.type/store-ref}
+  :doc/files {:db/cardinality :db.cardinality/many, :db/ident :doc/files, :db/valueType :db.type/store-ref}
+  :doc/links {:db/cardinality :db.cardinality/many, :db/ident :doc/links, :db/isComponent true, :db/valueType :db.type/ref}
+  :doc/name {:db/cardinality :db.cardinality/one, :db/ident :doc/name, :db/unique :db.unique/identity, :db/valueType :db.type/string}
+  :link/key {:db/cardinality :db.cardinality/one, :db/ident :link/key, :db/unique :db.unique/identity, :db/valueType :db.type/string}}}

@@ -1,6 +1,10 @@
-{:config {:keep-history? true, :attribute-refs? false, :schema-flexibility :read}
- :schema {:r/id {:db/ident :r/id, :db/unique :db.unique/identity}}
- :counts {:current 24, :txs 4, :history 30}
+{:as-of
+ {#inst "2020-01-01T00:01:00.000-00:00" 3
+  #inst "2020-01-01T00:02:00.000-00:00" 20
+  #inst "2020-01-01T00:03:00.000-00:00" 20
+  #inst "2020-01-01T00:04:00.000-00:00" 24}
+ :config {:attribute-refs? false, :keep-history? true, :schema-flexibility :read}
+ :counts {:current 24, :history 30, :txs 4}
  :current
  [[[:db/ident :r/id] :db/ident :r/id]
   [[:db/ident :r/id] :db/unique :db.unique/identity]
@@ -26,7 +30,6 @@
   [[:tx #inst "2020-01-01T00:02:00.000-00:00"] :db/txInstant #inst "2020-01-01T00:02:00.000-00:00"]
   [[:tx #inst "2020-01-01T00:03:00.000-00:00"] :db/txInstant #inst "2020-01-01T00:03:00.000-00:00"]
   [[:tx #inst "2020-01-01T00:04:00.000-00:00"] :db/txInstant #inst "2020-01-01T00:04:00.000-00:00"]]
- :queries [{:name "names", :query [:find ?id ?n ?v :where [?e :r/id ?id] [?e :name ?n] [?e :n ?v]], :result [["x" "first, renamed" 11] ["y" "second" 2] ["z" "third" 3]]} {:name "x", :query [:find (pull ?e [:r/id :name :n :f :big :dec :kw :inst :tags :flag :uuid]) :where [?e :r/id "x"]], :result [[{:tags "one", :r/id "x", :inst #inst "2001-01-01T00:00:00.000-00:00", :big [:num "BigInt" "10"], :name "first, renamed", :n 11, :flag true, :kw :a/b, :f [:num "Float" "0.5"], :uuid #uuid "00000000-0000-0000-0000-0000000000ff", :dec [:num "BigDecimal" "1.10"]}]]}]
  :history
  [[#inst "2020-01-01T00:01:00.000-00:00" [:db/ident :r/id] :db/ident :r/id true]
   [#inst "2020-01-01T00:01:00.000-00:00" [:db/ident :r/id] :db/unique :db.unique/identity true]
@@ -58,8 +61,5 @@
   [#inst "2020-01-01T00:04:00.000-00:00" [:r/id "z"] :name "third" true]
   [#inst "2020-01-01T00:04:00.000-00:00" [:r/id "z"] :r/id "z" true]
   [#inst "2020-01-01T00:04:00.000-00:00" [:tx #inst "2020-01-01T00:04:00.000-00:00"] :db/txInstant #inst "2020-01-01T00:04:00.000-00:00" true]]
- :as-of
- {#inst "2020-01-01T00:01:00.000-00:00" 3
-  #inst "2020-01-01T00:02:00.000-00:00" 20
-  #inst "2020-01-01T00:03:00.000-00:00" 20
-  #inst "2020-01-01T00:04:00.000-00:00" 24}}
+ :queries [{:name "names", :query [:find ?id ?n ?v :where [?e :r/id ?id] [?e :name ?n] [?e :n ?v]], :result [["x" "first, renamed" 11] ["y" "second" 2] ["z" "third" 3]]} {:name "x", :query [:find (pull ?e [:r/id :name :n :f :big :dec :kw :inst :tags :flag :uuid]) :where [?e :r/id "x"]], :result [[{:big [:num "BigInt" "10"], :dec [:num "BigDecimal" "1.10"], :f [:num "Float" "0.5"], :flag true, :inst #inst "2001-01-01T00:00:00.000-00:00", :kw :a/b, :n 11, :name "first, renamed", :r/id "x", :tags "one", :uuid #uuid "00000000-0000-0000-0000-0000000000ff"}]]}]
+ :schema {:r/id {:db/ident :r/id, :db/unique :db.unique/identity}}}

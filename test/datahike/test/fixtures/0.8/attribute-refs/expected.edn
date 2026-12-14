@@ -1,28 +1,11 @@
-{:config {:keep-history? true, :attribute-refs? true, :schema-flexibility :write}
- :schema
- {:v/bigdec {:db/cardinality :db.cardinality/one, :db/ident :v/bigdec, :db/valueType :db.type/bigdec}
-  :v/bigint {:db/cardinality :db.cardinality/one, :db/ident :v/bigint, :db/valueType :db.type/bigint}
-  :v/boolean {:db/cardinality :db.cardinality/one, :db/ident :v/boolean, :db/valueType :db.type/boolean}
-  :v/double {:db/cardinality :db.cardinality/many, :db/ident :v/double, :db/valueType :db.type/double}
-  :v/float {:db/cardinality :db.cardinality/one, :db/ident :v/float, :db/valueType :db.type/float}
-  :v/hetero {:db/cardinality :db.cardinality/one, :db/ident :v/hetero, :db/tupleTypes [:db.type/long :db.type/string :db.type/keyword], :db/valueType :db.type/tuple}
-  :v/homo {:db/cardinality :db.cardinality/one, :db/ident :v/homo, :db/tupleType :db.type/long, :db/valueType :db.type/tuple}
-  :v/instant {:db/cardinality :db.cardinality/one, :db/ident :v/instant, :db/valueType :db.type/instant}
-  :v/key {:db/cardinality :db.cardinality/one, :db/ident :v/key, :db/unique :db.unique/identity, :db/valueType :db.type/string}
-  :v/key+long {:db/cardinality :db.cardinality/one, :db/ident :v/key+long, :db/tupleAttrs [:v/key :v/long], :db/unique :db.unique/value, :db/valueType :db.type/tuple}
-  :v/key+ref {:db/cardinality :db.cardinality/one, :db/ident :v/key+ref, :db/tupleAttrs [:v/key :v/ref], :db/unique :db.unique/identity, :db/valueType :db.type/tuple}
-  :v/keyword {:db/cardinality :db.cardinality/one, :db/ident :v/keyword, :db/valueType :db.type/keyword}
-  :v/long {:db/cardinality :db.cardinality/one, :db/ident :v/long, :db/valueType :db.type/long}
-  :v/nan {:db/cardinality :db.cardinality/one, :db/ident :v/nan, :db/valueType :db.type/double}
-  :v/number {:db/cardinality :db.cardinality/many, :db/ident :v/number, :db/valueType :db.type/number}
-  :v/part {:db/cardinality :db.cardinality/many, :db/ident :v/part, :db/isComponent true, :db/valueType :db.type/ref}
-  :v/ref {:db/cardinality :db.cardinality/one, :db/ident :v/ref, :db/valueType :db.type/ref}
-  :v/ref-tuple {:db/cardinality :db.cardinality/one, :db/ident :v/ref-tuple, :db/tupleTypes [:db.type/ref :db.type/string], :db/valueType :db.type/tuple}
-  :v/refs {:db/cardinality :db.cardinality/many, :db/ident :v/refs, :db/valueType :db.type/ref}
-  :v/string {:db/cardinality :db.cardinality/one, :db/ident :v/string, :db/valueType :db.type/string}
-  :v/symbol {:db/cardinality :db.cardinality/one, :db/ident :v/symbol, :db/valueType :db.type/symbol}
-  :v/uuid {:db/cardinality :db.cardinality/one, :db/ident :v/uuid, :db/unique :db.unique/value, :db/valueType :db.type/uuid}}
- :counts {:current 123, :txs 5, :history 137}
+{:as-of
+ {#inst "2020-01-01T00:01:00.000-00:00" 77
+  #inst "2020-01-01T00:02:00.000-00:00" 81
+  #inst "2020-01-01T00:03:00.000-00:00" 117
+  #inst "2020-01-01T00:04:00.000-00:00" 122
+  #inst "2020-01-01T00:05:00.000-00:00" 123}
+ :config {:attribute-refs? true, :keep-history? true, :schema-flexibility :write}
+ :counts {:current 123, :history 137, :txs 5}
  :current
  [[[:db/ident :v/bigdec] :db/cardinality [:db/ident :db.cardinality/one]]
   [[:db/ident :v/bigdec] :db/ident :v/bigdec]
@@ -108,8 +91,8 @@
   [[:v/key "all"] :v/bigdec [:num "BigDecimal" "2.50"]]
   [[:v/key "all"] :v/bigint [:num "BigInt" "123456789012345678901234567890"]]
   [[:v/key "all"] :v/boolean true]
-  [[:v/key "all"] :v/double -0.0]
   [[:v/key "all"] :v/double 2.5]
+  [[:v/key "all"] :v/double [:num "Double" "-0.0"]]
   [[:v/key "all"] :v/double [:num "Double" "-Infinity"]]
   [[:v/key "all"] :v/double [:num "Double" "Infinity"]]
   [[:v/key "all"] :v/float [:num "Float" "1.5"]]
@@ -147,14 +130,6 @@
   [[:v/key "target"] :v/key "target"]
   [[:v/key "target"] :v/key+long ["target" nil]]
   [[:v/key "target"] :v/key+ref ["target" nil]]]
- :queries
- [{:name "composite lookup with a ref", :query [:find ?k :where [?t :v/key "target"] [(tuple "second" ?t) ?tup] [?e :v/key+ref ?tup] [?e :v/key ?k]], :result [["second"]]}
-  {:name "composite unique value", :query [:find ?k ?l :where [?e :v/key+long ?tup] [?e :v/key ?k] [?e :v/long ?l]], :result [["all" 43] ["part-1" 1] ["part-2" 2] ["second" 7]]}
-  {:name "who points at target", :query [:find ?k :where [?t :v/key "target"] [?e :v/ref ?t] [?e :v/key ?k]], :result [["all"] ["second"]]}
-  {:name "ref inside a tuple", :query [:find ?k ?s :where [?e :v/ref-tuple ?tup] [(nth ?tup 0) ?r] [(nth ?tup 1) ?s] [?r :v/key ?k]], :result [["target" "points at target"]]}
-  {:name "components", :query [:find ?k :where [?e :v/key "all"] [?e :v/part ?p] [?p :v/key ?k]], :result [["part-1"] ["part-2"]]}
-  {:name "lookup by uuid", :query [:find ?k :where [?e :v/uuid #uuid "11111111-2222-3333-4444-555555555555"] [?e :v/key ?k]], :result [["all"]]}
-  {:name "pull", :query [:find (pull ?e [:v/key :v/long :v/bigint :v/bigdec :v/float :v/instant :v/keyword :v/symbol :v/boolean :v/string :v/hetero :v/homo]) :where [?e :v/key "all"]], :result [[{:v/long 43, :v/bigint [:num "BigInt" "123456789012345678901234567890"], :v/boolean true, :v/hetero [1 "two" :three], :v/homo [1 2 3], :v/symbol ns/sym, :v/key "all", :v/instant #inst "1999-12-31T23:59:59.999-00:00", :v/float [:num "Float" "1.5"], :v/string "unicode: äöü ☃ 😀", :v/bigdec [:num "BigDecimal" "2.50"]}]]}]
  :history
  [[#inst "2020-01-01T00:01:00.000-00:00" [:db/ident :v/bigdec] :db/cardinality [:db/ident :db.cardinality/one] true]
   [#inst "2020-01-01T00:01:00.000-00:00" [:db/ident :v/bigdec] :db/ident :v/bigdec true]
@@ -241,8 +216,8 @@
   [#inst "2020-01-01T00:03:00.000-00:00" [:v/key "all"] :v/bigdec [:num "BigDecimal" "3.14159265358979323846"] true]
   [#inst "2020-01-01T00:03:00.000-00:00" [:v/key "all"] :v/bigint [:num "BigInt" "123456789012345678901234567890"] true]
   [#inst "2020-01-01T00:03:00.000-00:00" [:v/key "all"] :v/boolean false true]
-  [#inst "2020-01-01T00:03:00.000-00:00" [:v/key "all"] :v/double -0.0 true]
   [#inst "2020-01-01T00:03:00.000-00:00" [:v/key "all"] :v/double 2.5 true]
+  [#inst "2020-01-01T00:03:00.000-00:00" [:v/key "all"] :v/double [:num "Double" "-0.0"] true]
   [#inst "2020-01-01T00:03:00.000-00:00" [:v/key "all"] :v/double [:num "Double" "-Infinity"] true]
   [#inst "2020-01-01T00:03:00.000-00:00" [:v/key "all"] :v/double [:num "Double" "Infinity"] true]
   [#inst "2020-01-01T00:03:00.000-00:00" [:v/key "all"] :v/float [:num "Float" "1.5"] true]
@@ -293,9 +268,34 @@
   [#inst "2020-01-01T00:05:00.000-00:00" [:v/key "second"] :v/key+ref ["second" [:v/key "target"]] true]
   [#inst "2020-01-01T00:05:00.000-00:00" [:v/key "second"] :v/ref [:v/key "all"] false]
   [#inst "2020-01-01T00:05:00.000-00:00" [:v/key "second"] :v/ref [:v/key "target"] true]]
- :as-of
- {#inst "2020-01-01T00:01:00.000-00:00" 77
-  #inst "2020-01-01T00:02:00.000-00:00" 81
-  #inst "2020-01-01T00:03:00.000-00:00" 117
-  #inst "2020-01-01T00:04:00.000-00:00" 122
-  #inst "2020-01-01T00:05:00.000-00:00" 123}}
+ :queries
+ [{:name "composite lookup with a ref", :query [:find ?k :where [?t :v/key "target"] [(tuple "second" ?t) ?tup] [?e :v/key+ref ?tup] [?e :v/key ?k]], :result [["second"]]}
+  {:name "composite unique value", :query [:find ?k ?l :where [?e :v/key+long ?tup] [?e :v/key ?k] [?e :v/long ?l]], :result [["all" 43] ["part-1" 1] ["part-2" 2] ["second" 7]]}
+  {:name "who points at target", :query [:find ?k :where [?t :v/key "target"] [?e :v/ref ?t] [?e :v/key ?k]], :result [["all"] ["second"]]}
+  {:name "ref inside a tuple", :query [:find ?k ?s :where [?e :v/ref-tuple ?tup] [(nth ?tup 0) ?r] [(nth ?tup 1) ?s] [?r :v/key ?k]], :result [["target" "points at target"]]}
+  {:name "components", :query [:find ?k :where [?e :v/key "all"] [?e :v/part ?p] [?p :v/key ?k]], :result [["part-1"] ["part-2"]]}
+  {:name "lookup by uuid", :query [:find ?k :where [?e :v/uuid #uuid "11111111-2222-3333-4444-555555555555"] [?e :v/key ?k]], :result [["all"]]}
+  {:name "pull", :query [:find (pull ?e [:v/key :v/long :v/bigint :v/bigdec :v/float :v/instant :v/keyword :v/symbol :v/boolean :v/string :v/hetero :v/homo]) :where [?e :v/key "all"]], :result [[{:v/bigdec [:num "BigDecimal" "2.50"], :v/bigint [:num "BigInt" "123456789012345678901234567890"], :v/boolean true, :v/float [:num "Float" "1.5"], :v/hetero [1 "two" :three], :v/homo [1 2 3], :v/instant #inst "1999-12-31T23:59:59.999-00:00", :v/key "all", :v/long 43, :v/string "unicode: äöü ☃ 😀", :v/symbol ns/sym}]]}]
+ :schema
+ {:v/bigdec {:db/cardinality :db.cardinality/one, :db/ident :v/bigdec, :db/valueType :db.type/bigdec}
+  :v/bigint {:db/cardinality :db.cardinality/one, :db/ident :v/bigint, :db/valueType :db.type/bigint}
+  :v/boolean {:db/cardinality :db.cardinality/one, :db/ident :v/boolean, :db/valueType :db.type/boolean}
+  :v/double {:db/cardinality :db.cardinality/many, :db/ident :v/double, :db/valueType :db.type/double}
+  :v/float {:db/cardinality :db.cardinality/one, :db/ident :v/float, :db/valueType :db.type/float}
+  :v/hetero {:db/cardinality :db.cardinality/one, :db/ident :v/hetero, :db/tupleTypes [:db.type/long :db.type/string :db.type/keyword], :db/valueType :db.type/tuple}
+  :v/homo {:db/cardinality :db.cardinality/one, :db/ident :v/homo, :db/tupleType :db.type/long, :db/valueType :db.type/tuple}
+  :v/instant {:db/cardinality :db.cardinality/one, :db/ident :v/instant, :db/valueType :db.type/instant}
+  :v/key {:db/cardinality :db.cardinality/one, :db/ident :v/key, :db/unique :db.unique/identity, :db/valueType :db.type/string}
+  :v/key+long {:db/cardinality :db.cardinality/one, :db/ident :v/key+long, :db/tupleAttrs [:v/key :v/long], :db/unique :db.unique/value, :db/valueType :db.type/tuple}
+  :v/key+ref {:db/cardinality :db.cardinality/one, :db/ident :v/key+ref, :db/tupleAttrs [:v/key :v/ref], :db/unique :db.unique/identity, :db/valueType :db.type/tuple}
+  :v/keyword {:db/cardinality :db.cardinality/one, :db/ident :v/keyword, :db/valueType :db.type/keyword}
+  :v/long {:db/cardinality :db.cardinality/one, :db/ident :v/long, :db/valueType :db.type/long}
+  :v/nan {:db/cardinality :db.cardinality/one, :db/ident :v/nan, :db/valueType :db.type/double}
+  :v/number {:db/cardinality :db.cardinality/many, :db/ident :v/number, :db/valueType :db.type/number}
+  :v/part {:db/cardinality :db.cardinality/many, :db/ident :v/part, :db/isComponent true, :db/valueType :db.type/ref}
+  :v/ref {:db/cardinality :db.cardinality/one, :db/ident :v/ref, :db/valueType :db.type/ref}
+  :v/ref-tuple {:db/cardinality :db.cardinality/one, :db/ident :v/ref-tuple, :db/tupleTypes [:db.type/ref :db.type/string], :db/valueType :db.type/tuple}
+  :v/refs {:db/cardinality :db.cardinality/many, :db/ident :v/refs, :db/valueType :db.type/ref}
+  :v/string {:db/cardinality :db.cardinality/one, :db/ident :v/string, :db/valueType :db.type/string}
+  :v/symbol {:db/cardinality :db.cardinality/one, :db/ident :v/symbol, :db/valueType :db.type/symbol}
+  :v/uuid {:db/cardinality :db.cardinality/one, :db/ident :v/uuid, :db/unique :db.unique/value, :db/valueType :db.type/uuid}}}

@@ -37,16 +37,20 @@
                      component, components.
      value-types     the same without attribute refs, plus the three binary
                      types.
-     store-refs      :db.type/store-ref, one and many, with both blobs carried in
-                     the dump; reified :dh.ref/* references. Written from a
+     store-refs      :db.type/store-ref, one and many, with three blobs carried
+                     in the dump, one of them named only by history (written,
+                     then overwritten); reified :dh.ref/* references. Written from a
                      :file store (an in-memory one cannot export store-refs on
                      0.8). Not covered: a store-ref whose bytes live outside the
                      store; the export marks such a dump not self-contained and
                      the import refuses it.
      secondary       a stratum index and a scriptum index over a
                      :db.secondary/only attribute. The dump holds the
-                     secondary-only VALUES; the index's `:path` must be
-                     rewritten on restore. Not covered: a superseded
+                     secondary-only VALUES, compared as the strings the index
+                     resolves (never 0.8's primary hash); the stratum index's
+                     own rows are compared (`:stratum-rows`), including an
+                     updated quantity and retracted values. The index's `:path`
+                     must be rewritten on restore. Not covered: a superseded
                      secondary-only value, which a {:history? true} export
                      refuses.
      read-mode       :schema-flexibility :read, one declared unique attribute and
@@ -65,9 +69,11 @@
                      tombstoned with :datahike.pg.column/dropped?) and the
                      re-added column stored as :items/pg$att4. pg-datahike's full
                      catalog (OID allocator, namespace objects) is not reproduced.
+     valid-time      :db.valid/from and :db.valid/to on transactions, read back
+                     with d/valid-at over the history at three instants.
 
-   Not covered by any fixture: valid time (:db.valid/*), a :keep-history? false
-   database other than pg-shapes, hitchhiker-tree sources.
+   Not covered by any fixture: a :keep-history? false database other than
+   pg-shapes, hitchhiker-tree sources.
 
    ## expected.edn
 
@@ -75,29 +81,37 @@
    and commit ids, which 0.9 renumbers:
 
      - an entity is named by its `:db/ident`, by `[:tx <txInstant>]` for a
-       transaction entity, or by `[<unique attr> <value>]` (the earliest value of
-       the alphabetically first unique attribute it ever had). Every entity in
-       these fixtures has one of the three; `summarize` throws otherwise.
+       transaction entity, or by `[<unique attr> <value>]`: identity attributes
+       before value ones, then by attribute name, then the EARLIEST value by
+       txInstant (never by transaction id). A ref inside such a value (a
+       composite holding a ref) is written as its target's name. Every entity in
+       these fixtures has a name; `summarize` throws otherwise.
      - a ref value is written as the name of the entity it points to, also
        inside tuples.
      - a number that is not a Long or a finite Double is written as
        `[:num <class> <str>]`, so the class (Float, BigInt, BigDecimal and its
-       scale, NaN) is compared exactly; bytes and arrays as vectors.
-     - only datoms of transactions whose instant lies in 2020 are listed, which
-       leaves out the bootstrap transaction and anything an importer writes on
-       its own behalf.
+       scale, NaN, -0.0) is compared exactly; bytes and arrays as vectors.
+     - a :db.secondary/only value is `[:secondary-only <value>]`, the value the
+       secondary index resolves for the hash the primary holds.
+     - with history, only datoms of transactions whose instant lies in 2020 are
+       listed, which leaves out the bootstrap transaction and anything an
+       importer writes on its own behalf. Without history (pg-shapes) no
+       transaction keeps an instant, so every datom not on a system entity is.
+     - maps and sets print in a defined order; files are UTF-8.
 
    Keys: `:config`, `:schema` (user attributes and declared secondary indexes),
    `:counts`, `:current`, `:history` (`[instant entity attr value added?]`),
    `:as-of` (datom count per transaction instant, or the full set where
    `:as-of-sets?`), `:queries` (each query with its sorted result), and
-   fixture-specific extras (`:blobs`, `:secondary-indices`)."
+   fixture-specific extras (`:blobs`, `:secondary-indices`, `:fulltext`,
+   `:stratum-rows`, `:branch`)."
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.walk :as walk]
             [datahike.api :as d]
             [datahike.db.interface :as dbi]
             [datahike.migrate :as m]
+            [datahike.migrate.manifest :as mman]
             [datahike.tools :as dt]
             [datahike.versioning :as dv]
             [datahike.blob :as blob]
@@ -150,79 +164,130 @@
     (instance? (Class/forName "[F") v) [:float-array (mapv str v)]
     (instance? (Class/forName "[D") v) [:double-array (mapv str v)]
     (instance? Long v) v
-    (and (instance? Double v) (Double/isFinite v)) v
+    ;; -0.0 is `=` to 0.0, so only a tag keeps them apart
+    (instance? Double v) (if (and (Double/isFinite v)
+                                  (not= (Double/doubleToRawLongBits v)
+                                        (Double/doubleToRawLongBits -0.0)))
+                           v
+                           [:num "Double" (str v)])
     (number? v) [:num (.getSimpleName (class v)) (str v)]
     :else v))
 
+(defn- canon-order
+  "A total order on canonical values: by their printed form."
+  [a b]
+  (compare (pr-str a) (pr-str b)))
+
 (defn- sort-canon [xs]
-  (vec (sort-by pr-str xs)))
+  (vec (sort canon-order xs)))
 
 (defn- history-source [db]
   (if (dbi/-keep-history? db) (d/history db) db))
-
-(defn- naming
-  "{:tx-inst {tx inst} :ekey {e name}} over every datom the database ever held."
-  [db]
-  (let [hdb     (history-source db)
-        schema  (dbi/-schema db)
-        uniques (set (keep (fn [[k v]] (when (and (keyword? k) (map? v) (:db/unique v)) k)) schema))
-        datoms  (sort-by :tx (d/datoms hdb :eavt))
-        tx-inst (into {} (for [dd datoms
-                               :when (= :db/txInstant (attr-ident db (:a dd)))]
-                           [(:e dd) (:v dd)]))
-        rank    (fn [a] (if (= :db.unique/identity (get-in schema [a :db/unique])) 1 2))
-        named   (reduce
-                 (fn [acc dd]
-                   (let [e (:e dd) a (attr-ident db (:a dd))]
-                     (cond
-                       (not (:added dd)) acc
-                       (= a :db/ident) (update acc e #(or (when (= 0 (first %)) %)
-                                                          [0 "" [:db/ident (:v dd)]]))
-                       (contains? uniques a)
-                       ;; identity before value, then by attribute name; the
-                       ;; earliest value wins (datoms arrive in tx order)
-                       (update acc e (fn [cur]
-                                       (let [cand [(rank a) (str a) [a (scalar (:v dd))]]]
-                                         (if (or (nil? cur)
-                                                 (neg? (compare (vec (take 2 cand)) (vec (take 2 cur)))))
-                                           cand cur))))
-                       :else acc)))
-                 {} datoms)
-        ekey    (merge (into {} (map (fn [[e [_ _ k]]] [e k])) named)
-                       (into {} (map (fn [[tx inst]] [tx [:tx inst]])) tx-inst))]
-    {:tx-inst tx-inst :ekey ekey}))
-
-(defn- entity-name [{:keys [ekey]} e]
-  (or (get ekey e)
-      (throw (ex-info "fixture entity without a stable name" {:e e}))))
 
 (def ^:private ref-like-types
   #{:db.type/ref :db.type/valueType :db.type/cardinality :db.type/unique})
 
 (defn- value-type [schema a] (get-in schema [a :db/valueType]))
 
-(defn- canon-value [db names schema a v]
+(defn- tuple-types [schema a v]
+  (let [{:db/keys [tupleTypes tupleType tupleAttrs]} (get schema a)]
+    (cond tupleTypes tupleTypes
+          tupleType  (repeat (count v) tupleType)
+          tupleAttrs (map #(value-type schema %) tupleAttrs)
+          :else      (repeat (count v) nil))))
+
+(defn- holds-ref?
+  "Does a value of attribute `a` name another entity?"
+  [schema a]
+  (let [vt (value-type schema a)]
+    (or (contains? ref-like-types vt)
+        (and (= vt :db.type/tuple)
+             (some #{:db.type/ref} (tuple-types schema a [nil nil nil nil]))))))
+
+(defn- canon-value*
+  "`v` of attribute `a`, with every entity id replaced by `name-of`."
+  [name-of schema a v]
   (let [vt (value-type schema a)
-        as-ref (fn [x] (if (number? x) (entity-name names x) (scalar x)))]
+        as-ref (fn [x] (if (number? x) (name-of x) (scalar x)))]
     (cond
-      (= a :db.secondary/building-since-tx) [:tx (get (:tx-inst names) v)]
-      (= a :db.secondary/config) (if (map? v) (dissoc v :path) v)
       (contains? ref-like-types vt) (as-ref v)
       (and (= vt :db.type/tuple) (vector? v))
-      (let [{:db/keys [tupleTypes tupleType tupleAttrs]} (get schema a)
-            types (cond tupleTypes tupleTypes
-                        tupleType  (repeat (count v) tupleType)
-                        tupleAttrs (map #(value-type schema %) tupleAttrs)
-                        :else      (repeat (count v) nil))]
-        (mapv (fn [x ty] (if (and (= ty :db.type/ref) (some? x)) (as-ref x) (scalar x))) v types))
+      (mapv (fn [x ty] (if (and (= ty :db.type/ref) (some? x)) (as-ref x) (scalar x)))
+            v (tuple-types schema a v))
       :else (scalar v))))
 
-(defn- canon-datom [db names schema dd]
-  (let [a (attr-ident db (:a dd))]
-    [(entity-name names (:e dd)) a (canon-value db names schema a (:v dd))]))
+(defn- naming
+  "{:tx-inst {tx inst} :ekey {e name}} over every datom the database ever held.
 
-(defn- fixture-datoms [db names datoms]
-  (filter #(fixture-time? (get (:tx-inst names) (:tx %))) datoms))
+   An entity is named by its :db/ident, by [:tx inst] for a transaction, or by
+   its earliest value — earliest by txInstant, never by transaction id — of the
+   best unique attribute: identity before value, then by attribute name.
+   Candidates whose value names other entities (a ref, a composite holding a
+   ref) are named in a second pass, with their refs written as the names the
+   first pass found."
+  [db]
+  (let [hdb     (history-source db)
+        schema  (dbi/-schema db)
+        uniques (set (keep (fn [[k v]] (when (and (keyword? k) (map? v) (:db/unique v)) k)) schema))
+        all     (d/datoms hdb :eavt)
+        tx-inst (into {} (for [dd all
+                               :when (= :db/txInstant (attr-ident db (:a dd)))]
+                           [(:e dd) (:v dd)]))
+        inst-ms (fn [tx] (some-> ^java.util.Date (get tx-inst tx) .getTime))
+        rank    (fn [a] (if (= :db.unique/identity (get-in schema [a :db/unique])) 1 2))
+        cands   (for [dd all
+                      :let [a (attr-ident db (:a dd))]
+                      :when (and (:added dd) (or (= a :db/ident) (contains? uniques a)))]
+                  {:eid (:e dd) :a a :v (:v dd) :tx (:tx dd)})
+        pick    (fn [name-of cands]
+                  ;; [rank attr-name instant printed-value] orders candidates
+                  (->> cands
+                       (map (fn [{:keys [a v tx] :as c}]
+                              (let [cv (if (= a :db/ident) v (canon-value* name-of schema a v))]
+                                (assoc c
+                                       :name (if (= a :db/ident) [:db/ident v] [a cv])
+                                       :key [(if (= a :db/ident) 0 (rank a)) (str a)
+                                             (or (inst-ms tx) Long/MAX_VALUE) (pr-str cv)]))))
+                       (group-by :eid)
+                       (into {} (map (fn [[e cs]] [e (:name (first (sort-by :key cs)))])))))
+        tx-names (into {} (map (fn [[tx inst]] [tx [:tx inst]])) tx-inst)
+        simple  (merge (pick nil (remove #(holds-ref? schema (:a %)) cands)) tx-names)
+        name-of (fn [e] (or (get simple e)
+                            (throw (ex-info "a ref in a naming candidate points at an unnamed entity"
+                                            {:e e}))))
+        full    (merge (pick name-of cands) tx-names)]
+    {:tx-inst tx-inst
+     :ekey    full}))
+
+(defn- entity-name [{:keys [ekey]} e]
+  (or (get ekey e)
+      (throw (ex-info "fixture entity without a stable name" {:e e}))))
+
+(defn- canon-value [names schema sec-read e a v]
+  (cond
+    (= a :db.secondary/building-since-tx) [:tx (get (:tx-inst names) v)]
+    (= a :db.secondary/config) (if (map? v) (dissoc v :path) v)
+    ;; the primary holds a content hash; name the value the index holds for it
+    (and sec-read (get-in schema [a :db.secondary/only]))
+    [:secondary-only (sec-read a e v)]
+    :else (canon-value* #(entity-name names %) schema a v)))
+
+(defn- canon-datom [db names schema sec-read dd]
+  (let [a (attr-ident db (:a dd))]
+    [(entity-name names (:e dd)) a (canon-value names schema sec-read (:e dd) a (:v dd))]))
+
+(defn- user-datoms
+  "The datoms a fixture compares. With history: those of transactions whose
+   instant lies in 2020, which leaves out the bootstrap transaction and
+   anything an importer writes on its own behalf. Without history no
+   transaction keeps an instant, so: every datom not on a system entity."
+  [db names datoms]
+  (if (dbi/-keep-history? db)
+    (filter #(fixture-time? (get (:tx-inst names) (:tx %))) datoms)
+    (remove (fn [dd]
+              (let [n (get (:ekey names) (:e dd))]
+                (and (= :db/ident (first n)) (system-ident? (second n)))))
+            datoms)))
 
 (defn- canon-schema [db]
   (into (sorted-map)
@@ -232,8 +297,9 @@
                    (for [[pk pv] (dissoc v :db/id :db.secondary/building-since-tx)]
                      [pk (if (= pk :db.secondary/config) (dissoc pv :path) pv)]))])))
 
-(defn- run-query [db names schema {:keys [query args]}]
-  (let [res (apply d/q query db args)]
+(defn- run-query [db {:keys [query args valid-at]}]
+  (let [db  (if valid-at (d/valid-at (d/history db) valid-at) db)
+        res (apply d/q query db args)]
     (if (coll? res)
       (sort-canon (map #(walk/postwalk scalar %) res))
       (scalar res))))
@@ -242,28 +308,29 @@
   "The id-free description of `db` that expected.edn holds. `spec` is a fixture
    spec; it supplies `:queries` and `:as-of-sets?`."
   [db {:keys [queries as-of-sets?]}]
-  (let [names   (naming db)
-        schema  (dbi/-schema db)
-        canon   #(canon-datom db names schema %)
-        current (sort-canon (map canon (fixture-datoms db names (d/datoms db :eavt))))
-        hist?   (dbi/-keep-history? db)
-        history (when hist?
-                  (sort-canon
-                   (for [dd (fixture-datoms db names (d/datoms (d/history db) :eavt))]
-                     (into [(get (:tx-inst names) (:tx dd))] (conj (canon dd) (:added dd))))))
-        insts   (sort (filter fixture-time? (vals (:tx-inst names))))]
-    (cond-> {:config  (select-keys (dbi/-config db) [:keep-history? :attribute-refs? :schema-flexibility])
+  (let [names    (naming db)
+        schema   (dbi/-schema db)
+        sec-read (mman/secondary-only-reader db)
+        canon    #(canon-datom db names schema sec-read %)
+        current  (sort-canon (map canon (user-datoms db names (d/datoms db :eavt))))
+        hist?    (dbi/-keep-history? db)
+        history  (when hist?
+                   (sort-canon
+                    (for [dd (user-datoms db names (d/datoms (d/history db) :eavt))]
+                      (into [(get (:tx-inst names) (:tx dd))] (conj (canon dd) (:added dd))))))
+        insts    (sort (filter fixture-time? (vals (:tx-inst names))))]
+    (cond-> {:config  (into (sorted-map)
+                            (select-keys (dbi/-config db) [:keep-history? :attribute-refs? :schema-flexibility]))
              :schema  (canon-schema db)
-             :counts  (cond-> {:current (count current)
-                               :txs     (count insts)}
+             :counts  (cond-> (sorted-map :current (count current) :txs (count insts))
                         hist? (assoc :history (count history)))
              :current current
              :queries (vec (for [q queries]
-                             (assoc q :result (run-query db names schema q))))}
+                             (into (sorted-map) (assoc q :result (run-query db q)))))}
       hist? (assoc :history history
                    :as-of (into (sorted-map)
                                 (for [inst insts]
-                                  (let [ds (map canon (fixture-datoms db names (d/datoms (d/as-of db inst) :eavt)))]
+                                  (let [ds (map canon (user-datoms db names (d/datoms (d/as-of db inst) :eavt)))]
                                     [inst (if as-of-sets? (sort-canon ds) (count ds))])))))))
 
 ;; ---------------------------------------------------------------------------
@@ -433,11 +500,17 @@
 
 ;; 3a. store refs and reified cross-database references -------------------
 
+(def ^:private blob-texts
+  {:first   "the first blob payload"
+   :second  "a second, different payload"
+   ;; referenced once, then overwritten: reachable ONLY through history
+   :history "a payload only history still names"})
+
+(defn- blob-id-of [k] (blob/blob-id (.getBytes ^String (blob-texts k) "UTF-8")))
+
 (def blob-payloads
   "Blobs written into the source store with `k/bassoc`, by content id."
-  (into (sorted-map)
-        (for [s ["the first blob payload" "a second, different payload"]]
-          (let [b (.getBytes ^String s "UTF-8")] [(blob/blob-id b) s]))))
+  (into (sorted-map) (for [[k s] blob-texts] [(blob-id-of k) s])))
 
 (defn- build-store-refs! [conn]
   (doseq [[id s] blob-payloads]
@@ -450,8 +523,9 @@
                 :db/isComponent true}
                {:db/ident :link/key :db/valueType :db.type/string :db/cardinality :db.cardinality/one
                 :db/unique :db.unique/identity}])
-  (let [[id1 id2] (keys blob-payloads)]
+  (let [id1 (blob-id-of :first) id2 (blob-id-of :second) id3 (blob-id-of :history)]
     (tx! conn 2 [{:doc/name "one" :doc/file id1}
+                 {:doc/name "draft" :doc/file id3}
                  {:doc/name "both" :doc/files [id1 id2]
                   :doc/links [{:link/key "living"
                                :dh.ref/db #uuid "0000aaaa-0000-0000-0000-000000000001"
@@ -465,7 +539,9 @@
                                :dh.ref/temporal "tx=536871113"
                                :dh.ref/type :cites}]}])
     ;; a store-ref overwritten: history keeps the old id, the blob must stay
-    (tx! conn 3 [{:db/id [:doc/name "one"] :doc/file id2}])))
+    ;; and the draft's blob overwritten, so no current datom names it
+    (tx! conn 3 [{:db/id [:doc/name "one"] :doc/file id2}
+                 {:db/id [:doc/name "draft"] :doc/file id1}])))
 
 (def ^:private store-refs-queries
   [{:name "files" :query '[:find ?n ?f :where [?e :doc/name ?n] [?e :doc/file ?f]]}
@@ -646,6 +722,31 @@
 
 ;; ---------------------------------------------------------------------------
 
+;; 7. valid time ----------------------------------------------------------------
+
+(defn- build-valid-time!
+  "`:db.valid/from` / `:db.valid/to` on the transaction entity, read with
+   `d/valid-at` over the history."
+  [conn]
+  (tx! conn 1 [{:db/ident :emp/name :db/valueType :db.type/string :db/cardinality :db.cardinality/one
+                :db/unique :db.unique/identity}
+               {:db/ident :emp/salary :db/valueType :db.type/long :db/cardinality :db.cardinality/one}])
+  (tx! conn 2 [{:emp/name "bob" :emp/salary 100000}]
+       {:db.valid/from #inst "2024-01-01" :db.valid/to #inst "2024-07-01"})
+  (tx! conn 3 [{:emp/name "bob" :emp/salary 110000}]
+       {:db.valid/from #inst "2024-07-01"})
+  (tx! conn 4 [{:emp/name "alice" :emp/salary 80000}]
+       {:db.valid/from #inst "2024-01-01"}))
+
+(def ^:private valid-time-queries
+  (vec (for [at [#inst "2023-06-01" #inst "2024-04-15" #inst "2024-08-15"]]
+         {:name (str "valid at " (.toInstant ^java.util.Date at))
+          :valid-at at
+          ;; additions only, as valid_at_test does: a retraction's datom
+          ;; carries the old value. No join on :emp/name, whose datom is
+          ;; valid only in the window of the transaction that wrote it.
+          :query '[:find ?s :where [?e :emp/salary ?s ?tx true]]})))
+
 (def fixtures
   "One entry per dump directory. `:dir` is relative to `root`."
   [{:dir "history" :store-n 1 :config base-cfg :build build-history!
@@ -667,7 +768,9 @@
    {:dir "branches" :store-n 6 :config base-cfg :build build-branches! :branches? true
     :export {:history? true} :queries branch-queries}
    {:dir "pg-shapes" :store-n 7 :config (assoc base-cfg :keep-history? false) :build build-pg!
-    :export {} :queries pg-queries}])
+    :export {} :queries pg-queries}
+   {:dir "valid-time" :store-n 9 :config base-cfg :build build-valid-time!
+    :export {:history? true} :queries valid-time-queries}])
 
 (defn- prepare-queries
   "History queries take the history db as an extra argument."
@@ -686,6 +789,22 @@
                      (for [e (es/entity-bitset-seq (sec/-search ft {:query w :field :value} nil))]
                        (:item/sku (d/entity db e))))]))))
 
+(defn- stratum-rows
+  "What the stratum index ITSELF holds, read from its columns
+   (`ISecondaryScannable/-sec-value`, a point query on the dataset), per SKU.
+   A Datalog query may be answered from the primary indexes instead, so it
+   cannot show that the index was rebuilt right. The entity id comes from the
+   primary; every value from stratum. Plus the index's own row estimate."
+  [db]
+  (let [idx (get-in db [:secondary-indices :idx/columns])]
+    {:estimate (sec/-estimate idx {})
+     :rows (into (sorted-map)
+                 (for [sku ["a-1" "b-2" "c-3"]
+                       :let [e (:db/id (d/entity db [:item/sku sku]))]]
+                   [sku (into (sorted-map)
+                              (for [a [:item/sku :item/qty :item/price]]
+                                [a (scalar (sec/-sec-value idx a e))]))]))}))
+
 (defn summarize-fixture
   "`summarize` plus the fixture-specific extras. Used by the generator on the
    source and by the test on the restore."
@@ -695,29 +814,44 @@
                     (fn [rs] (mapv #(dissoc % :args :history-arg?) rs)))
       (:secondary? spec)
       (assoc :secondary-indices (into (sorted-set) (keys (:secondary-indices db)))
-             :fulltext (fulltext-hits db)))))
+             :fulltext (fulltext-hits db)
+             :stratum-rows (stratum-rows db)))))
 
 (defn- delete-tree! [f]
   (let [f (io/file f)]
     (when (.isDirectory f) (doseq [c (.listFiles f)] (delete-tree! c)))
     (io/delete-file f true)))
 
+(defn- deep-sort
+  "Every map and set in `x` in a defined order, so printing it is
+   deterministic. Vectors keep their order: they are sorted where it matters."
+  [x]
+  (walk/postwalk
+   (fn [v]
+     (cond (and (map? v) (not (record? v)) (not (sorted? v)))
+           (into (sorted-map-by canon-order) v)
+           (and (set? v) (not (sorted? v)))
+           (into (sorted-set-by canon-order) v)
+           :else v))
+   x))
+
 (defn- write-edn!
   "One map entry per top-level key and one element per line for the long
-   vectors, so a diff of expected.edn reads datom by datom."
+   vectors, so a diff of expected.edn reads datom by datom. UTF-8."
   [file x]
   (io/make-parents file)
   (binding [*print-namespace-maps* false]
     (spit file
           (str "{"
                (str/join "\n "
-                         (for [[k v] x]
+                         (for [[k v] (sort-by key canon-order (deep-sort x))]
                            (if (and (sequential? v) (< 3 (count v)))
                              (str (pr-str k) "\n [" (str/join "\n  " (map pr-str v)) "]")
                              (if (and (map? v) (< 3 (count v)))
                                (str (pr-str k) "\n {" (str/join "\n  " (map (fn [[mk mv]] (str (pr-str mk) " " (pr-str mv))) v)) "}")
                                (str (pr-str k) " " (pr-str v))))))
-               "}\n"))))
+               "}\n")
+          :encoding "UTF-8")))
 
 (defn- pinned-export!
   "export-db with the manifest's provenance pinned, so a regeneration on the

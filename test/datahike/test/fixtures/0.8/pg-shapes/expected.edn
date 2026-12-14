@@ -1,4 +1,120 @@
-{:config {:keep-history? false, :attribute-refs? false, :schema-flexibility :write}
+{:config {:attribute-refs? false, :keep-history? false, :schema-flexibility :write}
+ :counts {:current 107, :txs 0}
+ :current
+ [[[:datahike.pg.column/address-key "[1259 16384 1]"] :datahike.pg.column/address-key "[1259 16384 1]"]
+  [[:datahike.pg.column/address-key "[1259 16384 1]"] :datahike.pg.column/attnum 1]
+  [[:datahike.pg.column/address-key "[1259 16384 1]"] :datahike.pg.column/dropped? false]
+  [[:datahike.pg.column/address-key "[1259 16384 1]"] :datahike.pg.column/name "id"]
+  [[:datahike.pg.column/address-key "[1259 16384 1]"] :datahike.pg.column/name-key "[16384 \"id\"]"]
+  [[:datahike.pg.column/address-key "[1259 16384 1]"] :datahike.pg.column/storage-ident :items/id]
+  [[:datahike.pg.column/address-key "[1259 16384 2]"] :datahike.pg.column/address-key "[1259 16384 2]"]
+  [[:datahike.pg.column/address-key "[1259 16384 2]"] :datahike.pg.column/attnum 2]
+  [[:datahike.pg.column/address-key "[1259 16384 2]"] :datahike.pg.column/dropped? false]
+  [[:datahike.pg.column/address-key "[1259 16384 2]"] :datahike.pg.column/name "price"]
+  [[:datahike.pg.column/address-key "[1259 16384 2]"] :datahike.pg.column/name-key "[16384 \"price\"]"]
+  [[:datahike.pg.column/address-key "[1259 16384 2]"] :datahike.pg.column/storage-ident :items/price]
+  [[:datahike.pg.column/address-key "[1259 16384 3]"] :datahike.pg.column/address-key "[1259 16384 3]"]
+  [[:datahike.pg.column/address-key "[1259 16384 3]"] :datahike.pg.column/attnum 3]
+  [[:datahike.pg.column/address-key "[1259 16384 3]"] :datahike.pg.column/dropped? true]
+  [[:datahike.pg.column/address-key "[1259 16384 3]"] :datahike.pg.column/name "note"]
+  [[:datahike.pg.column/address-key "[1259 16384 3]"] :datahike.pg.column/storage-ident :items/note]
+  [[:datahike.pg.column/address-key "[1259 16384 4]"] :datahike.pg.column/address-key "[1259 16384 4]"]
+  [[:datahike.pg.column/address-key "[1259 16384 4]"] :datahike.pg.column/attnum 4]
+  [[:datahike.pg.column/address-key "[1259 16384 4]"] :datahike.pg.column/dropped? false]
+  [[:datahike.pg.column/address-key "[1259 16384 4]"] :datahike.pg.column/name "note"]
+  [[:datahike.pg.column/address-key "[1259 16384 4]"] :datahike.pg.column/name-key "[16384 \"note\"]"]
+  [[:datahike.pg.column/address-key "[1259 16384 4]"] :datahike.pg.column/storage-ident :items/pg$att4]
+  [[:datahike.pg/for-ident :items/note] :datahike.pg/for-ident :items/note]
+  [[:datahike.pg/for-ident :items/note] :datahike.pg/hidden true]
+  [[:datahike.pg/for-ident :items/pg$att4] :datahike.pg/column "note"]
+  [[:datahike.pg/for-ident :items/pg$att4] :datahike.pg/for-ident :items/pg$att4]
+  [[:db/ident :datahike.pg.column/address-key] :db/cardinality :db.cardinality/one]
+  [[:db/ident :datahike.pg.column/address-key] :db/ident :datahike.pg.column/address-key]
+  [[:db/ident :datahike.pg.column/address-key] :db/unique :db.unique/value]
+  [[:db/ident :datahike.pg.column/address-key] :db/valueType :db.type/string]
+  [[:db/ident :datahike.pg.column/attnum] :db/cardinality :db.cardinality/one]
+  [[:db/ident :datahike.pg.column/attnum] :db/ident :datahike.pg.column/attnum]
+  [[:db/ident :datahike.pg.column/attnum] :db/index true]
+  [[:db/ident :datahike.pg.column/attnum] :db/valueType :db.type/long]
+  [[:db/ident :datahike.pg.column/dropped?] :db/cardinality :db.cardinality/one]
+  [[:db/ident :datahike.pg.column/dropped?] :db/ident :datahike.pg.column/dropped?]
+  [[:db/ident :datahike.pg.column/dropped?] :db/valueType :db.type/boolean]
+  [[:db/ident :datahike.pg.column/name-key] :db/cardinality :db.cardinality/one]
+  [[:db/ident :datahike.pg.column/name-key] :db/ident :datahike.pg.column/name-key]
+  [[:db/ident :datahike.pg.column/name-key] :db/unique :db.unique/value]
+  [[:db/ident :datahike.pg.column/name-key] :db/valueType :db.type/string]
+  [[:db/ident :datahike.pg.column/name] :db/cardinality :db.cardinality/one]
+  [[:db/ident :datahike.pg.column/name] :db/ident :datahike.pg.column/name]
+  [[:db/ident :datahike.pg.column/name] :db/valueType :db.type/string]
+  [[:db/ident :datahike.pg.column/storage-ident] :db/cardinality :db.cardinality/one]
+  [[:db/ident :datahike.pg.column/storage-ident] :db/ident :datahike.pg.column/storage-ident]
+  [[:db/ident :datahike.pg.column/storage-ident] :db/index true]
+  [[:db/ident :datahike.pg.column/storage-ident] :db/valueType :db.type/keyword]
+  [[:db/ident :datahike.pg/column] :db/cardinality :db.cardinality/one]
+  [[:db/ident :datahike.pg/column] :db/ident :datahike.pg/column]
+  [[:db/ident :datahike.pg/column] :db/valueType :db.type/string]
+  [[:db/ident :datahike.pg/for-ident] :db/cardinality :db.cardinality/one]
+  [[:db/ident :datahike.pg/for-ident] :db/ident :datahike.pg/for-ident]
+  [[:db/ident :datahike.pg/for-ident] :db/unique :db.unique/identity]
+  [[:db/ident :datahike.pg/for-ident] :db/valueType :db.type/keyword]
+  [[:db/ident :datahike.pg/hidden] :db/cardinality :db.cardinality/one]
+  [[:db/ident :datahike.pg/hidden] :db/ident :datahike.pg/hidden]
+  [[:db/ident :datahike.pg/hidden] :db/valueType :db.type/boolean]
+  [[:db/ident :items/db-row-exists] :db/cardinality :db.cardinality/one]
+  [[:db/ident :items/db-row-exists] :db/ident :items/db-row-exists]
+  [[:db/ident :items/db-row-exists] :db/valueType :db.type/boolean]
+  [[:db/ident :items/db-row-exists] :pg/table-oid 16384]
+  [[:db/ident :items/id] :db/cardinality :db.cardinality/one]
+  [[:db/ident :items/id] :db/ident :items/id]
+  [[:db/ident :items/id] :db/unique :db.unique/identity]
+  [[:db/ident :items/id] :db/valueType :db.type/long]
+  [[:db/ident :items/id] :pg/not-null true]
+  [[:db/ident :items/id] :pg/type "int8"]
+  [[:db/ident :items/note] :db/cardinality :db.cardinality/one]
+  [[:db/ident :items/note] :db/ident :items/note]
+  [[:db/ident :items/note] :db/valueType :db.type/string]
+  [[:db/ident :items/note] :pg/type "text"]
+  [[:db/ident :items/pg$att4] :db/cardinality :db.cardinality/one]
+  [[:db/ident :items/pg$att4] :db/ident :items/pg$att4]
+  [[:db/ident :items/pg$att4] :db/valueType :db.type/string]
+  [[:db/ident :items/pg$att4] :pg/type "text"]
+  [[:db/ident :items/price] :db/cardinality :db.cardinality/one]
+  [[:db/ident :items/price] :db/ident :items/price]
+  [[:db/ident :items/price] :db/valueType :db.type/bigdec]
+  [[:db/ident :items/price] :pg/type "numeric"]
+  [[:db/ident :items/price] :pg/typmod 655366]
+  [[:db/ident :pg/not-null] :db/cardinality :db.cardinality/one]
+  [[:db/ident :pg/not-null] :db/ident :pg/not-null]
+  [[:db/ident :pg/not-null] :db/valueType :db.type/boolean]
+  [[:db/ident :pg/table-oid] :db/cardinality :db.cardinality/one]
+  [[:db/ident :pg/table-oid] :db/ident :pg/table-oid]
+  [[:db/ident :pg/table-oid] :db/valueType :db.type/long]
+  [[:db/ident :pg/type] :db/cardinality :db.cardinality/one]
+  [[:db/ident :pg/type] :db/ident :pg/type]
+  [[:db/ident :pg/type] :db/valueType :db.type/string]
+  [[:db/ident :pg/typmod] :db/cardinality :db.cardinality/one]
+  [[:db/ident :pg/typmod] :db/ident :pg/typmod]
+  [[:db/ident :pg/typmod] :db/valueType :db.type/long]
+  [[:items/id 1] :items/db-row-exists true]
+  [[:items/id 1] :items/id 1]
+  [[:items/id 1] :items/pg$att4 "new note"]
+  [[:items/id 1] :items/price [:num "BigDecimal" "12.50"]]
+  [[:items/id 2] :items/db-row-exists true]
+  [[:items/id 2] :items/id 2]
+  [[:items/id 2] :items/price [:num "BigDecimal" "3E+200000"]]
+  [[:items/id 3] :items/db-row-exists true]
+  [[:items/id 3] :items/id 3]
+  [[:items/id 3] :items/price [:num "BigDecimal" "2E+200000"]]
+  [[:items/id 4] :items/db-row-exists true]
+  [[:items/id 4] :items/id 4]
+  [[:items/id 4] :items/price [:num "BigDecimal" "-2E+200000"]]]
+ :queries
+ [{:name "rows", :query [:find ?id ?p :where [?e :items/db-row-exists true] [?e :items/id ?id] [(get-else $ ?e :items/price :null) ?p]], :result [[1 [:num "BigDecimal" "12.50"]] [2 [:num "BigDecimal" "3E+200000"]] [3 [:num "BigDecimal" "2E+200000"]] [4 [:num "BigDecimal" "-2E+200000"]]]}
+  {:name "live columns", :query [:find ?n ?attnum ?ident :where [?c :datahike.pg.column/name ?n] [?c :datahike.pg.column/attnum ?attnum] [?c :datahike.pg.column/storage-ident ?ident] [?c :datahike.pg.column/dropped? false]], :result [["id" 1 :items/id] ["note" 4 :items/pg$att4] ["price" 2 :items/price]]}
+  {:name "dropped columns", :query [:find ?attnum ?ident :where [?c :datahike.pg.column/dropped? true] [?c :datahike.pg.column/attnum ?attnum] [?c :datahike.pg.column/storage-ident ?ident]], :result [[3 :items/note]]}
+  {:name "hidden", :query [:find ?i :where [?h :datahike.pg/hidden true] [?h :datahike.pg/for-ident ?i]], :result [[:items/note]]}
+  {:name "old note values", :query [:find ?v :where [_ :items/note ?v]], :result []}
+  {:name "price above 100", :query [:find ?id :where [?e :items/price ?p] [(> ?p 100M)] [?e :items/id ?id]], :result [[2] [3]]}]
  :schema
  {:datahike.pg/column {:db/cardinality :db.cardinality/one, :db/ident :datahike.pg/column, :db/valueType :db.type/string}
   :datahike.pg/for-ident {:db/cardinality :db.cardinality/one, :db/ident :datahike.pg/for-ident, :db/unique :db.unique/identity, :db/valueType :db.type/keyword}
@@ -17,13 +133,4 @@
   :pg/not-null {:db/cardinality :db.cardinality/one, :db/ident :pg/not-null, :db/valueType :db.type/boolean}
   :pg/table-oid {:db/cardinality :db.cardinality/one, :db/ident :pg/table-oid, :db/valueType :db.type/long}
   :pg/type {:db/cardinality :db.cardinality/one, :db/ident :pg/type, :db/valueType :db.type/string}
-  :pg/typmod {:db/cardinality :db.cardinality/one, :db/ident :pg/typmod, :db/valueType :db.type/long}}
- :counts {:current 0, :txs 0}
- :current []
- :queries
- [{:name "rows", :query [:find ?id ?p :where [?e :items/db-row-exists true] [?e :items/id ?id] [(get-else $ ?e :items/price :null) ?p]], :result [[1 [:num "BigDecimal" "12.50"]] [2 [:num "BigDecimal" "3E+200000"]] [3 [:num "BigDecimal" "2E+200000"]] [4 [:num "BigDecimal" "-2E+200000"]]]}
-  {:name "live columns", :query [:find ?n ?attnum ?ident :where [?c :datahike.pg.column/name ?n] [?c :datahike.pg.column/attnum ?attnum] [?c :datahike.pg.column/storage-ident ?ident] [?c :datahike.pg.column/dropped? false]], :result [["id" 1 :items/id] ["note" 4 :items/pg$att4] ["price" 2 :items/price]]}
-  {:name "dropped columns", :query [:find ?attnum ?ident :where [?c :datahike.pg.column/dropped? true] [?c :datahike.pg.column/attnum ?attnum] [?c :datahike.pg.column/storage-ident ?ident]], :result [[3 :items/note]]}
-  {:name "hidden", :query [:find ?i :where [?h :datahike.pg/hidden true] [?h :datahike.pg/for-ident ?i]], :result [[:items/note]]}
-  {:name "old note values", :query [:find ?v :where [_ :items/note ?v]], :result []}
-  {:name "price above 100", :query [:find ?id :where [?e :items/price ?p] [(> ?p 100M)] [?e :items/id ?id]], :result [[2] [3]]}]}
+  :pg/typmod {:db/cardinality :db.cardinality/one, :db/ident :pg/typmod, :db/valueType :db.type/long}}}

@@ -1,12 +1,46 @@
-{:schema
- {:idx/columns {:db/ident :idx/columns, :db.secondary/attrs [:item/sku :item/qty :item/price], :db.secondary/status :ready, :db.secondary/type :stratum}
-  :idx/fulltext {:db/ident :idx/fulltext, :db.secondary/attrs [:item/body], :db.secondary/config {}, :db.secondary/status :ready, :db.secondary/type :scriptum}
-  :item/body {:db/cardinality :db.cardinality/one, :db/ident :item/body, :db/valueType :db.type/string, :db.secondary/only true}
-  :item/price {:db/cardinality :db.cardinality/one, :db/ident :item/price, :db/valueType :db.type/double}
-  :item/qty {:db/cardinality :db.cardinality/one, :db/ident :item/qty, :db/valueType :db.type/long}
-  :item/sku {:db/cardinality :db.cardinality/one, :db/ident :item/sku, :db/unique :db.unique/identity, :db/valueType :db.type/string}}
- :counts {:current 35, :txs 4, :history 43}
- :config {:keep-history? true, :attribute-refs? false, :schema-flexibility :write}
+{:as-of
+ {#inst "2020-01-01T00:01:00.000-00:00" 15
+  #inst "2020-01-01T00:02:00.000-00:00" 23
+  #inst "2020-01-01T00:03:00.000-00:00" 36
+  #inst "2020-01-01T00:04:00.000-00:00" 35}
+ :config {:attribute-refs? false, :keep-history? true, :schema-flexibility :write}
+ :counts {:current 35, :history 43, :txs 4}
+ :current
+ [[[:db/ident :idx/columns] :db.secondary/attrs [:item/sku :item/qty :item/price]]
+  [[:db/ident :idx/columns] :db.secondary/type :stratum]
+  [[:db/ident :idx/columns] :db/ident :idx/columns]
+  [[:db/ident :idx/fulltext] :db.secondary/attrs [:item/body]]
+  [[:db/ident :idx/fulltext] :db.secondary/config {}]
+  [[:db/ident :idx/fulltext] :db.secondary/type :scriptum]
+  [[:db/ident :idx/fulltext] :db/ident :idx/fulltext]
+  [[:db/ident :item/body] :db.secondary/only true]
+  [[:db/ident :item/body] :db/cardinality :db.cardinality/one]
+  [[:db/ident :item/body] :db/ident :item/body]
+  [[:db/ident :item/body] :db/valueType :db.type/string]
+  [[:db/ident :item/price] :db/cardinality :db.cardinality/one]
+  [[:db/ident :item/price] :db/ident :item/price]
+  [[:db/ident :item/price] :db/valueType :db.type/double]
+  [[:db/ident :item/qty] :db/cardinality :db.cardinality/one]
+  [[:db/ident :item/qty] :db/ident :item/qty]
+  [[:db/ident :item/qty] :db/valueType :db.type/long]
+  [[:db/ident :item/sku] :db/cardinality :db.cardinality/one]
+  [[:db/ident :item/sku] :db/ident :item/sku]
+  [[:db/ident :item/sku] :db/unique :db.unique/identity]
+  [[:db/ident :item/sku] :db/valueType :db.type/string]
+  [[:item/sku "a-1"] :item/body [:secondary-only "red apples from the orchard"]]
+  [[:item/sku "a-1"] :item/price 2.75]
+  [[:item/sku "a-1"] :item/qty 4]
+  [[:item/sku "a-1"] :item/sku "a-1"]
+  [[:item/sku "b-2"] :item/body [:secondary-only "blue berries"]]
+  [[:item/sku "b-2"] :item/sku "b-2"]
+  [[:item/sku "c-3"] :item/body [:secondary-only "a crate for apples"]]
+  [[:item/sku "c-3"] :item/price 100.0]
+  [[:item/sku "c-3"] :item/qty 1]
+  [[:item/sku "c-3"] :item/sku "c-3"]
+  [[:tx #inst "2020-01-01T00:01:00.000-00:00"] :db/txInstant #inst "2020-01-01T00:01:00.000-00:00"]
+  [[:tx #inst "2020-01-01T00:02:00.000-00:00"] :db/txInstant #inst "2020-01-01T00:02:00.000-00:00"]
+  [[:tx #inst "2020-01-01T00:03:00.000-00:00"] :db/txInstant #inst "2020-01-01T00:03:00.000-00:00"]
+  [[:tx #inst "2020-01-01T00:04:00.000-00:00"] :db/txInstant #inst "2020-01-01T00:04:00.000-00:00"]]
  :fulltext
  {"apples" #{"a-1" "c-3"}
   "berries" #{"b-2"}
@@ -36,15 +70,15 @@
   [#inst "2020-01-01T00:02:00.000-00:00" [:db/ident :idx/fulltext] :db.secondary/type :scriptum true]
   [#inst "2020-01-01T00:02:00.000-00:00" [:db/ident :idx/fulltext] :db/ident :idx/fulltext true]
   [#inst "2020-01-01T00:02:00.000-00:00" [:tx #inst "2020-01-01T00:02:00.000-00:00"] :db/txInstant #inst "2020-01-01T00:02:00.000-00:00" true]
-  [#inst "2020-01-01T00:03:00.000-00:00" [:item/sku "a-1"] :item/body "2605c281-9f99-561e-b259-0b14b3bdac7d" true]
+  [#inst "2020-01-01T00:03:00.000-00:00" [:item/sku "a-1"] :item/body [:secondary-only "red apples from the orchard"] true]
   [#inst "2020-01-01T00:03:00.000-00:00" [:item/sku "a-1"] :item/price 2.5 true]
   [#inst "2020-01-01T00:03:00.000-00:00" [:item/sku "a-1"] :item/qty 3 true]
   [#inst "2020-01-01T00:03:00.000-00:00" [:item/sku "a-1"] :item/sku "a-1" true]
-  [#inst "2020-01-01T00:03:00.000-00:00" [:item/sku "b-2"] :item/body "199b1276-9b95-575e-83eb-eba620fd5441" true]
+  [#inst "2020-01-01T00:03:00.000-00:00" [:item/sku "b-2"] :item/body [:secondary-only "blue berries"] true]
   [#inst "2020-01-01T00:03:00.000-00:00" [:item/sku "b-2"] :item/price 0.25 true]
   [#inst "2020-01-01T00:03:00.000-00:00" [:item/sku "b-2"] :item/qty 10 true]
   [#inst "2020-01-01T00:03:00.000-00:00" [:item/sku "b-2"] :item/sku "b-2" true]
-  [#inst "2020-01-01T00:03:00.000-00:00" [:item/sku "c-3"] :item/body "1d0ddb2f-534d-5da1-b679-58e150bfa00f" true]
+  [#inst "2020-01-01T00:03:00.000-00:00" [:item/sku "c-3"] :item/body [:secondary-only "a crate for apples"] true]
   [#inst "2020-01-01T00:03:00.000-00:00" [:item/sku "c-3"] :item/price 100.0 true]
   [#inst "2020-01-01T00:03:00.000-00:00" [:item/sku "c-3"] :item/qty 1 true]
   [#inst "2020-01-01T00:03:00.000-00:00" [:item/sku "c-3"] :item/sku "c-3" true]
@@ -56,50 +90,17 @@
   [#inst "2020-01-01T00:04:00.000-00:00" [:item/sku "b-2"] :item/price 0.25 false]
   [#inst "2020-01-01T00:04:00.000-00:00" [:item/sku "b-2"] :item/qty 10 false]
   [#inst "2020-01-01T00:04:00.000-00:00" [:tx #inst "2020-01-01T00:04:00.000-00:00"] :db/txInstant #inst "2020-01-01T00:04:00.000-00:00" true]]
- :as-of
- {#inst "2020-01-01T00:01:00.000-00:00" 15
-  #inst "2020-01-01T00:02:00.000-00:00" 23
-  #inst "2020-01-01T00:03:00.000-00:00" 36
-  #inst "2020-01-01T00:04:00.000-00:00" 35}
- :current
- [[[:db/ident :idx/columns] :db.secondary/attrs [:item/sku :item/qty :item/price]]
-  [[:db/ident :idx/columns] :db.secondary/type :stratum]
-  [[:db/ident :idx/columns] :db/ident :idx/columns]
-  [[:db/ident :idx/fulltext] :db.secondary/attrs [:item/body]]
-  [[:db/ident :idx/fulltext] :db.secondary/config {}]
-  [[:db/ident :idx/fulltext] :db.secondary/type :scriptum]
-  [[:db/ident :idx/fulltext] :db/ident :idx/fulltext]
-  [[:db/ident :item/body] :db.secondary/only true]
-  [[:db/ident :item/body] :db/cardinality :db.cardinality/one]
-  [[:db/ident :item/body] :db/ident :item/body]
-  [[:db/ident :item/body] :db/valueType :db.type/string]
-  [[:db/ident :item/price] :db/cardinality :db.cardinality/one]
-  [[:db/ident :item/price] :db/ident :item/price]
-  [[:db/ident :item/price] :db/valueType :db.type/double]
-  [[:db/ident :item/qty] :db/cardinality :db.cardinality/one]
-  [[:db/ident :item/qty] :db/ident :item/qty]
-  [[:db/ident :item/qty] :db/valueType :db.type/long]
-  [[:db/ident :item/sku] :db/cardinality :db.cardinality/one]
-  [[:db/ident :item/sku] :db/ident :item/sku]
-  [[:db/ident :item/sku] :db/unique :db.unique/identity]
-  [[:db/ident :item/sku] :db/valueType :db.type/string]
-  [[:item/sku "a-1"] :item/body "2605c281-9f99-561e-b259-0b14b3bdac7d"]
-  [[:item/sku "a-1"] :item/price 2.75]
-  [[:item/sku "a-1"] :item/qty 4]
-  [[:item/sku "a-1"] :item/sku "a-1"]
-  [[:item/sku "b-2"] :item/body "199b1276-9b95-575e-83eb-eba620fd5441"]
-  [[:item/sku "b-2"] :item/sku "b-2"]
-  [[:item/sku "c-3"] :item/body "1d0ddb2f-534d-5da1-b679-58e150bfa00f"]
-  [[:item/sku "c-3"] :item/price 100.0]
-  [[:item/sku "c-3"] :item/qty 1]
-  [[:item/sku "c-3"] :item/sku "c-3"]
-  [[:tx #inst "2020-01-01T00:01:00.000-00:00"] :db/txInstant #inst "2020-01-01T00:01:00.000-00:00"]
-  [[:tx #inst "2020-01-01T00:02:00.000-00:00"] :db/txInstant #inst "2020-01-01T00:02:00.000-00:00"]
-  [[:tx #inst "2020-01-01T00:03:00.000-00:00"] :db/txInstant #inst "2020-01-01T00:03:00.000-00:00"]
-  [[:tx #inst "2020-01-01T00:04:00.000-00:00"] :db/txInstant #inst "2020-01-01T00:04:00.000-00:00"]]
- :secondary-indices #{:idx/columns :idx/fulltext}
  :queries
  [{:name "rows", :query [:find ?s ?q ?p :where [?e :item/sku ?s] [?e :item/qty ?q] [?e :item/price ?p]], :result [["a-1" 4 2.75] ["c-3" 1 100.0]]}
   {:name "skus", :query [:find ?s :where [?e :item/sku ?s]], :result [["a-1"] ["b-2"] ["c-3"]]}
   {:name "sum qty", :query [:find (sum ?q) . :where [?e :item/qty ?q]], :result 5}
-  {:name "count with body", :query [:find (count ?e) . :where [?e :item/body _]], :result [:num "Integer" "3"]}]}
+  {:name "count with body", :query [:find (count ?e) . :where [?e :item/body _]], :result [:num "Integer" "3"]}]
+ :schema
+ {:idx/columns {:db/ident :idx/columns, :db.secondary/attrs [:item/sku :item/qty :item/price], :db.secondary/status :ready, :db.secondary/type :stratum}
+  :idx/fulltext {:db/ident :idx/fulltext, :db.secondary/attrs [:item/body], :db.secondary/config {}, :db.secondary/status :ready, :db.secondary/type :scriptum}
+  :item/body {:db/cardinality :db.cardinality/one, :db/ident :item/body, :db/valueType :db.type/string, :db.secondary/only true}
+  :item/price {:db/cardinality :db.cardinality/one, :db/ident :item/price, :db/valueType :db.type/double}
+  :item/qty {:db/cardinality :db.cardinality/one, :db/ident :item/qty, :db/valueType :db.type/long}
+  :item/sku {:db/cardinality :db.cardinality/one, :db/ident :item/sku, :db/unique :db.unique/identity, :db/valueType :db.type/string}}
+ :secondary-indices #{:idx/columns :idx/fulltext}
+ :stratum-rows {:estimate 3, :rows {"a-1" {:item/price 2.75, :item/qty 4, :item/sku "a-1"}, "b-2" {:item/price nil, :item/qty nil, :item/sku "b-2"}, "c-3" {:item/price 100.0, :item/qty 1, :item/sku "c-3"}}}}
