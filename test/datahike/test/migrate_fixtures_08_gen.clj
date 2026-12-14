@@ -1,4 +1,4 @@
-(ns datahike.test.fixtures-08-gen
+(ns datahike.test.migrate-fixtures-08-gen
   "Generator for the 0.8 restore fixtures under `test/datahike/test/fixtures/0.8/`.
 
    Each fixture is a dump written by the 0.8 exporter (`datahike.migrate/export-db`),
@@ -14,7 +14,7 @@
    0.8 writer wrote them. Regenerating on the same commit reproduces them byte
    for byte:
 
-     clojure -M:test -e \"(require 'datahike.test.fixtures-08-gen) (datahike.test.fixtures-08-gen/generate!)\"
+     clojure -M:test -e \"(require 'datahike.test.migrate-fixtures-08-gen) (datahike.test.migrate-fixtures-08-gen/generate!)\"
 
    Determinism: every store has a fixed `:id`, every user transaction carries a
    fixed `:db/txInstant` in `:tx-meta`, the wall clock is pinned (so a

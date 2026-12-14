@@ -1,9 +1,9 @@
-(ns datahike.test.fixtures-08-test
+(ns datahike.test.migrate-fixtures-08-test
   "Restore every 0.8 fixture with the current importer and compare it against
    the `expected.edn` beside it.
 
    The fixtures under `test/datahike/test/fixtures/0.8/` are dumps written by
-   the 0.8 exporter, one per feature (see `datahike.test.fixtures-08-gen`).
+   the 0.8 exporter, one per feature (see `datahike.test.migrate-fixtures-08-gen`).
    They are the gate for the 0.9 storage format: its importer must restore each
    of them, and this test is the check it has to pass. `expected.edn` names
    entities by ident, unique value or transaction instant, never by id, so the
@@ -13,7 +13,7 @@
             [clojure.test :refer [deftest is testing]]
             [datahike.api :as d]
             [datahike.migrate :as m]
-            [datahike.test.fixtures-08-gen :as gen]
+            [datahike.test.migrate-fixtures-08-gen :as gen]
             [konserve.core :as k]))
 
 (defn- read-expected [dir]
