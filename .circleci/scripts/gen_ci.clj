@@ -1,6 +1,6 @@
 (ns gen-ci
   (:require
-   [babashka.tasks :as tasks]
+   [babashka.process :as process]
    [clj-yaml.core :as yaml]
    [clojure.string :as str]
    [flatland.ordered.map :refer [ordered-map]]))
@@ -150,43 +150,35 @@ bb release libdatahike")
                          :filters {:branches {:only "main"}}
                          :requires ["build-linux-aarch64"]}}]})))
 
-(def skip-config
-  {:skip-if-only [#"^doc\/.*"
-                  #"^bb\/.*"
-                  #"^dev\/.*"
-                  #"^examples\/.*"
-                  #"^test\/.*"
-                  #".*.md$"]})
+(defn release-relevant? []
+  (-> (process/shell {:out :string} ".circleci/scripts/release-relevant.sh")
+      :out
+      str/trim
+      (= "true")))
 
-(defn get-changes
-  []
-  (-> (tasks/shell {:out :string} "git diff --name-only HEAD~1")
-      (:out)
-      (str/split-lines)))
-
-(defn irrelevant-change?
-  [change regexes]
-  (some? (some #(re-matches % change) regexes)))
-
-(defn anything-relevant?
-  [change-set regexes]
-  (some? (some #(not (irrelevant-change? % regexes)) change-set)))
+(defn make-noop-config []
+  (ordered-map
+   :version 2.1
+   :jobs {:skip-native-images
+          {:docker [{:image "cimg/base:stable"}]
+           :resource_class "small"
+           :steps [(run "Skip native images" "echo 'Only skip-listed paths changed'")]}}
+   :workflows {:native-images {:jobs ["skip-native-images"]}}))
 
 (defn main
   []
-  (let [{:keys [skip-if-only]} skip-config
-        changed-files          (get-changes)]
-    (when (anything-relevant? changed-files skip-if-only)
-      (-> (make-config)
-          (yaml/generate-string :dumper-options {:flow-style :block})
-          println))))
+  ;; An empty continuation config errors the whole pipeline.
+  (-> (if (release-relevant?)
+        (make-config)
+        (make-noop-config))
+      (yaml/generate-string :dumper-options {:flow-style :block})
+      println))
 
 (when (= *file* (System/getProperty "babashka.file"))
   (main))
 
 (comment
-  (def changed-files (get-changes))
-  (anything-relevant? changed-files (:skip-if-only skip-config))
+  (release-relevant?)
   (-> (make-config) 
       (yaml/generate-string :dumper-options {:flow-style :block})
       println))

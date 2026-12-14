@@ -4,22 +4,27 @@ on:
   push:
     branches:
       - main
-    # NOT bb/**: bb/src/tools/build.clj is the native build itself -- it is
-    # what invokes javac and native-image. Ignoring it meant a change to how
-    # we build the image could not trigger a build of the image, which is
-    # exactly backwards. #1010 fixed three Windows bugs in that file and
-    # touched nothing else, so it merged without a single native build running.
-    paths-ignore:
-      - '**/README.md'
-      - 'doc/**'
-      - '.circleci/**'
-      - 'dev/**'
-      - 'examples/**'
-      - 'test/**'
 
 jobs:
-  native:
+  # The skip list is .circleci/release-skip-paths, shared with CircleCI, which
+  # cuts the release itself. A paths-ignore here would drift from it.
+  changes:
     if: "!contains(github.event.head_commit.message, 'skip ci')"
+    runs-on: ubuntu-latest
+    outputs:
+      release-relevant: ${{ steps.check.outputs.release-relevant }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - id: check
+        run: |
+          relevant=$(.circleci/scripts/release-relevant.sh)
+          echo "release-relevant=$relevant" >> "$GITHUB_OUTPUT"
+
+  native:
+    needs: changes
+    if: needs.changes.outputs.release-relevant == 'true'
     strategy:
       # One platform's failure must not cancel the others, and must not
       # withhold their artifacts. Matters as soon as this matrix grows.
