@@ -1123,6 +1123,13 @@
        (let [{:keys [manifest files]} (manifest-of source)]
          (estimate-from-manifest manifest (manifest-total-bytes manifest files) batch-size))))))
 
+(defn- fs-desc-id
+  "A dump directory's chunk path -> the chunk's file name as the manifest
+   lists it: what a resumable import's cursor identifies the chunk by, so the
+   same dump moved, or named by a relative path, resumes."
+  [dump]
+  (zipmap (:files dump) (map :file (:chunks (:manifest dump)))))
+
 (defn- fs-read-chunk
   "The records of ONE chunk file. The filesystem counterpart to
    `migrate.store/read-chunk` — same unit, so the importer's loop does not care
@@ -1803,8 +1810,15 @@
                                       "a batch was applied but the writer returned no report")]
                (progress {:phase :batch :datoms (count batch)})
                {:errors [] :migration (:migration rep)
-                ;; what the next batch's cursor expects the head to hold
-                :max-tx (:max-tx (:db-after rep))}))))
+                ;; What the next batch's cursor expects the head to hold: the
+                ;; :max-tx the writer put in the cursor it committed, taken
+                ;; from THIS batch's own database. Not `(:max-tx (:db-after
+                ;; rep))`: the writer group-commits, and hands every report in
+                ;; a group the group's final database — an ordinary
+                ;; transaction committed after this batch in the same group
+                ;; would become the expectation, and the next compare-and-set
+                ;; would pass over it.
+                :max-tx (get-in (:db-after rep) [:meta :datahike.import/cursor :max-tx])}))))
        {:errors [] :migration migration})))))
 
 (defn- config-compat! [manifest conn]
@@ -2527,11 +2541,20 @@
                          ;; name are checked against the ids it does
                          (and policy (not resumable?)) (assoc :caller-mapping? true)
                          (:strict? sids) (assoc :system-seed sys))
-            ;; transactions counted before the resume point; the split one is
-            ;; counted again by this run's `:tids`
-            tx-base (if cursor0
-                      (- (long (:tx-count counts0)) (if (:t-split cursor0) 1 0))
-                      0)
+            ;; Transactions in all: those counted before the resume point plus
+            ;; this run's `:tids`, less the split transaction when BOTH halves
+            ;; counted it. Either half may hold nothing but ignored records
+            ;; (`:db.install/attribute`), which never enter `:tids`, so neither
+            ;; "counted before" nor "counted again" can be assumed.
+            ;; What a chunk descriptor is identified by in the cursor: the
+            ;; source's `:desc-id` of it (a dump directory's chunk FILE NAME, so
+            ;; a moved dump or a relative path still resumes), else itself.
+            desc-key (or (:desc-id chunk-src) identity)
+            tx-total (fn [tids]
+                       (- (+ (long (if cursor0 (:tx-count counts0) 0)) (count tids))
+                          (if (and (:t-split-counted? cursor0)
+                                   (contains? tids (:t-split cursor0)))
+                            1 0)))
             import-id (or (:import-id cursor0) (when resumable? (str (random-uuid))))
             start-chunk (long (or (:chunk cursor0) 0))
             start-offset (long (or (:offset cursor0) 0))]
@@ -2663,24 +2686,27 @@
               ;; `:max-tx` from the database the batch produced — not from the
               ;; batch's records, some of which (`:db.install/attribute`) write
               ;; nothing.
-              cursor-fn (fn [status ci desc pos snap split? prev prev-max-tx]
+              cursor-fn (fn [status ci desc pos snap split-t prev prev-max-tx]
                           (fn [m]
                             (cond-> {:import-id import-id
                                      :status status
                                      :source-id (:source-id ident)
                                      :opts-digest (:opts-digest ident)
                                      :chunk ci
-                                     :chunk-desc (when desc (digest-of desc))
+                                     :chunk-desc (when desc (digest-of (desc-key desc)))
                                      :offset pos
                                      :tx-floor tx-floor
                                      :counts (assoc snap
                                                     :live-before live-before
                                                     :max-eid-before max-eid-before
-                                                    :tx-count (+ (long tx-base) (count (:tids m))))
+                                                    :tx-count (tx-total (:tids m)))
                                      :prev prev
                                      :prev-max-tx prev-max-tx}
                               off-delta (assoc :offset-delta off-delta)
-                              split? (assoc :t-split true))))
+                              ;; the transaction the backstop split, and
+                              ;; whether this half counted it
+                              split-t (assoc :t-split split-t
+                                             :t-split-counted? (contains? (:tids m) split-t)))))
           ;; TWO NESTED LOOPS, not a reduce. The outer reads one chunk, the inner
           ;; batches its records and flushes — and both the read and the flush are
           ;; awaits, which must sit at statement positions the `go` state machine
@@ -2726,7 +2752,7 @@
                               ;; this source hands back at that position, or the
                               ;; offset means nothing.
                               _ (when (and cursor0 (= ci start-chunk) (:chunk-desc cursor0)
-                                           (not= (digest-of desc) (:chunk-desc cursor0)))
+                                           (not= (digest-of (desc-key desc)) (:chunk-desc cursor0)))
                                   (throw (ex-info (str "Cannot resume: chunk " ci " of this source is not the chunk the "
                                                        "interrupted import was reading. The source changed.")
                                                   {:error :import/resume-mismatch :field :chunk-desc :chunk ci})))
@@ -2815,7 +2841,7 @@
                                                       (let [b (:batch acc)
                                                             cur (when resumable?
                                                                   (cursor-fn :in-progress ci desc ri snap
-                                                                             (= t (:last-t acc))
+                                                                             (when (= t (:last-t acc)) t)
                                                                              (:prev acc) (:head-max-tx acc)))
                                                             r (<?- (flush-batch! conn b
                                                                                  on-error (:migration acc)
@@ -2851,7 +2877,7 @@
                                             (when resumable?
                                               (cursor-fn :complete (:chunk final) nil 0
                                                          {:dropped (:dropped final) :removed @removed}
-                                                         false (:prev final) (:head-max-tx final)))))
+                                                         nil (:prev final) (:head-max-tx final)))))
               errors (-> (into (:errors final) (:errors last-flush))
                          (into @bad))
           ;; the mapping the whole import built — the `:tids` half is where the
@@ -2890,7 +2916,7 @@
           ;; makes two passes over :eavt and emits a transaction's schema/meta
           ;; datoms in the first and its data datoms in the second. Measured: a
           ;; 13-transaction database reported 25.
-              tx-count (+ (long tx-base) (count (:tids migration)))]
+              tx-count (tx-total (:tids migration))]
       ;; Same cljs hazards as the heap warning above — `*err*` and `format` exist
       ;; on neither path — and this one had no guard at all. Left as-is until the
       ;; move to .cljc, where both warnings become one portable helper rather
@@ -4343,14 +4369,22 @@
   "Every refusal a resumable import makes up front, run before the import
    writes ANYTHING — the carried blobs included, which `import-db` restores
    before the first batch. `run-import*` repeats the same checks; they read and
-   never write."
+   never write. That includes the descriptor the cursor stands at: the chunk
+   this source hands back there must be the one the interrupted run read."
   [conn source-meta chunk-src opts]
   (when (:resume? opts)
     (if (:build-indexes? opts)
       ;; the index build's own refusals, and a source that names itself
       (do (build-resume-preflight! opts)
           (resume-identity source-meta chunk-src opts))
-      (resume-cursor! @conn (resume-identity source-meta chunk-src opts) source-meta opts))))
+      (let [c (resume-cursor! @conn (resume-identity source-meta chunk-src opts) source-meta opts)]
+        (when (and c (:chunk-desc c))
+          (let [d (nth (vec (:chunks chunk-src)) (long (:chunk c)) ::none)]
+            (when (or (= ::none d)
+                      (not= (digest-of ((or (:desc-id chunk-src) identity) d)) (:chunk-desc c)))
+              (throw (ex-info (str "Cannot resume: chunk " (:chunk c) " of this source is not the chunk the "
+                                   "interrupted import was reading. The source changed.")
+                              {:error :import/resume-mismatch :field :chunk-desc :chunk (:chunk c)})))))))))
 
 (defn ^:no-doc resume-baseline
   "The target's `:max-eid` when the resumable import its head cursor records
@@ -4917,7 +4951,7 @@
                (check-capabilities! manifest)
                (check-target! conn manifest opts)
                (resume-preflight! conn (manifest->source-meta manifest)
-                                  {:chunks (:files dump)} opts)
+                                  {:chunks (:files dump) :desc-id (fs-desc-id dump)} opts)
              ;; AWAITED. `restore-blobs!` is `async+sync`, so under `:sync? false`
              ;; a bare call hands back a channel that nobody takes: every blob
              ;; failure is discarded and the datom import starts anyway. Since
@@ -4942,6 +4976,7 @@
                              (<?- (restore-blobs! conn manifest source opts)))
                            (<?- (import-via conn manifest mem
                                             {:chunks (:files dump)
+                                             :desc-id (fs-desc-id dump)
                                              :read (fn [f o]
                                                      (dt/call-reporting-foreign-throws
                                                       #(fs-read-chunk manifest f o)

@@ -21,6 +21,7 @@
             [datahike.gc-guard :refer [with-unreferenced-writes]]
             [datahike.migrate :as m]
             [datahike.migrate.fs :as fs]
+            [datahike.tools :as dt]
             [datahike.writer :as dwriter]
             [konserve.core :as k]
             [konserve.store :as ks]))
@@ -740,3 +741,125 @@
             "the blob was not written")
         (teardown conn))
       (teardown src))))
+
+;; ---------------------------------------------------------------------------
+;; verification round (Astra)
+
+(deftest a-transact-in-the-same-group-commit-as-a-batch-stops-the-import
+  (testing "the writer hands every report in a group commit the group's final
+            database. Simulated: batch 2's report carries a database that also
+            holds an ordinary transaction committed after it. The next batch's
+            expectation comes from the cursor the writer committed, so the
+            compare-and-set still sees the transaction."
+    (let [dump (dump!)
+          conn (create! (file-cfg))
+          n (atom 0)
+          orig dwriter/load-entities-migrating
+          err (with-redefs [dwriter/load-entities-migrating
+                            (fn [& args]
+                              (let [p (apply orig args)]
+                                (if (= 2 (swap! n inc))
+                                  (let [rep @p
+                                        _ (d/transact conn [{:name "same group"}])
+                                        p2 (dt/throwable-promise)]
+                                    (deliver p2 (assoc rep :db-after @conn))
+                                    p2)
+                                  p)))]
+                (try (m/import-db conn dump (merge base-opts {:eids :preserve :resume? true}))
+                     nil (catch Exception e (ex-data e))))]
+      (is (= :import/resume-target-changed (:cause-error err)) (pr-str err))
+      (is (= 1 (count (d/q '[:find ?e :where [?e :name "same group"]] @conn))))
+      (teardown conn))))
+
+(defn- split-records
+  "Schema in t1, then t2 split by the backstop (`:max-pending 2`): `t2` is
+   the records of transaction 2, t3 one more transaction."
+  [t2]
+  (let [t (fn [k] (+ const/tx0 k))]
+    (into [[(t 1) :db/txInstant #inst "2021-01-01" (t 1) true]
+           [100 :db/ident :name (t 1) true]
+           [100 :db/valueType :db.type/string (t 1) true]
+           [100 :db/cardinality :db.cardinality/one (t 1) true]]
+          (concat (map #(conj (vec %) (t 2) true) t2)
+                  [[(t 3) :db/txInstant #inst "2021-01-03" (t 3) true]
+                   [1003 :name "c" (t 3) true]]))))
+
+(defn- split-run [records k]
+  (let [opts {:sync? true :verify? false :eids :preserve :resume? true :batch-size 1 :max-pending 2
+              :source-meta {:history? true :source-id [:split records]}}
+        src #(m/records->chunk-src records 100)
+        ref (let [c (create! (mem-cfg))]
+              (try (:tx-count (m/import-source c (src) opts)) (finally (teardown c))))
+        cfg (file-cfg)
+        conn (create! cfg)
+        _ (is (thrown? Exception ((fail-writer-call k) #(m/import-source conn (src) opts))))
+        cursor (get-in @conn [:meta :datahike.import/cursor])
+        _ (crash! conn)
+        conn (open cfg)
+        rep (m/import-source conn (src) opts)]
+    (teardown conn)
+    {:cursor cursor :ref ref :tx-count (:tx-count rep)}))
+
+(deftest a-split-transaction-with-an-ignored-half-is-counted-once
+  (testing "the committed half holds only ignored install records"
+    (let [r (split-run (split-records [[0 :db.install/attribute 100] [0 :db.install/attribute 100]
+                                       [1001 :name "a"]])
+                       4)]
+      (is (= (+ const/tx0 2) (get-in r [:cursor :t-split])) "precondition: the crash split transaction 2")
+      (is (false? (get-in r [:cursor :t-split-counted?])))
+      (is (= (:ref r) (:tx-count r)))))
+  (testing "the remaining half holds only ignored install records"
+    (let [r (split-run (split-records [[1001 :name "a"] [1002 :name "b"]
+                                       [0 :db.install/attribute 100]])
+                       4)]
+      (is (= (+ const/tx0 2) (get-in r [:cursor :t-split])) "precondition: the crash split transaction 2")
+      (is (true? (get-in r [:cursor :t-split-counted?])))
+      (is (= (:ref r) (:tx-count r))))))
+
+(defn- copy-dir! [from to]
+  (let [src (java.io.File. ^String from)]
+    (doseq [^java.io.File f (file-seq src) :when (.isFile f)]
+      (let [dest (java.io.File. (str to "/" (subs (.getPath f) (inc (count (.getPath src))))))]
+        (.mkdirs (.getParentFile dest))
+        (java.nio.file.Files/copy (.toPath f) (.toPath dest)
+                                  ^"[Ljava.nio.file.CopyOption;" (make-array java.nio.file.CopyOption 0))))))
+
+(deftest a-moved-dump-resumes
+  (testing "the cursor names a chunk by the manifest's file name, not its path"
+    (let [src (source-db)
+          dir (fs/temp-store-path! "dh-resume-dump-a-")
+          moved (fs/temp-store-path! "dh-resume-dump-b-")
+          _ (m/export-db @src dir {:history? true :chunk-size 40})
+          ref (reference dir {:eids :preserve})
+          cfg (file-cfg)
+          conn (create! cfg)
+          opts (merge base-opts {:eids :preserve :resume? true})]
+      (is (thrown? Exception ((fail-writer-call 3) #(m/import-db conn dir opts))))
+      (crash! conn)
+      (copy-dir! dir moved)
+      (let [conn (open cfg)
+            rep (m/import-db conn moved opts)]
+        (is (true? (:resumed? rep)))
+        (is (true? (:verified? rep)))
+        (is (= (:history ref) (:history (fingerprint @conn))))
+        (teardown conn))
+      (teardown src))))
+
+(deftest non-resumable-transaction-numbering-is-mains
+  (testing "a non-resumable import advances :max-tx per metadata record, as on
+            main (a transaction with two metadata attributes takes two ids);
+            the resumable path keeps the source's ids instead"
+    (let [t (fn [k] (+ const/tx0 k))
+          records [[(t 1) :db/txInstant #inst "2021-01-01" (t 1) true]
+                   [(t 1) :db.valid/from #inst "2020-01-01" (t 1) true]
+                   [100 :db/ident :name (t 1) true]
+                   [100 :db/valueType :db.type/string (t 1) true]
+                   [100 :db/cardinality :db.cardinality/one (t 1) true]
+                   [(t 2) :db/txInstant #inst "2021-01-02" (t 2) true]
+                   [1000 :name "a" (t 2) true]]
+          conn (create! (mem-cfg))
+          _ (m/import-source conn (m/records->chunk-src records 100)
+                             {:sync? true :verify? false :eids :preserve})
+          tx-of-a (d/q '[:find ?tx . :where [_ :name "a" ?tx]] @conn)]
+      (is (= (t 3) tx-of-a))
+      (teardown conn))))

@@ -559,7 +559,9 @@ be resumable writes no cursor and cannot be continued. Then:
   who it is: `import-source` refuses a resumable import without
   `:source-meta :source-id` (`:import/resume-needs-source-id`), except from
   `records->chunk-src`, whose descriptors are the records. Descriptors alone (a
-  `t` range, file names) are the same for two different databases.
+  `t` range, file names) are the same for two different databases. A dump
+directory's chunks are identified by their file names in the manifest, so the
+same dump moved elsewhere, or named by a relative path, still resumes.
 - **A stateless `:xform` only**, declared with `:xform-stateless? true`.
 - **Not with `:on-error :collect`**, whose per-transaction retries are several
   commits for one batch. `:build-indexes?` resumes differently, see below.

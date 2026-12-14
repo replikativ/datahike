@@ -3046,7 +3046,15 @@
                 new-e (.-e new-datom)
                 upsert? (not (dbu/multival? db a-ident))]
             (recur (-> (transact-report report new-datom upsert?)
-                       (update-in [:db-after :max-tx] #(max (long %) (long new-t))))
+                       ;; A non-resumable import advances :max-tx per METADATA
+                       ;; RECORD, exactly as before (a transaction with two
+                       ;; metadata attributes moves it twice). A resumable one
+                       ;; keeps the source's tx ids, so :max-tx is the highest
+                       ;; id it has written.
+                       (assoc-in [:db-after :max-tx]
+                                 (if (:tx-floor migration-state)
+                                   (max (long (get-in report [:db-after :max-tx])) (long new-t))
+                                   max-tid)))
                    entities
                    ;; `:tids` already answers for `e` (`migrated-eid` reads it
                    ;; first), so the alias into `:eids` is kept only where `:eids`
