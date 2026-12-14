@@ -2233,6 +2233,8 @@
   ;;                   source removed without a trace in its history, applied
   ;;                   BEFORE `entities` the way a transaction applies them: with
   ;;                   no history.
+  ;;   :max-eid :max-tx the source commit's counters, which the result
+  ;;                   reaches at least; neither is lowered.
   ;;   :base           index fields (`db/DB`'s) to load the records onto INSTEAD
   ;;                   of `old`'s content, keeping `old`'s config, store and
   ;;                   writer. A reset carries its full content, which is not a
@@ -2329,7 +2331,13 @@
                             ;; `:max-tx` from the database this batch produced
                             (assoc-in db [:meta :datahike.import/cursor]
                                       (-> c (dissoc :prev :prev-max-tx) (assoc :max-tx (:max-tx db)))))
-                          db)
+                          (cond-> db
+                            ;; the source commit's counters: an id the source
+                            ;; allocated and whose datoms left no trace (a
+                            ;; noHistory value deleted, an entity purged) is
+                            ;; still not handed out again
+                            (:max-eid commit-opts) (update :max-eid max (long (:max-eid commit-opts)))
+                            (:max-tx commit-opts) (update :max-tx max (long (:max-tx commit-opts)))))
               :tx-data tx-data
               :tempids tempids
               :tx-meta nil

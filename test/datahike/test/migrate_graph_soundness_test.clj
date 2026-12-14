@@ -373,9 +373,12 @@
     (d/create-database cfg2)
     (let [conn2 (d/connect cfg2)
           ;; what a connection through a remote writer derefs to
-          remote (atom (assoc-in @conn2 [:config :writer :backend] :kabel))]
+          remote (datahike.connector.Connection.
+                  (atom (assoc-in @conn2 [:config :writer :backend] :kabel)))]
       (try
-        (is (thrown-with-msg? Exception #"writer" (m/import-db remote dir)))
+        (is (= :import/graph-needs-local-writer
+               (try (m/import-db remote dir) nil
+                    (catch clojure.lang.ExceptionInfo e (:error (ex-data e))))))
         (is (= #{:db} (set (dv/branches conn2))) "nothing written")
         (finally
           (d/release conn2) (d/delete-database cfg2)

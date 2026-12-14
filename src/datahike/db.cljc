@@ -1274,7 +1274,7 @@
                (conj! acc a)))
       (persistent! acc))))
 
-(defn- attr-counts
+(defn ^:no-doc attr-counts
   "Datoms per attribute: one O(log n) `count-slice` per attribute on the
    AEVT-ordered `aevt` when it carries subtree counts, else a scan of `eavt`
    (the hitchhiker tree's `-seq` assumes EAVT order)."

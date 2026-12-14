@@ -289,9 +289,9 @@
                    #(export-and-restore-findings m/export-graph (fn [& _]))))))
   (testing "the replay records only the first parent of a merge (and of a reset's line)"
     (let [orig @#'datahike.migrate/replay-commit!]
-      (is (seq (:shape (with-redefs-fn {#'datahike.migrate/replay-commit!
-                                        (fn [c r o s op] (orig c r (dissoc o :merge-parents) s op))}
-                         #(export-and-restore-findings m/export-graph (fn [& _]))))))))
+      (is (caught? (with-redefs-fn {#'datahike.migrate/replay-commit!
+                                    (fn [c r o s op] (orig c r (dissoc o :merge-parents) s op))}
+                     #(export-and-restore-findings m/export-graph (fn [& _])))))))
   (testing "the noHistory removals dropped"
     (is (caught? (with-redefs-fn {#'datahike.migrate/write-removals! (fn [& _] nil)}
                    #(export-and-restore-findings m/export-graph (fn [& _])))))))

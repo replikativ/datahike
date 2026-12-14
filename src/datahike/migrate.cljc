@@ -35,6 +35,7 @@
             [datahike.writer :as dwriter]
             [datahike.constants :as c]
             [datahike.datom :as d]
+            [datahike.db :as ddb]
             [datahike.db.interface :as dbi]
             [datahike.db.utils :as dbu]
             [datahike.db.transaction :as dbt]
@@ -4189,9 +4190,15 @@
             (recur (next bs) (assoc heads b cid)))
           heads))))))
 
+(def ^:private graph-root-note
+  "The note on the `:ref` roots an export takes on the graph it reads: another
+   export leaves them out of its own roots."
+  "export-graph: the captured graph")
+
 (defn- graph-pins
   "The live durable roots that name a commit: `[{:id :kind :commit}]`, by id.
-   A `:checkpoint` names partial state rather than a commit, and is left out."
+   A `:checkpoint` names partial state rather than a commit, and is left out,
+   and so are the roots a running export holds on its own graph."
   [store opts]
   (async+sync
    (:sync? opts) *default-sync-translation*
@@ -4200,7 +4207,8 @@
       (vec (sort-by (comp str :id)
                     (for [[id entry] live
                           :when (and (contains? #{:pin :ref} (:kind entry))
-                                     (uuid? (:commit-id entry)))]
+                                     (uuid? (:commit-id entry))
+                                     (not= graph-root-note (:note entry)))]
                       {:id id :kind (:kind entry) :commit (:commit-id entry)})))))))
 
 (defn- gather-commits
@@ -4224,7 +4232,8 @@
                          (conj seen cid)
                          (assoc commits cid {:id cid
                                              :parents-raw raw
-                                             :max-tx (long (:max-tx rec))})))))))
+                                             :max-tx (long (:max-tx rec))
+                                             :max-eid (long (or (:max-eid rec) 0))})))))))
         commits)))))
 
 (defn- tx-entity
@@ -4285,10 +4294,11 @@
   (into {} (map (fn [[th acc]] [th (dig/finalize acc)])) @accs))
 
 (defn- history-digests
-  "One scan of `db`'s history: a digest per threshold."
-  [db thresholds excluded]
+  "One scan of `db`'s records (its history when `history?`): a digest per
+   threshold."
+  [db thresholds excluded history?]
   (let [tap (digest-tap thresholds excluded)]
-    (run! #(tap-record! tap %) (export-records db {:history? true}))
+    (run! #(tap-record! tap %) (export-records db {:history? (boolean history?)}))
     (tap-result tap)))
 
 (defn- datoms-or-nil
@@ -4317,24 +4327,49 @@
           (nh-attrs end)))
 
 (defn- nh-removals
-  "The start's current `:db/noHistory` datoms the end no longer holds: the
-   history does not record their removal, so the line carries it.
-   `{:ok? bool :datoms [..]}`, each a retraction at the transaction that
-   wrote the end's value for the same `e a v`, else at the end's last
-   transaction. Not ok when that would be at or below the start's `max-tx`:
-   no transaction of the line could have removed it."
-  [start end start-max-tx end-max-tx]
-  (reduce
-   (fn [acc [a dm]]
-     (if (holds-exact? end (nth dm 0) a (nth dm 2) (d/datom-tx dm))
-       acc
-       (let [same (first (datoms-or-nil end (nth dm 0) a (nth dm 2)))
-             t (long (if same (d/datom-tx same) end-max-tx))]
-         (if (<= t (long start-max-tx))
-           (reduced (assoc acc :ok? false))
-           (update acc :datoms conj (d/datom (nth dm 0) (nth dm 1) (nth dm 2) t false))))))
-   {:ok? true :datoms []}
-   (for [a (sort (nh-attrs start)), dm (api/datoms start :aevt a)] [a dm])))
+  "The start's current datoms of `attrs` (the `:db/noHistory` attributes of
+   BOTH the start and the end) that the end no longer holds exactly: no
+   history records their removal, so the line carries it. `[[ident datom] ..]`,
+   each datom at its own transaction; `place-removals` decides at which commit
+   of the line it is applied."
+  [start end attrs]
+  (vec (for [a (sort attrs)
+             dm (api/datoms start :aevt a)
+             :when (not (holds-exact? end (nth dm 0) a (nth dm 2) (d/datom-tx dm)))]
+         [a dm])))
+
+(defn- place-removals
+  "Where each removal of `removals` (from `nh-removals`) happened: the first
+   commit of the line `ids` whose snapshot no longer holds the datom, found by
+   bisection over point reads. A removed datom never comes back at its own
+   transaction, so 'no longer holds it' is monotone along a line. Returns the
+   removal datoms, each retracting at that commit's `max-tx`, or `::invalid`
+   when one lands at or below the start's `max-tx` (no transaction of the line
+   removed it)."
+  [store commits ids removals start-max-tx opts]
+  (async+sync
+   (:sync? opts) *default-sync-translation*
+   (go-try-
+    (let [n (count ids)
+          dbs (volatile! {})]
+      (loop [rs (seq removals) out []]
+        (if-let [[a dm] (first rs)]
+          (let [k (loop [lo 0 hi (dec n)]
+                    (if (< lo hi)
+                      (let [mid (quot (+ lo hi) 2)
+                            db (or (get @dbs mid)
+                                   (let [x (<?- (commit-db store (nth ids mid) opts))]
+                                     (vswap! dbs assoc mid x)
+                                     x))]
+                        (if (holds-exact? db (nth dm 0) a (nth dm 2) (d/datom-tx dm))
+                          (recur (inc mid) hi)
+                          (recur lo mid)))
+                      lo))
+                t (long (:max-tx (get commits (nth ids k))))]
+            (if (<= t (long start-max-tx))
+              ::invalid
+              (recur (next rs) (conj out (d/datom (nth dm 0) (nth dm 1) (nth dm 2) t false)))))
+          out))))))
 
 (defn- removal-records
   "`datoms` as the records an export of `db` would carry."
@@ -4347,24 +4382,30 @@
 (defn- start-checks
   "Everything the check needs from each candidate start: its history digest
    (one scan), the noHistory removals and the noHistory rule (range reads on
-   those attributes only). `{cand {:digest :removals :viable?}}`."
-  [store commits cands end-db end-id opts]
+   those attributes only). `{cand {:digest :excluded :removals :viable?}}`.
+
+   The digest leaves out the attributes that are `:db/noHistory` at BOTH ends.
+   One that changed its policy inside the line stays in: a value it lost
+   without history while it was noHistory then shows as a mismatch, and the
+   line is cut there instead of replaying a value that is gone."
+  [store commits cands end-db opts]
   (async+sync
    (:sync? opts) *default-sync-translation*
    (go-try-
-    (let [end-max-tx (long (:max-tx (get commits end-id)))]
-      (loop [cs (seq cands) out {}]
-        (if-let [p (first cs)]
-          (let [sdb (<?- (commit-db store p opts))
-                pt (long (:max-tx (get commits p)))
-                excluded (into (nh-attrs sdb) (nh-attrs end-db))
-                digest (get (history-digests sdb [pt] excluded) pt)
-                rem (nh-removals sdb end-db pt end-max-tx)
-                viable? (and (:ok? rem) (nh-new-ok? sdb end-db pt))]
-            (recur (next cs)
-                   (assoc out p {:digest digest :excluded excluded :viable? viable?
-                                 :removals (removal-records end-db (:datoms rem))})))
-          out))))))
+    (loop [cs (seq cands) out {}]
+      (if-let [p (first cs)]
+        (let [sdb (<?- (commit-db store p opts))
+              pt (long (:max-tx (get commits p)))
+              end-nh (nh-attrs end-db)
+              both (into #{} (filter end-nh) (nh-attrs sdb))
+              digest (get (history-digests sdb [pt] both true) pt)]
+          (recur (next cs)
+                 (assoc out p {:digest digest :excluded both
+                               :nh-union (into (nh-attrs sdb) end-nh)
+                               :viable? (nh-new-ok? sdb end-db pt)
+                               :removals (nh-removals sdb end-db both)
+                               :threshold pt})))
+        out)))))
 
 (defn- passing
   "The candidates whose start history is a prefix of the end's: the
@@ -4376,21 +4417,23 @@
 
 (defn- probe
   "The consistency check of `cands` against commit `end-id` alone, without
-   exporting it: `(mg/choose-first-parent commits passing)`."
+   exporting it: `(mg/choose-first-parent commits passing)`. Two scans per
+   candidate: the start's and the end's."
   [store commits cands end-id opts]
   (async+sync
    (:sync? opts) *default-sync-translation*
    (go-try-
     (let [edb (<?- (commit-db store end-id opts))
-          checks (<?- (start-checks store commits cands edb end-id opts))
-          ;; one end scan, a digest per candidate, each over its own exclusions
-          ;; (the union of both snapshots' noHistory attributes)
-          end-digests (into {} (for [[p {:keys [excluded]}] checks]
-                                 (let [pt (long (:max-tx (get commits p)))]
-                                   [p (get (history-digests edb [pt] excluded) pt)])))]
+          checks (<?- (start-checks store commits cands edb opts))
+          end-digests (into {} (for [[p {:keys [excluded threshold]}] checks]
+                                 [p (get (history-digests edb [threshold] excluded true) threshold)]))]
       (mg/choose-first-parent commits (passing checks end-digests))))))
 
 ;; --- writing a line ----------------------------------------------------------
+
+(def ^:private all-t
+  "A threshold above every transaction: the digest of a whole history."
+  #?(:clj Long/MAX_VALUE :cljs js/Number.MAX_SAFE_INTEGER))
 
 (defn- line-xform
   "The transducer a line's export runs its END snapshot's records through, in
@@ -4398,24 +4441,36 @@
 
      * a digest per candidate start, over the records at or below its
        `max-tx` (the end's half of the consistency check);
+     * the digest of every record, which the import checks the restored end
+       against;
      * the entities that are or ever were an attribute (`:db/valueType` or
        `:db/cardinality` asserted on them), for the manifest;
      * the records per commit, for the manifest;
      * only the records after `floor` pass on."
-  [{:keys [floor checks highs state]}]
-  (let [taps (into {} (for [[p {:keys [excluded]}] checks]
-                        [p (digest-tap [(:threshold (get checks p))] excluded)]))
+  [{:keys [floor checks highs state count-excluded]}]
+  (let [taps (into {} (for [[p {:keys [excluded threshold]}] checks]
+                        [p (digest-tap [threshold] excluded)]))
+        all (digest-tap [all-t] #{})
+        ;; per commit, the history records of attributes outside
+        ;; `count-excluded`: what each commit should hold, as the end sees it
+        hist! (fn [r]
+                (when (and count-excluded (seq highs)
+                           (not (contains? count-excluded (nth r 1))))
+                  (vswap! state update-in [:hist (mg/commit-index-for-t highs (nth r 3))]
+                          (fnil inc 0))))
         count! (fn [r]
                  (when (seq highs)
                    (vswap! state update-in [:counts (mg/commit-index-for-t highs (nth r 3))]
                            (fnil inc 0))))]
-    (vswap! state assoc :taps taps)
+    (vswap! state assoc :taps taps :all all)
     (fn [rf]
       (fn
         ([] (rf))
         ([acc] (rf acc))
         ([acc r]
          (doseq [tap (vals taps)] (tap-record! tap r))
+         (tap-record! all r)
+         (hist! r)
          (when (and (contains? #{:db/valueType :db/cardinality} (nth r 1)) (nth r 4))
            (vswap! state update :attrs conj (nth r 0)))
          (if (or (nil? floor) (> (long (nth r 3)) (long floor)))
@@ -4424,7 +4479,7 @@
 
 (defn- export-line!
   "Export `db`'s records after `floor` (all of them for nil) to `dir`, through
-   `line-xform`. Returns `{:manifest :state}`."
+   `line-xform`. Returns `{:manifest :state :end-digest :manifest-sha256}`."
   [db dir xopts opts]
   (async+sync
    (:sync? opts) *default-sync-translation*
@@ -4439,7 +4494,11 @@
                                                :count-source? false
                                                :sort? true))
                                     "export-graph"))]
-      {:manifest manifest :state @state}))))
+      {:manifest manifest :state @state
+       :end-digest (get (tap-result (:all @state)) all-t)
+       ;; binds the line's dump (whose manifest holds its chunks' digests) to
+       ;; its entry in the graph manifest
+       :manifest-sha256 (dig/sha256-hex (fs/read-bytes (fs/join dir "manifest.edn")))}))))
 
 (def ^:private removals-file
   "The noHistory removals of a line, beside its dump: a CBOR sequence of
@@ -4468,7 +4527,12 @@
       (when (not= (:sha256 entry) (dig/sha256-hex bs))
         (throw (ex-info (str "Checksum mismatch for " (fs/join ldir (:file entry)))
                         {:error :import/checksum-failed :file (:file entry)})))
-      (vec (mcbor/decode-records-from bs)))))
+      (let [rs (vec (mcbor/decode-records-from bs))]
+        (when (not= (count rs) (:count entry))
+          (throw (ex-info (str "Line removals at " ldir " hold " (count rs) " records, the manifest says "
+                               (:count entry) ".")
+                          {:error :import/graph-damaged :file (:file entry)})))
+        rs))))
 
 (defn- end-digests-of [state checks]
   (into {} (for [[p tap] (:taps state)]
@@ -4479,152 +4543,219 @@
   [i dir kind start ids written removals]
   {:line i :dir dir :kind kind :start start :commits (vec ids)
    :records (get-in written [:manifest :stats :datom-count])
+   :manifest-sha256 (:manifest-sha256 written)
+   :end-digest (:end-digest written)
    :removals removals})
 
-(defn- export-segments!
-  "Export one line of the graph, splitting it where the consistency check
-   says it must be split. Returns `{:lines [..] :commits [..] :report {..}
-   :attrs #{..} :next i}`.
+(defn- commit-entry [commits id line role parents [lo hi] records]
+  {:id id :line line :role role :parents parents
+   :max-tx (long hi) :max-eid (long (:max-eid (get commits id)))
+   :tx-range [(long lo) (long hi)] :records records})
 
-   A line `[c1 .. cn]` whose first commit has candidate starts `cands` is
-   exported as ONE replay from the chosen start when the check passes: two
-   history scans, the start's and the end's (the export itself). When it does
-   not, the first commit that does not continue its predecessor is found by
-   bisection (a probe is two scans), exported as a reset (its full content,
-   its parents recorded, nothing replayed), and the rest of the line
-   continues from it."
+(defn- export-whole!
+  "Export commit `c` with its full content: a reset, or the root."
+  [store commits parents dir c i reason opts]
+  (async+sync
+   (:sync? opts) *default-sync-translation*
+   (go-try-
+    (let [c-max (long (:max-tx (get commits c)))
+          root? (= :root reason)
+          ldir (line-dir-name i)
+          written (<?- (export-line! (<?- (commit-db store c opts)) (fs/join dir ldir)
+                                     {:floor nil :checks {} :highs [c-max] :history? true}
+                                     opts))
+          role (if root? :root :reset)]
+      {:lines [(line-entry i ldir role nil [c] written nil)]
+       :commits [(commit-entry commits c i role (mg/ordered-parents commits (get parents c) nil)
+                               [c/tx0 c-max] (get-in written [:manifest :stats :datom-count]))]
+       :resets (if root? [] [{:commit c :reason reason}])
+       :attrs (get-in written [:state :attrs])}))))
+
+(defn- temporal-count
+  "The temporal datoms of `db` whose attribute is outside `excluded`: for an
+   attribute that is not `:db/noHistory`, its whole history. From the
+   subtree counts, O(#attributes log n); nil when the index has none (then
+   only the point reads vouch for the commits inside a line)."
+  [db excluded]
+  (let [taevt (:temporal-aevt db)]
+    (when (and taevt (di/-has-subtree-counts? taevt))
+      (reduce + 0 (for [[a n] (ddb/attr-counts db taevt (:temporal-eavt db) true)
+                        :when (not (contains? excluded a))]
+                    n)))))
+
+(defn- inner-commits-hold?
+  "Whether every commit of `ids` holds what the line's end says it held: the
+   number of history datoms of the attributes that are noHistory at neither
+   end, against the end's records at or below the commit's `max-tx`. Both
+   sides count the same bootstrap, so they are compared by their offset from
+   the end's. A purge inside the line, or a commit whose content a
+   `force-branch!` replaced, shows here while the line's two ends agree. True
+   when the store has no subtree counts."
+  [store commits ids hist excluded opts]
+  (async+sync
+   (:sync? opts) *default-sync-translation*
+   (go-try-
+    (let [n (count ids)
+          cum (vec (reductions + (map #(get hist % 0) (range n))))
+          end-own (temporal-count (<?- (commit-db store (peek ids) opts)) excluded)]
+      (if (or (nil? end-own) (< n 2))
+        true
+        (let [offset (- (long end-own) (long (peek cum)))]
+          (loop [k 0]
+            (if (< k (dec n))
+              (let [own (temporal-count (<?- (commit-db store (nth ids k) opts)) excluded)]
+                (if (and own (not= (- (long own) (long (nth cum k))) offset))
+                  false
+                  (recur (inc k))))
+              true))))))))
+
+(defn- try-chunk!
+  "Export the run `ids` of a line as ONE replay from the best candidate start
+   in `cands`: two history scans, the start's and the end's (the export
+   itself). `{:ok part}` when the check passes, else `{:failed choice}` with
+   nothing written, `choice` being what `mg/choose-first-parent` made of the
+   candidates that passed (nil, `{:first ..}` or `{:ambiguous ..}`)."
+  [store commits parents dir ids cands i opts]
+  (async+sync
+   (:sync? opts) *default-sync-translation*
+   (go-try-
+    (let [end-id (peek ids)
+          edb (<?- (commit-db store end-id opts))
+          checks (<?- (start-checks store commits cands edb opts))
+          viable (vec (for [[p m] checks :when (:viable? m)] p))
+          pick (mg/choose-first-parent commits viable)
+          tentative (:first pick)
+          start-max (when tentative (long (:max-tx (get commits tentative))))
+          placed (when tentative
+                   (<?- (place-removals store commits ids (:removals (get checks tentative)) start-max opts)))
+          tentative (when-not (= ::invalid placed) tentative)
+          ldir (line-dir-name i)
+          highs (mapv #(long (:max-tx (get commits %))) ids)
+          ;; `:db/txInstant` is noHistory too: its datoms are in no temporal
+          ;; index, so it is counted on neither side
+          count-excluded (when tentative (conj (:nh-union (get checks tentative)) :db/txInstant))
+          written (when tentative
+                    (<?- (export-line! edb (fs/join dir ldir)
+                                       {:floor start-max :checks checks :highs highs :history? true
+                                        :count-excluded count-excluded}
+                                       opts)))
+          inner-ok? (or (nil? written)
+                        (<?- (inner-commits-hold? store commits ids (get-in written [:state :hist])
+                                                  count-excluded opts)))
+          choice (if written
+                   (mg/choose-first-parent commits (passing checks (end-digests-of (:state written) checks)))
+                   (when (:ambiguous pick)
+                     ;; several viable at the top: which of them really pass
+                     (<?- (probe store commits cands end-id opts))))]
+      (if (and tentative inner-ok? (= tentative (:first choice)))
+        (let [ranges (mg/commit-ranges commits ids start-max)
+              counts (get-in written [:state :counts])
+              removals (write-removals! (fs/join dir ldir) (removal-records edb placed))]
+          {:ok {:lines [(line-entry i ldir :replay tentative ids written removals)]
+                :commits (vec (map-indexed
+                               (fn [k cid]
+                                 (let [[lo hi] (nth ranges k)
+                                       ps (get parents cid)]
+                                   (commit-entry commits cid i
+                                                 (cond (> (count ps) 1) :merge
+                                                       (== (long lo) (long hi)) :empty
+                                                       :else :linear)
+                                                 (mg/ordered-parents commits ps (if (zero? (long k)) tentative (first ps)))
+                                                 [lo hi] (get counts k 0))))
+                               ids))
+                :resets []
+                :attrs (get-in written [:state :attrs])}})
+        (do (when written (delete-tree! (fs/join dir ldir)))
+            ;; the ends agree but a commit between them does not: no other
+            ;; start would help, so the boundaries decide
+            {:failed (when inner-ok? choice)}))))))
+
+(defn- failing-boundaries
+  "The commits of `ids` that do NOT continue their predecessor (the first: any
+   of `cands`), by the full consistency check of each boundary on its own. Two
+   scans per commit, and only for a line whose whole-range check failed: no
+   assumption that continuity is monotone along it. `{commit choice}` for the
+   failing ones, plus `::first` the choice for the first commit."
+  [store commits ids cands opts]
+  (async+sync
+   (:sync? opts) *default-sync-translation*
+   (go-try-
+    (loop [k 0 out {}]
+      (if (< k (count ids))
+        (let [c (nth ids k)
+              r (<?- (probe store commits (if (zero? k) cands [(nth ids (dec k))]) c opts))]
+          (recur (inc k) (cond-> out
+                           (zero? k) (assoc ::first r)
+                           (not (:first r)) (assoc c r))))
+        out)))))
+
+(defn- add-part
+  "Fold one exported part (`export-whole!`, `try-chunk!`) into the result."
+  [out part]
+  (-> out
+      (update :lines into (:lines part))
+      (update :commits into (:commits part))
+      (update-in [:report :resets] into (:resets part))
+      (update-in [:report :ambiguous] into (:ambiguous part))
+      (update :attrs into (:attrs part))))
+
+(defn- export-segments!
+  "Export one line of the graph, cutting it where the consistency check says
+   it must be cut. Returns `{:lines [..] :commits [..] :report {..} :attrs #{..}
+   :next i}`.
+
+   A line `[c1 .. cn]` is exported as ONE replay from its first commit's best
+   candidate start when the check passes: two history scans. When it does
+   not, every boundary is checked on its own (`failing-boundaries`); a commit
+   that does not continue its predecessor is exported as a reset (its full
+   content, its parents recorded, nothing replayed) and the runs between are
+   replayed. A run that still fails (it should not: continuity of each
+   boundary implies it for the run) is exported commit by commit."
   [store commits parents dir commits-in cands i opts]
   (async+sync
    (:sync? opts) *default-sync-translation*
    (go-try-
-    (loop [todo (vec commits-in) cands cands i (long i)
+    (loop [todo (vec commits-in) cands cands i (long i) mode :whole failing {}
            out {:lines [] :commits [] :report {:resets [] :ambiguous []} :attrs #{}}]
       (if (empty? todo)
         (assoc out :next i)
         (let [c1 (first todo)
               c1-max (long (:max-tx (get commits c1)))
               cands (vec (filter #(<= (long (:max-tx (get commits %))) c1-max) cands))
-              end-id (peek todo)
-              end-max (long (:max-tx (get commits end-id)))
-              root? (empty? (:parents-raw (get commits c1)))]
-          (if (empty? cands)
-            ;; nothing to continue: a root, or a reset
-            (let [edb (<?- (commit-db store c1 opts))
-                  ldir (line-dir-name i)
-                  written (<?- (export-line! edb (fs/join dir ldir)
-                                             {:floor nil :checks {} :highs [c1-max]
-                                              :history? true}
-                                             opts))
-                  reason (if (seq (get parents c1)) :not-continuing :no-parents)]
-              (recur (subvec todo 1) [c1] (inc i)
-                     (-> out
-                         (update :lines conj (line-entry i ldir (if root? :root :reset) nil [c1] written nil))
-                         (update :commits conj {:id c1 :line i
-                                                :role (if root? :root :reset)
-                                                :parents (mg/ordered-parents commits (get parents c1) nil)
-                                                :max-tx c1-max
-                                                :tx-range [c/tx0 c1-max]
-                                                :records (get-in written [:manifest :stats :datom-count])})
-                         (cond-> (not root?) (update-in [:report :resets] conj {:commit c1 :reason reason}))
-                         (update :attrs into (get-in written [:state :attrs])))))
-            ;; try the whole rest of the line from the best viable candidate
-            (let [edb (<?- (commit-db store end-id opts))
-                  checks0 (<?- (start-checks store commits cands edb end-id opts))
-                  checks (into {} (map (fn [[p m]] [p (assoc m :threshold (long (:max-tx (get commits p))))]))
-                               checks0)
-                  viable (vec (for [[p m] checks :when (:viable? m)] p))
-                  tentative (:first (mg/choose-first-parent commits viable))
-                  ldir (line-dir-name i)
-                  highs (mapv #(long (:max-tx (get commits %))) todo)
-                  written (when tentative
-                            (<?- (export-line! edb (fs/join dir ldir)
-                                               {:floor (long (:max-tx (get commits tentative)))
-                                                :checks checks :highs highs
-                                                :history? true}
-                                               opts)))
-                  choice (when written
-                           (mg/choose-first-parent
-                            commits (passing checks (end-digests-of (:state written) checks))))]
-              (if (and tentative (= tentative (:first choice)))
-                ;; the common case: the line continues its first parent
-                (let [ranges (mg/commit-ranges commits todo (:max-tx (get commits tentative)))
-                      counts (get-in written [:state :counts])
-                      removals (write-removals! (fs/join dir ldir) (:removals (get checks tentative)))]
-                  (recur [] [] (inc i)
-                         (-> out
-                             (update :lines conj (line-entry i ldir :replay tentative todo written removals))
-                             (update :commits into
-                                     (map-indexed
-                                      (fn [k cid]
-                                        (let [[lo hi] (nth ranges k)
-                                              ps (get parents cid)]
-                                          {:id cid :line i
-                                           :role (cond (> (count ps) 1) :merge
-                                                       (== (long lo) (long hi)) :empty
-                                                       :else :linear)
-                                           :parents (mg/ordered-parents commits ps (if (zero? (long k)) tentative (first ps)))
-                                           :max-tx hi
-                                           :tx-range [lo hi]
-                                           :records (get counts k 0)}))
-                                      todo))
-                             (update :attrs into (get-in written [:state :attrs])))))
-                ;; the check did not pass as tried: decide on probes
-                (let [_ (when written (delete-tree! (fs/join dir ldir)))
-                      ;; P(k): the candidates' check against commit k (1-based)
-                      n (count todo)
-                      whole (if written choice (<?- (probe store commits cands end-id opts)))]
-                  (cond
-                    ;; a different first parent passes for the whole line
-                    (:first whole)
-                    (let [sub (<?- (export-segments! store commits parents dir todo [(:first whole)] i opts))]
-                      (recur [] [] (:next sub)
-                             (-> out
-                                 (update :lines into (:lines sub))
-                                 (update :commits into (:commits sub))
-                                 (update-in [:report :resets] into (get-in sub [:report :resets]))
-                                 (update-in [:report :ambiguous] into (get-in sub [:report :ambiguous]))
-                                 (update :attrs into (:attrs sub)))))
+              fail1 (get failing c1)
+              chunk (case mode
+                      :whole todo
+                      :checked (into [c1] (take-while #(not (contains? failing %))) (rest todo))
+                      :single [c1])]
+          (if (or (empty? cands) fail1)
+            (let [amb (:ambiguous fail1)
+                  reason (cond (empty? (:parents-raw (get commits c1))) :root
+                               (empty? (get parents c1)) :no-parents
+                               amb :ambiguous-first-parent
+                               :else :not-continuing)
+                  part (<?- (export-whole! store commits parents dir c1 i reason opts))]
+              (recur (subvec todo 1) [c1] (inc i) mode (dissoc failing c1)
+                     (add-part out (cond-> part amb (assoc :ambiguous [{:commit c1 :candidates amb}])))))
+            (let [r (<?- (try-chunk! store commits parents dir chunk cands i opts))]
+              (cond
+                (:ok r)
+                (recur (subvec todo (count chunk)) [(peek chunk)] (inc i) mode failing (add-part out (:ok r)))
 
-                    ;; bisect for the last commit that still continues
-                    :else
-                    (let [[lo lo-choice]
-                          (loop [lo 0 lo-choice nil hi n]
-                            (if (> (- hi lo) 1)
-                              (let [mid (quot (+ lo hi) 2)
-                                    r (<?- (probe store commits cands (nth todo (dec mid)) opts))]
-                                (if (:first r) (recur mid r hi) (recur lo lo-choice mid)))
-                              [lo lo-choice]))]
-                      (if (zero? (long lo))
-                        ;; c1 itself does not continue (or not unambiguously)
-                        (let [amb (when (and (== 1 n) (:ambiguous whole)) (:ambiguous whole))
-                              amb (or amb (when (> n 1)
-                                            (:ambiguous (<?- (probe store commits cands c1 opts)))))
-                              reason (if amb :ambiguous-first-parent :not-continuing)
-                              written (<?- (export-line! (<?- (commit-db store c1 opts)) (fs/join dir ldir)
-                                                         {:floor nil :checks {} :highs [c1-max]
-                                                          :history? true}
-                                                         opts))]
-                          (recur (subvec todo 1) [c1] (inc i)
-                                 (-> out
-                                     (update :lines conj (line-entry i ldir :reset nil [c1] written nil))
-                                     (update :commits conj {:id c1 :line i :role :reset
-                                                            :parents (mg/ordered-parents commits (get parents c1) nil)
-                                                            :max-tx c1-max
-                                                            :tx-range [c/tx0 c1-max]
-                                                            :records (get-in written [:manifest :stats :datom-count])})
-                                     (update-in [:report :resets] conj {:commit c1 :reason reason})
-                                     (cond-> amb (update-in [:report :ambiguous] conj {:commit c1 :candidates amb}))
-                                     (update :attrs into (get-in written [:state :attrs])))))
-                        ;; [c1 .. c_lo] continues; c_(lo+1) is where it broke
-                        (let [sub (<?- (export-segments! store commits parents dir
-                                                         (subvec todo 0 lo) [(:first lo-choice)] i opts))]
-                          (recur (subvec todo lo) [(nth todo (dec (long lo)))] (:next sub)
-                                 (-> out
-                                     (update :lines into (:lines sub))
-                                     (update :commits into (:commits sub))
-                                     (update-in [:report :resets] into (get-in sub [:report :resets]))
-                                     (update-in [:report :ambiguous] into (get-in sub [:report :ambiguous]))
-                                     (update :attrs into (:attrs sub))))))))))))))))))
+                ;; another candidate passes: retry the same run from it alone
+                (and (:first (:failed r)) (not= [(:first (:failed r))] cands))
+                (recur todo [(:first (:failed r))] i mode failing out)
+
+                (== 1 (count chunk))
+                (recur todo cands i mode (assoc failing c1 (or (:failed r) {})) out)
+
+                (= :whole mode)
+                (let [fb (<?- (failing-boundaries store commits chunk cands opts))
+                      first-choice (::first fb)]
+                  (recur todo (if (:first first-choice) [(:first first-choice)] cands) i :checked
+                         (dissoc fb ::first) out))
+
+                :else
+                (recur todo cands i :single failing out))))))))))
 
 (defn- graph-source-config [db]
   (let [cfg (dbi/-config db)]
@@ -4709,6 +4840,9 @@
                    dump-kind-key mg/kind
                    :datahike/meta #?(:clj (dt/meta-data) :cljs nil)
                    :source-config (graph-source-config db)
+                   ;; the exported store's own id, which tells a `:dh.ref/db`
+                   ;; reference to this store from one to another
+                   :source-store-id (get-in cfg [:store :id])
                    :system-idents (system-idents db)
                    :heads heads)]
          (if fallback
@@ -4727,7 +4861,8 @@
                    (recur (next cs) (inc i)
                           (conj lines (line-entry i ldir :reset nil [cid] written nil))
                           (conj commits {:id cid :line i :role :reset :parents []
-                                         :max-tx (long (:max-tx hdb)) :tx-range [c/tx0 (long (:max-tx hdb))]
+                                         :max-tx (long (:max-tx hdb)) :max-eid (long (:max-eid hdb))
+                                         :tx-range [c/tx0 (long (:max-tx hdb))]
                                          :records (get-in written [:manifest :stats :datom-count])})
                           (into attrs (get-in written [:state :attrs]))))
                  (write-graph-manifest!
@@ -4742,46 +4877,75 @@
                                       :cut-cycles [] :resets [] :ambiguous [] :skipped-roots []})))))
            ;; the commit graph
            (let [pins (if (:pins? opts) (<?- (graph-pins store opts)) [])
-                 root-cids (concat (vals heads) (map :commit pins))
-                 commits (<?- (gather-commits store root-cids opts))
-                 skipped (vec (for [p pins :when (not (contains? commits (:commit p)))]
-                                (assoc p :reason :commit-not-found)))
-                 pins (vec (filter #(contains? commits (:commit %)) pins))
-                 edges (mg/resolve-edges commits)
-                 topo (mg/topo-order commits (:parents edges))
-                 parents (:parents topo)
-                 children (mg/children-of parents)
-                 roots (set (concat (vals heads) (map :commit pins)))
-                 pairs (mg/continuity-pairs (:order topo) parents children roots)
-                 broken (<?- (broken-pairs store commits pairs opts))
-                 lines (mg/form-lines (:order topo) parents children roots broken)]
-             (loop [ls (seq lines) i 1 out {:lines [] :commits [] :attrs #{}
-                                            :report {:resets [] :ambiguous []}}]
-               (if-let [line (first ls)]
-                 (let [seg (<?- (export-segments! store commits parents dir line
-                                                  (get parents (first line)) i opts))]
-                   (recur (next ls) (:next seg)
-                          (-> out
-                              (update :lines into (:lines seg))
-                              (update :commits into (:commits seg))
-                              (update :attrs into (:attrs seg))
-                              (update-in [:report :resets] into (get-in seg [:report :resets]))
-                              (update-in [:report :ambiguous] into (get-in seg [:report :ambiguous])))))
-                 (write-graph-manifest!
-                  dir (assoc base
-                             :history? true
-                             :graph? true
-                             :roots pins
-                             :commits (:commits out)
-                             :lines (:lines out)
-                             :attribute-eids (vec (sort (:attrs out)))
-                             :report {:fallback nil
-                                      :dropped-parents (:dropped edges)
-                                      :missing-parents (:missing edges)
-                                      :cut-cycles (:cycles topo)
-                                      :resets (get-in out [:report :resets])
-                                      :ambiguous (get-in out [:report :ambiguous])
-                                      :skipped-roots skipped}))))))))))))
+                 root-cids (vec (distinct (concat (vals heads) (map :commit pins))))
+                 ;; Heads and roots are captured once, above. A `:ref` root per
+                 ;; captured tip keeps what they reach for the export's
+                 ;; duration, whatever happens to the branches meanwhile; a
+                 ;; cutoff collection can still drop old commits, which the
+                 ;; check before the manifest is written catches.
+                 protections (loop [cs (seq root-cids) acc []]
+                               (if-let [c (first cs)]
+                                 (let [rec (<?- (k/get store c nil opts))]
+                                   (recur (next cs)
+                                          (if (map? rec)
+                                            (conj acc (quiet-root! db :ref rec graph-root-note))
+                                            acc)))
+                                 acc))
+                 res
+                 (try
+                   (let [commits (<?- (gather-commits store root-cids opts))
+                         skipped (vec (for [p pins :when (not (contains? commits (:commit p)))]
+                                        (assoc p :reason :commit-not-found)))
+                         pins (vec (filter #(contains? commits (:commit %)) pins))
+                         edges (mg/resolve-edges commits)
+                         topo (mg/topo-order commits (:parents edges))
+                         parents (:parents topo)
+                         children (mg/children-of parents)
+                         roots (set (concat (vals heads) (map :commit pins)))
+                         pairs (mg/continuity-pairs (:order topo) parents children roots)
+                         broken (<?- (broken-pairs store commits pairs opts))
+                         lines (mg/form-lines (:order topo) parents children roots broken)
+                         out (loop [ls (seq lines) i 1 out {:lines [] :commits [] :attrs #{}
+                                                            :report {:resets [] :ambiguous []}}]
+                               (if-let [line (first ls)]
+                                 (let [seg (<?- (export-segments! store commits parents dir line
+                                                                  (get parents (first line)) i opts))]
+                                   (recur (next ls) (:next seg)
+                                          (-> out
+                                              (update :lines into (:lines seg))
+                                              (update :commits into (:commits seg))
+                                              (update :attrs into (:attrs seg))
+                                              (update-in [:report :resets] into (get-in seg [:report :resets]))
+                                              (update-in [:report :ambiguous] into (get-in seg [:report :ambiguous])))))
+                                 out))]
+                     ;; every captured commit is still there, and so are the
+                     ;; roots that protected them
+                     (loop [cs (seq (keys commits))]
+                       (when-let [c (first cs)]
+                         (when-not (<?- (k/exists? store c opts))
+                           (throw (ex-info (str "export-graph: commit " c " vanished while the export "
+                                                "ran (a collection with a cutoff?). Export again.")
+                                           {:error :export/graph-commit-vanished :commit c})))
+                         (recur (next cs))))
+                     (doseq [[_ _ lost] protections] (assert-root-kept! lost "graph export"))
+                     (write-graph-manifest!
+                      dir (assoc base
+                                 :history? true
+                                 :graph? true
+                                 :roots pins
+                                 :commits (:commits out)
+                                 :lines (:lines out)
+                                 :attribute-eids (vec (sort (:attrs out)))
+                                 :report {:fallback nil
+                                          :dropped-parents (:dropped edges)
+                                          :missing-parents (:missing edges)
+                                          :cut-cycles (:cycles topo)
+                                          :resets (get-in out [:report :resets])
+                                          :ambiguous (get-in out [:report :ambiguous])
+                                          :skipped-roots skipped})))
+                   (catch #?(:clj Throwable :cljs :default) e e))]
+             (doseq [[id stop _] protections] (quiet-release-root! db id stop))
+             (if (instance? #?(:clj Throwable :cljs js/Error) res) (throw res) res)))))))))
 
 ;; --- replaying a graph dump ---------------------------------------------------
 
@@ -4792,9 +4956,123 @@
    :max-eid :max-tx :op-count :rschema :hash :system-entities
    :ident-ref-map :ref-ident-map :secondary-indices])
 
+;; --- checking a graph dump before anything is written --------------------------
+
+(defn- graph-damaged [msg data]
+  (ex-info (str "This commit-graph dump is damaged or was edited: " msg)
+           (assoc data :error :import/graph-damaged)))
+
+(def ^:private roles #{:root :reset :linear :merge :empty})
+
+(defn- validate-graph-manifest!
+  "The graph manifest on its own: every commit after its parents, every
+   parent, head and root a commit of the dump, every commit in exactly one
+   line, each line's commits joined by first parents and transaction ranges,
+   record counts that add up. Pure; throws `:import/graph-damaged`."
+  [m]
+  (let [commits (:commits m)
+        _ (when-not (and (vector? commits) (seq commits) (every? #(uuid? (:id %)) commits))
+            (throw (graph-damaged "the commit list is missing or malformed." {})))
+        pos (zipmap (map :id commits) (range))
+        by-id (into {} (map (juxt :id identity)) commits)]
+    (when-not (= (count pos) (count commits))
+      (throw (graph-damaged "a commit is listed twice." {})))
+    (doseq [{:keys [id parents role max-tx max-eid records tx-range]} commits]
+      (when-not (and (contains? roles role) (vector? parents) (int? max-tx) (int? max-eid)
+                     (int? records) (vector? tx-range) (= 2 (count tx-range)))
+        (throw (graph-damaged (str "commit " id " is malformed.") {:commit id})))
+      (doseq [p parents]
+        (when-not (contains? pos p)
+          (throw (graph-damaged (str "a parent of commit " id " is not in the dump.") {:commit id :parent p})))
+        (when-not (< (long (pos p)) (long (pos id)))
+          (throw (graph-damaged (str "commit " id " is listed before its parent " p ".")
+                                {:commit id :parent p})))))
+    (doseq [[b c] (:heads m)]
+      (when-not (contains? pos c)
+        (throw (graph-damaged (str "the head of " b " is not in the dump.") {:branch b}))))
+    (doseq [r (:roots m)]
+      (when-not (contains? pos (:commit r))
+        (throw (graph-damaged (str "root " (:id r) " names a commit that is not in the dump.") {:root (:id r)}))))
+    (let [lines (:lines m)
+          seen (volatile! #{})]
+      (when-not (= (count lines) (count (set (map :line lines))))
+        (throw (graph-damaged "a line is listed twice." {})))
+      (doseq [{:keys [line kind start dir records] ids :commits :as l} lines]
+        (when-not (and (string? dir) (re-matches #"lines/[0-9]{6}" dir) (seq ids)
+                       (string? (:manifest-sha256 l)) (map? (:end-digest l)))
+          (throw (graph-damaged (str "line " line " is malformed.") {:line line})))
+        (doseq [c ids]
+          (when (or (contains? @seen c) (not (contains? by-id c)) (not= line (:line (by-id c))))
+            (throw (graph-damaged (str "commit " c " is not in line " line " exactly once.")
+                                  {:line line :commit c})))
+          (vswap! seen conj c))
+        (when-not (== (long records) (long (reduce + (map #(:records (by-id %)) ids))))
+          (throw (graph-damaged (str "the record counts of line " line " do not add up.") {:line line})))
+        (case kind
+          (:root :reset)
+          (let [e (by-id (first ids))]
+            (when-not (and (= 1 (count ids)) (nil? start) (= kind (:role e))
+                           (= [c/tx0 (:max-tx e)] (:tx-range e)))
+              (throw (graph-damaged (str "line " line " is not one commit loaded whole.") {:line line}))))
+          :replay
+          (do
+            (when-not (and (contains? pos start) (< (long (pos start)) (long (pos (first ids)))))
+              (throw (graph-damaged (str "line " line " starts at a commit that is not before it.") {:line line})))
+            (loop [prev start ks (seq ids)]
+              (when-let [c (first ks)]
+                (let [{:keys [parents role tx-range max-tx]} (by-id c)
+                      [lo hi] tx-range]
+                  (when-not (and (= prev (first parents))
+                                 (== (long lo) (long (:max-tx (by-id prev))))
+                                 (== (long hi) (long max-tx))
+                                 (<= (long lo) (long hi))
+                                 (= role (cond (> (count parents) 1) :merge
+                                               (== (long lo) (long hi)) :empty
+                                               :else :linear)))
+                    (throw (graph-damaged (str "commit " c " of line " line " does not continue "
+                                               "its predecessor (first parent, range or role).")
+                                          {:line line :commit c})))
+                  (recur c (next ks))))))
+          (throw (graph-damaged (str "line " line " has kind " kind ".") {:line line}))))
+      (when-not (= (count @seen) (count commits))
+        (throw (graph-damaged "a commit is in no line." {}))))
+    by-id))
+
+(defn- validate-graph-lines!
+  "Every line's dump against its entry: the hash of its manifest, its chunks'
+   hashes (`open-dump`), its record count and end, its removals. Reads the
+   whole dump once; writes nothing. Returns `{line-number manifest}`."
+  [dir m by-id opts]
+  (into {}
+        (for [{:keys [line records removals] ldir* :dir :as l} (:lines m)]
+          (let [ldir (fs/join dir ldir*)
+                mf (fs/join ldir "manifest.edn")
+                _ (when-not (fs/exists? mf)
+                    (throw (graph-damaged (str "line " line " has no manifest.") {:line line})))
+                _ (when (not= (:manifest-sha256 l) (dig/sha256-hex (fs/read-bytes mf)))
+                    (throw (graph-damaged (str "line " line "'s dump is not the one its entry names "
+                                               "(manifest hash).")
+                                          {:line line})))
+                dump (open-dump ldir (select-keys opts [:checksums]))
+                lm (:manifest dump)
+                end (by-id (peek (:commits l)))
+                start-max (if (= :replay (:kind l)) (long (:max-tx (by-id (:start l)))) c/tx0)]
+            (when (or (:legacy? dump)
+                      (not= (long records) (long (get-in lm [:stats :datom-count] -1)))
+                      (not= (long (:max-tx end)) (long (get-in lm [:stats :max-tx] -1))))
+              (throw (graph-damaged (str "line " line "'s dump does not match its entry (records or end).")
+                                    {:line line})))
+            (doseq [r (read-removals ldir removals)]
+              (when-not (and (> (long (nth r 3)) start-max) (<= (long (nth r 3)) (long (:max-tx end)))
+                             (false? (nth r 4)))
+                (throw (graph-damaged (str "a removal of line " line " lies outside its range.") {:line line}))))
+            [line lm]))))
+
+;; --- replaying -----------------------------------------------------------------
+
 (defn- replay-commit!
-  "Apply one source commit's records to `conn` as ONE target commit, keeping
-   the source's entity and transaction ids. Returns the new commit id."
+  "Apply records to `conn` as ONE target commit, keeping the source's entity
+   and transaction ids. Returns the new commit id."
   [conn records commit-opts sids opts]
   (async+sync
    (:sync? opts) *default-sync-translation*
@@ -4830,23 +5108,51 @@
             (vswap! conns assoc w c)
             c))))))
 
+(def ^:private scratch-branch
+  "Where a commit too large for one load is built in batches before it is
+   committed whole on its own branch."
+  :datahike.import/scratch)
+
+(defn- open-scratch!
+  "A scratch branch forked at `from`, and a connection to it."
+  [conn from opts]
+  (async+sync
+   (:sync? opts) *default-sync-translation*
+   (go-try-
+    (<?- (dv/branch! conn from scratch-branch {:sync? (:sync? opts)}))
+    (<?- (api/connect (assoc (dbi/-config @conn) :branch scratch-branch) {:sync? (:sync? opts)})))))
+
+(defn- close-scratch!
+  [conn scratch opts]
+  (async+sync
+   (:sync? opts) *default-sync-translation*
+   (go-try-
+    (api/release scratch)
+    (<?- (dv/delete-branch! conn scratch-branch {:sync? (:sync? opts)})))))
+
+(defn- line-end-digest
+  "The digest of every record of `db`, as the export took it of the line's end."
+  [db history?]
+  (get (history-digests db [all-t] #{} history?) all-t))
+
 (defn- replay-line!
   "Replay one line of a graph dump on `w`. Updates `cmap`, old commit id to
-   new."
-  [conn conns cmap w line by-id init dir opts]
+   new. A commit's records are held in memory up to `batch` at a time: a
+   larger one is built in batches on a scratch branch (cut at transaction
+   boundaries) and then committed whole, with its source parents, as one
+   commit. Checks that every commit lands at its source's counters and that
+   the line's end has the source's content (`:end-digest`)."
+  [conn conns cmap w line lm by-id init dir history? opts]
   (async+sync
    (:sync? opts) *default-sync-translation*
    (go-try-
     (let [ldir (fs/join dir (:dir line))
-          dump (open-dump ldir opts)
-          lm (:manifest dump)
-          _ (when (:legacy? dump)
-              (throw (ex-info (str "Line " (:line line) " of this graph dump is not a dump.")
-                              {:error :import/graph-damaged :line (:line line)})))
+          dump (open-dump ldir {:checksums :skip})
           ids (:commits line)
           entries (mapv by-id ids)
           full? (not= :replay (:kind line))
           start (:start line)
+          batch (long (or (:batch-size opts) 100000))
           root-on-init? (and (= :root (:kind line)) (= :db w)
                              (= (:cid init) (dv/commit-id @conn))
                              (zero? (long (get-in lm [:stats :datom-count] 0)))
@@ -4867,12 +5173,11 @@
               tl (:ident-timeline (manifest->source-meta lm))
               sref-db @wconn
               highs (if full? [(long (:max-tx (first entries)))] (mapv #(long (:max-tx %)) entries))
+              prep (fn [r] (let [r (->> r (resolve-sysrefs sids) (resolve-attr-refs sref-db tl))]
+                             (mman/validate-record! r)
+                             r))
               removals (group-by #(mg/commit-index-for-t highs (nth % 3))
-                                 (mapv (fn [r] (let [r (->> r (resolve-sysrefs sids)
-                                                            (resolve-attr-refs sref-db tl))]
-                                                 (mman/validate-record! r)
-                                                 r))
-                                       (read-removals ldir (:removals line))))
+                                 (mapv prep (read-removals ldir (:removals line))))
               commit-opts (fn [k]
                             (let [e (nth entries k)
                                   mp (mapv #(get @cmap %) (:parents e))]
@@ -4880,54 +5185,97 @@
                                 (throw (ex-info (str "Graph replay: a parent of commit " (:id e)
                                                      " has not been replayed.")
                                                 {:error :import/graph-replay-order :commit (:id e)})))
-                              (cond-> {}
+                              (cond-> {:max-eid (:max-eid e) :max-tx (:max-tx e)}
                                 (or full? (= :merge (:role e))) (assoc :merge-parents (set mp))
                                 full? (assoc :base (:db init))
                                 (seq (get removals k)) (assoc :removals (get removals k)))))
-              apply! (fn [k recs]
-                       ;; returns the channel / value of the commit; awaited by the caller
-                       (replay-commit! wconn recs (commit-opts k) sids opts))
-              ;; each replayed commit lands where its source did
               landed! (fn [k cid]
-                        (let [e (nth entries k)]
-                          (when (not= (long (:max-tx e)) (long (:max-tx @wconn)))
+                        (let [e (nth entries k)
+                              db @wconn]
+                          (when (or (not= (long (:max-tx e)) (long (:max-tx db)))
+                                    (not= (long (:max-eid e)) (long (:max-eid db))))
                             (throw (ex-info (str "Graph replay: commit " (:id e) " landed at max-tx "
-                                                 (:max-tx @wconn) ", its source is at " (:max-tx e) ".")
-                                            {:error :import/graph-diverged :commit (:id e)
-                                             :expected (:max-tx e) :actual (:max-tx @wconn)})))
+                                                 (:max-tx db) " / max-eid " (:max-eid db)
+                                                 ", its source is at " (:max-tx e) " / " (:max-eid e) ".")
+                                            {:error :import/graph-diverged :commit (:id e)})))
                           (vswap! cmap assoc (:id e) cid)))
               n (count entries)]
-          (loop [files (seq (:files dump)) recs nil cur 0 acc []]
+          ;; records, commit by commit; `scratch` is the connection of a
+          ;; commit being built in batches, nil while it fits in one
+          (loop [files (seq (:files dump)) recs nil cur 0 acc [] scratch nil]
             (cond
               (seq recs)
-              (let [r (->> (first recs) (resolve-sysrefs sids) (resolve-attr-refs sref-db tl))
-                    _ (mman/validate-record! r)
+              (let [r (prep (first recs))
                     ci (long (if full? 0 (mg/commit-index-for-t highs (nth r 3))))]
-                (if (== ci (long cur))
-                  (recur files (next recs) cur (conj acc r))
-                  (let [cid (<?- (apply! cur acc))]
+                (cond
+                  (not= ci (long cur))
+                  ;; commit `cur` is complete
+                  (let [cid (if scratch
+                              (do (<?- (replay-commit! scratch acc {} sids opts))
+                                  (let [built (select-keys @scratch base-keys)]
+                                    (<?- (close-scratch! conn scratch opts))
+                                    (<?- (replay-commit! wconn [] (assoc (dissoc (commit-opts cur) :removals)
+                                                                         :base built)
+                                                         sids opts))))
+                              (<?- (replay-commit! wconn acc (commit-opts cur) sids opts)))]
                     (landed! cur cid)
                     (loop [k (inc (long cur))]
                       (when (< k ci)
-                        (landed! k (<?- (apply! k [])))
+                        (landed! k (<?- (replay-commit! wconn [] (commit-opts k) sids opts)))
                         (recur (inc k))))
-                    (recur files (next recs) ci [r]))))
+                    (recur files (next recs) ci [r] nil))
+
+                  ;; a full batch, at a transaction boundary: into the scratch
+                  (and (>= (count acc) batch) (not= (nth r 3) (nth (peek acc) 3)))
+                  (let [sc (or scratch (<?- (open-scratch! conn (if full? (:cid init) (dv/commit-id @wconn)) opts)))
+                        first? (nil? scratch)]
+                    (<?- (replay-commit! sc acc (if first? (select-keys (commit-opts cur) [:removals]) {})
+                                         sids opts))
+                    (recur files (next recs) cur [r] sc))
+
+                  :else
+                  (recur files (next recs) cur (conj acc r) scratch)))
 
               files
-              (recur (next files) (seq (<?- (fs-read-chunk lm (first files) opts))) cur acc)
+              (recur (next files) (seq (<?- (fs-read-chunk lm (first files) opts))) cur acc scratch)
 
               :else
-              (do (landed! cur (<?- (apply! cur acc)))
-                  (loop [k (inc (long cur))]
-                    (when (< k n)
-                      (landed! k (<?- (apply! k [])))
-                      (recur (inc k)))))))))))))
+              (let [cid (if scratch
+                          (do (<?- (replay-commit! scratch acc {} sids opts))
+                              (let [built (select-keys @scratch base-keys)]
+                                (<?- (close-scratch! conn scratch opts))
+                                (<?- (replay-commit! wconn [] (assoc (dissoc (commit-opts cur) :removals)
+                                                                     :base built)
+                                                     sids opts))))
+                          (<?- (replay-commit! wconn acc (commit-opts cur) sids opts)))]
+                (landed! cur cid)
+                (loop [k (inc (long cur))]
+                  (when (< k n)
+                    (landed! k (<?- (replay-commit! wconn [] (commit-opts k) sids opts)))
+                    (recur (inc k)))))))
+          ;; the line's end has the source's content, record for record
+          (when (not= (:end-digest line) (line-end-digest @wconn history?))
+            (throw (ex-info (str "Graph replay: the end of line " (:line line) " does not have its "
+                                 "source's content.")
+                            {:error :import/graph-diverged :line (:line line)})))))))))
+
+(defn- refuse-remote-writer!
+  "The replay sends functions (the id mapping) and live index values (a reset's
+   content) to the writer, which a remote writer cannot be sent."
+  [db]
+  (when-not (= :self (get-in (dbi/-config db) [:writer :backend] :self))
+    (throw (ex-info (str "A commit-graph import needs the connection's local writer; this one's "
+                         "writer is remote (" (get-in (dbi/-config db) [:writer :backend]) "). "
+                         "Import through a connection with the default local writer.")
+                    {:error :import/graph-needs-local-writer
+                     :writer (get-in (dbi/-config db) [:writer :backend])}))))
 
 (defn- import-graph*
   "Replay a commit-graph dump into the empty database behind `conn`. See
    `import-db`."
   [conn source manifest opts]
   (refuse-graph-on-cljs! "import-db")
+  (refuse-remote-writer! @conn)
   (async+sync
    (:sync? opts) *default-sync-translation*
    (go-try-
@@ -4935,12 +5283,12 @@
       (throw (ex-info (str "{:resume? true} is not supported for a commit-graph dump: its replay "
                            "keeps no cursor. Recreate the target and import again.")
                       {:error :import/resume-unsupported-graph-dump})))
-    (when (> (long (get manifest manifest-key)) (long mg/format-version))
-      (throw (ex-info (str "Dump format version " (get manifest manifest-key)
-                           " is newer than this datahike understands (" mg/format-version ").")
+    (when-not (= mg/format-version (get manifest manifest-key))
+      (throw (ex-info (str "This commit-graph dump has format version " (pr-str (get manifest manifest-key))
+                           "; this datahike reads version " mg/format-version " only.")
                       {:error :import/unsupported-format-version
                        :found (get manifest manifest-key) :supported mg/format-version})))
-    (doseq [k (keys (dissoc opts :sync? :checksums :progress-fn :writer-timeout-ms
+    (doseq [k (keys (dissoc opts :sync? :checksums :progress-fn :writer-timeout-ms :batch-size
                             :accept-external-blobs? ::pending-write))]
       (warn! (str "[datahike.migrate] option " k " has no effect on a commit-graph import.")))
     (config-compat! manifest conn)
@@ -4948,15 +5296,32 @@
       (throw (ex-info "Target database is not empty. A commit-graph dump replays into an empty database."
                       {:error :import/non-empty-target})))
     (let [dir (str source)
+          ;; everything checked before the first write
+          by-id (validate-graph-manifest! manifest)
+          lms (validate-graph-lines! dir manifest by-id opts)
+          history? (boolean (:history? manifest))
           init {:cid (dv/commit-id @conn) :db (select-keys @conn base-keys)}
           {:keys [assign temp]} (mg/assign-branches manifest)
-          by-id (into {} (map (fn [e] [(:id e) e])) (:commits manifest))
           cmap (volatile! {})
           conns (volatile! {})
+          ;; the same protection `import-db` gives a dump's blobs: the
+          ;; in-process guard, and a root for every other collector, from
+          ;; before the first blob is written until the last commit names it
+          gc-sid (dh-store/canonical-store-id (:store @conn) (get-in @conn [:config :store]))
+          gc-token (guard/writing! gc-sid)
+          root-db @conn
+          carried (into #{} (mapcat #(get-in % [:store-refs :carried])) (vals lms))
+          [blob-root stop-blob-renewal! blob-lost]
+          (if (seq carried)
+            (quiet-root! root-db :checkpoint
+                         {:meta {:datahike/commit-id (random-uuid)} :datahike.gc/keys carried}
+                         "import-db graph carried blobs")
+            [nil nil nil])
           res (try
                 (loop [ls (seq (:lines manifest))]
                   (when-let [line (first ls)]
-                    (<?- (replay-line! conn conns cmap (get assign (:line line)) line by-id init dir opts))
+                    (<?- (replay-line! conn conns cmap (get assign (:line line)) line
+                                       (get lms (:line line)) by-id init dir history? opts))
                     ((or (:progress-fn opts) (constantly nil)) {:phase :line :line (:line line)})
                     (recur (next ls))))
                 ;; branch heads: a head no chain was replayed on is created
@@ -4974,6 +5339,21 @@
                                             {:error :import/graph-replay-order :branch b}))))
                         (<?- (dv/branch! conn new-cid b {:sync? (:sync? opts)})))
                       (recur (next hs)))))
+                ;; every commit records the mapped parents of its source (a
+                ;; target that keeps no commit records has none to check)
+                (loop [es (when-not (false? (get (dbi/-config @conn) :commit-graph? true))
+                            (seq (:commits manifest)))]
+                  (when-let [{:keys [id parents]} (first es)]
+                    (let [rec (<?- (k/get (:store @conn) (get @cmap id) nil opts))
+                          want (set (map @cmap parents))
+                          got (set (get-in rec [:meta :datahike/parents]))]
+                      (when (or (nil? rec) (not= want got))
+                        (throw (ex-info (str "Graph replay: commit " id " was restored with parents "
+                                             got ", not " want ".")
+                                        {:error :import/graph-diverged :commit id})))
+                      (recur (next es)))))
+                (assert-root-kept! blob-lost "graph import")
+                (when blob-root (roots/assert-live! root-db blob-root nil {:sync? true}))
                 nil
                 (catch #?(:clj Throwable :cljs :default) e e))]
       ;; the working connections, then the temporary branches
@@ -4984,13 +5364,18 @@
             (when (contains? @conns w)
               (<?- (dv/delete-branch! conn w {:sync? (:sync? opts)})))
             (recur (next ts)))))
+      (try (quiet-release-root! root-db blob-root stop-blob-renewal!)
+           (finally (guard/done! gc-sid gc-token)))
       (if (instance? #?(:clj Throwable :cljs js/Error) res)
         (throw res)
         {:graph? (boolean (:graph? manifest))
-         ;; every replayed commit was checked to land at its source's max-tx,
-         ;; and every head and chain at the commit it maps to
+         ;; checked: the dump against its manifest before writing; each
+         ;; replayed commit's max-tx and max-eid; each line end's content; every
+         ;; commit's parents; every head
          :verified? true
-         :verification {:status :ok :checked [:commit-max-tx :heads]}
+         :verification {:status :ok
+                        :checked [:dump-integrity :commit-counters :line-end-content
+                                  :commit-parents :heads]}
          :max-tx (:max-tx @conn)
          :commit-map @cmap
          :heads (into (sorted-map) (map (fn [[b cid]] [b (get @cmap cid)])) (:heads manifest))

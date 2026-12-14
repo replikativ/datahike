@@ -109,10 +109,16 @@
   (reduce (fn [m [c ps]] (reduce #(update %1 %2 (fnil conj []) c) m ps)) {} parents))
 
 (defn- structural-end?
-  "Whether `p` ends its line for a reason the graph alone shows."
+  "Whether `p` ends its line for a reason the graph alone shows: it is a
+   root, the creation commit, a fork point or a merge, or its child is a
+   merge. A merge is thus a line of its own: its first parent is chosen by the
+   check against the merge's own snapshot, never against a later commit's,
+   where a purge could rule the real first parent out and leave an ancestor
+   standing."
   [p parents children roots]
   (or (contains? roots p)
       (empty? (get parents p))
+      (> (count (get parents p)) 1)
       (not= 1 (count (get children p)))
       (not= 1 (count (get parents (first (get children p)))))))
 
