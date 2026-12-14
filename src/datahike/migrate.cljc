@@ -5124,20 +5124,24 @@
   :datahike.import/scratch)
 
 (defn- open-scratch!
-  "A scratch branch forked at `from`, and a connection to it."
-  [conn from opts]
+  "A scratch branch forked at `from`, and a connection to it, registered in
+   `conns` so that a failing import releases it with the others."
+  [conn conns from opts]
   (async+sync
    (:sync? opts) *default-sync-translation*
    (go-try-
     (<?- (dv/branch! conn from scratch-branch {:sync? (:sync? opts)}))
-    (<?- (api/connect (assoc (dbi/-config @conn) :branch scratch-branch) {:sync? (:sync? opts)})))))
+    (let [c (<?- (api/connect (assoc (dbi/-config @conn) :branch scratch-branch) {:sync? (:sync? opts)}))]
+      (vswap! conns assoc scratch-branch c)
+      c))))
 
 (defn- close-scratch!
-  [conn scratch opts]
+  [conn conns scratch opts]
   (async+sync
    (:sync? opts) *default-sync-translation*
    (go-try-
     (api/release scratch)
+    (vswap! conns dissoc scratch-branch)
     (<?- (dv/delete-branch! conn scratch-branch {:sync? (:sync? opts)})))))
 
 (defn- line-end-digest
@@ -5223,7 +5227,7 @@
                   (let [cid (if scratch
                               (do (<?- (replay-commit! scratch acc {} sids opts))
                                   (let [built (select-keys @scratch base-keys)]
-                                    (<?- (close-scratch! conn scratch opts))
+                                    (<?- (close-scratch! conn conns scratch opts))
                                     (<?- (replay-commit! wconn [] (assoc (dissoc (commit-opts cur) :removals)
                                                                          :base built)
                                                          sids opts))))
@@ -5237,7 +5241,7 @@
 
                   ;; a full batch, at a transaction boundary: into the scratch
                   (and (>= (count acc) batch) (not= (nth r 3) (nth (peek acc) 3)))
-                  (let [sc (or scratch (<?- (open-scratch! conn (if full? (:cid init) (dv/commit-id @wconn)) opts)))
+                  (let [sc (or scratch (<?- (open-scratch! conn conns (if full? (:cid init) (dv/commit-id @wconn)) opts)))
                         first? (nil? scratch)]
                     (<?- (replay-commit! sc acc (if first? (select-keys (commit-opts cur) [:removals]) {})
                                          sids opts))
@@ -5253,7 +5257,7 @@
               (let [cid (if scratch
                           (do (<?- (replay-commit! scratch acc {} sids opts))
                               (let [built (select-keys @scratch base-keys)]
-                                (<?- (close-scratch! conn scratch opts))
+                                (<?- (close-scratch! conn conns scratch opts))
                                 (<?- (replay-commit! wconn [] (assoc (dissoc (commit-opts cur) :removals)
                                                                      :base built)
                                                      sids opts))))
