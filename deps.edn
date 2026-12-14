@@ -43,7 +43,9 @@
         ;; its pom. msgpack is excluded here: transit-java brings it for
         ;; transit's msgpack format, which nothing here reads or writes.
         ;; 0.9.417 (konserve#216) provides credential wrappers and data codec safeguards.
-        org.replikativ/konserve                     {:mvn/version "0.9.417"
+        ;; 0.9.418 (konserve#217): `async+sync` no longer adds `:tag nil` to
+        ;; forms, which made fn literals under it compile to invalid JavaScript.
+        org.replikativ/konserve                     {:mvn/version "0.9.418"
                                                      :exclusions [org.msgpack/msgpack-core]}
 
         ;; 0.3.57 no longer declares the ClojureScript compiler (superv.async#34).
