@@ -564,17 +564,13 @@
    result — the store may already be closed, in which case the lease expires on
    its own and the next collector reaps it. Synchronous by design: it runs in
    positions (a go block's finally) where parking is not allowed."
-  ([db root-id stop-renewal!] (quiet-release-root! db root-id stop-renewal! nil))
-  ([db root-id stop-renewal! holder]
-   (when stop-renewal! (stop-renewal!))
-   (when root-id
-     (try (if holder
-            ;; a resumable build's root: not if another process took it over
-            (roots/release-held! db root-id holder {:sync? true})
-            (roots/release! db root-id {:sync? true}))
-          (catch #?(:clj Throwable :cljs :default) e
-            (log/warn :datahike/gc-root-release-failed
-                      {:id root-id :error #?(:clj (.getMessage ^Throwable e) :cljs (str e))}))))))
+  [db root-id stop-renewal!]
+  (when stop-renewal! (stop-renewal!))
+  (when root-id
+    (try (roots/release! db root-id {:sync? true})
+         (catch #?(:clj Throwable :cljs :default) e
+           (log/warn :datahike/gc-root-release-failed
+                     {:id root-id :error #?(:clj (.getMessage ^Throwable e) :cljs (str e))})))))
 
 (defn- quiet-root!
   "Best-effort durable root for a long operation, with background renewal and
@@ -3238,13 +3234,44 @@
    over. `abandon-import!` releases it at once."
   (* 7 24 60 60 1000))
 
-(def ^:private build-hold-ms
-  "How long a resumable build's hold on its checkpoint root lasts without being
-   refreshed (`roots/hold!`). The build refreshes it every third of this; a
-   process that stops refreshing — crashed, or stalled past it — loses the
-   root to the next resumer, and its own next checkpoint write or publish
-   fails."
-  60000)
+(defn- root-gone! [id why]
+  (throw (ex-info (str "The checkpoint root " id " of this index build " why
+                       "; what it protected may have been swept.")
+                  {:type :gc/root-lost :id id})))
+
+(defn- renew-unexpired!
+  "Renew this run's root `id` — unless it has EXPIRED (`roots/expired?`), or
+   expired while the renewal ran: a collector that reads roots without reaping
+   (`roots/live-roots`) already treats an expired root as gone, so renewing it
+   would revive protection that lapsed. Raises `:gc/root-lost` then, as
+   `roots/renew!` does for a root that is gone. The entry is read before the
+   renewal, and its deadline compared with the clock after it."
+  [db id]
+  (let [e (get (roots/roots (:store db) {:sync? true}) id)]
+    (cond
+      (nil? e) (root-gone! id "is gone")
+      (roots/expired? e) (root-gone! id "expired")
+      :else (let [r (roots/renew! db id {:sync? true})]
+              (when (roots/expired? e) (root-gone! id "expired while it was renewed"))
+              r))))
+
+(defn- start-checked-renewal!
+  "Renew this run's root every `interval-ms` with `renew-unexpired!` until the
+   returned stop function is called; `on-lost` hears a failure, and the loop
+   ends. The stop function waits for a renewal in flight to finish, so a
+   cleanup that runs after it is not overtaken by it. JVM only (as is every
+   resumable build)."
+  [db id interval-ms on-lost]
+  #?(:clj (let [stop (async/chan)
+                done (async/thread
+                       (loop []
+                         (let [[_ port] (async/alts!! [stop (async/timeout interval-ms)])]
+                           (when-not (= port stop)
+                             (when (try (renew-unexpired! db id) true
+                                        (catch Throwable e (on-lost e) false))
+                               (recur))))))]
+            (fn [] (async/close! stop) (async/alts!! [done (async/timeout 30000)]) nil))
+     :cljs (fn [] nil)))
 
 (defn- build-resume-preflight!
   "What a resumable `:build-indexes?` import refuses before reading anything."
@@ -3308,12 +3335,14 @@
 (defn- file-sha [path] (dig/sha256-hex (fs/read-bytes path)))
 
 (defn- spool-digest
-  "Over the spool files' own SHA-256s, in order. The spool is deterministic for
-   a deterministic source and mapping (gzip carries no timestamp here), so two
-   runs that spooled the same records agree — which is what lets a re-spooled
-   build keep the trees a crashed run checkpointed."
-  [shas]
-  (dig/sha256-hex (apply str shas)))
+  "Over the spool files' own SHA-256s, in order — the data files' and the
+   schema files' as two separate lists, so a file moved from one list to the
+   other changes it (the two are read differently). The spool is deterministic
+   for a deterministic source and mapping (gzip carries no timestamp here), so
+   two runs that spooled the same records agree — which is what lets a
+   re-spooled build keep the trees a crashed run checkpointed."
+  [shas schema-shas]
+  (dig/sha256-hex (pr-str {:data (vec shas) :schema (vec schema-shas)})))
 
 (defn- write-spool-manifest!
   "Written once, when the spool is complete; temp-then-rename, so a crash
@@ -3347,7 +3376,7 @@
                            (map vector
                                 (concat (:files m) (:schema-files m))
                                 (concat (:shas m) (:schema-shas m))))
-                   (= (:digest m) (spool-digest (concat (:shas m) (:schema-shas m))))
+                   (= (:digest m) (spool-digest (:shas m) (:schema-shas m)))
                    (= (:digest m) (:digest prior))
                    (= (:stats m) (:stats prior)))
           m)))))
@@ -3358,30 +3387,46 @@
   (doseq [n (or (fs/list-names dir) [])]
     (when-not (contains? keep n) (fs/delete! (fs/join dir n)))))
 
+(defn- delete-scratch!
+  "Delete a build's scratch directory, its lock file last. Run while the lock
+   is HELD: it is released after, never before, so no other build can take the
+   directory and lose its files to this deletion."
+  [dir]
+  (when (fs/exists? dir)
+    (clear-scratch! dir #{".lock"})
+    (try (fs/delete! (fs/join dir ".lock")) (catch #?(:clj Exception :cljs :default) _ nil))
+    (try (fs/delete! dir) (catch #?(:clj Exception :cljs :default) _ nil))))
+
+(defn- build-roots
+  "This store's checkpoint roots of resumable build `bid`, `{root-id entry}`.
+   Each RUN of a build has its own root (`<bid>.<run>`), owned
+   `{:datahike/import bid :run root-id}`."
+  [reg bid]
+  (into {} (filter (fn [[_ e]] (= (str bid) (str (get-in e [:owner :datahike/import]))))) reg))
+
 (defn- tree-field
   "The DB-record field naming one tree: `:eavt-key`, `:temporal-avet-key` …"
   [family kind]
   (keyword (str (when (= kind :temporal) "temporal-") (name family) "-key")))
 
-(defn- resumable-root
-  "The checkpoint record of the resumable build `id`, with its lease renewed, or
-   nil when no live root of that id exists.
-
-   An EXPIRED root is not renewed, reaped or not: a collector that reads the
-   registry without reaping (`roots/live-roots`) already treats it as gone and
-   may have swept its trees. It is released (unless another process holds it)
-   and the build starts over."
-  [db id]
-  (when-let [entry (get (roots/roots (:store db) {:sync? true}) id)]
-    (when (roots/expired? entry)
-      (roots/release-held! db id nil {:sync? true}))
-    ;; Only a root reaped between the two reads means "none"; any other failure
-    ;; (the store) is the caller's to see.
-    (when (and (not (roots/expired? entry))
-               (try (roots/renew! db id {:sync? true})
-                    (catch #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo) e
-                      (if (= :gc/root-lost (:type (ex-data e))) nil (throw e)))))
-      (k/get (:store db) (roots/record-key id) nil {:sync? true}))))
+(defn- adopt-checkpoint
+  "Copy-on-adopt, step one: the checkpoint record of the newest UNEXPIRED run
+   of build `bid`, and that run's root id — `[record root-id]`, or nil. Expired
+   runs' roots are released on the way (a collector that reads roots without
+   reaping already treats them as gone); live ones are left alone, a run never
+   writes, renews or releases another's. The caller roots the record ITSELF
+   before trusting the trees it names (see `run-index-build`)."
+  [db bid]
+  (let [store (:store db)
+        mine (build-roots (roots/roots store {:sync? true}) bid)
+        {expired true live false} (group-by #(roots/expired? (val %)) mine)]
+    (doseq [[id _] expired]
+      (try (roots/release! db id {:sync? true})
+           (catch #?(:clj Throwable :cljs :default) _ nil)))
+    (some (fn [[id _]]
+            (when-let [r (k/get store (roots/record-key id) nil {:sync? true})]
+              [r id]))
+          (sort-by (fn [[_ e]] (- (inst-ms (:created-at e)))) live))))
 
 (defn- completed-build-report
   "The report for a resumable build whose publishing commit already landed."
@@ -3399,44 +3444,43 @@
      :errors []}))
 
 (defn abandon-import!
-  "Give up on a resumable `:build-indexes?` import: release the durable GC root
-   that keeps its checkpointed trees and delete its scratch directory. Without
-   this the root expires on its own (`:checkpoint-ttl-ms`, a week by default;
-   a collector reaps it one more lease-length after that, so about two weeks)
-   and the next `gc-storage` sweeps the trees.
+  "Give up on a resumable `:build-indexes?` import: release every durable GC
+   root of the build — one per run that checkpointed it — and delete its
+   scratch directory. Without this each root expires on its own
+   (`:checkpoint-ttl-ms`, a week by default; a collector reaps it one more
+   lease-length after that, so about two weeks) and the next `gc-storage`
+   sweeps the trees.
 
    `:import-id` names one build (it is in the report and in the
    `:import/build-interrupted` error); without it, every resumable build rooted
-   in this store is abandoned. A build another process is still running (it
-   holds its root, `roots/hold!`) is not: `:import/build-in-progress`. `:scratch-dir` is where they kept their scratch.
-   Returns `{:released [ids] :deleted [dirs]}`."
+   in this store is abandoned. `:scratch-dir` is where they kept their scratch.
+   The scratch directory's lock is taken before anything is deleted, so a build
+   still running in it refuses the abandon (`:import/scratch-in-use`). A run
+   elsewhere loses its root and cannot publish.
+   Returns `{:released [build-ids] :roots [root-ids] :deleted [dirs]}`."
   [conn {:keys [import-id scratch-dir]}]
   (let [db @conn
         store-id (dh-store/canonical-store-id (:store db) (get-in db [:config :store]))
         reg (roots/roots (:store db) {:sync? true})
-        ids (into [] (comp (filter (fn [[_ e]] (get-in e [:owner :datahike/import])))
-                           (map first)
-                           (filter #(or (nil? import-id) (= (str %) (str import-id)))))
-                  reg)]
-    (doseq [id ids]
-      (try (roots/release-held! db id nil {:sync? true})
-           (catch #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo) e
-             (if (= :gc/root-held (:type (ex-data e)))
-               (throw (ex-info (str "Cannot abandon index build " id ": another process is running it.")
-                               {:error :import/build-in-progress :import-id id
-                                :holder (:holder (ex-data e))}
-                               e))
-               (throw e)))))
-    {:released ids
-     :deleted (into []
-                    (keep (fn [id]
-                            (when scratch-dir
-                              (let [d (build-scratch scratch-dir id store-id)]
-                                (when (fs/exists? d)
-                                  (clear-scratch! d #{})
-                                  (fs/delete! d)
-                                  d)))))
-                    ids)}))
+        bids (into (if import-id #{(str import-id)} #{})
+                   (comp (keep (fn [[_ e]] (get-in e [:owner :datahike/import])))
+                         (map str)
+                         (filter #(or (nil? import-id) (= % (str import-id)))))
+                   reg)]
+    (reduce (fn [acc bid]
+              (let [d (when scratch-dir (build-scratch scratch-dir bid store-id))
+                    unlock! (when (and d (fs/exists? d)) (lock-scratch! d))]
+                (try
+                  (let [ids (vec (keys (build-roots reg bid)))]
+                    (doseq [id ids] (roots/release! db id {:sync? true}))
+                    (when unlock! (delete-scratch! d))
+                    (cond-> (-> acc
+                                (update :released conj bid)
+                                (update :roots into ids))
+                      unlock! (update :deleted conj d)))
+                  (finally (when unlock! (unlock!))))))
+            {:released [] :roots [] :deleted []}
+            (sort bids))))
 
 (defn- run-index-build
   "Build all six index trees from the dump directly and publish them in ONE
@@ -3519,8 +3563,9 @@
 
    One commit at the end means no committed batches to resume from, so the
    checkpoint is the durable `:checkpoint` GC root this build keeps anyway —
-   with an id DERIVED from the source and the options (`build-id`), a lease of
-   `:checkpoint-ttl-ms`, and a record that also carries
+   one per RUN, `<build-id>.<run>`, where the build id is DERIVED from the
+   source and the options (`build-id`), with a lease of `:checkpoint-ttl-ms`
+   and a record that also carries
    `:datahike.import/build {:trees-done #{[family kind] …} :spool {:digest …}}`.
 
      trees   each finished tree is flushed and its pending nodes drained to the
@@ -3536,11 +3581,19 @@
    `:resume-key`), the schema, the spool codec and the record checks
    (`:checksums`, `:validate-records?`); a build under OTHER options is refused
    while this one's root lives. The scratch directory is named by the id AND
-   the target store, and locked while a build runs; the root itself is HELD
-   (`roots/hold!`, refreshed every third of `build-hold-ms`), which excludes a
-   second run on any host. A run that loses the hold writes no more
-   checkpoint and does not publish; the lock and the hold are released last.
-   A resumable build requires its root, and does not renew an expired one.
+   the target store, and locked while a build runs; the lock is released last,
+   after the scratch is deleted.
+
+   Runs never touch each other's roots. A resume ADOPTS the newest unexpired
+   run's checkpoint by copying its record into a root of its own, and trusts
+   the trees only once that root exists and the old one still stands (so they
+   were protected throughout); the old root is left to expire. Two runs of one
+   build may both work — on two hosts, or two scratch directories — and only
+   the first to publish succeeds: the writer refuses to publish over a
+   non-empty target, and the loser releases its root and scratch
+   (`:import/target-taken`). Concurrent builds waste work but cannot corrupt
+   each other. A resumable build requires its root, renews it only while it
+   has not expired (`renew-unexpired!`), and checks that again at publish.
 
    On failure BEFORE the publishing commit, the root and the scratch are KEPT
    and `:import/build-interrupted` names the `:import-id`; `abandon-import!`
@@ -3633,11 +3686,11 @@
         ;; A build of the same target under OTHER options derives another id;
         ;; it must not quietly start over beside the old one's root and scratch.
         _ (when resumable?
-            (when-let [other (first (keep (fn [[id e]]
-                                            (when (and (get-in e [:owner :datahike/import])
-                                                       (not= (str id) (str bid))
-                                                       (not (roots/expired? e)))
-                                              id))
+            (when-let [other (first (keep (fn [[_ e]]
+                                            (let [o (get-in e [:owner :datahike/import])]
+                                              (when (and o (not= (str o) (str bid))
+                                                         (not (roots/expired? e)))
+                                                o)))
                                           (roots/roots store {:sync? true})))]
               (throw (ex-info (str "Cannot start this index build: another resumable build of this target "
                                    "(" other ") is checkpointed under different source or options. "
@@ -3659,11 +3712,19 @@
       ;; cleanup, or a second call. Nothing to build; verify and report.
       (async+sync (:sync? opts) *default-sync-translation*
                   (go-try-
-                   ;; and clean up what the interrupted cleanup left behind
-                   (when (get (roots/roots store {:sync? true}) bid)
-                     (roots/release! @conn bid {:sync? true}))
+                   ;; and clean up what an interrupted cleanup left behind. Every
+                   ;; root of this build goes: the build is published, so what
+                   ;; they protect is either in the published database or work
+                   ;; that can never be published (the target is not empty).
+                   (doseq [[id _] (build-roots (roots/roots store {:sync? true}) bid)]
+                     (try (roots/release! @conn id {:sync? true})
+                          (catch #?(:clj Throwable :cljs :default) _ nil)))
+                   ;; the scratch under its lock; one in use is left to its user
                    (let [d (build-scratch (:scratch-dir opts) bid store-id)]
-                     (when (fs/exists? d) (clear-scratch! d #{}) (fs/delete! d)))
+                     (when (fs/exists? d)
+                       (when-let [unlock! (try (lock-scratch! d)
+                                               (catch #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo) _ nil))]
+                         (try (delete-scratch! d) (finally (unlock!))))))
                    (completed-build-report conn source-meta opts done)))
       (async+sync
        (:sync? opts) *default-sync-translation*
@@ -3677,11 +3738,6 @@
             ;; returned, or verification failed (it would fail again). A
             ;; failure from then on is not an interrupted build.
               settled (volatile! false)
-            ;; This run's claim on a resumable build's root (`roots/hold!`).
-            ;; The scratch lock excludes a second build on this host and this
-            ;; scratch only; the hold, in the store's registry, excludes one on
-            ;; any host.
-              holder (when resumable? (random-uuid))
               token (try (guard/writing! store-id)
                          (catch #?(:clj Throwable :cljs :default) e
                            (when unlock-scratch! (unlock-scratch!))
@@ -3697,68 +3753,71 @@
             ;; the connection may reload the head from the storage that is
             ;; failing, or after the connection was released, when it throws.
               root-db @conn
-            ;; A RESUMED build finds its root by the derived id and continues
-            ;; from the record it holds: the trees it names are durable and
-            ;; spared by every collector while the lease lives.
-            ;;
-            ;; Everything from the lookup to the renewal is initialisation: a
-            ;; failure in it releases the lock and the guard taken above (and
-            ;; a root it created) before it propagates.
+            ;; Everything initialisation acquires after the lock and the guard
+            ;; is recorded here, so a failure anywhere in it — the root lookup,
+            ;; the root, its renewal, the write hook, the capture loop —
+            ;; releases all of it before it propagates.
+              acquired (atom {})
+              init! (fn [f]
+                      (try (f)
+                           (catch #?(:clj Throwable :cljs :default) e
+                             (let [{:keys [root stop-renewal hook stop-loop]} @acquired]
+                               (try (when stop-loop (stop-loop))
+                                    (when hook (k/remove-write-hook! (:store root-db) hook))
+                                    (when stop-renewal (stop-renewal))
+                                    (when root (roots/release! root-db root {:sync? true}))
+                                    (catch #?(:clj Throwable :cljs :default) _ nil))
+                               (guard/done! store-id token)
+                               (when unlock-scratch! (unlock-scratch!))
+                               (throw e)))))
+            ;; ---- this RUN's checkpoint root ----
+            ;; A resumable build's runs each own a root, `<bid>.<run>`: a run
+            ;; writes, renews and releases only its own. A RESUME adopts the
+            ;; newest unexpired run's checkpoint by COPYING it into its own new
+            ;; root, then checks the old root still stands — so the trees were
+            ;; protected throughout — before it trusts them. The old root is
+            ;; left to expire. Two runs of one build can therefore both work;
+            ;; the writer lets only the first publish (the target must be
+            ;; empty), and neither can take the other's protection away.
               [existing checkpoint-record build-root stop-build-renewal! build-lost]
-              (let [created (volatile! nil)]
-                (try
-                  (let [existing (when resumable? (resumable-root root-db bid))
-                        checkpoint-record (atom (or existing
-                                                    (cond-> {:meta {:datahike/commit-id (random-uuid)}
-                                                             :config (:config @conn)}
-                                                      resumable? (assoc :datahike.import/build
-                                                                        {:import-id bid
-                                                                         :source-id (:source-id ident)
-                                                                         :opts-digest (:opts-digest ident)
-                                                                         :trees-done #{}}))))
-                        spec {:kind :checkpoint :id bid :owner {:datahike/import bid} :note "index build"}]
-                    (cond
-                      existing
-                      (let [lost (atom nil)]
-                        ;; a :checkpoint-ttl-ms given on resume applies from now on
-                        (when-let [ttl (:checkpoint-ttl-ms opts)]
-                          (roots/root! root-db (assoc spec :record existing :ttl-ms ttl) {:sync? true}))
-                        (roots/hold! root-db bid holder build-hold-ms {:sync? true})
-                        [existing checkpoint-record bid
-                         (roots/start-renewal! root-db bid {:on-lost #(reset! lost %)}) lost])
-
-                      ;; A resumable build REQUIRES its durable root: without
-                      ;; it the checkpoint protects nothing, and a collector in
-                      ;; another process sweeps the trees a resume would load.
-                      resumable?
-                      (let [lost (atom nil)
-                            id (roots/root! root-db
-                                            (assoc spec
-                                                   :record @checkpoint-record
-                                                   :ttl-ms (get opts :checkpoint-ttl-ms
-                                                                default-checkpoint-ttl-ms))
-                                            {:sync? true})]
-                        (vreset! created id)
-                        (roots/hold! root-db id holder build-hold-ms {:sync? true})
-                        [nil checkpoint-record id
-                         (roots/start-renewal! root-db id {:on-lost #(reset! lost %)}) lost])
-
-                      :else
-                      (into [nil checkpoint-record]
-                            (quiet-root! root-db :checkpoint @checkpoint-record "index build"))))
-                  (catch #?(:clj Throwable :cljs :default) e
-                    (when-let [id @created]
-                      (try (roots/release-held! root-db id holder {:sync? true})
-                           (catch #?(:clj Throwable :cljs :default) _ nil)))
-                    (when unlock-scratch! (unlock-scratch!))
-                    (guard/done! store-id token)
-                    (throw (if (= :gc/root-held (:type (ex-data e)))
-                             (ex-info (str "Cannot run index build " bid ": another process is running it. "
-                                           "Wait for it, or for its hold to run out.")
-                                      {:error :import/build-in-progress :import-id bid
-                                       :holder (:holder (ex-data e))}
-                                      e)
-                             e)))))
+              (init!
+               (fn []
+                 (let [fresh (cond-> {:meta {:datahike/commit-id (random-uuid)}
+                                      :config (:config @conn)}
+                               resumable? (assoc :datahike.import/build
+                                                 {:import-id bid
+                                                  :source-id (:source-id ident)
+                                                  :opts-digest (:opts-digest ident)
+                                                  :trees-done #{}}))]
+                   (if resumable?
+                     ;; A resumable build REQUIRES its durable root: without it
+                     ;; the checkpoint protects nothing, and a collector in
+                     ;; another process sweeps the trees a resume would load.
+                     (let [[adopted old-id] (adopt-checkpoint root-db bid)
+                           id (str bid "." (random-uuid))
+                           ttl (get opts :checkpoint-ttl-ms default-checkpoint-ttl-ms)
+                           _ (roots/root! root-db {:kind :checkpoint :id id :record (or adopted fresh)
+                                                   :ttl-ms ttl :owner {:datahike/import bid :run id}
+                                                   :note "index build"}
+                                          {:sync? true})
+                           _ (swap! acquired assoc :root id)
+                           ;; ours names the adopted trees now; they were
+                           ;; protected throughout only if the old root still
+                           ;; stands, unexpired
+                           kept? (when adopted
+                                   (let [e (get (roots/roots store {:sync? true}) old-id)]
+                                     (and e (not (roots/expired? e)))))
+                           _ (when (and adopted (not kept?))
+                               (roots/set-record! root-db id fresh {:sync? true}))
+                           existing (when kept? adopted)
+                           lost (atom nil)
+                           stop (start-checked-renewal! root-db id (max 1 (quot (long ttl) 3))
+                                                        #(reset! lost %))]
+                       (swap! acquired assoc :stop-renewal stop)
+                       [existing (atom (or existing fresh)) id stop lost])
+                     (let [[id stop lost] (quiet-root! root-db :checkpoint fresh "index build")]
+                       (swap! acquired assoc :root id :stop-renewal stop)
+                       [nil (atom fresh) id stop lost])))))
             ;; The family IN FLIGHT flushes nodes for possibly longer than any
             ;; sweep floor. Capture every key the build writes (a konserve
             ;; write hook) and fold them into the checkpoint's
@@ -3770,69 +3829,58 @@
             ;; last high-water mark) would not be folded until it passed it
               folded (atom 0)
               checkpoint-degraded (atom nil)
-              held-at (atom #?(:clj (System/currentTimeMillis) :cljs 0))
             ;; ONE writer path for the checkpoint record, serialized by a lock:
             ;; the 2-second folder and the family-completion callback otherwise
             ;; interleave — a fold prepared before a completion could land after
             ;; it and resurrect a stale record, and their separate resets could
             ;; drop the next family's first keys. A failed write is remembered
-            ;; (:degraded) and surfaced at publish.
+            ;; (:degraded) and surfaced at publish. Only this run writes its
+            ;; root's record.
               checkpoint-lock #?(:clj (Object.) :cljs nil)
               write-checkpoint! #?(:clj (fn []
                                           (locking checkpoint-lock
                                             (let [rec (assoc @checkpoint-record
-                                                             :datahike.gc/keys @captured-keys)
-                                                  ;; A record update only while this run
-                                                  ;; holds the root; one that lost it
-                                                  ;; stops writing and fails at publish.
-                                                  held? (or (nil? holder)
-                                                            (try (roots/assert-held! @conn build-root holder
-                                                                                     {:sync? true})
-                                                                 true
-                                                                 (catch Throwable e
-                                                                   (reset! build-lost e)
-                                                                   false)))]
-                                              (when held?
-                                                (try (roots/set-record! @conn build-root rec {:sync? true})
-                                                     (catch Throwable e
-                                                       (reset! checkpoint-degraded (.getMessage ^Throwable e))
-                                                       (log/warn :datahike/gc-root-checkpoint-failed
-                                                                 {:error (.getMessage ^Throwable e)})))))))
+                                                             :datahike.gc/keys @captured-keys)]
+                                              (try (roots/set-record! @conn build-root rec {:sync? true})
+                                                   (catch Throwable e
+                                                     (reset! checkpoint-degraded (.getMessage ^Throwable e))
+                                                     (log/warn :datahike/gc-root-checkpoint-failed
+                                                               {:error (.getMessage ^Throwable e)}))))))
                                    :cljs (fn [] nil))
             ;; held here: the hook is removed by a cleanup that can run after
             ;; the connection is released
               build-store (:store @conn)
               hook-id #?(:clj (when build-root
-                                (let [store (:store @conn)
-                                      id (keyword "datahike.migrate" (str "build-capture-" (random-uuid)))]
-                                  (k/add-write-hook! store id
-                                                     (fn [{:keys [key]}]
-                                                       (when (uuid? key)
-                                                         (swap! captured-keys conj key))))
-                                  id))
+                                (init!
+                                 (fn []
+                                   (let [id (keyword "datahike.migrate" (str "build-capture-" (random-uuid)))]
+                                     (k/add-write-hook! build-store id
+                                                        (fn [{:keys [key]}]
+                                                          (when (uuid? key)
+                                                            (swap! captured-keys conj key))))
+                                     (swap! acquired assoc :hook id)
+                                     id))))
                          :cljs nil)
+            ;; Stopping waits for a checkpoint write in flight to finish, so
+            ;; nothing the cleanup does is overtaken by it.
               stop-capture! #?(:clj (when build-root
-                                      (let [stop (async/chan)]
-                                        (async/go-loop []
-                                          (let [[_ port] (async/alts! [stop (async/timeout 2000)])]
-                                            (when-not (= port stop)
-                                              (let [n (count @captured-keys)]
-                                                (when (> n @folded)
-                                                  (reset! folded n)
-                                                  (write-checkpoint!)))
-                                              ;; keep the hold fresh; losing it
-                                              ;; fails the publish
-                                              (when (and holder
-                                                         (> (- (System/currentTimeMillis) (long @held-at))
-                                                            (quot (long build-hold-ms) 3)))
-                                                (try (roots/hold! @conn build-root holder build-hold-ms
-                                                                  {:sync? true})
-                                                     (reset! held-at (System/currentTimeMillis))
-                                                     (catch Throwable e (reset! build-lost e))))
-                                              (recur))))
-                                        (fn []
-                                          (async/close! stop)
-                                          (when hook-id (k/remove-write-hook! build-store hook-id)))))
+                                      (init!
+                                       (fn []
+                                         (let [stop (async/chan)
+                                               loop-done (async/go-loop []
+                                                           (let [[_ port] (async/alts! [stop (async/timeout 2000)])]
+                                                             (when-not (= port stop)
+                                                               (let [n (count @captured-keys)]
+                                                                 (when (> n @folded)
+                                                                   (reset! folded n)
+                                                                   (write-checkpoint!)))
+                                                               (recur))))
+                                               f (fn []
+                                                   (async/close! stop)
+                                                   (async/alts!! [loop-done (async/timeout 30000)])
+                                                   (when hook-id (k/remove-write-hook! build-store hook-id)))]
+                                           (swap! acquired assoc :stop-loop f :hook nil)
+                                           f))))
                                :cljs nil)
               res
               (try
@@ -4042,7 +4090,7 @@
                                        sshas (mapv file-sha sfiles)
                                        m {:files (mapv fs/file-name spool-files) :shas shas
                                           :schema-files (mapv fs/file-name sfiles) :schema-shas sshas
-                                          :digest (spool-digest (concat shas sshas))
+                                          :digest (spool-digest shas sshas)
                                           :spool-codec spool-codec
                                           :stats (assoc (select-keys state [:n :hash :max-eid :max-tx])
                                                         :raw-n @raw-n :tx-count tx-count
@@ -4205,10 +4253,12 @@
                                           ;; The atom only hears renewals; read the
                                           ;; registry itself at the gate.
                                            (when build-root
-                                             (roots/assert-live! @conn build-root nil {:sync? true}))
-                                          ;; and, resumable, that no other process took it over
-                                           (when holder
-                                             (roots/assert-held! @conn build-root holder {:sync? true}))
+                                             (if resumable?
+                                               ;; this run's own root, renewed
+                                               ;; once more — refused if it has
+                                               ;; expired
+                                               (renew-unexpired! @conn build-root)
+                                               (roots/assert-live! @conn build-root nil {:sync? true})))
                                            (when-let [why @checkpoint-degraded]
                                              (warn! (str "[datahike.migrate] a checkpoint update failed during this "
                                                          "build (" why "); a collector in another process may have "
@@ -4239,6 +4289,18 @@
                                            {:op :publish-built-db}
                                            "the writer answered the publish without a report")}
                                     (catch #?(:clj Exception :cljs :default) e {:ex e}))
+                    ;; The writer refuses to publish over a non-empty target.
+                    ;; Of two runs of one build, the second to publish lands
+                    ;; here: final, not interrupted, so its root and scratch
+                    ;; are released.
+                      _        (when-let [e (:ex pub)]
+                                 (when (= :index-build/target-not-empty (dt/ex-error e))
+                                   (vreset! settled true)
+                                   (throw (ex-info (str "Import aborted: the target is no longer empty — another run "
+                                                        "of this build (or another write) published to it first. "
+                                                        "This run's checkpoint root and scratch are released.")
+                                                   {:error :import/target-taken :import-id bid}
+                                                   e))))
                       _        (when-let [e (:ex pub)]
                                  (throw (ex-info (str "Import aborted: publishing the built indexes failed — "
                                                       (ex-message e)
@@ -4325,8 +4387,8 @@
                 failed? (instance? #?(:clj Throwable :cljs js/Error) res)
                 interrupted? (and resumable? failed? (not @settled))]
             ;; The spool goes now (the publish never reads it), but the lock
-            ;; file stays: the scratch lock and the root's hold are held
-            ;; THROUGH the cleanup, released last.
+            ;; file stays: the scratch lock is held THROUGH the cleanup, and
+            ;; released last.
             (when-not interrupted?
               (clear-scratch! tmp #{".lock"}))
             (release-when-landed!
@@ -4335,18 +4397,18 @@
                (try
                  #?(:clj (when stop-capture! (stop-capture!)) :cljs nil)
                  (if interrupted?
-                   (do (when stop-build-renewal! (stop-build-renewal!))
-                       ;; the root stays for the next run, which may take it now
-                       (when holder
-                         (try (roots/unhold! db build-root holder {:sync? true})
-                              (catch #?(:clj Throwable :cljs :default) _ nil))))
-                   (quiet-release-root! db build-root stop-build-renewal! holder))
+                   ;; the root stays: the next run adopts it
+                   (when stop-build-renewal! (stop-build-renewal!))
+                   (quiet-release-root! db build-root stop-build-renewal!))
                  (finally
                    (guard/done! store-id token)
-                   (when unlock-scratch! (unlock-scratch!))
+                   ;; the scratch goes while the lock is still held; the lock
+                   ;; is released last
                    (when-not interrupted?
-                     (clear-scratch! tmp #{})
-                     (fs/delete! tmp))))))
+                     (if unlock-scratch!
+                       (delete-scratch! tmp)
+                       (do (clear-scratch! tmp #{}) (fs/delete! tmp))))
+                   (when unlock-scratch! (unlock-scratch!))))))
             (cond
               interrupted?
               (throw (ex-info (str "The index build stopped: " (ex-message res)

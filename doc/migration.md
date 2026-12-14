@@ -604,8 +604,9 @@ being told:
   directory, listing every spool file with its SHA-256, and records the
   spool's digest and counts in the checkpoint. A resume reuses the spool only
   if every file still checks out, the digest recomputed from those hashes is
-  the manifest's, and the manifest's digest and counts are the ones the
-  checkpoint recorded. Otherwise it spools again.
+  the manifest's (the data and schema files' hashes are digested as two separate
+  lists), and the manifest's digest and counts are the ones the checkpoint
+  recorded. Otherwise it spools again.
 - **The trees.** Each of the six trees is flushed to the store when it
   completes and named in the checkpoint. A resume builds only the missing ones.
   If the spool had to be redone and its digest changed, the checkpointed trees
@@ -624,14 +625,22 @@ being told:
 will find it. The build's directory there is named after the build **and** the
 target store, so two targets imported from one dump keep separate spools. It is
 locked while a build runs, and a second build of the same target is refused
-(`:import/scratch-in-use`). The lock only reaches builds on the same host using
-the same scratch directory, so the build also **holds** its checkpoint root in
-the store's root registry, refreshing the hold every 20 seconds. Any other run
-of the same build, on any host, is refused while the hold is live
-(`:import/build-in-progress`). A run that loses its hold stops writing the
-checkpoint and does not publish. The lock and the hold are released last, after
-the cleanup. A resumable build needs its root: if the store cannot take one,
-the build fails instead of running unprotected.
+(`:import/scratch-in-use`). The lock is released last, after the scratch is
+deleted.
+
+**Each run has its own checkpoint root**, named by the build id and a fresh run
+token. A run only writes, renews and releases its own root. A resume adopts the
+newest unexpired run's checkpoint by copying it into a root of its own, and
+uses the trees only once that root exists and the old one still stands, so the
+trees are protected throughout. The old root is left to expire. Two runs of the
+same build on different hosts or scratch directories can therefore both work.
+The writer refuses to publish over a non-empty target, so only the first run
+to publish succeeds; the other releases its own root and scratch and reports
+`:import/target-taken`. **Concurrent builds waste work but cannot corrupt each
+other.** A resumable build needs its root: if the store cannot take one, the
+build fails instead of running unprotected. A run renews its root only while it
+has not expired, and checks that again before it publishes, so a run whose root
+expired (a process stalled past the lease) does not publish.
 
 **The same source and options**, as for the streaming path. The build id is a
 SHA-256 over the source, the `:eids` (a map's content, or `:resume-key` for a
@@ -654,7 +663,9 @@ A checkpoint past its lease is not renewed, even before a collector reaps it,
 because a collector that reads roots without reaping already treats it as gone.
 The build starts over.
 `(m/abandon-import! conn {:import-id id :scratch-dir dir})` gives the build up
-at once, unless another process holds it (`:import/build-in-progress`). The publishing commit carries a complete cursor: calling again after
+at once: it takes the scratch lock (a run still using that scratch refuses it,
+`:import/scratch-in-use`), releases every root of the build, and deletes the
+scratch. A run elsewhere then loses its root and does not publish. The publishing commit carries a complete cursor: calling again after
 success only re-verifies, and releases whatever an interrupted cleanup left
 behind. A crash in the middle of pass 2 re-spools from the source. This works
 on the JVM only.

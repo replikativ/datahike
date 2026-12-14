@@ -63,6 +63,11 @@
    :max-eid (:max-eid db) :max-tx (:max-tx db) :hash (:hash db)})
 
 (defn- create! [c] (d/create-database c) (d/connect c))
+
+(defn- of-build
+  "The roots in registry `reg` that belong to build `bid` — one per run."
+  [reg bid]
+  (into {} (filter (fn [[_ e]] (= (str bid) (str (get-in e [:owner :datahike/import]))))) reg))
 (defn- crash! [conn] (try (d/release conn) (catch Throwable _ nil)))
 (defn- teardown [conn] (let [c (:config @conn)] (crash! conn) (d/delete-database c)))
 
@@ -137,7 +142,7 @@
         ref (reference dump)
         r (interrupt-and-resume dump #(fail-nth-tree 3 %))]
     (is (= :import/build-interrupted (:error (:err r))) "precondition: the first run died")
-    (is (contains? (:roots-before r) (:import-id (:err r))) "its checkpoint root outlived it")
+    (is (seq (of-build (:roots-before r) (:import-id (:err r)))) "its checkpoint root outlived it")
     (is (= (:import-id (:err r)) (:import-id (:report r))) "the resume found it by the derived id")
     (is (= ref (:fp r)) "the published database equals an uninterrupted build's")
     (is (true? (:verified? (:report r))))
@@ -145,7 +150,9 @@
     (is (true? (:spool-reused? (:report r))) "the spool was reused, not re-read")
     (is (= 2 (:trees-reused (:report r))) "the two finished trees were reused")
     (is (= 4 (:builds r)) "and only the other four were built")
-    (is (not (contains? (:roots-after r) (:import-id (:report r)))) "the root is released on success")
+    (is (= (keys (of-build (:roots-before r) (:import-id (:err r))))
+           (keys (of-build (:roots-after r) (:import-id (:report r)))))
+        "the resume released its own root on success, and left the adopted one to expire")
     (is (nil? (scratch-of (:scratch r) (:import-id (:report r))))
         "and the scratch deleted")))
 
@@ -234,7 +241,7 @@
         id (:import-id err)
         res (m/abandon-import! conn {:import-id id :scratch-dir scratch})]
     (is (= [id] (:released res)))
-    (is (not (contains? (roots/roots (:store @conn) {:sync? true}) id)))
+    (is (empty? (of-build (roots/roots (:store @conn) {:sync? true}) id)))
     (is (nil? (scratch-of scratch id)))
     (let [rep (m/import-db conn dump (opts scratch))]
       (is (false? (:resumed? rep)) "the next run starts over")
@@ -435,58 +442,6 @@
         (is (false? (:spool-reused? (:report r))))
         (is (= ref (:fp r)))))))
 
-(defn- steal-hold!
-  "Another process's live hold on root `id`, written straight into the registry
-   — what a second host that took the root over leaves there."
-  [conn id]
-  (let [store (:store @conn)]
-    (k/update store roots/registry-key
-              #(assoc-in % [id :holder] {:token (random-uuid)
-                                         :until (+ (System/currentTimeMillis) 600000)})
-              {:sync? true})))
-
-(deftest a-build-another-process-holds-is-refused-and-not-abandoned
-  (let [dump (dump!)
-        [conn _ scratch err] (crashed-target dump)
-        id (:import-id err)]
-    (steal-hold! conn id)
-    (is (= :import/build-in-progress (refusal #(m/import-db conn dump (opts scratch))))
-        "a second resumer does not take a live build's root")
-    (is (= :import/build-in-progress
-           (refusal #(m/abandon-import! conn {:import-id id :scratch-dir scratch})))
-        "and abandon-import! does not pull it out from under it")
-    (is (contains? (roots/roots (:store @conn) {:sync? true}) id))
-    (is (some? (scratch-of scratch id)) "its scratch is untouched")
-    (is (empty? (d/q '[:find ?e :where [?e :name _]] @conn)))
-    (testing "once the hold has run out, the build resumes"
-      (k/update (:store @conn) roots/registry-key #(update % id dissoc :holder) {:sync? true})
-      (let [rep (m/import-db conn dump (opts scratch))]
-        (is (true? (:resumed? rep)))
-        (is (true? (:verified? rep)))))
-    (teardown conn)))
-
-(deftest a-build-that-loses-its-hold-mid-run-does-not-publish
-  (let [dump (dump!)
-        c (cfg :file)
-        scratch (fs/temp-store-path! "dh-resume-scratch-")
-        conn (create! c)
-        n (atom 0)
-        orig @#'init/build-index!
-        err (with-redefs [init/build-index!
-                          (fn [& args]
-                            (when (= 3 (swap! n inc))
-                              (let [[id] (keep (fn [[id e]] (when (get-in e [:owner :datahike/import]) id))
-                                               (roots/roots (:store @conn) {:sync? true}))]
-                                (steal-hold! conn id)))
-                            (apply orig args))]
-              (try (m/import-db conn dump (opts scratch)) nil
-                   (catch Exception e (ex-data e))))]
-    (is (= :import/build-interrupted (:error err)) (pr-str err))
-    (is (empty? (d/q '[:find ?e :where [?e :name _]] @conn)) "nothing was published")
-    (is (some? (get-in (roots/roots (:store @conn) {:sync? true}) [(:import-id err) :holder]))
-        "and the other holder's root was neither released nor un-held")
-    (teardown conn)))
-
 (deftest the-checks-a-spool-was-written-under-are-part-of-the-identity
   ;; `:validate-records? :skip` is in the identity too, but the options schema
   ;; admits only a boolean there today, so no public call can pass it
@@ -519,10 +474,10 @@
     (crash! conn)
     (Thread/sleep 1000)
     (let [conn (d/connect c)
-          [id e] (first (roots/roots (:store @conn) {:sync? true}))]
+          [_ e] (first (roots/roots (:store @conn) {:sync? true}))]
       (is (roots/expired? e) "precondition: expired, and no collector reaped it")
       (let [rep (m/import-db conn dump (opts scratch))]
-        (is (= id (:import-id rep)))
+        (is (= (get-in e [:owner :datahike/import]) (:import-id rep)))
         (is (false? (:resumed? rep)) "a new build, not a renewal of the expired root")
         (is (zero? (:trees-reused rep)) "trusting none of its trees")
         (is (false? (:spool-reused? rep)))
@@ -533,16 +488,20 @@
 (defn- store-id-of [conn]
   (dh-store/canonical-store-id (:store @conn) (get-in @conn [:config :store])))
 
-(deftest a-failing-initialisation-releases-the-lock-and-the-guard
+(deftest a-failing-initialisation-releases-everything-it-took
   (let [dump (dump!)
-        [conn _ scratch _] (crashed-target dump)]
-    (testing "the lease renewal on resume fails"
-      (is (= :test/renewal-failed
-             (with-redefs [roots/renew! (fn [& _] (throw (ex-info "injected" {:error :test/renewal-failed})))]
+        [conn _ scratch err] (crashed-target dump)
+        before (set (keys (roots/roots (:store @conn) {:sync? true})))]
+    (testing "installing the write hook fails, after this run's root was created"
+      (is (= :test/hook-failed
+             (with-redefs [k/add-write-hook! (fn [& _] (throw (ex-info "injected" {:error :test/hook-failed})))]
                (refusal #(m/import-db conn dump (opts scratch))))))
       (is (not (guard/in-flight? (store-id-of conn))) "the guard is released")
+      (is (= before (set (keys (roots/roots (:store @conn) {:sync? true}))))
+          "the root this run created is released; the adopted one stays")
       (let [rep (m/import-db conn dump (opts scratch))]
         (is (true? (:resumed? rep)) "and the scratch lock: the next call resumes")
+        (is (= (:import-id err) (:import-id rep)))
         (is (true? (:verified? rep)))))
     (teardown conn)))
 
@@ -555,5 +514,135 @@
              (refusal #(m/import-db conn dump (opts scratch)))))
         "refused, rather than run with nothing protecting its checkpoint")
     (is (not (guard/in-flight? (store-id-of conn))))
+    (is (empty? (d/q '[:find ?e :where [?e :name _]] @conn)))
+    (teardown conn)))
+
+;; ---------------------------------------------------------------------------
+;; verification round: per-run roots, copy-on-adopt, publication at the writer
+
+(deftest a-file-moved-across-the-manifest-boundary-is-not-trusted
+  (testing "the last data file and its hash moved to the front of the schema
+            lists: every file still checks out, and the digest covers the two
+            lists separately, so it no longer matches"
+    (let [dump (dump!)
+          ref (reference dump)
+          r (interrupt-and-resume
+             dump #(fail-nth-tree 3 %)
+             :between (fn [scratch id]
+                        (edit-manifest! scratch id
+                                        (fn [m]
+                                          (-> m
+                                              (assoc :files (pop (vec (:files m)))
+                                                     :shas (pop (vec (:shas m))))
+                                              (assoc :schema-files (into [(peek (vec (:files m)))] (:schema-files m))
+                                                     :schema-shas (into [(peek (vec (:shas m)))] (:schema-shas m))))))))]
+      (is (false? (:spool-reused? (:report r))))
+      (is (= ref (:fp r))))))
+
+(deftest a-resume-adopts-the-checkpoint-into-its-own-root
+  (let [dump (dump!)
+        ref (reference dump)
+        [conn _ scratch err] (crashed-target dump)
+        bid (:import-id err)
+        old (keys (of-build (roots/roots (:store @conn) {:sync? true}) bid))
+        seen (atom nil)
+        orig @#'init/build-index!
+        rep (with-redefs [init/build-index!
+                          (fn [& args]
+                            (when-not @seen
+                              (reset! seen (of-build (roots/roots (:store @conn) {:sync? true}) bid)))
+                            (apply orig args))]
+              (m/import-db conn dump (opts scratch)))]
+    (is (= 1 (count old)) "precondition: the crashed run's root")
+    (is (= 2 (count @seen)) "while the resume ran, its own root stood beside the old one")
+    (is (= 2 (:trees-reused rep)) "and named the adopted trees")
+    (is (= ref (fingerprint @conn)))
+    (is (= old (keys (of-build (roots/roots (:store @conn) {:sync? true}) bid)))
+        "the old root is left to expire; the resume released only its own")
+    (is (= {:released [bid] :roots (vec old) :deleted []}
+           (m/abandon-import! conn {:import-id bid :scratch-dir scratch}))
+        "abandon-import! releases what is left")
+    (teardown conn)))
+
+(defn- second-scratch [] (fs/temp-store-path! "dh-resume-scratch-other-"))
+
+(deftest two-concurrent-runs-only-the-first-publishes
+  (testing "two runs of one build, each with its own scratch (two hosts): the
+            one paused before publishing loses at the writer, releases its own
+            root and scratch, and the winner's database is untouched"
+    (let [dump (dump!)
+          ref (reference dump)
+          c (cfg :file)
+          conn (create! c)
+          scratch-a (fs/temp-store-path! "dh-resume-scratch-")
+          scratch-b (second-scratch)
+          paused (promise)
+          go-on (promise)
+          orig @#'m/verification-result
+          a (future
+              (with-redefs [m/verification-result
+                            (fn [& args]
+                              (when (= "run-a" (.getName (Thread/currentThread)))
+                                (deliver paused true)
+                                @go-on)
+                              (apply orig args))]
+                (.setName (Thread/currentThread) "run-a")
+                (try (m/import-db conn dump (opts scratch-a)) nil
+                     (catch Exception e (ex-data e)))))]
+      (is (deref paused 60000 false) "precondition: run A built its trees and waits")
+      (let [rep-b (m/import-db conn dump (opts scratch-b))]
+        (is (true? (:verified? rep-b)) "run B published")
+        (deliver go-on true)
+        (let [err-a (deref a 60000 ::hung)
+              bid (:import-id rep-b)]
+          (is (= :import/target-taken (:error err-a)) (pr-str err-a))
+          (is (empty? (of-build (roots/roots (:store @conn) {:sync? true}) bid))
+              "the loser released its own root (and the winner its own)")
+          (is (nil? (scratch-of scratch-a bid)) "and the loser's scratch")
+          (d/gc-storage conn (java.util.Date.) {:min-age-ms 0})
+          (is (= ref (fingerprint @conn)) "the winner's database reads back whole after a collection")))
+      (teardown conn))))
+
+(deftest a-run-whose-own-root-expired-does-not-publish
+  (let [dump (dump!)
+        conn (create! (cfg :file))
+        scratch (fs/temp-store-path! "dh-resume-scratch-")
+        orig @#'m/verification-result
+        err (with-redefs [roots/renew! (fn [db id opts] (get (roots/roots (:store db) opts) id))
+                          m/verification-result (fn [& args] (Thread/sleep 1200) (apply orig args))]
+              (try (m/import-db conn dump (assoc (opts scratch) :checkpoint-ttl-ms 300)) nil
+                   (catch Exception e (ex-data e))))]
+    (is (= :import/build-interrupted (:error err)) (pr-str err))
+    (is (= :gc/root-lost (:cause-error err)))
+    (is (empty? (d/q '[:find ?e :where [?e :name _]] @conn)) "nothing was published")
+    (teardown conn)))
+
+(deftest abandon-while-another-run-is-active
+  (let [dump (dump!)
+        c (cfg :file)
+        conn (create! c)
+        scratch (fs/temp-store-path! "dh-resume-scratch-")
+        other (second-scratch)
+        abandoned (atom nil)
+        n (atom 0)
+        orig @#'init/build-index!
+        err (with-redefs [init/build-index!
+                          (fn [& args]
+                            (when (= 3 (swap! n inc))
+                              (let [bid (some (fn [[_ e]] (get-in e [:owner :datahike/import]))
+                                              (roots/roots (:store @conn) {:sync? true}))]
+                                (reset! abandoned
+                                        {:same-scratch (refusal #(m/abandon-import! conn {:import-id bid
+                                                                                          :scratch-dir scratch}))
+                                         :other-scratch (m/abandon-import! conn {:import-id bid
+                                                                                 :scratch-dir other})})))
+                            (apply orig args))]
+              (try (m/import-db conn dump (opts scratch)) nil
+                   (catch Exception e (ex-data e))))]
+    (is (= :import/scratch-in-use (:same-scratch @abandoned))
+        "an abandon through the running build's scratch is refused by its lock")
+    (is (= 1 (count (:roots (:other-scratch @abandoned))))
+        "one through another scratch is a deliberate abandon: it releases the running build's root")
+    (is (= :import/build-interrupted (:error err)) "and the running build does not publish")
     (is (empty? (d/q '[:find ?e :where [?e :name _]] @conn)))
     (teardown conn)))
