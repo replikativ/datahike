@@ -236,14 +236,37 @@ the way `git fast-export` writes a repository, and `import-db` replays it:
 
 It takes the **connection**, not a db value: a graph belongs to the store.
 The target is a directory (a konserve store target is refused). The dump is
-format version 2; an importer that only knows version 1 refuses it by name.
+format version 2; an importer that only knows version 1 refuses it by name,
+and this importer reads version 2 only. ClojureScript refuses both directions
+for now (`:migrate/graph-unsupported-platform`).
 
 **What it holds.** `manifest.edn` names the heads, the commits in topological
 order and the lines, and `lines/NNNNNN/` holds one snapshot dump per line. A
 *line* is a run of commits in which each continues the one before. It ends at
-a fork, at a merge, at a commit a pin names, and at a head. Each line is
-written as the transactions after its start, so a shared prefix is written
-once. Each line is read with two history scans, its start's and its end's.
+a fork, at a commit a pin names and at a head, and a merge is a line of its
+own. Each line is written as the transactions after its start, so a shared
+prefix is written once. A line is read with two history scans, its start's
+and its end's.
+
+A line is cut where continuity is not shown:
+
+- between two commits whose point reads disagree (the later one has a lower
+  `max-tx`, or the earlier one's last transaction entity differs in the two);
+- where the line's start history is not a prefix of its end's (a purge, a
+  `force-branch!`). Then every boundary of the line is checked on its own,
+  two scans per commit, and each commit that does not continue its
+  predecessor becomes a reset;
+- where a commit inside the line does not hold what the line's end says it
+  held. This is checked by counting history datoms per commit from the
+  indexes' subtree counts, O(attributes · log n) per commit. It catches data
+  that a later commit of the same line purged, and content a
+  `force-branch!` replaced. A store without subtree counts gets the point
+  reads only.
+
+The manifest also records the source store's `:id` (`:source-store-id`), and
+for each commit its `:max-eid`. The importer restores that counter, so an id
+the source handed out and whose datoms left no trace (a `:db/noHistory` value
+deleted, an entity purged) is not handed out again.
 
 ```clojure
 {:datahike.migrate/format-version 2
@@ -256,7 +279,9 @@ once. Each line is read with two history scans, its start's and its end's.
            ;; no transaction: an empty range
            {:id #uuid "5e0b…9129" :role :empty  :parents [#uuid "5e0b…047f"] :tx-range [536870916 536870916] … :line 5}
            …]
- :lines [{:line 2 :dir "lines/000002" :kind :replay :start #uuid "5e0b…8052" :commits [..] :removals nil} …]
+ :lines [{:line 2 :dir "lines/000002" :kind :replay :start #uuid "5e0b…8052" :commits [..]
+          :records 14 :manifest-sha256 "…" :end-digest {…} :removals nil} …]
+ :source-store-id #uuid "…"
  :roots [{:kind :pin :id .. :commit #uuid ".."}]
  :attribute-eids [1 2 3]   ; every entity that is or was an attribute
  :report {…}}
@@ -271,12 +296,50 @@ restored merge records all of its parents.
 
 On import every line end, the six indexes datom for datom, is the source's.
 Entity and transaction ids are kept. Linear commits keep their boundaries,
-forks become `branch!`es, and each replayed commit is checked to land at its
-source's `:max-tx`. The importer works on temporary branches named
-`:datahike.import/line-N` and deletes them before it returns. A graph import
-cannot be resumed; `{:resume? true}` is refused
-(`:import/resume-unsupported-graph-dump`). Pins are not recreated: the
-returned `:roots` name each pinned commit's new id, so you can pin it again.
+forks become `branch!`es, and merges and resets record all their parents. A
+commit inside a line is rebuilt from the end's history: it lacks a
+`:db/noHistory` value that a later commit of the same line overwrote, as
+`as-of` does in 0.8.
+
+What the importer checks:
+
+- **before writing anything:** the format version, the graph (every commit
+  after its parents, every parent, head and root in the dump, every commit in
+  exactly one line, each line's commits joined by first parents and
+  transaction ranges, record counts that add up), and each line's dump
+  against its entry (the hash of its manifest, which holds its chunks'
+  hashes, and then the chunks themselves). A damaged or edited dump is
+  refused with `:import/graph-damaged`, and the target is untouched;
+- **while replaying:** each commit lands at its source's `:max-tx` and
+  `:max-eid`, and each line's end has its source's content (an id-sensitive
+  digest of every record);
+- **at the end:** every commit records the mapped parents of its source, and
+  every head names the commit it maps to.
+
+The importer works on temporary branches named `:datahike.import/line-N` and
+deletes them before it returns. A graph import cannot be resumed;
+`{:resume? true}` is refused (`:import/resume-unsupported-graph-dump`). It
+needs the connection's local writer (`:import/graph-needs-local-writer`).
+Pins are not recreated: the returned `:roots` name each pinned commit's new
+id, so you can pin it again.
+
+**Concurrency and GC.** The export reads the heads and roots once and holds
+a durable `:ref` root on each for its duration, so a branch deleted or moved
+meanwhile does not take its commits with it. A collection with a cutoff can
+still remove old commits. Before writing the manifest, the export checks that
+every captured commit is still there. A missing one fails the export
+(`:export/graph-commit-vanished`), and the directory then has no
+`manifest.edn`. The import protects the blobs it restores, as `import-db`
+does: the in-process guard, and a checkpoint root from the first blob until
+the last commit names it.
+
+**Memory.** The commit graph's metadata is held in memory on both sides:
+about 1 KB per commit, measured on the JVM (200 000 commits: about 190 MB).
+Records are not: a line streams, and the import holds at most `:batch-size`
+records (default 100 000), cut at transaction boundaries, plus the rest of
+one transaction. A commit larger than that, a reset for instance, is built in
+batches on the scratch branch `:datahike.import/scratch` and then committed
+whole.
 
 **The report.** `:report` in the manifest names everything the export did
 not carry over as a plain edge:
@@ -298,8 +361,12 @@ the purged data**. If you purged and want the data gone, run the purge on
 every branch and a cutoff `gc-storage` before exporting (see
 [Erasing before you export](#erasing-before-you-export) and [GC](./gc.md)).
 A `:db/noHistory` value a commit overwrote leaves no history. The line then
-carries its removal in a separate `removals.cbor` beside its dump, and the
-replay applies it without history, as the source did.
+carries its removal in a separate `removals.cbor` beside its dump. The removal
+is placed at the first commit of the line that no longer holds the value
+(found by bisection over point reads), and the replay applies it there
+without history, as the source did. An attribute whose `:db/noHistory`
+setting changed inside a line is compared in full. If it lost a value without
+history, the line is cut there.
 
 ### Transforming on the way out: `export-transformed`
 

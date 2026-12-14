@@ -17,7 +17,9 @@ When something is added, it's typically marked *Experimental*. When the API cont
   cut cycle, reset and ambiguous first parent. `import-db` recognises the dump
   and replays it into an empty database: linear commits, forks and merges are
   kept, branch names restored, and it returns the old-to-new commit id map.
-  JVM only. See [Exporting branches](doc/migration.md#exporting-branches-export-graph).
+  The import checks the dump against its manifest before writing, and each
+  line's end against the source's content while replaying. JVM only. See
+  [Exporting branches](doc/migration.md#exporting-branches-export-graph).
   (0.8.NNNN, [#TODO])
 
 - **Resumable streaming import** — *Experimental.* `import-db`,

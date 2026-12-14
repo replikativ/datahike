@@ -4792,9 +4792,12 @@
      * the commit graph reachable from the selected branch heads and from the
        durable pins and refs (`datahike.gc-roots`) that name a commit, when the
        store keeps commit records and history. Each line (a run of commits in
-       which each continues the one before) is read with two history scans,
-       its start's and its end's, and written as the transactions after its
-       start; the snapshot at the end of every line is reproduced exactly.
+       which each continues the one before; a merge is a line of its own) is
+       read with two history scans, its start's and its end's, and written as
+       the transactions after its start; the snapshot at the end of every
+       line is reproduced exactly. A line whose check fails is checked
+       boundary by boundary, two scans per commit. The captured heads and
+       roots are held by durable `:ref` roots while the export runs.
      * otherwise each selected branch as one independent line from its head:
        its full history, or its current value when the database keeps no
        history (`:report :fallback` says which and why).
