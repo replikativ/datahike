@@ -1,4 +1,4 @@
-(ns datahike.test.attribute_refs.query-rules-test
+(ns datahike.test.attribute-refs.query-rules-test
   (:require
    #?(:cljs [cljs.test :as t :refer-macros [is deftest testing]]
       :clj [clojure.test :as t :refer [is deftest testing]])

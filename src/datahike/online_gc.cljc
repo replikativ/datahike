@@ -143,6 +143,51 @@
              (<?- (k/dissoc store addr {:sync? false})))
            (count addresses)))))))
 
+(defn unsafe-retainers
+  "What, besides the branch head, keeps naming the nodes online GC frees under the
+   datahike `config`: `:commit-graph?` when commit records are written (an absent key
+   means they are; each record names its whole tree) and `:fuse-index-roots?` when
+   index roots are fused (a recycled address taken by a fused root leaves a stale node
+   at that address, which the GC mark prefers). Online GC is sound only when this is
+   empty. On test/online-gc-repros these made older commits read another tree's
+   datoms or fail, and let gc-storage! delete the live database."
+  [config]
+  (cond-> []
+    (not (false? (:commit-graph? config))) (conj :commit-graph?)
+    (:fuse-index-roots? config) (conj :fuse-index-roots?)))
+
+(defn assert-safe-config!
+  "Refuse a `config` that enables online GC where `unsafe-retainers` is not empty.
+   With `:allow-unsafe-config` the config is accepted with a warning, but `online-gc!`
+   still skips such a database."
+  [config]
+  (let [retainers (unsafe-retainers config)]
+    (when (and (get-in config [:online-gc :enabled?]) (seq retainers))
+      (if (:allow-unsafe-config config)
+        (log/warn :datahike/online-gc-unsafe-allowed
+                  {:msg "Online GC is enabled on a database where it is unsafe; :allow-unsafe-config accepts the config, but online GC skips this database."
+                   :retainers retainers})
+        (log/raise (str "Online GC is not safe on this database: " (pr-str retainers)
+                        " keep naming nodes that online GC frees, so older commits read wrong"
+                        " data or fail, and gc-storage! can delete the live database.")
+                   {:type      :online-gc-unsafe
+                    :retainers retainers
+                    :remedy    (str "Set :online-gc {:enabled? false} and collect with offline GC:"
+                                    " (datahike.gc/start-background-gc! conn {:history-window-ms ...})"
+                                    " keeps the store bounded. Online GC is only safe on a database"
+                                    " created with :commit-graph? false and without :fuse-index-roots?.")
+                    :config    config}))))
+  config)
+
+(defn- skip-unsafe
+  "0 with a warning when online GC would free nodes something else still names."
+  [store]
+  (when-let [retainers (seq (unsafe-retainers (-> store :storage :config)))]
+    (log/warn :datahike/ogc-skip-unsafe
+              {:msg "Online GC is unsafe on this database and was skipped. Use offline GC (d/gc-storage)."
+               :retainers (vec retainers)})
+    0))
+
 (defn online-gc!
   "Perform online GC during commit.
    Clears ALL eligible freed addresses each cycle.
@@ -217,6 +262,12 @@
                        :diff-buf-size diff-buf})
             0)
 
+          ;; Commit records or fused roots name the nodes too; see `unsafe-retainers`.
+          ;; Connect and create refuse this, so here it is a direct call or a
+          ;; background loop started on such a database.
+          (skip-unsafe store)
+          0
+
           multi-branch?
           (do
             (log/debug :datahike/ogc-skip-multi-branch "Use offline GC instead")
@@ -256,6 +307,10 @@
                        {:msg "Online GC is unsafe with diff-buf and was skipped. Use offline GC (d/gc-storage)."
                         :diff-buf-size diff-buf})
              0)
+
+           ;; See the synchronous arm.
+           (skip-unsafe store)
+           0
 
            multi-branch?
            (do

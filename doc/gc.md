@@ -120,7 +120,17 @@ Examples of long-running readers:
 
 ## Online Garbage Collection (Incremental GC)
 
-> ⚠️ **EXPERIMENTAL FEATURE**
+> ⚠️ **DEPRECATED — removed in 0.9.** Online GC frees the nodes a commit replaced,
+> which is sound only when the head is the one thing naming them. `create-database` and
+> connect refuse it on a database that keeps commit records (`:commit-graph?`, on by
+> default) or fuses index roots (`:fuse-index-roots?`), and a direct `online-gc!` call
+> (or `datahike.online-gc/start-background-gc!`) skips such a database: there, older
+> commits read wrong data or fail, and `gc-storage!` can delete the live database. Both
+> settings are fixed when a database is created, so for existing databases switch online
+> GC off — `:online-gc` is chosen per connect — and use offline GC instead:
+> `(datahike.gc/start-background-gc! conn {:history-window-ms ...})` keeps the store
+> bounded. Online GC remains available only on a database created with
+> `:commit-graph? false` and without `:fuse-index-roots?`.
 
 Online GC automatically deletes freed index nodes during transaction commits, preventing garbage accumulation during bulk imports and high-write workloads.
 
@@ -133,9 +143,10 @@ Online GC automatically deletes freed index nodes during transaction commits, pr
 
 ### How Online GC Works
 
-> Online GC has **two hard requirements**: a single branch, and `:diff-buf-size 0`.
-> Both are enforced — the diff-buf combination is refused at connect, and both are
-> skipped inside the GC itself. Use offline GC (`d/gc-storage`) otherwise; it derives
+> Online GC has **four hard requirements**: a single branch, `:diff-buf-size 0`,
+> `:commit-graph? false` and no `:fuse-index-roots?`. All are enforced — diff-buf, the
+> commit graph and fused roots are refused at connect, and multiple branches and diff-buf
+> are skipped inside the GC itself. Use offline GC (`d/gc-storage`) otherwise; it derives
 > reachability itself instead of trusting the freed-address hint, so it is unaffected.
 >
 > Note the multi-branch restriction is **not** because structural sharing is confined to
@@ -293,12 +304,14 @@ For maximum performance during bulk imports where no concurrent readers exist:
 {:online-gc {:enabled? true
              :grace-period-ms 0        ;; Recycle immediately (no readers)
              :max-batch 10000}         ;; Large batch (only for delete fallback)
+ :commit-graph? false                 ;; Required: commit records keep old trees
  :crypto-hash? false                  ;; Required for recycling
  :branch :db}                         ;; Single branch only
 
 ;; Example bulk import
 (let [cfg {:store {:backend :file :path "/data/bulk-import"}
            :online-gc {:enabled? true :grace-period-ms 0}
+           :commit-graph? false
            :crypto-hash? false}
       conn (d/connect cfg)]
   ;; Import millions of entities

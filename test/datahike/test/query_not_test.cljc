@@ -233,6 +233,67 @@
                     :where [?e :name ?n] (not [?e2 :age ?age])]
                   db 99))))))
 
+(deftest test-not-predicate-over-outer-var
+  ;; #938: a plain `not` whose body compares a local var with one bound
+  ;; outside it. The planner planned the body as if every var the query
+  ;; mentions were bound, the local ?v included, so the predicate ran before
+  ;; the scan that binds ?v, the body came out empty, and the negation
+  ;; excluded nothing.
+  (let [db (d/db-with (db/empty-db)
+                      [{:db/id 1 :x/val 10 :x/lim 10}
+                       {:db/id 2 :x/val 50 :x/lim 10}
+                       {:db/id 3 :x/lim 10}])
+        answer (fn [planner? query args]
+                 (binding [dq/*disable-planner* (not planner?)
+                           dq/*query-result-cache?* false]
+                   (set (apply d/q query db args))))]
+    (are [query args res]
+         (= {:planner res :base res}
+            {:planner (answer true query args) :base (answer false query args)})
+      '[:find ?e :where [?e :x/lim ?l] (not [?e :x/val ?v] [(= ?v ?l)])]
+      [] #{[2] [3]}
+
+      '[:find ?e :where [?e :x/lim ?l] (not [?e :x/val ?v] [(> ?v ?l)])]
+      [] #{[1] [3]}
+
+      '[:find ?e :in $ ?l :where [?e :x/lim _] (not [?e :x/val ?v] [(= ?v ?l)])]
+      [50] #{[1] [3]}
+
+      '[:find ?e ?l :in $ [?l ...] :where [?e :x/lim _] (not [?e :x/val ?v] [(= ?v ?l)])]
+      [[10 50]] #{[2 10] [3 10] [1 50] [3 50]}
+
+      '[:find ?e :where [?e :x/lim ?l0] [(* 5 ?l0) ?l] (not [?e :x/val ?v] [(= ?v ?l)])]
+      [] #{[1] [3]}
+
+      '[:find ?e :where [?e :x/lim ?l] (not [?e :x/val ?v] [(- ?v ?l) ?d] [(zero? ?d)])]
+      [] #{[2] [3]}
+
+      '[:find ?e :where [?e :x/lim ?l] (not [?e :x/val ?v] (not [(= ?v ?l)]))]
+      [] #{[1] [3]}
+
+      '[:find ?e :where [?e :x/lim ?l] (not [?e :x/val ?v] [(= ?v ?l)]) (not [?e :x/val ?v] [(> ?v 40)])]
+      [] #{[3]}
+
+      '[:find ?e :where [?e :x/lim ?l] (or-join [?e ?l] (and [?e :x/lim ?l] (not [?e :x/val ?v] [(= ?v ?l)])))]
+      [] #{[2] [3]}
+
+      '[:find ?e :in $ % :where [?e :x/lim ?l] (ok ?e ?l)]
+      ['[[(ok ?e ?l) (not [?e :x/val ?v] [(= ?v ?l)])]]] #{[2] [3]}
+
+      '[:find ?e :in $ :where [?e :x/lim ?l] ($ not [?e :x/val ?v] [(= ?v ?l)])]
+      [] #{[2] [3]}
+
+      ;; a source-prefixed or/or-join planned its branches with every query
+      ;; var bound, so a `not` inside one inherited ?v as bound
+      '[:find ?e :where [?e :x/lim ?l] ($ or-join [?e ?l] (and [?e :x/lim _] (not [?e :x/val ?v] [(= ?v ?l)])))]
+      [] #{[2] [3]}
+
+      '[:find ?e :where [?e :x/lim ?l] ($ or (and [?e :x/lim ?l] (not [?e :x/val ?v] [(= ?v ?l)])))]
+      [] #{[2] [3]}
+
+      '[:find ?e :where [?e :x/lim _] ($ or-join [?e] (and [?e :x/lim ?l] (not [?e :x/val ?v] [(= ?v ?l)])))]
+      [] #{[2] [3]})))
+
 (deftest test-not-join-join-var-not-bound-by-body
   ;; The fused anti-join runs the negation's sub-plan with NO outer bindings,
   ;; so the sub-plan has to bind every join var itself. Here it only READS
@@ -529,3 +590,190 @@
                                [(= ?m false)]
                                [?e :name]
                                [?o :city "Kyiv"])]))))))
+
+#?(:clj
+   (deftest numeric-not-join-uses-clojure-equality
+     (let [db (d/db-with (db/empty-db)
+                         (mapv #(hash-map :number % :label (str %)) (range 150)))
+           scalar '[:find ?n :in $ $rows :where [$rows ?n ?label]
+                    (not-join [?n] [_ :number ?n])]
+           composite '[:find ?n :in $ $rows :where [$rows ?n ?label]
+                       (not-join [?n ?label] [?e :number ?n] [?e :label ?label])]]
+       (binding [dq/*query-result-cache?* false]
+         (doseq [box [int long bigint]
+                 query [scalar composite]]
+           (let [rows [[(box 23) "23"] [(box 151) "151"]]
+                 expected #{[151]}]
+             (is (= expected (binding [dq/*disable-planner* true] (d/q query db rows))))
+             (is (= expected (binding [dq/*disable-planner* false] (d/q query db rows))))))))))
+
+;; #1273: a `not` inside a rule joined EVERY relation of the calling context,
+;; not just the ones that bind its variables. A relation the `not` has nothing
+;; to do with (here `stored`, from a rule whose body is a `ground`) was
+;; multiplied into the rule's own rows. The rule's result then carried each
+;; row once per row of the unrelated relation, and the next joins multiplied
+;; those copies again, until the query ran out of memory.
+
+(def ^:private not-in-rule-rules
+  '[[(current ?s) [?s :stmt/id] (not [?s :stmt/rank :deprecated])]
+    [(claim ?s ?p ?a ?b) [?s :stmt/pred ?p] [?s :stmt/subj ?a] [?s :stmt/obj-item ?b] (current ?s)]
+    [(label ?i ?text) [?t :term/item ?i] [?t :term/text ?text]]
+    [(group ?p ?name) [?g :stmt/pred :group-member] [?g :stmt/obj-kw ?p] [?g :stmt/subj ?f] (current ?g)
+     [?t :term/item ?f] [?t :term/text ?name]]
+    [(stored ?a ?row) [(ground [[1 0] [2 1] [3 2] [4 3] [5 4] [6 5] [7 6] [8 7] [9 8] [10 9]
+                                [11 10] [12 11] [13 12] [14 13] [15 14] [16 15] [17 16] [18 17] [19 18] [20 19]
+                                [21 20] [22 21] [23 22] [24 23] [25 24] [26 25] [27 26] [28 27] [29 28] [30 29]])
+                       [[?a ?row]]]]])
+
+(def ^:private not-in-rule-preds (mapv #(keyword (str "p" %)) (range 10)))
+
+(def ^:private not-in-rule-data
+  (let [preds not-in-rule-preds]
+    (concat
+     ;; 30 items, each with a label
+     (for [i (range 1 31)] {:db/id (+ 1000 i) :term/item i :term/text (str "name of " i)})
+     ;; 100 statements; every tenth one is deprecated
+     (for [k (range 100)]
+       (cond-> {:db/id (+ 2000 k) :stmt/id (str "s" k)
+                :stmt/pred (preds (mod (* 7 k) 10))
+                :stmt/subj (inc (mod (* 3 k) 30))
+                :stmt/obj-item (inc (mod (* 11 k) 30))}
+         (zero? (mod k 10)) (assoc :stmt/rank :deprecated)))
+     ;; each predicate belongs to a group; a group is an item with a label
+     (for [p (range 10)]
+       {:db/id (+ 3000 p) :stmt/id (str "f" p) :stmt/pred :group-member
+        :stmt/subj (+ 21 (mod p 5)) :stmt/obj-kw (preds p)}))))
+
+(defn- not-in-rule-expected
+  "The answer, computed from the data with plain sequence functions."
+  [group-name]
+  (let [stmts (filter #(and (:stmt/pred %) (not= :group-member (:stmt/pred %))
+                            (not= :deprecated (:stmt/rank %)))
+                      not-in-rule-data)
+        groups (filter #(= :group-member (:stmt/pred %)) not-in-rule-data)
+        label-of (into {} (for [t not-in-rule-data :when (:term/item t)]
+                            [(:term/item t) (:term/text t)]))]
+    (set (for [g groups
+               :when (= group-name (label-of (:stmt/subj g)))
+               s stmts
+               :when (= (:stmt/obj-kw g) (:stmt/pred s))
+               :let [m (:stmt/subj s)]
+               :when (<= 1 m 30)
+               :let [o (:stmt/obj-item s)]]
+           [(label-of o) (dec m)]))))
+
+(def ^:private not-in-rule-query
+  '[:find ?n ?row :in $ % [?g ...]
+    :where (stored ?m ?row) (group ?p ?g) (claim ?s ?p ?m ?o) (label ?o ?n)])
+
+#?(:clj
+   (defn- not-in-rule-run
+     "Return the base engine's answer and its largest hash join result."
+     [query args]
+     (let [largest (atom 0)
+           hash-join dq/hash-join]
+       (with-redefs [dq/hash-join (fn [r1 r2]
+                                    (let [res (hash-join r1 r2)]
+                                      (swap! largest max (count (:tuples res)))
+                                      res))]
+         (binding [dq/*disable-planner* true
+                   dq/*query-result-cache?* false]
+           {:answer (set (d/q {:query query :args args}))
+            :largest @largest})))))
+
+#?(:clj
+   (deftest test-not-in-rule-leaves-unrelated-relations-alone
+     (let [db (d/db-with (db/empty-db) not-in-rule-data)
+           expected (not-in-rule-expected "name of 21")
+           {:keys [answer largest]} (not-in-rule-run not-in-rule-query
+                                                     [db not-in-rule-rules ["name of 21"]])]
+       (is (seq expected) "the fixture has an answer")
+       (is (= expected answer))
+       ;; Before the fix `not` crossed `stored` (30 rows) with the rule's rows,
+       ;; and the joins that followed built relations of millions of rows.
+       (is (< largest 200) "no join builds a relation larger than the data needs"))))
+
+#?(:clj
+   (deftest test-not-join-in-rule-leaves-unrelated-relations-alone
+     (let [db (d/db-with (db/empty-db) not-in-rule-data)
+           rules (assoc not-in-rule-rules 0
+                        '[(current ?s) [?s :stmt/id] (not-join [?s] [?s :stmt/rank :deprecated])])
+           {:keys [answer largest]} (not-in-rule-run not-in-rule-query [db rules ["name of 21"]])]
+       (is (= (not-in-rule-expected "name of 21") answer))
+       (is (< largest 200) "no join builds a relation larger than the data needs"))))
+
+#?(:clj
+   (deftest test-not-in-rule-planner-answer
+     (let [db (d/db-with (db/empty-db) not-in-rule-data)]
+       (binding [dq/*query-result-cache?* false]
+         (is (= (not-in-rule-expected "name of 21")
+                (set (d/q {:query not-in-rule-query
+                           :args [db not-in-rule-rules ["name of 21"]]}))))))))
+
+#?(:clj
+   (deftest test-nested-negation-join-shapes
+     ;; Small inputs keep the unchecked Cartesian products small enough to
+     ;; report a test failure even if the regression returns.
+     (let [db (d/db-with (db/empty-db) not-in-rule-data)
+           rows (mapv #(vector % (dec %)) (range 1 17 3))
+           row-ids (set (map second rows))
+           ground-clause [(list 'ground rows) '[[?m ?row]]]
+           [group-call claim-call] '[(group ?p ?g) (claim ?s ?p ?m ?o)]
+           expected (into {}
+                          (for [group-name ["name of 21" "name of 22"]]
+                            [group-name (into #{} (filter #(row-ids (second %)))
+                                              (not-in-rule-expected group-name))]))]
+       (is (every? seq (vals expected)))
+       (doseq [negation ['(not [?s :stmt/rank :deprecated])
+                         '(not-join [?s] [?s :stmt/rank :deprecated])]
+               relation-source [:rule :ground :input]
+               claim-first? [false true]
+               label-rule? [false true]
+               [group-name answer] expected]
+         (testing (pr-str [negation relation-source claim-first? label-rule? group-name])
+           (let [rules (assoc not-in-rule-rules
+                              0 (conj '[(current ?s) [?s :stmt/id]] negation)
+                              4 ['(stored ?m ?row) ground-clause])
+                 inputs (cond-> '[$ % [?g ...]] (= :input relation-source) (conj '[[?m ?row]]))
+                 relation-clause (case relation-source
+                                   :rule '[(stored ?m ?row)]
+                                   :ground [ground-clause]
+                                   :input [])
+                 ordered-calls (if claim-first? [claim-call group-call] [group-call claim-call])
+                 label-clauses (if label-rule?
+                                 '[(label ?o ?n)]
+                                 '[[?t :term/item ?o] [?t :term/text ?n]])
+                 query {:find '[?n ?row]
+                        :in inputs
+                        :where (into relation-clause (concat ordered-calls label-clauses))}
+                 args (cond-> [db rules [group-name]] (= :input relation-source) (conj rows))
+                 base (not-in-rule-run query args)]
+             (is (= answer (:answer base)))
+             ;; With group first, the stored rows are still in an independent
+             ;; relation when the nested negation runs.
+             (when-not claim-first?
+               (is (< (:largest base) 200) "negation does not amplify unrelated bindings"))
+             (binding [dq/*disable-planner* false
+                       dq/*query-result-cache?* false]
+               (is (= answer (set (d/q {:query query :args args})))))))))))
+
+(deftest test-or-join-with-scalar-negation
+  (let [db (d/db-with (db/empty-db)
+                      [{:db/id 1 :name "alice" :age 10}
+                       {:db/id 2 :name "bob" :weight 10}])]
+    ;; An attribute-position input is kept as a constant, so the negation
+    ;; has no input relation and its empty result has no columns.
+    (doseq [negation ['(not [?other ?attr 10])
+                      '(not-join [?attr] [?other ?attr 10])]
+            disable-planner? [false true]]
+      (testing (str negation " with *disable-planner* " disable-planner?)
+        (let [branch (list 'and '[?e :name _] negation)
+              query (conj '[:find ?e :in $ ?attr :where [?e :name _]]
+                          (list 'or-join '[?e ?attr]
+                                branch
+                                '(and [?e :name "bob"] [(= ?attr :age)])))]
+          (binding [dq/*disable-planner* disable-planner?
+                    dq/*query-result-cache?* false]
+            (is (= #{[2]} (d/q query db :age)))
+            (is (= #{} (d/q query db :weight)))
+            (is (= #{[1] [2]} (d/q query db :height)))))))))

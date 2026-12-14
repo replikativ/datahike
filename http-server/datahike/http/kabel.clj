@@ -18,8 +18,11 @@
             [datahike.http.stores :as stores]
             [datahike.kabel.cbor-handlers :as cbor]
             [datahike.kabel.handlers :as handlers]
+            [datahike.credentials :as dh-credentials]
             [kabel.auth.websocket :as auth]
             [kabel.remote :as remote]
+            [kabel.ring-ws :as ring-ws]
+            [ring.adapter.jetty :as jetty]
             [kabel.http-kit :refer [create-http-kit-handler!]]
             [kabel.peer :as peer]
             [konserve-sync.core :as sync]
@@ -45,7 +48,14 @@
                                   (assoc data :type :datahike.kabel/invalid-config))))]
       (when-not (map? kabel)
         (fail ":kabel must be a map" {:kabel kabel}))
-      (let [{:keys [port jwt]} kabel
+      (dh-credentials/validate-resolver! config)
+      (dh-credentials/validate-resolver! kabel)
+      (when (contains? kabel :resolve-store)
+        (fail "Set :resolve-store at the server top level" {}))
+      (stores/validate-policy (:create-database config))
+      (when (and (:resolve-store config) (get-in config [:create-database :store]))
+        (fail ":resolve-store cannot be combined with a store template" {}))
+      (let [{:keys [port jwt tls]} kabel
             host    (or (:host kabel) (:host config) "127.0.0.1")
             peer-id (or (:peer-id kabel) default-peer-id)
             store   (or (:store kabel) {:backend :file :path "data/kabel"})]
@@ -58,30 +68,36 @@
         (when-not (and (map? jwt) (:alg jwt)
                        (or (:secret jwt) (:public-key jwt) (:issuers jwt)))
           (fail ":kabel :jwt must pin an algorithm and verification key or issuer registry" {}))
+        (when (and (some? (:store-ids kabel))
+                   (not (and (:resolve-store config) (coll? (:store-ids kabel))
+                             (every? uuid? (:store-ids kabel)))))
+          (fail ":kabel :store-ids requires a resolver and a collection of UUIDs" {}))
         (when-not (contains? #{:memory :file} (:backend store))
           (fail "The first Kabel server supports :memory and :file stores"
                 {:backend (:backend store)}))
         (when (and (= :file (:backend store))
                    (or (not (string? (:path store))) (str/blank? (:path store))))
           (fail "A Kabel :file store requires a nonblank :path" {}))
+        (when (and (some? tls) (not (and (map? tls) (:keystore tls))))
+          (fail ":kabel :tls requires Jetty keystore options" {}))
         (assoc config :kabel (assoc kabel :host host :peer-id peer-id :store store))))))
 
-(defn- store-config-fn
-  "Build the database configuration for a Kabel create. The listener's own
-   `:kabel :store` supplies the normal location, then the server's
-   `:create-database` policy is applied; where both apply, the policy wins."
-  [{:keys [kabel create-database]}]
-  (let [{:keys [store]} kabel]
-    (fn [store-id client-config]
-      (let [listener-store
-            (case (:backend store)
-              :memory {:backend :memory :id store-id}
-              :file   {:backend :file
-                       :path (.getPath (io/file (:path store) (str store-id)))
-                       :id store-id})]
-        (:store
-         (stores/assign create-database
-                        (assoc (or client-config {}) :store listener-store)))))))
+(defn- storage-options [{:keys [resolve-store create-database]} {:keys [store]}]
+  (let [template (or (:store create-database) store)]
+    {:resolve-store (or resolve-store
+                        (fn [id]
+                          (:store (stores/assign {:store template} {:store {:id id}}))))
+     ::handlers/check-store!
+     (fn [operation requested resolved]
+       ;; A file/memory template cannot honor client encryption settings.
+       (when (and (nil? resolve-store)
+                  (or (dh-credentials/managed? requested)
+                      (some #(and (map? %) (contains? % :encryptor))
+                            (tree-seq coll? seq requested))))
+         (throw (ex-info "The standalone Kabel server does not accept store credentials or encryption settings from clients."
+                         {:type :datahike.http/unsupported-client-store :store-id (:id requested)})))
+       (when (= operation :create)
+         (stores/assign (select-keys create-database [:backends]) {:store resolved})))}))
 
 (defn- remote-name
   "The function a call names, as the symbol kabel resolves it to: kabel
@@ -178,44 +194,57 @@
          false)))))
 
 (defn- reopen-databases!
-  "Serve again the databases an earlier run of this listener created: every
-   UUID-named directory below the file store's path is opened and registered
-   for dispatch and sync. Without this a restart leaves every existing
-   database unreachable until it is deleted."
-  [config server {:keys [store] :as kabel} connections]
-  (when (= :file (:backend store))
+  "A resolver can point outside the listener's file tree. The deployment
+   lists the managed UUIDs to serve again after a restart."
+  [config server {:keys [store store-ids]} connections resolver]
+  (let [ids (if (:resolve-store config)
+              store-ids
+              (when (= :file (:backend store))
+                (some->> (io/file (:path store)) .listFiles
+                         (filter #(.isDirectory ^java.io.File %))
+                         (keep #(parse-uuid (.getName ^java.io.File %))))))]
     (binding [*connections* connections]
-      (let [config-fn (store-config-fn (assoc config :kabel kabel))]
-        (doseq [dir (some->> (io/file (:path store)) .listFiles (filter #(.isDirectory ^java.io.File %)))
-                :let [store-id (parse-uuid (.getName ^java.io.File dir))]
-                :when store-id]
-          (try
-          ;; Reopen with the configuration the database was created with:
-          ;; Datahike refuses a connect whose settings differ from the stored ones.
-            (let [store-config (config-fn store-id nil)
-                  store (ks/connect-store store-config {:sync? true})
-                  stored (try (k/get store :db nil {:sync? true})
-                              (finally (ks/release-store store-config store {:sync? true})))
-                  db-config (-> (:config stored) (assoc :store store-config :writer {:backend :self}))
-                  conn (d/connect db-config)]
-              (when-let [state (get config routes/report-bus-key)]
-                (routes/register-report-listener! config state conn))
-              (handlers/register-store-for-remote-access! store-id conn server)
-              (log/info :datahike/kabel-database-reopened {:store-id store-id}))
-            (catch Throwable t
-              (log/warn :datahike/kabel-database-reopen-failed
-                        {:store-id store-id :error (ex-message t)}))))))))
+      (doseq [store-id (distinct (seq ids))]
+        (try
+          ;; Reopen with the stored database settings and local access.
+          (let [store-config (dh-credentials/resolve-store resolver {:id store-id})
+                store (ks/connect-store store-config {:sync? true})
+                stored (try (k/get store :db nil {:sync? true})
+                            (finally (ks/release-store store-config store {:sync? true})))
+                db-config (-> (:config stored) (assoc :store store-config :writer {:backend :self}))
+                conn (d/connect db-config)]
+            (when-let [state (get config routes/report-bus-key)]
+              (routes/register-report-listener! config state conn))
+            (handlers/register-store-for-remote-access! store-id conn server)
+            (log/info :datahike/kabel-database-reopened {:store-id store-id}))
+          (catch Throwable t
+            (log/warn :datahike/kabel-database-reopen-failed
+                      {:store-id store-id :error-class (.getName (class t))})))))))
+
+(defn- tls-handler [url peer-id host port tls]
+  (ring-ws/create-ws-handler!
+   S url peer-id (atom {}) (atom {})
+   {:run-server (fn [handler {:keys [max-ws]}]
+                  (let [server (jetty/run-jetty handler
+                                                (merge tls {:host host :http? false :ssl? true
+                                                            :ssl-port port :join? false
+                                                            :ws-max-text-size max-ws
+                                                            :ws-max-binary-size max-ws}))]
+                    (fn [& _] (.stop server))))}))
 
 (defn start!
   "Start the configured Kabel listener. Returns an owned peer resource or nil."
   [config]
-  (when-let [{:keys [host port peer-id jwt] :as kabel}
+  (when-let [{:keys [host port peer-id jwt tls] :as kabel}
              (:kabel (validate-config config))]
     (let [connections (or (get config routes/connections-key) *connections*)
+          storage (storage-options config kabel)
           bus-state (get config routes/report-bus-key)
-          url     (str "ws://" host ":" port)
-          handler (create-http-kit-handler! S url peer-id (atom {}) (atom {})
-                                            {:server-opts {:ip host}})
+          url     (str (if tls "wss://" "ws://") host ":" port)
+          handler (if tls
+                    (tls-handler url peer-id host port tls)
+                    (create-http-kit-handler! S url peer-id (atom {}) (atom {})
+                                              {:server-opts {:ip host}}))
           server  (peer/server-peer
                    S handler peer-id
                    (comp (sync/server-middleware {:authorize (authorize-sync config)})
@@ -224,21 +253,21 @@
                    cbor/datahike-cbor-middleware)
           served  (remote/serve server {:authorize (authorize-remote config)})]
       (handlers/register-global-handlers!
-       server {:store-config-fn (store-config-fn (assoc config :kabel kabel))
-               :on-connect (when bus-state
-                             #(routes/register-report-listener! config bus-state %))
-               :on-report (when bus-state
-                            #(routes/publish-kabel-report! config bus-state %1 %2))
-               :on-delete (when bus-state #(routes/forget-database! config bus-state %))
-               ;; a go block carries its bindings across parks and the local
-               ;; writer onto its thread, so the request's resolver holds
-               ;; through the whole dispatch
-               :wrap-handler (let [run (routes/request-binding config)]
-                               (fn [handler]
-                                 (fn [arg-map]
-                                   (binding [*connections* connections]
-                                     (run #(handler arg-map))))))})
-      (reopen-databases! config server kabel connections)
+       server (assoc storage
+                     :on-connect (when bus-state
+                                   #(routes/register-report-listener! config bus-state %))
+                     :on-report (when bus-state
+                                  #(routes/publish-kabel-report! config bus-state %1 %2))
+                     :on-delete (when bus-state #(routes/forget-database! config bus-state %))
+                     ;; a go block carries its bindings across parks and the local
+                     ;; writer onto its thread, so the request's resolver holds
+                     ;; through the whole dispatch
+                     :wrap-handler (let [run (routes/request-binding config)]
+                                     (fn [handler]
+                                       (fn [arg-map]
+                                         (binding [*connections* connections]
+                                           (run #(handler arg-map))))))))
+      (reopen-databases! config server kabel connections (:resolve-store storage))
       (<?? S (peer/start server))
       (when-let [peer-ref (get config routes/kabel-peer-key)]
         (reset! peer-ref server))

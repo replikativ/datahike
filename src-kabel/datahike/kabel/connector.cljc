@@ -151,6 +151,24 @@
                             {:type :kabel-missing-store-id
                              :store-config store-config}))
 
+          ;; `:populate-on-connect? false` is REFUSED rather than ignored, and
+          ;; before the store is created or opened, so a refused connect leaves
+          ;; nothing behind. The branch walk below is not only a cache warm-up:
+          ;; the sync handshake that follows sends the frontend's timestamps, and
+          ;; under `:write-policy :frontend-only` the subscription writes into the
+          ;; frontend directly, so a cold frontend would be refilled with the
+          ;; branch's whole reachable state by the sync anyway, over the network
+          ;; instead of from the local backend.
+             ;; nested tiers are checked here too, before anything is created
+             _ (ds/validate-tiered-config! store-config)
+             _ (when (and is-tiered?
+                          (not (true? (get store-config :populate-on-connect? true))))
+                 (throw (ex-info (str ":populate-on-connect? " (pr-str (:populate-on-connect? store-config))
+                                      " is not supported on a kabel-synced tiered "
+                                      "store: the frontend is populated by the branch walk that the sync "
+                                      "handshake depends on. Remove the option.")
+                                 {:type :store/tiered-populate-required :writer :kabel})))
+
           ;; 1. Create or connect to store with Datahike handlers
           ;; For initial connection, store may not exist yet (create-store)
           ;; For reconnection after release, store exists (connect-store)

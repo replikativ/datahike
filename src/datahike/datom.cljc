@@ -6,7 +6,7 @@
              #?(:cljs [goog.array :as garray]))
   #?(:cljs (:require-macros [datahike.datom :refer [combine-cmp]])))
 
-(declare hash-datom equiv-datom seq-datom nth-datom assoc-datom val-at-datom)
+(declare equiv-datom seq-datom nth-datom assoc-datom val-at-datom)
 
 (defprotocol IDatom
   (datom-tx [this])
@@ -20,6 +20,27 @@
   #?(:clj  (clojure.lang.Util/hashCombine x y)
      :cljs (hash-combine x y)))
 
+(defn- value-hash
+  "`hash` of a datom's VALUE, by content for the types datahike treats as
+   values.
+
+   A byte/float/double array hashes by IDENTITY, and that leaks out of memory:
+   `:hash` on a database is a SUM of datom hashes, so a database holding an
+   array had a `:hash` that no recomputation could reproduce — measured, two
+   loads of the same stored database recompute to different numbers. The
+   `:build-indexes?` import path recomputes exactly this way, which is why a
+   rebuilt array database could not be `:hash`-equal to its source.
+
+   `wrap-comparable` is identity for every non-array value, so scalars hash
+   exactly as before — no existing array-free database changes by one bit."
+  [v]
+  (if (da/value-array? v) (hash (da/wrap-comparable v)) (hash v)))
+
+(defn- hash-datom [e a v]
+  (-> (hash e)
+      (combine-hashes (hash a))
+      (combine-hashes (value-hash v))))
+
 (deftype Datom #?(:clj  [^long e a v ^long tx ^:unsynchronized-mutable ^int _hash]
                   :cljs [^number e a v ^number tx ^:mutable ^number _hash])
   IDatom
@@ -28,8 +49,8 @@
 
   #?@(:cljs
       [IHash
-       (-hash [d] (if (zero? _hash)
-                    (set! _hash (hash-datom d))
+       (-hash [_] (if (zero? _hash)
+                    (set! _hash (hash-datom e a v))
                     _hash))
        IEquiv
        (-equiv [d o] (and (instance? Datom o) (equiv-datom d o)))
@@ -59,9 +80,9 @@
                                          opts [(.-e d) (.-a d) (.-v d) (datom-tx d) (datom-added d)]))]
       :clj
       [Object
-       (hashCode [d]
+       (hashCode [_]
                  (if (zero? _hash)
-                   (let [h (int (hash-datom d))]
+                   (let [h (int (hash-datom e a v))]
                      (set! _hash h)
                      h)
                    _hash))
@@ -104,27 +125,6 @@
   ([e a v tx added] (Datom. e a v (if added tx (- tx)) 0)))
 
 (defn datom? [x] (instance? Datom x))
-
-(defn- value-hash
-  "`hash` of a datom's VALUE, by content for the types datahike treats as
-   values.
-
-   A byte/float/double array hashes by IDENTITY, and that leaks out of memory:
-   `:hash` on a database is a SUM of datom hashes, so a database holding an
-   array had a `:hash` that no recomputation could reproduce — measured, two
-   loads of the same stored database recompute to different numbers. The
-   `:build-indexes?` import path recomputes exactly this way, which is why a
-   rebuilt array database could not be `:hash`-equal to its source.
-
-   `wrap-comparable` is identity for every non-array value, so scalars hash
-   exactly as before — no existing array-free database changes by one bit."
-  [v]
-  (if (da/value-array? v) (hash (da/wrap-comparable v)) (hash v)))
-
-(defn- hash-datom [^Datom d]
-  (-> (hash (.-e d))
-      (combine-hashes (hash (.-a d)))
-      (combine-hashes (value-hash (.-v d)))))
 
 (defn- equiv-datom [^Datom d ^Datom o]
   (and (== (.-e d) (.-e o))

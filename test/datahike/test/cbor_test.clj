@@ -252,3 +252,67 @@
           "the old name must NOT construct a Datom")
       (is (bdata/tagged-frame? back)
           "it degrades to a carrier, which is boring's contract for a name no registry resolves"))))
+
+;; ---------------------------------------------------------------------------
+;; What the wire carries of the config
+;; ---------------------------------------------------------------------------
+
+(def ^:private secret "dummy-password-wire-5d21")
+
+(defn- bytes-contain? [^bytes bs ^String s]
+  (let [needle (.getBytes s "UTF-8")
+        n (alength needle)]
+    (boolean (some (fn [i] (java.util.Arrays/equals
+                            (java.util.Arrays/copyOfRange bs (int i) (int (+ i n))) needle))
+                   (range 0 (inc (- (alength bs) n)))))))
+
+(defn- with-secrets
+  "`db` as a process holding store credentials and a writer token sees it."
+  [db]
+  (-> db
+      (assoc-in [:config :store :password] secret)
+      (assoc-in [:config :writer] {:backend :self :token secret})
+      (assoc-in [:config :remote-peer] {:token secret})
+      (assoc-in [:config :store-cache-size] 4242)))
+
+(deftest the-wire-never-carries-the-senders-store-access-or-writer
+  (testing "A DB or TxReport goes to remote peers, including browser clients.
+            The sending process's store credentials, writer settings and
+            cache sizes must not go with it; a peer needs only the store id
+            and the settings the database was created with."
+    (let [conn (with-db)
+          store-config (get-in (:config @conn) [:store])]
+      (dcbor/register-store! store-config (:store @conn))
+      (try
+        (let [reg (dcbor/registry)
+              db (with-secrets (d/db conn))
+              bs (boring/encode db {:registry reg})]
+          (is (not (bytes-contain? bs secret)) "no credential in the encoded DB")
+          (testing "and the peer still finds its store and answers queries"
+            (let [back (boring/decode bs {:registry reg})]
+              (is (instance? datahike.db.DB back))
+              (is (= store-id (get-in back [:config :store :id])))
+              (is (= (:keep-history? cfg) (get-in back [:config :keep-history?])))
+              (is (nil? (get-in back [:config :writer])))
+              (is (nil? (get-in back [:config :store :password])))
+              (is (nil? (get-in back [:config :store :path])))
+              (is (= entity-count (count (d/q '[:find ?n :where [?e :name ?n]] back)))))))
+        (testing "a TxReport's DBs are cleaned the same way"
+          (let [reg (dcbor/registry)
+                report (-> (d/transact conn [{:name "Erin" :age 30}])
+                           (update :db-before with-secrets)
+                           (update :db-after with-secrets))
+                bs (boring/encode report {:registry reg})]
+            (is (not (bytes-contain? bs secret)))
+            (let [back (boring/decode bs {:registry reg})]
+              (doseq [k [:db-before :db-after]]
+                (testing (str k)
+                  (let [c (get-in back [k :config])]
+                    (is (= store-id (get-in c [:store :id])))
+                    (is (= :file (get-in c [:store :backend])))
+                    (is (= (:branch (:config @conn)) (:branch c)) "branch kept")
+                    (is (every? #(not (contains? c %))
+                                [:writer :remote-peer :store-cache-size :search-cache-size]))))))))
+        (finally
+          (dcbor/unregister-store! store-config)
+          (d/release conn))))))

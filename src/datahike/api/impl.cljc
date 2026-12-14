@@ -174,13 +174,14 @@
      ;; Operation provenance is carried only as far as writer-side transaction
      ;; predicates. Pure `with` has no writer boundary to perform that cleanup,
      ;; so keep its public report Datomic-shaped here.
-     (dissoc (dbt/transact-tx-data (db/map->TxReport
-                                    {:db-before db
-                                     :db-after  db
-                                     :tx-data   []
-                                     :tempids   {}
-                                     :tx-meta   tx-meta}) tx-data tx-options)
-             :datahike/tx-ops))))
+     (-> (dbt/transact-tx-data (db/map->TxReport
+                                {:db-before db
+                                 :db-after  db
+                                 :tx-data   []
+                                 :tempids   {}
+                                 :tx-meta   tx-meta}) tx-data tx-options)
+         (dissoc :datahike/tx-ops)
+         (update :db-after db/new-snapshot)))))
 
 (defn db-with [db tx-data]
   (:db-after (with db tx-data)))

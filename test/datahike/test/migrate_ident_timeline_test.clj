@@ -42,7 +42,6 @@
 
 (defn- rename! [conn from to]
   (let [aid (:db/id (d/entity @conn from))]
-    ;; retract-then-add: the one spelling that retires the old ident (#966)
     (d/transact conn [[:db/retract aid :db/ident from]
                       [:db/add aid :db/ident to]])
     aid))

@@ -47,6 +47,34 @@
                           "-Xlint:deprecation"]})
    (println "Done.")))
 
+(defn compile-java-tests
+  "Compile the Java API's JUnit tests against the compiled API.
+
+   tools.build's javac puts only the dependencies' paths on the classpath, not
+   the project's own :paths, so it cannot see target/classes; and it reports
+   compiler errors without failing. Call javac directly with the whole basis
+   classpath instead, and fail on a non-zero exit."
+  [{:keys [class-dir java-src-dirs] :as project-config}]
+  (print (str "Compiling Java tests saving them to '" class-dir "'..."))
+  (fs/create-dirs class-dir)
+  (let [classpath (str/join java.io.File/pathSeparator
+                            (:classpath-roots (basis project-config)))
+        sources (->> java-src-dirs
+                     (mapcat #(fs/glob % "**.java"))
+                     (map str))
+        args (into ["--release" "8" "-classpath" classpath "-d" class-dir] sources)
+        args-file (fs/create-temp-file {:prefix "datahike-javac-" :suffix ".args"})]
+    (try
+      ;; The full test classpath can exceed Windows' command-line limit.
+      ;; Quote each argument and escape backslashes for javac's argument-file parser.
+      (spit (str args-file) (str/join "\n" (map pr-str args)))
+      (let [{:keys [exit]} @(p/process ["javac" (str "@" args-file)] {:inherit true})]
+        (when-not (zero? exit)
+          (throw (ex-info "Compiling the Java tests failed" {:exit exit}))))
+      (finally
+        (fs/delete-if-exists args-file))))
+  (println "Done."))
+
 (defn compile-clojure [{:keys [class-dir src-dirs compile-opts] :as project-config}]
   (print (str "Compiling Clojure namespaces saving them to '" class-dir "'..."))
   (b/compile-clj (cond-> {:src-dirs src-dirs

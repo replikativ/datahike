@@ -4,7 +4,8 @@
   (:require #?@(:clj [[cognitect.transit :as transit]
                       [jsonista.core :as j]
                       [datahike.json :as json :refer [json-base-handlers]]])
-            [datahike.datom :as dd])
+            [datahike.datom :as dd]
+            #?(:clj [konserve.secret :as secret]))
   #?(:clj
      (:import [clojure.lang IDeref]
               [datahike.datom Datom]
@@ -155,7 +156,9 @@
 
 #?(:clj
    (do
-     (def transit-write-handlers {datahike.remote.RemoteConnection   (transit/write-handler "datahike/Connection" #(:store-id %))
+     (def transit-write-handlers {konserve.secret.Secret      (transit/write-handler "konserve.secret/Secret" secret/refuse-serialization)
+                                  konserve.secret.SecretRef   (transit/write-handler "konserve/secret" secret/ref-data)
+                                  datahike.remote.RemoteConnection   (transit/write-handler "datahike/Connection" #(:store-id %))
                                   datahike.datom.Datom               (transit/write-handler "datahike/Datom" datom-as-vec)
                                   datahike.remote.RemoteDB           (transit/write-handler "datahike/DB" map-without-remote)
                                   datahike.remote.RemoteHistoricalDB (transit/write-handler "datahike/HistoricalDB" map-without-remote)
@@ -170,7 +173,9 @@
                              ;; :eid only.
                                   datahike.remote.RemoteEntity       (transit/write-handler "datahike/Entity" map-without-remote)})
 
-     (def transit-read-handlers {"datahike/Connection"   (transit/read-handler remote-connection)
+     (def transit-read-handlers {"konserve.secret/Secret" (transit/read-handler secret/refuse-serialization)
+                                 "konserve/secret" (transit/read-handler secret/data-ref)
+                                 "datahike/Connection"   (transit/read-handler remote-connection)
                                  "datahike/Datom"        (transit/read-handler datom-from-vec)
                                  "datahike/TxReport"     (transit/read-handler datahike.db/map->TxReport)
                                  "datahike/DB"           (transit/read-handler remote-db)

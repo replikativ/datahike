@@ -26,8 +26,8 @@
                 :created-by "alice"}
                (select-keys entry [:store-id :name :state :created-by])))
         (is (inst? (:created-at entry)))
-        (is (= "REDACTED" (get-in entry [:config :store :password])))
-        (is (= "REDACTED" (get-in entry [:config :store :client-secret])))
+        (is (= {:backend :jdbc :id store-id} (get-in entry [:config :store])))
+        (is (true? (get-in entry [:config ::system/store-access-required?])))
         (is (not (contains? (:config entry) :remote-peer)))
         (is (not (contains? (:config entry) :writer))))
 

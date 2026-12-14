@@ -1,12 +1,13 @@
 (ns datahike.http.system
   "The standalone server's durable catalog and permission database.
 
-   Catalog configs are deliberately redacted before storage: credentials stay
-   in deployment configuration, not in the database they protect."
+   Catalog configs use the same reduced representation as database records.
+   Access settings stay in the process or deployment configuration."
   (:require
    [clojure.string :as str]
    [clojure.edn :as edn]
    [datahike.api :as d]
+   [datahike.credentials :as credentials]
    [datahike.http.routes :as routes]
    [datahike.store :as store]
    [eacl.datahike.schema :as eschema]))
@@ -16,6 +17,7 @@
 (def prepare-delete-key ::prepare-delete!)
 (def delete-key ::delete!)
 (def cancel-delete-key ::cancel-delete!)
+(def stored-store-key ::stored-store)
 (def conn-key ::conn)
 (def listeners-key ::listeners)
 
@@ -126,16 +128,21 @@
 (defn- principal-id [principal]
   (or (:sub principal) "unknown"))
 
-(defn- stored-config [config]
-  (-> config
-      (dissoc :remote-peer :writer)
-      routes/redact
-      pr-str))
+(defn- stored-config
+  "The config a catalog entry keeps: everything but how to reach the server and
+   the store's access details. Identity and settings, such as a file store's
+   `:path`, stay, so the pg listener can reopen the database after a restart."
+  [config]
+  (pr-str (cond-> (-> config
+                      (dissoc :remote-peer :writer ::store-access-required?)
+                      credentials/without-access)
+            (credentials/protected-config? config) (assoc ::store-access-required? true))))
 
 (defn register!
   "Upsert an active catalog entry after a database was created successfully."
   [conn listeners config principal]
-  (let [id (or (store-id config)
+  (let [config (credentials/wrap-config config)
+        id (or (store-id config)
                (throw (ex-info "A cataloged database needs a stable store id"
                                {:type :datahike.http/missing-database-id})))
         lookup [:datahike.system.database/id id]
@@ -223,6 +230,14 @@
   (try
     (edn/read-string value)
     (catch Exception _ nil)))
+
+(defn stored-store
+  "The store config, without access, that the active catalog entry for
+   `store-id` keeps; nil if there is none."
+  [conn store-id]
+  (let [entry (d/entity @conn [:datahike.system.database/id (str store-id)])]
+    (when (= :active (:datahike.system.database/state entry))
+      (:store (parse-stored-config (:datahike.system.database/config entry))))))
 
 (defn- entry-ref [{:keys [e store-id name state]}]
   {:e e :store-id store-id :name name :state state})
@@ -330,7 +345,8 @@
                  register-key (partial register! conn listeners)
                  prepare-delete-key (partial prepare-delete! conn listeners)
                  delete-key (partial mark-deleted! conn listeners)
-                 cancel-delete-key (partial cancel-delete! conn listeners))))
+                 cancel-delete-key (partial cancel-delete! conn listeners)
+                 stored-store-key (partial stored-store conn))))
     config))
 
 (defn close! [config]

@@ -4,7 +4,20 @@ setup: true
 
 orbs:
   tools: replikativ/clj-tools@0
-  continuation: circleci/continuation@2.0
+  continuation: circleci/continuation@2.0.1
+
+commands:
+  halt-unless-release-relevant:
+    steps:
+      - run:
+          name: Skip release when only skip-listed paths changed
+          command: |
+            cd /home/circleci/replikativ
+            relevant=$(.circleci/scripts/release-relevant.sh)
+            if [ "$relevant" != "true" ]; then
+              echo "Only paths defined in .circleci/release-skip-paths changed; no release."
+              circleci-agent step halt
+            fi
 
 jobs:
   setup:
@@ -166,6 +179,15 @@ jobs:
       - run:
           name: Planner regression (compiled-vs-base ratio gate)
           command: bb planner-bench --assert
+          no_output_timeout: 10m
+  footprint:
+    executor: tools/clojurecli
+    steps:
+      - attach_workspace:
+          at: /home/circleci
+      - run:
+          name: Storage footprint gate (bytes and objects against the baseline)
+          command: bb footprint --assert
           no_output_timeout: 10m
   hitchhiker-tree-test:
     executor: tools/clojurecli
@@ -421,6 +443,7 @@ jobs:
     steps:
       - attach_workspace:
           at: /home/circleci
+      - halt-unless-release-relevant
       - run:
           name: Deploy to clojars
           command: bb clojars
@@ -429,11 +452,12 @@ jobs:
           command: bb http-server-clojars
   npm-publish:
     docker:
-      - image: cimg/node:22.14
+      - image: cimg/node:22.23.5
     working_directory: /home/circleci/replikativ
     steps:
       - attach_workspace:
           at: /home/circleci
+      - halt-unless-release-relevant
       - run:
           name: Install OIDC-capable npm CLI
           command: sudo npm install --global npm@^11.5.1
@@ -455,6 +479,7 @@ jobs:
     steps:
       - attach_workspace:
           at: /home/circleci
+      - halt-unless-release-relevant
       - run:
           name: Release jar on GitHub
           command: |
@@ -508,6 +533,10 @@ workflows:
           requires:
             - build
       - planner-regression:
+          context: ghcr-read-package
+          requires:
+            - build
+      - footprint:
           context: ghcr-read-package
           requires:
             - build
@@ -565,6 +594,7 @@ workflows:
             - persistent-set-test
             - persistent-set-test-base-engine
             - planner-regression
+            - footprint
             - hitchhiker-tree-test
             - backward-compatibility-test
             - datomic-test

@@ -3,8 +3,11 @@
    Classifies clauses, extracts variable dependencies, and detects
    pushable predicates."
   (:require
+   [clojure.walk :as walk]
    [datahike.db.utils :as dbu]
-   [datahike.db.interface :as dbi]))
+   [datahike.db.interface :as dbi]
+   [datahike.query.resolve :as qr]
+   [replikativ.logging :as log]))
 
 #?(:clj (set! *warn-on-reflection* true))
 
@@ -16,6 +19,38 @@
   [x]
   (and (symbol? x)
        (= \? (first (name x)))))
+
+(defn required-rule-params [head]
+  (when (vector? (second head)) (second head)))
+
+(defn rule-params
+  "Positional formals of a rule head, including the leading required inputs."
+  [head]
+  (if-let [inputs (required-rule-params head)]
+    (concat inputs (nnext head))
+    (rest head)))
+
+(defn rule-signature [head]
+  [(count (rule-params head)) (count (required-rule-params head))])
+
+(defn required-call-vars [branches args]
+  (when-let [inputs (seq (required-rule-params (ffirst branches)))]
+    (when-not (= (count args) (count (rule-params (ffirst branches))))
+      (log/raise "Wrong number of rule arguments for " (ffirst branches)
+                 {:error :query/rules :head (ffirst branches) :args args}))
+    (into #{} (filter free-var?) (take (count inputs) args))))
+
+(defn rename-rule-vars
+  "Substitute head variables and give local variables a fresh name. Keep literal
+   subtrees intact so renaming cannot change their collection type or metadata."
+  [form replacements seqid]
+  (letfn [(rename [x]
+            (cond
+              (free-var? x) (or (get replacements x) (symbol (str (name x) "__auto__" seqid)))
+              (coll? x) (let [renamed (walk/walk rename identity x)]
+                          (if (= x renamed) x renamed))
+              :else x))]
+    (rename form)))
 
 (defn extract-vars
   "Extract all free variables from a clause form."
@@ -62,6 +97,67 @@
   (and (symbol? sym)
        #?(:clj (.startsWith (name sym) "$")
           :cljs (= (subs (name sym) 0 1) "$"))))
+
+(defn external-engine-meta
+  "If fn-sym is a namespaced symbol the query function resolver admits and
+   that resolves to a var with
+   :datahike/external-engine metadata, return that metadata. Else nil."
+  [fn-sym]
+  #?(:cljs nil
+     :clj (when (and (symbol? fn-sym) (namespace fn-sym))
+            (try
+              (when-some [v (when (qr/*symbol-resolver* fn-sym) (resolve fn-sym))]
+                (:datahike/external-engine (meta v)))
+              (catch Exception e
+                (log/debug :datahike/external-engine-meta-failed {:fn-sym fn-sym :error (.getMessage e)})
+                nil)))))
+
+(defn external-binding-vars
+  "Output variables in the column order an external engine returns."
+  [binding]
+  (cond
+    (and (sequential? binding) (= '... (second binding))) [(first binding)]
+    (and (sequential? binding) (sequential? (first binding))) (first binding)
+    :else [binding]))
+
+(defn literal-function-binding?
+  "A named function binding that can be evaluated without any query inputs.
+   Unquoted symbols are resolved from the execution context. Other arguments
+   follow the same literal rules as the function evaluator."
+  [clause]
+  (and (vector? clause)
+       (= 2 (count clause))
+       (let [[call] clause]
+         (and (seq? call)
+              (let [[f & args] call]
+                (and (symbol? f)
+                     (not (or (free-var? f) (source? f)))
+                     (every? #(not (or (symbol? %) (nested-expr-arg? %))) args)
+                     ;; External operators also consume the current relation.
+                     (not (external-engine-meta f))))))))
+
+(defn- lookup-ref-form? [form]
+  (and (sequential? form) (= 2 (count form))
+       (let [attr (first form)]
+         (or (keyword? attr) (string? attr) (number? attr)))))
+
+(defn pattern-head?
+  "An entity slot can contain a scalar or a literal lookup pair. A call
+   in head position belongs to a predicate or function clause."
+  [head]
+  (or (not (sequential? head)) (lookup-ref-form? head)))
+
+(defn data-pattern? [form]
+  (and (vector? form) (pattern-head? (first form))))
+
+(defn branch-group?
+  "Does this OR branch contain an implicit sequence of clauses? Prefer a
+   datom pattern when lookup refs can fill its entity and attribute slots."
+  [branch]
+  (and (vector? (first branch))
+       (every? sequential? branch)
+       (not (and (lookup-ref-form? (first branch))
+                 (or (nil? (next branch)) (lookup-ref-form? (second branch)))))))
 
 (defn classify-clause
   "Classify a where clause into its type. Returns a map with :type and
@@ -146,7 +242,7 @@
 
     ;; [?e :attr ?v] — data pattern
     (and (sequential? clause)
-         (not (sequential? (first clause))))
+         (pattern-head? (first clause)))
     {:type :pattern
      :clause clause
      :pattern (vec clause)

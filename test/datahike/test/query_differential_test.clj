@@ -551,22 +551,11 @@
    (acyclic) dataset could surface."
   (or (some-> (System/getenv "DATAHIKE_DIFF_CASE_TIMEOUT_MS") parse-long) 5000))
 
-(def ^:private input-modes
-  "How a scalar :in value reaches the planner. The answer must not depend on it.
-   :default keeps it a binding (a one-row relation, rebound per call); :fold writes it
-   into the clauses before planning, as the default did before."
-  {:default {}
-   :fold    {#'q/*fold-scalar-ins* true
-             (requiring-resolve 'datahike.query.execute/*prepared-execution*) false}})
-
-(def ^:private mode-divergences (atom []))
-
 (defn- run-engine
-  ([disable? query db args opts] (run-engine disable? query db args opts :default))
-  ([disable? query db args opts mode]
+  ([disable? query db args opts]
    (let [thunk (fn []
                  (try
-                   (with-bindings (assoc (input-modes mode) #'q/*disable-planner* disable?)
+                   (with-bindings {#'q/*disable-planner* disable?}
                      (let [args' (into [db] (map (fn [a] (if (= ::db2 a) @test-db2 a))) args)]
                        (normalize
                         (if (seq opts)
@@ -714,26 +703,6 @@
                       db (wrap-db (dataset-db (:dataset spec)) (:temporal spec))
                       base (run-engine true query db args opts)
                       planner (run-engine false query db args opts)
-                      ;; INPUT MODE: how a scalar :in value reaches the planner cannot
-                      ;; change an answer. Not asserted on the rebind axis, where the
-                      ;; modes differ for the catalogued reason: with the value folded
-                      ;; in, `[(f ?n) ?n]` has a CONSTANT as its binding target and
-                      ;; raises, while a value kept as a binding unifies — the law.
-                      _ (doseq [mode [:fold]
-                                ;; the opt-in fold still writes the value into a
-                                ;; function's output binding position and raises
-                                :when (not (and (= :fold mode) (:rebind? spec)))
-                                :let [r (run-engine false query db args opts mode)]]
-                          (do
-                            (when (not= r planner)
-                              (swap! mode-divergences conj {:mode mode :query query :args args}))
-                            (is (= planner r)
-                                (str "the answer depends on the scalar input mode " mode
-                                     " — " (pr-str query) " args " (pr-str args)
-                                     " opts " (pr-str opts) " temporal " (:temporal spec)
-                                     " dataset " (:dataset spec)
-                                     "\n  default: " (pr-str planner)
-                                     "\n  " mode ": " (pr-str r)))))
                       oracle (when (not= "off" oracle-mode)
                                (run-oracle query db args))
                       ;; The rebind axis violates ONE law (an output binding

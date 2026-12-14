@@ -76,7 +76,7 @@
   "Start configured nREPL and update `status`. Returns an owned resource map,
    or nil when nREPL is disabled. Configuration must already be validated."
   [configured-config public-config connections status]
-  (when-let [{:keys [port bind socket]} (:nrepl public-config)]
+  (when-let [{:keys [port bind socket]} (:nrepl configured-config)]
     (let [context {:configured-config configured-config
                    :config public-config
                    :connections connections}

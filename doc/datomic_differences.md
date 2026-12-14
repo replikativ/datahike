@@ -124,3 +124,16 @@ server resolves only a curated pure subset of `clojure.core`, `clojure.string`
 and functions registered with `datahike.query.resolve/register-fn!` or
 `register-ns!`, the counterpart of the ion allow-list; see
 [http-routes.md](http-routes.md#query-functions).
+
+## Ident bindings in queries
+
+Datahike and Datomic both allow a bound keyword to name an entity in a later
+pattern. Datahike returns no match when the ident is missing, or when a numeric
+entity id is subsequently compared with a stored keyword. Datomic reports an
+error in the recorded cases.
+
+When a scan first binds an attribute variable, Datahike projects the stored
+attribute representation. With keyword attributes, `[?e ?a "alice"]` can bind
+`?a` to `:name`. Datomic and Datahike with attribute refs enabled bind its
+numeric id. An explicit input retains its own representation in both Datahike
+storage modes. See [Ident bindings](query-engine.md#ident-bindings).
