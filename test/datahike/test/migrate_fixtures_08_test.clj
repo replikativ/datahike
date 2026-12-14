@@ -14,6 +14,7 @@
             [datahike.api :as d]
             [datahike.migrate :as m]
             [datahike.test.migrate-fixtures-08-gen :as gen]
+            [datahike.versioning :as dv]
             [konserve.core :as k]))
 
 (defn- read-expected [dir]
@@ -123,10 +124,35 @@
   (restore-and-check! (fixture-dir "read-mode") (spec-of "read-mode")))
 
 (deftest branches-fixture
-  (testing "each branch's dump restores on its own. The commit graph (the fork,
-            the merge's parents) is NOT in a 0.8 dump; see the generator."
-    (doseq [b ["db" "feature"]]
-      (restore-and-check! (io/file (fixture-dir "branches") b) (spec-of "branches")))))
+  (testing "the commit-graph dump: every head restores under its name with its
+            content, and the graph (fork, merge parents with the first parent
+            first, the empty commit, the reset with its dropped keyword
+            parent) has the generator's shape"
+    (let [dir (fixture-dir "branches")
+          spec (spec-of "branches")
+          expected (read-expected dir)
+          manifest (edn/read-string (slurp (io/file dir "manifest.edn") :encoding "UTF-8"))
+          cfg (target-cfg (get-in expected [:heads :db]))]
+      (d/create-database cfg)
+      (let [conn (d/connect cfg)]
+        (try
+          (let [report (m/import-db conn (str dir) (import-opts spec))
+                store (:store @conn)
+                cm (:commit-map report)
+                back (into {} (map (fn [[old new]] [new old])) cm)
+                pos (zipmap (map :id (:commits manifest)) (range))]
+            (is (true? (:verified? report)))
+            (is (= (set (keys (:heads expected))) (set (dv/branches conn))) "branch names")
+            (is (= (:graph expected)
+                   (gen/graph-summary store manifest cm (comp pos back)))
+                "graph shape")
+            (doseq [[b exp] (:heads expected)]
+              (let [actual (gen/summarize-fixture (dv/branch-as-db store b) spec)]
+                (doseq [k (keys exp)]
+                  (is (= (get exp k) (get actual k)) (str b " " k))))))
+          (finally
+            (d/release conn)
+            (d/delete-database cfg)))))))
 
 (deftest valid-time-fixture
   (restore-and-check! (fixture-dir "valid-time") (spec-of "valid-time")))

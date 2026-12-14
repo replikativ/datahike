@@ -55,12 +55,18 @@
                      refuses.
      read-mode       :schema-flexibility :read, one declared unique attribute and
                      undeclared ones of several types.
-     branches        :db and :feature forked from it, a commit on each, a merge!
-                     into :db; each branch exported on its own (`db/`,
-                     `feature/`). NOT captured: the commit graph — the fork
-                     point, the merge's parents, commit ids, even the branch
-                     name; the manifest does not say which branch it is. A 0.8
-                     dump is one branch's linear history.
+     branches        a COMMIT-GRAPH dump (`export-graph`, format version 2):
+                     :db and :feature forked from it, a commit on each side,
+                     a merge! into :db, an empty commit (no transaction) after
+                     it, and :snapshot, force-branch!ed to :feature's value
+                     with the parent given as the keyword :feature — a reset
+                     whose only parent is dropped and reported. Commit ids are
+                     pinned (`hasch.core/squuid`'s clock), so the manifest is
+                     reproducible. `expected.edn` holds each head's content
+                     under `:heads` and the graph under `:graph`: heads,
+                     commits, parents and report entries by POSITION in the
+                     manifest's commit list, each commit with the instants of
+                     the transactions it adds — no commit or transaction ids.
      pg-shapes       what pg-datahike writes (reproduced with plain transactions,
                      :keep-history? false as its SQL CREATE DATABASE uses): NUMERIC
                      NaN/Infinity/-Infinity as the reserved BigDecimals 3E+200000,
@@ -617,7 +623,9 @@
 
 (defn- build-branches!
   "Main :db and a :feature branch forked from it, a commit on each side, then a
-   merge of :feature into :db. Returns the connections to export, by branch."
+   merge of :feature into :db, an empty commit, and :snapshot reset to
+   :feature's value with a keyword parent. The graph dump is written from
+   `conn`."
   [conn cfg]
   (tx! conn 1 [{:db/ident :b/key :db/valueType :db.type/string :db/cardinality :db.cardinality/one
                 :db/unique :db.unique/identity}
@@ -632,7 +640,11 @@
     (dv/merge! conn #{:feature}
                [{:b/key "feature-only" :b/val 30} {:db/id [:b/key "shared"] :b/side :feature}]
                {:db/txInstant (t 6)})
-    {"db" conn "feature" feature}))
+    ;; a commit that adds no transaction
+    @(d/load-entities conn [])
+    (dv/force-branch! @feature :snapshot #{:feature})
+    (d/release feature)
+    conn))
 
 (def ^:private branch-queries
   [{:name "keys" :query '[:find ?k ?v :where [?e :b/key ?k] [(get-else $ ?e :b/val -1) ?v]]}
@@ -766,7 +778,7 @@
    {:dir "read-mode" :store-n 5 :config (assoc base-cfg :schema-flexibility :read) :build build-read!
     :export {:history? true} :queries read-queries}
    {:dir "branches" :store-n 6 :config base-cfg :build build-branches! :branches? true
-    :export {:history? true} :queries branch-queries}
+    :export {} :queries branch-queries}
    {:dir "pg-shapes" :store-n 7 :config (assoc base-cfg :keep-history? false) :build build-pg!
     :export {} :queries pg-queries}
    {:dir "valid-time" :store-n 9 :config base-cfg :build build-valid-time!
@@ -862,14 +874,73 @@
     (with-redefs [hasch.core/uuid (fn ([] (java.util.UUID. 0x0800 (swap! n inc)))
                                     ([x] (orig x)))
                   dt/get-date (constantly (java.util.Date. (long base-ms)))]
-      (m/export-db db dir opts))))
+      (if (instance? clojure.lang.IDeref db)
+        (m/export-graph db dir opts)
+        (m/export-db db dir opts)))))
+
+(defn- pinned-squuid
+  "`hasch.core/squuid` on the pinned clock: a commit id is the content uuid
+   with the time in its top bits, and the wall-clock second made the graph
+   manifest differ on every run."
+  ([] (pinned-squuid (java.util.UUID/randomUUID)))
+  ([^java.util.UUID u]
+   (java.util.UUID. (bit-or (bit-shift-left (quot (long base-ms) 1000) 32)
+                            (bit-and 0x00000000ffffffff (.getMostSignificantBits u)))
+                    (.getLeastSignificantBits u))))
+
+(defn graph-summary
+  "The commit graph of a graph dump without commit or transaction ids, as
+   `store` holds it: the heads, and per commit of the manifest (by position)
+   its role, its parents by position (as `store` records them, so a restore is
+   checked by what it wrote), its first parent, and the instants of the
+   transactions it adds over its first parent (all of them for a root or a
+   reset). `id-of` maps a manifest commit id to the one in `store`; `pos-of`
+   maps a commit id in `store` to its position."
+  [store manifest id-of pos-of]
+  (let [commits (:commits manifest)
+        pos (zipmap (map :id commits) (range))
+        insts (fn [db low high]
+                (vec (for [tx (range (inc (long low)) (inc (long high)))
+                           :let [dd (first (d/datoms db :eavt tx :db/txInstant))]
+                           :when dd]
+                       (:v dd))))]
+    {:heads (into (sorted-map) (map (fn [[b c]] [b (pos c)])) (:heads manifest))
+     :commits (vec (for [{:keys [id role parents]} commits
+                         :let [cid (id-of id)
+                               db (dv/commit-as-db store cid)
+                               fp (when-not (#{:reset :root} role) (first parents))
+                               low (if fp (:max-tx (dv/commit-as-db store (id-of fp))) 536870912)]]
+                     {:role role
+                      :parents (vec (sort (keep pos-of (get-in (k/get store cid nil {:sync? true})
+                                                               [:meta :datahike/parents]))))
+                      :first-parent (some-> fp pos)
+                      :txs (insts db low (:max-tx db))}))
+     :report (into (sorted-map)
+                   (for [[k v] (:report manifest)]
+                     [k (if (sequential? v)
+                          (mapv (fn [e] (cond-> e
+                                          (contains? e :commit) (update :commit pos)
+                                          (uuid? (:parent e)) (update :parent pos)))
+                                v)
+                          v)]))}))
 
 (defn- source-cfg [spec]
   (assoc (:config spec) :store (merge (store-cfg (:store-n spec)) (:store spec))))
 
 (defn- generate-one! [spec]
   (let [cfg (source-cfg spec)
-        dir (io/file root (:dir spec))]
+        dir (io/file root (:dir spec))
+        orig-squuid hasch.core/squuid
+        orig-uuid hasch.core/uuid]
+    ;; the graph dump names commits, and a commit id hashes the database's
+    ;; `:datahike/id` (a random uuid at creation) and takes squuid's clock:
+    ;; pin both from the creation commit on
+    (when (:branches? spec)
+      (let [n (atom 0)]
+        (alter-var-root #'hasch.core/uuid
+                        (constantly (fn ([] (java.util.UUID. 0x0900 (swap! n inc)))
+                                      ([x] (orig-uuid x))))))
+      (alter-var-root #'hasch.core/squuid (constantly pinned-squuid)))
     (delete-tree! scriptum-path)
     (when (d/database-exists? cfg) (d/delete-database cfg))
     (d/create-database cfg)
@@ -877,13 +948,15 @@
       (try
         (delete-tree! dir)
         (if (:branches? spec)
-          (let [conns ((:build spec) conn cfg)]
-            (doseq [[b c] conns]
-              (let [bdir (io/file dir b)]
-                (pinned-export! @c (str bdir) (:export spec))
-                (write-edn! (io/file bdir "expected.edn")
-                            (assoc (summarize-fixture @c spec) :branch (keyword b)))))
-            (doseq [[b c] conns :when (not= b "db")] (d/release c)))
+          (do ((:build spec) conn cfg)
+              (let [man (pinned-export! conn (str dir) (:export spec))
+                    store (:store @conn)]
+                (write-edn! (io/file dir "expected.edn")
+                            {:heads (into (sorted-map)
+                                          (for [b (keys (:heads man))]
+                                            [b (summarize-fixture (dv/branch-as-db store b) spec)]))
+                             :graph (graph-summary store man identity
+                                                   (zipmap (map :id (:commits man)) (range)))})))
           (do ((:build spec) conn)
               (pinned-export! @conn (str dir) (:export spec))
               (write-edn! (io/file dir "expected.edn")
@@ -893,7 +966,9 @@
           (d/release conn)
           (d/delete-database cfg)
           (when-let [p (get-in cfg [:store :path])] (delete-tree! p))
-          (delete-tree! scriptum-path))))))
+          (delete-tree! scriptum-path)
+          (alter-var-root #'hasch.core/squuid (constantly orig-squuid))
+          (alter-var-root #'hasch.core/uuid (constantly orig-uuid)))))))
 
 (defn generate!
   "Regenerate every fixture (or the ones whose `:dir` is in `only`)."
