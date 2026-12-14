@@ -118,6 +118,23 @@
       (refuse!))
     cfg))
 
+(defn- snapshot-locations
+  "Resolve only references that name a destination. Keep the wrapped value
+   with the connection so later lookups compare the actual locations, even
+   when each lookup constructs a fresh function or a reference changes."
+  [store]
+  (walk/postwalk
+   (fn [x]
+     (if (map? x)
+       (reduce (fn [m k]
+                 (let [v (get m k)]
+                   (if (secret/ref? v)
+                     (assoc m k (secret/secret (secret/reveal v)))
+                     m)))
+               x location-keys)
+       x))
+   store))
+
 (defn resolve-store
   "A configured resolver owns every store. Never merge client options into
    its result or fall back to a client location on a miss."
@@ -130,7 +147,9 @@
       (when-not (and (map? resolved) (keyword? (:backend resolved))
                      (not (managed? resolved)) (= id (get resolved :id id)))
         (refuse!))
-      (ks/wrap-credentials (assoc resolved :id id)))
+      (try
+        (snapshot-locations (ks/wrap-credentials (assoc resolved :id id)))
+        (catch #?(:clj Exception :cljs :default) _ (refuse!))))
     (if (managed? store) (refuse!) store)))
 
 (defn store-error

@@ -102,12 +102,15 @@
          (stores/assign create-database
                         (assoc (or client-config {}) :store listener-store)))))))
 
-(defn- store-config-fn [{:keys [resolve-store create-database] :as config}]
-  (if resolve-store
-    (fn [id _]
-      (let [store (dh-credentials/resolve-store resolve-store {:id id})]
-        (:store (stores/assign (select-keys create-database [:backends]) {:store store}))))
-    (listener-store-config-fn config)))
+(defn- store-config-fn [config operation]
+  (let [{:keys [resolve-store create-database] :as config}
+        (cond-> config
+          (not= operation :create) (update :create-database dissoc :backends))]
+    (if resolve-store
+      (fn [id _]
+        (let [store (dh-credentials/resolve-store resolve-store {:id id})]
+          (:store (stores/assign (select-keys create-database [:backends]) {:store store}))))
+      (listener-store-config-fn config))))
 
 (defn- remote-name
   "The function a call names, as the symbol kabel resolves it to: kabel
@@ -213,9 +216,9 @@
                 (some->> (io/file (:path store)) .listFiles
                          (filter #(.isDirectory ^java.io.File %))
                          (keep #(parse-uuid (.getName ^java.io.File %))))))
-        config-fn (store-config-fn (assoc config :kabel kabel))]
+        config-fn (store-config-fn (assoc config :kabel kabel) :reopen)]
     (binding [*connections* connections]
-      (doseq [store-id (distinct ids)]
+      (doseq [store-id (distinct (seq ids))]
         (try
           ;; Reopen with the stored database settings and local access.
           (let [store-config (config-fn store-id nil)
@@ -263,7 +266,8 @@
                    cbor/datahike-cbor-middleware)
           served  (remote/serve server {:authorize (authorize-remote config)})]
       (handlers/register-global-handlers!
-       server {:store-config-fn (store-config-fn (assoc config :kabel kabel))
+       server {:store-config-fn (store-config-fn (assoc config :kabel kabel) :delete)
+               :create-store-config-fn (store-config-fn (assoc config :kabel kabel) :create)
                :on-connect (when bus-state
                              #(routes/register-report-listener! config bus-state %))
                :on-report (when bus-state

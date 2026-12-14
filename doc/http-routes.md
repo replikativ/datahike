@@ -824,18 +824,20 @@ checklist grew out of Alex Oloo's proposal in
 
 ### Store credentials
 
-Each process that opens a store supplies its own access. A remote-only client
-needs the store UUID and its Datahike login. A distributed reader also needs
-local read access. The transactor opens the same store with write access.
+Each process that opens a store supplies its own access. The store UUID is
+enough to look up storage. A remote-only client also supplies its Datahike
+login and any required nondefault database settings. A distributed reader
+needs local read access. The transactor opens the same store with write access.
 The two processes can use different accounts. For encrypted data they must
 agree on the encryption settings and key.
 
 #### Register storage on the server
 
 Pass `:resolve-store` to `datahike.http.server/start-server` or
-`datahike.http.routes/handler` in the host application. This is a Clojure
-function. It receives one UUID and returns a complete Konserve store map
-or nil for an unknown database. For example, a server with an existing
+`datahike.http.routes/handler` in the host application. The resolver
+is a Clojure function that receives one UUID and returns a complete Konserve
+store map or nil for an unknown database. A standalone `server.edn` file
+cannot define this function. For example, a server with an existing
 encrypted file store could add these options to its authenticated configuration.
 
 ```clojure
@@ -855,22 +857,33 @@ The server supplies `:id` if omitted. A different ID, a failed lookup or
 an unknown UUID refuses the operation. Authorization still decides who may
 access each UUID. A configured resolver owns **all** stores on that server.
 The server ignores client storage settings and checks the resolved backend
-against the `:create-database` policy’s `:backends` set. Choose either a resolver or a
-`:create-database :store` template.
+against the `:create-database` policy’s `:backends` set. Choose either a
+resolver or a `:create-database :store` template.
 
 For a hosted service with customer-owned S3 buckets, register the bucket,
 prefix and server access in the service's provisioning flow. Use the UUID
 to retrieve that registration. The service can use its own role or a
 deployment-managed secret. Datahike has no credential upload endpoint.
 Keep registrations stable across restarts and release existing connections
-before changing access or moving storage.
+before changing access or moving storage. When a reference supplies the
+location itself, such as a JDBC URL or an Azure connection string, the
+server resolves it once per store lookup and keeps the wrapped value on the
+connection. This allows a new lookup function to return the same location.
+Separate password and encryption key references remain deferred until use.
 
 #### Connect from a client
 
 ```clojure
 ;; peer holds the Datahike URL and authentication options.
-(datahike.http.client/connect {:remote-peer peer :store {:id accounts-id}})
+;; This database was created with schema-on-read.
+(datahike.http.client/connect {:remote-peer peer
+                               :store {:id accounts-id}
+                               :schema-flexibility :read})
 ```
+
+Match the database’s logical settings, including `:schema-flexibility` and
+`:keep-history?`, when connecting. Defaults suffice for a database created
+with defaults. The resolver only supplies `:store`.
 
 A distributed reader uses its ordinary local store config and `:writer peer`.
 Datahike wraps strings under known Konserve credential keys. Use
@@ -888,10 +901,13 @@ credentials, secret references and encryption keys. Managed HTTP create
 replies and catalog entries keep the store UUID and marker. The server
 applies `:initial-tx` during creation and omits it from the reply. A distributed
 writer keeps the reader's local store in its create result. The PostgreSQL
-listener resolves managed catalog entries again on startup.
+listener uses the resolver for every catalog entry, including entries from
+earlier deployments. While a resolver is configured, PostgreSQL ignores
+storage overrides and still applies non-storage database settings.
 
 Kabel uses the same resolver for standalone create and delete. List existing
-managed UUIDs under `:kabel :store-ids` to reopen them for dispatch and sync
-on startup. Without a resolver, the listener continues to discover file stores
+managed UUIDs under `:kabel :store-ids` as a vector or set to reopen them for
+dispatch and sync on startup. The creation allowlist applies only to new
+databases. Without a resolver, the listener continues to discover file stores
 under its own root. Embedded Kabel hosts can supply their own
 `:store-config-fn` to `register-global-handlers!`.

@@ -390,10 +390,11 @@
    catalog entry never holds a location only a credential says, such as a
    JDBC URL."
   [config state store-id branch]
-  {:catalog (when-let [stored-store (:datahike.http.system/stored-store config)]
-              (let [store (stored-store store-id)]
-                (when-not (and (:resolve-store config) (credentials/managed? store))
-                  (some-> store without-legacy-markers credentials/destination))))
+  ;; A resolver supersedes legacy catalog locations. Live connections still
+  ;; have to agree with the resolved destination until they are released.
+  {:catalog (when-not (:resolve-store config)
+              (when-let [stored-store (:datahike.http.system/stored-store config)]
+                (some-> (stored-store store-id) without-legacy-markers credentials/destination)))
    :connection (try
                  ;; No lease is held: a concurrent release may close it,
                  ;; which only means it says nothing.

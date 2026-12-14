@@ -319,6 +319,7 @@
      - :on-connect - (fn [conn]) called before a new connection is registered.
      - :on-delete - (fn [store-id]) tears down a database's registrations
        before its storage is deleted.
+     - :create-store-config-fn - Optional create-only replacement for :store-config-fn.
      - :store-config-fn - (fn [store-id client-config] -> store-config)
        Function that returns the server-side store config for a given store-id.
        Default: `default-store-config-fn` which uses the client's store config
@@ -335,6 +336,7 @@
   ([peer] (register-global-handlers! peer {}))
   ([peer opts]
    (let [store-config-fn (or (:store-config-fn opts) default-store-config-fn)
+         create-config   (or (:create-store-config-fn opts) store-config-fn)
          wrap            (or (:wrap-handler opts) identity)
          on-report       (:on-report opts)
          on-connect      (:on-connect opts)
@@ -343,7 +345,7 @@
      (remote/register! 'datahike.kabel/dispatch
                        (wrap #(dispatch-handler % on-report)))
      (remote/register! 'datahike.kabel/create-database
-                       (wrap (make-create-database-handler peer store-config-fn on-connect)))
+                       (wrap (make-create-database-handler peer create-config on-connect)))
      (remote/register! 'datahike.kabel/delete-database
                        (wrap (make-delete-database-handler store-config-fn on-delete)))
      (log/info "Registered global datahike.kabel handlers" {:peer-id (some-> @peer :id)}))))

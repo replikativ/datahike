@@ -106,6 +106,33 @@
       (is (credentials/protected-config? {:store {:backend :memory :id (random-uuid)
                                                   :config {:encryptor {:type :aes :key (byte-array 16)}}}})))))
 
+(deftest resolved-locations-compare-by-value
+  (let [id (random-uuid)
+        url (atom "jdbc:postgresql://db-a/app")
+        calls (atom 0)
+        resolver (fn [_]
+                   {:backend :jdbc
+                    :jdbcUrl (secret/ref (fn [] (swap! calls inc) @url))
+                    :password (secret/ref (fn [] (throw (Exception. "keep deferred"))))})
+        cfg #(credentials/resolve-store resolver {:id id})
+        first-store (cfg)
+        conn (atom {:config {:store first-store}})
+        state (#'routes/new-state (atom {[id :db] {:conn conn}}))
+        server {:resolve-store resolver
+                :datahike.http.system/stored-store (constantly {:backend :file :id id :path "/old"})}
+        check #(do (#'routes/check-destination! server state {:store (cfg)} :reuse? true) :ok)]
+    (is (secret/ref? (:password first-store)))
+    (is (not (str/includes? (pr-str first-store) "db-a")))
+    (is (= :ok (check)))
+    (is (= 2 @calls))
+    (reset! url "jdbc:postgresql://db-b/app")
+    (is (= ::credentials/store-mismatch (:type (ex-data (error-of check)))))
+    (is (= 3 @calls))
+    (is (= :datahike.http/store-refused
+           (:type (ex-data (error-of #(credentials/resolve-store
+                                       (constantly {:backend :jdbc :jdbcUrl (secret/data-ref {:env "UNTRUSTED"})})
+                                       {:id id}))))))))
+
 (deftest destination-checks
   (let [id (random-uuid)
         state (#'routes/new-state (atom {}))
@@ -195,6 +222,22 @@
            (credentials/resolve-store (constantly {:backend :memory})
                                       {:id id :backend :file :path "/ignored"})))))
 
+(deftest pg-resolver-owns-catalog-storage
+  (let [id (random-uuid)
+        target {:id id :backend :file :path "/registered"}
+        policy {:resolve-store (fn [sid] (when (= sid id) target))
+                :database-overrides {"app" {:store {:id (random-uuid) :path "/override"}
+                                            :store-cache-size 77}}}]
+    (doseq [store [(credentials/managed-store id) {:backend :file :id id :path "/old"}]]
+      (let [entry {:name "app" :store-id (str id)
+                   :config {:store store ::system/store-access-required? true}}
+            result (#'pg/effective-config policy entry)]
+        (is (= target (:store result)))
+        (is (= 77 (:store-cache-size result)))
+        (is (= :datahike.http/store-refused
+               (:type (ex-data (error-of #(#'pg/effective-config
+                                           (assoc policy :resolve-store (constantly nil)) entry))))))))))
+
 (defn- tls-fixture []
   ;; A test-only localhost identity trusted by these clients for this test.
   (let [bytes (.decode (Base64/getMimeDecoder)
@@ -281,6 +324,15 @@
         (d/delete-database system-config)
         (fs/delete! dir)))))
 
+(deftest kabel-backend-policy-applies-only-to-create
+  (let [id (random-uuid)
+        policy {:create-database {:backends #{:memory}}
+                :resolve-store (constantly {:backend :file :path "/registered"})}
+        lookup (fn [op] ((#'http-kabel/store-config-fn policy op) id nil))]
+    (is (= :datahike.http/store-refused (:type (ex-data (error-of #(lookup :create))))))
+    (doseq [op [:delete :reopen]]
+      (is (= {:backend :file :id id :path "/registered"} (lookup op))))))
+
 (deftest kabel-reopens-registered-stores
   (let [id (random-uuid)
         dir (fs/temp-dir! "dh-kabel-managed-")
@@ -291,7 +343,8 @@
     (try
       (d/create-database cfg)
       (let [resource (http-kabel/start! {:resolve-store (fn [sid] (when (= id sid) store))
-                                         :kabel {:host "127.0.0.1" :port port :store-ids [id]
+                                         :create-database {:backends #{:memory}}
+                                         :kabel {:host "127.0.0.1" :port port :store-ids #{id}
                                                  :jwt {:alg :HS256 :secret "kabel-test-signing-key"}}})]
         (try
           (is (some? (handlers/get-connection-for-store id :db)))

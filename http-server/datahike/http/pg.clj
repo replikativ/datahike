@@ -40,22 +40,31 @@
 
 (defn- effective-config [{:keys [database-overrides create-database resolve-store]} entry]
   (let [base (:config entry)
-        access-required? (::system/store-access-required? base)
+        access-required? (and (not resolve-store) (::system/store-access-required? base))
         base (dissoc base ::system/store-access-required?)
-        base (cond-> base
-               (credentials/managed? (:store base)) (update :store #(credentials/resolve-store resolve-store %)))
-        base (if (and (not access-required?)
-                      (= :file (get-in base [:store :backend]))
-                      (= :file (get-in create-database [:store :backend]))
-                      (nil? (get-in base [:store :path])))
+        base (cond
+               resolve-store
+               (let [id (if-let [sid (:store-id entry)]
+                          (parse-uuid (str sid))
+                          (get-in base [:store :id]))]
+                 (assoc base :store (credentials/resolve-store resolve-store {:id id})))
+
+               (credentials/managed? (:store base))
+               (update base :store #(credentials/resolve-store nil %))
+
+               (and (not access-required?)
+                    (= :file (get-in base [:store :backend]))
+                    (= :file (get-in create-database [:store :backend]))
+                    (nil? (get-in base [:store :path])))
                (stores/assign (select-keys create-database [:store]) base)
-               base)
+
+               :else base)
         override (or (get database-overrides (:name entry))
                      (get database-overrides (:store-id entry))
                      (when-let [name (:name entry)]
                        (get database-overrides (keyword name)))
                      {})
-        config   (deep-merge base override)
+        config   (deep-merge base (cond-> override resolve-store (dissoc :store :backend)))
         unresolved (vec (redacted-paths config))]
     (when (or (seq unresolved)
               (and access-required? (not (seq (:store override)))))
@@ -149,13 +158,14 @@
                              (pg/remove-database! server name))
                            (swap! opened dissoc name)
                            (release! connections conn)))))
-          ;; Errors are sanitized against the config the listener opened with,
-          ;; which includes the deployment's overrides, not the catalog entry.
+          ;; A failed lookup cannot be repeated to reconstruct the config.
           sanitizing-config (fn [entry]
-                              (try
-                                (effective-config policy entry)
-                                (catch Throwable _
-                                  (assoc (:config entry) ::system/store-access-required? true))))
+                              (if (:resolve-store policy)
+                                (assoc (:config entry) ::system/store-access-required? true)
+                                (try
+                                  (effective-config policy entry)
+                                  (catch Throwable _
+                                    (assoc (:config entry) ::system/store-access-required? true)))))
           add-event! (fn [entry event]
                        (try
                          (add! entry)
