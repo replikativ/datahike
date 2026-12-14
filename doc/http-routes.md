@@ -911,4 +911,3 @@ dispatch and sync on startup. The creation allowlist applies only to new
 databases. Without a resolver, the listener continues to discover file stores
 under its own root. Set `:resolve-store` at the server top level. Embedded
 Kabel hosts pass the same option directly to `register-global-handlers!`.
-See [Migrating embedded Kabel servers](distributed.md#migrating-embedded-kabel-servers).

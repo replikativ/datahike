@@ -6,11 +6,6 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
-- **Breaking change for embedded Kabel servers** — In `register-global-handlers!`,
-  replace `:store-config-fn` with `:resolve-store`. The function now takes only
-  the store UUID. The old option fails at startup. See the
-  [migration guide](doc/distributed.md#migrating-embedded-kabel-servers). (0.8, [#1272])
-
 - **Store credentials** — Each process opens storage with its own credentials.
   HTTP and Kabel clients send a store UUID for protected stores. Register
   the server's storage configuration with `:resolve-store` before using them.

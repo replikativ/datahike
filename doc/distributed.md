@@ -140,19 +140,15 @@ backend and broadcasts updates to connected clients via konserve-sync.
     server))
 ```
 
-#### Migrating embedded Kabel servers
+The resolver runs for create and delete. It receives the store UUID and
+returns a Konserve store map or nil to refuse an unknown UUID. Datahike fills
+in a missing ID and rejects a different ID. Transactions use the registered
+connection for the UUID and branch.
 
-Replace `:store-config-fn` with `:resolve-store` when upgrading Datahike.
-The resolver takes one UUID. Move any lookup that depended on client
-configuration into the server’s own registration data. Return a complete
-Konserve store map or nil to refuse an unknown UUID. Datahike supplies the
-ID when omitted and rejects a different ID. The old option fails at handler
-registration. Upgrade the dependency and the registration code together.
-
-The resolver runs for create and delete. Transactions use the registered
-connection for the store UUID and branch. Without a resolver, embedded
-handlers still accept ordinary credential-free client stores. See
-[Store credentials](http-routes.md#store-credentials) for managed storage.
+Embedded servers can still use `:store-config-fn` with two arguments,
+the UUID and the client config without peer or writer settings. Supply only
+one of the two callbacks. See [Store credentials](http-routes.md#store-credentials)
+for managed storage.
 
 #### Browser client setup
 

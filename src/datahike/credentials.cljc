@@ -136,10 +136,10 @@
    store))
 
 (defn validate-resolver! [opts]
-  (when-let [removed (some #(when (contains? opts %) %)
-                           [:store-config-fn :create-store-config-fn])]
-    (throw (ex-info (str removed " was removed. Use :resolve-store with a function of the store UUID.")
-                    {:type :datahike.http/invalid-config :option removed})))
+  (when-let [unsupported (some #(when (contains? opts %) %)
+                               [:store-config-fn :create-store-config-fn])]
+    (throw (ex-info (str unsupported " is unsupported here. Use :resolve-store with a function of the store UUID.")
+                    {:type :datahike.http/invalid-config :option unsupported})))
   (when (and (some? (:resolve-store opts)) (not (fn? (:resolve-store opts))))
     (throw (ex-info ":resolve-store must be a function of the store UUID"
                     {:type :datahike.http/invalid-config}))))

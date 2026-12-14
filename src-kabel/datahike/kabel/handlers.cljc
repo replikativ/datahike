@@ -148,13 +148,21 @@
 ;; Global Create/Delete Database Handlers
 ;; =============================================================================
 
-(defn- request-store [{:keys [resolve-store] :as opts} operation config]
+(defn default-store-config-fn
+  "Return the ordinary client store for callers using the two-argument Kabel API."
+  [_ client-config]
+  (credentials/resolve-store nil (:store client-config)))
+
+(defn- request-store [{:keys [resolve-store store-config-fn] :as opts} operation config]
   (let [requested (:store config)
         id (:id requested)]
     (when-not (uuid? id)
       (throw (ex-info "A browser database is identified by a UUID"
                       {:type :datahike.kabel/invalid-store-id :store-id id})))
-    (let [store (credentials/resolve-store resolve-store requested)]
+    ;; Adapt the published two-argument callback after incoming-config has
+    ;; checked the request. Both hooks share UUID and credential handling.
+    (let [resolver (or resolve-store (when store-config-fn #(store-config-fn % config)))
+          store (credentials/resolve-store resolver requested)]
       ;; Standalone listener policy can refuse a request, never replace the store.
       (when-let [check! (::check-store! opts)]
         (check! operation requested store))
@@ -283,6 +291,8 @@
      - :resolve-store - (fn [store-id] -> store-config) supplies server storage
        by UUID. Return nil to refuse an unknown UUID. Without a resolver,
        only ordinary client stores without credentials are accepted.
+     - :store-config-fn - Existing embedded servers can supply (fn [id client-config])
+       instead of :resolve-store. The config excludes peer and writer settings.
 
    Example with custom store config (e.g., for different backend on server):
    ```clojure
@@ -292,7 +302,11 @@
    ```"
   ([peer] (register-global-handlers! peer {}))
   ([peer opts]
-   (credentials/validate-resolver! opts)
+   (credentials/validate-resolver! (dissoc opts :store-config-fn))
+   (when-some [legacy (:store-config-fn opts)]
+     (when (or (:resolve-store opts) (not (or (fn? legacy) #?(:clj (var? legacy) :cljs false))))
+       (throw (ex-info "Supply one callback, either :resolve-store or :store-config-fn"
+                       {:type :datahike.kabel/invalid-config}))))
    (let [wrap (or (:wrap-handler opts) identity)
          on-report (:on-report opts)]
      (log/trace "Registering global datahike.kabel handlers" {:peer-id (some-> @peer :id)})

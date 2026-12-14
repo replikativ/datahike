@@ -335,13 +335,13 @@
         request {:config {:store {:id id :backend :tiered :path "/ignored"}}}]
     (with-redefs [kabel-remote/register! (fn [op f] (swap! registrations assoc op f))]
       (doseq [key [:store-config-fn :create-store-config-fn]]
-        (let [opts {key resolve-store}
-              err (error-of #(handlers/register-global-handlers! peer opts))]
-          (is (= key (:option (ex-data err))))
-          (is (str/includes? (ex-message err) ":resolve-store"))
-          (is (empty? @registrations))
+        (let [opts {key resolve-store}]
           (is (thrown? Exception (http-kabel/validate-config {:kabel opts})))
           (is (thrown? Exception (routes/handler opts)))))
+      (doseq [opts [{:create-store-config-fn resolve-store}
+                    {:resolve-store resolve-store :store-config-fn handlers/default-store-config-fn}
+                    {:store-config-fn 42}]]
+        (is (thrown? Exception (handlers/register-global-handlers! peer opts))))
       (is (thrown? Exception (handlers/register-global-handlers! peer {:resolve-store :invalid})))
       (is (empty? @registrations))
       (handlers/register-global-handlers! peer {:resolve-store resolve-store})
@@ -349,7 +349,23 @@
             unknown (random-uuid)]
         (is (some? (error-of #(<?? S (delete! {:config {:store {:id unknown}}})))))
         (is (:success (<?? S (delete! request))))
-        (is (= [unknown id] @calls)))))
+        (is (= [unknown id] @calls)))
+      (testing "the published callback still sees the UUID and sanitized client configuration"
+        (let [seen (atom [])
+              legacy (fn [sid cfg]
+                       (swap! seen conj [sid cfg])
+                       {:backend :memory :scope sid})]
+          (handlers/register-global-handlers! peer {:store-config-fn legacy})
+          (let [delete! (get @registrations 'datahike.kabel/delete-database)
+                cfg (assoc (:config request) :keep-history? false)]
+            (is (:success (<?? S (delete! {:config (assoc cfg :writer {:token password})}))))
+            (is (= [[id cfg]] @seen))
+            (is (some? (error-of #(<?? S (delete! {:config (database-config)})))))
+            (is (= 1 (count @seen)))
+            (is (= id (:id (#'handlers/request-store {:store-config-fn legacy} :create cfg))))
+            (is (thrown? Exception
+                         (#'handlers/request-store {:store-config-fn (fn [_ _] {:backend :memory :id (random-uuid)})}
+                                                   :create cfg))))))))
   (let [id (random-uuid)
         cfg {:store {:id id :backend :memory}}]
     (is (= (:store cfg) (#'handlers/request-store {} :create cfg)))
