@@ -599,9 +599,11 @@ is **derived** from the dump and the options. A second run finds it without
 being told:
 
 - **The spool.** When pass 2 finishes, it writes a manifest to the scratch
-  directory, listing every spool file with its SHA-256. A resume reuses the
-  spool only if every file still checks out and the spool's digest equals the
-  one the checkpoint recorded. Otherwise it spools again.
+  directory, listing every spool file with its SHA-256, and records the
+  spool's digest and counts in the checkpoint. A resume reuses the spool only
+  if every file still checks out, the digest recomputed from those hashes is
+  the manifest's, and the manifest's digest and counts are the ones the
+  checkpoint recorded. Otherwise it spools again.
 - **The trees.** Each of the six trees is flushed to the store when it
   completes and named in the checkpoint. A resume builds only the missing ones.
   If the spool had to be redone and its digest changed, the checkpointed trees
@@ -620,12 +622,20 @@ being told:
 will find it. The build's directory there is named after the build **and** the
 target store, so two targets imported from one dump keep separate spools. It is
 locked while a build runs, and a second build of the same target is refused
-(`:import/scratch-in-use`).
+(`:import/scratch-in-use`). The lock only reaches builds on the same host using
+the same scratch directory, so the build also **holds** its checkpoint root in
+the store's root registry, refreshing the hold every 20 seconds. Any other run
+of the same build, on any host, is refused while the hold is live
+(`:import/build-in-progress`). A run that loses its hold stops writing the
+checkpoint and does not publish. The lock and the hold are released last, after
+the cleanup. A resumable build needs its root: if the store cannot take one,
+the build fails instead of running unprotected.
 
 **The same source and options**, as for the streaming path. The build id is a
 SHA-256 over the source, the `:eids` (a map's content, or `:resume-key` for a
-function or `ILookup`), the `:xform` (by `:resume-key`), the schema and the
-spool codec. A build whose options changed derives another id, and is refused
+function or `ILookup`), the `:xform` (by `:resume-key`), the schema, the
+spool codec, and `:checksums` (a spool written without checksum checks is not
+reused by a run that asks for them). A build whose options changed derives another id, and is refused
 while the old one's checkpoint lives (`:import/resume-mismatch`). Resume it with
 its own options, or give it up.
 
@@ -638,8 +648,11 @@ would only repeat them. The root's lease runs for
 `:checkpoint-ttl-ms`, a week by default (a value given on resume applies from
 then on). A collector reaps it one more lease-length after it expires, so about
 two weeks, and the next `gc-storage` sweeps the unpublished trees.
+A checkpoint past its lease is not renewed, even before a collector reaps it,
+because a collector that reads roots without reaping already treats it as gone.
+The build starts over.
 `(m/abandon-import! conn {:import-id id :scratch-dir dir})` gives the build up
-at once. The publishing commit carries a complete cursor: calling again after
+at once, unless another process holds it (`:import/build-in-progress`). The publishing commit carries a complete cursor: calling again after
 success only re-verifies, and releases whatever an interrupted cleanup left
 behind. A crash in the middle of pass 2 re-spools from the source. This works
 on the JVM only.

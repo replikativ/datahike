@@ -14,12 +14,15 @@
    middle of the spool; the target is a `:file` store, reconnected after each."
   (:require [clojure.test :refer [deftest testing is]]
             [datahike.api :as d]
+            [datahike.gc-guard :as guard]
             [datahike.gc-roots :as roots]
             [datahike.migrate :as m]
             [datahike.migrate.fs :as fs]
             [datahike.migrate.init :as init]
             [datahike.migrate.sort :as msort]
-            [konserve.store :as ks]))
+            [konserve.core :as k]
+            [konserve.store :as ks]
+            [datahike.store :as dh-store]))
 
 (def ^:private schema
   [{:db/ident :name :db/valueType :db.type/string :db/cardinality :db.cardinality/one
@@ -406,3 +409,151 @@
       (is (true? (:spool-reused? r2)) "neither deleted the other's spool")
       (is (= (fingerprint @conn1) (fingerprint @conn2))))
     (teardown conn1) (teardown conn2)))
+
+;; ---------------------------------------------------------------------------
+;; review round (Astra 6.3)
+
+(defn- edit-manifest! [scratch id f]
+  (let [path (str (scratch-of scratch id) "/spool.edn")]
+    (spit path (pr-str (f (read-string (slurp path)))))))
+
+(deftest a-damaged-manifest-is-not-trusted-even-with-intact-files
+  (let [dump (dump!)
+        ref (reference dump)]
+    (testing "counts the checkpoint did not record"
+      (let [r (interrupt-and-resume
+               dump #(fail-nth-tree 3 %)
+               :between (fn [scratch id]
+                          (edit-manifest! scratch id #(update-in % [:stats :max-eid] + 1000))))]
+        (is (false? (:spool-reused? (:report r))) "re-spooled: the manifest's stats are not the checkpoint's")
+        (is (= ref (:fp r)) "and the published maxima are the records', not the manifest's")))
+    (testing "a digest that is not the one its file hashes give"
+      (let [r (interrupt-and-resume
+               dump #(fail-nth-tree 3 %)
+               :between (fn [scratch id]
+                          (edit-manifest! scratch id #(assoc % :digest "0000"))))]
+        (is (false? (:spool-reused? (:report r))))
+        (is (= ref (:fp r)))))))
+
+(defn- steal-hold!
+  "Another process's live hold on root `id`, written straight into the registry
+   — what a second host that took the root over leaves there."
+  [conn id]
+  (let [store (:store @conn)]
+    (k/update store roots/registry-key
+              #(assoc-in % [id :holder] {:token (random-uuid)
+                                         :until (+ (System/currentTimeMillis) 600000)})
+              {:sync? true})))
+
+(deftest a-build-another-process-holds-is-refused-and-not-abandoned
+  (let [dump (dump!)
+        [conn _ scratch err] (crashed-target dump)
+        id (:import-id err)]
+    (steal-hold! conn id)
+    (is (= :import/build-in-progress (refusal #(m/import-db conn dump (opts scratch))))
+        "a second resumer does not take a live build's root")
+    (is (= :import/build-in-progress
+           (refusal #(m/abandon-import! conn {:import-id id :scratch-dir scratch})))
+        "and abandon-import! does not pull it out from under it")
+    (is (contains? (roots/roots (:store @conn) {:sync? true}) id))
+    (is (some? (scratch-of scratch id)) "its scratch is untouched")
+    (is (empty? (d/q '[:find ?e :where [?e :name _]] @conn)))
+    (testing "once the hold has run out, the build resumes"
+      (k/update (:store @conn) roots/registry-key #(update % id dissoc :holder) {:sync? true})
+      (let [rep (m/import-db conn dump (opts scratch))]
+        (is (true? (:resumed? rep)))
+        (is (true? (:verified? rep)))))
+    (teardown conn)))
+
+(deftest a-build-that-loses-its-hold-mid-run-does-not-publish
+  (let [dump (dump!)
+        c (cfg :file)
+        scratch (fs/temp-store-path! "dh-resume-scratch-")
+        conn (create! c)
+        n (atom 0)
+        orig @#'init/build-index!
+        err (with-redefs [init/build-index!
+                          (fn [& args]
+                            (when (= 3 (swap! n inc))
+                              (let [[id] (keep (fn [[id e]] (when (get-in e [:owner :datahike/import]) id))
+                                               (roots/roots (:store @conn) {:sync? true}))]
+                                (steal-hold! conn id)))
+                            (apply orig args))]
+              (try (m/import-db conn dump (opts scratch)) nil
+                   (catch Exception e (ex-data e))))]
+    (is (= :import/build-interrupted (:error err)) (pr-str err))
+    (is (empty? (d/q '[:find ?e :where [?e :name _]] @conn)) "nothing was published")
+    (is (some? (get-in (roots/roots (:store @conn) {:sync? true}) [(:import-id err) :holder]))
+        "and the other holder's root was neither released nor un-held")
+    (teardown conn)))
+
+(deftest the-checks-a-spool-was-written-under-are-part-of-the-identity
+  ;; `:validate-records? :skip` is in the identity too, but the options schema
+  ;; admits only a boolean there today, so no public call can pass it
+  (let [dump (dump!)
+        [conn _ scratch _] (crashed-target dump)]
+    (is (= :import/resume-mismatch
+           (refusal #(m/import-db conn dump (assoc (opts scratch) :checksums :skip)))))
+    (is (empty? (d/q '[:find ?e :where [?e :name _]] @conn)))
+    (teardown conn)))
+
+(deftest a-record-source-that-does-not-identify-itself-is-refused
+  (let [conn (create! (cfg :file))
+        scratch (fs/temp-store-path! "dh-resume-scratch-")
+        t (inc 536870912)
+        src {:chunks [0] :read (fn [_ _] [[t :db/txInstant #inst "2021-01-01" t true]])}]
+    (is (= :import/resume-needs-source-id
+           (refusal #(m/import-source conn src (assoc (opts scratch) :verify? false :schema {}
+                                                      :source-meta {:history? true})))))
+    (is (empty? (roots/roots (:store @conn) {:sync? true})) "no root was taken")
+    (teardown conn)))
+
+(deftest an-expired-but-unreaped-checkpoint-is-not-renewed
+  (let [dump (dump!)
+        ref (reference dump)
+        c (cfg :file)
+        scratch (fs/temp-store-path! "dh-resume-scratch-")
+        conn (create! c)
+        short (assoc (opts scratch) :checkpoint-ttl-ms 300)]
+    (try (fail-nth-tree 3 #(m/import-db conn dump short)) (catch Exception _ nil))
+    (crash! conn)
+    (Thread/sleep 1000)
+    (let [conn (d/connect c)
+          [id e] (first (roots/roots (:store @conn) {:sync? true}))]
+      (is (roots/expired? e) "precondition: expired, and no collector reaped it")
+      (let [rep (m/import-db conn dump (opts scratch))]
+        (is (= id (:import-id rep)))
+        (is (false? (:resumed? rep)) "a new build, not a renewal of the expired root")
+        (is (zero? (:trees-reused rep)) "trusting none of its trees")
+        (is (false? (:spool-reused? rep)))
+        (is (= ref (fingerprint @conn)))
+        (is (true? (:verified? rep))))
+      (teardown conn))))
+
+(defn- store-id-of [conn]
+  (dh-store/canonical-store-id (:store @conn) (get-in @conn [:config :store])))
+
+(deftest a-failing-initialisation-releases-the-lock-and-the-guard
+  (let [dump (dump!)
+        [conn _ scratch _] (crashed-target dump)]
+    (testing "the lease renewal on resume fails"
+      (is (= :test/renewal-failed
+             (with-redefs [roots/renew! (fn [& _] (throw (ex-info "injected" {:error :test/renewal-failed})))]
+               (refusal #(m/import-db conn dump (opts scratch))))))
+      (is (not (guard/in-flight? (store-id-of conn))) "the guard is released")
+      (let [rep (m/import-db conn dump (opts scratch))]
+        (is (true? (:resumed? rep)) "and the scratch lock: the next call resumes")
+        (is (true? (:verified? rep)))))
+    (teardown conn)))
+
+(deftest a-resumable-build-needs-its-durable-root
+  (let [dump (dump!)
+        conn (create! (cfg :file))
+        scratch (fs/temp-store-path! "dh-resume-scratch-")]
+    (is (= :test/no-root
+           (with-redefs [roots/root! (fn [& _] (throw (ex-info "injected" {:error :test/no-root})))]
+             (refusal #(m/import-db conn dump (opts scratch)))))
+        "refused, rather than run with nothing protecting its checkpoint")
+    (is (not (guard/in-flight? (store-id-of conn))))
+    (is (empty? (d/q '[:find ?e :where [?e :name _]] @conn)))
+    (teardown conn)))

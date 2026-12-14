@@ -7,6 +7,7 @@
             [datahike.api :as d]
             [datahike.migrate.datomic :as dtm]
             [datahike.migrate.fs :as fs]
+            [datahike.migrate.init]
             [datahike.writer :as dwriter]))
 
 (defn- datomic-db!
@@ -93,3 +94,36 @@
         (teardown conn))
       (dt/release ca) (dt/delete-database ua)
       (dt/release cb) (dt/delete-database ub))))
+
+(deftest a-bulk-import-resumes-and-re-verifies
+  (testing "the index build's complete cursor records the baseline too, so a
+            call after it published only verifies"
+    (let [[uri dc] (datomic-db! "bulk")
+          scratch (fs/temp-store-path! "dh-dtm-resume-scratch-")
+          opts {:build-indexes? true :resume? true :scratch-dir scratch
+                :resume-key "pm-bulk" :sort-buffer 8}
+          ref (let [conn (create! (dh-cfg))]
+                (try (dtm/import-from-datomic! conn dc {:build-indexes? true}) (fingerprint @conn)
+                     (finally (teardown conn))))
+          cfg (dh-cfg)
+          conn (create! cfg)
+          n (atom 0)
+          orig @#'datahike.migrate.init/build-index!]
+      (is (thrown? Exception
+                   (with-redefs [datahike.migrate.init/build-index!
+                                 (fn [& args]
+                                   (when (= 3 (swap! n inc))
+                                     (throw (ex-info "injected: tree build died" {:error :test/injected})))
+                                   (apply orig args))]
+                     (dtm/import-from-datomic! conn dc opts))))
+      (crash! conn)
+      (let [conn (d/connect cfg)
+            rep (dtm/import-from-datomic! conn dc opts)]
+        (is (true? (:resumed? rep)))
+        (is (= 2 (:trees-reused rep)))
+        (is (= ref (fingerprint @conn)))
+        (let [again (dtm/import-from-datomic! conn dc opts)]
+          (is (= {:status :complete} (:resumed-from again)))
+          (is (true? (:verified? again))))
+        (teardown conn))
+      (dt/release dc) (dt/delete-database uri))))
