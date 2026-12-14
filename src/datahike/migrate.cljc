@@ -2343,39 +2343,6 @@
                    (catch #?(:clj Throwable :cljs :default) e
                      (log/warn :datahike/import-sort-scratch-left {:dir tmp :error (ex-message e)})))))}))
 
-(defn- cursor-builder
-  "The cursor function a resumable import's batch hands the writer: given the
-   migration state after the batch, the cursor to store in the commit's `:meta`.
-   See `run-import*`, where `base` holds the import's fixed values."
-  [{:keys [import-id ident desc-key tx-floor live-before max-eid-before off-delta
-           cursor0 tx-total]}
-   status ci desc pos snap split-t prev prev-max-tx]
-  (fn [m]
-    (cond-> {:import-id import-id
-             :status status
-             :source-id (:source-id ident)
-             :opts-digest (:opts-digest ident)
-             :chunk ci
-             :chunk-desc (when desc (digest-of (desc-key desc)))
-             :offset pos
-             :tx-floor tx-floor
-             :counts (assoc snap
-                            :live-before live-before
-                            :max-eid-before max-eid-before
-                            :tx-count (tx-total (:tids m)))
-             :prev prev
-             :prev-max-tx prev-max-tx}
-      off-delta (assoc :offset-delta off-delta)
-      ;; The transaction the backstop split, and whether it was counted: by
-      ;; this run, or, when the same split transaction is interrupted again,
-      ;; by the run this one resumed. A half of only ignored records must not
-      ;; forget an earlier count.
-      split-t (assoc :t-split split-t
-                     :t-split-counted?
-                     (or (contains? (:tids m) split-t)
-                         (and (= split-t (:t-split cursor0))
-                              (boolean (:t-split-counted? cursor0))))))))
-
 (defn- run-import*
   "Medium-agnostic import core.
    `chunk-src` yields the dump's records a CHUNK at a time:
@@ -2713,14 +2680,34 @@
               ;; `:max-tx` from the database the batch produced — not from the
               ;; batch's records, some of which (`:db.install/attribute`) write
               ;; nothing.
-              ;; Built by `cursor-builder`, a top-level fn: a fn returning a fn
-              ;; written inside this `async+sync` body compiles to invalid
-              ;; JavaScript under ClojureScript (`with_meta(return (function ...`).
-              cursor-fn (partial cursor-builder
-                                 {:import-id import-id :ident ident :desc-key desc-key
-                                  :tx-floor tx-floor :live-before live-before
-                                  :max-eid-before max-eid-before :off-delta off-delta
-                                  :cursor0 cursor0 :tx-total tx-total})
+              cursor-fn (fn [status ci desc pos snap split-t prev prev-max-tx]
+                          (fn [m]
+                            (cond-> {:import-id import-id
+                                     :status status
+                                     :source-id (:source-id ident)
+                                     :opts-digest (:opts-digest ident)
+                                     :chunk ci
+                                     :chunk-desc (when desc (digest-of (desc-key desc)))
+                                     :offset pos
+                                     :tx-floor tx-floor
+                                     :counts (assoc snap
+                                                    :live-before live-before
+                                                    :max-eid-before max-eid-before
+                                                    :tx-count (tx-total (:tids m)))
+                                     :prev prev
+                                     :prev-max-tx prev-max-tx}
+                              off-delta (assoc :offset-delta off-delta)
+                              ;; the transaction the backstop split, and
+                              ;; whether this half counted it
+                              ;; Counted by this run, or — the same split
+                              ;; transaction interrupted again — by the run
+                              ;; this one resumed: a half of only ignored
+                              ;; records must not forget an earlier count.
+                              split-t (assoc :t-split split-t
+                                             :t-split-counted?
+                                             (or (contains? (:tids m) split-t)
+                                                 (and (= split-t (:t-split cursor0))
+                                                      (boolean (:t-split-counted? cursor0))))))))
           ;; TWO NESTED LOOPS, not a reduce. The outer reads one chunk, the inner
           ;; batches its records and flushes — and both the read and the flush are
           ;; awaits, which must sit at statement positions the `go` state machine
