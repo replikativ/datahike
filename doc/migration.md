@@ -625,22 +625,33 @@ being told:
 will find it. The build's directory there is named after the build **and** the
 target store, so two targets imported from one dump keep separate spools. It is
 locked while a build runs, and a second build of the same target is refused
-(`:import/scratch-in-use`). The lock is released last, after the scratch is
-deleted.
+(`:import/scratch-in-use`). The lock is a sibling file, `<dir>.lock`, that is
+never deleted; it is released last, after the scratch is deleted.
 
 **Each run has its own checkpoint root**, named by the build id and a fresh run
 token. A run only writes, renews and releases its own root. A resume adopts the
 newest unexpired run's checkpoint by copying it into a root of its own, and
 uses the trees only once that root exists and the old one still stands, so the
-trees are protected throughout. The old root is left to expire. Two runs of the
+trees are protected throughout. The old root is left to expire. A copied
+checkpoint is not adoptable by a third run until the run that copied it has
+finished its own checks (the donor still stood, and its spool digest matched
+the trees). Two runs of the
 same build on different hosts or scratch directories can therefore both work.
 The writer refuses to publish over a non-empty target, so only the first run
 to publish succeeds; the other releases its own root and scratch and reports
 `:import/target-taken`. **Concurrent builds waste work but cannot corrupt each
 other.** A resumable build needs its root: if the store cannot take one, the
-build fails instead of running unprotected. A run renews its root only while it
-has not expired, and checks that again before it publishes, so a run whose root
-expired (a process stalled past the lease) does not publish.
+build fails instead of running unprotected, and so does a build whose
+checkpoint write failed (a tree its checkpoint never named was protected only
+by the sweep floor). A run renews its root every minute (a third of the lease
+if that is shorter), never once it has expired, and renews it once more right
+before it publishes; if that fails, it does not publish.
+
+**Remaining exposure.** The publish itself is not fenced against the
+collector. A process paused for longer than its lease after that last renewal,
+or a run whose root was released by a forced `abandon-import!` while it was
+running, can still publish trees a collector has removed. Closing that needs
+the collector-side time floor of the incremental GC work.
 
 **The same source and options**, as for the streaming path. The build id is a
 SHA-256 over the source, the `:eids` (a map's content, or `:resume-key` for a
@@ -665,7 +676,11 @@ The build starts over.
 `(m/abandon-import! conn {:import-id id :scratch-dir dir})` gives the build up
 at once: it takes the scratch lock (a run still using that scratch refuses it,
 `:import/scratch-in-use`), releases every root of the build, and deletes the
-scratch. A run elsewhere then loses its root and does not publish. The publishing commit carries a complete cursor: calling again after
+scratch. A run whose root was renewed in the last two minutes, and that did not
+record a clean stop, may still be running: that is refused
+(`:import/build-in-progress`) unless you pass `:force? true`. A build that died
+without its cleanup (a killed process) can be abandoned two minutes later, or
+at once with `:force? true`. The publishing commit carries a complete cursor: calling again after
 success only re-verifies, and releases whatever an interrupted cleanup left
 behind. A crash in the middle of pass 2 re-spools from the source. This works
 on the JVM only.

@@ -84,8 +84,17 @@
   "The build's scratch directory under `scratch`, or nil. Its name carries the
    build id and the target store."
   [scratch id]
-  (some #(when (.startsWith ^String % (str "dh-import-" id)) (str scratch "/" %))
+  (some #(when (and (.startsWith ^String % (str "dh-import-" id))
+                    (not (.endsWith ^String % ".lock")))
+           (str scratch "/" %))
         (or (fs/list-names scratch) [])))
+
+(defn- scratch-dirs
+  "The build scratch directories under `scratch`, without their sibling lock
+   files."
+  [scratch]
+  (filter #(and (.startsWith ^String % "dh-import-") (not (.endsWith ^String % ".lock")))
+          (or (fs/list-names scratch) [])))
 
 (defn- fail-nth-tree
   "The k-th tree build throws: trees 1..k-1 are built and checkpointed."
@@ -331,7 +340,7 @@
       (is (empty? (filter (fn [[_ e]] (get-in e [:owner :datahike/import]))
                           (roots/roots (:store @conn) {:sync? true})))
           "the root is released")
-      (is (empty? (filter #(.startsWith ^String % "dh-import-") (or (fs/list-names scratch) [])))
+      (is (empty? (scratch-dirs scratch))
           "and the scratch deleted")
       (teardown conn))))
 
@@ -356,7 +365,7 @@
       (is (empty? (filter (fn [[_ e]] (get-in e [:owner :datahike/import]))
                           (roots/roots (:store @conn) {:sync? true})))
           "the root is released")
-      (is (empty? (filter #(.startsWith ^String % "dh-import-") (or (fs/list-names scratch) [])))
+      (is (empty? (scratch-dirs scratch))
           "and the scratch deleted")
       (teardown conn))))
 
@@ -377,7 +386,7 @@
     (is (empty? (filter (fn [[_ e]] (get-in e [:owner :datahike/import]))
                         (roots/roots (:store @conn) {:sync? true})))
         "the leftover root is released now")
-    (is (empty? (filter #(.startsWith ^String % "dh-import-") (or (fs/list-names scratch) [])))
+    (is (empty? (scratch-dirs scratch))
         "and the leftover scratch deleted")
     (teardown conn)))
 
@@ -408,7 +417,7 @@
         e1 (try (fail-nth-tree 3 #(m/import-db conn1 dump (opts scratch))) nil (catch Exception e (ex-data e)))
         e2 (try (fail-nth-tree 3 #(m/import-db conn2 dump (opts scratch))) nil (catch Exception e (ex-data e)))]
     (is (= (:import-id e1) (:import-id e2)) "the same build id: same dump, same options")
-    (is (= 2 (count (filter #(.startsWith ^String % "dh-import-") (fs/list-names scratch))))
+    (is (= 2 (count (scratch-dirs scratch)))
         "but two scratch directories")
     (let [r1 (m/import-db conn1 dump (opts scratch))
           r2 (m/import-db conn2 dump (opts scratch))]
@@ -608,7 +617,9 @@
         conn (create! (cfg :file))
         scratch (fs/temp-store-path! "dh-resume-scratch-")
         orig @#'m/verification-result
-        err (with-redefs [roots/renew! (fn [db id opts] (get (roots/roots (:store db) opts) id))
+        ;; a process stalled past its lease: no background renewal, and a
+        ;; pause longer than the lease plus its grace before the publish
+        err (with-redefs [m/start-checked-renewal! (fn [& _] (fn [] nil))
                           m/verification-result (fn [& args] (Thread/sleep 1200) (apply orig args))]
               (try (m/import-db conn dump (assoc (opts scratch) :checkpoint-ttl-ms 300)) nil
                    (catch Exception e (ex-data e))))]
@@ -632,17 +643,83 @@
                               (let [bid (some (fn [[_ e]] (get-in e [:owner :datahike/import]))
                                               (roots/roots (:store @conn) {:sync? true}))]
                                 (reset! abandoned
-                                        {:same-scratch (refusal #(m/abandon-import! conn {:import-id bid
-                                                                                          :scratch-dir scratch}))
+                                        {:unforced (refusal #(m/abandon-import! conn {:import-id bid
+                                                                                      :scratch-dir other}))
+                                         :same-scratch (refusal #(m/abandon-import! conn {:import-id bid
+                                                                                          :scratch-dir scratch
+                                                                                          :force? true}))
                                          :other-scratch (m/abandon-import! conn {:import-id bid
-                                                                                 :scratch-dir other})})))
+                                                                                 :scratch-dir other
+                                                                                 :force? true})})))
                             (apply orig args))]
               (try (m/import-db conn dump (opts scratch)) nil
                    (catch Exception e (ex-data e))))]
+    (is (= :import/build-in-progress (:unforced @abandoned))
+        "a root renewed this recently may belong to a running build: refused without :force?")
     (is (= :import/scratch-in-use (:same-scratch @abandoned))
-        "an abandon through the running build's scratch is refused by its lock")
+        "a forced abandon through the running build's scratch is still refused by its lock")
     (is (= 1 (count (:roots (:other-scratch @abandoned))))
-        "one through another scratch is a deliberate abandon: it releases the running build's root")
+        "a forced one through another scratch releases the running build's root")
     (is (= :import/build-interrupted (:error err)) "and the running build does not publish")
     (is (empty? (d/q '[:find ?e :where [?e :name _]] @conn)))
+    (teardown conn)))
+
+;; ---------------------------------------------------------------------------
+;; final round
+
+(deftest a-checkpoint-still-being-validated-is-not-adoptable
+  (testing "a resume's own root holds the adopted record as :adopting until its
+            checks pass; a third run adopts the original, not that copy"
+    (let [dump (dump!)
+          [conn _ scratch err] (crashed-target dump)
+          bid (:import-id err)
+          other (second-scratch)
+          seen (atom nil)
+          orig init/open-spool!]
+      (let [rep (with-redefs [init/open-spool!
+                              (fn [& args]
+                                (when-not @seen
+                                  (let [reg (of-build (roots/roots (:store @conn) {:sync? true}) bid)
+                                        statuses (into {} (map (fn [[id _]]
+                                                                 [id (get-in (k/get (:store @conn) (roots/record-key id)
+                                                                                    nil {:sync? true})
+                                                                             [:datahike.import/build :status])]))
+                                                       reg)]
+                                    (reset! seen {:statuses statuses
+                                                  :adopted (second (#'m/adopt-checkpoint @conn bid))})))
+                                (apply orig args))]
+                  (m/import-db conn dump (opts other)))]
+        (is (= #{:ready :adopting} (set (vals (:statuses @seen))))
+            "the crashed run's record is :ready, the resume's copy :adopting")
+        (is (= :ready (get-in @seen [:statuses (:adopted @seen)]))
+            "a third run would adopt the validated original")
+        (is (true? (:verified? rep))))
+      (teardown conn))))
+
+(deftest a-failed-checkpoint-write-does-not-publish
+  (let [dump (dump!)
+        conn (create! (cfg :file))
+        scratch (fs/temp-store-path! "dh-resume-scratch-")
+        n (atom 0)
+        orig roots/set-record!
+        err (with-redefs [roots/set-record! (fn [& args]
+                                              (if (= 2 (swap! n inc))
+                                                (throw (ex-info "injected: checkpoint write failed" {}))
+                                                (apply orig args)))]
+              (try (m/import-db conn dump (opts scratch)) nil
+                   (catch Exception e (ex-data e))))]
+    (is (= :import/build-interrupted (:error err)) (pr-str err))
+    (is (= :import/checkpoint-write-failed (:cause-error err)))
+    (is (empty? (d/q '[:find ?e :where [?e :name _]] @conn)) "nothing was published")
+    (teardown conn)))
+
+(deftest the-scratch-lock-lives-outside-the-scratch
+  (let [dump (dump!)
+        conn (create! (cfg :file))
+        scratch (fs/temp-store-path! "dh-resume-scratch-")
+        rep (m/import-db conn dump (opts scratch))
+        locks (filter #(.endsWith ^String % ".lock") (fs/list-names scratch))]
+    (is (true? (:verified? rep)))
+    (is (empty? (scratch-dirs scratch)) "the scratch directory is gone")
+    (is (= 1 (count locks)) "its lock file stays beside it, a stable inode for the next build")
     (teardown conn)))

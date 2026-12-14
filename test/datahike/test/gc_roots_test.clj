@@ -185,6 +185,24 @@
                  (:type (ex-data (try (<?? S (roots/assert-live! db id nil)) (catch Exception e e))))))))
       (finally (d/release conn) (d/delete-database c)))))
 
+(deftest unless-expired-refuses-to-revive-an-expired-root
+  (let [[conn c] (fresh-conn "unless-expired")]
+    (try
+      (d/transact conn [{:name "x" :n 1}])
+      (let [db (d/db conn)
+            live (<?? S (roots/pin! db {}))
+            gone (<?? S (roots/pin! db {:ttl-ms 1}))]
+        (Thread/sleep 20)
+        (testing "a live root renews as before"
+          (is (map? (<?? S (roots/renew! db live {:sync? false :unless-expired? true})))))
+        (testing "an expired one is not renewed: it is dropped, and the holder told"
+          (is (= :gc/root-lost
+                 (:type (ex-data (try (<?? S (roots/renew! db gone {:sync? false :unless-expired? true}))
+                                      (catch Exception e e))))))
+          (is (nil? (get (<?? S (roots/roots (:store @conn))) gone))))
+        (<?? S (roots/release! db live)))
+      (finally (d/release conn) (d/delete-database c)))))
+
 (deftest the-renewal-loop-stops-and-reports-when-the-root-is-lost
   (let [[conn c] (fresh-conn "loop")]
     (try

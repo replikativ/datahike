@@ -293,7 +293,12 @@
 
 (defn renew!
   "Extend the lease of root `id`. Raises `:gc/root-lost` if the entry is gone —
-   the holder must then abandon what the root was protecting. Returns the entry."
+   the holder must then abandon what the root was protecting. Returns the entry.
+
+   With `:unless-expired? true` in `opts`, an entry that has EXPIRED (`expired?`)
+   is not renewed either, decided inside the same conditional update: a reader
+   that does not reap (`live-roots`) already treats it as gone, so extending it
+   would revive protection that lapsed. That too raises `:gc/root-lost`."
   ([db id] (renew! db id {:sync? false}))
   ([db id opts]
    (async+sync (:sync? opts) *default-sync-translation*
@@ -304,10 +309,12 @@
                                     store
                                     (fn [reg]
                                       (if-let [entry (get reg id)]
-                                        (assoc reg id
-                                               (cond-> (assoc entry :renewed-at (->date now))
-                                                 (:ttl-ms entry)
-                                                 (assoc :expires-at (->date (+ now (:ttl-ms entry))))))
+                                        (if (and (:unless-expired? opts) (expired? entry now))
+                                          (dissoc reg id)
+                                          (assoc reg id
+                                                 (cond-> (assoc entry :renewed-at (->date now))
+                                                   (:ttl-ms entry)
+                                                   (assoc :expires-at (->date (+ now (:ttl-ms entry)))))))
                                         reg))
                                     opts))]
                   (or (get updated id) (lost! id)))))))
