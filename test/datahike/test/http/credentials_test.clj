@@ -122,7 +122,9 @@
                 :datahike.http.system/stored-store (constantly {:backend :file :id id :path "/old"})}
         check #(do (#'routes/check-destination! server state {:store (cfg)} :reuse? true) :ok)]
     (is (secret/ref? (:password first-store)))
-    (is (not (str/includes? (pr-str first-store) "db-a")))
+    ;; "//db-a/", not "db-a": the store's :id is a random UUID, whose printed
+    ;; form can contain "db-a" across a hyphen (about one run in 700).
+    (is (not (str/includes? (pr-str first-store) "//db-a/")))
     (is (= :ok (check)))
     (is (= 2 @calls))
     (reset! url "jdbc:postgresql://db-b/app")
