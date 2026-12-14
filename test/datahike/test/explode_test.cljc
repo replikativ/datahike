@@ -10,37 +10,40 @@
 #?(:cljs
    (def Throwable js/Error))
 
-(deftest test-explode
-  (doseq [coll [["Devil" "Tupen"]
-                #{"Devil" "Tupen"}
-                '("Devil" "Tupen")
-                (to-array ["Devil" "Tupen"])]]
-    (testing coll
-      (let [conn (dtu/setup-db {:initial-tx [{:db/ident :aka
-                                              :db/valueType :db.type/string
-                                              :db/cardinality :db.cardinality/many}
-                                             {:db/ident :also
-                                              :db/valueType :db.type/string
-                                              :db/cardinality :db.cardinality/many}]})]
-        (d/transact conn {:tx-data [{:db/id -1
-                                     :name  "Ivan"
-                                     :age   16
-                                     :aka   coll
-                                     :also  "ok"}]})
-        (is (= (d/q '[:find  ?n ?a
-                      :where
-                      [3 :name ?n]
-                      [3 :age ?a]]
-                    @conn)
-               #{["Ivan" 16]}))
-        (is (= (d/q '[:find  ?v
-                      :where [3 :also ?v]]
-                    @conn)
-               #{["ok"]}))
-        (is (= (d/q '[:find  ?v
-                      :where [3 :aka ?v]]
-                    @conn)
-               #{["Devil"] ["Tupen"]}))))))
+;; JVM-only: written against the synchronous API. On cljs create-database
+;; returns a channel (and d/transact throws), so this needs an async port.
+#?(:clj
+   (deftest test-explode
+     (doseq [coll [["Devil" "Tupen"]
+                   #{"Devil" "Tupen"}
+                   '("Devil" "Tupen")
+                   (to-array ["Devil" "Tupen"])]]
+       (testing coll
+         (let [conn (dtu/setup-db {:initial-tx [{:db/ident :aka
+                                                 :db/valueType :db.type/string
+                                                 :db/cardinality :db.cardinality/many}
+                                                {:db/ident :also
+                                                 :db/valueType :db.type/string
+                                                 :db/cardinality :db.cardinality/many}]})]
+           (d/transact conn {:tx-data [{:db/id -1
+                                        :name  "Ivan"
+                                        :age   16
+                                        :aka   coll
+                                        :also  "ok"}]})
+           (is (= (d/q '[:find  ?n ?a
+                         :where
+                         [3 :name ?n]
+                         [3 :age ?a]]
+                       @conn)
+                  #{["Ivan" 16]}))
+           (is (= (d/q '[:find  ?v
+                         :where [3 :also ?v]]
+                       @conn)
+                  #{["ok"]}))
+           (is (= (d/q '[:find  ?v
+                         :where [3 :aka ?v]]
+                       @conn)
+                  #{["Devil"] ["Tupen"]})))))))
 
 (deftest test-explode-ref
   (let [db0 (db/empty-db {:children {:db/valueType :db.type/ref

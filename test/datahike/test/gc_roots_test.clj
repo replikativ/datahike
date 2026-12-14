@@ -277,7 +277,7 @@
       (finally (d/release conn) (d/delete-database c)))))
 
 (deftest online-gc-pauses-while-a-root-exists
-  (let [[conn c] (fresh-conn "online")]
+  (let [[conn c] (fresh-conn "online" {:commit-graph? false})] ; online GC skips databases with commit records
     (try
       (d/transact conn [{:name "x" :n 1}])
       (let [store (:store @conn)
@@ -399,7 +399,7 @@
       (finally (d/release conn) (d/delete-database c)))))
 
 (deftest online-gc-resumes-once-a-root-has-expired
-  (let [[conn c] (fresh-conn "online-expiry")]
+  (let [[conn c] (fresh-conn "online-expiry" {:commit-graph? false})] ; online GC skips databases with commit records
     (try
       (d/transact conn [{:name "x" :n 1}])
       (let [store (:store @conn)]

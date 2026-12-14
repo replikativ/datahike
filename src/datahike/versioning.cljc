@@ -246,7 +246,11 @@
                               ;; them requires no adapter, so CLJS must preserve
                               ;; generations produced by a JVM writer too.
                               branched-sec-keys (not-empty sec-keys)
+                              ;; A head written before `ds/config->stored` still
+                              ;; holds its writer's store config; the new branch's
+                              ;; record does not copy it.
                               updated-db (cond-> (-> stored-db
+                                                     (update :config ds/config->stored)
                                                      (assoc-in [:config :branch] new-branch)
                                                      (dissoc :secondary-index-keys))
                                            (seq branched-sec-keys) (assoc :secondary-index-keys branched-sec-keys))]
@@ -347,8 +351,9 @@
                             cid (create-commit-id db-with-parents pre-cid-store)
                             _ (reset! primary-commit-id* cid)
                             _ (reset! secondary-index-keys* key-maps)
-                            db-to-store (assoc-in pre-cid-store
-                                                  [:meta :datahike/commit-id] cid)
+                            db-to-store (-> pre-cid-store
+                                            (assoc-in [:meta :datahike/commit-id] cid)
+                                            (update :config ds/config->stored))
                             pending-kvs (get-and-clear-pending-kvs! store)
                         ;; Same opt-out as datahike.writing/commit!: no
                         ;; commit-graph store → no separate cid record.

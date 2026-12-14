@@ -17,6 +17,12 @@
                :deps-file "deps.edn"
                :jar-pattern "{{repo.lib}}-{{version-str}}.jar"
                :lib org.replikativ/datahike}
+         ;; The Java API's JUnit tests. They live outside java/ so that no
+         ;; artifact compiles them and JUnit stays a test-only dependency.
+         :test-java {:java-src-dirs ["test-java"]
+                     :class-dir "target/test-classes"
+                     :deps-file "deps.edn"
+                     :aliases [:test]}
          :http-server-clj {:src-dirs      ["src" "src-kabel" "http-server" "resources"]
                            :java-src-dirs ["java" "http-server-java"]
                            :target-dir    "target-http-server"
@@ -24,32 +30,27 @@
                            :deps-file     "deps.edn"
                            :jar-pattern   "{{repo.lib}}-http-server-{{version-str}}.jar"
                            :aliases       [:http-server]
-                           :basis-exclusions [junit/junit org.hamcrest/hamcrest-core]
                            ;; tools.build cannot put the pinned source-only eacl
                            ;; git/local coordinates in a Maven POM. Package those
                            ;; two source modules; their ordinary Maven deps are
                            ;; declared directly in the :http-server alias.
                            :vendored-deps [io.github.whilo/eacl cloudafrica/eacl]
-                           :class-exclusions ["datahike/java/DatahikeGeneratedTest.class"
-                                              "datahike/java/DatahikeTest.class"]
                            :lib           org.replikativ/datahike-http-server}
          :http-server-standalone {:target-dir  "target-http-server"
                                   :class-dir   "target-http-server/classes"
                                   :deps-file   "deps.edn"
                                   :jar-pattern "{{repo.lib}}-http-server-{{version-str}}-standalone.jar"
                                   :aliases     [:http-server]
-                                  :basis-exclusions [junit/junit org.hamcrest/hamcrest-core]
                                   ;; A tiny Java launcher avoids AOT-freezing
                                   ;; build-JVM probes into the portable JAR.
                                   :main        datahike.http.Launcher
                                   ;; CI treats this as a regression budget, not a
                                   ;; product promise. Raise it deliberately when a
                                   ;; new bundled backend justifies the increase.
-                                  ;; The Kabel endpoint currently pulls in
-                                  ;; ClojureScript because distributed-scope
-                                  ;; 0.1.9 loads cljs.analyzer on the JVM. Keep
-                                  ;; that temporary cost bounded until the
-                                  ;; runtime/analyzer namespaces are split.
+                                  ;; The ClojureScript compiler no longer
+                                  ;; reaches this classpath (#1240), so there is
+                                  ;; headroom; lower the budget once the jar's
+                                  ;; size on CI is known.
                                   :max-bytes   117440512}
          ;; Used only on Windows, where native-image cannot take the classpath
          ;; on the command line (8191-char limit). Same shape as :native, but

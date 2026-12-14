@@ -25,9 +25,8 @@
       [cfg conn])))
 
 (def ^:private engines
-  {:planner-fold     #(binding [dq/*disable-planner* false dq/*fold-scalar-ins* true] (%))
-   :planner-relation #(binding [dq/*disable-planner* false dq/*fold-scalar-ins* false] (%))
-   :relational       #(binding [dq/*disable-planner* true] (%))})
+  {:planner    #(binding [dq/*disable-planner* false] (%))
+   :relational #(binding [dq/*disable-planner* true] (%))})
 
 (defn- outcome [run thunk]
   (try (count (run thunk))

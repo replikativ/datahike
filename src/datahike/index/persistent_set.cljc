@@ -307,9 +307,13 @@
     ;; The generated comparator inspects nil components of both bounds
     ;; symmetrically, so the same constructor serves both directions.
     (psset/rslice pset from to (slice-comparator-constructor index-type from to)))
-  (-lookup [^PersistentSortedSet pset key cmp]
-    #?(:clj  (.lookup pset key cmp)
-       :cljs (psset/lookup pset key cmp)))
+  (-lookup-prefix [^PersistentSortedSet pset key index-type]
+    (let [cmp (case index-type
+                :eavt dd/cmp-datoms-eavt-replace
+                :aevt dd/cmp-datoms-aevt-replace
+                :avet dd/cmp-datoms-av-only)]
+      #?(:clj  (.lookup pset key cmp)
+         :cljs (psset/lookup pset key cmp))))
   (-count-slice [^PersistentSortedSet pset from to cmp]
     (psset/count-slice pset from to cmp))
   (-has-subtree-counts? [^PersistentSortedSet pset]

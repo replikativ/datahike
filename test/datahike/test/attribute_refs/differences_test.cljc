@@ -450,7 +450,7 @@
              (d/q '[:find ?n :in $ ?a :where [_ ?a ?n]] @conn (ref :name))))
       (is (= #{["Alice"] ["Bob"]}
              (d/q '[:find ?n :in $ :where [_ :name ?n]] @conn)))
-      (is (= #{}
+      (is (= #{["Alice"] ["Bob"]}
              (d/q '[:find ?n :in $ :where [_ ?a ?n] [?a :db/ident :name]] @conn)))
       (is (= #{["Alice"] ["Bob"]}
              (d/q '[:find ?n :in $ ?a :where [_ ?a ?n]] @conn :name)))

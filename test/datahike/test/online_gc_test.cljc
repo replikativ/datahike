@@ -32,6 +32,8 @@
                                     :path (fs/temp-store-path! "online-gc-test")
                                     :id #uuid "a0000000-0000-0000-0000-000000000001"}
                :keep-history?      false
+               ;; online GC is refused where commit records keep old trees
+               :commit-graph?      false
                :schema-flexibility :write
                :index              :datahike.index/persistent-set})
 

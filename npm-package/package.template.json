@@ -1,7 +1,10 @@
 {
   "description" : "Durable Datalog database for JavaScript and ClojureScript",
   "engines" : {
-    "node" : ">=14.0.0"
+    "node" : "^20.19.0 || >=22.12.0"
+  },
+  "dependencies" : {
+    "@replikativ/zstd" : "^0.1.3"
   },
   "repository" : {
     "type" : "git",

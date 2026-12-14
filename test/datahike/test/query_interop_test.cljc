@@ -25,30 +25,36 @@
                                test-db))
         "under the safe resolver, as the server runs, a method is not called by reflection")))
 
-(deftest test-filter
-  (are [q expected] (= (d/q q test-db) expected)
-    '[:find ?v
-      :where [_ :name ?v]
-      [(.startsWith ?v "Ser")]]
-    #{["Sergey"]}
+;; JVM-only: Java method calls in queries resolve by reflection through the
+;; permissive symbol resolver, which is the JVM default; cljs uses the safe one.
+#?(:clj
+   (deftest test-filter
+     (are [q expected] (= (d/q q test-db) expected)
+       '[:find ?v
+         :where [_ :name ?v]
+         [(.startsWith ?v "Ser")]]
+       #{["Sergey"]}
 
-    '[:find ?v
-      :where [_ :name ?v]
-      [(.contains ?v "a")]]
-    #{["Vlad"] ["Ivan"]}
+       '[:find ?v
+         :where [_ :name ?v]
+         [(.contains ?v "a")]]
+       #{["Vlad"] ["Ivan"]}
 
-    '[:find ?v
-      :where [_ :name ?v]
-      [(.matches ?v ".+rg.+")]]
-    #{["Sergey"]}))
+       '[:find ?v
+         :where [_ :name ?v]
+         [(.matches ?v ".+rg.+")]]
+       #{["Sergey"]})))
 
-(deftest test-bind
-  (are [q expected] (= (d/q q test-db) expected)
-    '[:find ?V
-      :where
-      [?e :name ?v]
-      [(.toLowerCase ?v) ?V]]
-    #{["vlad"] ["ivan"] ["sergey"]}))
+;; JVM-only: Java method calls in queries resolve by reflection through the
+;; permissive symbol resolver, which is the JVM default; cljs uses the safe one.
+#?(:clj
+   (deftest test-bind
+     (are [q expected] (= (d/q q test-db) expected)
+       '[:find ?V
+         :where
+         [?e :name ?v]
+         [(.toLowerCase ?v) ?V]]
+       #{["vlad"] ["ivan"] ["sergey"]})))
 
 (deftest test-method-not-found
   (is (thrown? Exception (d/q '[:find ?v

@@ -2,6 +2,10 @@
   (:require [cljs.test :refer [deftest is async testing] :as t]
             [cljs.reader]
             [datahike.api :as d]
+            [datahike.config :as config]
+            [datahike.credentials :as credentials]
+            [konserve.secret :as secret]
+            [clojure.string :as str]
             [datahike.index.audit :as ia]
             [datahike.audit :as audit]
             [datahike.online-gc :as online-gc]
@@ -18,6 +22,7 @@
             [datahike.test.cljs-tiered-storage-test]
             [datahike.test.cljs-pattern-scan-test]
             [datahike.test.optimistic-test]
+            [datahike.test.purge-test]
             [datahike.test.reference-test]
             [datahike.test.purge-reference-test]
             [datahike.test.dependency-tracking-test]
@@ -43,6 +48,9 @@
             [datahike.test.query-resource-integration-test]
             [datahike.test.query-resource-additional-test]
             [datahike.test.query-probe-value-test]
+            [datahike.test.query-prepared-rebind-test]
+            [datahike.test.result-cache-eligibility-test]
+            [datahike.test.query-keyword-positions-test]
             [datahike.test.query-scan-resource-test]
             [datahike.test.query-lookup-resource-test]
             ;; Background GC (start-background-gc! / gc-storage!) — portable smoke.
@@ -110,7 +118,63 @@
             [datahike.test.bulk-build-node-test]
             ;; export/import ON NODE — the point of the whole conversion.
             [datahike.test.migrate-node-test]
-            [datahike.test.migrate-fault-node-test]))
+            [datahike.test.migrate-fault-node-test]
+            ;; Portable .cljc suites (DataScript-style, storeless `db-with`
+            ;; databases). Their connection-based tests are wrapped in
+            ;; `#?(:clj ...)`: they use the synchronous API, while on cljs
+            ;; create-database returns a channel and d/transact throws.
+            ;; Not registered, and why:
+            ;;  - all or nearly all tests use the synchronous connection API
+            ;;    (needs a deftest-async port): api, as-of-resolution,
+            ;;    attribute-refs.{datoms,db,differences,temporal-search,
+            ;;    transact,tuples}, audit-verify, cache, db-equality-symmetry,
+            ;;    db-hash, delete-database, entity-spec, insert, listen,
+            ;;    net-effect, online-gc, prepared-execution, query-cache,
+            ;;    query-cartesian, query-cyclic-join, query-ident-input,
+            ;;    query-merge-slot, query-nonground-value, query-scoped-input,
+            ;;    query-stats, redundant-assertion, schema-ident-rename, schema,
+            ;;    store, stress, temporal-insert, tuples, versioning
+            ;;    (attribute-refs.differences, attribute-refs.transact and
+            ;;    tuples each hold a few storeless tests that do pass here:
+            ;;    test-with, test-retract-fns, test-read-schema,
+            ;;    test-schema-declaration, test-validation, test-indexes)
+            ;;  - JVM-only: gc (blocking <??, java.util.Date), json (jsonista),
+            ;;    upsert-impl (hitchhiker-tree internals)
+            ;;  - cljs bug: unstructured (datahike.experimental.unstructured
+            ;;    uses clojure.core/bytes?, which cljs lacks; does not compile)
+            [datahike.test.attribute-refs.entity-test]
+            [datahike.test.attribute-refs.pull-api-test]
+            [datahike.test.attribute-refs.query-find-specs-test]
+            [datahike.test.attribute-refs.query-fns-test]
+            [datahike.test.attribute-refs.query-interop-test]
+            [datahike.test.attribute-refs.query-not-test]
+            [datahike.test.attribute-refs.query-or-test]
+            [datahike.test.attribute-refs.query-pull-test]
+            [datahike.test.attribute-refs.query-rules-test]
+            [datahike.test.attribute-refs.query-test]
+            [datahike.test.components-test]
+            [datahike.test.config-test]
+            [datahike.test.core-test]
+            [datahike.test.datom-test]
+            [datahike.test.db-test]
+            [datahike.test.entity-test]
+            [datahike.test.env-test]
+            [datahike.test.explode-test]
+            [datahike.test.filter-test]
+            [datahike.test.ident-test]
+            [datahike.test.lookup-refs-test]
+            [datahike.test.lru-test]
+            [datahike.test.pull-api-test]
+            [datahike.test.query-find-specs-test]
+            [datahike.test.query-fns-test]
+            [datahike.test.query-interop-test]
+            [datahike.test.query-pull-test]
+            [datahike.test.query-test]
+            [datahike.test.secondary-vt-test]
+            [datahike.test.specification-test]
+            [datahike.test.transact-test]
+            [datahike.test.upsert-test]
+            [datahike.test.validation-test]))
 
 ;; Hook cljs.test's end-of-run callback so the Node process exits with
 ;; status 0 only when all tests pass. The previous setup always exited
@@ -260,6 +324,16 @@
                                                         {:name "Bob" :age 25}]))]
                    (is (:db-after tx-report) "Data transacted")
                    (is (pos? (count (:tx-data tx-report))) "Datoms were added"))
+
+            ;; A new file database compresses with zstd: recorded with the
+            ;; database, and byte 2 in the header of what it wrote
+                 (is (= {:type :zstd} (get-in @conn [:config :store :config :encoding :compressor]))
+                     "zstd recorded for the new database")
+                 (let [fs (js/require "fs")
+                       blobs (filter #(.endsWith % ".ksv") (js->clj (.readdirSync fs dir)))]
+                   (is (seq blobs) "blobs written")
+                   (is (= #{2} (set (map #(aget (.readFileSync fs (str dir "/" %)) 2) blobs)))
+                       "every blob is zstd"))
 
             ;; Verify data via datoms API
                  (let [all-datoms (vec (d/datoms @conn :eavt))
@@ -501,6 +575,8 @@
              (let [dir (tmp-dir)
                    cfg-no-gc {:store {:backend :file :path dir :id (random-uuid)}
                               :online-gc {:enabled? false}
+                              ;; online GC skips databases with commit records
+                              :commit-graph? false
                               :crypto-hash? false
                               :keep-history? false
                               :schema-flexibility :write}]
@@ -552,6 +628,8 @@
              (let [dir (tmp-dir)
                    cfg-no-gc {:store {:backend :file :path dir :id (random-uuid)}
                               :online-gc {:enabled? false}
+                              ;; online GC skips databases with commit records
+                              :commit-graph? false
                               :crypto-hash? false
                               :keep-history? false
                               :schema-flexibility :write}]
@@ -907,6 +985,18 @@
              (finally
                (done))))))
 
+(deftest cljs-config-wraps-legacy-credentials
+  (let [value "node-fixture-credential"
+        cfg (config/load-config {:store {:backend :memory :id (random-uuid) :password value}})
+        uri (config/uri->config (str "datahike:pg://user:" value "@localhost/db"))]
+    (is (= {:store {:id (get-in cfg [:store :id]) :backend :datahike/managed}}
+           (credentials/remote-config (select-keys cfg [:store]))))
+    (is (= value (secret/reveal (get-in cfg [:store :password]))))
+    (is (= value (secret/reveal (:password uri))))
+    (is (= "localhost" (:host uri)))
+    (is (secret/secret? (:uri uri)))
+    (is (not (str/includes? (pr-str [cfg uri]) value)))))
+
 (defn -main []
   ;; Most test namespaces use the Clojure API directly, so the npm wrapper's
   ;; normal logging initializer is not loaded. Trove otherwise defaults to
@@ -930,6 +1020,7 @@
                'datahike.test.cljs-tiered-storage-test
                'datahike.test.cljs-pattern-scan-test
                'datahike.test.optimistic-test
+               'datahike.test.purge-test
                'datahike.test.reference-test
                'datahike.test.purge-reference-test
                'datahike.test.dependency-tracking-test
@@ -949,6 +1040,9 @@
                'datahike.test.query-resource-integration-test
                'datahike.test.query-resource-additional-test
                'datahike.test.query-probe-value-test
+               'datahike.test.query-prepared-rebind-test
+               'datahike.test.result-cache-eligibility-test
+               'datahike.test.query-keyword-positions-test
                'datahike.test.query-scan-resource-test
                'datahike.test.query-lookup-resource-test
                'datahike.test.background-gc-test
@@ -966,4 +1060,37 @@
                'datahike.test.lru-weighted-property-test
                'datahike.test.attr-preds-test
                'datahike.test.tx-preds-test
-               'datahike.test.listener-ack-test))
+               'datahike.test.listener-ack-test
+               'datahike.test.attribute-refs.entity-test
+               'datahike.test.attribute-refs.pull-api-test
+               'datahike.test.attribute-refs.query-find-specs-test
+               'datahike.test.attribute-refs.query-fns-test
+               'datahike.test.attribute-refs.query-interop-test
+               'datahike.test.attribute-refs.query-not-test
+               'datahike.test.attribute-refs.query-or-test
+               'datahike.test.attribute-refs.query-pull-test
+               'datahike.test.attribute-refs.query-rules-test
+               'datahike.test.attribute-refs.query-test
+               'datahike.test.components-test
+               'datahike.test.config-test
+               'datahike.test.core-test
+               'datahike.test.datom-test
+               'datahike.test.db-test
+               'datahike.test.entity-test
+               'datahike.test.env-test
+               'datahike.test.explode-test
+               'datahike.test.filter-test
+               'datahike.test.ident-test
+               'datahike.test.lookup-refs-test
+               'datahike.test.lru-test
+               'datahike.test.pull-api-test
+               'datahike.test.query-find-specs-test
+               'datahike.test.query-fns-test
+               'datahike.test.query-interop-test
+               'datahike.test.query-pull-test
+               'datahike.test.query-test
+               'datahike.test.secondary-vt-test
+               'datahike.test.specification-test
+               'datahike.test.transact-test
+               'datahike.test.upsert-test
+               'datahike.test.validation-test))

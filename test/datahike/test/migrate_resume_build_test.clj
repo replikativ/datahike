@@ -307,8 +307,8 @@
       (teardown conn))))
 
 (deftest a-failure-after-publish-is-itself-and-cleans-up
-  (testing "Verification and the dangling-ref check run after the publishing
-            commit. Their failure is not an interrupted build."
+  (testing "The dangling-ref check runs after the publishing commit. Its
+            failure is not an interrupted build."
     (let [dump (dump!)
           c (cfg :file)
           scratch (fs/temp-store-path! "dh-resume-scratch-")
@@ -318,6 +318,31 @@
                 (try (m/import-db conn dump (assoc (opts scratch) :check-refs? true)) nil
                      (catch Exception e (ex-data e))))]
       (is (= :test/after-publish (:error err)) "the original error, not :import/build-interrupted")
+      (is (empty? (filter (fn [[_ e]] (get-in e [:owner :datahike/import]))
+                          (roots/roots (:store @conn) {:sync? true})))
+          "the root is released")
+      (is (empty? (filter #(.startsWith ^String % "dh-import-") (or (fs/list-names scratch) [])))
+          "and the scratch deleted")
+      (teardown conn))))
+
+(deftest a-failed-verification-is-itself-publishes-nothing-and-cleans-up
+  (testing "Verification runs on the built trees BEFORE the publishing commit.
+            Its failure publishes nothing, and it is not an interrupted build:
+            a resume would build the same trees and fail it again."
+    (let [dump (dump!)
+          c (cfg :file)
+          scratch (fs/temp-store-path! "dh-resume-scratch-")
+          conn (create! c)
+          max-eid0 (:max-eid @conn)
+          err (with-redefs [m/verification-result
+                            (fn [& _] (throw (ex-info "injected: verification failed"
+                                                      {:error :test/verify-failed})))]
+                (try (m/import-db conn dump (opts scratch)) nil
+                     (catch Exception e (ex-data e))))]
+      (is (= :test/verify-failed (:error err)) "the original error, not :import/build-interrupted")
+      (is (and (= max-eid0 (:max-eid @conn))
+               (nil? (get-in @conn [:meta :datahike.import/cursor])))
+          "nothing was published")
       (is (empty? (filter (fn [[_ e]] (get-in e [:owner :datahike/import]))
                           (roots/roots (:store @conn) {:sync? true})))
           "the root is released")

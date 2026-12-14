@@ -261,9 +261,10 @@
           "an all-optional group over a named source keeps every default")
       (is (= #{["s1" :absent] ["s2" :absent] ["s3" :absent]} (base fusable db)))
       (is (= (base fusable db) (planner fusable db)))
-      (is (re-find #"path: direct" (q/explain fusable db))
-          "a get-else that CAN fuse as an optional merge must still take the
-           fused path — the guard is about standalone optional scans only"))))
+      (is (.contains (q/explain fusable db)
+                     (if (= :datahike.index/persistent-set (:index (:config db)))
+                       "path: direct" "path: relation"))
+          "a fusable optional merge uses the direct executor on persistent-set"))))
 
 (deftest card-many-merge-with-get-else-parity
   (testing "a card-many attribute in the same group as get-else keeps ALL its
@@ -539,3 +540,39 @@
     (is (= #{["root"] ["b"] ["c"] ["d"]}
            (planner query db rules "Anchor" #{"link"})))
     (d/release conn)))
+
+(deftest an-entity-join-uses-the-executor-supported-by-its-index
+  (let [conn (fresh-conn)
+        _ (d/transact conn [{:db/ident :name :db/valueType :db.type/string
+                             :db/cardinality :db.cardinality/one}
+                            {:db/ident :keyword :db/valueType :db.type/keyword
+                             :db/cardinality :db.cardinality/one}])
+        _ (d/transact conn [{:name "red" :keyword :color/red}])
+        db (d/db conn)
+        query '[:find ?n ?k :where [?e :name ?n] [?e :keyword ?k]]
+        path (if (= :datahike.index/persistent-set (:index (:config db))) "direct" "relation")]
+    (is (= #{["red" :color/red]} (base query db) (planner query db)))
+    (is (.contains (d/explain query db) (str "path: " path)))))
+
+(def ^:dynamic *predicate-calls* nil)
+
+(defn fail-on-first-call [_]
+  (if (= 1 (swap! *predicate-calls* inc))
+    (throw (ex-info "first predicate failure" {:reason ::predicate-failed}))
+    true))
+
+(deftest a-fused-relation-propagates-the-first-predicate-error
+  (let [conn (fresh-conn)]
+    (try
+      (d/transact conn [{:db/ident :score :db/valueType :db.type/long
+                         :db/cardinality :db.cardinality/one}])
+      (d/transact conn [{:score 42}])
+      (doseq [engine [base planner]]
+        (binding [*predicate-calls* (atom 0)]
+          (let [query '[:find ?v . :where [?e :score ?v]
+                        [(datahike.test.query-engine-parity-test/fail-on-first-call ?v)]]
+                error (try (engine query (d/db conn)) nil
+                           (catch clojure.lang.ExceptionInfo e (ex-data e)))]
+            (is (= ::predicate-failed (:reason error)))
+            (is (= 1 @*predicate-calls*)))))
+      (finally (d/release conn)))))
