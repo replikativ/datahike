@@ -6,6 +6,12 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **Store credentials** — Each process opens storage with its own credentials.
+  HTTP and Kabel clients send a store UUID for protected stores. Register
+  the server's storage configuration with `:resolve-store` before using them.
+  The server applies `:initial-tx` once and omits it from create replies.
+  See [Store credentials](doc/http-routes.md#store-credentials). (0.8, [#1272])
+
 - **Negation in nested rules avoids unrelated joins** — `not` and `not-join`
   now join only the relations that bind their variables. Crossing unrelated
   relations multiplied rows in later rule calls and could exhaust the heap
@@ -1566,6 +1572,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 - generalize interface to indices
 - integration factui/reactive?
 
+[#1272]: https://github.com/replikativ/datahike/pull/1272
 [#1270]: https://github.com/replikativ/datahike/pull/1270
 [#1268]: https://github.com/replikativ/datahike/pull/1268
 [#1237]: https://github.com/replikativ/datahike/pull/1237

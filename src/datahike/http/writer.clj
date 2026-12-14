@@ -2,8 +2,9 @@
   "Remote writer implementation for datahike.http.server through datahike.http.client."
   (:require [datahike.writer :refer [PWriter create-writer create-database delete-database]]
             [datahike.connections :refer [invalidate-store-connections!]]
-            [datahike.http.client :refer [request-cbor] :as client]
+            [datahike.http.client :as client]
             [datahike.connector :as connector]
+            [datahike.credentials :as credentials]
             [datahike.store :as ds]
             [datahike.tools :as dt :refer [throwable-promise]]
             [replikativ.logging :as log]
@@ -35,11 +36,8 @@
               ;; `!kw`/`!date` tagged-string encoding, the re-entrant
               ;; `write-to-generator`, and the server-side schema lookup that
               ;; re-infers types JSON could not carry. CBOR carries them.
-              ;; `:writer` holds the token; the server strips it anyway.
-                (request-cbor :post
-                              (str op "-writer")
-                              remote-peer
-                              (vec (concat [(dissoc config :writer)] args)))
+                (client/request-cbor :post (str op "-writer") remote-peer
+                                     (into [(credentials/remote-config config)] args))
                 ;; Throwable: an Error on this thread must still deliver, or
                 ;; the caller waits on the promise forever.
                 (catch Throwable e
@@ -54,21 +52,19 @@
   (->DatahikeServerWriter config connection))
 
 (defmethod create-database :datahike-server
-  [& args]
-  (let [p (throwable-promise)
-        {:keys [writer] :as config} (first args)]
-    ;; redirect call to remote-peer as writer config
-    (deliver p (try (->
-                     (request-cbor :post
-                                   "create-database-writer"
-                                   writer
-                                   (vec (concat [(-> config
-                                                     (assoc :remote-peer (dissoc writer :token :headers-fn))
-                                                     (dissoc :writer))]
-                                                (rest args))))
-                     (dissoc :remote-peer))
-                    (catch Exception e
-                      e)))
+  [config & args]
+  (let [p (throwable-promise)]
+    (deliver p
+             (try
+               (let [remote (credentials/remote-config config)
+                     result (client/request-cbor :post "create-database-writer" (:writer config)
+                                                 (into [remote] args))]
+                 ;; A distributed reader opens the same UUID with its own local store.
+                 (if (and (credentials/managed? (:store result))
+                          (= (get-in config [:store :id]) (get-in result [:store :id])))
+                   (assoc result :store (:store (credentials/wrap-config config)))
+                   (dissoc result :remote-peer)))
+               (catch Exception e e)))
     p))
 
 (defmethod delete-database :datahike-server
@@ -77,14 +73,9 @@
         {:keys [writer] :as config} (first args)]
     ;; redirect call to remote-peer as writer config
     (let [result (try
-                   (-> (request-cbor :post
-                                     "delete-database-writer"
-                                     writer
-                                     (vec (concat [(-> config
-                                                       (assoc :remote-peer (dissoc writer :token :headers-fn))
-                                                       (dissoc :writer))]
-                                                  (rest args))))
-                       (dissoc :remote-peer))
+                   (dissoc (client/request-cbor :post "delete-database-writer" writer
+                                                (into [(credentials/remote-config config)] (rest args)))
+                           :remote-peer)
                    (catch Exception e
                      e))]
       (when-not (instance? Throwable result)

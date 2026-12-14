@@ -7,6 +7,8 @@
   (:require
    [datahike.api :as d]
    [datahike.connections :as connections]
+   [datahike.credentials :as credentials]
+   [datahike.http.stores :as stores]
    [datahike.http.system :as system]
    [datahike.pg.server :as pg]
    [datahike.store :as store]
@@ -36,16 +38,36 @@
 (defn- store-id [config]
   (some-> config :store store/store-identity str))
 
-(defn- effective-config [{:keys [database-overrides]} entry]
-  (let [base     (:config entry)
+(defn- effective-config [{:keys [database-overrides create-database resolve-store]} entry]
+  (let [base (:config entry)
+        access-required? (and (not resolve-store) (::system/store-access-required? base))
+        base (dissoc base ::system/store-access-required?)
+        base (cond
+               resolve-store
+               (let [id (if-let [sid (:store-id entry)]
+                          (parse-uuid (str sid))
+                          (get-in base [:store :id]))]
+                 (assoc base :store (credentials/resolve-store resolve-store {:id id})))
+
+               (credentials/managed? (:store base))
+               (update base :store #(credentials/resolve-store nil %))
+
+               (and (not access-required?)
+                    (= :file (get-in base [:store :backend]))
+                    (= :file (get-in create-database [:store :backend]))
+                    (nil? (get-in base [:store :path])))
+               (stores/assign (select-keys create-database [:store]) base)
+
+               :else base)
         override (or (get database-overrides (:name entry))
                      (get database-overrides (:store-id entry))
                      (when-let [name (:name entry)]
                        (get database-overrides (keyword name)))
                      {})
-        config   (deep-merge base override)
+        config   (deep-merge base (cond-> override resolve-store (dissoc :store :backend)))
         unresolved (vec (redacted-paths config))]
-    (when (seq unresolved)
+    (when (or (seq unresolved)
+              (and access-required? (not (seq (:store override)))))
       (throw (ex-info
               (str "Database " (pr-str (:name entry))
                    " needs deployment-side secret overrides before pg-datahike can connect")
@@ -90,7 +112,8 @@
     (reject-independent-provisioning! listener-config)
     (log/warn :datahike/pg-listener-beta
               "The pg-datahike listener is beta and does not yet provide the full PostgreSQL surface")
-    (let [opened   (atom {})
+    (let [policy (merge listener-config (select-keys config [:create-database :resolve-store]))
+          opened   (atom {})
           runtime  (atom nil)
           validate-name!
           (fn [{:keys [name store-id]}]
@@ -110,7 +133,7 @@
                          (validate-name! entry)
                          (if-let [existing (get @opened name)]
                            (:conn existing)
-                           (let [config (effective-config listener-config entry)
+                           (let [config (effective-config policy entry)
                                  conn   (connect! connections config)]
                              (try
                                (when-let [server @runtime]
@@ -135,6 +158,14 @@
                              (pg/remove-database! server name))
                            (swap! opened dissoc name)
                            (release! connections conn)))))
+          ;; A failed lookup cannot be repeated to reconstruct the config.
+          sanitizing-config (fn [entry]
+                              (if (:resolve-store policy)
+                                (assoc (:config entry) ::system/store-access-required? true)
+                                (try
+                                  (effective-config policy entry)
+                                  (catch Throwable _
+                                    (assoc (:config entry) ::system/store-access-required? true)))))
           add-event! (fn [entry event]
                        (try
                          (add! entry)
@@ -144,7 +175,7 @@
                            ;; failed HTTP create/rollback; expose the degraded
                            ;; listener loudly and retry on the next server start.
                            (log/error :datahike/pg-catalog-add-failed
-                                      (ex-message e)
+                                      (ex-message (credentials/store-error (sanitizing-config entry) e))
                                       {:event event
                                        :database (:name entry)
                                        :store-id (:store-id entry)
@@ -174,7 +205,14 @@
                        nil))]
       (try
         (doseq [entry (active-entries config)]
-          (add! entry))
+          (try
+            (add! entry)
+            (catch Throwable e
+              ;; The listener's own refusal names paths, never values; an
+              ;; error from opening the store may hold what a backend saw.
+              (throw (if (= :datahike.http/unresolved-database-secrets (:type (ex-data e)))
+                       e
+                       (credentials/store-error (sanitizing-config entry) e))))))
         (let [registry (into {} (map (fn [[name {:keys [conn]}]] [name conn]) @opened))
               options  (dissoc listener-config :database-overrides :enabled?)
               server   (pg/start-server registry options)

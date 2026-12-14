@@ -60,19 +60,9 @@
   "CBOR middleware with Datahike type handlers -- frame 14."
   ch/datahike-cbor-middleware)
 
-(defn server-store-config-fn
-  "Create server-side store config for a given store-id.
-   Uses file backend since client's TieredStore won't work on JVM.
-   IMPORTANT: Must use client's :id -- it is the key the index-
-   reconstruction registry resolves a synced root's storage by."
-  [_scope-id client-config]
-  (let [base-path (:temp-dir @server-state)
-        ;; Use client's store :id - the index-reconstruction registry keys on it
-        ;; and konserve-sync to match the correct store
-        store-id (-> client-config :store :id)]
-    {:backend :file
-     :path (str base-path "/" store-id)
-     :id store-id}))
+(defn resolve-store [id]
+  "Map the browser's tiered store UUID to its server-side file store."
+  {:backend :file :path (str (:temp-dir @server-state) "/" id)})
 
 ;; =============================================================================
 ;; Server Lifecycle
@@ -113,7 +103,7 @@
 
     ;; Register global handlers for remote Datahike operations
     ;; This enables clients to use d/create-database, d/delete-database, and d/transact
-    (handlers/register-global-handlers! server {:store-config-fn server-store-config-fn})
+    (handlers/register-global-handlers! server {:resolve-store resolve-store})
 
     (log/info :datahike.test/browser-server "Browser test server started successfully"
               {:url test-server-url

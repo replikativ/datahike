@@ -5,6 +5,7 @@
   tests pin what connect still needs from a record, and that records written
   by earlier releases (which held the whole config) still open."
   (:require [clojure.string :as str]
+            [konserve.secret :as credentials]
             [clojure.test :refer [deftest testing is]]
             [datahike.api :as d]
             [datahike.gc-roots :as roots]
@@ -98,8 +99,10 @@
             (testing "the creation settings stay"
               (is (= {:keep-history? true :schema-flexibility :read :branch :db}
                      (select-keys (:config head) [:keep-history? :schema-flexibility :branch]))))))
-        (testing "the connection itself still runs with the full config"
-          (is (= secret (get-in @conn [:config :store :password])))
+        (testing "the connection keeps the full config with wrapped credentials"
+          (let [password (get-in @conn [:config :store :password])]
+            (is (credentials/secret? password))
+            (is (= secret (credentials/reveal password))))
           (is (= 77 (get-in @conn [:config :store-cache-size]))))
         (d/release conn))
       (testing "nothing on disk holds the secret"
