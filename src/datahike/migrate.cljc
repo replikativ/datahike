@@ -2701,8 +2701,15 @@
                               off-delta (assoc :offset-delta off-delta)
                               ;; the transaction the backstop split, and
                               ;; whether this half counted it
+                              ;; Counted by this run, or — the same split
+                              ;; transaction interrupted again — by the run
+                              ;; this one resumed: a half of only ignored
+                              ;; records must not forget an earlier count.
                               split-t (assoc :t-split split-t
-                                             :t-split-counted? (contains? (:tids m) split-t)))))
+                                             :t-split-counted?
+                                             (or (contains? (:tids m) split-t)
+                                                 (and (= split-t (:t-split cursor0))
+                                                      (boolean (:t-split-counted? cursor0))))))))
           ;; TWO NESTED LOOPS, not a reduce. The outer reads one chunk, the inner
           ;; batches its records and flushes — and both the read and the flush are
           ;; awaits, which must sit at statement positions the `go` state machine

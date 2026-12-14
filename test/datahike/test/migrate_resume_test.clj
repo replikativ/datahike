@@ -863,3 +863,33 @@
           tx-of-a (d/q '[:find ?tx . :where [_ :name "a" ?tx]] @conn)]
       (is (= (t 3) tx-of-a))
       (teardown conn))))
+
+(deftest a-split-transaction-interrupted-twice-is-counted-once
+  (testing "transaction 2 in three batches — data, install-only, data — with a
+            crash after each of the first two: the install-only half keeps the
+            earlier count"
+    (let [t (fn [k] (+ const/tx0 k))
+          records (split-records [[1001 :name "a"] [1002 :name "b"]
+                                  [0 :db.install/attribute 100] [0 :db.install/attribute 100]
+                                  [1003 :name "d"]])
+          opts {:sync? true :verify? false :eids :preserve :resume? true :batch-size 1 :max-pending 2
+                :source-meta {:history? true :source-id [:split-twice records]}}
+          src #(m/records->chunk-src records 100)
+          ref (let [c (create! (mem-cfg))]
+                (try (:tx-count (m/import-source c (src) opts)) (finally (teardown c))))
+          cfg (file-cfg)
+          conn (create! cfg)
+          _ (is (thrown? Exception ((fail-writer-call 4) #(m/import-source conn (src) opts))))
+          c1 (get-in @conn [:meta :datahike.import/cursor])
+          _ (crash! conn)
+          conn (open cfg)
+          _ (is (thrown? Exception ((fail-writer-call 2) #(m/import-source conn (src) opts))))
+          c2 (get-in @conn [:meta :datahike.import/cursor])
+          _ (crash! conn)
+          conn (open cfg)
+          rep (m/import-source conn (src) opts)]
+      (is (= [(t 2) true] [(:t-split c1) (:t-split-counted? c1)]) "precondition: the data half counted it")
+      (is (= [(t 2) true] [(:t-split c2) (:t-split-counted? c2)])
+          "the install-only half kept the count")
+      (is (= ref (:tx-count rep)))
+      (teardown conn))))
