@@ -1,6 +1,5 @@
 (ns datahike.test.http.credentials-test
-  (:require [babashka.http-client :as http]
-            [boring.core :as boring]
+  (:require [boring.core :as boring]
             [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
@@ -13,12 +12,13 @@
             [datahike.http.client :as client]
             [datahike.http.kabel :as http-kabel]
             [datahike.http.routes :as routes]
+            [datahike.http.pg :as pg]
             [datahike.http.server :as server]
             [datahike.http.system :as system]
             [datahike.http.writer]
             [datahike.json :as json]
             [datahike.kabel.cbor-handlers :as kabel-cbor]
-            [datahike.kabel.credentials :as kabel-credentials]
+            [kabel.auth.websocket :as auth]
             [datahike.kabel.handlers :as handlers]
             [datahike.kabel.writer]
             [datahike.migrate.fs :as fs]
@@ -143,7 +143,7 @@
           (is (= mismatch (check {:store {:backend :file :id fid}} :reuse? true)))
           (is (= :ok (check {:store {:backend :file :id fid} :branch :feature} :reuse? true))))))
     (testing "a URI string is accepted as a config"
-      (is (= :memory (get-in (#'routes/request-config {} {:scheme :https} nil "datahike:mem://uri-config")
+      (is (= :memory (get-in (#'routes/client-config {} "datahike:mem://uri-config")
                              [:store :backend]))))
     (testing "a reused connection must be the one the check admitted"
       (let [admitted {:backend :jdbc :id id :dbname "app"}
@@ -169,37 +169,31 @@
                     (credentials/wrap-config {:store {:backend :jdbc :id id :dbname "other"
                                                       :jdbcUrl "jdbc:postgresql://db/app?password=p"}})))))))
 
-(deftest caller-access-restores-only-access
+(deftest process-local-storage
   (let [id (random-uuid)
-        reply {:store {:backend :file :id id :path "/server/assigned"
-                       :config {:encoding {:encryptor {:type :aes}}}}}
-        caller {:store {:backend :file :id id :path "/client/chosen" :password password
-                        :config {:encoding {:encryptor {:type :aes :key password}}}}}
-        restored (credentials/with-access reply caller)]
-    (is (= "/server/assigned" (get-in restored [:store :path])))
-    (is (= password (secret/reveal (get-in restored [:store :password]))))
-    (is (= password (secret/reveal (get-in restored [:store :config :encoding :encryptor :key]))))
-    (is (= :aes (get-in restored [:store :config :encoding :encryptor :type])))
-    (testing "a caller without credentials changes nothing"
-      (is (= reply (credentials/with-access reply (update caller :store dissoc :password :config)))))))
-
-(deftest approved-transport-ref-stays-deferred
-  (let [calls (atom 0)
-        channel {:operation :create-database :encrypted? true :authenticated? true}
-        descriptor {:env "DEPLOYMENT_PASSWORD"}
-        cfg (assoc-in (database-config) [:store :password] (secret/ref descriptor))
-        encoded (credentials/encode-config cfg channel)
-        received (credentials/accept-config
-                  encoded channel
-                  (fn [requested source]
-                    (when (and (= (get-in cfg [:store :id]) (get-in requested [:store :id]))
-                               (= descriptor source))
-                      (secret/from-fn #(do (swap! calls inc) password)))))
-        approved (get-in received [:store :password])]
-    (is (zero? @calls))
-    (is (secret/ref? approved))
-    (is (= password (secret/reveal approved)))
-    (is (= 1 @calls))))
+        store (credentials/managed-store id)
+        remote {:store store}
+        local {:store {:id id :backend :file :path "/private"
+                       :password (secret/ref {:env "NEVER_SENT"})}}]
+    (is (= remote (credentials/remote-config {:store {:id id}})))
+    (is (= remote (credentials/remote-config (assoc local :writer {:token password}))))
+    (is (= [{:store-id id :branch :db}] (routes/databases [remote])))
+    (testing "the pg listener resolves a managed catalog entry locally"
+      (is (= {:backend :memory :id id}
+             (:store (#'pg/effective-config {:resolve-store (constantly {:backend :memory})}
+                                            {:config remote})))))
+    (doseq [resolver [nil (constantly nil) (constantly {:backend :memory :id (random-uuid)})
+                      (fn [_] (throw (ex-info password {})))]]
+      (let [e (error-of #(credentials/resolve-store resolver store))]
+        (is (= :datahike.http/store-refused (:type (ex-data e))))
+        (is (not (contains-password? e)))))
+    (doseq [cfg [local {:backend :pg :password password} (assoc remote ::credentials/store {}) (database-config)
+                 (assoc-in remote [:store :config :encryptor :key] [1 2 3])]]
+      (is (= :datahike.http/store-refused
+             (:type (ex-data (error-of #(credentials/incoming-config cfg)))))))
+    (is (= {:backend :memory :id id}
+           (credentials/resolve-store (constantly {:backend :memory})
+                                      {:id id :backend :file :path "/ignored"})))))
 
 (defn- tls-fixture []
   ;; A test-only localhost identity trusted by these clients for this test.
@@ -216,193 +210,96 @@
 (defn- local-port [^Server instance]
   (.getLocalPort ^ServerConnector (first (.getConnectors instance))))
 
-(deftest authenticated-https-lifecycle-with-credentials
-  (let [[keystore tls] (tls-fixture)
-        system-config {:store {:backend :memory :id (random-uuid)}}
-        dir (fs/temp-dir! "dh-credential-tls-")
-        db-config {:store {:backend :file :id (random-uuid) :path (str dir "/store")
+(deftest managed-http-lifecycle
+  (let [system-config {:store {:backend :memory :id (random-uuid)}}
+        dir (fs/temp-dir! "dh-managed-")
+        id (random-uuid)
+        db-config {:store {:backend :file :id id :path (str dir "/store")
                            :password password
                            :config {:encoding {:encryptor {:type :aes :key password}}}}}
-        id (get-in db-config [:store :id])
-        token "http-test-auth"
-        allowed-ref {:env "DATAHIKE_TEST_PASSWORD"}
+        registered (atom {id (assoc (:store db-config) :password "server-only")})
+        denied (random-uuid)
+        calls (atom [])
         start! #(server/start-server
-                 (merge keystore {:host "127.0.0.1" :http? false :ssl-port 0 :join? false
-                                  :metrics false :token token :system-db system-config
-                                  :allow-store-secret-ref
-                                  (fn [cfg descriptor]
-                                    (when (and (= id (get-in cfg [:store :id]))
-                                               (= allowed-ref descriptor))
-                                      (secret/secret password)))}))
+                 {:host "127.0.0.1" :port 0 :join? false :metrics false
+                  :token "http-test-auth" :system-db system-config
+                  :authorize (fn [{:keys [db]}] (not= denied (:store-id db)))
+                  :resolve-store (fn [sid] (swap! calls conj sid) (get @registered sid))})
         app (atom (start!))
-        tls-client (http/client (assoc http/default-client-opts :ssl-context tls :follow-redirects :never))
-        peer-of (fn [app] {:backend :datahike-server :url (str "https://127.0.0.1:" (local-port app)) :token token})
-        peer (peer-of @app)
-        request http/request]
+        peer (fn [] {:backend :datahike-server :url (str "http://127.0.0.1:" (local-port @app))
+                     :token "http-test-auth"})
+        managed (credentials/managed-store id)
+        cfg (fn [] {:store {:id id} :remote-peer (peer) :schema-flexibility :read})]
     (try
-      (with-redefs [http/request (fn [opts]
-                                   (request (cond-> opts
-                                              (str/starts-with? (:uri opts) "https://")
-                                              (assoc :client tls-client))))]
-        (testing "refuse cleartext, missing authentication, and unapproved refs"
-          (doseq [insecure-peer [(update peer :url str/replace "https://" "http://")
-                                 (dissoc peer :token)]]
-            (is (= ::credentials/transport-refused
-                   (:type (ex-data (error-of #(client/create-database
-                                               (assoc db-config :remote-peer insecure-peer))))))))
-          (is (= ::credentials/ref-refused
-                 (:type (ex-data (error-of #(client/create-database
-                                             (-> db-config
-                                                 (assoc :remote-peer peer)
-                                                 (assoc-in [:store :password]
-                                                           (secret/ref {:file "/unapproved"}))))))))))
-        (testing "an ordinary create endpoint refuses the credential envelope"
-          (let [protected (credentials/encode-config db-config {:operation :create-database
-                                                                :encrypted? true :authenticated? true})
-                e (error-of #(client/request-cbor :post "create-database" peer [protected]))]
-            (is (= ::credentials/transport-refused (:type (ex-data e))))
-            (is (not (d/database-exists? db-config)))))
-        (testing "the writer uses the lifecycle transport and the server keeps no credentials"
-          (let [created @(writer/create-database (assoc db-config :writer peer))
-                cfg (assoc db-config :remote-peer peer)
-                other-path (str dir "/other")]
-            (testing "a wrong key fails"
-              (is (some? (error-of #(client/connect (assoc-in cfg [:store :config :encoding :encryptor :key]
-                                                              "another-key-of-same-size-000"))))))
-            (testing "without its credentials, the encrypted store stays closed"
-              (is (some? (error-of #(client/connect (update cfg :store dissoc :password :config))))))
-            (testing "the same store id at another destination is refused"
-              (doseq [f [#(client/connect (assoc-in cfg [:store :path] other-path))
-                         #(client/database-exists? (assoc-in cfg [:store :path] other-path))
-                         #(client/delete-database (assoc-in cfg [:store :path] other-path))]]
-                (is (= ::credentials/store-mismatch (:type (ex-data (error-of f))))))
-              (is (not (fs/exists? other-path)))
-              (is (d/database-exists? db-config)))
-            (let [conn (client/connect (assoc created :remote-peer peer))
-                  catalog (d/connect system-config)]
-              (try
-                (is (= id (first (:store-id conn))))
-                (is (client/database-exists? (assoc created :remote-peer peer)))
-                (is (not (contains-password? created)))
-                (testing "the caller keeps its own access"
-                  (is (= password (secret/reveal (get-in created [:store :password])))))
-                (testing "the catalog keeps identity and settings such as the path, never access"
-                  (let [entry (some #(when (= (str id) (:store-id %)) %) (system/entries catalog))
-                        stored (get-in entry [:config :store])]
-                    (is (= (select-keys (:store db-config) [:backend :id :path])
-                           (select-keys stored [:backend :id :path])))
-                    (is (not (contains? stored :password)))
-                    (is (nil? (get-in stored [:config :encoding :encryptor :key])))
-                    (is (not (contains-password? entry)))))
-                (let [duplicate (error-of #(client/create-database (assoc db-config :remote-peer peer)))]
-                  (is (some? duplicate))
-                  (is (not (contains-password? duplicate))))
-                (finally
-                  (client/release conn)
-                  (d/release catalog)))))
-          (testing "after a restart, a cold writer transacts with the credentials it sends"
-            (server/stop-server @app)
-            (reset! app (start!))
-            (let [peer (peer-of @app)
-                  cfg (assoc db-config :remote-peer peer)]
-              (testing "without its credentials, the encrypted store stays closed"
-                (is (some? (error-of #(client/connect (update cfg :store dissoc :password :config))))))
-              (let [conn (d/connect (assoc db-config :writer peer))]
-                (try
-                  (is (some? (d/transact conn [{:db/ident :credential/writer-after-restart}])))
-                  (finally (d/release conn))))
-              (testing "a credential-free request naming another path is refused"
-                (is (= ::credentials/store-mismatch
-                       (:type (ex-data (error-of #(client/connect (-> cfg
-                                                                      (update :store dissoc :password :config)
-                                                                      (assoc-in [:store :path] (str dir "/other"))))))))))
-              (let [conn (client/connect cfg)]
-                (try
-                  (is (client/database-exists? cfg))
-                  (is (= id (first (:store-id conn))))
-                  (is (some? (client/transact conn [{:db/ident :credential/after-restart}])))
-                  (finally (client/release conn))))))
-          (is (nil? @(writer/delete-database (assoc db-config :writer (peer-of @app)))))
-          (is (not (d/database-exists? db-config))))
-        (testing "the public create API applies :initial-tx through the HTTP writer"
-          (let [cfg (assoc (database-config) :writer (peer-of @app)
-                           :schema-flexibility :read
-                           :initial-tx [{:db/id -1 :credential/probe "initial"}])]
-            (try
-              (let [created (d/create-database cfg)]
-                (is (not (contains-password? created)))
-                (is (= password (secret/reveal (get-in created [:store :password]))))
-                (testing "exactly once"
-                  (let [conn (d/connect (dissoc created :writer))]
-                    (try
-                      (is (= 1 (count (d/q '[:find ?e :where [?e :credential/probe "initial"]] @conn))))
-                      (finally (d/release conn))))))
-              (finally (d/delete-database (dissoc cfg :writer))))))
-        (testing "an Azure connection string travels only through the credential transport"
-          (let [account-key "AccountKey=credential-fixture-azure-key"
-                cfg {:store {:backend :memory :id (random-uuid) :connection-string account-key}
-                     :remote-peer (peer-of @app)}
-                created (client/create-database cfg)]
-            (try
-              (is (not (str/includes? (pr-str created) account-key)))
-              (is (not (contains? (:store created) :connection-string)))
-              (finally (client/delete-database cfg)))))
-        (testing "the public HTTP client sends refs only through the allowlist"
-          (let [cfg (-> db-config
-                        (assoc :remote-peer (peer-of @app))
-                        (assoc-in [:store :password] (secret/ref allowed-ref)))
-                created (client/create-database cfg)]
-            (is (= id (get-in created [:store :id])))
-            (is (not (contains-password? created)))
-            (is (nil? (client/delete-database cfg))))))
+      (testing "incoming access is rejected before lookup"
+        (doseq [raw [db-config {:store managed ::credentials/store {}}]]
+          (is (= :datahike.http/store-refused
+                 (:type (ex-data (error-of #(client/request-cbor :post "create-database" (peer) [raw])))))))
+        (let [e (error-of #(client/request-cbor :post "connect" (peer) [{:store {:id denied}}]))]
+          (is (= :datahike.http/forbidden (:type (ex-data e)))))
+        (is (empty? @calls)))
+      (testing "the distributed reader keeps its own store and the server applies initial-tx once"
+        (let [created (d/create-database (assoc db-config :writer (peer)
+                                                :schema-flexibility :read
+                                                :initial-tx [{:db/id -1 :credential/probe "initial"}]))
+              conn (d/connect (dissoc created :writer))]
+          (try
+            (is (= password (secret/reveal (get-in created [:store :password]))))
+            (is (= 1 (count (d/q '[:find ?e :where [?e :credential/probe "initial"]] @conn))))
+            (finally (d/release conn)))))
+      (let [catalog (d/connect system-config)]
+        (try
+          (is (= managed (system/stored-store catalog id)))
+          (finally (d/release catalog))))
+      (server/stop-server @app)
+      (reset! app (start!))
+      (testing "a cold transactor opens with its own credentials"
+        (let [conn (d/connect (assoc db-config :writer (peer) :schema-flexibility :read))]
+          (try
+            (is (some? (d/transact conn [{:db/ident :credential/writer-after-restart}])))
+            (finally (d/release conn)))))
+      (testing "a remote-only client can use the same registration"
+        (let [conn (client/connect (cfg))]
+          (try
+            (is (= id (first (:store-id conn))))
+            (is (client/database-exists? (cfg)))
+            (let [saved @registered]
+              (reset! registered {})
+              (is (some? (error-of #(client/connect (cfg)))))
+              (reset! registered saved))
+            (finally (client/release conn)))))
+      (is (nil? @(writer/delete-database (assoc db-config :writer (peer)))))
+      (is (not (d/database-exists? db-config)))
+      (let [created (client/create-database (cfg))]
+        (is (= managed (:store created)))
+        (is (not (str/includes? (pr-str created) (str dir))))
+        (is (nil? (client/delete-database created))))
+      (is (= #{id} (set @calls)))
       (finally
         (server/stop-server @app)
         (d/delete-database db-config)
         (d/delete-database system-config)
         (fs/delete! dir)))))
 
-(deftest authenticated-wss-lifecycle-with-credentials
-  (let [[keystore tls] (tls-fixture)
-        port (with-open [socket (ServerSocket. 0)] (.getLocalPort socket))
-        jwt-key "kabel-tls-fixture-signing-key"
-        token (jwt/sign-hs256 jwt-key {:sub "tester" :exp (+ (quot (System/currentTimeMillis) 1000) 300)})
-        server-id (random-uuid)
-        db-config (database-config)
-        id (get-in db-config [:store :id])
-        client (peer/client-peer
-                S (random-uuid)
-                (comp kabel-remote/middleware
-                      (kabel-credentials/client-middleware {:token token}))
-                kabel-cbor/datahike-cbor-middleware)
-        config (assoc db-config :writer {:backend :kabel :peer-id server-id :local-peer client})
-        manager (ClientManager/createClient)
-        connect! kabel-client/client-connect!]
-    (.put (.getProperties manager) ClientProperties/SSL_ENGINE_CONFIGURATOR
-          (SslEngineConfigurator. tls true false false))
-    ;; Exercise the handler's default store-config-fn so the assertion can see
-    ;; the actual credential in the server's connection config.
-    (with-redefs [http-kabel/store-config-fn (constantly handlers/default-store-config-fn)
-                  kabel-client/client-connect! (fn [S url id rd wr] (connect! S url id rd wr manager))]
-      (let [server (http-kabel/start! {:kabel {:host "127.0.0.1" :port port :peer-id server-id
-                                               :jwt {:alg :HS256 :secret jwt-key}
-                                               :tls keystore :store {:backend :memory}}})]
+(deftest kabel-reopens-registered-stores
+  (let [id (random-uuid)
+        dir (fs/temp-dir! "dh-kabel-managed-")
+        store {:backend :file :path (str dir "/db") :id id
+               :config {:encoding {:encryptor {:type :aes :key password}}}}
+        cfg {:store store}
+        port (with-open [socket (ServerSocket. 0)] (.getLocalPort socket))]
+    (try
+      (d/create-database cfg)
+      (let [resource (http-kabel/start! {:resolve-store (fn [sid] (when (= id sid) store))
+                                         :kabel {:host "127.0.0.1" :port port :store-ids [id]
+                                                 :jwt {:alg :HS256 :secret "kabel-test-signing-key"}}})]
         (try
-          (is (= ::credentials/transport-refused
-                 (:type (ex-data (error-of #(deref (writer/create-database config)))))))
-          (<?? S (kabel-remote/connect S client (:url server)))
-          (let [reply @(writer/create-database config)
-                conn (handlers/get-connection-for-store id)]
-            (is (= true (:success reply)))
-            (is (= id (:store-id reply)))
-            (is (not (contains-password? reply)))
-            (is (= password (secret/reveal (get-in @conn [:config :store :password]))))
-            (is (not (contains-password? (:config @conn)))))
-          (is (:success @(writer/delete-database config)))
-          (is (not (d/database-exists? db-config)))
-          (finally
-            (<?? S (peer/stop client))
-            (http-kabel/stop! server)
-            (d/delete-database db-config)))))))
+          (is (some? (handlers/get-connection-for-store id :db)))
+          (finally (http-kabel/stop! resource))))
+      (finally
+        (handlers/unregister-connection-for-store! id)
+        (d/delete-database cfg)
+        (fs/delete! dir)))))
 
 (deftest standalone-kabel-refuses-client-store-credentials
   ;; The shipped factory, not a replaced one: the listener chooses the store.
@@ -414,7 +311,7 @@
         client (peer/client-peer
                 S (random-uuid)
                 (comp kabel-remote/middleware
-                      (kabel-credentials/client-middleware {:token token}))
+                      (auth/auth-middleware {:authenticate {:token token} :permissive true}))
                 kabel-cbor/datahike-cbor-middleware)
         writer-config {:backend :kabel :peer-id server-id :local-peer client}
         manager (ClientManager/createClient)

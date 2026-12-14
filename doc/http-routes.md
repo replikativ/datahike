@@ -824,62 +824,74 @@ checklist grew out of Alex Oloo's proposal in
 
 ### Store credentials
 
-Datahike wraps strings under known store credential keys. For new configs, use
-`(konserve.secret/secret value)` or `(konserve.secret/ref {:env "DB_PASSWORD"})`.
-The HTTP clients send credential-bearing `create-database`, `delete-database`,
-`connect` and `database-exists?` requests over HTTPS with an Authorization
-header. The requests use CBOR regardless of the peer's usual format. The client
-uses dedicated endpoints (`create-database-credentials`,
-`delete-database-credentials`, `connect-credentials`,
-`database-exists-credentials`) and disables redirects. A server that predates
-these endpoints rejects the request; a client that predates them sends
-credentials to the ordinary endpoints, which refuse them. The server must see
-an HTTPS Ring request and an authenticated principal. Development
-authentication does not qualify.
+Each process that opens a store supplies its own access. A remote-only client
+needs the store UUID and its Datahike login. A distributed reader also needs
+local read access. The transactor opens the same store with write access.
+The two processes can use different accounts. For encrypted data they must
+agree on the encryption settings and key.
 
-The server keeps no store credentials between requests, beyond the configs of
-the connections it holds open, and never writes them to the catalog. Each request that needs a store's access carries it: a
-`:datahike-server` writer sends its credentials with every transaction, on
-`transact!-writer-credentials`, under the same transport rules.
+#### Register storage on the server
 
-A lifecycle or writer request is refused with 403 when its store id is known
-(from the catalog or an open connection on any of its branches) with another
-backend, or when it names a different location (path, bucket, host). Backend
-defaults are filled in before comparing. A request naming only backend and id
-is refused when a location is known, unless an open connection will serve a
-connect or writer call. Such calls reuse an open connection to the same store
-id without opening the store again, whatever access they name. A location held
-only inside a credential (a JDBC URL, connection string or URI with userinfo)
-never reaches a reply or the catalog, so only an open connection can check it;
-a request may not leave such a location out while one is open, and a value an
-older release replaced with "REDACTED" counts as unknown.
-Catalog entries keep the store's identity and settings, such as a file store's
-`:path`, so the pg listener can reopen databases that need no
-credentials.
+Pass `:resolve-store` to `datahike.http.server/start-server` or
+`datahike.http.routes/handler` in the host application. This is a Clojure
+function. It receives one UUID and returns a complete Konserve store map
+or nil for an unknown database. For example, a server with an existing
+encrypted file store could add these options to its authenticated configuration.
 
-Over Kabel, use `datahike.kabel.credentials/client-middleware` with the client's
-authentication options inside `kabel.remote/middleware`. The middleware encodes
-credentials on the selected WSS connection after Kabel confirms authentication.
-Dedicated RPC names keep the payload out of older lifecycle handlers. An
-embedded Kabel server that opens stores from the client's config can install
-`datahike.kabel.credentials/server-middleware` after authentication on a
-TLS-only listener. The standalone Kabel listener chooses each database's store
-itself, so it refuses store credentials and encryption settings from clients.
+```clojure
+(def accounts-id #uuid "e70ab918-a236-4597-805f-5fdd9b11bd63")
 
-The server refuses incoming credential refs by default. Supply
-`:allow-store-secret-ref` as a function of the requested config and the ref
-descriptor. Return an approved credential for the identified store and its
-destination, or return nil to deny it. Embedded Kabel handlers take the same
-option. A function-backed client ref stays in its originating process.
+(def storage-options
+  {:resolve-store
+   (fn [id]
+     (when (= id accounts-id)
+       {:backend :file
+        :path "/data/accounts"
+        :config {:encoding {:encryptor {:type :aes-gcm
+                                        :key (konserve.secret/ref {:env "ACCOUNTS_KEY"})}}}}))})
+```
 
-Create replies and catalog entries carry the database's identity and creation
-settings, without access. After a restart, a client sends its credentials
-again on connect, or the deployment supplies store access through its own
-configuration (for the pg listener, `:database-overrides`).
+The server supplies `:id` if omitted. A different ID, a failed lookup or
+an unknown UUID refuses the operation. Authorization still decides who may
+access each UUID. A configured resolver owns **all** stores on that server.
+The server ignores client storage settings and checks the resolved backend
+against the `:create-database` policy’s `:backends` set. Choose either a resolver or a
+`:create-database :store` template.
 
-The server applies `:initial-tx` during creation and omits it from the reply.
-An encryption key counts as store access even for legacy AES keys that
-Konserve leaves unwrapped. If a credential also identifies a location, such
-as a JDBC URL, close connections using the old value before rotating it.
-A backend without native credential support still receives plain strings
-and may include them in its own diagnostics.
+For a hosted service with customer-owned S3 buckets, register the bucket,
+prefix and server access in the service's provisioning flow. Use the UUID
+to retrieve that registration. The service can use its own role or a
+deployment-managed secret. Datahike has no credential upload endpoint.
+Keep registrations stable across restarts and release existing connections
+before changing access or moving storage.
+
+#### Connect from a client
+
+```clojure
+;; peer holds the Datahike URL and authentication options.
+(datahike.http.client/connect {:remote-peer peer :store {:id accounts-id}})
+```
+
+A distributed reader uses its ordinary local store config and `:writer peer`.
+Datahike wraps strings under known Konserve credential keys. Use
+`konserve.secret/secret` for literal credentials and `konserve.secret/ref`
+for deployment-local lookups. For a protected store, including one with an
+encryption key, the client replaces the entire store with
+`{:id accounts-id :backend :datahike/managed}` in lifecycle and HTTP writer
+requests. An ID-only client config uses the same wire form. The marker keeps
+the UUID visible to authorization and requires a resolver. It carries no
+credential type. Ordinary credential-free configs with a backend retain
+their existing behavior on servers without a resolver.
+
+Upgrade both peers before using managed stores. Servers reject client store
+credentials, secret references and encryption keys. Managed HTTP create
+replies and catalog entries keep the store UUID and marker. The server
+applies `:initial-tx` during creation and omits it from the reply. A distributed
+writer keeps the reader's local store in its create result. The PostgreSQL
+listener resolves managed catalog entries again on startup.
+
+Kabel uses the same resolver for standalone create and delete. List existing
+managed UUIDs under `:kabel :store-ids` to reopen them for dispatch and sync
+on startup. Without a resolver, the listener continues to discover file stores
+under its own root. Embedded Kabel hosts can supply their own
+`:store-config-fn` to `register-global-handlers!`.

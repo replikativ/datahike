@@ -6,7 +6,7 @@
    connection by store-id and branch and forward operations to its writer.
 
    Design:
-   - Global dispatch, create, and delete operations, with dedicated credential requests
+   - Global dispatch, create, and delete operations
    - Store-id and branch are passed in the request payload, not in the handler name
    - The store-registry maps [store-id branch] -> {:conn connection :peer peer-atom}
 
@@ -21,7 +21,6 @@
    ;; Now clients can send transactions to this store via KabelWriter
    ```"
   (:require [datahike.credentials :as credentials]
-            [datahike.kabel.credentials :as kabel-credentials]
             [datahike.api :as d]
             #?(:cljs [datahike.db :refer [TxReport]])
             [datahike.store :as ds]
@@ -162,8 +161,8 @@
 
    Returns: Store config map from client (preserves UUID :id from client)"
   [store-id client-config]
-  ;; Return client's store config unchanged - :id is already a UUID
-  (:store client-config))
+  ;; Managed requests require a deployment-supplied store factory.
+  (credentials/resolve-store nil (:store client-config)))
 
 (defn- make-create-database-handler
   "Create a create-database handler that closes over the peer and store-config-fn.
@@ -174,17 +173,17 @@
    3. Registers it for remote access (dispatch + sync)
 
    Request format:
-   {:config {:writer {:store-id UUID :peer-id UUID}
+   {:config {:store {:id UUID :backend :datahike/managed}
              :schema-flexibility :write/:read
              :keep-history? bool
              ...}}
 
    The client sends logical config (schema-flexibility, keep-history?, etc.)
    and the store-id. The server uses store-config-fn to determine the actual store backend."
-  [peer store-config-fn on-connect operation allow-ref]
+  [peer store-config-fn on-connect]
   (fn [request]
     (go-try S
-            (let [config (kabel-credentials/accept-config request operation allow-ref)
+            (let [config (credentials/incoming-config (:config request))
                   store-id (-> config :store :id)  ;; Extract UUID from store config
                   _ (when-not (uuid? store-id)
                       (throw (ex-info "A browser database is identified by a UUID"
@@ -246,14 +245,14 @@
    3. Deletes the database
 
    Request format:
-   {:config {:writer {:store-id UUID :peer-id UUID} ...}}
+   {:config {:store {:id UUID :backend :datahike/managed} ...}}
 
    The client sends store-id. The server uses store-config-fn to determine
    which store to delete."
-  [store-config-fn on-delete operation allow-ref]
+  [store-config-fn on-delete]
   (fn [request]
     (go-try S
-            (let [config (kabel-credentials/accept-config request operation allow-ref)
+            (let [config (credentials/incoming-config (:config request))
                   store-id (-> config :store :id)  ;; Extract UUID from store config
                   _ (when-not (uuid? store-id)
                       (throw (ex-info "A browser database is identified by a UUID"
@@ -339,19 +338,14 @@
          wrap            (or (:wrap-handler opts) identity)
          on-report       (:on-report opts)
          on-connect      (:on-connect opts)
-         on-delete       (:on-delete opts)
-         allow-ref       (:allow-store-secret-ref opts)]
+         on-delete       (:on-delete opts)]
      (log/trace "Registering global datahike.kabel handlers" {:peer-id (some-> @peer :id)})
      (remote/register! 'datahike.kabel/dispatch
                        (wrap #(dispatch-handler % on-report)))
      (remote/register! 'datahike.kabel/create-database
-                       (wrap (make-create-database-handler peer store-config-fn on-connect nil nil)))
-     (remote/register! 'datahike.kabel/create-database-credentials
-                       (wrap (make-create-database-handler peer store-config-fn on-connect :create-database allow-ref)))
+                       (wrap (make-create-database-handler peer store-config-fn on-connect)))
      (remote/register! 'datahike.kabel/delete-database
-                       (wrap (make-delete-database-handler store-config-fn on-delete nil nil)))
-     (remote/register! 'datahike.kabel/delete-database-credentials
-                       (wrap (make-delete-database-handler store-config-fn on-delete :delete-database allow-ref)))
+                       (wrap (make-delete-database-handler store-config-fn on-delete)))
      (log/info "Registered global datahike.kabel handlers" {:peer-id (some-> @peer :id)}))))
 
 ;; =============================================================================

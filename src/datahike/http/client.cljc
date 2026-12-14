@@ -58,35 +58,6 @@
            (lower base)
            (when token {"authorization" (str "token " (secret/reveal token))}))))
 
-(def ^:private credential-endpoints
-  "For each call that may carry store credentials, by its ordinary endpoint: the
-   dedicated endpoint it uses when it does, and the operation its frame names.
-   A server that predates these endpoints rejects the request."
-  {"create-database"        ["create-database-credentials" :create-database]
-   "create-database-writer" ["create-database-credentials" :create-database]
-   "delete-database"        ["delete-database-credentials" :delete-database]
-   "delete-database-writer" ["delete-database-credentials" :delete-database]
-   "connect"                ["connect-credentials" :connect-database]
-   "database-exists"        ["database-exists-credentials" :connect-database]
-   "transact!-writer"       ["transact!-writer-credentials" :transact]})
-
-(defn- lifecycle-payload [operation method endpoint url headers data]
-  (when-not (and (= :post method)
-                 (some #{[endpoint operation]} (vals credential-endpoints)))
-    (throw (ex-info "Secret transport is limited to database create, delete, connect and writer transact endpoints."
-                    {:type ::credentials/transport-refused})))
-  (let [https? (try
-                 (= "https" #?(:clj (some-> (java.net.URI. url) .getScheme str/lower-case)
-                               :cljs (some-> (js/URL. url) .-protocol (str/replace #":$" ""))))
-                 (catch #?(:clj Exception :cljs :default) _ false))]
-    (update data 0 credentials/encode-config
-            {:operation operation
-             :encrypted? https?
-             :authenticated? (not (str/blank? (get headers "authorization")))})))
-
-(defn- credential-config? [args]
-  (credentials/protected-config? (credentials/wrap-config (first args))))
-
 (def url-args-limit
   "Encoded arguments up to this many bytes travel in a GET's URL; beyond it
    the call is a POST. Well under every intermediary's line limit."
@@ -200,9 +171,6 @@
              body)
            (catch Exception _ body))))
 
-     (def ^:private tls-client
-       (delay (http/client (assoc http/default-client-opts :follow-redirects :never))))
-
      (defn request-cbor
        "`application/cbor`, via `datahike.remote.cbor`.
 
@@ -214,23 +182,15 @@
        ([method end-point remote-peer data]
         (request-cbor method end-point remote-peer data @cbor-registry))
        ([method end-point remote-peer data registry]
-        (request-cbor method end-point remote-peer data registry nil))
-       ([method end-point remote-peer data registry operation]
-        (let [secure? (and operation (credential-config? data))
-              headers (when secure? (request-headers remote-peer {}))
-              data    (if secure? (lifecycle-payload operation method end-point (:url remote-peer) headers data) data)
-              fmt     "application/cbor"
-              url     (str (:url remote-peer) "/" end-point)
-              out     (boring/encode data (rcbor/encode-opts registry))
+        (let [{:keys [url]} remote-peer
+              fmt      "application/cbor"
+              url      (str url "/" end-point)
+              out      (boring/encode data (rcbor/encode-opts registry))
               _        (log/trace :datahike/http-request {:url url :end-point end-point})
               response
               (try
-                (http/request (call-request (if secure?
-                                              {:headers-fn (constantly headers)}
-                                              remote-peer)
-                                            "cbor" fmt method url out
-                                            (cond-> {:as :bytes}
-                                              secure? (assoc :client @tls-client))))
+                (http/request (call-request remote-peer "cbor" fmt method url
+                                            out {:as :bytes}))
                 (catch Exception e
              ;; A datahike error body is CBOR, decoded with the same registry so
              ;; ex-data carrying a Datom or a DB handle survives the trip.
@@ -238,8 +198,7 @@
                         data (ex-data e)
                         new-data (update data :body decode-error-body registry)]
                     (throw (ex-info (or (:msg (:body new-data)) msg)
-                                    (or (:ex-data (:body new-data))
-                                        (if secure? (select-keys new-data [:status]) new-data)))))))
+                                    (or (:ex-data (:body new-data)) new-data))))))
          ;; Bound around decoding, as the generated client fns do: a database
          ;; handle in the response carries this peer, and without it the
          ;; writer's `:db-after` came back unable to make a remote call.
@@ -333,25 +292,18 @@
      ([method end-point remote-peer data]
       (request-cbor method end-point remote-peer data @cbor-registry))
      ([method end-point remote-peer data registry]
-      (request-cbor method end-point remote-peer data registry nil))
-     ([method end-point remote-peer data registry operation]
       (let [{:keys [url]} remote-peer
             fmt      "application/cbor"
-            secure?  (and operation (credential-config? data))
-            auth-headers (when secure? (request-headers remote-peer {}))
-            data     (if secure? (lifecycle-payload operation method end-point url auth-headers data) data)
             body     (boring/encode data (rcbor/encode-opts registry))
             as-get?  (and (= method :get) (<= (.-length body) url-args-limit))
             target   (if as-get?
                        (str url "/" end-point "?args=" (base64url body) "&f=cbor")
                        (str url "/" end-point))
-            base-headers (cond-> {"accept" fmt}
-                           (not as-get?) (assoc "content-type" fmt))
-            headers  (if secure? (merge auth-headers base-headers)
-                         (request-headers remote-peer base-headers))
+            headers  (request-headers remote-peer
+                                      (cond-> {"accept" fmt}
+                                        (not as-get?) (assoc "content-type" fmt)))
             init     (cond-> {:method (if as-get? "GET" "POST") :headers headers}
-                       (not as-get?) (assoc :body body)
-                       secure? (assoc :redirect "error"))
+                       (not as-get?) (assoc :body body))
             out      (async/promise-chan)
             deliver! (fn [v] (if (nil? v) (async/close! out) (async/put! out v)))
             ;; Bound around decoding, as on the JVM: a database handle in the
@@ -376,26 +328,6 @@
                       (deliver! (ex-info (str "Request to " target " failed: " (or (some-> e .-message) (str e)))
                                          {:type :datahike.http/request-failed :url target})))))
         out))))
-
-(defn request-lifecycle
-  "Send a database create, delete or connect request. Credential-bearing configs
-   use the dedicated endpoint, CBOR over HTTPS with an authorization header and
-   redirects disabled. `_operation` is kept for callers; the endpoint decides."
-  [_operation endpoint remote-peer data]
-  (let [protected? (credential-config? data)
-        [secure-endpoint operation] (get credential-endpoints endpoint)
-        request #(if protected?
-                   (if secure-endpoint
-                     (request-cbor :post secure-endpoint remote-peer data @cbor-registry operation)
-                     (throw (ex-info "This call cannot carry store credentials."
-                                     {:type ::credentials/transport-refused})))
-                   (request-cbor :post endpoint remote-peer data @cbor-registry nil))]
-    #?(:clj (request)
-       :cljs (try
-               (request)
-               (catch :default e
-                 (doto (async/promise-chan)
-                   (async/put! e)))))))
 
 (defn- peer-name
   "A peer as an error may name it: its backend and URL, without userinfo."
@@ -431,7 +363,7 @@
   [args]
   (mapv (fn [a]
           (if (map? a)
-            (cond-> (if (and (map? (:store a)) (map? (:remote-peer a))) (credentials/wrap-config a) a)
+            (cond-> a
               (map? (:remote-peer a)) (update :remote-peer dissoc :token :headers-fn)
               (map? (:writer a))      (update :writer dissoc :token :headers-fn))
             a))
@@ -664,21 +596,17 @@
                                {:type     :remote-not-supported
                                 :function ~(str n)}))
               `(binding [remote/*remote-peer* (get-remote ~'args)]
-                 (let [~'format (:format remote/*remote-peer*)
-                       ~'data (without-credentials (vec ~'args))
-                       ~'result ~(let [request `(({:transit request-transit
-                                                   :edn request-edn
-                                                   :json request-json
-                                                   :cbor request-cbor} (or ~'format :cbor))
-                                                 ~(if referentially-transparent? :get :post)
-                                                 ~(api/->url n) remote/*remote-peer* ~'data)]
-                                   (if (#{'create-database 'delete-database 'connect 'database-exists?} n)
-                                     `(if (credential-config? ~'data)
-                                        (request-lifecycle ~(keyword n) ~(api/->url n)
-                                                           remote/*remote-peer* ~'data)
-                                        ~request)
-                                     request))]
-                ;; Reattach the caller's own peer locally.
+                 (let [format# (:format remote/*remote-peer*)
+                       data# (without-credentials (vec ~'args))
+                       ~'result (({:transit request-transit
+                                   :edn     request-edn
+                                   :json    request-json
+                                   :cbor    request-cbor} (or format# :cbor))
+                                 ~(if referentially-transparent? :get :post)
+                                 ~(api/->url n) remote/*remote-peer*
+                                 (cond-> data#
+                                   ~(boolean (#{'create-database 'delete-database 'connect 'database-exists?} n))
+                                   (update 0 credentials/remote-config)))]
                    ~(if (= n 'create-database)
                       `(cond-> ~'result (map? ~'result) (assoc :remote-peer remote/*remote-peer*))
                       'result)))))))))
@@ -691,10 +619,9 @@
       without its token."
      [method end-point args operation]
      (let [remote-peer (get-remote args)
-           data (without-credentials (vec args))
-           result (if (and operation (credential-config? data))
-                    (request-lifecycle operation end-point remote-peer data)
-                    (request-cbor method end-point remote-peer data))]
+           data (cond-> (without-credentials (vec args))
+                  operation (update 0 credentials/remote-config))
+           result (request-cbor method end-point remote-peer data)]
        (if (= :create-database operation)
          (let [out (async/promise-chan)]
            (async/take! result

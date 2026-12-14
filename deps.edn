@@ -42,7 +42,7 @@
         ;; cljs-cache) stay runtime dependencies with the compiler excluded in
         ;; its pom. msgpack is excluded here: transit-java brings it for
         ;; transit's msgpack format, which nothing here reads or writes.
-        ;; 0.9.417 (konserve#216) provides credential wrappers and the request codec.
+        ;; 0.9.417 (konserve#216) provides credential wrappers and data codec safeguards.
         org.replikativ/konserve                     {:mvn/version "0.9.417"
                                                      :exclusions [org.msgpack/msgpack-core]}
 

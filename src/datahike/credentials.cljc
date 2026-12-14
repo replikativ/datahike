@@ -3,7 +3,6 @@
   (:require [clojure.walk :as walk]
             [konserve.protocols :as kp]
             [konserve.secret :as secret]
-            [konserve.secret.cbor :as secret-cbor]
             [konserve.store :as ks]))
 
 (defn wrap-config [config]
@@ -12,25 +11,22 @@
           config
           [:store :writer :remote-peer]))
 
-(defn- encryptor-key?
-  "Whether a store config holds an encryption key at any depth, wrapped or
-   not: konserve wraps strings and 32-byte AES-GCM keys, but a legacy AES key
-   of another type stays raw and is access all the same."
+(defn- access-key?
+  "Also recognize non-string credentials and legacy AES keys that Konserve
+   leaves unwrapped."
   [store]
-  (boolean (some #(and (map? %) (map? (:encryptor %)) (some? (:key (:encryptor %))))
-                 (tree-seq coll? seq store))))
+  (boolean
+   (some (fn [x]
+           (and (map? x)
+                (or (some? (get-in x [:encryptor :key]))
+                    (some #(and (contains? kp/credential-keys %) (some? (get x %))) (keys x)))))
+         (tree-seq coll? seq store))))
 
 (defn protected-config?
   "Whether `config`'s store carries access: a credential or an encryption key."
   [config]
   (or (secret/contains-credential? (:store config))
-      (encryptor-key? (:store config))))
-
-(def lifecycle-operations
-  "The requests that may carry store credentials: creating and deleting a
-   database, connecting to or checking one, and an HTTP writer's
-   transaction. The server keeps no store access between requests."
-  #{:create-database :delete-database :connect-database :transact})
+      (access-key? (:store config))))
 
 (def ^:private location-keys
   "Credential keys whose values also say where the store is: a JDBC URL, a
@@ -79,85 +75,63 @@
   (walk/postwalk (fn [x] (if (map? x) (into {} (remove (fn [[_ v]] (secret/credential? v))) x) x))
                  destination))
 
-(defn access
-  "The access part of a wrapped store config: the paths to its credentials
-   and encryption keys."
-  [store]
-  (reduce-kv (fn [m k v]
-               (cond
-                 (secret/credential? v) (assoc m k v)
-                 (and (= :encryptor k) (map? v) (some? (:key v)))
-                 (assoc m k (assoc (access v) :key (:key v)))
-                 (map? v) (let [sub (access v)] (cond-> m (seq sub) (assoc k sub)))
-                 :else m))
-             {} store))
+(defn managed-store [id]
+  {:backend :datahike/managed :id id})
 
-(defn- deep-merge [a b]
-  (merge-with (fn [x y] (if (and (map? x) (map? y)) (deep-merge x y) y)) a b))
+(defn managed? [store]
+  (= :datahike/managed (:backend store)))
 
-(defn with-access
-  "`config` with the access in `access-config`'s store put back into its own
-   store, and nothing else of that store: identity and settings stay as
-   `config` has them."
-  [config access-config]
-  (let [kept (access (:store (wrap-config access-config)))]
-    (cond-> config
-      (and (map? (:store config)) (seq kept)) (update :store deep-merge kept))))
+(defn- refuse! []
+  (throw (ex-info "This database requires a registered server-side store."
+                  {:type :datahike.http/store-refused})))
 
-(defn- require-secure! [{:keys [operation authenticated? encrypted?]}]
-  (when-not (and (lifecycle-operations operation) authenticated? encrypted?)
-    (throw (ex-info "Store credentials require an authenticated, encrypted connection."
-                    {:type ::transport-refused}))))
+(defn- reject-legacy-access! [cfg]
+  ;; A deprecated flat config can carry access outside :store.
+  (when (or (contains? cfg ::store)
+            (some #(some? (get cfg %)) kp/credential-keys)
+            (secret/credential? (:uri cfg))
+            (secret/uri-userinfo? (:uri cfg)))
+    (refuse!)))
 
-(defn encode-config
-  "Keep the store identity visible for authorization. Encode access details only
-   for the lifecycle request and only after checking the selected connection."
-  [config connection]
-  (let [config (wrap-config config)]
-    (if (protected-config? config)
-      (do
-        (require-secure! connection)
-        (-> config
-            (assoc ::store (secret-cbor/encode-request (:store config) connection))
-            (update :store select-keys [:id :backend])))
-      config)))
+(defn remote-config
+  "Only a store identity crosses the wire for protected or managed storage.
+   The marker prevents fallback to a default backend when no resolver exists."
+  [config]
+  (if-not (map? config)
+    config
+    (let [cfg (dissoc config :writer :remote-peer)
+          store (:store cfg)]
+      (reject-legacy-access! cfg)
+      (if (or (managed? store)
+              (and (:id store) (= 1 (count store)))
+              (protected-config? (wrap-config cfg)))
+        (do (when-not (uuid? (:id store)) (refuse!))
+            (assoc cfg :store (managed-store (:id store))))
+        cfg))))
 
-(defn- resolve-refs [config allow-ref]
-  (update config :store
-          (fn [store]
-            (walk/postwalk
-             (fn [x]
-               (if (secret/ref? x)
-                 (let [approved (when-let [descriptor (secret/descriptor x)]
-                                  (when allow-ref
-                                    (try
-                                      (allow-ref config descriptor)
-                                      (catch #?(:clj Exception :cljs :default) _ nil))))]
-                   (when-not (or (string? approved) (secret/credential? approved))
-                     (throw (ex-info "This store credential reference is not allowed."
-                                     {:type ::ref-refused})))
-                   (if (string? approved) (secret/secret approved) approved))
-                 x))
-             store))))
+(defn incoming-config
+  "Reject access supplied by the caller before consulting deployment code."
+  [config]
+  (let [cfg (wrap-config (dissoc config :writer :remote-peer))]
+    (reject-legacy-access! cfg)
+    (when (protected-config? cfg)
+      (refuse!))
+    cfg))
 
-(defn accept-config
-  "Decode a lifecycle request. The allowlist is a server-supplied function of
-   the requested config and descriptor, returning a trusted string or
-   credential for an approved target and nil otherwise."
-  [config connection allow-ref]
-  (let [config (if (contains? config ::store)
-                 (let [_ (require-secure! connection)
-                       store (secret-cbor/decode-request (::store config) connection)]
-                   (when-not (= (:store config) (select-keys store [:id :backend]))
-                     (throw (ex-info "Store identity differs from the authorized identity."
-                                     {:type ::store-mismatch})))
-                   (-> config (dissoc ::store) (assoc :store store)))
-                 config)
-        config (wrap-config config)]
-    (if (protected-config? config)
-      (do (require-secure! connection)
-          (resolve-refs config allow-ref))
-      config)))
+(defn resolve-store
+  "A configured resolver owns every store. Never merge client options into
+   its result or fall back to a client location on a miss."
+  [resolver store]
+  (if resolver
+    (let [id (:id store)
+          resolved (when (uuid? id)
+                     (try (resolver id)
+                          (catch #?(:clj Exception :cljs :default) _ nil)))]
+      (when-not (and (map? resolved) (keyword? (:backend resolved))
+                     (not (managed? resolved)) (= id (get resolved :id id)))
+        (refuse!))
+      (ks/wrap-credentials (assoc resolved :id id)))
+    (if (managed? store) (refuse!) store)))
 
 (defn store-error
   "Do not forward a legacy backend's exception from a credential-bearing

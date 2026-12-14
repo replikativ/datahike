@@ -18,7 +18,6 @@
             [datahike.http.stores :as stores]
             [datahike.kabel.cbor-handlers :as cbor]
             [datahike.kabel.handlers :as handlers]
-            [datahike.kabel.credentials :as credentials]
             [datahike.credentials :as dh-credentials]
             [kabel.auth.websocket :as auth]
             [kabel.remote :as remote]
@@ -62,6 +61,10 @@
         (when-not (and (map? jwt) (:alg jwt)
                        (or (:secret jwt) (:public-key jwt) (:issuers jwt)))
           (fail ":kabel :jwt must pin an algorithm and verification key or issuer registry" {}))
+        (when (and (some? (:store-ids kabel))
+                   (not (and (:resolve-store config) (coll? (:store-ids kabel))
+                             (every? uuid? (:store-ids kabel)))))
+          (fail ":kabel :store-ids requires a resolver and a collection of UUIDs" {}))
         (when-not (contains? #{:memory :file} (:backend store))
           (fail "The first Kabel server supports :memory and :file stores"
                 {:backend (:backend store)}))
@@ -72,7 +75,7 @@
           (fail ":kabel :tls requires Jetty keystore options" {}))
         (assoc config :kabel (assoc kabel :host host :peer-id peer-id :store store))))))
 
-(defn- store-config-fn
+(defn- listener-store-config-fn
   "Build the database configuration for a Kabel create. The listener's own
    `:kabel :store` supplies the normal location, then the server's
    `:create-database` policy is applied; where both apply, the policy wins."
@@ -83,7 +86,7 @@
       ;; store credentials or encryption settings would be dropped silently,
       ;; and an unencrypted store created for a client that asked for one, so
       ;; refuse them instead.
-      (when (or (dh-credentials/protected-config? (dh-credentials/wrap-config client-config))
+      (when (or (dh-credentials/managed? (:store client-config))
                 (some #(and (map? %) (contains? % :encryptor))
                       (tree-seq coll? seq (:store client-config))))
         (throw (ex-info "The standalone Kabel server chooses the store; it does not accept store credentials or encryption settings from clients."
@@ -99,6 +102,13 @@
          (stores/assign create-database
                         (assoc (or client-config {}) :store listener-store)))))))
 
+(defn- store-config-fn [{:keys [resolve-store create-database] :as config}]
+  (if resolve-store
+    (fn [id _]
+      (let [store (dh-credentials/resolve-store resolve-store {:id id})]
+        (:store (stores/assign (select-keys create-database [:backends]) {:store store}))))
+    (listener-store-config-fn config)))
+
 (defn- remote-name
   "The function a call names, as the symbol kabel resolves it to: kabel
    accepts the string spelling too, so the gate must see both the same way."
@@ -113,8 +123,8 @@
   [fn-name arg-map]
   (case (remote-name fn-name)
     datahike.kabel/dispatch        (if (= 'gc-storage! (get-in arg-map [:arg-map :op])) :admin :transact)
-    (datahike.kabel/create-database datahike.kabel/create-database-credentials) :create
-    (datahike.kabel/delete-database datahike.kabel/delete-database-credentials) :delete
+    datahike.kabel/create-database :create
+    datahike.kabel/delete-database :delete
     nil))
 
 (defn- remote-store-id
@@ -168,12 +178,7 @@
         (boolean
          (cond
            (remote-op sym arg-map)
-           (allowed? config (remote-op sym arg-map) principal (remote-store-id sym arg-map)
-                     (if (map? (:config arg-map))
-                       (-> arg-map
-                           (select-keys [:config])
-                           (update :config dissoc :datahike.credentials/store))
-                       arg-map))
+           (allowed? config (remote-op sym arg-map) principal (remote-store-id sym arg-map) arg-map)
 
            ;; Nothing else under Datahike's own namespace is served; refuse any
            ;; spelling of it rather than asking the host about it.
@@ -199,33 +204,33 @@
          false)))))
 
 (defn- reopen-databases!
-  "Serve again the databases an earlier run of this listener created: every
-   UUID-named directory below the file store's path is opened and registered
-   for dispatch and sync. Without this a restart leaves every existing
-   database unreachable until it is deleted."
-  [config server {:keys [store] :as kabel} connections]
-  (when (= :file (:backend store))
+  "A resolver can point outside the listener's file tree. The deployment
+   lists the managed UUIDs to serve again after a restart."
+  [config server {:keys [store store-ids] :as kabel} connections]
+  (let [ids (if (:resolve-store config)
+              store-ids
+              (when (= :file (:backend store))
+                (some->> (io/file (:path store)) .listFiles
+                         (filter #(.isDirectory ^java.io.File %))
+                         (keep #(parse-uuid (.getName ^java.io.File %))))))
+        config-fn (store-config-fn (assoc config :kabel kabel))]
     (binding [*connections* connections]
-      (let [config-fn (store-config-fn (assoc config :kabel kabel))]
-        (doseq [dir (some->> (io/file (:path store)) .listFiles (filter #(.isDirectory ^java.io.File %)))
-                :let [store-id (parse-uuid (.getName ^java.io.File dir))]
-                :when store-id]
-          (try
-          ;; Reopen with the configuration the database was created with:
-          ;; Datahike refuses a connect whose settings differ from the stored ones.
-            (let [store-config (config-fn store-id nil)
-                  store (ks/connect-store store-config {:sync? true})
-                  stored (try (k/get store :db nil {:sync? true})
-                              (finally (ks/release-store store-config store {:sync? true})))
-                  db-config (-> (:config stored) (assoc :store store-config :writer {:backend :self}))
-                  conn (d/connect db-config)]
-              (when-let [state (get config routes/report-bus-key)]
-                (routes/register-report-listener! config state conn))
-              (handlers/register-store-for-remote-access! store-id conn server)
-              (log/info :datahike/kabel-database-reopened {:store-id store-id}))
-            (catch Throwable t
-              (log/warn :datahike/kabel-database-reopen-failed
-                        {:store-id store-id :error (ex-message t)}))))))))
+      (doseq [store-id (distinct ids)]
+        (try
+          ;; Reopen with the stored database settings and local access.
+          (let [store-config (config-fn store-id nil)
+                store (ks/connect-store store-config {:sync? true})
+                stored (try (k/get store :db nil {:sync? true})
+                            (finally (ks/release-store store-config store {:sync? true})))
+                db-config (-> (:config stored) (assoc :store store-config :writer {:backend :self}))
+                conn (d/connect db-config)]
+            (when-let [state (get config routes/report-bus-key)]
+              (routes/register-report-listener! config state conn))
+            (handlers/register-store-for-remote-access! store-id conn server)
+            (log/info :datahike/kabel-database-reopened {:store-id store-id}))
+          (catch Throwable t
+            (log/warn :datahike/kabel-database-reopen-failed
+                      {:store-id store-id :error-class (.getName (class t))})))))))
 
 (defn- tls-handler [url peer-id host port tls]
   (ring-ws/create-ws-handler!
@@ -254,13 +259,11 @@
                    S handler peer-id
                    (comp (sync/server-middleware {:authorize (authorize-sync config)})
                          remote/middleware
-                         (if tls credentials/server-middleware identity)
                          (auth/auth-middleware {:validate {:jwt jwt}}))
                    cbor/datahike-cbor-middleware)
           served  (remote/serve server {:authorize (authorize-remote config)})]
       (handlers/register-global-handlers!
        server {:store-config-fn (store-config-fn (assoc config :kabel kabel))
-               :allow-store-secret-ref (:allow-store-secret-ref config)
                :on-connect (when bus-state
                              #(routes/register-report-listener! config bus-state %))
                :on-report (when bus-state

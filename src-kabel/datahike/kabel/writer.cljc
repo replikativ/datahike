@@ -15,7 +15,6 @@
   (:require [datahike.writer :as writer :refer [PWriter]]
             [datahike.writing :as dw]
             [datahike.credentials :as credentials]
-            [datahike.kabel.credentials :as kabel-credentials]
             [datahike.connections :refer [invalidate-store-connections!]]
             [datahike.store :as dstore]
             [datahike.tools :refer [throwable-promise]]
@@ -352,15 +351,12 @@
 (defmethod writer/create-database :kabel
   [config & _args]
   (let [{:keys [peer-id local-peer]} (:writer config)
-        remote-config (credentials/wrap-config (dissoc config :writer :remote-peer))
+        remote-config (credentials/remote-config config)
         p (throwable-promise)]
     (go
       (try
-        (kabel-credentials/require-client-transport! local-peer remote-config)
         (let [result (<?- (remote/invoke local-peer peer-id
-                                         (if (credentials/protected-config? remote-config)
-                                           'datahike.kabel/create-database-credentials
-                                           'datahike.kabel/create-database)
+                                         'datahike.kabel/create-database
                                          {:config remote-config}))]
           (#?(:clj deliver :cljs put!) p result))
         (catch #?(:clj Exception :cljs js/Error) e
@@ -371,15 +367,12 @@
 (defmethod writer/delete-database :kabel
   [config & _args]
   (let [{:keys [peer-id local-peer]} (:writer config)
-        remote-config (credentials/wrap-config (dissoc config :writer :remote-peer))
+        remote-config (credentials/remote-config config)
         p (throwable-promise)]
     (go
       (try
-        (kabel-credentials/require-client-transport! local-peer remote-config)
         (let [result (<?- (remote/invoke local-peer peer-id
-                                         (if (credentials/protected-config? remote-config)
-                                           'datahike.kabel/delete-database-credentials
-                                           'datahike.kabel/delete-database)
+                                         'datahike.kabel/delete-database
                                          {:config remote-config}))]
           ;; Same reason as the :datahike-server backend: the delete happened on
           ;; the remote peer, so nothing here has touched THIS process's

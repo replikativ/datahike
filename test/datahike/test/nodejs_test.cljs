@@ -3,6 +3,7 @@
             [cljs.reader]
             [datahike.api :as d]
             [datahike.config :as config]
+            [datahike.credentials :as credentials]
             [konserve.secret :as secret]
             [clojure.string :as str]
             [datahike.index.audit :as ia]
@@ -988,6 +989,8 @@
   (let [value "node-fixture-credential"
         cfg (config/load-config {:store {:backend :memory :id (random-uuid) :password value}})
         uri (config/uri->config (str "datahike:pg://user:" value "@localhost/db"))]
+    (is (= {:store {:id (get-in cfg [:store :id]) :backend :datahike/managed}}
+           (credentials/remote-config (select-keys cfg [:store]))))
     (is (= value (secret/reveal (get-in cfg [:store :password]))))
     (is (= value (secret/reveal (:password uri))))
     (is (= "localhost" (:host uri)))

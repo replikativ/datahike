@@ -38,10 +38,12 @@
 (defn- store-id [config]
   (some-> config :store store/store-identity str))
 
-(defn- effective-config [{:keys [database-overrides create-database]} entry]
+(defn- effective-config [{:keys [database-overrides create-database resolve-store]} entry]
   (let [base (:config entry)
         access-required? (::system/store-access-required? base)
         base (dissoc base ::system/store-access-required?)
+        base (cond-> base
+               (credentials/managed? (:store base)) (update :store #(credentials/resolve-store resolve-store %)))
         base (if (and (not access-required?)
                       (= :file (get-in base [:store :backend]))
                       (= :file (get-in create-database [:store :backend]))
@@ -101,7 +103,8 @@
     (reject-independent-provisioning! listener-config)
     (log/warn :datahike/pg-listener-beta
               "The pg-datahike listener is beta and does not yet provide the full PostgreSQL surface")
-    (let [opened   (atom {})
+    (let [policy (merge listener-config (select-keys config [:create-database :resolve-store]))
+          opened   (atom {})
           runtime  (atom nil)
           validate-name!
           (fn [{:keys [name store-id]}]
@@ -121,7 +124,7 @@
                          (validate-name! entry)
                          (if-let [existing (get @opened name)]
                            (:conn existing)
-                           (let [config (effective-config (assoc listener-config :create-database (:create-database config)) entry)
+                           (let [config (effective-config policy entry)
                                  conn   (connect! connections config)]
                              (try
                                (when-let [server @runtime]
@@ -150,7 +153,7 @@
           ;; which includes the deployment's overrides, not the catalog entry.
           sanitizing-config (fn [entry]
                               (try
-                                (effective-config (assoc listener-config :create-database (:create-database config)) entry)
+                                (effective-config policy entry)
                                 (catch Throwable _
                                   (assoc (:config entry) ::system/store-access-required? true))))
           add-event! (fn [entry event]

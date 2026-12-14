@@ -73,7 +73,7 @@
 (def ^:private secret-keys
   "Config keys whose values must never leave the server in a diagnostic:
    konserve's store credential keys, and the server's own TLS passwords."
-  (into kp/credential-keys #{:keystore-password :key-password :truststore-password}))
+  (into kp/credential-keys #{:keystore-password :key-password :truststore-password :resolve-store}))
 
 (defn- redact-encryptor-key
   "An encryptor's `:key` is too common a word for `secret-keys`: redact it by
@@ -101,7 +101,7 @@
                                                  (and (= :uri k) (secret/uri-userinfo? v)))
                                            "REDACTED"
                                            (redact v))]))
-                     (-> x redact-pg-users redact-encryptor-key))
+                   (-> x redact-pg-users redact-encryptor-key))
     (coll? x) (walk/walk redact identity x)
     :else x))
 
@@ -125,8 +125,7 @@
 
 (defn- throwable-response [e]
   (case (:type (ex-data e))
-    (:datahike.http/store-refused ::credentials/ref-refused ::credentials/transport-refused
-                                  ::credentials/store-mismatch) (store-refused e)
+    (:datahike.http/store-refused ::credentials/store-mismatch) (store-refused e)
     :datahike/query-timeout (query-timeout-response e)
     (error-response e)))
 
@@ -392,7 +391,9 @@
    JDBC URL."
   [config state store-id branch]
   {:catalog (when-let [stored-store (:datahike.http.system/stored-store config)]
-              (some-> (stored-store store-id) without-legacy-markers credentials/destination))
+              (let [store (stored-store store-id)]
+                (when-not (and (:resolve-store config) (credentials/managed? store))
+                  (some-> store without-legacy-markers credentials/destination))))
    :connection (try
                  ;; No lease is held: a concurrent release may close it,
                  ;; which only means it says nothing.
@@ -474,13 +475,22 @@
   (try (f)
        (finally (.unlock (.readLock lock)))))
 
-(defn- request-config [server request operation config]
-  ;; A URI string is a config too, as on main.
-  (credentials/accept-config (dissoc (cond-> config (string? config) (-> dc/uri->config dc/load-config)) :remote-peer :writer)
-                             {:operation operation
-                              :encrypted? (= :https (:scheme request))
-                              :authenticated? (::authenticated? request)}
-                             (:allow-store-secret-ref server)))
+(defn- client-config [server config]
+  (let [cfg (credentials/incoming-config
+             (cond-> config (string? config) (-> dc/uri->config dc/load-config)))]
+    ;; Authorization sees the same UUID the resolver will receive, even
+    ;; for an ID-only request from a client without the Datahike library.
+    (if (:resolve-store server)
+      (assoc (dissoc cfg :backend) :store (credentials/managed-store (get-in cfg [:store :id])))
+      cfg)))
+
+(defn- request-config [server cfg]
+  (assoc cfg :store (credentials/resolve-store (:resolve-store server) (:store cfg))))
+
+(defn- public-config [server cfg]
+  (if (:resolve-store server)
+    (assoc cfg :store (credentials/managed-store (get-in cfg [:store :id])))
+    (credentials/without-access cfg)))
 
 (defn- with-connection
   "Run `f` with a connection to `cfg`'s database, pinned for the duration.
@@ -495,12 +505,11 @@
    a delete (`with-exclusive`) waits for it."
   [cfg {:keys [leases ^ReentrantReadWriteLock lock] :as state} config f]
   (.lock (.readLock lock))
-  (let [[cfg admitted] (try
-              (let [cfg (credentials/wrap-config cfg)]
-                [cfg (check-destination! config state cfg :reuse? true)])
-              (catch Throwable e
-                (.unlock (.readLock lock))
-                (throw e)))
+  (let [admitted (try
+                   (check-destination! config state cfg :reuse? true)
+                   (catch Throwable e
+                     (.unlock (.readLock lock))
+                     (throw e)))
         id (conn-id cfg)]
     (try
       (locking leases
@@ -738,57 +747,55 @@
     (try
       (let [{{body :body} :parameters
              :keys [headers params]
-             method :request-method} request]
+             method :request-method} request
+            body (if (#{#'api/create-database #'api/delete-database #'api/connect #'api/database-exists?} f)
+                   (cons (client-config config (first body)) (rest body))
+                   body)]
         (log/trace :datahike/http-handler-request {:handler f :op op})
-        (or (authorize config request op
-                       (if (and (::credential-operation request) (map? (first body)))
-                         (cons (-> (first body) (dissoc ::credentials/store) credentials/wrap-config)
-                               (rest body))
-                         body))
+        (or (authorize config request op body)
             (let [ret-body
                   (cond (= f #'api/create-database)
                         (with-exclusive state
                           (fn []
-                            (let [incoming (request-config config request (::credential-operation request) (first body))
+                            (let [incoming (request-config config (first body))
                                   requested (stores/assign (:create-database config) incoming)
                                   principal (:datahike/principal request)]
                               (check-destination! config state requested)
                               (try
                                 (when-let [prepare! (:datahike.http.system/prepare-register! config)]
-                                  (prepare! requested principal))
-                                (let [created (apply f requested (rest body))
-                                      protected? (credentials/protected-config? created)]
+                                  (prepare! (public-config config requested) principal))
+                                ;; The server already applied the initial transaction.
+                                (let [created (->> (apply f requested (rest body))
+                                                   (public-config config))
+                                      reply (dissoc created :initial-tx)]
                                   (when-let [register! (:datahike.http.system/register! config)]
-                                    (register! created principal))
-                                  ;; The server applied `:initial-tx`; a caller
-                                  ;; that sees it in the reply would apply it again.
-                                  (dissoc (if protected? (credentials/without-access created) created)
-                                          :initial-tx))
+                                    (register! reply principal))
+                                  reply)
                                 (catch Exception e
                                   (throw (credentials/store-error requested e)))))))
 
                         (= f #'api/delete-database)
                         (with-exclusive state
                           (fn []
-                            (let [cfg       (request-config config request (::credential-operation request) (first body))
+                            (let [cfg       (request-config config (first body))
                                   principal (:datahike/principal request)
                                   id        (first (conn-id cfg))]
                               (check-destination! config state cfg)
                               (try
                                 (when-let [prepare! (:datahike.http.system/prepare-delete! config)]
-                                  (prepare! cfg principal))
+                                  (prepare! (public-config config cfg) principal))
                                 (let [result (try
                                                (apply f cfg (rest body))
                                                (catch Throwable e
                                                  (when-let [cancel! (:datahike.http.system/cancel-delete! config)]
                                                    (try
-                                                     (cancel! cfg principal)
+                                                     (cancel! (public-config config cfg) principal)
                                                      (catch Throwable cleanup-error
                                                        (log/error :datahike/catalog-delete-rollback-failed
                                                                   {:error-class (.getName (class cleanup-error))}))))
                                                  (throw e)))]
                                   (when-let [deleted! (:datahike.http.system/delete! config)]
-                                    (deleted! cfg principal))
+                                    (deleted! (public-config config cfg) principal))
                                   (forget-database! config state id)
                                   result)
                                 (catch Exception e
@@ -797,7 +804,7 @@
                         (= f #'api/connect)
                         (with-shared state
                           (fn []
-                            (let [cfg (request-config config request (::credential-operation request) (first body))
+                            (let [cfg (request-config config (first body))
                                   admitted (check-destination! config state cfg :reuse? true)]
                               (try
                                 (granted! config state (reused! admitted (apply f cfg (rest body))))
@@ -805,7 +812,7 @@
                                   (throw (credentials/store-error cfg e)))))))
 
                         (= f #'api/database-exists?)
-                        (let [cfg (request-config config request (::credential-operation request) (first body))]
+                        (let [cfg (request-config config (first body))]
                           (check-destination! config state cfg)
                           (try
                             (apply f cfg (rest body))
@@ -997,17 +1004,14 @@
                {:swagger {:tags ["API"]} :get route :post (assoc route :no-doc true)}
                {:swagger {:tags ["API"]} :post route})])))))
 
-(defn- transact-writer-handler
-  "A `:datahike-server` writer's transaction. With `operation`, the store
-   config may carry credentials in a secret transport frame bound to it."
-  [config state operation]
+(defn- transact-writer-handler [config state]
   (fn [{{:keys [body]} :parameters :as request}]
     (try
-      (let [cfg (request-config config request operation (first body))]
+      (let [cfg (client-config config (first body))]
         (or (authorize config request :transact (cons cfg (rest body)))
             {:status 200
-             :body   (with-connection cfg state config
-                       (fn [conn] @(apply datahike.writer/transact! conn (rest body))))}))
+             :body (with-connection (request-config config cfg) state config
+                     (fn [conn] @(apply datahike.writer/transact! conn (rest body))))}))
       (catch Exception e
         (throwable-response e)))))
 
@@ -1035,29 +1039,9 @@
             :metric-op   :transact
             :summary     "Internal endpoint. DO NOT USE!"
             :no-doc      true
-            :handler     (transact-writer-handler config state nil)
+            :handler     (transact-writer-handler config state)
             :operationId "transact"},
-     :swagger {:tags ["Internal"]}}]
-   ["/transact!-writer-credentials"
-    {:post {:parameters  {:body [:sequential :any]},
-            :metric-op   :transact
-            :no-doc      true
-            :handler     (transact-writer-handler config state :transact)}}]])
-
-(defn- credential-lifecycle-routes [config state]
-  ;; Separate paths make older servers reject the request before decoding its
-  ;; contents. An old create handler can persist unknown fields on a config.
-  (mapv (fn [[op operation f endpoint]]
-          (let [handler (generic-handler config state op false f)]
-            [(str "/" endpoint "-credentials")
-             {:post {:parameters {:body [:sequential :any]}
-                     :metric-op op
-                     :no-doc true
-                     :handler #(handler (assoc % ::credential-operation operation))}}]))
-        [[:create :create-database #'api/create-database "create-database"]
-         [:delete :delete-database #'api/delete-database "delete-database"]
-         [:read :connect-database #'api/connect "connect"]
-         [:read :connect-database #'api/database-exists? "database-exists"]]))
+     :swagger {:tags ["Internal"]}}]])
 
 ;; ---------------------------------------------------------------------------
 ;; The embeddable surface
@@ -1079,8 +1063,7 @@
                                      :summary "Listen for committed changes."
                                      :handler (listen-handler config state)}}]]
                             (create-routes config state)
-                            (internal-writer-routes config state)
-                            (credential-lifecycle-routes config state)))]
+                            (internal-writer-routes config state)))]
     (ring/router (if-let [p (normalize-prefix prefix)] [p routes] routes)
                  (default-route-opts muuntaja-with-opts))))
 
@@ -1153,12 +1136,7 @@
 
                     :else
                     (ring-handler (assoc (buffered)
-                                         :datahike/principal principal
-                                         ::authenticated? (boolean
-                                                           (and principal
-                                                                (not (:dev-mode config))
-                                                                (or (not= :upstream (:auth config))
-                                                                    (:datahike/principal request)))))))))]
+                                         :datahike/principal principal)))))]
           (when started
             (metrics/http-request! metric-op (:status response) started))
           response)))))
@@ -1230,7 +1208,9 @@
    `:create-database` restricts what a client may create (see
    `datahike.http.stores`): `{:backends #{…}}` allows only those backends,
    `{:store {:backend :file :path root}}` makes the server choose the store
-   below its own root. Without it any store configuration is accepted.
+   below its own root. With `:resolve-store`, a function of the store UUID
+   returns the complete local store or nil to deny access. It replaces
+   client storage settings and cannot be combined with a store template.
 
    Every request runs under the query function resolver `config` asks for
    (`:query-functions`, `:safe` by default; see `query-function-binding`),
@@ -1242,11 +1222,16 @@
    releases what the routes opened when the host shuts down."
   ([config] (handler config {}))
   ([config {:keys [connections default-handler] :as opts}]
-   (if (stores/validate-policy (:create-database config))
-     (log/info :datahike/create-database-policy (select-keys (:create-database config) [:backends :store]))
-     (log/info :datahike/create-database-policy
-               {:policy :unrestricted
-                :note "clients with :create may name any store configuration; set :create-database to restrict"}))
+   (stores/validate-policy (:create-database config))
+   (when (and (:resolve-store config)
+              (or (not (fn? (:resolve-store config))) (get-in config [:create-database :store])))
+     (throw (ex-info ":resolve-store must be a function and cannot be combined with a store template"
+                     {:type :datahike.http/invalid-config})))
+   (log/info :datahike/create-database-policy
+             (cond (:resolve-store config) {:policy :managed}
+                   (:create-database config) (select-keys (:create-database config) [:backends :store])
+                   :else {:policy :unrestricted
+                          :note "clients with :create may name any store configuration; set :create-database to restrict"}))
    (let [connections (or connections (atom {}))
          state       (new-state connections)
          rtr         (router config (assoc opts :state state))
