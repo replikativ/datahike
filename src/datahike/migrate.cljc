@@ -4122,6 +4122,18 @@
   [m]
   (= mg/kind (get m dump-kind-key)))
 
+(defn- refuse-graph-on-cljs!
+  "The commit-graph export and replay are JVM-only for now: they are exercised
+   and verified on the JVM alone (branch!/merge! replay, pin enumeration, the
+   per-line history scans), and a half-working cljs path would write or
+   restore a graph nobody has checked."
+  [what]
+  #?(:clj nil
+     :cljs (throw (ex-info (str what ": commit-graph dumps are supported on the JVM only. "
+                                "Export or import them with JVM datahike; on ClojureScript, "
+                                "export-db/import-db handle one branch's snapshot dump.")
+                           {:error :migrate/graph-unsupported-platform}))))
+
 (defn- read-graph-manifest
   "The top-level manifest of a commit-graph dump at directory `source`, or nil
    when `source` is not a directory holding one (a snapshot dump, a legacy
@@ -4661,6 +4673,7 @@
    reset and why, every ambiguous first parent and every root skipped."
   ([conn target] (export-graph conn target {}))
   ([conn target opts]
+   (refuse-graph-on-cljs! "export-graph")
    (mman/ensure-conn conn "export-graph")
    (assert-sync-supported! opts)
    (assert-sizes-positive! opts)
@@ -4914,6 +4927,7 @@
   "Replay a commit-graph dump into the empty database behind `conn`. See
    `import-db`."
   [conn source manifest opts]
+  (refuse-graph-on-cljs! "import-db")
   (async+sync
    (:sync? opts) *default-sync-translation*
    (go-try-

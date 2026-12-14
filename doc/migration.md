@@ -213,6 +213,94 @@ can fail to import from them. One case that imported from them before no
 longer does: under `:attribute-refs? true`, a retraction of an attribute
 renamed in the same transaction. Export such a database again.
 
+### Exporting branches: `export-graph`
+
+*Experimental.* `export-db` writes one snapshot: one branch's value, with or
+without its history. `export-graph` writes **every branch** as a commit graph,
+the way `git fast-export` writes a repository, and `import-db` replays it:
+
+```clojure
+;; all branches, their commit graph, and the commits durable pins name
+(m/export-graph conn "/backups/mydb-graph")
+
+;; a subset: these heads and everything they descend from
+(m/export-graph conn "/backups/feature" {:branches #{:feature}})
+
+;; each branch as an independent line, no graph
+(m/export-graph conn "/backups/flat" {:commit-graph? false})
+
+;; replay into an EMPTY database; restores branch names
+(m/import-db conn2 "/backups/mydb-graph")
+;; => {:commit-map {old-commit-id new-commit-id ...} :heads {:db .. :feature ..} ...}
+```
+
+It takes the **connection**, not a db value: a graph belongs to the store.
+The target is a directory (a konserve store target is refused). The dump is
+format version 2; an importer that only knows version 1 refuses it by name.
+
+**What it holds.** `manifest.edn` names the heads, the commits in topological
+order and the lines, and `lines/NNNNNN/` holds one snapshot dump per line. A
+*line* is a run of commits in which each continues the one before. It ends at
+a fork, at a merge, at a commit a pin names, and at a head. Each line is
+written as the transactions after its start, so a shared prefix is written
+once. Each line is read with two history scans, its start's and its end's.
+
+```clojure
+{:datahike.migrate/format-version 2
+ :datahike.migrate/dump-kind :commit-graph
+ :heads {:db #uuid "5e0b…40c2" :feature #uuid "5e0b…ab40"}
+ :commits [{:id #uuid "5e0b…8052" :role :root   :parents [] :max-tx 536870912 :tx-range [536870912 536870912] :line 1}
+           {:id #uuid "5e0b…e8dc" :role :linear :parents [#uuid "5e0b…8052"] :max-tx 536870913 :tx-range [536870912 536870913] :line 2}
+           ;; a merge: first parent first
+           {:id #uuid "5e0b…047f" :role :merge  :parents [#uuid "5e0b…0d75" #uuid "5e0b…ab40"] … :line 5}
+           ;; no transaction: an empty range
+           {:id #uuid "5e0b…9129" :role :empty  :parents [#uuid "5e0b…047f"] :tx-range [536870916 536870916] … :line 5}
+           …]
+ :lines [{:line 2 :dir "lines/000002" :kind :replay :start #uuid "5e0b…8052" :commits [..] :removals nil} …]
+ :roots [{:kind :pin :id .. :commit #uuid ".."}]
+ :attribute-eids [1 2 3]   ; every entity that is or was an attribute
+ :report {…}}
+```
+
+A commit's `:role` is `:linear`, `:merge` (more than one parent), `:empty` (no
+transaction of its own), `:reset` (its content is loaded whole rather than
+as transactions after a parent) or `:root` (the creation commit). The first
+parent of a merge is the parent its line continues. A commit record in 0.8
+stores its parents as a set, so that order exists only in the manifest. A
+restored merge records all of its parents.
+
+On import every line end, the six indexes datom for datom, is the source's.
+Entity and transaction ids are kept. Linear commits keep their boundaries,
+forks become `branch!`es, and each replayed commit is checked to land at its
+source's `:max-tx`. The importer works on temporary branches named
+`:datahike.import/line-N` and deletes them before it returns. A graph import
+cannot be resumed; `{:resume? true}` is refused
+(`:import/resume-unsupported-graph-dump`). Pins are not recreated: the
+returned `:roots` name each pinned commit's new id, so you can pin it again.
+
+**The report.** `:report` in the manifest names everything the export did
+not carry over as a plain edge:
+
+| entry | meaning |
+|---|---|
+| `:fallback` | nil for a graph. `:not-requested` (`:commit-graph? false`), `:no-commit-graph` (the store keeps no commit records) or `:no-history` (`:keep-history? false`): each selected head is exported as one `:reset` line with no parents. |
+| `:dropped-parents` | a parent stored as a branch keyword (`force-branch!` with `#{:db}`) instead of a commit id. A keyword names whatever the branch holds now, not a commit, so the edge is dropped. |
+| `:missing-parents` | a parent commit whose record is gone (collected). The edge is cut. |
+| `:cut-cycles` | an edge cut to break a cycle in the stored parents. |
+| `:resets` | commits exported with their full content, and why: `:no-parents` (every parent was dropped or missing), `:not-continuing` (no parent's history is a prefix of this commit's: a `force-branch!`, a purge, a history rewrite) or `:ambiguous-first-parent`. |
+| `:ambiguous` | merges where two parents both continue and neither is later; exported as a reset. |
+| `:skipped-roots` | pins or refs that name no readable commit. |
+
+A **purge** rewrites history, so the commit after it no longer continues its
+parent and is exported as a `:reset`: it holds its full content. The
+pre-purge commits on other lines are still in the graph, and **they still hold
+the purged data**. If you purged and want the data gone, run the purge on
+every branch and a cutoff `gc-storage` before exporting (see
+[Erasing before you export](#erasing-before-you-export) and [GC](./gc.md)).
+A `:db/noHistory` value a commit overwrote leaves no history. The line then
+carries its removal in a separate `removals.cbor` beside its dump, and the
+replay applies it without history, as the source did.
+
 ### Transforming on the way out: `export-transformed`
 
 `export-db` produces a **faithful** dump and does not take a transform. To
@@ -828,7 +916,9 @@ of that attribute in `d/history`, and **none** in a subsequent
 
 So the sequence for a right-to-erasure request is purge first, export second —
 in that order, because a dump taken before the purge still holds the data and is
-not retroactively cleaned. See [Time variance](./time_variance.md) for the
+not retroactively cleaned. For `export-graph`, purge on **every branch** and run a
+cutoff `gc-storage` first: the commits before the purge are part of the graph
+and still hold the data (see [Exporting branches](#exporting-branches-export-graph)). See [Time variance](./time_variance.md) for the
 purge operations in full.
 
 Two limits worth keeping in view. Purging rewrites the index but does **not** by

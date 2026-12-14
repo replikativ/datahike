@@ -6,6 +6,20 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **Commit-graph export** — *Experimental.* `export-graph` writes every branch
+  of a connection as a commit graph (format version 2): heads by name, the
+  commits in topological order with their ordered parents (first parent first)
+  and roles, and one snapshot dump per line, the run of commits in which each
+  continues the one before. `:branches` selects heads with everything they
+  descend from, `:commit-graph? false` writes each branch as one independent
+  line, and a database without history or commit records falls back to that.
+  The manifest's report names every dropped keyword parent, missing parent,
+  cut cycle, reset and ambiguous first parent. `import-db` recognises the dump
+  and replays it into an empty database: linear commits, forks and merges are
+  kept, branch names restored, and it returns the old-to-new commit id map.
+  JVM only. See [Exporting branches](doc/migration.md#exporting-branches-export-graph).
+  (0.8.NNNN, [#TODO])
+
 - **Resumable streaming import** — *Experimental.* `import-db`,
   `import-source` and `import-from-datomic!` take `:resume? true`: each batch
   commits a small cursor in the same commit as its datoms, compare-and-set
