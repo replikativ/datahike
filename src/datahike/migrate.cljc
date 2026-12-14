@@ -5191,7 +5191,7 @@
        (if-let [graph (read-graph-manifest source)]
          ;; a commit-graph dump (`export-graph`): replayed commit by commit
          (<?- (import-graph* conn source graph opts))
-       (if (mstore/store-target? source)
+         (if (mstore/store-target? source)
        ;; NOT `try/finally`. `run-import` returns a CHANNEL in async mode, so a
        ;; `finally` fires the moment it is handed back — before a single chunk
        ;; has been read. Instrumented, the order was
@@ -5202,25 +5202,25 @@
        ;;
        ;; The close is therefore explicit on both the success and the failure
        ;; path, INSIDE the go block, since core.async cannot park in a `finally`.
-         (let [m (<?- (mstore/open source opts))
+           (let [m (<?- (mstore/open source opts))
                ;; A manifest that cannot be read or sized must still close the
                ;; source — a pooled backend handle leaks otherwise.
-               [manifest mem] (try
-                                (let [manifest (<?- (mstore/read-manifest m opts))]
+                 [manifest mem] (try
+                                  (let [manifest (<?- (mstore/read-manifest m opts))]
                                   ;; The SAME guard the filesystem arm gets from
                                   ;; `open-dump`, and the target's refusals — all
                                   ;; before the GC root below, so a refused dump
                                   ;; writes nothing.
-                                  (mman/assert-dump-manifest! manifest source opts)
-                                  (refuse-incomplete-dump! manifest opts)
-                                  (check-capabilities! manifest)
-                                  (check-target! conn manifest opts)
-                                  (resume-preflight! conn (manifest->source-meta manifest)
-                                                     {:chunks (:chunks manifest)} opts)
-                                  [manifest (estimate-from-manifest manifest (manifest-total-bytes manifest nil) batch-size)])
-                                (catch #?(:clj Throwable :cljs :default) e
-                                  (<?- (mstore/close m opts))
-                                  (throw e)))
+                                    (mman/assert-dump-manifest! manifest source opts)
+                                    (refuse-incomplete-dump! manifest opts)
+                                    (check-capabilities! manifest)
+                                    (check-target! conn manifest opts)
+                                    (resume-preflight! conn (manifest->source-meta manifest)
+                                                       {:chunks (:chunks manifest)} opts)
+                                    [manifest (estimate-from-manifest manifest (manifest-total-bytes manifest nil) batch-size)])
+                                  (catch #?(:clj Throwable :cljs :default) e
+                                    (<?- (mstore/close m opts))
+                                    (throw e)))
                ;; GC guard across restore-blobs! AND the datom import. A carried
                ;; blob is written under its content id before any datom names
                ;; it, and the datom that finally does may be in the LAST batch —
@@ -5229,86 +5229,86 @@
                ;; guards its own trees; the commits guard themselves; nothing
                ;; guarded the blobs. Released explicitly below on both paths,
                ;; for the same reason the store close is (no `finally` here).
-               gc-sid (dh-store/canonical-store-id (:store @conn)
-                                                   (get-in @conn [:config :store]))
-               gc-token (guard/writing! gc-sid)
+                 gc-sid (dh-store/canonical-store-id (:store @conn)
+                                                     (get-in @conn [:config :store]))
+                 gc-token (guard/writing! gc-sid)
                ;; The blobs restore-blobs! writes are reachable from nothing
                ;; until a datom names them, possibly in the LAST batch. The
                ;; in-process guard above covers this process; the root covers
                ;; every other collector.
                ;; taken once and used to release the root too; see the index
                ;; build's `root-db`
-               root-db @conn
-               [blob-root stop-blob-renewal! blob-lost]
-               (if-let [carried (seq (get-in manifest [:store-refs :carried]))]
-                 (quiet-root! root-db :checkpoint
-                              {:meta {:datahike/commit-id (random-uuid)}
-                               :datahike.gc/keys (set carried)}
-                              "import-db carried blobs")
-                 [nil nil nil])
-               res (try
-                     (<?- (restore-blobs! conn manifest source opts))
-                     (<?- (import-via conn manifest mem
-                                      {:chunks (:chunks manifest)
+                 root-db @conn
+                 [blob-root stop-blob-renewal! blob-lost]
+                 (if-let [carried (seq (get-in manifest [:store-refs :carried]))]
+                   (quiet-root! root-db :checkpoint
+                                {:meta {:datahike/commit-id (random-uuid)}
+                                 :datahike.gc/keys (set carried)}
+                                "import-db carried blobs")
+                   [nil nil nil])
+                 res (try
+                       (<?- (restore-blobs! conn manifest source opts))
+                       (<?- (import-via conn manifest mem
+                                        {:chunks (:chunks manifest)
                                        ;; The `:read` seam is where a caller-supplied
                                        ;; function will run once the record source is
                                        ;; public, and on ClojureScript a throw that is
                                        ;; not an Error kills the process rather than
                                        ;; failing the import — see the helper.
-                                       :read (fn [c o]
-                                               (dt/call-reporting-foreign-throws
-                                                #(mstore/read-chunk m manifest c o)
-                                                {:op :read-chunk :chunk c}))}
-                                      opts))
+                                         :read (fn [c o]
+                                                 (dt/call-reporting-foreign-throws
+                                                  #(mstore/read-chunk m manifest c o)
+                                                  {:op :read-chunk :chunk c}))}
+                                        opts))
                      ;; Throwable, not Exception: an Error (an AssertionError
                      ;; from a :progress-fn, say) must still release the guard
                      ;; and close the store, or the token pins every later
                      ;; sweep to this import's start for the process lifetime.
-                     (catch #?(:clj Throwable :cljs :default) e e))]
+                       (catch #?(:clj Throwable :cljs :default) e e))]
            ;; The gate runs BEFORE the release: it reads the registry itself
            ;; (the lost atom only hears renewals), and a root we released would
            ;; trivially be gone. Then release inside the guard, like every
            ;; other write this import makes.
            ;; A gate failure becomes the result rather than escaping, so the
            ;; release and the close below still run.
-           (let [res (if (instance? #?(:clj Throwable :cljs js/Error) res)
-                       res
-                       (try (assert-root-kept! blob-lost "import")
-                            (when blob-root (roots/assert-live! @conn blob-root nil {:sync? true}))
-                            res
-                            (catch #?(:clj Throwable :cljs js/Error) e e)))]
+             (let [res (if (instance? #?(:clj Throwable :cljs js/Error) res)
+                         res
+                         (try (assert-root-kept! blob-lost "import")
+                              (when blob-root (roots/assert-live! @conn blob-root nil {:sync? true}))
+                              res
+                              (catch #?(:clj Throwable :cljs js/Error) e e)))]
              ;; Deferred past a timed-out write that may still land and name a
              ;; carried blob (`release-when-landed!`).
-             (let [db root-db]
-               (release-when-landed! opts (fn []
-                                            (try (quiet-release-root! db blob-root stop-blob-renewal!)
-                                                 (finally (guard/done! gc-sid gc-token))))))
-             (<?- (mstore/close m opts))
-             (if (instance? #?(:clj Throwable :cljs js/Error) res) (throw res) res)))
-         (let [dump (open-dump source opts)]
-           (if (:legacy? dump)
+               (let [db root-db]
+                 (release-when-landed! opts (fn []
+                                              (try (quiet-release-root! db blob-root stop-blob-renewal!)
+                                                   (finally (guard/done! gc-sid gc-token))))))
+               (<?- (mstore/close m opts))
+               (if (instance? #?(:clj Throwable :cljs js/Error) res) (throw res) res)))
+           (let [dump (open-dump source opts)]
+             (if (:legacy? dump)
              ;; `*import-batch-size*` read HERE, so the value is the caller's
              ;; `binding` rather than a root value captured further in.
-             #?(:clj (do
+               #?(:clj (do
                        ;; The legacy importer writes no cursor: a retry would
                        ;; replay from the start. Refused, not ignored.
-                       (when (:resume? opts)
-                         (throw (ex-info (str "{:resume? true} is not supported for a legacy single-file "
-                                              "dump: its importer keeps no cursor. Import it without "
-                                              ":resume?, or export it again with this version.")
-                                         {:error :import/resume-unsupported-legacy-dump})))
-                       (legacy-import-report
-                        conn (mlegacy/import-db-legacy conn source *import-batch-size*) opts))
-                :cljs (throw (ex-info (str "This is a legacy single-file dump, readable only on the "
-                                           "JVM — it can only have been written by an old JVM datahike.")
-                                      {:error :import/legacy-not-portable})))
-             (let [manifest (:manifest dump)
-                   mem (estimate-from-manifest manifest (manifest-total-bytes manifest (:files dump)) batch-size)]
-               (refuse-incomplete-dump! manifest opts)
-               (check-capabilities! manifest)
-               (check-target! conn manifest opts)
-               (resume-preflight! conn (manifest->source-meta manifest)
-                                  {:chunks (:files dump) :desc-id (fs-desc-id dump)} opts)
+                         (when (:resume? opts)
+                           (throw (ex-info (str "{:resume? true} is not supported for a legacy single-file "
+                                                "dump: its importer keeps no cursor. Import it without "
+                                                ":resume?, or export it again with this version.")
+                                           {:error :import/resume-unsupported-legacy-dump})))
+                         (legacy-import-report
+                          conn (mlegacy/import-db-legacy conn source *import-batch-size*) opts))
+                  :cljs (throw (ex-info (str "This is a legacy single-file dump, readable only on the "
+                                             "JVM — it can only have been written by an old JVM datahike.")
+                                        {:error :import/legacy-not-portable})))
+               (let [manifest (:manifest dump)
+                     mem (estimate-from-manifest manifest (manifest-total-bytes manifest (:files dump)) batch-size)]
+                 (refuse-incomplete-dump! manifest opts)
+                 (check-capabilities! manifest)
+                 (check-target! conn manifest opts)
+                 (resume-preflight! conn (manifest->source-meta manifest)
+                                    {:chunks (:files dump) :desc-id (fs-desc-id dump)} opts)
              ;; AWAITED. `restore-blobs!` is `async+sync`, so under `:sync? false`
              ;; a bare call hands back a channel that nobody takes: every blob
              ;; failure is discarded and the datom import starts anyway. Since
@@ -5317,40 +5317,40 @@
              ;; that were never written. The store arm above always awaited this;
              ;; only the filesystem arm did not.
                ;; Same GC guard as the store arm, for the same blob window.
-               (let [gc-sid (dh-store/canonical-store-id
-                             (:store @conn) (get-in @conn [:config :store]))
-                     gc-token (guard/writing! gc-sid)
-                     root-db @conn
-                     [blob-root stop-blob-renewal! blob-lost]
-                     (if-let [carried (seq (get-in manifest [:store-refs :carried]))]
-                       (quiet-root! root-db :checkpoint
-                                    {:meta {:datahike/commit-id (random-uuid)}
-                                     :datahike.gc/keys (set carried)}
-                                    "import-db carried blobs")
-                       [nil nil nil])
-                     res (try
-                           (<?- (restore-blobs! conn manifest source opts))
-                           (<?- (import-via conn manifest mem
-                                            {:chunks (:files dump)
-                                             :desc-id (fs-desc-id dump)
-                                             :read (fn [f o]
-                                                     (dt/call-reporting-foreign-throws
-                                                      #(fs-read-chunk manifest f o)
-                                                      {:op :read-chunk :chunk f}))}
-                                            opts))
-                           (catch #?(:clj Throwable :cljs :default) e e))]
+                 (let [gc-sid (dh-store/canonical-store-id
+                               (:store @conn) (get-in @conn [:config :store]))
+                       gc-token (guard/writing! gc-sid)
+                       root-db @conn
+                       [blob-root stop-blob-renewal! blob-lost]
+                       (if-let [carried (seq (get-in manifest [:store-refs :carried]))]
+                         (quiet-root! root-db :checkpoint
+                                      {:meta {:datahike/commit-id (random-uuid)}
+                                       :datahike.gc/keys (set carried)}
+                                      "import-db carried blobs")
+                         [nil nil nil])
+                       res (try
+                             (<?- (restore-blobs! conn manifest source opts))
+                             (<?- (import-via conn manifest mem
+                                              {:chunks (:files dump)
+                                               :desc-id (fs-desc-id dump)
+                                               :read (fn [f o]
+                                                       (dt/call-reporting-foreign-throws
+                                                        #(fs-read-chunk manifest f o)
+                                                        {:op :read-chunk :chunk f}))}
+                                              opts))
+                             (catch #?(:clj Throwable :cljs :default) e e))]
                  ;; as on the store arm: a gate failure still releases
-                 (let [res (if (instance? #?(:clj Throwable :cljs js/Error) res)
-                             res
-                             (try (assert-root-kept! blob-lost "import")
-                                  (when blob-root (roots/assert-live! @conn blob-root nil {:sync? true}))
-                                  res
-                                  (catch #?(:clj Throwable :cljs js/Error) e e)))]
-                   (let [db root-db]
-                     (release-when-landed! opts (fn []
-                                                  (try (quiet-release-root! db blob-root stop-blob-renewal!)
-                                                       (finally (guard/done! gc-sid gc-token))))))
-                   (if (instance? #?(:clj Throwable :cljs js/Error) res) (throw res) res)))))))))))))
+                   (let [res (if (instance? #?(:clj Throwable :cljs js/Error) res)
+                               res
+                               (try (assert-root-kept! blob-lost "import")
+                                    (when blob-root (roots/assert-live! @conn blob-root nil {:sync? true}))
+                                    res
+                                    (catch #?(:clj Throwable :cljs js/Error) e e)))]
+                     (let [db root-db]
+                       (release-when-landed! opts (fn []
+                                                    (try (quiet-release-root! db blob-root stop-blob-renewal!)
+                                                         (finally (guard/done! gc-sid gc-token))))))
+                     (if (instance? #?(:clj Throwable :cljs js/Error) res) (throw res) res)))))))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; verify
