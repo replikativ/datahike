@@ -1497,7 +1497,11 @@
    ;; The cursor is only sent when there is one, so a writer that predates it
    ;; still receives the arity it knows for every non-resumable import.
    (dispatch-load! connection 'load-entities-migrating
-                   (if cursor [entities migration cursor] [entities migration]))))
+                   (if cursor [entities migration cursor] [entities migration])))
+  ([connection entities migration cursor commit-opts]
+   ;; The commit-graph replay's arity: see `writing/load-entities-migrating`.
+   (dispatch-load! connection 'load-entities-migrating
+                   [entities migration cursor commit-opts])))
 
 (defn publish-built-db!
   "Publish a bulk-built database through the writer.

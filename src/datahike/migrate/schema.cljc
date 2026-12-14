@@ -73,7 +73,19 @@
                        ;; worse message. The key is still LISTED so it is not
                        ;; reported as unknown.
                        [[:compression {:optional true} :any]
-                        [:sort?       {:optional true} :boolean]])))
+                        [:sort?       {:optional true} :boolean]
+                        ;; `false` skips the independent source count (one more
+                        ;; scan); the manifest then records it as unknown
+                        [:count-source? {:optional true} :boolean]])))
+
+(def GraphExportOpts
+  (into [:map] (concat common-opts
+                       [[:chunk-size    {:optional true} pos-int?]
+                        [:sort-buffer   {:optional true} pos-int?]
+                        [:compression   {:optional true} :any]
+                        [:branches      {:optional true} [:maybe [:set :keyword]]]
+                        [:pins?         {:optional true} :boolean]
+                        [:commit-graph? {:optional true} :boolean]])))
 
 (def SinkOpts
   ;; No `:compression` and no `:sort?`: a sink writes no bytes, and `:sort?

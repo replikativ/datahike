@@ -2221,7 +2221,19 @@
    `:batch-size`). One change to a stable function is a documented bug fix; two
    is a habit."
   ([old entities migration] (load-entities-migrating old entities migration nil))
-  ([old entities migration cursor]
+  ([old entities migration cursor] (load-entities-migrating old entities migration cursor nil))
+  ;; `commit-opts` serves the commit-graph replay (`datahike.migrate`, a graph
+  ;; dump), which has to reproduce a source commit's SHAPE, not only its datoms:
+  ;;
+  ;;   :merge-parents  the exact parent set the commit records, as `merge!`
+  ;;                   leaves it on the db for the commit loop. Present means
+  ;;                   used, even when empty: a reset whose source parents were
+  ;;                   all cut records none.
+  ;;   :base           index fields (`db/DB`'s) to load the records onto INSTEAD
+  ;;                   of `old`'s content, keeping `old`'s config, store and
+  ;;                   writer. A reset carries its full content, which is not a
+  ;;                   delta on the branch head it lands on.
+  ([old entities migration cursor commit-opts]
    (log/debug :datahike/load-entities-migrating {:entity-count (count entities)})
    ;; A dump may put several source transactions in one import batch. If one of
    ;; those transactions declares a secondary index and a later one contains
@@ -2252,9 +2264,10 @@
                  (recur (next tx-groups) [] (conj result current))
                  (recur (next tx-groups) current result)))
              (cond-> result (seq current) (conj current))))
+         start (if-let [base (:base commit-opts)] (merge old base) old)
          report
          (loop [remaining (seq segments)
-                db old
+                db start
                 migration migration
                 tx-data []
                 tempids {}]
@@ -2311,8 +2324,12 @@
               :tx-data tx-data
               :tempids tempids
               :tx-meta nil
-              :migration migration}))]
-     (complete-db-update old report))))
+              :migration migration}))
+         report (cond-> report
+                  (contains? commit-opts :merge-parents)
+                  (assoc-in [:db-after :meta :datahike/merge-parents]
+                            (set (:merge-parents commit-opts))))]
+     (complete-db-update start report))))
 
 (def ^:private index-keys
   [:eavt :aevt :avet :temporal-eavt :temporal-aevt :temporal-avet])
