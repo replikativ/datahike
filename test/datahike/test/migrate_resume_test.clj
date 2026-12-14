@@ -16,7 +16,9 @@
   (:require [clojure.test :refer [deftest testing is]]
             [clojure.core.async :as async]
             [datahike.api :as d]
+            [datahike.blob :as blob]
             [datahike.constants :as const]
+            [datahike.gc-guard :refer [with-unreferenced-writes]]
             [datahike.migrate :as m]
             [datahike.migrate.fs :as fs]
             [datahike.writer :as dwriter]
@@ -553,6 +555,7 @@
       (is (not-any? #{::hung} results))
       (is (some :verified? results) "one of them finished")
       (is (every? #(or (:verified? %) (= :resume/conflict (:cause-error %))
+                       (= :import/resume-target-changed (:cause-error %))
                        (= :import/resume-target-changed (:error %)))
                   results)
           (str "the other stopped on the compare-and-set: " (pr-str results)))
@@ -573,3 +576,167 @@
                  nil (catch Exception e (ex-data e)))]
     (is (= :import/eid-above-tx0 (:cause-error err)))
     (teardown conn)))
+
+;; ---------------------------------------------------------------------------
+;; review round (Astra 6.3)
+
+(deftest an-ordinary-transact-between-two-batches-stops-the-import
+  (testing "the writer compare-and-sets the head's :max-tx as well as the
+            cursor position: a transaction between two batches leaves the
+            position alone, and the import keeps the source's tx ids"
+    (let [dump (dump!)
+          conn (create! (file-cfg))
+          once (atom false)
+          err (try (m/import-db conn dump (merge base-opts
+                                                 {:eids :preserve :resume? true
+                                                  :progress-fn (fn [{:keys [phase]}]
+                                                                 (when (and (= :batch phase)
+                                                                            (compare-and-set! once false true))
+                                                                   (d/transact conn [{:name "interloper"}])))}))
+                   nil (catch Exception e (ex-data e)))]
+      (is @once "precondition: a transaction landed between two batches")
+      (is (= :import/resume-target-changed (:cause-error err)) (pr-str err))
+      (is (= 1 (count (d/q '[:find ?e :where [?e :name "interloper"]] @conn)))
+          "the foreign transaction stays; the import stopped instead of writing over its id")
+      (teardown conn))))
+
+(defn- install-only-records
+  "Transaction 2 holds nothing but a `:db.install/attribute` record, which
+   replay ignores: it changes no `:max-tx`."
+  []
+  (let [t1 (+ const/tx0 1) t2 (+ const/tx0 2) t3 (+ const/tx0 3) t4 (+ const/tx0 4)]
+    [[t1 :db/txInstant #inst "2021-01-01" t1 true]
+     [100 :db/ident :name t1 true]
+     [100 :db/valueType :db.type/string t1 true]
+     [100 :db/cardinality :db.cardinality/one t1 true]
+     [0 :db.install/attribute 100 t2 true]
+     [t3 :db/txInstant #inst "2021-01-03" t3 true]
+     [1000 :name "a" t3 true]
+     [t4 :db/txInstant #inst "2021-01-04" t4 true]
+     [1001 :name "b" t4 true]]))
+
+(deftest the-cursor-max-tx-is-the-databases-not-the-records
+  (let [opts {:sync? true :verify? false :eids :preserve :resume? true :batch-size 1
+              :source-meta {:history? true :source-id :install-only}}
+        src #(m/records->chunk-src (install-only-records) 100)
+        cfg (file-cfg)
+        conn (create! cfg)]
+    ;; batch 1 = t1, batch 2 = the install-only t2; batch 3 dies
+    (is (thrown? Exception ((fail-writer-call 3) #(m/import-source conn (src) opts))))
+    (is (= (:max-tx @conn) (get-in @conn [:meta :datahike.import/cursor :max-tx]))
+        "the cursor's :max-tx is what the database holds")
+    (crash! conn)
+    (let [conn (open cfg)
+          rep (m/import-source conn (src) opts)]
+      (is (true? (:resumed? rep)) "the import resumes its own checkpoint")
+      (is (= #{["a"] ["b"]} (d/q '[:find ?n :where [_ :name ?n]] @conn)))
+      (teardown conn))))
+
+(deftest a-non-resumable-import-fails-a-malformed-chunk-before-committing-it
+  (testing "the whole chunk is prepared before any of it is batched, as on main"
+    (let [t (fn [i] (+ const/tx0 i))
+          records (into [[(t 1) :db/txInstant #inst "2021-01-01" (t 1) true]
+                         [100 :db/ident :name (t 1) true]
+                         [100 :db/valueType :db.type/string (t 1) true]
+                         [100 :db/cardinality :db.cardinality/one (t 1) true]]
+                        (concat
+                         (mapcat (fn [i] [[(t i) :db/txInstant #inst "2021-01-02" (t i) true]
+                                          [(+ 1000 i) :name (str "n" i) (t i) true]])
+                                 (range 2 12))
+                         [[(t 12) :db/txInstant #inst "2021-01-03" (t 12) true]
+                          [nil :name "malformed" (t 12) true]]))
+          conn (create! (mem-cfg))
+          err (try (m/import-source conn (m/records->chunk-src records 1000)
+                                    {:sync? true :verify? false :batch-size 1})
+                   nil (catch Exception e (ex-data e)))]
+      (is (some? err) "the malformed record fails the import")
+      (is (empty? (d/q '[:find ?e :where [?e :name]] @conn))
+          "and no batch of its chunk was committed first")
+      (teardown conn))))
+
+(deftest a-resumable-merge-keeps-its-baseline-under-verify-false
+  (testing "the merge baseline is recorded even when the first run does not
+            verify, so a resume that does counts only what the import added"
+    (let [t (fn [i] (+ const/tx0 10 i))
+          records (into [[(t 0) :db/txInstant #inst "2021-01-01" (t 0) true]
+                         [100 :db/ident :merged/name (t 0) true]
+                         [100 :db/valueType :db.type/string (t 0) true]
+                         [100 :db/cardinality :db.cardinality/one (t 0) true]]
+                        (mapcat (fn [i] [[(t i) :db/txInstant #inst "2021-01-02" (t i) true]
+                                         [(+ 1000 i) :merged/name (str "m" i) (t i) true]])
+                                (range 1 20)))
+          src #(m/records->chunk-src records 4)
+          opts {:sync? true :batch-size 4 :eids :offset :merge? true :resume? true
+                :source-meta {:history? true :source-id :merge-baseline
+                              :expected-count (count records)}}
+          cfg (file-cfg)
+          conn (create! cfg)
+          _ (d/transact conn [{:db/ident :other :db/valueType :db.type/string
+                               :db/cardinality :db.cardinality/one}])
+          _ (d/transact conn [{:other "already here"} {:other "and here"}])]
+      (is (thrown? Exception ((fail-writer-call 3)
+                              #(m/import-source conn (src) (assoc opts :verify? false)))))
+      (crash! conn)
+      (let [conn (open cfg)
+            rep (m/import-source conn (src) opts)]
+        (is (true? (:resumed? rep)))
+        (is (true? (:verified? rep))
+            "the resume verifies against the target as the first run found it")
+        (teardown conn)))))
+
+(deftest a-source-that-does-not-identify-itself-is-refused
+  (let [records (install-only-records)
+        chunk-src {:chunks [0]
+                   :read (fn [_ _] records)}
+        conn (create! (mem-cfg))]
+    (is (= :import/resume-needs-source-id
+           (refusal #(m/import-source conn chunk-src {:sync? true :verify? false :eids :preserve
+                                                      :resume? true :source-meta {:history? true}}))))
+    (is (not (d/q '[:find ?e . :where [?e :name]] @conn)) "nothing was written")
+    (teardown conn)))
+
+(deftest a-remote-writer-is-refused
+  (testing "the cursor reaches the writer as a function; a remote writer cannot be sent one"
+    (is (= :import/resume-needs-local-writer
+           (refusal #(#'m/resume-cursor! {:config {:writer {:backend :kabel}}}
+                                         {:source-id "s" :opts-digest "o"} {}
+                                         {:resume? true :eids :preserve}))))))
+
+(deftest a-legacy-dump-is-refused-when-resumable
+  (let [f (java.io.File/createTempFile "legacy-resume-" ".cbor")]
+    (with-open [in (clojure.java.io/input-stream
+                    (clojure.java.io/resource "datahike/test/fixtures/legacy-dump-0.7.cbor"))]
+      (clojure.java.io/copy in f))
+    (let [conn (create! (mem-cfg))]
+      (is (= :import/resume-unsupported-legacy-dump
+             (refusal #(m/import-db conn (str f) {:sync? true :resume? true :eids :preserve}))))
+      (is (not (d/q '[:find ?e . :where [?e :db/ident _] [(> ?e 1000)]] @conn)))
+      (teardown conn))
+    (.delete f)))
+
+(deftest a-refused-resume-writes-no-blobs
+  (testing "the resumability preflight runs before the carried blobs are restored"
+    (let [cfg (fn [] (let [id (java.util.UUID/randomUUID)]
+                       {:store {:backend :file :path (fs/temp-store-path! "dh-resume-blob-") :id id}
+                        :schema-flexibility :write :keep-history? false}))
+          scfg (cfg)
+          _ (d/create-database scfg)
+          src (d/connect scfg)
+          bytes (.getBytes "attachment bytes" "UTF-8")
+          key (blob/blob-id bytes)
+          dir (fs/temp-store-path! "dh-resume-blob-dump-")]
+      (d/transact src [{:db/ident :issue/title :db/valueType :db.type/string
+                        :db/cardinality :db.cardinality/one}
+                       {:db/ident :issue/attachment :db/valueType :db.type/store-ref
+                        :db/cardinality :db.cardinality/one}])
+      (with-unreferenced-writes (:id (:store scfg))
+        (k/bassoc (:store @src) key bytes {:sync? true})
+        (d/transact src [{:issue/title "carried" :issue/attachment key}]))
+      (m/export-db @src dir {:sort? false})
+      (let [conn (create! (cfg))]
+        (is (= :import/resume-unordered-source
+               (refusal #(m/import-db conn dir {:sync? true :resume? true :eids :preserve}))))
+        (is (nil? (k/bget (:store @conn) key (fn [_] :present) {:sync? true}))
+            "the blob was not written")
+        (teardown conn))
+      (teardown src))))

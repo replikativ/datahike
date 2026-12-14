@@ -269,8 +269,11 @@ resumes from per-tree checkpoints instead (see
 The default `partition-mapping` is a computed mapping, so it needs a
 `:resume-key` too; change the key whenever you pass a different mapping.
 
-A resumed run is checked against the log range the first run read, and each
-call reads the source at its own basis-t (above). If the Datomic database takes
+A resumed run is checked against the source the first run read: the log
+range and Datomic's database id (which a backup and restore keep), so another
+database with the same log bounds is refused. Excision rewrites history under
+the same id, and is not detected. Each call reads the source at its own
+basis-t (above). If the Datomic database takes
 writes between the two runs, pass the same `{:basis-t t}` to both, or the resume
 is refused as a different source (`:import/resume-mismatch`).
 

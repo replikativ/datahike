@@ -1046,18 +1046,8 @@
          [from to] (or (log-t-range conn basis) [0 0])
          schema  (when provenance? (provenance-schema))
          chunks  (vec (for [start (range from to window)]
-                        {:from start :to (min to (+ start window))}))]
-     {:chunks chunks
-      ;; NOT part of the `chunk-src` contract `import-source` reads — that is
-      ;; `:chunks` and `:read`. Carried alongside so `import-from-datomic!` can
-      ;; pass it as `:source-meta`, which is where a source's format-level facts
-      ;; belong; a caller driving `source` directly can do the same.
-      :ident-timeline timeline
-      ;; What a `:resume? true` import checks a resumed run against: the same
-      ;; log range read the same way. A restore of the same backup gives the
-      ;; same answer; a live database that moved on does not.
-      :source-id {:datomic/log [from to] :window window :provenance? provenance?}
-      :read   (fn [{f :from t :to} _opts]
+                        {:from start :to (min to (+ start window))}))
+         read-fn (fn [{f :from t :to} _opts]
                 (let [rs (into []
                                (mapcat (fn [{:keys [t] :as tx}]
                                          (tx->records tx idents refs dropped
@@ -1073,7 +1063,26 @@
                     (log/warn :datomic/dropped-attributes
                               {:msg "Datomic vocabulary with no datahike equivalent was dropped"
                                :attributes @dropped}))
-                  rs))})))
+                  rs))
+         ;; What a `:resume? true` import checks a resumed run against. The log
+         ;; range alone is the same for two different databases, so the source
+         ;; names itself too, by Datomic's database id: a UUID minted when the
+         ;; database is created, kept by backup and restore. The log is
+         ;; immutable, so the same id read over the same range is the same
+         ;; history; a restore of the same backup gives the same answer, another
+         ;; database (or one that moved on) does not. No record is read for it —
+         ;; building a source stays O(1) in the log. Excision rewrites history
+         ;; under the same id; no fingerprint short of a full read catches that.
+         source-id {:datomic/log [from to] :window window :provenance? provenance?
+                    :datomic/db-id (:id db)}]
+     {:chunks chunks
+      ;; NOT part of the `chunk-src` contract `import-source` reads — that is
+      ;; `:chunks` and `:read`. Carried alongside so `import-from-datomic!` can
+      ;; pass it as `:source-meta`, which is where a source's format-level facts
+      ;; belong; a caller driving `source` directly can do the same.
+      :ident-timeline timeline
+      :source-id source-id
+      :read   read-fn})))
 
 (defn record-count
   "How many records `source` will yield. A FULL log scan — the cost is real on a
@@ -1156,7 +1165,22 @@
                                           " mapping with {:basis-t " saved-t "}.")
                                      {:error :datomic/partition-mapping-stale
                                       :mapping-basis-t saved-t :source-basis-t basis})))
-         floor     (inc (long (:max-eid @dh-conn)))
+         ;; The source as of that basis, read before the mapping is checked:
+         ;; a resume is recognised by it.
+         src0      (source dtm-conn (assoc opts :basis-t basis))
+         ;; A RESUMED import (or a second call after it finished) has written
+         ;; the mapping's own entities above the target's ids as they were when
+         ;; it began; the overlap check below is against THAT baseline, which
+         ;; the import's cursor recorded. `identity` stands in for the mapping
+         ;; only to derive the same identity digest: a computed mapping is
+         ;; identified by its `:resume-key`.
+         baseline  (m/resume-baseline @dh-conn
+                                      {:history? true :source-id (:source-id src0)}
+                                      src0
+                                      (cond-> opts
+                                        (or supplied (and bulk? (nil? (:eids opts))))
+                                        (assoc :eids identity)))
+         floor     (inc (long (or baseline (:max-eid @dh-conn))))
          pm        (or supplied
                        (when (and bulk? (nil? (:eids opts)))
                          (partition-mapping db {:basis-t basis
@@ -1175,7 +1199,7 @@
                      (and bulk? (not (contains? opts :schema)))
                      (assoc :schema (attribute-schema db))
                      pm (assoc :eids pm))
-         src       (source dtm-conn opts)
+         src       src0
          n         (when count? (record-count dtm-conn opts))]
      (m/import-source dh-conn src
                       (merge (dissoc opts :count? :window :provenance? :basis-t)

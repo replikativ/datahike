@@ -455,7 +455,7 @@ Options:
 | `:xform-stateless?` | `false` | declare that `:xform` keeps no state across records (required with `:resume?`) |
 | `:scratch-dir` | system temp | where `:build-indexes?` puts its spool and sort runs (required to resume one), and where an unsorted history dump is sorted before replay |
 | `:checkpoint-ttl-ms` | 1 week | how long a resumable index build's checkpoint outlives it |
-| `:writer-timeout-ms` | — (unbounded) | fail with `:import/apply-failed` / `:writer/timeout` when the writer does not answer a batch (or the index build's publish) in time, instead of waiting forever. The clock includes time queued behind other transactions on the connection. The write in flight may still land, and releasing the connection does not stop it: stop the writer that owns the database first (restart this process for a local writer; stop or drain the server's writer for kabel), then retry. Batches already committed stay (part of a source transaction, if it was split). Without `:resume?` there is no resume cursor, so a restore into a fresh target starts over; with it, a later call continues after the last committed batch, and a late write that lands meanwhile stops it with `:resume/conflict` rather than being applied twice. Not applied to a legacy single-file dump, which is imported with blocking transactions |
+| `:writer-timeout-ms` | — (unbounded) | fail with `:import/apply-failed` / `:writer/timeout` when the writer does not answer a batch (or the index build's publish) in time, instead of waiting forever. The clock includes time queued behind other transactions on the connection. The write in flight may still land, and releasing the connection does not stop it: stop the writer that owns the database first (restart this process for a local writer; stop or drain the server's writer for kabel), then retry. Batches already committed stay (part of a source transaction, if it was split). Without `:resume?` there is no resume cursor, so a restore into a fresh target starts over; with it (local writers only), a later call continues after the last committed batch, and a late write that lands meanwhile stops it with `:resume/conflict` rather than being applied twice. Not applied to a legacy single-file dump, which is imported with blocking transactions |
 
 `:progress-fn` receives `{:phase … :datoms …}`, where `:datoms` means one of two
 things and `:phase` tells you which:
@@ -555,7 +555,11 @@ be resumable writes no cursor and cannot be continued. Then:
   or policy, `:merge?`, history. A function, an `ILookup` or an `:xform` cannot be
   compared, so it needs a `:resume-key` string that you change whenever it
   changes (`:import/resume-needs-key`). A mismatch is refused
-  (`:import/resume-mismatch`). `:batch-size` may change.
+  (`:import/resume-mismatch`). `:batch-size` may change. A source has to say
+  who it is: `import-source` refuses a resumable import without
+  `:source-meta :source-id` (`:import/resume-needs-source-id`), except from
+  `records->chunk-src`, whose descriptors are the records. Descriptors alone (a
+  `t` range, file names) are the same for two different databases.
 - **A stateless `:xform` only**, declared with `:xform-stateless? true`.
 - **Not with `:on-error :collect`**, whose per-transaction retries are several
   commits for one batch. `:build-indexes?` resumes differently, see below.
@@ -570,7 +574,15 @@ be resumable writes no cursor and cannot be continued. Then:
   resumable `:build-indexes?` import sorts every dump anyway and takes these.)
 - **Nothing else writes to the target** until the import completes. A resume
   refuses a target whose `:max-tx` moved since the cursor's commit
-  (`:import/resume-target-changed`).
+  (`:import/resume-target-changed`), and so does each batch, inside the writer:
+  a transaction landing between two batches stops the import.
+- **A local writer only.** The cursor is computed inside the writer, which a
+  remote (Kabel) writer cannot be sent (`:import/resume-needs-local-writer`).
+- **Not from a legacy single-file dump**, whose importer keeps no cursor
+  (`:import/resume-unsupported-legacy-dump`).
+
+All of these refusals come before the import writes anything, the carried blobs
+of a dump included.
 
 The last batch marks the cursor `:complete`. Calling again only re-verifies, or
 reports `:verification {:status :skipped :reason :target-changed-since-import}`
