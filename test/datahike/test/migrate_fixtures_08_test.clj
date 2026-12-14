@@ -143,9 +143,12 @@
                 pos (zipmap (map :id (:commits manifest)) (range))]
             (is (true? (:verified? report)))
             (is (= (set (keys (:heads expected))) (set (dv/branches conn))) "branch names")
-            (is (= (:graph expected)
-                   (gen/graph-summary store manifest cm (comp pos back)))
-                "graph shape")
+            (let [actual (gen/graph-summary store manifest cm (comp pos back))]
+              (is (= (:graph expected) actual) "graph shape, read from the restored store")
+              (is (not-any? #{:unmapped} (concat (vals (:heads actual)) (mapcat :parents (:commits actual))))
+                  "every restored head and parent is a commit of the dump")
+              (doseq [{:keys [first-parent parents]} (:commits actual) :when first-parent]
+                (is (some #{first-parent} parents) "the first parent is a recorded parent")))
             (doseq [[b exp] (:heads expected)]
               (let [actual (gen/summarize-fixture (dv/branch-as-db store b) spec)]
                 (doseq [k (keys exp)]

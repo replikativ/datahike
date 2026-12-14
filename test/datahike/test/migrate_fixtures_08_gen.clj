@@ -889,30 +889,40 @@
                     (.getLeastSignificantBits u))))
 
 (defn graph-summary
-  "The commit graph of a graph dump without commit or transaction ids, as
-   `store` holds it: the heads, and per commit of the manifest (by position)
-   its role, its parents by position (as `store` records them, so a restore is
-   checked by what it wrote), its first parent, and the instants of the
-   transactions it adds over its first parent (all of them for a root or a
-   reset). `id-of` maps a manifest commit id to the one in `store`; `pos-of`
-   maps a commit id in `store` to its position."
+  "The commit graph of a graph dump without commit or transaction ids, read
+   from `store` (the source, or a restore): the heads as the store's branch
+   records name them, and per commit of the manifest (by position) its role,
+   its parents as the store records them, its first parent, and the
+   instants of the transactions it adds over its first parent (all of them for
+   a root or a reset). `id-of` maps a manifest commit id to the one in
+   `store`; `pos-of` maps a commit id in `store` to its position, nil for one
+   it does not know, which then shows as `:unmapped`. The first parent exists
+   only in the manifest (0.8 stores a commit's parents as a set): it is taken
+   from there, and the test checks that the store records it as a parent."
   [store manifest id-of pos-of]
   (let [commits (:commits manifest)
         pos (zipmap (map :id commits) (range))
+        ;; edges the export reports as cut: the source still records them
+        cut (into #{} (map (juxt :commit :parent))
+                  (mapcat #(get-in manifest [:report %]) [:dropped-parents :missing-parents :cut-cycles]))
+        pos* (fn [cid] (if-some [p (pos-of cid)] p :unmapped))
         insts (fn [db low high]
                 (vec (for [tx (range (inc (long low)) (inc (long high)))
                            :let [dd (first (d/datoms db :eavt tx :db/txInstant))]
                            :when dd]
                        (:v dd))))]
-    {:heads (into (sorted-map) (map (fn [[b c]] [b (pos c)])) (:heads manifest))
+    {:heads (into (sorted-map)
+                  (for [b (k/get store :branches nil {:sync? true})]
+                    [b (pos* (get-in (k/get store b nil {:sync? true}) [:meta :datahike/commit-id]))]))
      :commits (vec (for [{:keys [id role parents]} commits
                          :let [cid (id-of id)
                                db (dv/commit-as-db store cid)
                                fp (when-not (#{:reset :root} role) (first parents))
                                low (if fp (:max-tx (dv/commit-as-db store (id-of fp))) 536870912)]]
                      {:role role
-                      :parents (vec (sort (keep pos-of (get-in (k/get store cid nil {:sync? true})
-                                                               [:meta :datahike/parents]))))
+                      :parents (vec (sort-by str (map pos* (remove #(contains? cut [id %])
+                                                                           (get-in (k/get store cid nil {:sync? true})
+                                                                                   [:meta :datahike/parents])))))
                       :first-parent (some-> fp pos)
                       :txs (insts db low (:max-tx db))}))
      :report (into (sorted-map)
