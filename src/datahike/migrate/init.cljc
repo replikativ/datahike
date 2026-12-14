@@ -307,7 +307,7 @@
            ;; as it completes (`:on-tree-built`) so it can checkpoint it. Both
            ;; are optional; a plain build passes neither.
            prebuilt   (:prebuilt index-config)
-           tree-built (or (:on-tree-built index-config) (fn [_ _ _] nil))
+           tree-built (or (:on-tree-built index-config) (constantly nil))
            ;; SEQUENTIAL, and not merely for tidiness: both builds write nodes
            ;; through the same `pending-writes` buffer and the same `:flush-fn`,
            ;; which is not written to be entered twice concurrently.
