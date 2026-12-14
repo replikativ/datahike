@@ -4874,6 +4874,15 @@
               apply! (fn [k recs]
                        ;; returns the channel / value of the commit; awaited by the caller
                        (replay-commit! wconn recs (commit-opts k) sids opts))
+              ;; each replayed commit lands where its source did
+              landed! (fn [k cid]
+                        (let [e (nth entries k)]
+                          (when (not= (long (:max-tx e)) (long (:max-tx @wconn)))
+                            (throw (ex-info (str "Graph replay: commit " (:id e) " landed at max-tx "
+                                                 (:max-tx @wconn) ", its source is at " (:max-tx e) ".")
+                                            {:error :import/graph-diverged :commit (:id e)
+                                             :expected (:max-tx e) :actual (:max-tx @wconn)})))
+                          (vswap! cmap assoc (:id e) cid)))
               n (count entries)]
           (loop [files (seq (:files dump)) recs nil cur 0 acc []]
             (cond
@@ -4884,10 +4893,10 @@
                 (if (== ci (long cur))
                   (recur files (next recs) cur (conj acc r))
                   (let [cid (<?- (apply! cur acc))]
-                    (vswap! cmap assoc (nth ids cur) cid)
+                    (landed! cur cid)
                     (loop [k (inc (long cur))]
                       (when (< k ci)
-                        (vswap! cmap assoc (nth ids k) (<?- (apply! k [])))
+                        (landed! k (<?- (apply! k [])))
                         (recur (inc k))))
                     (recur files (next recs) ci [r]))))
 
@@ -4895,10 +4904,10 @@
               (recur (next files) (seq (<?- (fs-read-chunk lm (first files) opts))) cur acc)
 
               :else
-              (do (vswap! cmap assoc (nth ids cur) (<?- (apply! cur acc)))
+              (do (landed! cur (<?- (apply! cur acc)))
                   (loop [k (inc (long cur))]
                     (when (< k n)
-                      (vswap! cmap assoc (nth ids k) (<?- (apply! k [])))
+                      (landed! k (<?- (apply! k [])))
                       (recur (inc k)))))))))))))
 
 (defn- import-graph*
@@ -4963,7 +4972,13 @@
             (recur (next ts)))))
       (if (instance? #?(:clj Throwable :cljs js/Error) res)
         (throw res)
-        {:commit-map @cmap
+        {:graph? (boolean (:graph? manifest))
+         ;; every replayed commit was checked to land at its source's max-tx,
+         ;; and every head and chain at the commit it maps to
+         :verified? true
+         :verification {:status :ok :checked [:commit-max-tx :heads]}
+         :max-tx (:max-tx @conn)
+         :commit-map @cmap
          :heads (into (sorted-map) (map (fn [[b cid]] [b (get @cmap cid)])) (:heads manifest))
          :roots (mapv (fn [r] (assoc r :new-commit (get @cmap (:commit r)))) (:roots manifest))
          :lines (count (:lines manifest))
