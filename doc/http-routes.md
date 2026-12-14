@@ -820,8 +820,9 @@ Credit: the embedding mode, its documentation shape and the security
 checklist grew out of Alex Oloo's proposal in
 [#755](https://github.com/replikativ/datahike/pull/755).
 
+<a id="store-credentials-in-create-and-delete-requests"></a>
 
-### Store credentials in create and delete requests
+### Store credentials
 
 Datahike wraps strings under known store credential keys. For new configs, use
 `(konserve.secret/secret value)` or `(konserve.secret/ref {:env "DB_PASSWORD"})`.
@@ -875,3 +876,10 @@ Create replies and catalog entries carry the database's identity and creation
 settings, without access. After a restart, a client sends its credentials
 again on connect, or the deployment supplies store access through its own
 configuration (for the pg listener, `:database-overrides`).
+
+The server applies `:initial-tx` during creation and omits it from the reply.
+An encryption key counts as store access even for legacy AES keys that
+Konserve leaves unwrapped. If a credential also identifies a location, such
+as a JDBC URL, close connections using the old value before rotating it.
+A backend without native credential support still receives plain strings
+and may include them in its own diagnostics.

@@ -42,7 +42,8 @@
         ;; cljs-cache) stay runtime dependencies with the compiler excluded in
         ;; its pom. msgpack is excluded here: transit-java brings it for
         ;; transit's msgpack format, which nothing here reads or writes.
-        org.replikativ/konserve                     {:mvn/version "0.9.416"
+        ;; 0.9.417 (konserve#216) provides credential wrappers and the request codec.
+        org.replikativ/konserve                     {:mvn/version "0.9.417"
                                                      :exclusions [org.msgpack/msgpack-core]}
 
         ;; 0.3.57 no longer declares the ClojureScript compiler (superv.async#34).
@@ -126,10 +127,7 @@
                  :alias :build
                  :fn prep-lib}
 
- :aliases {;; Development override while the credentials API awaits a release.
-           :dev-secret {:override-deps {org.replikativ/konserve
-                                        {:local/root "../../../../konserve/.claude/worktrees/secret"}}}
-           ;; Development
+ :aliases {;; Development
 
            :1.9 {:override-deps {org.clojure/clojure {:mvn/version "1.9.0"}}}
 
