@@ -3358,8 +3358,8 @@
                     (into-array java.nio.file.OpenOption
                                 [java.nio.file.StandardOpenOption/CREATE
                                  java.nio.file.StandardOpenOption/WRITE]))
-                lock (try (.tryLock ch)
-                          (catch java.nio.channels.OverlappingFileLockException _ nil))]
+                ^java.nio.channels.FileLock lock (try (.tryLock ch)
+                                                      (catch java.nio.channels.OverlappingFileLockException _ nil))]
             (when-not lock
               (.close ch)
               (throw (ex-info (str "Another index build is using " dir " — the same import into the "
