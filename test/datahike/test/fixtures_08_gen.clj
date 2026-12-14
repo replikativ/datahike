@@ -23,6 +23,52 @@
    manifest's provenance (`:datahike/id`, `:datahike/created-at`) is pinned for
    the export call.
 
+   ## Fixtures and what they leave out
+
+     history         card-one overwrite, retract then reassert, a :db/noHistory
+                     attribute overwritten twice, a retractEntity that also
+                     retracts refs to it, an attribute and a :db/doc added
+                     mid-history, transaction metadata. Full as-of sets.
+     attribute-refs  :attribute-refs? true; every value type it can declare
+                     (not bytes, float-array, double-array: 0.8 cannot declare
+                     those under attribute refs), NaN/±Infinity/-0.0, tuples of
+                     all three shapes, a composite holding a ref (unique
+                     identity) and one unique value, a tuple with a ref
+                     component, components.
+     value-types     the same without attribute refs, plus the three binary
+                     types.
+     store-refs      :db.type/store-ref, one and many, with both blobs carried in
+                     the dump; reified :dh.ref/* references. Written from a
+                     :file store (an in-memory one cannot export store-refs on
+                     0.8). Not covered: a store-ref whose bytes live outside the
+                     store; the export marks such a dump not self-contained and
+                     the import refuses it.
+     secondary       a stratum index and a scriptum index over a
+                     :db.secondary/only attribute. The dump holds the
+                     secondary-only VALUES; the index's `:path` must be
+                     rewritten on restore. Not covered: a superseded
+                     secondary-only value, which a {:history? true} export
+                     refuses.
+     read-mode       :schema-flexibility :read, one declared unique attribute and
+                     undeclared ones of several types.
+     branches        :db and :feature forked from it, a commit on each, a merge!
+                     into :db; each branch exported on its own (`db/`,
+                     `feature/`). NOT captured: the commit graph — the fork
+                     point, the merge's parents, commit ids, even the branch
+                     name; the manifest does not say which branch it is. A 0.8
+                     dump is one branch's linear history.
+     pg-shapes       what pg-datahike writes (reproduced with plain transactions,
+                     :keep-history? false as its SQL CREATE DATABASE uses): NUMERIC
+                     NaN/Infinity/-Infinity as the reserved BigDecimals 3E+200000,
+                     2E+200000, -2E+200000 on a :db.type/bigdec column, a dropped
+                     column (data retracted, hidden hint, catalog column
+                     tombstoned with :datahike.pg.column/dropped?) and the
+                     re-added column stored as :items/pg$att4. pg-datahike's full
+                     catalog (OID allocator, namespace objects) is not reproduced.
+
+   Not covered by any fixture: valid time (:db.valid/*), a :keep-history? false
+   database other than pg-shapes, hitchhiker-tree sources.
+
    ## expected.edn
 
    Written by `summarize` from the SOURCE database. It avoids entity, transaction
@@ -57,6 +103,10 @@
             [datahike.blob :as blob]
             [datahike.index.entity-set :as es]
             [datahike.index.secondary :as sec]
+            ;; register the index types: a restore of the secondary fixture
+            ;; fails with "Unknown secondary index type: :stratum" without them
+            [datahike.index.secondary.scriptum]
+            [datahike.index.secondary.stratum]
             [hasch.core]
             [konserve.core :as k]))
 
@@ -294,69 +344,69 @@
    `binary-attrs` are left out."
   [conn binary?]
   (tx! conn 1 (cond->> [{:db/ident :v/key :db/valueType :db.type/string :db/cardinality :db.cardinality/one
-                :db/unique :db.unique/identity}
-               {:db/ident :v/uuid :db/valueType :db.type/uuid :db/cardinality :db.cardinality/one
-                :db/unique :db.unique/value}
-               {:db/ident :v/long :db/valueType :db.type/long :db/cardinality :db.cardinality/one}
-               {:db/ident :v/bigint :db/valueType :db.type/bigint :db/cardinality :db.cardinality/one}
-               {:db/ident :v/bigdec :db/valueType :db.type/bigdec :db/cardinality :db.cardinality/one}
-               {:db/ident :v/float :db/valueType :db.type/float :db/cardinality :db.cardinality/one}
-               {:db/ident :v/double :db/valueType :db.type/double :db/cardinality :db.cardinality/many}
-               {:db/ident :v/nan :db/valueType :db.type/double :db/cardinality :db.cardinality/one}
-               {:db/ident :v/number :db/valueType :db.type/number :db/cardinality :db.cardinality/many}
-               {:db/ident :v/instant :db/valueType :db.type/instant :db/cardinality :db.cardinality/one}
-               {:db/ident :v/bytes :db/valueType :db.type/bytes :db/cardinality :db.cardinality/one}
-               {:db/ident :v/keyword :db/valueType :db.type/keyword :db/cardinality :db.cardinality/one}
-               {:db/ident :v/symbol :db/valueType :db.type/symbol :db/cardinality :db.cardinality/one}
-               {:db/ident :v/boolean :db/valueType :db.type/boolean :db/cardinality :db.cardinality/one}
-               {:db/ident :v/string :db/valueType :db.type/string :db/cardinality :db.cardinality/one}
-               {:db/ident :v/ref :db/valueType :db.type/ref :db/cardinality :db.cardinality/one}
-               {:db/ident :v/refs :db/valueType :db.type/ref :db/cardinality :db.cardinality/many}
-               {:db/ident :v/part :db/valueType :db.type/ref :db/cardinality :db.cardinality/many
-                :db/isComponent true}
-               {:db/ident :v/floats :db/valueType :db.type/float-array :db/cardinality :db.cardinality/one}
-               {:db/ident :v/doubles :db/valueType :db.type/double-array :db/cardinality :db.cardinality/one}
-               {:db/ident :v/hetero :db/valueType :db.type/tuple :db/cardinality :db.cardinality/one
-                :db/tupleTypes [:db.type/long :db.type/string :db.type/keyword]}
-               {:db/ident :v/homo :db/valueType :db.type/tuple :db/cardinality :db.cardinality/one
-                :db/tupleType :db.type/long}
-               {:db/ident :v/ref-tuple :db/valueType :db.type/tuple :db/cardinality :db.cardinality/one
-                :db/tupleTypes [:db.type/ref :db.type/string]}
-               {:db/ident :v/key+ref :db/valueType :db.type/tuple :db/cardinality :db.cardinality/one
-                :db/tupleAttrs [:v/key :v/ref] :db/unique :db.unique/identity}
-               {:db/ident :v/key+long :db/valueType :db.type/tuple :db/cardinality :db.cardinality/one
-                :db/tupleAttrs [:v/key :v/long] :db/unique :db.unique/value}]
+                         :db/unique :db.unique/identity}
+                        {:db/ident :v/uuid :db/valueType :db.type/uuid :db/cardinality :db.cardinality/one
+                         :db/unique :db.unique/value}
+                        {:db/ident :v/long :db/valueType :db.type/long :db/cardinality :db.cardinality/one}
+                        {:db/ident :v/bigint :db/valueType :db.type/bigint :db/cardinality :db.cardinality/one}
+                        {:db/ident :v/bigdec :db/valueType :db.type/bigdec :db/cardinality :db.cardinality/one}
+                        {:db/ident :v/float :db/valueType :db.type/float :db/cardinality :db.cardinality/one}
+                        {:db/ident :v/double :db/valueType :db.type/double :db/cardinality :db.cardinality/many}
+                        {:db/ident :v/nan :db/valueType :db.type/double :db/cardinality :db.cardinality/one}
+                        {:db/ident :v/number :db/valueType :db.type/number :db/cardinality :db.cardinality/many}
+                        {:db/ident :v/instant :db/valueType :db.type/instant :db/cardinality :db.cardinality/one}
+                        {:db/ident :v/bytes :db/valueType :db.type/bytes :db/cardinality :db.cardinality/one}
+                        {:db/ident :v/keyword :db/valueType :db.type/keyword :db/cardinality :db.cardinality/one}
+                        {:db/ident :v/symbol :db/valueType :db.type/symbol :db/cardinality :db.cardinality/one}
+                        {:db/ident :v/boolean :db/valueType :db.type/boolean :db/cardinality :db.cardinality/one}
+                        {:db/ident :v/string :db/valueType :db.type/string :db/cardinality :db.cardinality/one}
+                        {:db/ident :v/ref :db/valueType :db.type/ref :db/cardinality :db.cardinality/one}
+                        {:db/ident :v/refs :db/valueType :db.type/ref :db/cardinality :db.cardinality/many}
+                        {:db/ident :v/part :db/valueType :db.type/ref :db/cardinality :db.cardinality/many
+                         :db/isComponent true}
+                        {:db/ident :v/floats :db/valueType :db.type/float-array :db/cardinality :db.cardinality/one}
+                        {:db/ident :v/doubles :db/valueType :db.type/double-array :db/cardinality :db.cardinality/one}
+                        {:db/ident :v/hetero :db/valueType :db.type/tuple :db/cardinality :db.cardinality/one
+                         :db/tupleTypes [:db.type/long :db.type/string :db.type/keyword]}
+                        {:db/ident :v/homo :db/valueType :db.type/tuple :db/cardinality :db.cardinality/one
+                         :db/tupleType :db.type/long}
+                        {:db/ident :v/ref-tuple :db/valueType :db.type/tuple :db/cardinality :db.cardinality/one
+                         :db/tupleTypes [:db.type/ref :db.type/string]}
+                        {:db/ident :v/key+ref :db/valueType :db.type/tuple :db/cardinality :db.cardinality/one
+                         :db/tupleAttrs [:v/key :v/ref] :db/unique :db.unique/identity}
+                        {:db/ident :v/key+long :db/valueType :db.type/tuple :db/cardinality :db.cardinality/one
+                         :db/tupleAttrs [:v/key :v/long] :db/unique :db.unique/value}]
                 (not binary?) (into [] (remove (comp binary-attrs :db/ident)))))
   ;; A tuple's ref component is stored as given: a tempid or lookup ref inside a
   ;; tuple is NOT resolved on 0.8 (it is stored as the literal -1), so the
   ;; target is transacted first and its entity id written into the tuple.
   (tx! conn 2 [{:v/key "target"}])
   (tx! conn 3 [(cond-> {:db/id -2
-                :v/key "all"
-                :v/uuid #uuid "11111111-2222-3333-4444-555555555555"
-                :v/long 42
-                :v/bigint 123456789012345678901234567890N
-                :v/bigdec 3.14159265358979323846M
-                :v/float (float 1.5)
-                :v/double #{2.5 Double/POSITIVE_INFINITY Double/NEGATIVE_INFINITY -0.0}
+                        :v/key "all"
+                        :v/uuid #uuid "11111111-2222-3333-4444-555555555555"
+                        :v/long 42
+                        :v/bigint 123456789012345678901234567890N
+                        :v/bigdec 3.14159265358979323846M
+                        :v/float (float 1.5)
+                        :v/double #{2.5 Double/POSITIVE_INFINITY Double/NEGATIVE_INFINITY -0.0}
                 ;; NaN card-one only: in a card-many collection 0.8's transactor
                 ;; drops NaN, or every value after it (see the report)
-                :v/nan Double/NaN
-                :v/number #{7 7.5}
-                :v/instant #inst "1999-12-31T23:59:59.999-00:00"
-                :v/bytes (byte-array [0 1 2 127 -128 -1])
-                :v/keyword :ns/kw
-                :v/symbol 'ns/sym
-                :v/boolean false
-                :v/string "unicode: äöü ☃ 😀"
-                :v/ref [:v/key "target"]
-                :v/refs [[:v/key "target"]]
-                :v/part [{:v/key "part-1" :v/long 1} {:v/key "part-2" :v/long 2}]
-                :v/floats (float-array [1.0 2.5 -3.25])
-                :v/doubles (double-array [0.1 0.2 1e300])
-                :v/hetero [1 "two" :three]
-                :v/homo [1 2 3]
-                :v/ref-tuple [(:db/id (d/entity @conn [:v/key "target"])) "points at target"]}
+                        :v/nan Double/NaN
+                        :v/number #{7 7.5}
+                        :v/instant #inst "1999-12-31T23:59:59.999-00:00"
+                        :v/bytes (byte-array [0 1 2 127 -128 -1])
+                        :v/keyword :ns/kw
+                        :v/symbol 'ns/sym
+                        :v/boolean false
+                        :v/string "unicode: äöü ☃ 😀"
+                        :v/ref [:v/key "target"]
+                        :v/refs [[:v/key "target"]]
+                        :v/part [{:v/key "part-1" :v/long 1} {:v/key "part-2" :v/long 2}]
+                        :v/floats (float-array [1.0 2.5 -3.25])
+                        :v/doubles (double-array [0.1 0.2 1e300])
+                        :v/hetero [1 "two" :three]
+                        :v/homo [1 2 3]
+                        :v/ref-tuple [(:db/id (d/entity @conn [:v/key "target"])) "points at target"]}
                  (not binary?) (#(apply dissoc % binary-attrs)))])
   (tx! conn 4 [{:db/id [:v/key "all"] :v/long 43 :v/bigdec 2.50M :v/boolean true}
                [:db/retract [:v/key "all"] :v/keyword :ns/kw]
@@ -443,7 +493,6 @@
               :else (throw (ex-info "secondary index not ready" {:status st})))))))
 
 (defn- build-secondary! [conn]
-  (require 'datahike.index.secondary.stratum 'datahike.index.secondary.scriptum)
   (tx! conn 1 [{:db/ident :item/sku :db/valueType :db.type/string :db/cardinality :db.cardinality/one
                 :db/unique :db.unique/identity}
                {:db/ident :item/qty :db/valueType :db.type/long :db/cardinality :db.cardinality/one}

@@ -100,3 +100,45 @@
 
 (deftest pg-shapes-fixture
   (restore-and-check! (fixture-dir "pg-shapes") (spec-of "pg-shapes")))
+
+;; Defects found while writing these fixtures. Not fixed here, and kept out of
+;; the run: each repro below fails on 0.8 at the time of writing.
+(comment
+  ;; 1. Exporting an in-memory database that declares a :db.type/store-ref
+  ;;    attribute throws "Index needs to be properly flushed before marking."
+  ;;    ({:type :flush-before-marking}) from the blob walk (migrate.blobs/plan ->
+  ;;    gc/reachable-store-refs -> persistent-set mark). A :file store exports.
+  (let [cfg {:store {:backend :memory :id (random-uuid)}
+             :keep-history? true :schema-flexibility :write}]
+    (d/create-database cfg)
+    (let [conn (d/connect cfg)]
+      (d/transact conn [{:db/ident :f :db/valueType :db.type/store-ref
+                         :db/cardinality :db.cardinality/one}])
+      (d/transact conn [{:f (random-uuid)}])
+      (m/export-db @conn (temp-dir))))
+
+  ;; 2. NaN in a cardinality-many collection: the transactor keeps the first
+  ;;    value and drops NaN, or drops every value after a leading NaN.
+  ;;    [1.0 NaN] stores #{1.0}; [NaN 1.0 2.0] stores #{NaN}. A card-one NaN
+  ;;    stores and round-trips (attribute-refs and value-types fixtures).
+  (let [cfg {:store {:backend :memory :id (random-uuid)}
+             :keep-history? true :schema-flexibility :write}]
+    (d/create-database cfg)
+    (let [conn (d/connect cfg)]
+      (d/transact conn [{:db/ident :k :db/valueType :db.type/string
+                         :db/unique :db.unique/identity :db/cardinality :db.cardinality/one}
+                        {:db/ident :many :db/valueType :db.type/double
+                         :db/cardinality :db.cardinality/many}])
+      (d/transact conn [{:k "e" :many [Double/NaN 1.0 2.0]}])
+      (d/q '[:find [?v ...] :where [?e :k "e"] [?e :many ?v]] @conn)))
+
+  ;; 3. A ref component of a :db/tupleTypes tuple is stored as given: a tempid
+  ;;    is stored as the negative number, a lookup ref as the vector. The
+  ;;    fixtures write the entity id itself.
+  ;;    (d/transact conn [{:db/id -7 :k "t2"} {:k "t3" :rt [-7 "tempid"]}])
+  ;;    => datom [.. :rt [-7 "tempid"]]
+
+  ;; 4. Under :attribute-refs? true, :db.type/bytes, :db.type/float-array and
+  ;;    :db.type/double-array cannot be declared: "Cannot store nil as a value
+  ;;    at [:db/add <e> 2 nil]" (no system entity for the value type).
+  )
