@@ -909,5 +909,6 @@ Kabel uses the same resolver for standalone create and delete. List existing
 managed UUIDs under `:kabel :store-ids` as a vector or set to reopen them for
 dispatch and sync on startup. The creation allowlist applies only to new
 databases. Without a resolver, the listener continues to discover file stores
-under its own root. Embedded Kabel hosts can supply their own
-`:store-config-fn` to `register-global-handlers!`.
+under its own root. Set `:resolve-store` at the server top level. Embedded
+Kabel hosts pass the same option directly to `register-global-handlers!`.
+See [Migrating embedded Kabel servers](distributed.md#migrating-embedded-kabel-servers).

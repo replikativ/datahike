@@ -135,6 +135,15 @@
        x))
    store))
 
+(defn validate-resolver! [opts]
+  (when-let [removed (some #(when (contains? opts %) %)
+                           [:store-config-fn :create-store-config-fn])]
+    (throw (ex-info (str removed " was removed. Use :resolve-store with a function of the store UUID.")
+                    {:type :datahike.http/invalid-config :option removed})))
+  (when (and (some? (:resolve-store opts)) (not (fn? (:resolve-store opts))))
+    (throw (ex-info ":resolve-store must be a function of the store UUID"
+                    {:type :datahike.http/invalid-config}))))
+
 (defn resolve-store
   "A configured resolver owns every store. Never merge client options into
    its result or fall back to a client location on a miss."

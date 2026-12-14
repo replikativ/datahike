@@ -13,7 +13,7 @@
    Usage (server-side):
    ```clojure
    ;; Register global handlers once at startup
-   (register-global-handlers!)
+   (register-global-handlers! peer)
 
    ;; Register a database for remote access
    (register-store-for-remote-access! store-id conn peer)
@@ -148,51 +148,27 @@
 ;; Global Create/Delete Database Handlers
 ;; =============================================================================
 
-(defn default-store-config-fn
-  "Default store config factory - uses the client's store config unchanged.
-
-   This is suitable when client and server use the same store backend.
-   Override by passing :store-config-fn to register-global-handlers!
-   for deployments where server needs different store configuration.
-
-   Parameters:
-   - store-id: UUID identifying the store (from client's :store :id)
-   - client-config: The config sent by the client (schema-flexibility, keep-history?, etc.)
-
-   Returns: Store config map from client (preserves UUID :id from client)"
-  [store-id client-config]
-  ;; Managed requests require a deployment-supplied store factory.
-  (credentials/resolve-store nil (:store client-config)))
+(defn- request-store [{:keys [resolve-store] :as opts} operation config]
+  (let [requested (:store config)
+        id (:id requested)]
+    (when-not (uuid? id)
+      (throw (ex-info "A browser database is identified by a UUID"
+                      {:type :datahike.kabel/invalid-store-id :store-id id})))
+    (let [store (credentials/resolve-store resolve-store requested)]
+      ;; Standalone listener policy can refuse a request, never replace the store.
+      (when-let [check! (::check-store! opts)]
+        (check! operation requested store))
+      store)))
 
 (defn- make-create-database-handler
-  "Create a create-database handler that closes over the peer and store-config-fn.
-
-   This handler:
-   1. Creates the database on the server with :self writer
-   2. Connects to it
-   3. Registers it for remote access (dispatch + sync)
-
-   Request format:
-   {:config {:store {:id UUID :backend :datahike/managed}
-             :schema-flexibility :write/:read
-             :keep-history? bool
-             ...}}
-
-   The client sends logical config (schema-flexibility, keep-history?, etc.)
-   and the store-id. The server uses store-config-fn to determine the actual store backend."
-  [peer store-config-fn on-connect]
+  "Create and register the database for dispatch and sync."
+  [peer {:keys [on-connect] :as opts}]
   (fn [request]
     (go-try S
             (let [config (credentials/incoming-config (:config request))
-                  store-id (-> config :store :id)  ;; Extract UUID from store config
-                  _ (when-not (uuid? store-id)
-                      (throw (ex-info "A browser database is identified by a UUID"
-                                      {:type :datahike.kabel/invalid-store-id :store-id store-id})))
+                  store-config (request-store opts :create config)
+                  store-id (:id store-config)
                   _ (log/info "Global create-database request" {:store-id store-id})
-
-            ;; Build server-side config using store-config-fn
-            ;; Client's store config is ignored - server controls the backend
-                  store-config (store-config-fn store-id config)
                   server-config {:store store-config
                                  :writer {:backend :self}
                            ;; Preserve logical config from client
@@ -232,37 +208,22 @@
 
               (log/info "Database created and registered" {:store-id store-id})
               ;; The reply goes to the client: the server's store access
-              ;; details (paths, credentials from `store-config-fn`) stay
+              ;; details (paths, credentials from `:resolve-store`) stay
               ;; here, as in a stored record.
               {:success true :store-id store-id :config (ds/config->stored server-config)}))))
 
 (defn- make-delete-database-handler
-  "Create a delete-database handler that closes over the store-config-fn.
-
-   This handler:
-   1. Unregisters from sync and tx-broadcast
-   2. Releases the connection
-   3. Deletes the database
-
-   Request format:
-   {:config {:store {:id UUID :backend :datahike/managed} ...}}
-
-   The client sends store-id. The server uses store-config-fn to determine
-   which store to delete."
-  [store-config-fn on-delete]
+  "Resolve the store before releasing any connections or deleting storage."
+  [{:keys [on-delete] :as opts}]
   (fn [request]
     (go-try S
             (let [config (credentials/incoming-config (:config request))
-                  store-id (-> config :store :id)  ;; Extract UUID from store config
-                  _ (when-not (uuid? store-id)
-                      (throw (ex-info "A browser database is identified by a UUID"
-                                      {:type :datahike.kabel/invalid-store-id :store-id store-id})))
+                  store-config (request-store opts :delete config)
+                  store-id (:id store-config)
                   _ (log/info "Global delete-database request" {:store-id store-id})
                   registrations (vec (store-registrations store-id))
                   peer (:peer (first registrations))
                   conns (distinct (keep :conn registrations))
-            ;; Build server-side config using store-config-fn
-                  store-config (store-config-fn store-id config)
                   server-config {:store store-config}]
 
               (if on-delete
@@ -319,35 +280,28 @@
      - :on-connect - (fn [conn]) called before a new connection is registered.
      - :on-delete - (fn [store-id]) tears down a database's registrations
        before its storage is deleted.
-     - :create-store-config-fn - Optional create-only replacement for :store-config-fn.
-     - :store-config-fn - (fn [store-id client-config] -> store-config)
-       Function that returns the server-side store config for a given store-id.
-       Default: `default-store-config-fn` which uses the client's store config
-       with the store-id ensured.
+     - :resolve-store - (fn [store-id] -> store-config) supplies server storage
+       by UUID. Return nil to refuse an unknown UUID. Without a resolver,
+       only ordinary client stores without credentials are accepted.
 
    Example with custom store config (e.g., for different backend on server):
    ```clojure
    (register-global-handlers! peer
-     {:store-config-fn (fn [store-id _config]
-                         {:backend :file
-                          :path (str \"/var/data/datahike/\" store-id)
-                          :id store-id})})
+     {:resolve-store (fn [id]
+                       {:backend :file :path (str \"/var/data/datahike/\" id)})})
    ```"
   ([peer] (register-global-handlers! peer {}))
   ([peer opts]
-   (let [store-config-fn (or (:store-config-fn opts) default-store-config-fn)
-         create-config   (or (:create-store-config-fn opts) store-config-fn)
-         wrap            (or (:wrap-handler opts) identity)
-         on-report       (:on-report opts)
-         on-connect      (:on-connect opts)
-         on-delete       (:on-delete opts)]
+   (credentials/validate-resolver! opts)
+   (let [wrap (or (:wrap-handler opts) identity)
+         on-report (:on-report opts)]
      (log/trace "Registering global datahike.kabel handlers" {:peer-id (some-> @peer :id)})
      (remote/register! 'datahike.kabel/dispatch
                        (wrap #(dispatch-handler % on-report)))
      (remote/register! 'datahike.kabel/create-database
-                       (wrap (make-create-database-handler peer create-config on-connect)))
+                       (wrap (make-create-database-handler peer opts)))
      (remote/register! 'datahike.kabel/delete-database
-                       (wrap (make-delete-database-handler store-config-fn on-delete)))
+                       (wrap (make-delete-database-handler opts)))
      (log/info "Registered global datahike.kabel handlers" {:peer-id (some-> @peer :id)}))))
 
 ;; =============================================================================

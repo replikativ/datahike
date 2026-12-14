@@ -324,11 +324,45 @@
         (d/delete-database system-config)
         (fs/delete! dir)))))
 
+(deftest kabel-resolver-registration
+  (let [registrations (atom {})
+        peer (atom {:id (random-uuid)})
+        id (random-uuid)
+        calls (atom [])
+        resolve-store (fn [sid]
+                        (swap! calls conj sid)
+                        (when (= id sid) {:backend :memory}))
+        request {:config {:store {:id id :backend :tiered :path "/ignored"}}}]
+    (with-redefs [kabel-remote/register! (fn [op f] (swap! registrations assoc op f))]
+      (doseq [key [:store-config-fn :create-store-config-fn]]
+        (let [opts {key resolve-store}
+              err (error-of #(handlers/register-global-handlers! peer opts))]
+          (is (= key (:option (ex-data err))))
+          (is (str/includes? (ex-message err) ":resolve-store"))
+          (is (empty? @registrations))
+          (is (thrown? Exception (http-kabel/validate-config {:kabel opts})))
+          (is (thrown? Exception (routes/handler opts)))))
+      (is (thrown? Exception (handlers/register-global-handlers! peer {:resolve-store :invalid})))
+      (is (empty? @registrations))
+      (handlers/register-global-handlers! peer {:resolve-store resolve-store})
+      (let [delete! (get @registrations 'datahike.kabel/delete-database)
+            unknown (random-uuid)]
+        (is (some? (error-of #(<?? S (delete! {:config {:store {:id unknown}}})))))
+        (is (:success (<?? S (delete! request))))
+        (is (= [unknown id] @calls)))))
+  (let [id (random-uuid)
+        cfg {:store {:id id :backend :memory}}]
+    (is (= (:store cfg) (#'handlers/request-store {} :create cfg)))
+    (is (thrown? Exception (#'handlers/request-store {} :create {:store (credentials/managed-store id)})))
+    (is (thrown? Exception (#'handlers/request-store {:resolve-store (constantly {:id (random-uuid) :backend :file})}
+                                                     :create cfg)))))
+
 (deftest kabel-backend-policy-applies-only-to-create
   (let [id (random-uuid)
         policy {:create-database {:backends #{:memory}}
                 :resolve-store (constantly {:backend :file :path "/registered"})}
-        lookup (fn [op] ((#'http-kabel/store-config-fn policy op) id nil))]
+        opts (#'http-kabel/storage-options policy {})
+        lookup (fn [op] (#'handlers/request-store opts op {:store (credentials/managed-store id)}))]
     (is (= :datahike.http/store-refused (:type (ex-data (error-of #(lookup :create))))))
     (doseq [op [:delete :reopen]]
       (is (= {:backend :file :id id :path "/registered"} (lookup op))))))

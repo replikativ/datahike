@@ -1224,9 +1224,9 @@
   ([config] (handler config {}))
   ([config {:keys [connections default-handler] :as opts}]
    (stores/validate-policy (:create-database config))
-   (when (and (:resolve-store config)
-              (or (not (fn? (:resolve-store config))) (get-in config [:create-database :store])))
-     (throw (ex-info ":resolve-store must be a function and cannot be combined with a store template"
+   (credentials/validate-resolver! config)
+   (when (and (:resolve-store config) (get-in config [:create-database :store]))
+     (throw (ex-info ":resolve-store cannot be combined with a store template"
                      {:type :datahike.http/invalid-config})))
    (log/info :datahike/create-database-policy
              (cond (:resolve-store config) {:policy :managed}

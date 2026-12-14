@@ -113,13 +113,10 @@ backend and broadcasts updates to connected clients via konserve-sync.
 (def server-id #uuid "aaaaaaaa-0000-0000-0000-000000000001")
 (def server-url "ws://localhost:47296")
 
-;; Store config factory - maps client store UUID to server-side file store
-;; Browsers use TieredStore (memory + IndexedDB), but the server uses file backend
-;; The store-id parameter is the UUID from the client's :store :id field
-(defn store-config-fn [store-id _client-config]
+;; The browser keeps its own memory and IndexedDB tiers.
+(defn resolve-store [store-id]
   {:backend :file
-   :path (str "/var/data/datahike/" store-id)
-   :id store-id})
+   :path (str "/var/data/datahike/" store-id)})
 
 (defn start-server! []
   (let [;; Create kabel server peer with middleware stack:
@@ -138,11 +135,24 @@ backend and broadcasts updates to connected clients via konserve-sync.
     (remote/serve server)
 
     ;; Register global Datahike handlers for create-database, delete-database, transact
-    ;; The :store-config-fn translates client config to server-side store config
-    (handlers/register-global-handlers! server {:store-config-fn store-config-fn})
+    (handlers/register-global-handlers! server {:resolve-store resolve-store})
 
     server))
 ```
+
+#### Migrating embedded Kabel servers
+
+Replace `:store-config-fn` with `:resolve-store` when upgrading Datahike.
+The resolver takes one UUID. Move any lookup that depended on client
+configuration into the server’s own registration data. Return a complete
+Konserve store map or nil to refuse an unknown UUID. Datahike supplies the
+ID when omitted and rejects a different ID. The old option fails at handler
+registration. Upgrade the dependency and the registration code together.
+
+The resolver runs for create and delete. Transactions use the registered
+connection for the store UUID and branch. Without a resolver, embedded
+handlers still accept ordinary credential-free client stores. See
+[Store credentials](http-routes.md#store-credentials) for managed storage.
 
 #### Browser client setup
 
@@ -201,7 +211,7 @@ client peers when two branches must stay connected simultaneously.
     (let [store-id (random-uuid)
           db-name (str "db-" store-id)
           ;; TieredStore: memory frontend for fast reads, IndexedDB for persistence
-          ;; The server uses file backend - store-config-fn handles this translation
+          ;; The server resolves the same UUID to a file store.
           ;; Note: All :id values must match for konserve validation
           config {:store {:backend :tiered
                           :frontend-config {:backend :memory :id store-id}
