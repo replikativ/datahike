@@ -218,9 +218,9 @@ of the mapping), whose per-partition bounds do not cover the source's, or
 whose `:base` overlaps the target's ids.
 
 What a saved mapping does **not** give you: a resumable import or an
-incremental one. An import on this path is not resumable, `source` replays the
-whole log every time, and a mapping only knows the ids that existed at its
-basis-t.
+incremental one. An import on this path is not resumable (`:resume?` is for the
+streaming path, see [Resuming](#resuming)), `source` replays the whole log every
+time, and a mapping only knows the ids that existed at its basis-t.
 
 On this path transaction ids are `tx0 + t`, the source's own `t` offset into
 datahike's range. On the streaming path, and on the bulk path with
@@ -247,6 +247,28 @@ declarations from the target's schema, the bulk path from the derived
 A Datomic database whose entity counter has passed 536 870 912 (`tx0`) is
 refused on this path (`:datomic/partition-0-reaches-tx0`): its partition-0 ids
 from there on look like datahike transaction ids.
+
+## Resuming
+
+`{:resume? true}` makes the import resumable: a crash, or a storage restart,
+costs the batch in flight rather than the whole run. Run again with the same
+Datomic database (the same restored backup) and the same options. A resumable
+import keeps Datomic's own `t`, offset into datahike's transaction range
+(`tx0 + t`), as `:build-indexes?` does.
+
+It needs a mapping that names **every** id: a computed one (an `ILookup` or a
+function) that packs Datomic's partitions below `tx0` (536 870 912), with a
+`:resume-key`. The default `:allocate` cannot be resumed, and **`:offset` is
+refused for a Datomic source**: it shifts ids that are already ~1.76e13, which
+puts every entity above `tx0`. See
+[Resuming an interrupted import](migration.md#resuming-an-interrupted-import).
+
+A resumed run is checked against the source the first run read: the log
+range and Datomic's database id (which a backup and restore keep), so another
+database with the same log bounds is refused. Excision rewrites history under
+the same id, and is not detected. Each call reads the source at its own basis-t (above). If the Datomic database takes
+writes between the two runs, pass the same `{:basis-t t}` to both, or the resume
+is refused as a different source (`:import/resume-mismatch`).
 
 ## Memory
 

@@ -6,6 +6,29 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **Resumable streaming import** — *Experimental.* `import-db`,
+  `import-source` and `import-from-datomic!` take `:resume? true`: each batch
+  commits a small cursor in the same commit as its datoms, compare-and-set
+  against the previous position, and a later call with the same source and
+  options continues after the last batch that landed. A resumable import keeps
+  the source's transaction ids and needs a mapping that names every id (not
+  `:allocate`); a function, `ILookup` or `:xform` needs a `:resume-key`.
+  Refused up front for `:on-error :collect`, `:build-indexes?` and a dump the
+  import would have to sort first (`{:sort? false}`), and refused on resume
+  when the target was written to since the interruption. Calling a finished
+  import again re-verifies it. `:scratch-dir` moves the index build's spool and
+  sort runs, and the sort of an unsorted history dump, off the system temp
+  directory. See [Resuming an interrupted import](doc/migration.md#resuming-an-interrupted-import).
+  (0.8.NNNN, [#1128])
+
+- **The streaming import refuses an entity mapped at or above `tx0`** —
+  `:offset` over Datomic-sized ids dropped every entity datom silently; it is
+  now `:import/eid-above-tx0`, as on the index-build path, and
+  `import-from-datomic!` refuses `:offset` by name
+  (`:datomic/eids-offset-unsupported`). A partial `:eids` mapping that assigns
+  an id the importer had already allocated to another entity is refused
+  (`:import/eid-collision`) instead of merging the two. (0.8.NNNN, [#1128])
+
 - **Store credentials** — Each process opens storage with its own credentials.
   HTTP and Kabel clients send a store UUID for protected stores. Register
   the server's storage configuration with `:resolve-store` before using them.
@@ -1759,6 +1782,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1123]: https://github.com/replikativ/datahike/pull/1123
 [#1112]: https://github.com/replikativ/datahike/issues/1112
 [#1105]: https://github.com/replikativ/datahike/issues/1105
+[#1128]: https://github.com/replikativ/datahike/pull/1128
 [#1135]: https://github.com/replikativ/datahike/pull/1135
 [#1196]: https://github.com/replikativ/datahike/pull/1196
 [#1126]: https://github.com/replikativ/datahike/pull/1126
