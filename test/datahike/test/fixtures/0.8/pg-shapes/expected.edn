@@ -1,0 +1,29 @@
+{:config {:keep-history? false, :attribute-refs? false, :schema-flexibility :write}
+ :schema
+ {:datahike.pg/column {:db/cardinality :db.cardinality/one, :db/ident :datahike.pg/column, :db/valueType :db.type/string}
+  :datahike.pg/for-ident {:db/cardinality :db.cardinality/one, :db/ident :datahike.pg/for-ident, :db/unique :db.unique/identity, :db/valueType :db.type/keyword}
+  :datahike.pg/hidden {:db/cardinality :db.cardinality/one, :db/ident :datahike.pg/hidden, :db/valueType :db.type/boolean}
+  :datahike.pg.column/address-key {:db/cardinality :db.cardinality/one, :db/ident :datahike.pg.column/address-key, :db/unique :db.unique/value, :db/valueType :db.type/string}
+  :datahike.pg.column/attnum {:db/cardinality :db.cardinality/one, :db/ident :datahike.pg.column/attnum, :db/index true, :db/valueType :db.type/long}
+  :datahike.pg.column/dropped? {:db/cardinality :db.cardinality/one, :db/ident :datahike.pg.column/dropped?, :db/valueType :db.type/boolean}
+  :datahike.pg.column/name {:db/cardinality :db.cardinality/one, :db/ident :datahike.pg.column/name, :db/valueType :db.type/string}
+  :datahike.pg.column/name-key {:db/cardinality :db.cardinality/one, :db/ident :datahike.pg.column/name-key, :db/unique :db.unique/value, :db/valueType :db.type/string}
+  :datahike.pg.column/storage-ident {:db/cardinality :db.cardinality/one, :db/ident :datahike.pg.column/storage-ident, :db/index true, :db/valueType :db.type/keyword}
+  :items/db-row-exists {:db/cardinality :db.cardinality/one, :db/ident :items/db-row-exists, :db/valueType :db.type/boolean}
+  :items/id {:db/cardinality :db.cardinality/one, :db/ident :items/id, :db/unique :db.unique/identity, :db/valueType :db.type/long}
+  :items/note {:db/cardinality :db.cardinality/one, :db/ident :items/note, :db/valueType :db.type/string}
+  :items/pg$att4 {:db/cardinality :db.cardinality/one, :db/ident :items/pg$att4, :db/valueType :db.type/string}
+  :items/price {:db/cardinality :db.cardinality/one, :db/ident :items/price, :db/valueType :db.type/bigdec}
+  :pg/not-null {:db/cardinality :db.cardinality/one, :db/ident :pg/not-null, :db/valueType :db.type/boolean}
+  :pg/table-oid {:db/cardinality :db.cardinality/one, :db/ident :pg/table-oid, :db/valueType :db.type/long}
+  :pg/type {:db/cardinality :db.cardinality/one, :db/ident :pg/type, :db/valueType :db.type/string}
+  :pg/typmod {:db/cardinality :db.cardinality/one, :db/ident :pg/typmod, :db/valueType :db.type/long}}
+ :counts {:current 0, :txs 0}
+ :current []
+ :queries
+ [{:name "rows", :query [:find ?id ?p :where [?e :items/db-row-exists true] [?e :items/id ?id] [(get-else $ ?e :items/price :null) ?p]], :result [[1 [:num "BigDecimal" "12.50"]] [2 [:num "BigDecimal" "3E+200000"]] [3 [:num "BigDecimal" "2E+200000"]] [4 [:num "BigDecimal" "-2E+200000"]]]}
+  {:name "live columns", :query [:find ?n ?attnum ?ident :where [?c :datahike.pg.column/name ?n] [?c :datahike.pg.column/attnum ?attnum] [?c :datahike.pg.column/storage-ident ?ident] [?c :datahike.pg.column/dropped? false]], :result [["id" 1 :items/id] ["note" 4 :items/pg$att4] ["price" 2 :items/price]]}
+  {:name "dropped columns", :query [:find ?attnum ?ident :where [?c :datahike.pg.column/dropped? true] [?c :datahike.pg.column/attnum ?attnum] [?c :datahike.pg.column/storage-ident ?ident]], :result [[3 :items/note]]}
+  {:name "hidden", :query [:find ?i :where [?h :datahike.pg/hidden true] [?h :datahike.pg/for-ident ?i]], :result [[:items/note]]}
+  {:name "old note values", :query [:find ?v :where [_ :items/note ?v]], :result []}
+  {:name "price above 100", :query [:find ?id :where [?e :items/price ?p] [(> ?p 100M)] [?e :items/id ?id]], :result [[2] [3]]}]}
