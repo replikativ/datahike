@@ -7,10 +7,13 @@
             [clojure.java.io :as io]
             [clojure.test :refer [deftest is testing]]
             [datahike.api :as d]
+            [datahike.blob]
+            [datahike.gc-roots]
             [datahike.migrate :as m]
             [datahike.test.migrate-graph-test :as g]
             [datahike.versioning :as dv]
-            [konserve.core :as k]))
+            [konserve.core :as k]
+            [superv.async :refer [<?? S]]))
 
 (def ^:private base-ms (.getTime #inst "2020-01-01T00:00:00.000-00:00"))
 (defn- t [n] (java.util.Date. (long (+ base-ms (* n 60000)))))
@@ -414,3 +417,131 @@
               mig nil)
             (is (= 2 (nh-retractions @conn)) "a migrating load: the retraction as given")))
         (finally (d/release conn) (d/delete-database cfg))))))
+
+;; ---------------------------------------------------------------------------
+;; 9. a commit larger than one batch
+
+(deftest large-commits-are-built-in-batches
+  (testing "with :batch-size 2 every commit of more than two records, resets
+            included, is built on a scratch branch and committed whole: the
+            graph is restored exactly, and no scratch branch is left"
+    (let [cfg (mem-cfg)
+          [conn ids] (g/build-graph! cfg)
+          dir (temp-dir)
+          man (m/export-graph conn dir)
+          cfg2 (mem-cfg)
+          opened (atom 0)
+          orig @#'datahike.migrate/open-scratch!]
+      (d/create-database cfg2)
+      (let [conn2 (d/connect cfg2)]
+        (try
+          (let [rep (with-redefs-fn {#'datahike.migrate/open-scratch!
+                                     (fn [& args] (swap! opened inc) (apply orig args))}
+                      #(m/import-db conn2 dir {:batch-size 2}))]
+            (is (pos? @opened) "the scratch path ran")
+            (is (some #(= :reset (:kind %)) (:lines man)))
+            (is (= {} (g/line-ends-equal (:store @conn) (:store @conn2) man (:commit-map rep))))
+            (is (= [] (g/shape-diffs (:store @conn) (:store @conn2) man (:commit-map rep))))
+            (is (= #{:db :feature :keep :chain :kw} (set (dv/branches conn2)))))
+          (finally
+            (d/release conn2) (d/delete-database cfg2)
+            (d/release conn) (d/delete-database cfg)))))))
+
+;; ---------------------------------------------------------------------------
+;; 7. concurrency and GC
+
+(deftest the-captured-graph-survives-a-collection
+  (testing "a branch deleted and collected while the export runs is still
+            exported whole: the export holds roots on what it captured"
+    (let [cfg (assoc (mem-cfg) :store {:backend :file :id (random-uuid)
+                                       :path (str (java.nio.file.Files/createTempDirectory
+                                                   "dh-graph-gc-" (make-array java.nio.file.attribute.FileAttribute 0)) "/store")})
+          [conn _] (g/build-graph! cfg)
+          dir (temp-dir)
+          orig @#'datahike.migrate/export-line!
+          fired (atom false)
+          man (with-redefs-fn {#'datahike.migrate/export-line!
+                               (fn [& args]
+                                 (when (compare-and-set! fired false true)
+                                   (dv/delete-branch! conn :feature)
+                                   (dv/delete-branch! conn :chain)
+                                   (<?? S (d/gc-storage conn (java.util.Date. 0) {:min-age-ms 0})))
+                                 (apply orig args))}
+                #(m/export-graph conn dir))
+          cfg2 (mem-cfg)]
+      (d/create-database cfg2)
+      (let [conn2 (d/connect cfg2)]
+        (try
+          (is @fired)
+          (is (contains? (:heads man) :feature))
+          (let [rep (m/import-db conn2 dir)]
+            (is (contains? (set (dv/branches conn2)) :feature))
+            (is (= (:max-tx (dv/commit-as-db (:store @conn) (get-in man [:heads :feature])))
+                   (:max-tx (dv/branch-as-db (:store @conn2) :feature)))))
+          (is (empty? (filter #(= "export-graph: the captured graph" (:note %))
+                              (vals (datahike.gc-roots/roots (:store @conn) {:sync? true}))))
+              "the export's roots are released")
+          (finally
+            (d/release conn2) (d/delete-database cfg2)
+            (d/release conn) (d/delete-database cfg)))))))
+
+(deftest a-vanished-commit-fails-the-export
+  (let [cfg (mem-cfg)
+        [conn ids] (g/build-graph! cfg)
+        dir (temp-dir)
+        orig @#'datahike.migrate/export-line!
+        fired (atom false)]
+    (try
+      (is (= :export/graph-commit-vanished
+             (try (with-redefs-fn {#'datahike.migrate/export-line!
+                                   (fn [& args]
+                                     (when (compare-and-set! fired false true)
+                                       (k/dissoc (:store @conn) (:pinned ids) {:sync? true}))
+                                     (apply orig args))}
+                    #(m/export-graph conn dir))
+                  nil
+                  (catch clojure.lang.ExceptionInfo e (:error (ex-data e))))))
+      (is (not (.exists (io/file dir "manifest.edn"))) "no manifest, so no dump")
+      (finally (d/release conn) (d/delete-database cfg)))))
+
+(deftest restored-blobs-are-protected-until-named
+  (testing "the blobs a graph import writes are under a root and the guard
+            from the first blob to the last commit, as in `import-db`"
+    (let [path (str (java.nio.file.Files/createTempDirectory "dh-graph-blob-" (make-array java.nio.file.attribute.FileAttribute 0)) "/store")
+          cfg (assoc (mem-cfg) :store {:backend :file :id (random-uuid) :path path})
+          _ (d/create-database cfg)
+          conn (d/connect cfg)
+          bytes (.getBytes "a blob" "UTF-8")
+          bid (datahike.blob/blob-id bytes)]
+      (k/bassoc (:store @conn) bid bytes {:sync? true})
+      (tx! conn 1 [{:db/ident :k :db/valueType :db.type/string :db/cardinality :db.cardinality/one
+                    :db/unique :db.unique/identity}
+                   {:db/ident :file :db/valueType :db.type/store-ref :db/cardinality :db.cardinality/one}])
+      (dv/branch! conn :db :other)
+      (tx! conn 2 [{:k "doc" :file bid}])
+      (let [dir (temp-dir)
+            _ (m/export-graph conn dir)
+            cfg2 (mem-cfg)
+            _ (d/create-database cfg2)
+            conn2 (d/connect cfg2)
+            seen (atom nil)
+            orig @#'datahike.migrate/restore-blobs!]
+        (try
+          (with-redefs-fn {#'datahike.migrate/restore-blobs!
+                           (fn [& args]
+                             (let [r (apply orig args)]
+                               (reset! seen (vec (for [[_ e] (datahike.gc-roots/roots (:store @conn2) {:sync? true})
+                                                       :when (= :checkpoint (:kind e))]
+                                                   e)))
+                               r))}
+            #(m/import-db conn2 dir))
+          (is (seq @seen) "a checkpoint root while the blobs are unnamed")
+          (is (empty? (filter #(= :checkpoint (:kind %))
+                              (vals (datahike.gc-roots/roots (:store @conn2) {:sync? true}))))
+              "released afterwards")
+          (is (= "a blob" (k/bget (:store @conn2) bid
+                                  (fn [{:keys [input-stream]}] (slurp input-stream))
+                                  {:sync? true})))
+          (finally
+            (d/release conn2) (d/delete-database cfg2)
+            (d/release conn) (d/delete-database cfg)))))))

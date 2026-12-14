@@ -4161,9 +4161,16 @@
     (str "lines/" (apply str (repeat (- 6 (count s)) "0")) s)))
 
 (defn- commit-db
-  "The database stored at commit `cid`, read-only."
+  "The database stored at commit `cid`, read-only. A commit the export
+   captured and can no longer read is an error, never a nil to compute with."
   [store cid opts]
-  (dv/commit-as-db store cid opts))
+  (async+sync
+   (:sync? opts) *default-sync-translation*
+   (go-try-
+    (or (<?- (dv/commit-as-db store cid opts))
+        (throw (ex-info (str "export-graph: commit " cid " vanished while the export ran "
+                             "(a collection with a cutoff?). Export again.")
+                        {:error :export/graph-commit-vanished :commit cid}))))))
 
 (defn- graph-heads
   "`{branch commit-id}` for the selected branches (all when `selected` is
@@ -4851,7 +4858,7 @@
                  cids (vec (distinct (vals heads)))]
              (loop [cs (seq cids) i 1 lines [] commits [] attrs #{}]
                (if-let [cid (first cs)]
-                 (let [hdb (<?- (commit-db store cid opts))
+                 (let [hdb (<?- (dv/commit-as-db store cid opts))
                        ;; a store without commit records still has the heads
                        hdb (or hdb (<?- (dv/branch-as-db store (key (first (filter #(= cid (val %)) heads))) opts)))
                        ldir (line-dir-name i)
