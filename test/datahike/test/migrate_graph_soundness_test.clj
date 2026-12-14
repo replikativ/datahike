@@ -1,0 +1,413 @@
+(ns datahike.test.migrate-graph-soundness-test
+  "Paths to a restore that succeeds but is WRONG, each built as a small graph
+   and checked commit by commit, not only at line ends. One test per path the
+   review of the commit-graph export named; the docstring of each says what
+   the restore got wrong before its fix."
+  (:require [clojure.edn :as edn]
+            [clojure.java.io :as io]
+            [clojure.test :refer [deftest is testing]]
+            [datahike.api :as d]
+            [datahike.migrate :as m]
+            [datahike.test.migrate-graph-test :as g]
+            [datahike.versioning :as dv]
+            [konserve.core :as k]))
+
+(def ^:private base-ms (.getTime #inst "2020-01-01T00:00:00.000-00:00"))
+(defn- t [n] (java.util.Date. (long (+ base-ms (* n 60000)))))
+(defn- tx! [conn n data] (d/transact conn {:tx-data data :tx-meta {:db/txInstant (t n)}}))
+(defn- cid [conn] (dv/commit-id @conn))
+
+(defn- mem-cfg [] {:store {:backend :memory :id (random-uuid)} :keep-history? true
+                   :schema-flexibility :write})
+
+(defn- temp-dir []
+  (str (java.nio.file.Files/createTempDirectory "dh-graph-s-" (make-array java.nio.file.attribute.FileAttribute 0))
+       "/dump"))
+
+(defn- schema! [conn]
+  (tx! conn 1 [{:db/ident :k :db/valueType :db.type/string :db/cardinality :db.cardinality/one
+                :db/unique :db.unique/identity}
+               {:db/ident :v :db/valueType :db.type/long :db/cardinality :db.cardinality/one}
+               {:db/ident :x :db/valueType :db.type/long :db/cardinality :db.cardinality/one}
+               {:db/ident :nh :db/valueType :db.type/long :db/cardinality :db.cardinality/one
+                :db/noHistory true}]))
+
+(defn round-trip
+  "Build a source with `build!` (given conn and cfg; returns a map of named
+   commit ids), export it, import it. `{:ids :man :rep :src :dst :cleanup}`, or
+   `:error` when the import threw."
+  ([build!] (round-trip build! {}))
+  ([build! export-opts]
+   (let [cfg (mem-cfg)
+         _ (d/create-database cfg)
+         conn (d/connect cfg)
+         ids (build! conn cfg)
+         dir (temp-dir)
+         man (m/export-graph conn dir export-opts)
+         cfg2 (mem-cfg)
+         _ (d/create-database cfg2)
+         conn2 (d/connect cfg2)
+         rep (try (m/import-db conn2 dir) (catch Exception e e))]
+     {:ids ids :man man :dir dir
+      :rep (when-not (instance? Exception rep) rep)
+      :error (when (instance? Exception rep) rep)
+      :src (:store @conn) :dst (:store @conn2) :conn conn :conn2 conn2
+      :cleanup (fn [] (d/release conn2) (d/delete-database cfg2)
+                 (d/release conn) (d/delete-database cfg))})))
+
+(defn commit-diffs
+  "Every exported commit whose restored snapshot differs from the source's,
+   with the differing keys. Not only line ends: intermediate commits too."
+  [{:keys [man rep src dst]}]
+  (into {}
+        (for [{:keys [id]} (:commits man)
+              :let [s (g/snapshot (dv/commit-as-db src id))
+                    new (get-in rep [:commit-map id])
+                    r (when new (g/snapshot (dv/commit-as-db dst new)))]
+              :when (not= s r)]
+          [id (if r (vec (for [k (keys s) :when (not= (get s k) (get r k))] k)) :not-restored)])))
+
+(defn- current-values [db e a]
+  (mapv :v (d/datoms db :eavt e a)))
+
+;; ---------------------------------------------------------------------------
+;; 1. a cardinality-one noHistory value overwritten inside a line
+
+(deftest card-one-no-history-overwrite-inside-a-line
+  (testing "start holds A, the line writes B, then an unrelated transaction:
+            every commit of the line holds exactly one current value"
+    (let [{:keys [ids rep error] :as rt}
+          (round-trip
+           (fn [conn _]
+             (schema! conn)
+             (tx! conn 2 [{:k "a" :nh 1}])
+             ;; a pin makes the commit holding A the start of the next line
+             (let [a (cid conn)]
+               (dv/branch! conn :db :side)
+               (tx! conn 3 [{:k "a" :nh 2}])
+               (let [b (cid conn)]
+                 (tx! conn 4 [{:k "other" :v 1}])
+                 ;; a schema change on the state the line leaves
+                 (tx! conn 5 [{:db/id :nh :db/doc "noHistory, card-one"}])
+                 {:a a :b b :end (cid conn)}))))]
+      (try
+        (is (nil? error))
+        (let [e (:db/id (d/entity (dv/commit-as-db (:src rt) (:b ids)) [:k "a"]))]
+          (is (= [2] (current-values (dv/commit-as-db (:dst rt) (get-in rep [:commit-map (:b ids)])) e :nh))
+              "the commit that wrote B holds B alone"))
+        (is (= {} (commit-diffs rt)) "every commit, not only the line end")
+        (finally ((:cleanup rt)))))))
+
+(deftest card-one-no-history-value-removed-at-its-commit
+  (testing "start holds A; the line replaces it by B and later retracts B: the
+            commits after A was replaced do not hold A. (B itself is not in any
+            history, so the commit that wrote it lacks it, spec 3.3, 'What is
+            exact'.)"
+    (let [{:keys [ids rep error src dst] :as rt}
+          (round-trip
+           (fn [conn _]
+             (schema! conn)
+             (tx! conn 2 [{:k "a" :nh 1}])
+             (dv/branch! conn :db :side)
+             (tx! conn 3 [{:k "a" :nh 2}])
+             (let [b (cid conn)]
+               (tx! conn 4 [{:k "other" :v 1}])
+               (let [b2 (cid conn)]
+                 (tx! conn 5 [[:db/retract [:k "a"] :nh 2]])
+                 (let [b3 (cid conn)]
+                   (tx! conn 6 [{:k "more" :v 2}])
+                   {:b b :b2 b2 :b3 b3})))))
+          e (:db/id (d/entity (dv/commit-as-db src (:b ids)) [:k "a"]))
+          restored #(dv/commit-as-db dst (get-in rep [:commit-map (get ids %)]))]
+      (try
+        (is (nil? error))
+        (is (= [] (current-values (restored :b) e :nh)) "A is gone where B replaced it")
+        (is (= [] (current-values (restored :b2) e :nh)))
+        (is (= #{(:b ids) (:b2 ids)} (set (keys (commit-diffs rt))))
+            "only the commits that held B differ, and only in B")
+        (finally ((:cleanup rt)))))))
+
+;; ---------------------------------------------------------------------------
+;; 2. an attribute that becomes noHistory inside a line
+
+(deftest attribute-becomes-no-history-inside-a-line
+  (testing "the old value deleted after the policy change is gone in the restore"
+    (let [{:keys [error] :as rt}
+          (round-trip
+           (fn [conn _]
+             (schema! conn)
+             (tx! conn 2 [{:k "a" :x 1}])
+             (dv/branch! conn :db :side)
+             (tx! conn 3 [{:db/id :x :db/noHistory true}])
+             (tx! conn 4 [[:db/retract [:k "a"] :x 1]])
+             (tx! conn 5 [{:k "b"}])
+             {}))]
+      (try
+        (is (nil? error))
+        (is (= {} (commit-diffs rt)))
+        (finally ((:cleanup rt))))))
+  (testing "the policy change and the deletion in one transaction"
+    (let [{:keys [error] :as rt}
+          (round-trip
+           (fn [conn _]
+             (schema! conn)
+             (tx! conn 2 [{:k "a" :x 1}])
+             (dv/branch! conn :db :side)
+             (tx! conn 3 [{:db/id :x :db/noHistory true} [:db/retract [:k "a"] :x 1]])
+             (tx! conn 4 [{:k "b"}])
+             {}))]
+      (try
+        (is (nil? error))
+        (is (= {} (commit-diffs rt)))
+        (finally ((:cleanup rt)))))))
+
+;; ---------------------------------------------------------------------------
+;; 3. a purge after a merge in the same line
+
+(deftest purge-after-a-merge-with-an-ancestor
+  (testing "the merge is rebuilt on its real first parent, not on the ancestor
+            that still passes after the purge"
+    (let [{:keys [ids man error] :as rt}
+          (round-trip
+           (fn [conn _]
+             (schema! conn)
+             (let [m0 (cid conn)]
+               (tx! conn 2 [{:k "a" :v 1}])
+               (let [d1 (cid conn)]
+                 (dv/merge! conn #{m0} [{:k "m"}] {:db/txInstant (t 3)})
+                 (let [merge (cid conn)]
+                   (tx! conn 4 [[:db/purge [:k "a"] :v 1]])
+                   {:m0 m0 :d1 d1 :merge merge})))))]
+      (try
+        (is (nil? error))
+        (is (= (:d1 ids) (first (:parents (some #(when (= (:merge ids) (:id %)) %) (:commits man)))))
+            "the merge's first parent")
+        (is (= {} (commit-diffs rt)))
+        (finally ((:cleanup rt)))))))
+
+(defn- force-to!
+  "Point :db at `db`'s content with `parents`."
+  [conn db parents]
+  (dv/force-branch! db :db parents))
+
+(deftest non-monotone-continuity-along-a-line
+  (testing "two successive force-branch! replacements: a purged variant, then
+            an unpurged one whose last transaction entity is the same, then the
+            purged one again. The line passes the point reads; each commit is
+            restored as it was"
+    (let [{:keys [error] :as rt}
+          (round-trip
+           (fn [conn cfg]
+             (schema! conn)
+             (tx! conn 2 [{:k "a" :v 1}])
+             (dv/branch! conn :db :anchor)
+             (tx! conn 3 [{:k "b"}])
+             (let [c1 (cid conn)
+                   _ (dv/branch! conn :db :purged)
+                   _ (dv/branch! conn :db :kept)
+                   purged (d/connect (assoc cfg :branch :purged))
+                   kept (d/connect (assoc cfg :branch :kept))]
+               ;; the same transaction id and instant on both
+               (tx! purged 4 [[:db/purge [:k "a"] :v 1]])
+               (tx! kept 4 [])
+               (tx! purged 5 [])
+               (tx! kept 5 [])
+               (force-to! conn (dv/commit-as-db (:store @conn) (cid purged)) #{c1})
+               (let [c2 (cid conn)]
+                 (force-to! conn @kept #{c2})
+                 (let [c3 (cid conn)]
+                   (tx! conn 6 [{:k "c"}])
+                   (d/release purged) (d/release kept)
+                   (dv/delete-branch! conn :purged)
+                   (dv/delete-branch! conn :kept)
+                   {:c1 c1 :c2 c2 :c3 c3})))))]
+      (try
+        (is (nil? error))
+        (is (= {} (commit-diffs rt)))
+        (finally ((:cleanup rt)))))))
+
+;; ---------------------------------------------------------------------------
+;; 4. graph integrity
+
+(defn- two-sibling-lines! [conn cfg]
+  (schema! conn)
+  (dv/branch! conn :db :other)
+  (let [o (d/connect (assoc cfg :branch :other))]
+    (tx! conn 2 [{:k "on-db" :v 1}])
+    (tx! o 2 [{:k "on-other" :v 2}])
+    (d/release o))
+  {})
+
+(defn- line-dirs-with-range [man]
+  (let [by-line (group-by :line (:commits man))]
+    (->> (:lines man)
+         (filter #(= :replay (:kind %)))
+         (group-by (fn [l] (mapv :tx-range (get by-line (:line l)))))
+         vals
+         (filter #(= 2 (count %)))
+         first)))
+
+(defn- rename! [from to] (.renameTo (io/file from) (io/file to)))
+
+(deftest swapped-sibling-lines-are-refused
+  (let [cfg (mem-cfg)
+        _ (d/create-database cfg)
+        conn (d/connect cfg)
+        _ (two-sibling-lines! conn cfg)
+        dir (temp-dir)
+        man (m/export-graph conn dir)
+        [l1 l2] (line-dirs-with-range man)
+        cfg2 (mem-cfg)]
+    (try
+      (is (some? l1) "two sibling lines with the same transaction range")
+      (rename! (str dir "/" (:dir l1)) (str dir "/swap"))
+      (rename! (str dir "/" (:dir l2)) (str dir "/" (:dir l1)))
+      (rename! (str dir "/swap") (str dir "/" (:dir l2)))
+      (d/create-database cfg2)
+      (let [conn2 (d/connect cfg2)]
+        (try
+          (is (thrown? Exception (m/import-db conn2 dir)))
+          (is (= 0 (count (d/datoms @conn2 :eavt)))
+              "refused before anything is written")
+          (finally (d/release conn2))))
+      (finally
+        (d/delete-database cfg2)
+        (d/release conn) (d/delete-database cfg)))))
+
+(defn- rewrite-manifest! [dir f]
+  (let [p (str dir "/manifest.edn")]
+    (spit p (pr-str (f (edn/read-string {:readers {'datahike/Datom identity}} (slurp p)))))))
+
+(deftest manifest-tampering-is-refused-before-writing
+  (doseq [[label f] [["a higher format version" #(assoc % :datahike.migrate/format-version 3)]
+                     ["a lower format version" #(assoc % :datahike.migrate/format-version 1)]
+                     ["a commit before its parent"
+                      (fn [m] (update m :commits (fn [cs] (vec (reverse cs)))))]
+                     ["a parent that is not in the graph"
+                      (fn [m] (update m :commits (fn [cs] (update cs (dec (count cs)) assoc :parents [(random-uuid)]))))]
+                     ["a range that does not join its predecessor"
+                      (fn [m] (update m :commits (fn [cs] (update cs (dec (count cs)) update :tx-range (fn [[lo hi]] [(dec lo) hi])))))]
+                     ["a record count that does not add up"
+                      (fn [m] (update m :commits (fn [cs] (update cs (dec (count cs)) update :records inc))))]]]
+    (testing label
+      (let [cfg (mem-cfg)
+            _ (d/create-database cfg)
+            conn (d/connect cfg)
+            _ (two-sibling-lines! conn cfg)
+            dir (temp-dir)
+            _ (m/export-graph conn dir)
+            _ (rewrite-manifest! dir f)
+            cfg2 (mem-cfg)]
+        (d/create-database cfg2)
+        (let [conn2 (d/connect cfg2)]
+          (try
+            (is (thrown? Exception (m/import-db conn2 dir)))
+            (is (= #{:db} (set (dv/branches conn2))))
+            (is (= 0 (count (d/datoms @conn2 :eavt))))
+            (finally
+              (d/release conn2)
+              (d/delete-database cfg2)
+              (d/release conn) (d/delete-database cfg))))))))
+
+;; ---------------------------------------------------------------------------
+;; 5. max-eid
+
+(deftest max-eid-does-not-regress
+  (testing "the highest entity's only value is a noHistory one, deleted in the line"
+    (let [{:keys [error ids rep dst] :as rt}
+          (round-trip
+           (fn [conn _]
+             (schema! conn)
+             (tx! conn 2 [{:k "a"}])
+             (dv/branch! conn :db :side)
+             (tx! conn 3 [{:db/id "n" :nh 1}])
+             (tx! conn 4 [[:db/retract 5 :nh 1]])
+             {:end (cid conn)}))]
+      (try
+        (is (nil? error))
+        (is (= {} (commit-diffs rt)))
+        (is (= (:max-eid (dv/commit-as-db (:src rt) (:end ids)))
+               (:max-eid (dv/commit-as-db dst (get-in rep [:commit-map (:end ids)])))))
+        (finally ((:cleanup rt))))))
+  (testing "the highest entity purged"
+    (let [{:keys [error] :as rt}
+          (round-trip
+           (fn [conn _]
+             (schema! conn)
+             (tx! conn 2 [{:k "a"}])
+             (dv/branch! conn :db :side)
+             (tx! conn 3 [{:k "z" :v 1}])
+             (tx! conn 4 [[:db.purge/entity [:k "z"]]])
+             (tx! conn 5 [{:k "after"}])
+             {}))]
+      (try
+        (is (nil? error))
+        (is (= {} (commit-diffs rt)))
+        (finally ((:cleanup rt)))))))
+
+;; ---------------------------------------------------------------------------
+;; 6. the source store's identity
+
+(deftest source-store-id-recorded
+  (let [cfg (mem-cfg)
+        _ (d/create-database cfg)
+        conn (d/connect cfg)
+        _ (schema! conn)
+        dir (temp-dir)
+        man (m/export-graph conn dir)]
+    (try
+      (is (= (get-in cfg [:store :id]) (:source-store-id man)))
+      (finally (d/release conn) (d/delete-database cfg)))))
+
+;; ---------------------------------------------------------------------------
+;; 8. the writer gate, and the ::as-given default
+
+(deftest graph-import-refuses-a-remote-writer
+  (let [cfg (mem-cfg)
+        _ (d/create-database cfg)
+        conn (d/connect cfg)
+        _ (two-sibling-lines! conn cfg)
+        dir (temp-dir)
+        _ (m/export-graph conn dir)
+        cfg2 (mem-cfg)]
+    (d/create-database cfg2)
+    (let [conn2 (d/connect cfg2)
+          ;; what a connection through a remote writer derefs to
+          remote (atom (assoc-in @conn2 [:config :writer :backend] :kabel))]
+      (try
+        (is (thrown-with-msg? Exception #"writer" (m/import-db remote dir)))
+        (is (= #{:db} (set (dv/branches conn2))) "nothing written")
+        (finally
+          (d/release conn2) (d/delete-database cfg2)
+          (d/release conn) (d/delete-database cfg))))))
+
+(defn- nh-retractions [db]
+  (count (remove :added (d/datoms (d/history db) :aevt :nh))))
+
+(deftest as-given-default-unchanged
+  (testing "outside the graph replay nothing changed: a load records a given
+            noHistory retraction in history (as given), a transaction does not"
+    (let [cfg (mem-cfg)
+          _ (d/create-database cfg)
+          conn (d/connect cfg)]
+      (try
+        (schema! conn)
+        (tx! conn 2 [{:k "a" :nh 1}])
+        (let [e (:db/id (d/entity @conn [:k "a"]))
+              tx (inc (long (:max-tx @conn)))]
+          (tx! conn 3 [[:db/retract e :nh 1]])
+          (is (= 0 (nh-retractions @conn)) "transact: no history for a noHistory value")
+          @(d/load-entities conn [[tx :db/txInstant (t 4) tx true]
+                                  [e :nh 7 tx true]
+                                  [(inc tx) :db/txInstant (t 5) (inc tx) true]
+                                  [e :nh 7 (inc tx) false]])
+          (is (= 1 (nh-retractions @conn)) "load-entities: the retraction as given")
+          (let [mig {:eids identity :tx-floor (long (:max-tx @conn)) :require-total? true}
+                tx2 (inc (long (:max-tx @conn)))
+                e2 (inc (long (:max-eid @conn)))]
+            @(datahike.writer/load-entities-migrating
+              conn [[tx2 :db/txInstant (t 6) tx2 true] [e2 :nh 8 tx2 true]
+                    [(inc tx2) :db/txInstant (t 7) (inc tx2) true] [e2 :nh 8 (inc tx2) false]]
+              mig nil)
+            (is (= 2 (nh-retractions @conn)) "a migrating load: the retraction as given")))
+        (finally (d/release conn) (d/delete-database cfg))))))
