@@ -3357,6 +3357,10 @@
 
 (defn- spool-manifest-path [dir] (fs/join dir "spool.edn"))
 
+;; FIXME (blocks merging; found 2026-12-14 when #1130 was parked): `read-bytes`
+;; loads the whole file into one byte array. Spool and sorted files reach tens
+;; of GB at the scale this feature is for, past both the heap and the 2 GB
+;; array limit. Hash with a streaming digest over `puller` instead.
 (defn- file-sha [path] (dig/sha256-hex (fs/read-bytes path)))
 
 (defn- spool-digest
