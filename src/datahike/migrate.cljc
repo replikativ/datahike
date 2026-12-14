@@ -1797,7 +1797,9 @@
                                       {:op :load-entities :batch-size (count batch)}
                                       "a batch was applied but the writer returned no report")]
                (progress {:phase :batch :datoms (count batch)})
-               {:errors [] :migration (:migration rep)}))))
+               {:errors [] :migration (:migration rep)
+                ;; what the next batch's cursor expects the head to hold
+                :max-tx (:max-tx (:db-after rep))}))))
        {:errors [] :migration migration})))))
 
 (defn- config-compat! [manifest conn]
@@ -2098,8 +2100,19 @@
    content, a policy keyword, or for a function or an ILookup the caller's
    `:resume-key`), the `:xform` (by `:resume-key`), `:merge?` and history. Not
    `:batch-size`: transaction ids do not depend on it, so a resume may change
-   it."
+   it.
+
+   A source must SAY who it is. Descriptors alone (a `t` range, a file name)
+   are the same for two different databases, and a resume would then join one
+   source's prefix to another's suffix and still pass a count check. Only
+   `records->chunk-src`, whose descriptors ARE the records, identifies itself
+   by them; any other source without `:source-meta :source-id` is refused."
   [source-meta chunk-src opts]
+  (when-not (or (:source-id source-meta) (:descriptors-are-records? chunk-src))
+    (throw (ex-info (str "Cannot make this import resumable: the source does not identify itself. "
+                         "Pass :source-meta {:source-id …}, a value that differs whenever the "
+                         "source's content does (a database id and basis, a backup's digest).")
+                    {:error :import/resume-needs-source-id})))
   {:source-id (digest-of (or (:source-id source-meta) [:chunks (vec (:chunks chunk-src))]))
    :opts-digest (digest-of {:eids (let [e (:eids opts)]
                                     (cond (nil? e) :allocate
@@ -2123,6 +2136,15 @@
   "Refuse what a resumable import cannot honour, then return the cursor to
    continue from — nil for a fresh start. Runs before anything is written."
   [db ident source-meta opts]
+  ;; The cursor travels to the writer as a FUNCTION of the batch's mapping
+  ;; (`load-batch!`), which a remote writer cannot be sent.
+  (when-not (= :self (get-in db [:config :writer :backend] :self))
+    (resume-refuse!
+     (str "the connection's writer is remote (" (get-in db [:config :writer :backend])
+          "); the cursor is computed inside a local writer only. Import through a "
+          "connection with the default local writer.")
+     {:error :import/resume-needs-local-writer
+      :writer (get-in db [:config :writer :backend])}))
   (let [eids (:eids opts)]
     (when (or (nil? eids) (= :allocate eids))
       (resume-refuse!
@@ -2363,8 +2385,9 @@
                       KEEPS the source's transaction ids above it, so neither a
                       split transaction nor a ref to an earlier one needs the
                       O(transactions) source->target map that lives in memory
-     :max-tx          the head's :max-tx after the batch: a resume refuses a
-                      target something else has written to since
+     :max-tx          the head's :max-tx after the batch, as the writer found
+                      it in the database the batch produced: a resume refuses
+                      a target something else has written to since
      :t-split         the backstop split the last transaction across batches
      :offset-delta    `:offset`'s shift, frozen when the import began
      :counts          dropped, removed, tx-count, and the target as the FIRST
@@ -2374,10 +2397,12 @@
    and every later commit carries it. The mapping must therefore name EVERY id
    (`:import/resume-partial-mapping` otherwise). Each batch compare-and-sets the
    cursor's position (`:resume/conflict`), so two resumers cannot both apply
-   one batch. The last batch commits `:status :complete`; resuming a complete
+   one batch, and the head's `:max-tx` (`:import/resume-target-changed`), so
+   an ordinary transaction between two batches stops the import. The last batch commits `:status :complete`; resuming a complete
    import only verifies. Refused up front, before any write: `:eids
    :allocate`, a function/ILookup/`:xform` without `:resume-key`, an `:xform`
-   not declared `:xform-stateless?`, `:on-error :collect`, and a
+   not declared `:xform-stateless?`, `:on-error :collect`, a source that does
+   not identify itself (`resume-identity`), a remote writer, and a
    source the importer would have to reorder (`:sorted? false`: a `{:sort?
    false}` dump, or a history whose schema order predates
    `:release-idents-first`; an older dump that does not say is caught when its
@@ -2452,7 +2477,10 @@
           ;; count check are about.
             live-before (cond
                           cursor0 (long (:live-before counts0))
-                          (and (:merge? opts) (:verify? opts))
+                          ;; A RESUMABLE merge records it even under `:verify?
+                          ;; false`: the cursor persists it, and a resume may
+                          ;; verify.
+                          (and (:merge? opts) (or (:verify? opts) resumable?))
                           (long (imported-datom-count db (boolean (:history? source-meta))))
                           :else 0)
             max-eid-before (if cursor0 (long (:max-eid-before counts0)) (:max-eid db))
@@ -2622,9 +2650,14 @@
               ;; every later commit carries it in `:meta`: digests, a position,
               ;; counters, and no per-entity or per-transaction state. `:prev`
               ;; is the position the head must still be at for this batch to
-              ;; land (compare-and-set in `writing/load-entities-migrating`);
-              ;; the writer drops it before storing.
-              cursor-fn (fn [status ci desc pos snap split? batch-ts t-upto prev]
+              ;; land (compare-and-set in `writing/load-entities-migrating`), and
+              ;; `:prev-max-tx` the head's `:max-tx` it must still have: an
+              ;; ordinary transaction between two batches moves that and not the
+              ;; position. The writer drops both before storing, and sets
+              ;; `:max-tx` from the database the batch produced — not from the
+              ;; batch's records, some of which (`:db.install/attribute`) write
+              ;; nothing.
+              cursor-fn (fn [status ci desc pos snap split? prev prev-max-tx]
                           (fn [m]
                             (cond-> {:import-id import-id
                                      :status status
@@ -2634,15 +2667,12 @@
                                      :chunk-desc (when desc (digest-of desc))
                                      :offset pos
                                      :tx-floor tx-floor
-                                     ;; the head's :max-tx once this batch lands
-                                     ;; (source ids are kept), so a resume can tell
-                                     ;; whether anything else wrote since
-                                     :max-tx (reduce max (long t-upto) batch-ts)
                                      :counts (assoc snap
                                                     :live-before live-before
                                                     :max-eid-before max-eid-before
                                                     :tx-count (+ (long tx-base) (count (:tids m))))
-                                     :prev prev}
+                                     :prev prev
+                                     :prev-max-tx prev-max-tx}
                               off-delta (assoc :offset-delta off-delta)
                               split? (assoc :t-split true))))
           ;; TWO NESTED LOOPS, not a reduce. The outer reads one chunk, the inner
@@ -2673,17 +2703,14 @@
                              (recur (next cs))))
                          ((:finish! sorter))))
               chunk-src (or sorted chunk-src)
-              ;; The batch's distinct source transactions, for the cursor's
-              ;; `:max-tx`. Records of one `t` are contiguous, so `dedupe`.
-              batch-ts (fn [batch] (into [] (comp (map #(nth % 3)) (dedupe)) batch))
               final (loop [cs (seq (drop start-chunk (:chunks chunk-src)))
                            ci start-chunk
                            skip start-offset
                            acc {:batch [] :n 0 :last-t ::start :errors []
                                 :dropped (long (or (:dropped counts0) 0))
                                 :migration migration0
-                                ;; the highest source tx committed so far
-                                :t-upto (long (or (:max-tx cursor0) tx-floor 0))
+                                ;; the head's :max-tx the next batch must find
+                                :head-max-tx (long (:max-tx db))
                                 ;; the head position the next batch must find
                                 :prev (cursor-pos head-cursor)}]
                       (if (nil? cs)
@@ -2701,7 +2728,17 @@
                                         (<?- ((:read chunk-src) desc opts))
                                         {:op :read-chunk :chunk desc}
                                         "a dump chunk could not be read"))
-                              n-raw (count raw)]
+                              n-raw (count raw)
+                              ;; The whole chunk is PREPARED before any of it is
+                              ;; batched, as it always was: a malformed record
+                              ;; fails the import before this chunk's batches
+                              ;; commit. Per record, with the net-removed count as
+                              ;; it stood BEFORE that record — what a resumable
+                              ;; cursor taken at its first output covers.
+                              prepared (into []
+                                             (map (fn [r] (let [before @removed]
+                                                            [before (prepare-one r)])))
+                                             (subvec raw (min (long skip) n-raw)))]
                           (recur
                            (next cs)
                            (inc ci)
@@ -2710,10 +2747,10 @@
                            (loop [ri (long skip) acc acc]
                              (if (>= ri n-raw)
                                acc
-                               (let [;; counters as they stand BEFORE this raw record:
+                               (let [[removed-before outs] (nth prepared (- ri (long skip)))
+                                     ;; counters as they stand BEFORE this raw record:
                                      ;; what a cursor taken at its first output covers
-                                     snap {:dropped (:dropped acc) :removed @removed}
-                                     outs (prepare-one (nth raw ri))]
+                                     snap {:dropped (:dropped acc) :removed removed-before}]
                                  (recur
                                   (inc ri)
                                   (loop [os (seq outs) first? true acc acc]
@@ -2770,18 +2807,17 @@
                                                                       (not= t (:last-t acc)))
                                                                  (>= (long (:n acc)) hard-max)))
                                                       (let [b (:batch acc)
-                                                            bts (batch-ts b)
                                                             cur (when resumable?
                                                                   (cursor-fn :in-progress ci desc ri snap
                                                                              (= t (:last-t acc))
-                                                                             bts (:t-upto acc) (:prev acc)))
+                                                                             (:prev acc) (:head-max-tx acc)))
                                                             r (<?- (flush-batch! conn b
                                                                                  on-error (:migration acc)
                                                                                  progress opts cur))]
                                                         (-> acc
                                                             (update :errors into (:errors r))
                                                             (assoc :migration (:migration r))
-                                                            (assoc :t-upto (reduce max (long (:t-upto acc)) bts))
+                                                            (assoc :head-max-tx (or (:max-tx r) (:head-max-tx acc)))
                                                             (assoc :prev [import-id :in-progress ci ri])
                                                             (assoc :batch [] :n 0)))
                                                       acc)]
@@ -2809,8 +2845,7 @@
                                             (when resumable?
                                               (cursor-fn :complete (:chunk final) nil 0
                                                          {:dropped (:dropped final) :removed @removed}
-                                                         false (batch-ts last-batch)
-                                                         (:t-upto final) (:prev final)))))
+                                                         false (:prev final) (:head-max-tx final)))))
               errors (-> (into (:errors final) (:errors last-flush))
                          (into @bad))
           ;; the mapping the whole import built — the `:tids` half is where the
@@ -3767,6 +3802,30 @@
                          "committed batch to resume from. Use the streaming import to resume.")
                     {:error :import/resume-unsupported-on-index-build}))))
 
+(defn- resume-preflight!
+  "Every refusal a resumable import makes up front, run before the import
+   writes ANYTHING — the carried blobs included, which `import-db` restores
+   before the first batch. `run-import*` repeats the same checks; they read and
+   never write."
+  [conn source-meta chunk-src opts]
+  (when (:resume? opts)
+    (refuse-resumable-index-build! opts)
+    (resume-cursor! @conn (resume-identity source-meta chunk-src opts) source-meta opts)))
+
+(defn ^:no-doc resume-baseline
+  "The target's `:max-eid` when the resumable import its head cursor records
+   began — nil unless `opts` resume THAT import (same source, same options).
+   For a source that checks its id layout against the target before importing
+   (`datahike.migrate.datomic/import-from-datomic!`): by the resume the
+   import's own entities sit above that baseline."
+  [db source-meta chunk-src opts]
+  (when (:resume? opts)
+    (when-let [c (import-cursor db)]
+      (let [ident (resume-identity source-meta chunk-src opts)]
+        (when (and (= (:source-id c) (:source-id ident))
+                   (= (:opts-digest c) (:opts-digest ident)))
+          (get-in c [:counts :max-eid-before]))))))
+
 (defn- import-via
   "Pick the import path. `:build-indexes? true` REFUSES rather than falls back: silently
    taking the slow path when the caller asked for the fast one turns a
@@ -3811,6 +3870,9 @@
    ;; `export-to-sink`, so the two cannot disagree about what a chunk is.
    (let [chunks (vec (tx-aligned-chunks records n))]
      {:chunks chunks
+      ;; the descriptors are the records, so they identify the source exactly
+      ;; (`resume-identity`)
+      :descriptors-are-records? true
       ;; `:read` is `<?-`'d by the importer, so under `:sync? false` it must
       ;; return a CHANNEL — a plain collection raises
       ;; "No implementation of method: :take! of protocol: ReadPort".
@@ -4215,6 +4277,8 @@
                                   (refuse-incomplete-dump! manifest opts)
                                   (check-capabilities! manifest)
                                   (check-target! conn manifest opts)
+                                  (resume-preflight! conn (manifest->source-meta manifest)
+                                                     {:chunks (:chunks manifest)} opts)
                                   [manifest (estimate-from-manifest manifest (manifest-total-bytes manifest nil) batch-size)])
                                 (catch #?(:clj Throwable :cljs :default) e
                                   (<?- (mstore/close m opts))
@@ -4287,8 +4351,16 @@
            (if (:legacy? dump)
              ;; `*import-batch-size*` read HERE, so the value is the caller's
              ;; `binding` rather than a root value captured further in.
-             #?(:clj (legacy-import-report
-                      conn (mlegacy/import-db-legacy conn source *import-batch-size*) opts)
+             #?(:clj (do
+                       ;; The legacy importer writes no cursor: a retry would
+                       ;; replay from the start. Refused, not ignored.
+                       (when (:resume? opts)
+                         (throw (ex-info (str "{:resume? true} is not supported for a legacy single-file "
+                                              "dump: its importer keeps no cursor. Import it without "
+                                              ":resume?, or export it again with this version.")
+                                         {:error :import/resume-unsupported-legacy-dump})))
+                       (legacy-import-report
+                        conn (mlegacy/import-db-legacy conn source *import-batch-size*) opts))
                 :cljs (throw (ex-info (str "This is a legacy single-file dump, readable only on the "
                                            "JVM — it can only have been written by an old JVM datahike.")
                                       {:error :import/legacy-not-portable})))
@@ -4297,6 +4369,8 @@
                (refuse-incomplete-dump! manifest opts)
                (check-capabilities! manifest)
                (check-target! conn manifest opts)
+               (resume-preflight! conn (manifest->source-meta manifest)
+                                  {:chunks (:files dump)} opts)
              ;; AWAITED. `restore-blobs!` is `async+sync`, so under `:sync? false`
              ;; a bare call hands back a channel that nobody takes: every blob
              ;; failure is discarded and the datom import starts anyway. Since

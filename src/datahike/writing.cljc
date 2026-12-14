@@ -2290,7 +2290,23 @@
                                                    "of one import are running; this one stops.")
                                               {:error :resume/conflict
                                                :expected (:prev c) :found head-pos})))
-                            (assoc-in db [:meta :datahike.import/cursor] (dissoc c :prev)))
+                            ;; ...and on the head's `:max-tx`. An ordinary
+                            ;; transaction between two batches leaves the
+                            ;; position alone; the import keeps the source's
+                            ;; transaction ids, so applying the batch anyway
+                            ;; could land on the id that transaction took, and
+                            ;; the next cursor would hide the interference.
+                            (when (and (contains? c :prev-max-tx)
+                                       (not= (long (:max-tx old)) (long (:prev-max-tx c))))
+                              (throw (ex-info (str "The database was written to since this import's last "
+                                                   "batch (max-tx " (:max-tx old) ", the import expected "
+                                                   (:prev-max-tx c) "). A resumable import needs the target "
+                                                   "to itself; this one stops.")
+                                              {:error :import/resume-target-changed
+                                               :expected-max-tx (:prev-max-tx c) :max-tx (:max-tx old)})))
+                            ;; `:max-tx` from the database this batch produced
+                            (assoc-in db [:meta :datahike.import/cursor]
+                                      (-> c (dissoc :prev :prev-max-tx) (assoc :max-tx (:max-tx db)))))
                           db)
               :tx-data tx-data
               :tempids tempids
