@@ -4389,9 +4389,8 @@
      * the entities that are or ever were an attribute (`:db/valueType` or
        `:db/cardinality` asserted on them), for the manifest;
      * the records per commit, for the manifest;
-     * only the records after `floor` pass on, and `extra` (the noHistory
-       removals) is appended at the end."
-  [{:keys [floor checks highs extra state]}]
+     * only the records after `floor` pass on."
+  [{:keys [floor checks highs state]}]
   (let [taps (into {} (for [[p {:keys [excluded]}] checks]
                         [p (digest-tap [(:threshold (get checks p))] excluded)]))
         count! (fn [r]
@@ -4402,8 +4401,7 @@
     (fn [rf]
       (fn
         ([] (rf))
-        ([acc]
-         (rf (unreduced (reduce (fn [acc r] (count! r) (rf acc r)) acc extra))))
+        ([acc] (rf acc))
         ([acc r]
          (doseq [tap (vals taps)] (tap-record! tap r))
          (when (and (contains? #{:db/valueType :db/cardinality} (nth r 1)) (nth r 4))
@@ -4431,16 +4429,45 @@
                                     "export-graph"))]
       {:manifest manifest :state @state}))))
 
+(def ^:private removals-file
+  "The noHistory removals of a line, beside its dump: a CBOR sequence of
+   `[e a v t false]` records. Not records OF the dump, because the history
+   never held them: a dump's retraction is replayed into history, these are
+   applied without one, as the source's transaction applied them."
+  "removals.cbor")
+
+(defn- write-removals!
+  "Write a line's noHistory removals beside its dump; the manifest entry, or
+   nil when there are none."
+  [ldir records]
+  (when (seq records)
+    (let [bs (mcbor/concat-records (mapv mcbor/encode-record records))
+          f (fs/join ldir removals-file)
+          sink (fs/open-sink f)]
+      (try (fs/write! sink bs) (finally (fs/close-sink! sink)))
+      (fs/restrict-perms! f false)
+      {:file removals-file :count (count records) :sha256 (dig/sha256-hex bs)})))
+
+(defn- read-removals
+  "A line's noHistory removals, checked against the manifest's hash."
+  [ldir entry]
+  (when entry
+    (let [bs (fs/read-bytes (fs/join ldir (:file entry)))]
+      (when (not= (:sha256 entry) (dig/sha256-hex bs))
+        (throw (ex-info (str "Checksum mismatch for " (fs/join ldir (:file entry)))
+                        {:error :import/checksum-failed :file (:file entry)})))
+      (vec (mcbor/decode-records-from bs)))))
+
 (defn- end-digests-of [state checks]
   (into {} (for [[p tap] (:taps state)]
              [p (get (tap-result tap) (:threshold (get checks p)))])))
 
 (defn- line-entry
   "The manifest's description of one written line."
-  [i dir kind start ids written extra-count]
+  [i dir kind start ids written removals]
   {:line i :dir dir :kind kind :start start :commits (vec ids)
    :records (get-in written [:manifest :stats :datom-count])
-   :removals extra-count})
+   :removals removals})
 
 (defn- export-segments!
   "Export one line of the graph, splitting it where the consistency check
@@ -4473,13 +4500,13 @@
             (let [edb (<?- (commit-db store c1 opts))
                   ldir (line-dir-name i)
                   written (<?- (export-line! edb (fs/join dir ldir)
-                                             {:floor nil :checks {} :highs [c1-max] :extra []
+                                             {:floor nil :checks {} :highs [c1-max]
                                               :history? true}
                                              opts))
                   reason (if (seq (get parents c1)) :not-continuing :no-parents)]
               (recur (subvec todo 1) [c1] (inc i)
                      (-> out
-                         (update :lines conj (line-entry i ldir (if root? :root :reset) nil [c1] written 0))
+                         (update :lines conj (line-entry i ldir (if root? :root :reset) nil [c1] written nil))
                          (update :commits conj {:id c1 :line i
                                                 :role (if root? :root :reset)
                                                 :parents (mg/ordered-parents commits (get parents c1) nil)
@@ -4501,7 +4528,6 @@
                             (<?- (export-line! edb (fs/join dir ldir)
                                                {:floor (long (:max-tx (get commits tentative)))
                                                 :checks checks :highs highs
-                                                :extra (:removals (get checks tentative))
                                                 :history? true}
                                                opts)))
                   choice (when written
@@ -4510,11 +4536,11 @@
               (if (and tentative (= tentative (:first choice)))
                 ;; the common case: the line continues its first parent
                 (let [ranges (mg/commit-ranges commits todo (:max-tx (get commits tentative)))
-                      counts (get-in written [:state :counts])]
+                      counts (get-in written [:state :counts])
+                      removals (write-removals! (fs/join dir ldir) (:removals (get checks tentative)))]
                   (recur [] [] (inc i)
                          (-> out
-                             (update :lines conj (line-entry i ldir :replay tentative todo written
-                                                             (count (:removals (get checks tentative)))))
+                             (update :lines conj (line-entry i ldir :replay tentative todo written removals))
                              (update :commits into
                                      (map-indexed
                                       (fn [k cid]
@@ -4563,12 +4589,12 @@
                                             (:ambiguous (<?- (probe store commits cands c1 opts)))))
                               reason (if amb :ambiguous-first-parent :not-continuing)
                               written (<?- (export-line! (<?- (commit-db store c1 opts)) (fs/join dir ldir)
-                                                         {:floor nil :checks {} :highs [c1-max] :extra []
+                                                         {:floor nil :checks {} :highs [c1-max]
                                                           :history? true}
                                                          opts))]
                           (recur (subvec todo 1) [c1] (inc i)
                                  (-> out
-                                     (update :lines conj (line-entry i ldir :reset nil [c1] written 0))
+                                     (update :lines conj (line-entry i ldir :reset nil [c1] written nil))
                                      (update :commits conj {:id c1 :line i :role :reset
                                                             :parents (mg/ordered-parents commits (get parents c1) nil)
                                                             :max-tx c1-max
@@ -4683,10 +4709,10 @@
                        hdb (or hdb (<?- (dv/branch-as-db store (key (first (filter #(= cid (val %)) heads))) opts)))
                        ldir (line-dir-name i)
                        written (<?- (export-line! hdb (fs/join dir ldir)
-                                                  {:floor nil :checks {} :highs [] :extra [] :history? hist?}
+                                                  {:floor nil :checks {} :highs [] :history? hist?}
                                                   opts))]
                    (recur (next cs) (inc i)
-                          (conj lines (line-entry i ldir :reset nil [cid] written 0))
+                          (conj lines (line-entry i ldir :reset nil [cid] written nil))
                           (conj commits {:id cid :line i :role :reset :parents []
                                          :max-tx (long (:max-tx hdb)) :tx-range [c/tx0 (long (:max-tx hdb))]
                                          :records (get-in written [:manifest :stats :datom-count])})
@@ -4828,6 +4854,12 @@
               tl (:ident-timeline (manifest->source-meta lm))
               sref-db @wconn
               highs (if full? [(long (:max-tx (first entries)))] (mapv #(long (:max-tx %)) entries))
+              removals (group-by #(mg/commit-index-for-t highs (nth % 3))
+                                 (mapv (fn [r] (let [r (->> r (resolve-sysrefs sids)
+                                                            (resolve-attr-refs sref-db tl))]
+                                                 (mman/validate-record! r)
+                                                 r))
+                                       (read-removals ldir (:removals line))))
               commit-opts (fn [k]
                             (let [e (nth entries k)
                                   mp (mapv #(get @cmap %) (:parents e))]
@@ -4837,7 +4869,8 @@
                                                 {:error :import/graph-replay-order :commit (:id e)})))
                               (cond-> {}
                                 (or full? (= :merge (:role e))) (assoc :merge-parents (set mp))
-                                full? (assoc :base (:db init)))))
+                                full? (assoc :base (:db init))
+                                (seq (get removals k)) (assoc :removals (get removals k)))))
               apply! (fn [k recs]
                        ;; returns the channel / value of the commit; awaited by the caller
                        (replay-commit! wconn recs (commit-opts k) sids opts))

@@ -2229,6 +2229,10 @@
   ;;                   leaves it on the db for the commit loop. Present means
   ;;                   used, even when empty: a reset whose source parents were
   ;;                   all cut records none.
+  ;;   :removals       `[e a v t false]` records of `:db/noHistory` values the
+  ;;                   source removed without a trace in its history, applied
+  ;;                   BEFORE `entities` the way a transaction applies them: with
+  ;;                   no history.
   ;;   :base           index fields (`db/DB`'s) to load the records onto INSTEAD
   ;;                   of `old`'s content, keeping `old`'s config, store and
   ;;                   writer. A reset carries its full content, which is not a
@@ -2265,6 +2269,8 @@
                  (recur (next tx-groups) current result)))
              (cond-> result (seq current) (conj current))))
          start (if-let [base (:base commit-opts)] (merge old base) old)
+         removals (seq (:removals commit-opts))
+         segments (cond->> segments removals (cons ::removals))
          report
          (loop [remaining (seq segments)
                 db start
@@ -2272,12 +2278,15 @@
                 tx-data []
                 tempids {}]
            (if-let [segment (first remaining)]
-             (let [segment-report
+             (let [removals? (= ::removals segment)
+                   segment-report
                    (binding [sec/*durable-secondary-write-context* :commit]
-                     (core/load-entities-with db segment nil migration))]
+                     (if removals?
+                       (core/load-entities-with db (vec removals) nil (assoc migration :as-given? false))
+                       (core/load-entities-with db segment nil migration)))]
                (recur (next remaining)
                       (:db-after segment-report)
-                      (:migration segment-report)
+                      (dissoc (:migration segment-report) :as-given?)
                       (into tx-data (:tx-data segment-report))
                       (merge tempids (:tempids segment-report))))
              {:db-before old

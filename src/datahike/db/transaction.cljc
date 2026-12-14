@@ -2958,7 +2958,11 @@
   [initial-report initial-es]
   (loop [report (-> initial-report
                     ;; recorded data is stored as given, never netted
-                    (assoc ::as-given true)
+                    ;; `:as-given? false` on the mapping: the commit-graph
+                    ;; replay's noHistory removals, which apply as a
+                    ;; transaction would (no history for a :db/noHistory
+                    ;; attribute) because no history recorded them
+                    (assoc ::as-given (not (false? (get-in initial-report [:migration :as-given?]))))
                     (update :datahike/tx-ops #(or % #{}))
                     (update :db-after (comp db/db-transient db/without-snapshot)))
          es initial-es
