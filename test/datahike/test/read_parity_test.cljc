@@ -7,6 +7,7 @@
             [datahike.query :as q]
             [org.replikativ.persistent-sorted-set :as pss]
             [datahike.test.async #?(:clj :refer :cljs :refer-macros) [deftest-async]]
+            #?(:cljs [datahike.test.cold-index :as cold])
             [datahike.test.read-parity :as parity :refer [check-reads graph reach-rules]]))
 
 (defn- counted-attributes [db [query expected & args]]
@@ -49,6 +50,26 @@
     ;; The last stage receives two ?v values. It still needs ordinary costing.
     (is (contains? (counted-attributes db request) :name))
     (is (true? (<! (check-reads db [request]))))))
+
+#?(:cljs
+   (deftest-async singleton-entity-seeks
+     (let [snapshot (cold/snapshot-db! (graph))]
+       ;; Check the physical index, including when using the relational resolver.
+       ;; A single entity can have several matching datoms.
+       (doseq [reference? [false true]
+               [query inputs expected indexes]
+               [['[:find ?e ?n :where [?e :code "A"] [?e :name ?n]] []
+                 #{[1 "Ada"]} #{:avet :eavt}]
+                ['[:find ?e ?t :where [?e :code "A"] [?e :tags ?t]] []
+                 #{[1 "a"] [1 "b"] [1 "c"]} #{:avet :eavt}]
+                ['[:find ?n :in $ ?e :where [?e :name ?n]] [2] #{["Beth"]} #{:eavt}]
+                ['[:find ?e ?n :in $ [?e ...] :where [?e :name ?n]] [[1 2]]
+                 #{[1 "Ada"] [2 "Beth"]} #{:aevt}]]]
+         (let [{:keys [db reads]} (cold/restore-db snapshot)
+               result (<! (binding [q/*disable-planner* reference?]
+                            (cold/run (d/q {:query query :args (into [db] inputs) :sync? false}))))]
+           (is (= expected (:value result)) (pr-str [query reference? result]))
+           (is (= indexes (set (map first @reads))) (pr-str [query reference? @reads])))))))
 
 (deftest-async dependent-scans
   (is (true? (<! (check-reads (graph)

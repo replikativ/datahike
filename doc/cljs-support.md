@@ -143,6 +143,32 @@ that clause. The caller's source applies again after the clause returns.
 Rules can also have repeated arguments, caller-supplied inputs and
 branches with predicates or database function bindings.
 
+### How a suspendable query runs
+
+The direct and suspendable paths share the logical planner, physical
+lowering, scan bounds, tuple filters, relation operations and result
+collection. Pull uses one frame machine for both read modes. The direct
+executor can fuse a group of patterns into a cursor loop. The suspendable
+driver expands the group into scans and joins so it can wait for missing
+pages between steps. It uses metadata for planning and checks the bindings
+available at each step.
+
+For example, consider the following query.
+
+```clojure
+(d/q {:query '[:find ?e ?name
+               :where [?e :code "C1"] [?e :name ?name]]
+      :args [db] :sync? false})
+```
+
+With an indexed unique code, the first scan can look up the code in AVET.
+If it produces a single numeric entity ID, the next scan can read that
+entity's name in EAVT. The variable `?e` remains in the relation. A
+many-valued attribute still returns every matching value. The planned
+driver and the relational resolver use the same check. A cardinality
+estimate of one is insufficient. Multiple bound rows can still require
+an attribute scan, and pushed value ranges keep their original bounds.
+
 When a plan has fixed scans, the executor materializes them once per
 rule call and runs the shared fixpoint evaluator. A bound endpoint can
 still require reading an entire edge relation. For more complex bindings

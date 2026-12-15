@@ -6650,16 +6650,28 @@
          (dbi/scan db :aevt from to (comp (filter #(= eid (:v %))) (take 1)) opts)))))
 
 #?(:cljs
+   (defn- entity-seek
+     "Narrow the physical slice only. The original variable still participates
+      in projection and the ordinary join. Never infer a singleton from cost."
+     [ctx clause]
+     (let [e (first clause)
+           eid (if (analyze/free-var? e)
+                 (some (fn [{:keys [attrs tuples]}]
+                         (when-let [i (get attrs e)]
+                           (when (= 1 (count tuples))
+                             (rel/tget (first tuples) i))))
+                       (:rels ctx))
+                 e)]
+       (when (and (integer? eid) (<= 1 eid emax))
+         (assoc (vec clause) 0 eid)))))
+
+#?(:cljs
    (defn read-pattern
      "One scan and join for the relational resolver. Its clause order and
       bindings are already fixed, so it needs only physical index selection."
      [ctx db pattern slots stable within]
-     (let [[e a v] pattern
-           ;; A tabled branch has at most one input row. Narrow the physical
-           ;; slice only. Keep the variable in the output for the ordinary join.
-           row (when stable (first (:rels ctx)))
-           eid (when-let [i (get (:attrs row) e)] (rel/tget (first (:tuples row)) i))
-           seek (if (dbu/numeric-entid? eid) (assoc pattern 0 eid) pattern)
+     (let [[_ a v] pattern
+           seek (or (entity-seek ctx pattern) pattern)
            index (plan/select-index {:e (first seek) :a a :v v}
                                     {:indexed? (and (not (symbol? a)) (dbu/indexing? db a))}
                                     true false)
@@ -6744,7 +6756,12 @@
                   (await (within bind-by-fn-strict ctx (conj (:clause op) '_)))
 
                   (= :pattern-scan (:op op))
-                  (let [rows (await (within async-scan source op (:cancel ctx) demand))
+                  ;; AVET bounds can enforce value predicates. Only replace a
+                  ;; plain attribute scan, keeping the original join columns.
+                  (let [seek (when (and (= :aevt (:index op)) (empty? (:pushdown-preds op)))
+                               (entity-seek ctx (:clause op)))
+                        physical (if seek (assoc op :index :eavt ::seek seek) op)
+                        rows (await (within async-scan source physical (:cancel ctx) demand))
                         slots (join-slots ctx source op)]
                     (await (join-rows ctx source slots rows within)))
                   :else (within execute-plan {:ops [op]} ctx db))]
