@@ -25,7 +25,7 @@
 
 (set! *warn-on-reflection* true)
 
-(def root "/tmp/claude-1000/s/839189501123/scratchpad/ci-stores")
+(def root "/home/christian-weilbach/Development/datahike/.claude/worktrees/mem-study/.internal/stores/commit-index")
 
 (defn del-tree! [^File f]
   (when (.exists f) (doseq [c (reverse (file-seq f))] (.delete ^File c))))
@@ -244,6 +244,7 @@
                   (>= (inc (count gap)) (:K st)))
         cid (UUID/randomUUID)
         rec {:id cid :parents (vec parents) :branch branch :line line :seq sq
+             :gen (inc (reduce max 0 (map #(:gen (recs %) 0) parents)))
              :max-tx max-tx :inst inst :ckpt? ckpt? :gap (if ckpt? [] gap)}
         stats (:stats st)
         before @stats
@@ -325,8 +326,9 @@
   [st cid]
   (let [store (:store st)
         rec (k/get store cid nil {:sync? true})
-        gap (mapv #(k/get store % nil {:sync? true}) (:gap rec))
-        lines (k/get store (:lines (:roots rec)) nil {:sync? true})]
+        ;; one parallel batch: the gap's records and the lines blob
+        [lines & gap] (doall (pmap #(k/get store % nil {:sync? true})
+                                   (cons (:lines (:roots rec)) (:gap rec))))]
     [(view-from st rec lines gap) 2]))
 
 (defn clear-cache! [st] (locking (:cache st) (.clear ^LinkedHashMap (:cache st))))
@@ -527,3 +529,209 @@
        :as-of-tx-of-m1 (get {(:id m0) :m0 (:id m1) :m1 (:id m2) :m2 (:id r) :r (:id r1) :r1}
                             (some-> (as-of v 3 (:max-tx m1)) (nth 2)))
        :walk-agrees (= (bf-as-of (:recs st) (:id r1) 3 (:max-tx m1)) (some-> (as-of v 3 (:max-tx m1)) (nth 2)))})))
+
+;; ---------------------------------------------------------------- histories for measurement
+
+(defn hist-single [label n opts]
+  (let [s (new-sim label opts)]
+    (fork! s :main nil)
+    (dotimes [_ n] (commit! s :main))
+    s))
+
+(defn hist-branches
+  "10k main commits; 100 branches forked at random points of main, 100 commits each;
+   with merge? each branch is merged back into main's head after its commits."
+  [label merge? {:keys [n-main n-br per-br] :or {n-main 10000 n-br 100 per-br 100} :as opts}]
+  (let [s (new-sim label opts) r (Random. 11)]
+    (fork! s :main nil)
+    (let [main (vec (for [_ (range n-main)] (:id (commit! s :main))))]
+      (doseq [i (range n-br)]
+        (let [b (keyword (str "b" i))]
+          (fork! s b (nth main (.nextInt r (count main))))
+          (dotimes [_ per-br] (commit! s b))
+          (when merge? (merge! s :main [(get-in @s [:heads b])])))))
+    s))
+
+(defn hist-pingpong
+  "Two long-lived branches; each commit goes to a random one; every `every` commits
+   one is merged into the other, alternating direction."
+  [label n {:keys [every] :or {every 50} :as opts}]
+  (let [s (new-sim label opts) r (Random. 13)]
+    (fork! s :a nil)
+    (commit! s :a)
+    (fork! s :b (get-in @s [:heads :a]))
+    (dotimes [i n]
+      (commit! s (if (zero? (.nextInt r 2)) :a :b))
+      (when (zero? (mod (inc i) every))
+        (let [[into from] (if (even? (quot i every)) [:a :b] [:b :a])]
+          (merge! s into [(get-in @s [:heads from])]))))
+    s))
+
+(defn record-overhead
+  "Bytes the index fields (position, the three index roots) add to a stored record,
+   over a sample of records: [avg-with avg-without]."
+  [st n]
+  (let [r (Random. 3) recs (vec (vals (:recs st))) store (:store st)
+        sample (repeatedly n #(nth recs (.nextInt r (count recs))))
+        sz (fn [v] (let [kk (UUID/randomUUID)]
+                     (k/assoc store kk v {:sync? true})
+                     (let [b (flen (:path st) kk)] (k/dissoc store kk {:sync? true}) b)))
+        clean #(dissoc % ::lines)
+        with (map #(sz (clean %)) sample)
+        without (map #(sz (dissoc (clean %) :line :seq :roots :gen)) sample)
+        with (map #(sz (dissoc (clean %) :gen)) sample)]
+    [(double (/ (reduce + with) n)) (double (/ (reduce + without) n))]))
+
+(defn summary [s]
+  (let [st @s log (:log st) n (count log)
+        cks (filter :ckpt? log) merges (filter :merge? log) plain-cks (remove :merge? cks)
+        avg (fn [xs f] (if (seq xs) (/ (double (reduce + (map f xs))) (count xs)) 0.0))
+        idx-bytes (fn [e] (+ (:node-bytes e) (:lines-bytes e)))
+        [rw rwo] (record-overhead st 300)]
+    {:commits n :checkpoints (count cks) :merges (count merges)
+     :K (:K st) :bf (:bf st)
+     :rec-bytes-avg (avg log :rec-bytes)
+     :rec-index-fields-bytes (- rw rwo)
+     :node-bytes-per-ckpt (avg cks idx-bytes)
+     :node-writes-per-ckpt (avg cks :node-writes)
+     :node-bytes-per-plain-ckpt (avg plain-cks idx-bytes)
+     :node-writes-per-plain-ckpt (avg plain-cks :node-writes)
+     :index-bytes-per-commit (+ (/ (double (reduce + (map idx-bytes log))) n) (- rw rwo))
+     :merge {:n (count merges) :inserted (avg merges :inserted) :node-writes (avg merges :node-writes)
+             :bytes (avg merges idx-bytes) :ms (avg merges :ms)
+             :ms-max (reduce max 0 (map :ms merges))}
+     :ckpt-ms (avg plain-cks :ms)}))
+
+(defn drop-sim! [s] (del-tree! (io/file (:path @s))))
+
+;; ---------------------------------------------------------------- cold reads
+
+(defn- node-reads [st] (:node-reads @(:stats st) 0))
+(defn- ms-since [t0] (/ (- (System/nanoTime) t0) 1e6))
+
+(defn cold-as-of
+  "As-of txInstant T on `head`'s lineage, cold: through the index and by a parent walk.
+   Round trips: record, then gap records + lines blob as one batch, then each node read."
+  [st head T]
+  (clear-cache! st)
+  (let [store (:store st)
+        n0 (node-reads st) t0 (System/nanoTime)
+        [v rt] (open-view st head)
+        row (as-of v 4 T)
+        t-idx (ms-since t0) nr (- (node-reads st) n0)
+        t1 (System/nanoTime)
+        [hit reads] (loop [c head n 0]
+                      (if-not c [nil n]
+                              (let [rec (k/get store c nil {:sync? true})]
+                                (if (<= (long (:inst rec)) T) [c (inc n)] (recur (first (:parents rec)) (inc n))))))
+        t-walk (ms-since t1)]
+    (assert (= hit (some-> row (nth 2))) "as-of mismatch")
+    {:idx-rt (+ rt nr) :idx-node-reads nr :idx-gap (count (:gap-rows v)) :idx-ms t-idx :walk-rt reads :walk-ms t-walk}))
+
+(defn cold-log
+  "Commit log from a to b (a first-parent ancestor of b): index vs walk."
+  [st a b]
+  (clear-cache! st)
+  (let [store (:store st)
+        n0 (node-reads st) t0 (System/nanoTime)
+        [v rt] (open-view st b)
+        ar (k/get store a nil {:sync? true})          ;; in the same batch as b's gap
+        ids (mapv #(nth % 2) (commit-log v [(:line ar) (:seq ar)] [(:line v) (:seq v)]))
+        t-idx (ms-since t0) nr (- (node-reads st) n0)
+        t1 (System/nanoTime)
+        walk (loop [c b acc ()] (let [rec (k/get store c nil {:sync? true}) acc (cons c acc)]
+                                  (if (= c a) (vec acc) (recur (first (:parents rec)) acc))))
+        t-walk (ms-since t1)]
+    (assert (= ids walk) "log mismatch")
+    {:n (count ids) :idx-rt (+ rt nr) :idx-node-reads nr :idx-ms t-idx :walk-rt (count walk) :walk-ms t-walk}))
+
+(defn cold-merge-base
+  "Merge base of two commits: index (both views opened in one batch) vs a generation-
+   ordered paint walk, counted until the first commit reached from both sides (a lower
+   bound on what the walk reads)."
+  [st h1 h2]
+  (clear-cache! st)
+  (let [store (:store st)
+        n0 (node-reads st) t0 (System/nanoTime)
+        [v1 _] (open-view st h1) [v2 _] (open-view st h2)
+        mb (merge-base v1 v2)
+        t-idx (ms-since t0) nr (- (node-reads st) n0)
+        t1 (System/nanoTime)
+        rd (fn [c] (k/get store c nil {:sync? true}))
+        [first-common reads]
+        (loop [q (sorted-set-by #(compare [(:gen %2) (str (:id %2))] [(:gen %1) (str (:id %1))]) (rd h1) (rd h2))
+               paint {h1 #{1} h2 (conj (if (= h1 h2) #{1} #{}) 2)} n 2]
+          (let [top (first q) q (disj q top) p (paint (:id top))]
+            (if (= p #{1 2}) [(:id top) n]
+                (let [[q paint n] (reduce (fn [[q paint n] pc]
+                                            (let [old (paint pc)]
+                                              (if old [q (update paint pc into p) n]
+                                                  [(conj q (rd pc)) (assoc paint pc p) (inc n)])))
+                                          [q paint n] (:parents top))]
+                  (recur q paint n)))))
+        t-walk (ms-since t1)]
+    (assert (contains? mb first-common) "merge-base mismatch")
+    {:idx-rt (+ 2 nr) :idx-node-reads nr :idx-ms t-idx :walk-rt reads :walk-ms t-walk}))
+
+;; ---------------------------------------------------------------- driver
+
+(defn- med [xs] (let [v (vec (sort xs))] (when (seq v) (nth v (quot (count v) 2)))))
+(defn- medians [rs] (into {} (for [kk (keys (first rs))] [kk (med (map kk rs))])))
+
+(defn first-parent-chain [recs h]
+  (loop [c h acc []] (if c (recur (first (:parents (recs c))) (conj acc c)) acc)))
+
+(defn cold-suite
+  "Median cold costs on `head`: as-of at random points, logs of 100 and 1000 commits."
+  [s head nq]
+  (let [st @s recs (:recs st) r (Random. 21)
+        fp (first-parent-chain recs head)
+        n (count fp)
+        asof (vec (for [_ (range nq)]
+                    (let [c (nth fp (.nextInt r n))] (cold-as-of st head (:inst (recs c))))))
+        logs (fn [len] (vec (for [_ (range (max 3 (quot nq 2)))
+                                  :let [i (.nextInt r (- n len))]]
+                              (cold-log st (nth fp (+ i len -1)) (nth fp i)))))]
+    {:as-of (medians asof) :log100 (medians (logs 100)) :log1000 (when (> n 2000) (medians (logs 1000)))}))
+
+(defn merge-sweep
+  "Main of n-main commits; a branch forked at its head, n commits on it, main advances 10,
+   merge the branch into main. Per n: the merge's log entry."
+  [ns opts]
+  (vec (for [n ns]
+         (let [s (new-sim (str "sweep-" n) opts)]
+           (fork! s :main nil)
+           (dotimes [_ 2000] (commit! s :main))
+           (fork! s :br (get-in @s [:heads :main]))
+           (dotimes [_ n] (commit! s :br))
+           (dotimes [_ 10] (commit! s :main))
+           (merge! s :main [(get-in @s [:heads :br])])
+           (let [e (last (:log @s))] (drop-sim! s)
+                (assoc (select-keys e [:inserted :node-writes :node-bytes :lines-bytes :ms]) :lacks n))))))
+
+(defn run-all! [out]
+  (let [w (fn [x] (spit out (str (pr-str x) "\n") :append true))]
+    (doseq [K [10 50 200 1000]]
+      (doseq [[nm mk] [["single-10k" #(hist-single "m" 10000 %)]
+                       ["single-100k" #(hist-single "m" 100000 %)]
+                       ["branches" #(hist-branches "m" false %)]
+                       ["branches-merged" #(hist-branches "m" true %)]
+                       ["pingpong-10k" #(hist-pingpong "m" 10000 %)]]]
+        (let [t0 (System/nanoTime) s (mk {:K K :bf 512}) secs (/ (- (System/nanoTime) t0) 1e9)
+              sm (assoc (summary s) :hist nm :build-secs secs)
+              cold (case nm
+                     "single-100k" (cold-suite s (get-in @s [:heads :main]) 15)
+                     "branches" (let [st @s r (Random. 5) hs (vec (vals (:heads st)))
+                                      pick #(nth hs (.nextInt r (count hs)))]
+                                  {:branch-as-of (cold-suite s (get-in st [:heads :b17]) 9)
+                                   :merge-base (medians (for [_ (range 9)] (cold-merge-base st (pick) (pick))))})
+                     "pingpong-10k" (let [st @s]
+                                      {:merge-base (medians [(cold-merge-base st (get-in st [:heads :a]) (get-in st [:heads :b]))])
+                                       :as-of (cold-suite s (get-in st [:heads :a]) 9)})
+                     nil)]
+          (w (cond-> sm cold (assoc :cold cold)))
+          (drop-sim! s))))
+    (w {:merge-sweep (merge-sweep [10 100 1000 10000] {:K 50 :bf 512})})
+    (doseq [bf [64 128]]
+      (let [s (hist-single "m" 10000 {:K 50 :bf bf})] (w (assoc (summary s) :hist "single-10k")) (drop-sim! s)))
+    (w :done)))
