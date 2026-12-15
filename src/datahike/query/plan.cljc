@@ -1967,6 +1967,11 @@
      :clause (:clause clause-info)
      :rule-name rule-name
      :call-args call-args
+     ;; rel-dedup-into! stores every accumulator in head order. Rename
+     ;; those positions once, including gaps left by literal arguments.
+     :call-attrs (reduce-kv (fn [m i arg]
+                              (if (analyze/free-var? arg) (assoc m arg i) m))
+                            {} call-args)
      :checks (rule-call-checks call-args)
      :mode mode
      :vars (:vars clause-info)

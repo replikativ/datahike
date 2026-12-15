@@ -72,6 +72,10 @@
                     '[[(linked ?e) [[:code "A"] :friend ?e]]]]
                    ['[:find ?a :in $ % ?b :where (reach ?a ?b)] #{[1] [2]} reach-rules [:code "B"]]
                    ['[:find ?a :in $ % [?b ...] :where (reach ?a ?b)] #{[1] [2]} reach-rules [[:code "B"] [:code "A"]]]
+                   ;; The literal occupies column zero. ?b still reads column one.
+                   ['[:find ?a ?b :in $ % :where (reach ?a ?b)] #{[1 4] [4 5] [1 5]}
+                    '[[(reach ?a ?b) [?a :part ?b]]
+                      [(reach ?a ?b) [?a :part ?c] (reach 4 ?b)]]]
                    ['[:find ?a ?b :in $ % :where (reach ?a ?b)] #{[1 2] [1 3] [2 1]}
                     '[[(reach ?a ?b) [?a :friend ?b]]
                       [(reach ?a ?b) [?a :friend ?c] [?c :friend ?b] (reach ?c 99)]]]])))))

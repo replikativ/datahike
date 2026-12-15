@@ -5810,9 +5810,7 @@
                   ;; Propagate magic demand from base results
                            (when (and magic-demand (= rn rule-name))
                              (extract-demand-values delta-rel magic-prop-pos magic-demand init-batch))
-                           [rn {:head-vars head-vars
-                                :main-rel delta-rel
-                                :delta-rel delta-rel}])))
+                           [rn {:main delta-rel :delta delta-rel}])))
                   scc-rule-names)
             ;; The demand as a one-column relation, grown incrementally: a
             ;; single-element tuple per demanded value, mirroring the demand
@@ -5848,7 +5846,7 @@
                                      (when (seq new)
                                        (vswap! demand-seen into new)
                                        new)))
-                    any-delta? (some (fn [[_ s]] (seq (:tuples (:delta-rel s)))) states)
+                    any-delta? (some (fn [[_ s]] (seq (:tuples (:delta s)))) states)
                     ;; Base facts for the newly demanded input tuples. Without
                     ;; these the next round's lookup has nothing to match.
                     states (if (seq fresh-demand)
@@ -5862,29 +5860,21 @@
                                                 d (rel-dedup-into! seeded head-vars (get seen-sets rn))]
                                             [rn (if (seq (:tuples d))
                                                   (-> st
-                                                      (update :main-rel rel/sum-rel d)
-                                                      (update :delta-rel rel/sum-rel d))
+                                                      (update :main rel/sum-rel d)
+                                                      (update :delta rel/sum-rel d))
                                                   st)])))
                                    states)
                              states)
                     any-delta? (or any-delta?
-                                   (some (fn [[_ s]] (seq (:tuples (:delta-rel s)))) states))]
+                                   (some (fn [[_ s]] (seq (:tuples (:delta s)))) states))]
                 (if (not any-delta?)
                   states
                   (let [;; The demand delta produced this round, consumed next round
                         next-batch (when magic-demand
                                      #?(:clj (java.util.ArrayList. 16) :cljs nil))
-                        ;; Build accumulators for ALL SCC rules
-                        acc-map
-                        (into {}
-                              (map (fn [[rn s]]
-                                     (let [hv (:head-vars s)]
-                                       [rn {:main (:main-rel s)
-                                            :delta (:delta-rel s)
-                                            :output-vars hv}])))
-                              states)
+                        ;; Every branch reads the same immutable previous round.
                         base-aug-ctx (-> body-ctx
-                                         (assoc :rule-accumulators acc-map)
+                                         (assoc :rule-accumulators states)
                                          (demand-ctx (when demand-seen @demand-seen)))
                         ;; Push the accumulated demand into the recursive scan so
                         ;; the ground var is pruned BEFORE expansion (not filtered
@@ -5921,7 +5911,7 @@
                                   ;; Instead of full index scan + hash-join, iterate delta tuples
                                   ;; and do reverse AVET lookups — O(delta) instead of O(all-edges)
                                            delta-state (get states rn)
-                                           delta-size (count (:tuples (:delta-rel delta-state)))
+                                           delta-size (count (:tuples (:delta delta-state)))
                                   ;; Use delta-driven when delta is small enough that
                                   ;; point lookups beat full scan + hash-join.
                                   ;; Heuristic: delta-driven wins when delta is very small.
@@ -6000,7 +5990,7 @@
                                            rec-rel (if use-delta-driven?
                                             ;; Delta-driven: for each delta(?t,?y), AVET lookup ?x
                                                      (or (delta-driven-expand db head-vars base-scan-attr
-                                                                              (:delta-rel delta-state)
+                                                                              (:delta delta-state)
                                                                               0 1)
                                                          (rel/->Relation (zipmap head-vars (range)) []))
                                             ;; Normal: full branch plan execution
@@ -6024,13 +6014,11 @@
                                            _ (when (and magic-demand (= rn rule-name))
                                                (extract-demand-values delta-rel magic-prop-pos magic-demand next-batch))
                                   ;; Accumulate main by summing with delta
-                                           old-main (:main-rel (get states rn))
+                                           old-main (:main (get states rn))
                                            new-main (if (seq (:tuples delta-rel))
                                                       (rel/sum-rel old-main delta-rel)
                                                       old-main)]
-                                       [rn {:head-vars head-vars
-                                            :main-rel new-main
-                                            :delta-rel delta-rel}])))
+                                       [rn {:main new-main :delta delta-rel}])))
                               scc-rule-names)]
                     (recur new-states next-batch
                            (if magic-demand
@@ -6040,7 +6028,7 @@
                              demand-tuples))))))
             ;; Extract result for the called rule
             called-state (get final-states rule-name)
-            main-rel (:main-rel called-state)
+            main-rel (:main called-state)
             filtered-tuples (rule-call-tuples (:tuples main-rel) (plan/rule-call-checks call-args))
             ;; Project to only the output vars (free vars from call-args)
             output-vars (vec (filter analyze/free-var? call-args))
@@ -7090,20 +7078,11 @@
                           (when-let [dvars (:demand-vars op)]
                             (when-let [ts (ctx-demand-tuples (:rels ctx) dvars)]
                               (vswap! sink into ts))))
-                      acc-map (get-in ctx [:rule-accumulators (:rule-name op)])
-                      acc-rel (when acc-map
-                                (get acc-map (:mode op)))
-                    ;; Map accumulator output-vars to call-args vars
+                      state (get (:rule-accumulators ctx) (:rule-name op))
+                      acc-rel (get state (:mode op))
                       mapped-rel (when acc-rel
-                                   (let [acc-vars (:output-vars acc-map)
-                                         call-args (:call-args op)
-                                       ;; Build attr mapping: call-arg-var → position in acc-rel
-                                         new-attrs (into {}
-                                                         (keep (fn [[acc-var call-var]]
-                                                                 (when (analyze/free-var? call-var)
-                                                                   [call-var (get (:attrs acc-rel) acc-var)])))
-                                                         (map vector acc-vars call-args))]
-                                     (rel/->Relation new-attrs (rule-call-tuples (:tuples acc-rel) (:checks op)))))]
+                                   (rel/->Relation (:call-attrs op)
+                                                   (rule-call-tuples (:tuples acc-rel) (:checks op))))]
                   (recur (if mapped-rel
                            (update ctx :rels rel/collapse-rels mapped-rel)
                            ctx)
