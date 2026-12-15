@@ -207,6 +207,15 @@
    :sum   (add64 (:sum a) (:sum b))
    :count (+ (long (:count a)) (long (:count b)))})
 
+(defn subtract
+  "The accumulator of the records of `a` without those of `b`, which must be
+   among them: xor is its own inverse, and the sum wraps."
+  [a b]
+  {:xor   (xor64 (:xor a) (:xor b))
+   :sum   #?(:clj (unchecked-subtract (long (:sum a)) (long (:sum b)))
+             :cljs (.subtract ^Long (:sum a) ^Long (:sum b)))
+   :count (- (long (:count a)) (long (:count b)))})
+
 (defn finalize
   "Render an accumulator to the manifest shape: unsigned hex xor + hex sum + count."
   [acc]

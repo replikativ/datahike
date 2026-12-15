@@ -4388,15 +4388,42 @@
         renamed (not-empty (set (keys (mman/dump-timeline db true))))]
     (mapv #(datom->record db sys-ents sidents nil renamed %) datoms)))
 
+(defn- live-records
+  "`db`'s current datoms of `attrs`, as the records an export of `db`
+   carries. Range reads on those attributes only."
+  [db attrs]
+  (removal-records db (vec (for [a (sort attrs) dm (api/datoms db :aevt a)] dm))))
+
+(defn- live-acc
+  "The accumulator of `records` (encoded) at or below `th`."
+  [records th]
+  (reduce (fn [acc r]
+            (if (<= (long (nth r 3)) (long th)) (dig/add-record acc (mcbor/encode-record r)) acc))
+          (dig/accumulator) records))
+
+(defn- retained-digest
+  "The digest of `db`'s history records at or below `th`, without the CURRENT
+   values of `live-attrs` (`:db/noHistory` attributes): those no history
+   records, and they are compared on their own (`nh-new-ok?`, the removals).
+   The history such an attribute retained from before it became noHistory
+   stays in, so a purge of it shows. One scan."
+  [db th live-attrs]
+  (let [tap (digest-tap [th] #{})]
+    (run! #(tap-record! tap %) (export-records db {:history? true}))
+    (dig/finalize (dig/subtract (get @(:accs tap) th) (live-acc (live-records db live-attrs) th)))))
+
 (defn- start-checks
   "Everything the check needs from each candidate start: its history digest
    (one scan), the noHistory removals and the noHistory rule (range reads on
-   those attributes only). `{cand {:digest :excluded :removals :viable?}}`.
+   those attributes only). `{cand {:digest :live-attrs :removals :viable?}}`.
 
-   The digest leaves out the attributes that are `:db/noHistory` at BOTH ends.
-   One that changed its policy inside the line stays in: a value it lost
-   without history while it was noHistory then shows as a mismatch, and the
-   line is cut there instead of replaying a value that is gone."
+   The digest leaves out the CURRENT values of the attributes that are
+   `:db/noHistory` at BOTH ends (`:live-attrs`), and keeps the history they
+   retained from before they became noHistory: a purge of that history
+   inside the line shows as a mismatch. An attribute that changed its policy
+   inside the line stays in whole: a value it lost without history while it
+   was noHistory then shows as a mismatch, and the line is cut there instead
+   of replaying a value that is gone."
   [store commits cands end-db opts]
   (async+sync
    (:sync? opts) *default-sync-translation*
@@ -4407,9 +4434,9 @@
               pt (long (:max-tx (get commits p)))
               end-nh (nh-attrs end-db)
               both (into #{} (filter end-nh) (nh-attrs sdb))
-              digest (get (history-digests sdb [pt] both true) pt)]
+              digest (retained-digest sdb pt both)]
           (recur (next cs)
-                 (assoc out p {:digest digest :excluded both
+                 (assoc out p {:digest digest :live-attrs both
                                :nh-union (into (nh-attrs sdb) end-nh)
                                :viable? (nh-new-ok? sdb end-db pt)
                                :removals (nh-removals sdb end-db both)
@@ -4434,8 +4461,8 @@
    (go-try-
     (let [edb (<?- (commit-db store end-id opts))
           checks (<?- (start-checks store commits cands edb opts))
-          end-digests (into {} (for [[p {:keys [excluded threshold]}] checks]
-                                 [p (get (history-digests edb [threshold] excluded true) threshold)]))]
+          end-digests (into {} (for [[p {:keys [live-attrs threshold]}] checks]
+                                 [p (retained-digest edb threshold live-attrs)]))]
       (mg/choose-first-parent commits (passing checks end-digests))))))
 
 ;; --- writing a line ----------------------------------------------------------
@@ -4457,10 +4484,13 @@
      * the records per commit, for the manifest;
      * with `exact-excluded`, an accumulator per commit of the records it
        adds, outside those attributes, for `inner-commits-exact?`;
+     * a reified reference (`:dh.ref/temporal`) that pins a commit of
+       `graph-commits` fails the export: the restore gives that commit a new
+       id, and the reference would name the old one;
      * only the records after `floor` pass on."
-  [{:keys [floor checks highs state count-excluded exact-excluded]}]
-  (let [taps (into {} (for [[p {:keys [excluded threshold]}] checks]
-                        [p (digest-tap [threshold] excluded)]))
+  [{:keys [floor checks highs state count-excluded exact-excluded graph-commits]}]
+  (let [taps (into {} (for [[p {:keys [threshold]}] checks]
+                        [p (digest-tap [threshold] #{})]))
         all (digest-tap [all-t] #{})
         ;; per commit, the history records of attributes outside
         ;; `count-excluded`: what each commit should hold, as the end sees it
@@ -4474,6 +4504,19 @@
                              (not (contains? exact-excluded (nth r 1))))
                     (vswap! state update-in [:buckets (mg/commit-index-for-t highs (nth r 3))]
                             (fnil dig/add-record (dig/accumulator)) (mcbor/encode-record r))))
+        ref! (fn [r]
+               (when (and (seq graph-commits) (= :dh.ref/temporal (nth r 1)) (string? (nth r 2)))
+                 (when-let [[_ u] (re-find #"(?:^|&)commit=([0-9a-fA-F-]{36})" (nth r 2))]
+                   (let [c (parse-uuid u)]
+                     (when (contains? graph-commits c)
+                       (throw (ex-info (str "export-graph: entity " (nth r 0) " is a reified reference "
+                                            "pinning commit " c " of the exported graph (:dh.ref/temporal "
+                                            (pr-str (nth r 2)) "). A restore gives that commit a new id, "
+                                            "and the reference would still name the old one; references "
+                                            "are not translated. Export without that reference, or use "
+                                            "export-db.")
+                                       {:error :export/graph-commit-reference
+                                        :entity (nth r 0) :commit c})))))))
         count! (fn [r]
                  (when (seq highs)
                    (vswap! state update-in [:counts (mg/commit-index-for-t highs (nth r 3))]
@@ -4486,6 +4529,7 @@
         ([acc r]
          (doseq [tap (vals taps)] (tap-record! tap r))
          (tap-record! all r)
+         (ref! r)
          (hist! r)
          (bucket! r)
          (when (and (contains? #{:db/valueType :db/cardinality} (nth r 1)) (nth r 4))
@@ -4502,7 +4546,7 @@
    (:sync? opts) *default-sync-translation*
    (go-try-
     (let [state (volatile! {:attrs #{} :counts {}})
-          xf (line-xform (assoc xopts :state state))
+          xf (line-xform (assoc xopts :state state :graph-commits (::graph-commits opts)))
           manifest (<?- (export-db* db dir
                                     (-> (select-keys opts [:sync? :chunk-size :sort-buffer :compression
                                                            :progress-fn])
@@ -4551,9 +4595,15 @@
                           {:error :import/graph-damaged :file (:file entry)})))
         rs))))
 
-(defn- end-digests-of [state checks]
-  (into {} (for [[p tap] (:taps state)]
-             [p (get (tap-result tap) (:threshold (get checks p)))])))
+(defn- end-digests-of
+  "The end's half of each candidate's check, as `retained-digest` forms it:
+   the line scan's digest without the end's current values of the
+   candidate's `:live-attrs`."
+  [state checks edb]
+  (into {} (for [[p tap] (:taps state)
+                 :let [{:keys [threshold live-attrs]} (get checks p)]]
+             [p (dig/finalize (dig/subtract (get @(:accs tap) threshold)
+                                            (live-acc (live-records edb live-attrs) threshold)))])))
 
 (defn- line-entry
   "The manifest's description of one written line."
@@ -4593,10 +4643,12 @@
    the temporal datoms, plus the live datoms of cardinality-many attributes,
    which never reach the temporal index (`history/temporal-from-eavt-sorted`
    says why). For an attribute that is not `:db/noHistory`, that is its whole
-   history. From the subtree counts, O(#attributes log n); nil when the
-   indexes have none (then only the point reads vouch for the commits inside
-   a line)."
-  [db excluded]
+   history. For an attribute of `temporal-only` (`:db/noHistory` at both ends
+   of the line) only its temporal datoms count: the history it retained, not
+   its current values. From the subtree counts, O(#attributes log n); nil
+   when the indexes have none (then only the point reads vouch for the
+   commits inside a line)."
+  [db excluded temporal-only]
   (let [taevt (:temporal-aevt db)
         aevt (:aevt db)]
     (when (and taevt (di/-has-subtree-counts? taevt) (di/-has-subtree-counts? aevt))
@@ -4606,7 +4658,8 @@
                                     :when (and (keep? a) (not (contains? excluded a)))]
                                 n)))]
         (+ (long (sum (ddb/attr-counts db taevt (:temporal-eavt db) true) any?))
-           (long (sum (ddb/attr-counts db aevt (:eavt db) false) many)))))))
+           (long (sum (ddb/attr-counts db aevt (:eavt db) false)
+                      #(and (contains? many %) (not (contains? temporal-only %))))))))))
 
 (defn- inner-commits-hold?
   "Whether every commit of `ids` holds what the line's end says it held: the
@@ -4617,19 +4670,19 @@
    commit whose content a `force-branch!` replaced, shows here while the
    line's two ends agree, as long as it changes the count. True when the
    store has no subtree counts."
-  [store commits ids hist excluded opts]
+  [store commits ids hist excluded temporal-only opts]
   (async+sync
    (:sync? opts) *default-sync-translation*
    (go-try-
     (let [n (count ids)
           cum (vec (reductions + (map #(get hist % 0) (range n))))
-          end-own (history-count (<?- (commit-db store (peek ids) opts)) excluded)]
+          end-own (history-count (<?- (commit-db store (peek ids) opts)) excluded temporal-only)]
       (if (or (nil? end-own) (< n 2))
         true
         (let [offset (- (long end-own) (long (peek cum)))]
           (loop [k 0]
             (if (< k (dec n))
-              (let [own (history-count (<?- (commit-db store (nth ids k) opts)) excluded)]
+              (let [own (history-count (<?- (commit-db store (nth ids k) opts)) excluded temporal-only)]
                 (if (and own (not= (- (long own) (long (nth cum k))) offset))
                   false
                   (recur (inc k))))
@@ -4639,10 +4692,12 @@
   "The exact check of `:verify-commits? true`: every commit of `ids` but the
    last (the line's end, which the line's own check covers) has the history
    digest, over the attributes outside `excluded`, that the replay of the
-   line gives it: the end's records at or below the commit's `max-tx`. One
-   history scan per commit. `buckets` holds the end's records per commit
-   index (`line-xform`), folded here into each commit's prefix."
-  [store ids highs buckets excluded opts]
+   line gives it: the end's records at or below the commit's `max-tx`, as
+   `retained-digest` forms them (without the current values of
+   `live-attrs`). One history scan per commit. `buckets` holds the end's
+   records per commit index (`line-xform`) with the end's current values of
+   `live-attrs` already taken out, folded here into each commit's prefix."
+  [store ids highs buckets live-attrs opts]
   (async+sync
    (:sync? opts) *default-sync-translation*
    (go-try-
@@ -4651,7 +4706,8 @@
         (if (< k (dec n))
           (let [acc (dig/combine acc (get buckets k (dig/accumulator)))
                 th (nth highs k)
-                own (get (history-digests (<?- (commit-db store (nth ids k) opts)) [th] excluded true) th)]
+                kdb (<?- (commit-db store (nth ids k) opts))
+                own (retained-digest kdb th (into #{} (filter (nh-attrs kdb)) live-attrs))]
             (if (= own (dig/finalize acc))
               (recur (inc k) acc)
               false))
@@ -4679,11 +4735,18 @@
           tentative (when-not (= ::invalid placed) tentative)
           ldir (line-dir-name i)
           highs (mapv #(long (:max-tx (get commits %))) ids)
+          live-attrs (:live-attrs (get checks tentative))
           ;; `:db/txInstant` is noHistory too: its datoms are in no temporal
-          ;; index, so it is counted on neither side
-          count-excluded (when tentative (conj (:nh-union (get checks tentative)) :db/txInstant))
-          exact-excluded (when (and tentative (:verify-commits? opts))
-                           (:excluded (get checks tentative)))
+          ;; index, so it is counted on neither side. An attribute noHistory
+          ;; at one end only is left out; one noHistory at both is counted
+          ;; by the history it retained.
+          count-excluded (when tentative
+                           (conj (reduce disj (:nh-union (get checks tentative)) live-attrs) :db/txInstant))
+          exact-excluded (when (and tentative (:verify-commits? opts)) #{})
+          ;; the end's current values of `live-attrs`, per commit index: the
+          ;; line scan counts them, the inner checks leave them out
+          end-live (when tentative
+                     (group-by #(mg/commit-index-for-t highs (nth % 3)) (live-records edb live-attrs)))
           written (when tentative
                     (<?- (export-line! edb (fs/join dir ldir)
                                        {:floor start-max :checks checks :highs highs :history? true
@@ -4691,13 +4754,20 @@
                                         :exact-excluded exact-excluded}
                                        opts)))
           inner-ok? (or (nil? written)
-                        (and (<?- (inner-commits-hold? store commits ids (get-in written [:state :hist])
-                                                       count-excluded opts))
+                        (and (<?- (inner-commits-hold? store commits ids
+                                                       (reduce-kv (fn [m k rs] (update m k (fnil - 0) (count rs)))
+                                                                  (get-in written [:state :hist]) end-live)
+                                                       count-excluded live-attrs opts))
                              (or (nil? exact-excluded)
-                                 (<?- (inner-commits-exact? store ids highs (get-in written [:state :buckets])
-                                                            exact-excluded opts)))))
+                                 (<?- (inner-commits-exact?
+                                       store ids highs
+                                       (reduce-kv (fn [m k rs]
+                                                    (assoc m k (dig/subtract (get m k (dig/accumulator))
+                                                                             (live-acc rs all-t))))
+                                                  (get-in written [:state :buckets]) end-live)
+                                       live-attrs opts)))))
           choice (if written
-                   (mg/choose-first-parent commits (passing checks (end-digests-of (:state written) checks)))
+                   (mg/choose-first-parent commits (passing checks (end-digests-of (:state written) checks edb)))
                    (when (:ambiguous pick)
                      ;; several viable at the top: which of them really pass
                      (<?- (probe store commits cands end-id opts))))]
@@ -4967,6 +5037,7 @@
                            (swap! protections conj (quiet-root! db :ref rec graph-root-note)))
                          (recur (next cs)))))
                    (let [commits (<?- (gather-commits store root-cids opts))
+                         opts (assoc opts ::graph-commits (set (keys commits)))
                          ;; every captured head resolves: a manifest never
                          ;; names a head its dump lacks
                          _ (doseq [[b c] heads]
@@ -5445,6 +5516,20 @@
     (when (has-user-datoms? @conn)
       (throw (ex-info "Target database is not empty. A commit-graph dump replays into an empty database."
                       {:error :import/non-empty-target})))
+    ;; the replay builds the graph from the target's `:db` branch, and a
+    ;; graph needs a target that records commits
+    (let [tcfg (dbi/-config @conn)]
+      (when-not (= :db (get tcfg :branch :db))
+        (throw (ex-info (str "A commit-graph import replays through the target's :db branch; this "
+                             "connection is on " (pr-str (:branch tcfg)) ". Import through a "
+                             "connection to :db.")
+                        {:error :import/graph-needs-db-branch :branch (:branch tcfg)})))
+      (when (and (:graph? manifest) (false? (get tcfg :commit-graph? true)))
+        (throw (ex-info (str "This dump is a commit graph, and the target keeps no commit records "
+                             "(:commit-graph? false): its commits, parents and branches could not be "
+                             "restored. Import into a target created with commit records, or export "
+                             "with {:commit-graph? false}.")
+                        {:error :import/graph-target-without-commit-graph}))))
     (let [dir (str source)
           ;; everything checked before the first write
           by-id (validate-graph-manifest! manifest)
@@ -5465,7 +5550,12 @@
           ;; cleanup releases it; the root is taken inside that scope
           gc-token (guard/writing! gc-sid)
           blob-prot (atom [nil nil nil])
+          ;; the cleanup's own connection, opened before the first write: a
+          ;; cleanup that waits for a late write must not depend on `conn`,
+          ;; which the caller may release meanwhile
+          own (atom nil)
           res (try
+                (reset! own (<?- (api/connect (dbi/-config @conn) {:sync? (:sync? opts)})))
                 (when (seq carried)
                   (reset! blob-prot (quiet-root! root-db :checkpoint
                                                  {:meta {:datahike/commit-id (random-uuid)} :datahike.gc/keys carried}
@@ -5480,16 +5570,19 @@
                 ;; from its commit, which is then its head exactly
                 (loop [hs (seq (:heads manifest))]
                   (when-let [[b cid] (first hs)]
-                    (let [new-cid (get @cmap cid)
-                          existing (set (<?- (dv/branches conn {:sync? (:sync? opts)})))]
-                      (if (or (= :db b) (contains? existing b))
-                        (let [c (if (= :db b) conn (get @conns b))
-                              at (dv/commit-id @c)]
-                          (when (not= at new-cid)
-                            (throw (ex-info (str "Graph replay: branch " b " ended at " at
-                                                 ", not at the commit its head maps to.")
-                                            {:error :import/graph-replay-order :branch b}))))
-                        (<?- (own-branch! conn new-cid b opts)))
+                    (let [existing (set (<?- (dv/branches conn {:sync? (:sync? opts)})))]
+                      (when-not (or (= :db b) (contains? existing b))
+                        (<?- (own-branch! conn (get @cmap cid) b opts)))
+                      (recur (next hs)))))
+                ;; every head, as the store records it, names the commit its
+                ;; source head maps to
+                (loop [hs (seq (:heads manifest))]
+                  (when-let [[b cid] (first hs)]
+                    (let [at (get-in (<?- (k/get (:store @conn) b nil opts)) [:meta :datahike/commit-id])]
+                      (when (not= at (get @cmap cid))
+                        (throw (ex-info (str "Graph replay: branch " b " is at " at
+                                             ", not at the commit its head maps to.")
+                                        {:error :import/graph-replay-order :branch b})))
                       (recur (next hs)))))
                 ;; every commit records the mapped parents of its source (a
                 ;; target that keeps no commit records has none to check)
@@ -5519,22 +5612,23 @@
                        (try (let [[blob-root stop! _] @blob-prot]
                               (quiet-release-root! root-db blob-root stop!))
                             (finally (guard/done! gc-sid gc-token))))
+            ;; without its own connection the import wrote nothing, so no
+            ;; write can be pending and `conn` is still the caller's to use
+            cconn (or @own conn)
+            release-own! (fn [] (when-let [c @own] (api/release c)))
             cleanup-err (if (some-> (::pending-write opts) deref)
-                          ;; the cleanup runs later, on a connection of its
-                          ;; own: the caller may release `conn` meanwhile
-                          (let [own (try (<?- (api/connect (dbi/-config @conn) {:sync? (:sync? opts)}))
-                                         (catch #?(:clj Throwable :cljs :default) _ nil))]
-                            (release-when-landed!
-                             opts
-                             (fn []
-                               (when-let [e (try (:error (graph-cleanup! (or own conn) conns keep release!
-                                                                         (assoc opts :sync? true)))
-                                                 (catch #?(:clj Throwable :cljs :default) e e)
-                                                 (finally (when own (api/release own))))]
-                                 (warn! (str "[datahike.migrate] graph import cleanup after a late write: "
-                                             (ex-message e))))))
-                            nil)
-                          (:error (<?- (graph-cleanup! conn conns keep release! opts))))]
+                          (do (release-when-landed!
+                               opts
+                               (fn []
+                                 (when-let [e (try (:error (graph-cleanup! cconn conns keep release!
+                                                                           (assoc opts :sync? true)))
+                                                   (catch #?(:clj Throwable :cljs :default) e e)
+                                                   (finally (release-own!)))]
+                                   (warn! (str "[datahike.migrate] graph import cleanup after a late write: "
+                                               (ex-message e))))))
+                              nil)
+                          (try (:error (<?- (graph-cleanup! cconn conns keep release! opts)))
+                               (finally (release-own!))))]
         (when (and (not failed?) cleanup-err) (throw cleanup-err)))
       (if (instance? #?(:clj Throwable :cljs js/Error) res)
         (throw res)

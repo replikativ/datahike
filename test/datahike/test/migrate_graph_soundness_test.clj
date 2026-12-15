@@ -953,3 +953,157 @@
         (finally
           (d/release conn2) (d/delete-database cfg2)
           (d/release conn) (d/delete-database cfg))))))
+
+;; ---------------------------------------------------------------------------
+;; 11. targets, retained noHistory history, reified references
+
+(defn- error-of [f]
+  (try (f) nil
+       (catch Exception e (or (some #(:error (ex-data %)) (take-while some? (iterate ex-cause e)))
+                              (type e)))))
+
+(deftest a-graph-import-needs-a-target-that-keeps-commits
+  (let [cfg (mem-cfg)
+        [conn _] (g/build-graph! cfg)
+        graph-dir (temp-dir)
+        flat-dir (temp-dir)
+        _ (m/export-graph conn graph-dir)
+        _ (m/export-graph conn flat-dir {:commit-graph? false})]
+    (try
+      (testing "a commit graph into a target without commit records is refused
+                before writing"
+        (let [cfg2 (assoc (mem-cfg) :commit-graph? false)
+              _ (d/create-database cfg2)
+              conn2 (d/connect cfg2)]
+          (try
+            (is (= :import/graph-target-without-commit-graph (error-of #(m/import-db conn2 graph-dir))))
+            (is (= #{:db} (set (dv/branches conn2))))
+            (is (= 0 (count (d/datoms @conn2 :eavt))))
+            (finally (d/release conn2) (d/delete-database cfg2)))))
+      (testing "a linear graph too, which would otherwise import flattened"
+        (let [lcfg (mem-cfg)
+              _ (d/create-database lcfg)
+              lconn (d/connect lcfg)
+              ldir (temp-dir)
+              cfg2 (assoc (mem-cfg) :commit-graph? false)]
+          (schema! lconn)
+          (tx! lconn 2 [{:k "a" :v 1}])
+          (m/export-graph lconn ldir)
+          (d/create-database cfg2)
+          (let [conn2 (d/connect cfg2)]
+            (try
+              (is (= :import/graph-target-without-commit-graph (error-of #(m/import-db conn2 ldir))))
+              (is (= 0 (count (d/datoms @conn2 :eavt))))
+              (finally (d/release conn2) (d/delete-database cfg2)
+                       (d/release lconn) (d/delete-database lcfg))))))
+      (testing "independent lines still import there"
+        (let [cfg2 (assoc (mem-cfg) :commit-graph? false)
+              _ (d/create-database cfg2)
+              conn2 (d/connect cfg2)]
+          (try
+            (is (:verified? (m/import-db conn2 flat-dir)))
+            (finally (d/release conn2) (d/delete-database cfg2)))))
+      (finally (d/release conn) (d/delete-database cfg)))))
+
+(deftest a-graph-import-replays-through-the-db-branch
+  (testing "a connection on another branch is refused before writing"
+    (let [cfg (mem-cfg)
+          [conn _] (g/build-graph! cfg)
+          dir (temp-dir)
+          _ (m/export-graph conn dir)
+          cfg2 (mem-cfg)
+          _ (d/create-database cfg2)
+          conn2 (d/connect cfg2)
+          _ (dv/branch! conn2 :db :elsewhere)
+          other (d/connect (assoc cfg2 :branch :elsewhere))]
+      (try
+        (is (= :import/graph-needs-db-branch (error-of #(m/import-db other dir))))
+        (is (= #{:db :elsewhere} (set (dv/branches conn2))))
+        (is (= 0 (count (d/datoms @conn2 :eavt))))
+        (finally
+          (d/release other) (d/release conn2) (d/delete-database cfg2)
+          (d/release conn) (d/delete-database cfg))))))
+
+(deftest purge-of-history-retained-before-an-attribute-became-no-history
+  (testing "A, then B under history, then :db/noHistory, a fork, a purge of A:
+            the line no longer continues its start, and every commit is
+            restored as it was"
+    (let [{:keys [error] :as rt}
+          (round-trip
+           (fn [conn _]
+             (schema! conn)
+             (tx! conn 2 [{:k "a" :x 1}])
+             (tx! conn 3 [{:k "a" :x 2}])
+             (tx! conn 4 [{:db/id :x :db/noHistory true}])
+             (dv/branch! conn :db :side)
+             (tx! conn 5 [[:db/purge [:k "a"] :x 1]])
+             (tx! conn 6 [{:k "b"}])
+             {}))]
+      (try
+        (is (nil? error) (str error))
+        (is (= {} (commit-diffs rt)))
+        (finally ((:cleanup rt)))))))
+
+(deftest a-reference-to-an-exported-commit-is-refused
+  (testing "a reified reference whose temporal pins a commit of the exported
+            graph would name the old commit after the restore: refused"
+    (let [cfg (mem-cfg)
+          _ (d/create-database cfg)
+          conn (d/connect cfg)
+          dir (temp-dir)]
+      (try
+        (schema! conn)
+        (let [c1 (cid conn)]
+          (dv/branch! conn :db :side)
+          (tx! conn 2 [{:dh.ref/db (get-in cfg [:store :id]) :dh.ref/attr :k :dh.ref/value "a"
+                        :dh.ref/temporal (str "commit=" c1)}]))
+        (is (= :export/graph-commit-reference (error-of #(m/export-graph conn dir))))
+        (is (not (.exists (io/file dir "manifest.edn"))))
+        (finally (d/release conn) (d/delete-database cfg))))))
+
+(deftest a-failed-cleanup-connect-leaves-no-branch-behind
+  (testing "the cleanup's own connection cannot be opened, and the caller
+            releases its connection after a timeout: no import branch is left"
+    (let [cfg (mem-cfg)
+          [conn _] (g/build-graph! cfg)
+          dir (temp-dir)
+          _ (m/export-graph conn dir)
+          cfg2 (mem-cfg)
+          _ (d/create-database cfg2)
+          conn2 (d/connect cfg2)
+          store-id (dh-store/canonical-store-id (:store @conn2) (get-in @conn2 [:config :store]))
+          held (promise)
+          calls (atom 0)
+          orig dwriter/load-entities-migrating
+          orig-connect d/connect]
+      (try
+        (let [r (with-redefs [dwriter/load-entities-migrating
+                              (fn [& args]
+                                (if (and (not (realized? held)) (= 6 (swap! calls inc)))
+                                  (let [p (dt/throwable-promise)]
+                                    (deliver held [args p])
+                                    p)
+                                  (apply orig args)))
+                              d/connect
+                              (fn [c & more]
+                                (if (contains? #{nil :db} (:branch c))
+                                  (throw (ex-info "injected" {:error ::no-connect}))
+                                  (apply orig-connect c more)))]
+                  (try (m/import-db conn2 dir {:writer-timeout-ms 300}) nil
+                       (catch Exception e e)))]
+          (is (some? r))
+          (d/release conn2)
+          (when-let [[args p] (deref held 1000 nil)]
+            (p (deref (apply orig args) 20000 ::late-write-hung)))
+          (let [deadline (+ (System/currentTimeMillis) 10000)]
+            (while (and (guard/in-flight? store-id) (< (System/currentTimeMillis) deadline))
+              (Thread/sleep 50)))
+          (Thread/sleep 200)
+          (is (not (guard/in-flight? store-id)))
+          (let [c (d/connect cfg2)]
+            (try
+              (is (= #{:db} (set (dv/branches c))) "no branch of the import is left")
+              (finally (d/release c)))))
+        (finally
+          (d/delete-database cfg2)
+          (d/release conn) (d/delete-database cfg))))))
