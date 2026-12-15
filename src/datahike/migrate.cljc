@@ -562,13 +562,20 @@
                      {:error :migrate/xform-not-an-option :fn "export-transformed"})))
    (export-db* db target (assoc opts :xform xform) "export-transformed")))
 
+(def ^:private renewal-stop-wait-ms 5000)
+
 (defn- quiet-release-root!
   "Release a root and stop its renewal without letting cleanup mask the real
    result — the store may already be closed, in which case the lease expires on
    its own and the next collector reaps it. Synchronous by design: it runs in
-   positions (a go block's finally) where parking is not allowed."
+   positions (a go block's finally) where parking is not allowed. On the JVM
+   it waits (at most `renewal-stop-wait-ms`) for the renewal loop to end
+   before releasing, so a lookup or renewal still in flight does not find the
+   root gone and report it lost."
   [db root-id stop-renewal!]
-  (when stop-renewal! (stop-renewal!))
+  (when-let [done (when stop-renewal! (stop-renewal!))]
+    #?(:clj (async/alts!! [done (async/timeout renewal-stop-wait-ms)])
+       :cljs done))
   (when root-id
     (try (roots/release! db root-id {:sync? true})
          (catch #?(:clj Throwable :cljs :default) e

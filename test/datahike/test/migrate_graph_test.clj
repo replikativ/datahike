@@ -255,22 +255,26 @@
       (let [[conn2 rep] (try (restore! dir cfg2) (catch Exception e [nil e]))]
         (try
           (if (instance? Exception rep)
-            {:exception (ex-message rep)}
+            {:exception (ex-message rep) :data (ex-data rep)}
             {:ends (line-ends-equal (:store @conn) (:store @conn2) man (:commit-map rep))
              :shape (shape-diffs (:store @conn) (:store @conn2) man (:commit-map rep))
-             :report (= (expected-report ids)
-                        (update (:report man) :resets #(sort-by (comp str :commit) %)))})
+             ;; nil when the report is the one the scenario creates
+             :report (let [want (expected-report ids)
+                           found (update (:report man) :resets #(sort-by (comp str :commit) %))]
+                       (when (not= want found) {:expected want :found found}))})
           (finally (when conn2 (d/release conn2)))))
       (finally
         (d/delete-database cfg2)
         (d/release conn) (d/delete-database cfg)))))
 
 (defn- caught? [{:keys [exception ends shape report]}]
-  (boolean (or exception (seq ends) (seq shape) (false? report))))
+  (boolean (or exception (seq ends) (seq shape) report)))
 
 (deftest the-checks-have-teeth
-  (testing "untampered, nothing is found"
-    (is (not (caught? (export-and-restore-findings m/export-graph (fn [& _]))))))
+  (testing "untampered, nothing is found: the complete findings, so a
+            failure names its cause"
+    (is (= {:ends {} :shape [] :report nil}
+           (export-and-restore-findings m/export-graph (fn [& _])))))
   (testing "a wrong first parent for the merge (the other branch's head)"
     (is (caught? (export-and-restore-findings
                   m/export-graph
