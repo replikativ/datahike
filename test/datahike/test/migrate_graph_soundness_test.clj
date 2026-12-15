@@ -1107,3 +1107,54 @@
         (finally
           (d/delete-database cfg2)
           (d/release conn) (d/delete-database cfg))))))
+
+;; ---------------------------------------------------------------------------
+;; 12. a policy change inside a line; aliases in a fallback restore
+
+(deftest a-purge-before-an-attribute-becomes-no-history-inside-a-line
+  (testing "a value written under kept history, purged in the next commit, and
+            the attribute made noHistory before the line ends: the ends agree,
+            and the commit that held the value is restored with it"
+    (let [{:keys [ids rep error src dst] :as rt}
+          (round-trip
+           (fn [conn _]
+             (schema! conn)
+             (tx! conn 2 [{:k "a" :v 1}])
+             (dv/branch! conn :db :side)
+             (tx! conn 3 [{:k "a" :x 7}])
+             (let [c1 (cid conn)]
+               (tx! conn 4 [[:db/purge [:k "a"] :x 7]])
+               (tx! conn 5 [{:db/id :x :db/noHistory true}])
+               (tx! conn 6 [{:k "b"}])
+               {:c1 c1})))]
+      (try
+        (is (nil? error) (str error))
+        (let [e (:db/id (d/entity (dv/commit-as-db src (:c1 ids)) [:k "a"]))]
+          (is (= [7] (current-values (dv/commit-as-db dst (get-in rep [:commit-map (:c1 ids)])) e :x))))
+        (is (= {} (commit-diffs rt)))
+        (finally ((:cleanup rt)))))))
+
+(deftest branches-sharing-a-head-restore-without-commit-records
+  (testing "a fallback dump whose branches share a head commit restores into a
+            target that keeps no commit records: the alias is branched from the
+            restored branch, not from a commit id"
+    (let [cfg (mem-cfg)
+          _ (d/create-database cfg)
+          conn (d/connect cfg)
+          dir (temp-dir)]
+      (try
+        (schema! conn)
+        (tx! conn 2 [{:k "a" :v 1}])
+        (dv/branch! conn :db :alias)
+        (let [man (m/export-graph conn dir {:commit-graph? false})
+              cfg2 (assoc (mem-cfg) :commit-graph? false)]
+          (is (= 1 (count (:lines man))))
+          (d/create-database cfg2)
+          (let [conn2 (d/connect cfg2)]
+            (try
+              (is (nil? (error-of #(m/import-db conn2 dir))))
+              (is (= #{:db :alias} (set (dv/branches conn2))))
+              (is (= (g/snapshot (dv/branch-as-db (:store @conn) :db))
+                     (g/snapshot (dv/branch-as-db (:store @conn2) :alias))))
+              (finally (d/release conn2) (d/delete-database cfg2)))))
+        (finally (d/release conn) (d/delete-database cfg))))))

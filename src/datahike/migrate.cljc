@@ -4289,13 +4289,16 @@
   {:ts (vec thresholds) :excluded excluded
    :accs (volatile! (zipmap thresholds (repeat (dig/accumulator))))})
 
-(defn- tap-record! [{:keys [ts excluded accs]} r]
+(defn- tap-record!
+  "Fold record `r` into `tap`. `bs`, when given, is a delay of its encoding,
+   shared by the taps of one scan."
+  ([tap r] (tap-record! tap r (delay (mcbor/encode-record r))))
+  ([{:keys [ts excluded accs]} r bs]
   (when (and (seq ts) (not (contains? excluded (nth r 1))))
-    (let [t (long (nth r 3))
-          bs (delay (mcbor/encode-record r))]
+    (let [t (long (nth r 3))]
       (doseq [th ts]
         (when (<= t (long th))
-          (vswap! accs update th dig/add-record @bs))))))
+          (vswap! accs update th dig/add-record @bs)))))))
 
 (defn- tap-result [{:keys [accs]}]
   (into {} (map (fn [[th acc]] [th (dig/finalize acc)])) @accs))
@@ -4482,13 +4485,16 @@
      * the entities that are or ever were an attribute (`:db/valueType` or
        `:db/cardinality` asserted on them), for the manifest;
      * the records per commit, for the manifest;
-     * with `exact-excluded`, an accumulator per commit of the records it
-       adds, outside those attributes, for `inner-commits-exact?`;
+     * with `buckets?`, an accumulator per commit of the records it adds,
+       for `inner-commits-exact?`;
+     * per attribute entity, the transactions inside the line (after
+       `floor`) that wrote its `:db/valueType`, `:db/cardinality` or
+       `:db/noHistory`, for `cheap-check-sound?`;
      * a reified reference (`:dh.ref/temporal`) that pins a commit of
        `graph-commits` fails the export: the restore gives that commit a new
        id, and the reference would name the old one;
      * only the records after `floor` pass on."
-  [{:keys [floor checks highs state count-excluded exact-excluded graph-commits]}]
+  [{:keys [floor checks highs state count-excluded buckets? graph-commits]}]
   (let [taps (into {} (for [[p {:keys [threshold]}] checks]
                         [p (digest-tap [threshold] #{})]))
         all (digest-tap [all-t] #{})
@@ -4499,11 +4505,14 @@
                            (not (contains? count-excluded (nth r 1))))
                   (vswap! state update-in [:hist (mg/commit-index-for-t highs (nth r 3))]
                           (fnil inc 0))))
-        bucket! (fn [r]
-                  (when (and exact-excluded (seq highs)
-                             (not (contains? exact-excluded (nth r 1))))
+        bucket! (fn [r bs]
+                  (when (and buckets? (seq highs))
                     (vswap! state update-in [:buckets (mg/commit-index-for-t highs (nth r 3))]
-                            (fnil dig/add-record (dig/accumulator)) (mcbor/encode-record r))))
+                            (fnil dig/add-record (dig/accumulator)) @bs)))
+        policy! (fn [r]
+                  (when (and floor (> (long (nth r 3)) (long floor))
+                             (contains? #{:db/valueType :db/cardinality :db/noHistory} (nth r 1)))
+                    (vswap! state update-in [:policy (nth r 0)] (fnil conj #{}) (nth r 3))))
         ref! (fn [r]
                (when (and (seq graph-commits) (= :dh.ref/temporal (nth r 1)) (string? (nth r 2)))
                  (when-let [[_ u] (re-find #"(?:^|&)commit=([0-9a-fA-F-]{36})" (nth r 2))]
@@ -4527,11 +4536,13 @@
         ([] (rf))
         ([acc] (rf acc))
         ([acc r]
-         (doseq [tap (vals taps)] (tap-record! tap r))
-         (tap-record! all r)
+         (let [bs (delay (mcbor/encode-record r))]
+           (doseq [tap (vals taps)] (tap-record! tap r bs))
+           (tap-record! all r bs)
+           (bucket! r bs))
          (ref! r)
          (hist! r)
-         (bucket! r)
+         (policy! r)
          (when (and (contains? #{:db/valueType :db/cardinality} (nth r 1)) (nth r 4))
            (vswap! state update :attrs conj (nth r 0)))
          (if (or (nil? floor) (> (long (nth r 3)) (long floor)))
@@ -4661,31 +4672,72 @@
            (long (sum (ddb/attr-counts db aevt (:eavt db) false)
                       #(and (contains? many %) (not (contains? temporal-only %))))))))))
 
+(defn- cheap-check-sound?
+  "Whether the preconditions of `inner-commits-hold?` that the line's scan and
+   point reads can establish hold (see its docstring): no attribute changes
+   its schema policy inside the line. `policy` is the line scan's
+   `{attribute-entity #{t ..}}` of `:db/valueType`, `:db/cardinality` and
+   `:db/noHistory` records after the start (`line-xform`); `nh-changed` the
+   attributes noHistory at one end only."
+  [sdb edb policy nh-changed]
+  (and
+   ;; (b) every attribute whose policy is written inside the line is created
+   ;; there, by that one transaction
+   (every? (fn [[e ts]] (and (= 1 (count ts)) (empty? (datoms-or-nil sdb e)))) policy)
+   ;; (c) an attribute noHistory at one end only is such a new attribute
+   (every? (fn [a] (let [e (:db/id (api/entity edb a))]
+                     (and e (contains? policy e))))
+           nh-changed)))
+
 (defn- inner-commits-hold?
-  "Whether every commit of `ids` holds what the line's end says it held: the
-   number of history-view datoms (`history-count`) of the attributes that are
-   noHistory at neither end, against the end's records at or below the
-   commit's `max-tx`. Both sides count the same bootstrap, so they are
-   compared by their offset from the end's. A purge inside the line, or a
-   commit whose content a `force-branch!` replaced, shows here while the
-   line's two ends agree, as long as it changes the count. True when the
-   store has no subtree counts."
+  "The cheap check of the commits inside a line: whether every commit of
+   `ids` holds as many history-view datoms (`history-count`) as the replay
+   gives it, the end's records at or below the commit's `max-tx`. Both sides
+   count the same bootstrap, so they are compared by their offset from the
+   end's. `excluded` are left out on both sides; `temporal-only` count only
+   their temporal datoms (`history-count`).
+
+   It is sound, in the sense that a commit whose history lacks records the
+   replay gives it or holds records it does not is found, only when:
+
+     (a) every commit of the line has subtree counts on its current and
+         temporal AEVT indexes (else nil: the counts are unknown);
+     (b) no attribute changes its schema policy inside the line: an attribute
+         whose `:db/valueType`, `:db/cardinality` or `:db/noHistory` is
+         written inside the line did not exist at its start and was created
+         by that one transaction (`cheap-check-sound?`). A count follows the
+         policy (temporal or current, kept or not); a change inside the line
+         lets a commit's records move between counted and uncounted;
+     (c) the attributes noHistory at one end only are such new attributes,
+         so `excluded` (those, and `:db/txInstant`) leaves out only values
+         that no commit kept in history.
+
+   Under them it still proves a count, not content: a commit replaced by one
+   with the same number of records in each attribute and transaction (a
+   same-shape `force-branch!`) passes. `try-chunk!` runs the exact check
+   (`inner-commits-exact?`, one scan per commit) whenever a precondition does
+   not hold, and always under `:verify-commits? true`. Returns true, false,
+   or nil when (a) does not hold."
   [store commits ids hist excluded temporal-only opts]
   (async+sync
    (:sync? opts) *default-sync-translation*
    (go-try-
     (let [n (count ids)
           cum (vec (reductions + (map #(get hist % 0) (range n))))
-          end-own (history-count (<?- (commit-db store (peek ids) opts)) excluded temporal-only)]
-      (if (or (nil? end-own) (< n 2))
-        true
+          end-own (when (>= n 2)
+                    (history-count (<?- (commit-db store (peek ids) opts)) excluded temporal-only))]
+      (cond
+        (< n 2) true
+        (nil? end-own) nil
+        :else
         (let [offset (- (long end-own) (long (peek cum)))]
           (loop [k 0]
             (if (< k (dec n))
               (let [own (history-count (<?- (commit-db store (nth ids k) opts)) excluded temporal-only)]
-                (if (and own (not= (- (long own) (long (nth cum k))) offset))
-                  false
-                  (recur (inc k))))
+                (cond
+                  (nil? own) nil
+                  (not= (- (long own) (long (nth cum k))) offset) false
+                  :else (recur (inc k))))
               true))))))))
 
 (defn- inner-commits-exact?
@@ -4742,7 +4794,7 @@
           ;; by the history it retained.
           count-excluded (when tentative
                            (conj (reduce disj (:nh-union (get checks tentative)) live-attrs) :db/txInstant))
-          exact-excluded (when (and tentative (:verify-commits? opts)) #{})
+          verify? (boolean (:verify-commits? opts))
           ;; the end's current values of `live-attrs`, per commit index: the
           ;; line scan counts them, the inner checks leave them out
           end-live (when tentative
@@ -4751,14 +4803,23 @@
                     (<?- (export-line! edb (fs/join dir ldir)
                                        {:floor start-max :checks checks :highs highs :history? true
                                         :count-excluded count-excluded
-                                        :exact-excluded exact-excluded}
+                                        :buckets? (> (count ids) 1)}
                                        opts)))
+          ;; the cheap check where its preconditions hold, the exact one
+          ;; wherever one does not (`inner-commits-hold?`)
+          sound? (when (and written (> (count ids) 1))
+                   (cheap-check-sound? (<?- (commit-db store tentative opts)) edb
+                                       (get-in written [:state :policy])
+                                       (reduce disj (:nh-union (get checks tentative)) live-attrs)))
+          counted (when (and written sound?)
+                    (<?- (inner-commits-hold? store commits ids
+                                              (reduce-kv (fn [m k rs] (update m k (fnil - 0) (count rs)))
+                                                         (get-in written [:state :hist]) end-live)
+                                              count-excluded live-attrs opts)))
           inner-ok? (or (nil? written)
-                        (and (<?- (inner-commits-hold? store commits ids
-                                                       (reduce-kv (fn [m k rs] (update m k (fnil - 0) (count rs)))
-                                                                  (get-in written [:state :hist]) end-live)
-                                                       count-excluded live-attrs opts))
-                             (or (nil? exact-excluded)
+                        (<= (count ids) 1)
+                        (and (not (false? counted))
+                             (or (and (true? counted) (not verify?))
                                  (<?- (inner-commits-exact?
                                        store ids highs
                                        (reduce-kv (fn [m k rs]
@@ -5570,9 +5631,17 @@
                 ;; from its commit, which is then its head exactly
                 (loop [hs (seq (:heads manifest))]
                   (when-let [[b cid] (first hs)]
-                    (let [existing (set (<?- (dv/branches conn {:sync? (:sync? opts)})))]
+                    (let [existing (set (<?- (dv/branches conn {:sync? (:sync? opts)})))
+                          ;; a target without commit records cannot branch
+                          ;; from a commit id: an alias of a restored head
+                          ;; is branched from that head's branch instead
+                          from (or (when (false? (get (dbi/-config @conn) :commit-graph? true))
+                                     (some (fn [[b2 c2]]
+                                             (when (and (= c2 cid) (or (= :db b2) (contains? existing b2))) b2))
+                                           (:heads manifest)))
+                                   (get @cmap cid))]
                       (when-not (or (= :db b) (contains? existing b))
-                        (<?- (own-branch! conn (get @cmap cid) b opts)))
+                        (<?- (own-branch! conn from b opts)))
                       (recur (next hs)))))
                 ;; every head, as the store records it, names the commit its
                 ;; source head maps to
