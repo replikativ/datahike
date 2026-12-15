@@ -188,3 +188,14 @@
       (binding [q/*disable-planner* disabled? q/*query-result-cache?* false]
         (is (= #{[1]} (d/q '[:find ?e :where [?e :flag ?v] [(= ?v false)]] db)))
         (is (= #{[2]} (d/q '[:find ?e :where [?e :flag ?v] [(= ?v true)]] db)))))))
+
+(deftest point-pushdown-preserves-other-conditions
+  (let [db (d/db-with (db/empty-db {:score {:db/index true}})
+                      [{:db/id 1 :score 2} {:db/id 2 :score 3}])]
+    (doseq [disabled? [true false]]
+      (binding [q/*disable-planner* disabled? q/*query-result-cache?* false]
+        (doseq [query ['[:find ?e ?v :where [?e :score ?v] [(= ?v 2)] [(= ?v 3)]]
+                       '[:find ?e ?v :where [?e :score ?v] [(>= ?v 3)] [(= ?v 2)]]
+                       '[:find ?e ?v :where [?e :score ?v] [(= ?v 2)] [(>= ?v 3)]]]]
+          (is (= #{} (d/q query db))))
+        (is (= #{[1 2]} (d/q '[:find ?e ?v :where [?e :score ?v] [(>= ?v 2)] [(= ?v 2)]] db)))))))

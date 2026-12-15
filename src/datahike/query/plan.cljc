@@ -75,12 +75,14 @@
          <  (-> (update-bound bounds :to-v min const-val)
                 (update :strict-preds (fnil conj []) pred))
          <= (update-bound bounds :to-v min const-val)
-         =  (-> bounds
-                (assoc :from-v const-val)
-                (assoc :to-v const-val))
-         == (-> bounds
-                (assoc :from-v const-val)
-                (assoc :to-v const-val))
+         (= ==)
+         ;; A second equality cannot replace the first. Nor can it erase
+         ;; an earlier range. Seek the point and check every other condition
+         ;; on its rows, including inclusive bounds in either clause order.
+         (if (next pushdown-preds)
+           (reduced {:from-v const-val :to-v const-val
+                     :strict-preds (filterv #(not (identical? pred %)) pushdown-preds)})
+           (assoc bounds :from-v const-val :to-v const-val))
          not= (update bounds :strict-preds (fnil conj []) pred)
          (throw (ex-info "Unhandled op in pushdown-to-bounds — every op in analyze/range-ops must have a case arm here"
                          {:op op :pred pred})))))
