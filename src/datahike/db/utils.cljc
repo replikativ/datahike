@@ -248,13 +248,25 @@
 (defn ident-name? [x]
   (or (keyword? x) (string? x)))
 
+(defn- requires-declaration? [db a-ident]
+  (and (= :write (:schema-flexibility (dbi/-config db)))
+       (not (or (ds/meta-attr? a-ident) (ds/schema-attr? a-ident) (ds/entity-spec-attr? a-ident)
+                (ds/secondary-index-attr? a-ident) (ds/reference-attr? a-ident)))))
+
+#?(:cljs
+   (defn read-attribute
+     "A forward lookup of an undeclared attribute is a miss. Never pass
+      nil as a slice component, where it would mean every attribute."
+     [db ident]
+     (when (or (not (requires-declaration? db ident))
+               (contains? (:db/ident (dbi/-rschema db)) ident))
+       (attr-ref-or-ident db ident))))
+
 (defn validate-attr-ident [a-ident at db]
   (when-not (ident-name? a-ident)
     (log/raise "Bad entity attribute " a-ident " at " at ", expected keyword or string"
                {:error :transact/syntax, :attribute a-ident, :context at}))
-  (when (and (= :write (:schema-flexibility (dbi/-config db)))
-             (not (or (ds/meta-attr? a-ident) (ds/schema-attr? a-ident) (ds/entity-spec-attr? a-ident)
-                      (ds/secondary-index-attr? a-ident) (ds/reference-attr? a-ident))))
+  (when (requires-declaration? db a-ident)
     (if-let [db-idents (:db/ident (dbi/-rschema db))]
       (let [attr (if (reverse-ref? a-ident)
                    (reverse-ref a-ident)

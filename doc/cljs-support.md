@@ -47,17 +47,33 @@ const rows = await d.q({query: '[:find ?e ?n :where [?e :name ?n]]',
 
 The experimental path supports current database snapshots with persistent
 sorted indexes, datom patterns with keyword or variable attributes, joins,
-comparisons, aggregates, and pull expressions. A single default source can also take scalar, tuple,
-collection or relation inputs. Multiple database sources can be joined
-when all inputs are sources. Pull supports nested and reverse references,
-including filtered current snapshots. Standalone `pull-many` keeps input
-order and duplicates and omits missing maps.
+comparisons, aggregates, and pull expressions. A single default source can
+also take scalar, tuple, collection or relation inputs. Multiple database
+sources can be joined when all inputs are sources. Pull supports nested
+and reverse references, including filtered current snapshots.
+Standalone `pull-many` keeps input order and duplicates and omits missing maps.
+
+The same relation executor can bind `get-else` and `get-some` and test
+`missing?` with literal forward keyword attributes. Use positive entity
+IDs or unique lookup refs for the two functions. Each lookup reads at most
+one matching datom per attribute and respects the indicated source.
+
+```clojure
+(d/q {:query '[:find ?e ?label
+               :where [?e :name ?name]
+                      [(missing? $ ?e :archived-at)]
+                      [(get-else $ ?e :display-name ?name) ?label]]
+      :args [db]
+      :sync? false})
+```
 
 Unsupported plans reject with `:query/unsupported-async` in the exception
-data. These include rules, disjunction, negation, function clauses, temporal
-queries, queries on filtered views, and queries requiring the fallback
-engine. Some input combinations require per-row lookup and are also
-unsupported. The experimental path bypasses the query and plan caches.
+data. These include rules, disjunction, negation, other function clauses,
+temporal queries, queries on filtered views and plans requiring ordered
+binding stages or the fallback engine. For example, a function result
+used as an entity in a subsequent scan can require ordered stages. Some input
+combinations require per-row lookup and are also unsupported.
+The experimental path bypasses the query and plan caches.
 Query deadlines cover suspended reads. Cancellation is cooperative and
 does not abort an outstanding storage request. Async reads can still do
 substantial CPU work and materialize entire intermediate relations.

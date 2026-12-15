@@ -25,6 +25,11 @@
   "Source of unqualified scans while compiling a scoped subplan."
   '$)
 
+#?(:cljs
+   (def ^:dynamic *fuse-optional?*
+     "Only fuse get-else when the executor supports optional index merges."
+     true))
+
 (def ^:dynamic *source-plans*
   "Planning databases, resolved rules and literal arguments by source symbol."
   nil)
@@ -221,6 +226,7 @@
                   ;; Function binding → LBind (or LOptionalScan for get-else)
                   :function
                   (if (and (= 'get-else (:fn-sym ci))
+                           #?@(:cljs [*fuse-optional?*])
                            (or (= '$ *implicit-source*) (= *implicit-source* (first (:args ci))))
                            ;; Preserve legacy `get-else` semantics: a nil
                            ;; default is rejected at runtime with

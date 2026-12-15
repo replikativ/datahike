@@ -3,7 +3,8 @@
   (:require
    [#?(:cljs cljs.reader :clj clojure.edn) :as edn]
    [clojure.set :as set]
-   #?(:cljs [is.simm.partial-cps.async :as pa :refer [await] :refer-macros [async]])
+   [is.simm.partial-cps.async :as pa #?@(:cljs [:refer [await] :refer-macros [async async+sync]]
+                                         :clj [:refer [async+sync]])]
    [clojure.walk :as walk]
    [datahike.datom :as datom]
    [datahike.db.interface :as dbi]
@@ -1381,6 +1382,9 @@
   (let [l (count xs)]
     (not= (take (/ l 2) xs) (drop (/ l 2) xs))))
 
+(defn- lookup-arg? [e]
+  (and (sequential? e) (= 2 (count e)) (keyword? (first e))))
+
 (defn- resolve-entity-arg
   "Resolve an entity argument that may be a lookup ref. Every other entity
    position in a query accepts one; `get-else`/`get-some` passed it straight to
@@ -1392,14 +1396,16 @@
    NOT reach `search`: a nil entity there matches every datom of the attribute
    and `first` wins, so a miss silently returned some other entity's value."
   [db e]
-  (if (and (sequential? e) (= 2 (count e)) (keyword? (first e)))
+  (if (lookup-arg? e)
     (or (dbu/entid db e) ::unresolvable)
     e))
 
-(defn- -get-else
-  [db e a else-val]
+(defn- check-default! [else-val]
   (when (nil? else-val)
-    (log/raise "get-else: nil default value is not supported" {:error :query/where}))
+    (log/raise "get-else: nil default value is not supported" {:error :query/where})))
+
+(defn- -get-else [db e a else-val]
+  (check-default! else-val)
   (let [e' (resolve-entity-arg db e)]
     (if (= ::unresolvable e')
       else-val
@@ -1407,16 +1413,19 @@
         (:v datom)
         else-val))))
 
+(defn- attribute-value [db datom]
+  [(if (keyword? (:a datom))
+     (:a datom)
+     (dbi/ident-for db (:a datom) :error-on-missing))
+   (:v datom)])
+
 (defn- -get-some
   [db e & as]
   (reduce
    (fn [_ a]
      (when-some [datom (when-not (= ::unresolvable (resolve-entity-arg db e))
                          (first (dbi/search db [(resolve-entity-arg db e) (translate-for db a)])))]
-       (let [a-ident (if (keyword? (:a datom))
-                       (:a datom)
-                       (dbi/ident-for db (:a datom) :error-on-missing))]
-         (reduced [a-ident (:v datom)]))))
+       (reduced (attribute-value db datom))))
    nil
    as))
 
@@ -2346,11 +2355,120 @@
                   (assoc production :tuples []))]
     (update context :rels conj new-rel)))
 
+#?(:cljs
+   (defn- async-db-fn [f opts]
+     ;; These are the only database calls admitted by validate-async-query!.
+     ;; Resolve each entity once. A missed lookup must never become an open
+     ;; EAVT bound. get-some stops at the first visible attribute, even false.
+     (fn [db e a & more]
+       (async
+        (when (= f 'get-else) (check-default! (first more)))
+        (let [eid (cond
+                    (dbu/numeric-entid? e) e
+                    (= f 'missing?) (when (or (number? e) (sequential? e) (keyword? e))
+                                      (await (dbu/lookup-entid db e nil opts)))
+                    (lookup-arg? e) (await (dbu/lookup-entid db e nil opts))
+                    :else (throw (ex-info "Unsupported asynchronous entity argument"
+                                          {:error :query/unsupported-async :function f})))
+              attrs (if (= f 'get-some) (cons a more) [a])
+              datom (when eid
+                      (loop [xs (seq attrs)]
+                        (when xs
+                          (let [attr (dbu/read-attribute db (first xs))
+                                ds (when attr (await (dbi/datoms db :eavt [eid attr] (assoc opts :limit 1))))]
+                            (if (seq ds) (first ds) (recur (next xs)))))))]
+          (case f
+            get-else (if datom (:v datom) (first more))
+            get-some (when datom (attribute-value db datom))
+            ;; With an ignored binding, nil drops the row and true retains it.
+            missing? (when-not datom true)))))))
+
+(defn- finish-binding [context production binding rels]
+  (let [new-rel (if (empty? rels)
+                  (unify-rel production (empty-rel binding))
+                  (reduce sum-rel rels))
+        ;; `contains?`, not `if-let`: a folded constant of FALSE is a
+        ;; constant like any other, and truthiness silently dropped the
+        ;; obligation — `[(get-else $ ?e :flag false) ?v]` with `?v` bound
+        ;; to false then admitted the entities whose flag is TRUE.
+        idx->const (let [consts (:consts context)]
+                     (reduce-kv (fn [m k v]
+                                  (if (contains? consts k)
+                                    (assoc m v (get consts k)) ;; different value at v for each tuple
+                                    m))
+                                {}
+                                (:attrs new-rel)))]
+    (if (empty? (:tuples new-rel))
+      (update context :rels collapse-rels new-rel)
+      (-> context ;; filter output binding
+          (update :rels collapse-rels
+                  (update new-rel
+                          :tuples
+                          ;; `a=`: an obligation against a CONSTANT is the same
+                          ;; value equality as one against a bound variable, and
+                          ;; `=` compares arrays by identity — so a byte-array
+                          ;; constant never matched an equal-content value.
+                          #(filter (fn [tuple]
+                                     (every? (fn [[ind c]]
+                                               (a= c (get tuple ind)))
+                                             idx->const))
+                                   %)))))))
+
+(defn- bind-production
+  "Invoke once per tuple. The JVM compiles only the direct loop. For
+   suspendable calls, capture the account and cancellation before parking
+   and restore query bindings for each operation that reads them."
+  [context production binding tuple-fn #?@(:cljs [within])]
+  (let [attrs1 (:attrs production)
+        output (resource/account :function-production)
+        cancel *query-cancel*]
+    (async+sync #?(:clj true :cljs (nil? within))
+                ;; Unify an already bound output instead of overwriting it. Reuse the
+                ;; plan and accumulator as long as the binding's attribute map agrees.
+                (let [rels
+                      (loop [ts (seq (:tuples production))
+                             plan-attrs2 nil
+                             plan nil
+                             acc nil
+                             rels []]
+                        (if-not ts
+                          (if acc
+                            (conj rels (rel/->Relation (:attrs plan) (persistent! acc)))
+                            rels)
+                          (let [_ (when cancel (check-cancel! cancel))
+                                tuple (first ts)
+                                val (pa/await (tuple-fn tuple))]
+                            (if (nil? val)
+                              (recur (next ts) plan-attrs2 plan acc rels)
+                              (let [r2 #?(:clj (in->rel binding val)
+                                          :cljs (if within
+                                                  (within in->rel binding val)
+                                                  (in->rel binding val)))
+                                    attrs2 (:attrs r2)
+                                    same? (= attrs2 plan-attrs2)
+                                    pl (if same?
+                                         plan
+                                         (or (unify-rel-plan attrs1 attrs2)
+                                             (prod-rel-plan attrs1 attrs2)))
+                                    rels (if (and acc (not same?))
+                                           (conj rels (rel/->Relation (:attrs plan) (persistent! acc)))
+                                           rels)
+                                    acc (if (and acc same?) acc (transient []))]
+                                (recur (next ts) attrs2 pl
+                                       (join-tuples-into! acc pl tuple (:tuples r2) output)
+                                       rels))))))]
+                  #?(:clj (finish-binding context production binding rels)
+                     :cljs (if within
+                             (within finish-binding context production binding rels)
+                             (finish-binding context production binding rels)))))))
+
 (defn bind-by-fn [context clause]
   (let [[[f & args] out] clause
         _ (analyze/check-fn-args clause args)
         binding (dpi/parse-binding out)
-        fun (or (get built-ins f)
+        #?@(:cljs [within (::within context)])
+        fun (or #?@(:cljs [(when within (async-db-fn f (::read-opts context)))])
+                (get built-ins f)
                 (qr/*symbol-resolver* f)
                 (context-resolve-val context f)
                 (when (or (fn? f) (var? f)) f)
@@ -2385,88 +2503,14 @@
       ;; Accumulated into the threaded context by fn-symbol; surfaced as result
       ;; metadata. Gated on :count-fns? so normal queries pay nothing.
       (let [context (cond-> context
-                      (:count-fns? context)
+                      #?(:clj (:count-fns? context)
+                         :cljs (and (:count-fns? context) (not (and within (= f 'missing?)))))
                       (update :fn-counts (fn [m] (update (or m {}) f (fnil + 0)
-                                                         (count (:tuples production))))))
-            new-rel (if fun
-                      (let [tuple-fn (-call-fn context production fun args)
-                            attrs1 (:attrs production)
-                            ;; One account covers every tuple retained by this
-                            ;; function binding, including accumulator flushes.
-                            output (resource/account :function-production)
-                            ;; unify-rel, not prod-rel: when the binding names a
-                            ;; variable this tuple already binds, the clause
-                            ;; CONSTRAINS it — the tuple survives only if the
-                            ;; computed value agrees.
-                            ;;
-                            ;; The unification shape is derived from the two attr
-                            ;; MAPS, and `binding` fixes rel2's, so it is the same
-                            ;; for every tuple here. Build it once on the first
-                            ;; surviving tuple and reuse it; `plan-attrs2` guards
-                            ;; the reuse so a binding that ever produced a
-                            ;; differing attr map would still be correct.
-                            rels (loop [ts (seq (:tuples production))
-                                        plan-attrs2 nil
-                                        plan nil
-                                        acc nil
-                                        rels []]
-                                   ;; One accumulator for every surviving tuple of
-                                   ;; this call, instead of a relation per tuple
-                                   ;; folded with sum-rel. A change of the binding's
-                                   ;; attr map flushes it to its own relation.
-                                   (if-not ts
-                                     (if acc
-                                       (conj rels (rel/->Relation (:attrs plan) (persistent! acc)))
-                                       rels)
-                                     (let [_ (when *query-cancel* (check-cancel! *query-cancel*))
-                                           tuple (first ts)
-                                           val (tuple-fn tuple)]
-                                       (if (nil? val)
-                                         (recur (next ts) plan-attrs2 plan acc rels)
-                                         (let [r2 (in->rel binding val)
-                                               attrs2 (:attrs r2)
-                                               same? (= attrs2 plan-attrs2)
-                                               pl (if same?
-                                                    plan
-                                                    (or (unify-rel-plan attrs1 attrs2)
-                                                        (prod-rel-plan attrs1 attrs2)))
-                                               rels (if (and acc (not same?))
-                                                      (conj rels (rel/->Relation (:attrs plan) (persistent! acc)))
-                                                      rels)
-                                               acc (if (and acc same?) acc (transient []))]
-                                           (recur (next ts) attrs2 pl
-                                                  (join-tuples-into! acc pl tuple (:tuples r2) output)
-                                                  rels))))))]
-                        (if (empty? rels)
-                          (unify-rel production (empty-rel binding))
-                          (reduce sum-rel rels)))
-                      (unify-rel (assoc production :tuples []) (empty-rel binding)))
-            ;; `contains?`, not `if-let`: a folded constant of FALSE is a
-            ;; constant like any other, and truthiness silently dropped the
-            ;; obligation — `[(get-else $ ?e :flag false) ?v]` with `?v` bound
-            ;; to false then admitted the entities whose flag is TRUE.
-            idx->const (let [consts (:consts context)]
-                         (reduce-kv (fn [m k v]
-                                      (if (contains? consts k)
-                                        (assoc m v (get consts k)) ;; different value at v for each tuple
-                                        m))
-                                    {}
-                                    (:attrs new-rel)))]
-        (if (empty? (:tuples new-rel))
-          (update context :rels collapse-rels new-rel)
-          (-> context ;; filter output binding
-              (update :rels collapse-rels
-                      (update new-rel
-                              :tuples
-                              ;; `a=`: an obligation against a CONSTANT is the same
-                              ;; value equality as one against a bound variable, and
-                              ;; `=` compares arrays by identity — so a byte-array
-                              ;; constant never matched an equal-content value.
-                              #(filter (fn [tuple]
-                                         (every? (fn [[ind c]]
-                                                   (a= c (get tuple ind)))
-                                                 idx->const))
-                                       %)))))))))
+                                                         (count (:tuples production))))))]
+        (if fun
+          (bind-production context production binding (-call-fn context production fun args)
+                           #?@(:cljs [within]))
+          (finish-binding context (assoc production :tuples []) binding nil))))))
 
 (defn- split-literal-bindings [clauses]
   (if-some [bindings (not-empty (filterv analyze/literal-function-binding? clauses))]
@@ -7230,6 +7274,7 @@
                     result-demand)
            plan! (fn [clauses ctx]
                    (binding [estimate/*metadata-only?* true
+                             logical/*fuse-optional?* false
                              logical/*source-plans* (logical/planning-sources (:sources ctx))]
                      (-> (create-plan-via-ir db clauses (rel/context-bound-vars ctx)
                                              (:rules ctx) (in-card-seed qin))
@@ -7241,10 +7286,11 @@
                       (await (resolve-scan-ids (:sources ctx) where read-opts))
                       where)
               plan (within plan! where ctx)
-              out (await (execute/execute-plan-async plan ctx db all-vars demand within))
+              execution (assoc ctx ::within within ::read-opts read-opts)
+              out (await (execute/execute-plan-async plan execution db all-vars demand within))
               result (within finish-planned-relation ctx out query qfind find-elements all-vars
                              result-arity originals order-spec offset limit false qreturnmaps)]
-          (if (some #(instance? Pull %) find-elements) (await result) result))))))
+          (if (some #(instance? Pull %) find-elements) (with-fn-counts out (await result)) result))))))
 
 (defn- raw-q* [{:keys [query args offset limit order-by stats? count-fns? settings cancel] :as query-map}
                realized-inputs]
@@ -7721,6 +7767,18 @@
                    result))))))))))
 
 #?(:cljs
+   (defn- async-call? [sources clause]
+     (let [[f source _ & attrs] (first clause)
+           forward? (fn [a] (and (keyword? a) (not= :db/id a) (not (dbu/reverse-ref? a))))]
+       (or (and (= 1 (count clause)) (contains? analyze/range-ops f))
+           (and (contains? sources source)
+                (case f
+                  get-else (and (= 2 (count clause)) (= 2 (count attrs)) (forward? (first attrs)))
+                  get-some (and (= 2 (count clause)) (seq attrs) (every? forward? attrs))
+                  missing? (and (= 1 (count clause)) (= 1 (count attrs)) (forward? (first attrs)))
+                  false))))))
+
+#?(:cljs
    (defn- validate-async-query!
      "Check supported forms before resolving inputs or evaluating literal
       bindings. A rejected request must not run a user callback."
@@ -7734,9 +7792,8 @@
                                    (<= 1 (count body) 5)
                                    (or (= 1 (count body)) (keyword? (second body))
                                        (symbol? (second body))))
-                              (and (nil? src) (vector? c) (= 1 (count c))
-                                   (seq? (first c))
-                                   (contains? analyze/range-ops (ffirst c))))))]
+                              (and (nil? src) (vector? c) (seq? (first c))
+                                   (async-call? sources c)))))]
        ;; A bound lookup key spanning several databases needs per-source
        ;; normalization. Literal keys already resolve at their own scan.
        (when-not (and (or (nil? in)

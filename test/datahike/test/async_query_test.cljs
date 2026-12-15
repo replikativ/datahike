@@ -463,3 +463,97 @@
         expr (d/pull view {:selector [:name] :eid 1 :sync? false})]
     (is (= :query/unsupported-async (-> (<! (cold/run expr)) :error ex-data :error)))
     (is (empty? @(:reads reader)))))
+
+(deftest-async database-functions
+  (let [db (d/db-with (graph) [{:db/id 1 :enabled false :no-match 42}])
+        snapshot (cold/snapshot-db! db)]
+    (doseq [[query expected]
+            [['[:find ?e ?v :where [?e :name _] [(get-else $ ?e :code false) ?v]]
+              #{[1 "A"] [2 "B"] [3 "C"] [4 false] [5 false]}]
+             ['[:find ?e ?a ?v :where [?e :name _] [(get-some $ ?e :enabled :code) [?a ?v]]]
+              #{[1 :enabled false] [2 :code "B"] [3 :code "C"]}]
+             ['[:find ?e :where [?e :name _] [(missing? $ ?e :enabled)]]
+              #{[2] [3] [4] [5]}]
+             ['[:find ?e :where [?e :name _] [(get-else $ ?e :code "D") ?v] [(= ?v "D")]]
+              #{[4] [5]}]
+             ['[:find ?e ?v :where [?e :name ?v] [(get-else $ ?e :code "Dana") ?v]]
+              #{[4 "Dana"]}]
+             ['[:find ?e ?v :where [?e :name ?n] [(get-else $ ?e :code ?n) ?v]]
+              #{[1 "A"] [2 "B"] [3 "C"] [4 "Dana"] [5 "Ellie"]}]
+             ['[:find ?v :where [(get-else $ [:code "Z"] :name false) ?v]] #{[false]}]
+             ['[:find ?v :where [(get-else $ [:code "A"] :no-match 0) ?v]] #{[42]}]
+             ['[:find ?v :where [(get-else $ 1 :enabled true) ?v]] #{[false]}]
+             ['[:find ?e ?v :where [?e :part ?p] [?p :name _] [(get-else $ ?p :code false) ?v]]
+              #{[1 false] [4 false]}]
+             ['[:find ?e :where [?e :name ?v] [(missing? $ ?v :code)]]
+              #{[1] [2] [3] [4] [5]}]]]
+      (testing (pr-str query)
+        (let [reader (cold/restore-db snapshot)
+              run #(d/q {:query query :args [%] :sync? false})]
+          (is (= expected (d/q query db)))
+          (is (= {:value expected :inline? true} (<! (cold/run (run db)))))
+          (is (= {:value expected :inline? false} (<! (cold/run (run (:db reader)))))))))
+    (let [reader (cold/restore-db snapshot)
+          expr (d/q {:query '[:find ?v :in $ ?e :where [(get-else $ ?e :name false) ?v]]
+                     :args [(:db reader) [:code "B"]] :sync? false})]
+      (is (= #{["Beth"]} (:value (<! (cold/run expr))))))))
+
+(deftest-async database-function-sources-and-counts
+  (let [left (cold/restore-db (cold/snapshot-db! (graph)))
+        right (cold/restore-db (cold/snapshot-db! (fixture)))
+        expr (d/q {:query '[:find ?e ?v :in $ $b :where [?e :name _]
+                            [(missing? $ ?e :code)] [(get-else $b ?e :enabled true) ?v]]
+                   :args [(:db left) (:db right)] :count-fns? true :sync? false})
+        result (:value (<! (cold/run expr)))]
+    (is (= #{[4 false] [5 true]} result))
+    ;; The planner may schedule the function before or after missing?.
+    (is (contains? #{2 5} (get-in (meta result) [:fn-counts 'get-else])))
+    (is (not (contains? (:fn-counts (meta result)) 'missing?)))
+    (is (= #{:eavt} (set (map first @(:reads right)))))
+    (let [expr (d/q {:query '[:find (pull ?e [:name]) ?v :where [?e :name _]
+                              [(get-else $ ?e :code false) ?v]]
+                     :args [(:db left)] :count-fns? true :sync? false})
+          result (:value (<! (cold/run expr)))]
+      (is (= 5 (count result)))
+      (is (= {'get-else 5} (:fn-counts (meta result)))))))
+
+(deftest-async database-function-failure
+  (let [snapshot (cold/snapshot-db! (graph))
+        expr (fn [reader & [options]]
+               (d/q (merge {:query '[:find ?e ?v :where [?e :name _] [(get-else $ ?e :code false) ?v]]
+                            :args [(:db reader)] :sync? false} options)))
+        cancel (atom false)
+        reader (cold/restore-db snapshot (fn [[idx] node]
+                                           (a/go (when (= idx :eavt) (reset! cancel true)) node)))
+        limited (binding [resource/*max-intermediate-slots* 10]
+                  (cold/run (d/q {:query '[:find ?e ?v :in $ [?e ...] :where [(get-else $ ?e :code false) ?v]]
+                                  :args [(:db (cold/restore-db snapshot)) [1 2 3 4 5]] :sync? false})))]
+    (is (= :function-production (-> (<! limited) :error ex-data :operator)))
+    (is (true? (-> (<! (cold/run (expr reader {:cancel cancel}))) :error ex-data :datahike/canceled)))
+    (let [reader (cold/restore-db snapshot)]
+      (is (= :query/where
+             (-> (<! (cold/run (expr reader {:query '[:find ?v :where [(get-else $ 1 :code nil) ?v]]})))
+                 :error ex-data :error)))
+      (doseq [query ['[:find ?e :where [?e :name _] [(missing? $ ?e :_friend)]]
+                     '[:find ?v :where [(get-else $ :person/alice :name "none") ?v]]
+                     '[:find ?e ?n :where [?e :name _] [(get-else $ ?e :part 999) ?p] [?p :name ?n]]
+                     '[:find ?e :where [?e :name ?attr] [(get-some $ ?e ?attr) ?v]]]]
+        (is (= :query/unsupported-async
+               (-> (<! (cold/run (expr reader {:query query}))) :error ex-data :error))))
+      (is (empty? @(:reads reader))))))
+
+(deftest-async undeclared-function-attributes
+  (doseq [refs? [true false]]
+    (let [db (-> (db/empty-db nil {:attribute-refs? refs? :schema-flexibility :write})
+                 (d/db-with [{:db/ident :name :db/valueType :db.type/string
+                              :db/cardinality :db.cardinality/one}])
+                 (d/db-with [{:db/id 10000 :name "Alice"}]))
+          snapshot (cold/snapshot-db! db)]
+      (doseq [[query expected]
+              [['[:find ?v :where [(get-else $ 10000 :absent false) ?v]] #{[false]}]
+               ['[:find ?a ?v :where [(get-some $ 10000 :absent :name) [?a ?v]]] #{[:name "Alice"]}]
+               ['[:find ?e :where [?e :name _] [(missing? $ ?e :absent)]] #{[10000]}]]]
+        (let [reader (cold/restore-db snapshot)
+              expr (d/q {:query query :args [(:db reader)] :sync? false})]
+          (is (= expected (d/q query db)))
+          (is (= expected (:value (<! (cold/run expr))))))))))
