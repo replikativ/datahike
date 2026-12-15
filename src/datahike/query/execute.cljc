@@ -972,8 +972,11 @@
    false for holes, imported out-of-order matches or revised timestamps."
   [origin cutoff]
   (let [attr (dbu/attr-ref-or-ident origin :db/txInstant)
-        rows (dbi/-datoms origin :aevt [attr] dbu/temporal-context)]
-    (loop [xs (seq rows) last-id (long tx0) bound (long tx0)]
+        rows (seq (dbi/-datoms origin :aevt [attr] dbu/temporal-context))
+        ;; Attribute-ref databases include the system schema transaction
+        ;; at tx0. Other databases start their txInstant log at tx0 + 1.
+        start (if (= tx0 (:e (first rows))) (dec tx0) tx0)]
+    (loop [xs rows last-id (long start) bound (long start)]
       (if-let [^Datom d (first xs)]
         (let [id (long (.-e d))
               included? (<= (date->epoch-ms (.-v d)) cutoff)]

@@ -228,15 +228,19 @@
     (is (true? (<! (check-reads db [#(d/as-of % t1) visible] cases))))))
 
 (deftest-async attribute-references
-  (doseq [past? [false true]]
+  (doseq [cutoff [:current :date :id]]
     (let [before (-> (db/empty-db nil {:attribute-refs? true :keep-history? true
                                        :schema-flexibility :write})
-                     (d/db-with [{:db/ident :name :db/valueType :db.type/string
-                                  :db/cardinality :db.cardinality/one}])
-                     (d/db-with [{:db/id 10000 :name "Alice"}]))
-          tx (:max-tx before)
-          db (d/db-with before [[:db/add 10000 :name "Beth"]])
-          view (if past? #(d/as-of % tx) identity)
+                     (parity/tx-at #inst "2023-12-31T00:00:00Z"
+                                   [{:db/ident :name :db/valueType :db.type/string
+                                     :db/cardinality :db.cardinality/one}])
+                     (parity/tx-at parity/first-instant [{:db/id 10000 :name "Alice"}]))
+          db (parity/tx-at before parity/second-instant [[:db/add 10000 :name "Beth"]])
+          past? (not= :current cutoff)
+          view (case cutoff
+                 :current identity
+                 :id #(d/as-of % (:max-tx before))
+                 :date #(d/as-of % parity/first-instant))
           n (if past? "Alice" "Beth")]
       (is (true? (<! (check-reads db view
                                   [['[:find ?e :where [?e :name "Alice"]] (if past? #{[10000]} #{})]
