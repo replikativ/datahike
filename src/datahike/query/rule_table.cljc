@@ -1,5 +1,6 @@
 (ns ^:no-doc datahike.query.rule-table
-  (:require [datahike.array :refer [a=]]
+  (:require [is.simm.partial-cps.async :as pa #?@(:cljs [:refer-macros [async async+sync]] :clj [:refer [async+sync]])]
+            [datahike.array :refer [a=]]
             [datahike.datom :as datom]
             [datahike.db.utils :as dbu]
             [datahike.query.analyze :as analyze]
@@ -75,19 +76,22 @@
                          v)) row))
        source))
 
-(defn- demand-slots [args env const-vars]
+(defn- demand-slots [args env kinds]
   ;; A literal or scalar constant goes through pattern substitution. A value
   ;; from a relation must retain its binding when joined in a later pattern.
   (mapv (fn [arg]
           (cond
-            (contains? env arg) [(if (const-vars arg) :const :row) (env arg)]
+            (contains? env arg) [(get kinds arg :row) (env arg)]
             (and (not (analyze/free-var? arg)) (not= '_ arg)) [:const arg]))
         args))
 
-(defn- row-context [base env const-vars]
-  (let [vars (vec (remove const-vars (keys env)))]
+(defn- row-context [base env kinds]
+  ;; Provenance follows the parameter through renaming and recursive calls.
+  ;; A tuple read from a datom is never a caller-supplied lookup reference.
+  (let [vars (vec (remove #(= :const (get kinds %)) (keys env)))]
     (assoc base
-           :consts (select-keys env const-vars)
+           :datahike.query/lookup-vars (into #{} (filter #(= :lookup (get kinds %))) vars)
+           :consts (apply dissoc env vars)
            :rels (if (seq vars)
                    [(rel/->Relation (zipmap vars (range)) [(to-array (map env vars))])]
                    []))))
@@ -118,7 +122,8 @@
         vars (vec (distinct (filter analyze/free-var? root-args)))
         inputs (filterv (rel/context-bound-vars context) vars)
         outputs (volatile! {})
-        root-constants (set (keys (:consts context)))
+        root-kinds (merge (zipmap (:datahike.query/lookup-vars context) (repeat :lookup))
+                          (zipmap (keys (:consts context)) (repeat :const)))
         stats (when (:stats context) (volatile! []))
         base (cond-> (assoc context :rels [] :consts {})
                db? (assoc ::datom-row (datom-row-fn account))
@@ -134,8 +139,8 @@
                   (doseq [resume (get-in @tables [key :subscribers])]
                     (tick)
                     (enqueue! #(resume answer))))))
-            (request! [rule args env const-vars root-call? resume]
-              (let [slots (demand-slots args env const-vars)
+            (request! [rule args env kinds root-call? resume]
+              (let [slots (demand-slots args env kinds)
                     key [rule (mapv (fn [[kind value]] (when kind [kind (binding-key value)])) slots)]
                     fresh? (not (contains? @tables key))]
                 (when fresh?
@@ -147,8 +152,8 @@
                               (throw (ex-info "Wrong number of rule arguments" {:error :query/rules :rule rule})))
                           seeds (keep (fn [[param slot]] (when slot [param slot])) (map vector params slots))
                           bindings (into {} (map (fn [[param [_ value]]] [param value])) seeds)
-                          constants (into #{} (keep (fn [[param [kind]]] (when (= kind :const) param))) seeds)]
-                      (enqueue! #(advance! key params bindings constants body)))))
+                          kinds (into {} (map (fn [[param [kind]]] [param kind])) seeds)]
+                      (enqueue! #(advance! key params bindings kinds body)))))
                 ;; All root demands are seeded before work runs. Equal root
                 ;; keys therefore already have the same output subscriber.
                 (when (or fresh? (not root-call?))
@@ -157,7 +162,7 @@
                   (doseq [answer (vals (get-in @tables [key :answers]))]
                     (tick)
                     (enqueue! #(resume answer))))))
-            (advance! [key params env const-vars clauses]
+            (advance! [key params env kinds clauses]
               (if (empty? clauses)
                 (publish! key (mapv env params))
                 (let [ready? (fn [[r & args]]
@@ -172,23 +177,35 @@
 
                     (contains? rules (first clause))
                     (let [[r & args] clause]
-                      (request! r args env const-vars false
+                      (request! r args env kinds false
                                 (fn [answer]
                                   (when-let [bindings (bind-answer env args answer)]
-                                    (advance! key params bindings const-vars remaining)))))
+                                    (advance! key params bindings kinds remaining)))))
                     :else
                     (let [result (binding [rel/*implicit-source* source]
-                                   (eval-pattern (row-context base env const-vars) clause))
-                          bound (vec (rel/context-bound-vars result))]
-                      (when stats (vswap! stats into (:stats result)))
-                      (reduce (fn [_ row]
-                                (tick)
-                                (enqueue! #(advance! key params (zipmap bound row) const-vars remaining)))
-                              nil (collect result bound)))))))]
+                                   (eval-pattern (row-context base env kinds) clause))]
+                      #?(:clj (accept! key params kinds remaining result)
+                         :cljs (if (pa/async-expr? result)
+                                 (async
+                                  (let [ctx (pa/await result)]
+                                    ((:datahike.query/within context) accept! key params kinds remaining ctx)))
+                                 (accept! key params kinds remaining result))))))))
+            (accept! [key params kinds remaining result]
+              (let [bound (vec (rel/context-bound-vars result))]
+                (when stats (vswap! stats into (:stats result)))
+                (reduce (fn [_ row]
+                          (tick)
+                          (enqueue! #(advance! key params (zipmap bound row) kinds remaining)))
+                        nil (collect result bound))))
+            (finish []
+              (when-not @deferred?
+                (cond-> (update context :rels rel/collapse-rels
+                                (rel/->Relation (zipmap vars (range)) (vec (vals @outputs))))
+                  stats (assoc :tmp-stats {:type :rule :demands (count @tables) :branches @stats}))))]
       (reduce (fn [_ row]
                 (tick)
                 (let [env (zipmap inputs row)]
-                  (request! root root-args env root-constants true
+                  (request! root root-args env root-kinds true
                             (fn [answer]
                               (when-let [bindings (bind-answer env root-args answer)]
                                 (let [tuple (mapv bindings vars)
@@ -197,13 +214,18 @@
                                     (resource/reserve! account (resource/rows-slots 2 (count tuple)))
                                     (vswap! outputs assoc key (to-array tuple)))))))))
               nil (collect context inputs))
-      (loop []
-        (when-let [task (and (not @deferred?) (peek @work))]
-          (cancel/check!)
-          (vswap! work pop)
-          (task)
-          (recur)))
-      (when-not @deferred?
-        (cond-> (update context :rels rel/collapse-rels
-                        (rel/->Relation (zipmap vars (range)) (vec (vals @outputs))))
-          stats (assoc :tmp-stats {:type :rule :demands (count @tables) :branches @stats}))))))
+      ;; Every queued task consumes at most one pattern. Resume the same
+      ;; demand table after that read, without replaying subscriptions.
+      (let [within #?(:cljs (:datahike.query/within context) :clj nil)]
+        (async+sync
+         #?(:clj true :cljs (nil? within))
+         (loop []
+           (if-let [task (and (not @deferred?) (peek @work))]
+             (do
+               (vswap! work pop)
+               (cond
+                 #?@(:cljs [within (let [result (within task)]
+                                     (when (pa/async-expr? result) (pa/await result)))])
+                 :else (do (cancel/check!) (task)))
+               (recur))
+             (if within (within finish) (finish)))))))))

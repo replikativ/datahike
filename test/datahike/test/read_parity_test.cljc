@@ -81,6 +81,72 @@
                     '[[(reach ?a ?b) [?a :friend ?b]]
                       [(reach ?a ?b) [?a :friend ?c] [?c :friend ?b] (reach ?c 99)]]]])))))
 
+(deftest-async compound-rule-bindings
+  (let [walk '[[(walk ?head ?link ?budget) [(identity ?head) ?link]]
+               [(walk ?head ?link ?budget) [(> ?budget 0)] [(dec ?budget) ?b2]
+                [?prev :part ?link] (walk ?head ?prev ?b2)]]
+        query '[:find ?link :in $ % ?head ?budget :where (walk ?head ?link ?budget)]]
+    (is (true? (<! (check-reads
+                    (graph)
+                    [[query #{[1] [4]} walk 1 1]
+                     [query #{[1] [4] [5]} walk 1 2]
+                     ['[:find ?e :in $ % :where (reach ?e ?e)] #{[1] [2]} reach-rules]
+                     ['[:find ?e :in $ % :where (reach ?e _)] #{[1] [2]} reach-rules]
+                     ['[:find ?e :in $ % :where (reach [:code "A"] ?e)] #{[1] [2] [3]} reach-rules]
+                     ['[:find ?target :in $ % ?start :where (reach ?start ?target)]
+                      #{[1] [2] [3]} reach-rules [:code "A"]]
+                     ['[:find ?a :in $ % ?x :where (reach ?a ?x)]
+                      #{[1] [2]} (conj reach-rules '[(reach ?a ?b) [?a :name ?b]]) [:code "A"]]
+                     ['[:find ?e :in $ % :where (named ?e :code)] #{[1]}
+                      '[[(named ?e ?a) [?e ?a "A"]]]]
+                     ['[:find ?n :in $ % :where (root ?x) [?x :name ?n]] #{["Ada"]}
+                      '[[(root ?x) [(ground [:code "A"]) ?x]]]]
+                     ['[:find ?a :in $ % ?enabled :where (active ?a ?enabled)]
+                      #{[1] [2] [3]}
+                      '[[(active ?a ?enable) [?a :code "A"]]
+                        [(active ?a ?enable) [(= ?enable true)] [?b :friend ?a] (active ?b ?enable)]] true]
+                     ['[:find ?e :in $ % :where (reach 1 ?e)] #{[2]}
+                      '[[(reach ?a ?b) [?a :friend ?b] [(get-else $ ?b :code "D") ?c] [(= ?c "B")]]
+                        [(reach ?a ?b) [?a :friend ?c] (reach ?c ?b)]]]
+                     ['[:find ?e :in $ % :where (reach 1 ?e)] #{[1] [2] [3] [4]}
+                      '[[(reach ?a ?b) (or [?a :friend ?b] [?a :part ?b])]
+                        [(reach ?a ?b) [?a :friend ?c] (reach ?c ?b)]]]]))))))
+
+(deftest-async complex-inputs
+  (is (true? (<! (check-reads
+                  (graph)
+                  [['[:find ?n ?x :in $ $b :where [?e :name ?n] [$b ?e ?x]]
+                    #{["Ada" "hi"] ["Dana" "you"]} [[1 "hi"] [4 "you"]]]
+                   ['[:find ?e ?n ?x :in $ [[?e ?x]] :where [?e :name ?n]]
+                    #{[1 "Ada" 2] [1 "Ada" 3] [2 "Beth" 4]} [[1 2] [1 3] [2 4]]]
+                   ['[:find ?e ?a :in $ ?a :where [?e ?a "B"]] #{[2 :code]} :code]
+                   ['[:find ?e ?a :in $ [?a ...] :where [?e ?a "Ada"]]
+                    #{} [[:db/ident :name] :code]]
+                   ['[:find ?e ?n :in $ ?attr :where [?e ?attr ?n]] #{} [:db/ident :name]]
+                   ['[:find ?e :where (or (and [(ground "A") ?c] [?e :code ?c])
+                                          (and [(ground "B") ?c] [?e :code ?c]))] #{[1] [2]}]
+                   ['[:find ?n :where (or [(ground [:code "A"]) ?x] [(ground [:code "B"]) ?x]) [?x :name ?n]]
+                    #{["Ada"] ["Beth"]}]
+                   ['[:find ?e ?n :in $ ?attr :where [?e :name ?v] [(get-else $ ?e ?attr "X") ?n]]
+                    #{[1 "A"] [2 "B"] [3 "C"] [4 "X"] [5 "X"]} :code]
+                   ['[:find ?e :where [?e :name _] [(missing? $ ?e :_friend)]] #{[4] [5]}]
+                   ['[:find ?e ?n :where [?e :name ?v] [(q [:find ?f . :in $ ?e :where [?e :code ?f]] $ ?e) ?n]]
+                    #{[1 "A"] [2 "B"] [3 "C"]}]
+                   ['[:find ?x :where [(datahike.api/q [:find ?e :where [?e :code _]] $) [[?x]]]]
+                    #{[1] [2] [3]}]
+                   ['[:find ?x :where [?e :code "A"] [(datahike.api/pull $ [:name] ?e) ?x]]
+                    #{[{:name "Ada"}]}]
+                   ['[:find ?x :where [(datahike.api/pull-many $ {:selector [:name] :eids [2 1 2]}) ?x]]
+                    #{[[{:name "Beth"} {:name "Ada"} {:name "Beth"}]]}]
+                   ['[:find ?n :where [(datahike.query/q [:find ?x :where [?e :name ?x]] $) [[?n]]]]
+                    #{["Ada"] ["Beth"] ["Charles"] ["Dana"] ["Ellie"]}]])))))
+
+(deftest-async reverse-unindexed-attribute
+  (let [db (d/db-with (db/empty-db) [{:db/id 1 :name "A" :n 99}
+                                     {:db/id 2 :name "B" :n 1}])]
+    (is (true? (<! (check-reads db
+                                [['[:find ?e :where [?e :name _] [(missing? $ ?e :_n)]] #{[2]}]]))))))
+
 (deftest-async stored-tuples-are-data
   (let [db (d/db-with (db/empty-db {:uid {:db/unique :db.unique/identity}
                                     :payload {:db/valueType :db.type/tuple
@@ -91,7 +157,10 @@
     (is (true? (<! (check-reads db
                                 [['[:find ?x :where [100 :payload ?x] [100 :friend ?x]] #{}]
                                  ['[:find ?x :where [100 :friend ?x] [100 :payload ?x]] #{}]
-                                 ['[:find ?x :where [100 :payload ?x] [?x :uid _]] #{}]
+                                 ;; The relational batch matcher has historically
+                                 ;; interpreted stored pairs in entity position.
+                                 [(with-meta '[:find ?x :where [100 :payload ?x] [?x :uid _]]
+                                    {::parity/reference #{[[:uid "u1"]]}}) #{}]
                                  ['[:find ?x :in $ % :where [100 :payload ?x] (reach 100 ?x)] #{} reach-rules]]))))))
 
 (deftest-async attribute-from-an-earlier-scan
@@ -100,7 +169,9 @@
                              {:db/id 300 :name "Bob" :aid 1}]
                             (map #(hash-map :db/id % :name "Test") (range 4 94))))]
     (is (true? (<! (check-reads db
-                                [['[:find ?a :where [200 :aid ?a] (or [200 ?a "Alice"] [300 ?a "Bob"])] #{[1]}]]))))))
+                                [['[:find ?n :where [200 [:db/ident :name] ?n]] #{["Alice"]}]
+                                 ['[:find ?n :where [200 1 ?n]] #{["Alice"]}]
+                                 ['[:find ?a :where [200 :aid ?a] (or [200 ?a "Alice"] [300 ?a "Bob"])] #{[1]}]]))))))
 
 (deftest-async pull-reads
   (is (true? (<! (check-reads
@@ -236,6 +307,9 @@
     (is (true? (<! (check-reads db [identity #(d/as-of % t1)]
                                 [['[:find ?n ?p :in $ $old % :where (named ?n) ($old named ?p)]
                                   #{["Alice" "Ada"]} rules]
+                                 ['[:find ?n ?p :in $ $old % :where (both ?n ?p)]
+                                  #{["Alice" "Ada"]}
+                                  '[[(both ?n ?p) [1 :name ?n] [$old 1 :name ?p]]]]
                                  ['[:find ?p :in $ $old % :where ($old indirect ?p)]
                                   #{["Ada"]} rules]
                                  ['[:find ?p :in $now $old % :where (or ($old named ?p) ($now named ?p))]

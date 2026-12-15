@@ -5188,6 +5188,15 @@
                   (map (fn [t] (mapv (fn [i] (tuple-nth t i)) idxs)))
                   (:tuples joined))))))))
 
+#?(:cljs
+   (defn- new-rule-row? [seen row]
+     ;; Printed keys depend on print-length and collapse distinct values.
+     ;; Use the same typed equality as a relational join.
+     (let [key (mapv da/value-key row)]
+       (when-not (contains? @seen key)
+         (vswap! seen conj key)
+         true))))
+
 (defn- rel-dedup-into!
   "Add tuples from rel (projected to head-vars) into seen-set.
    Returns a new Relation containing only the NEW tuples (not already in seen).
@@ -5221,8 +5230,7 @@
             wrapper #?(:clj (ArrayWrapper. projected (java.util.Arrays/hashCode projected))
                        :cljs projected)]
         (when #?(:clj (.add seen-set wrapper)
-                 :cljs (not (.has seen-set (str (vec projected)))))
-          #?(:cljs (.add seen-set (str (vec projected))))
+                 :cljs (new-rule-row? seen-set projected))
           #?(:clj (.add delta projected)
              :cljs (.push delta projected)))))
     (let [new-attrs (zipmap head-vars (range))
@@ -5550,7 +5558,7 @@
         output (nth head-vars output-pos)
         body-ctx (assoc ctx :rels [] :consts {})
         cancel (:cancel ctx)
-        seen #?(:clj (java.util.HashSet.) :cljs (js/Set.))]
+        seen #?(:clj (java.util.HashSet.) :cljs (volatile! #{}))]
     (loop [frontier (values-rel input [(nth call-args ground-pos)])
            answers []]
       (check-cancel! cancel)
@@ -5717,7 +5725,7 @@
             ;; Create per-rule seen-sets for deduplication across iterations
             seen-sets (into {} (map (fn [rn]
                                       [rn #?(:clj (java.util.HashSet. 256)
-                                             :cljs (js/Set.))]))
+                                             :cljs (volatile! #{}))]))
                             scc-rule-names)
             ;; The demand delta produced while seeding, consumed by iteration 1
             init-batch (when magic-demand
@@ -6025,7 +6033,7 @@
                                           output-vars))
             ;; Project and dedup final output
             output-seen #?(:clj (java.util.HashSet. (count filtered-tuples))
-                           :cljs (js/Set.))
+                           :cljs (volatile! #{}))
             projected-tuples
             (let [n-out #?(:clj (alength output-indices) :cljs (count output-indices))
                   result #?(:clj (java.util.ArrayList.) :cljs #js [])]
@@ -6053,10 +6061,9 @@
                                          (aset a j (if arr? (aget tuple idx) (nth tuple idx)))))
                                      a))
                       wrapper #?(:clj (ArrayWrapper. arr (java.util.Arrays/hashCode arr))
-                                 :cljs (str (vec arr)))]
+                                 :cljs arr)]
                   (when #?(:clj (.add output-seen wrapper)
-                           :cljs (not (.has output-seen wrapper)))
-                    #?(:cljs (.add output-seen wrapper))
+                           :cljs (new-rule-row? output-seen wrapper))
                     #?(:clj (.add result arr)
                        :cljs (.push result arr)))))
               #?(:clj (vec result) :cljs (vec result)))
@@ -6566,7 +6573,7 @@
                   account (assoc :retain! #(resource/reserve! account 1))
                   cancel (assoc :check! #(check-cancel! cancel)))]
        (async
-        (let [tuples (await (scan-datoms db clause index pushdown-preds nil estimated-card opts))]
+        (let [tuples (await (scan-datoms db (or (::seek op) clause) index pushdown-preds nil estimated-card opts))]
           (check-cancel! cancel)
           (rel/->Relation attrs tuples))))))
 
@@ -6579,7 +6586,9 @@
           (not (contains? '#{get-else get-some missing? q datahike.query/q} f))
           (or (contains? @registered-built-ins f)
               (and (identical? qr/*symbol-resolver* qr/safe-symbol-resolver)
-                   (contains? qr/safe-fns f))))))
+                   (or (contains? qr/safe-fns f)
+                       (when-let [registered (get (qr/registered) f)]
+                         (identical? registered (qr/safe-symbol-resolver f)))))))))
 
 #?(:cljs
    (defn- scan-steps [plan]
@@ -6629,6 +6638,36 @@
       (let [ids (await (within rel/prepare-join-ids db (:rels ctx) slots
                                (:datahike.query/read-opts ctx)))]
         (within attach-scan ctx db slots rows ids)))))
+
+#?(:cljs
+   (defn reverse-match
+     "Match the direct entity lookup for missing?. An unindexed attribute
+      needs a value filter before demand, even if the first row is visible."
+     [db attr eid opts]
+     (if (dbu/indexing? db attr)
+       (dbi/datoms db :avet [attr eid] (assoc opts :limit 1))
+       (let [[from to] (compute-slice-bounds nil :aevt nil attr nil)]
+         (dbi/scan db :aevt from to (comp (filter #(= eid (:v %))) (take 1)) opts)))))
+
+#?(:cljs
+   (defn read-pattern
+     "One scan and join for the relational resolver. Its clause order and
+      bindings are already fixed, so it needs only physical index selection."
+     [ctx db pattern slots stable within]
+     (let [[e a v] pattern
+           ;; A tabled branch has at most one input row. Narrow the physical
+           ;; slice only. Keep the variable in the output for the ordinary join.
+           row (when stable (first (:rels ctx)))
+           eid (when-let [i (get (:attrs row) e)] (rel/tget (first (:tuples row)) i))
+           seek (if (dbu/numeric-entid? eid) (assoc pattern 0 eid) pattern)
+           index (plan/select-index {:e (first seek) :a a :v v}
+                                    {:indexed? (and (not (symbol? a)) (dbu/indexing? db a))}
+                                    true false)
+           op {:clause pattern :index index ::seek seek}]
+       (async
+        (let [rows (await (within async-scan db op (:cancel ctx) nil))
+              rows (if stable (within update rows :tuples #(mapv stable %)) rows)]
+          (await (join-rows ctx db slots rows within)))))))
 
 #?(:cljs
    (defn- run-rule [op ctx db within]
@@ -6715,9 +6754,14 @@
           ctx)))))
 
 #?(:cljs
-   (defn execute-plan-async [plan context db find-vars requested within]
-     (let [steps (async-steps plan (:sources context))
-           demand (when (and requested (= 1 (count steps)))
+   (defn prepare-async [plan sources]
+     (try (async-steps plan sources)
+          (catch :default e
+            (when-not (= :query/unsupported-async (:error (ex-data e))) (throw e))))))
+
+#?(:cljs
+   (defn execute-plan-async [steps context db find-vars requested within]
+     (let [demand (when (and requested (= 1 (count steps)))
                     (let [source (get (:sources context) (:source (first steps)) db)
                           historical? (dbi/context-historical? (dbi/-search-context source))]
                       (when-not historical?

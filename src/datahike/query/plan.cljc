@@ -32,7 +32,7 @@
 ;; ---------------------------------------------------------------------------
 ;; Index selection
 
-(defn- select-index
+(defn select-index
   "Choose the best index for a pattern based on which components are ground
    and whether pushdown predicates constrain the value."
   [pattern-info schema-info has-avet? has-pushdown?]

@@ -48,17 +48,37 @@ const rows = await d.q({query: '[:find ?e ?n :where [?e :name ?n]]',
 The experimental query path uses snapshots with persistent sorted indexes,
 including `filter`, `history`, `as-of` and `since` views. It handles datom
 patterns, joins, aggregates, pull expressions, and scalar, tuple,
-collection and relation inputs. Each source resolves lookup refs against
-its own snapshot. Projecting the input variable keeps the caller's
-representation. A tuple read from storage stays data even if it has the
-shape of a lookup ref.
+collection and relation inputs. A source can also be a local collection
+of rows. Each database resolves lookup refs against its own snapshot.
+Projecting the input variable keeps the caller's representation.
+
+One existing ambiguity also applies to async reads. For a stored tuple
+shaped like `[:uid "u1"]` that later occupies an entity position, the
+planner normally treats the tuple as data. The reference batch matcher
+can interpret it as a lookup ref. Use an explicit entity ID or a separate
+lookup input when the distinction matters.
 
 The planner can stage a function before a dependent scan. It also supports
 `or`, `or-join`, `not`, `not-join`, and `and` inside branches. Portable
 functions include `get`, `first`, `clojure.string/upper-case` and
 `clojure.math/sqrt`. The CLJS resolver compiles the available functions
-from the shared allowlist. JVM interop and custom resolver functions are
-outside the suspendable subset.
+from the shared allowlist. A registered function or a function supplied
+as a scalar input can operate on local values synchronously. Callbacks
+that need to fetch database pages must use supported query forms.
+
+Function bindings can call `q`, `datahike.query/q`, `datahike.api/q`,
+`datahike.api/pull` or `datahike.api/pull-many`. The nested operation
+inherits the outer read mode, cancellation and resource policy. For example,
+the following subquery counts friends for named people with at least one friend.
+
+```clojure
+(d/q {:query '[:find ?name ?n
+               :where [?e :name ?name]
+                      [(q [:find (count ?f) . :in $ ?id
+                           :where [?id :friend ?f]] $ ?e) ?n]]
+      :args [db]
+      :sync? false})
+```
 
 Queries and pull apply the source view before counting visible rows.
 For example, this reads a past entity by its lookup ref.
@@ -91,9 +111,10 @@ input order and duplicates and omits missing maps. Inside query results, a
 missing pull keeps its column as nil.
 
 The same relation executor can bind `get-else` and `get-some` and test
-`missing?` with literal forward keyword attributes. Use positive entity
-IDs or unique lookup refs for the two functions. Each lookup reads at most
-one matching datom per attribute and respects the indicated source.
+`missing?` with literal or bound keyword attributes. Use positive entity
+IDs or unique lookup refs and forward attributes for the two functions.
+`missing?` also accepts reverse attributes and `:db/id`. A reverse lookup
+on an unindexed attribute may scan the attribute until it finds a match.
 
 ```clojure
 (d/q {:query '[:find ?e ?label
@@ -117,18 +138,24 @@ including paths through cycles.
       :sync? false})
 ```
 
-Each recursive call materializes its fixed scans before entering the
-shared fixpoint evaluator. Identical scan plans reuse their rows during
-the call. A bound endpoint can still require reading an entire edge
-relation. Treat this as a memory cost when choosing a query.
+An explicit source in a rule body overrides the inherited source for
+that clause. The caller's source applies again after the clause returns.
+Rules can also have repeated arguments, caller-supplied inputs and
+branches with predicates or database function bindings.
 
-Unsupported plans reject with `:query/unsupported-async` in the exception
-data. Examples include fallback-only plans, switching the source of a
-pattern or nested call inside a rule, passing a lookup input to a rule
-position that mixes entity IDs and raw values, and recursive branches
-that require caller-supplied columns or further database functions.
-Some combinations of input slots, literal rule arguments and ordered
-bindings inside nested scopes also require the fallback engine.
+When a plan has fixed scans, the executor materializes them once per
+rule call and runs the shared fixpoint evaluator. A bound endpoint can
+still require reading an entire edge relation. For more complex bindings
+the query uses the existing relational resolver. Its rule stack and
+demand tables can pause at index reads. The engine chooses the path
+before running the plan. A failed read propagates to the caller without
+restarting the query.
+
+Unsupported forms reject with `:query/unsupported-async`. These include
+query statistics, arbitrary symbol resolvers, and direct calls to the
+lazy entity or index APIs in a clause. The supported nested database
+functions are listed above. Local callbacks are responsible for staying
+synchronous.
 
 The experimental path bypasses the query and plan caches.
 Query deadlines cover suspended reads. Cancellation is cooperative and

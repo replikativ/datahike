@@ -385,26 +385,71 @@
 
 (deftest-async named-rule-ownership
   (let [snapshot (cold/snapshot-db! (graph))
-        unused (cold/restore-db snapshot)
+        primary (cold/restore-db snapshot)
         selected (cold/restore-db snapshot)
         run (fn [query rules]
-              (cold/run (d/q {:query query :args [(:db unused) (:db selected) rules] :sync? false})))]
+              (cold/run (d/q {:query query :args [(:db primary) (:db selected) rules] :sync? false})))]
     (is (= :parser/query
            (-> (<! (run '[:find ?x :in $ $b % :where ($other reach 1 ?x)] reach-rules)) :error ex-data :error)))
-    (is (= :query/unsupported-async
-           (-> (<! (run '[:find ?x :in $ $b % :where ($b reach 1 ?x)] '[[(reach ?a ?x) [$ ?a :friend ?x]]]))
-               :error ex-data :error)))
-    (let [rules (conj reach-rules '[(reach ?a ?b) [?a :name ?b]])
-          query '[:find ?a :in $ $b % ?x :where ($b reach ?a ?x)]]
-      (is (= :query/unsupported-async
-             (-> (<! (cold/run (d/q {:query query :sync? false
-                                     :args [(:db unused) (:db selected) rules [:code "A"]]})))
-                 :error ex-data :error))))
+    (is (empty? @(:reads primary)))
     (is (empty? @(:reads selected)))
     (is (= #{[1] [2] [3]}
            (:value (<! (run '[:find ?x :in $ $b % :where ($b reach 1 ?x)] reach-rules)))))
     (is (seq @(:reads selected)))
-    (is (empty? @(:reads unused)))))
+    (is (empty? @(:reads primary)))
+    (let [before @(:reads selected)]
+      (is (= #{[2] [3]}
+             (:value (<! (run '[:find ?x :in $ $b % :where ($b reach 1 ?x)]
+                              '[[(reach ?a ?x) [$ ?a :friend ?x]]])))))
+      (is (seq @(:reads primary)))
+      (is (= before @(:reads selected))))))
+
+(deftest-async recursive-row-identity
+  ;; Distinct answers may have identical printed prefixes.
+  (let [db (graph)
+        query '[:find ?a ?b :in $ % :where (reach ?a ?b)]
+        result (binding [*print-length* 1 q/*query-result-cache?* false]
+                 (is (= 6 (count (d/q query db reach-rules))))
+                 (cold/run (d/q {:query query :args [db reach-rules] :sync? false})))]
+    (is (= 6 (count (:value (<! result))))))
+  ;; Re-reading this source would allocate new identities indefinitely.
+  (let [calls (atom 0)
+        rows (eduction (map (fn [n] (swap! calls inc) [[n] :edge [n]])) [1000])
+        out (binding [q/*disable-planner* true resource/*max-intermediate-slots* 500]
+              (cold/run (d/q {:query '[:find ?y :in $rows % :where ($rows reach ?x ?y)]
+                              :args [rows '[[(reach ?a ?b) [?a _ ?b]]
+                                            [(reach ?a ?b) [?a _ ?c] (reach ?c ?b)]]]
+                              :sync? false})))]
+    (is (= #{[[1000]]} (:value (<! out))))
+    (is (= 1 @calls))))
+
+(deftest-async recursive-cold-demand
+  (let [db (d/db-with (graph) (mapv (fn [i] {:db/id i :friend (inc i)}) (range 100 400)))
+        snapshot (cold/snapshot-db! db)
+        run (fn [reader options]
+              (binding [q/*disable-planner* true resource/*max-intermediate-slots* 150]
+                (cold/run (d/q (merge {:query '[:find ?y :in $ % :where (reach 1 ?y)]
+                                       :args [(:db reader) reach-rules] :sync? false} options)))))
+        reader (cold/restore-db snapshot)
+        cancel (atom false)
+        stopped (cold/restore-db snapshot (fn [_ node] (a/go (reset! cancel true) node)))
+        failed (cold/restore-db snapshot (fn [_ _] (a/go (ex-info "recursive read" {:error ::page}))))]
+    (is (= #{[1] [2] [3]} (:value (<! (run reader {})))))
+    (is (seq @(:reads reader)))
+    (is (every? #(= :eavt (first %)) @(:reads reader)))
+    (is (true? (-> (<! (run stopped {:cancel cancel})) :error ex-data :datahike/canceled)))
+    (is (= ::page (-> (<! (run failed {})) :error ex-data :error)))
+    (is (= 1 (count @(:reads failed))))))
+
+(deftest-async callbacks-after-suspension
+  (let [snapshot (cold/snapshot-db! (graph))
+        reader (cold/restore-db snapshot)
+        calls (atom [])
+        f (fn [x] (swap! calls conj x) (str x "!"))
+        out (cold/run (d/q {:query '[:find ?n :in $ ?f :where [?e :code ?c] [(?f ?c) ?n]]
+                            :args [(:db reader) f] :sync? false}))]
+    (is (= {:value #{["A!"] ["B!"] ["C!"]} :inline? false} (<! out)))
+    (is (= ["A" "B" "C"] (sort @calls)))))
 
 (deftest-async distinct-demand-across-attributes
   (let [snapshot (cold/snapshot-db!
@@ -490,9 +535,9 @@
       (is (= :query/where
              (-> (<! (cold/run (expr reader {:query '[:find ?v :where [(get-else $ 1 :code nil) ?v]]})))
                  :error ex-data :error)))
-      (doseq [query ['[:find ?e :where [?e :name _] [(missing? $ ?e :_friend)]]
+      (doseq [query ['[:find ?e :where [?e :name _] [(get-some $ ?e :_friend) ?v]]
                      '[:find ?v :where [(get-else $ :person/alice :name "none") ?v]]
-                     '[:find ?e :where [?e :name ?attr] [(get-some $ ?e ?attr) ?v]]]]
+                     '[:find ?e :where [?e :name _] [(get-some $ ?e :db/id) ?v]]]]
         (is (= :query/unsupported-async
                (-> (<! (cold/run (expr reader {:query query}))) :error ex-data :error))))
       (is (empty? @(:reads reader))))))

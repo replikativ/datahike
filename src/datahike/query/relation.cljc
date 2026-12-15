@@ -165,29 +165,37 @@
                       :let [_ (when check! (check!))
                             x (tget t idx)
                             x (if (array? x) (array-seq x) x)]
-                      :when (if (= slot :attribute)
-                              (and (number? x) (not (:attribute-refs? (dbi/-config db)))
-                                   (integer? x) (<= 1 x constants/emax))
-                              (or (keyword? x)
-                                  (and (not= slot :ident) (lookup-ref-shape? x)
-                                       (dbu/is-attr? db (first x) :db/unique))))]
-                  x)]
+                      :when (or (and (= slot :attribute) (number? x)
+                                     (not (:attribute-refs? (dbi/-config db)))
+                                     (integer? x) (<= 1 x constants/emax))
+                                (and (not= slot :attribute) (keyword? x))
+                                (and (not= slot :ident) (lookup-ref-shape? x)
+                                     (dbu/is-attr? db (first x) :db/unique)))]
+                  [x slot])]
        (async
         (loop [xs (seq keys) ids {}]
           (if xs
-            (let [x (first xs)]
-              (if (contains? ids x)
-                (recur (next xs) ids)
-                (do
-                  (when account (resource/reserve! account 2))
-                  (let [eid (try (if (number? x)
-                                   (:v (first (await (dbi/datoms db :eavt [x :db/ident] (assoc opts :limit 1)))))
-                                   (await (dbu/lookup-entid db x nil opts)))
-                                 (catch :default e
-                                   (when-not (#{"lookup-ref" "entity-id"}
-                                              (some-> (:error (ex-data e)) namespace))
-                                     (throw e))))]
-                    (recur (next xs) (assoc ids x eid))))))
+            (let [[x slot] (first xs)
+                  ids (if (contains? ids x)
+                        ids
+                        (do
+                          (when account (resource/reserve! account 2))
+                          (let [eid (try (if (number? x)
+                                           (:v (first (await (dbi/datoms db :eavt [x :db/ident] (assoc opts :limit 1)))))
+                                           (await (dbu/lookup-entid db x nil opts)))
+                                         (catch :default e
+                                           (when-not (#{"lookup-ref" "entity-id"}
+                                                      (some-> (:error (ex-data e)) namespace))
+                                             (throw e))))]
+                            (assoc ids x eid))))
+                  ;; Attribute lookup pairs require two translations on
+                  ;; keyword stores, from pair to eid, then eid to ident.
+                  eid (get ids x)
+                  more (next xs)]
+              (recur (if (and (= slot :attribute) (sequential? x) (number? eid)
+                              (not (:attribute-refs? (dbi/-config db))) (not (contains? ids eid)))
+                       (cons [eid :attribute] more)
+                       more) ids))
             ids))))))
 
 (defn input-slots

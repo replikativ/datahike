@@ -228,6 +228,8 @@
                   ;; Function binding → LBind (or LOptionalScan for get-else)
                   :function
                   (if (and (= 'get-else (:fn-sym ci))
+                           ;; A dynamic attribute must be evaluated per binding.
+                           (not (analyze/free-var? (nth (:args ci) 2 nil)))
                            #?@(:cljs [*fuse-outer-scans?*])
                            (or (= '$ *implicit-source*) (= *implicit-source* (first (:args ci))))
                            ;; Preserve legacy `get-else` semantics: a nil

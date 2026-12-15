@@ -6,6 +6,7 @@
             [clojure.core.async :as a :refer [<!]]
             [datahike.api :as d]
             [datahike.db :as db]
+            [datahike.query :as q]
             #?(:cljs [datahike.test.cold-index :as cold])))
 
 (defn graph []
@@ -45,11 +46,15 @@
            read! (fn [source request args options]
                    (let [[primary & others] (mapv #(% source) views)]
                      (read-request primary request (concat others args) options)))]
-       (doseq [[request expected & args] cases]
-         (testing (pr-str [request args])
-           (is (= expected (read! db request args {})) "direct")
+       (doseq [[request expected & args] cases
+               reference? (if (:selector request) [false] [false true])
+               :let [expected (if reference? (get (meta request) ::reference expected) expected)]]
+         (testing (pr-str [request args (if reference? :reference :default)])
+           (is (= expected (binding [q/*disable-planner* reference? q/*query-result-cache?* false]
+                             (read! db request args {}))) "direct")
            #?(:cljs
-              (let [run  #(cold/run (read! % request args {:sync? false}))
+              (let [run #(binding [q/*disable-planner* reference?]
+                           (cold/run (read! % request args {:sync? false})))
                     reader (cold/restore-db snapshot)]
                 (is (= {:value expected :inline? true} (<! (run db))) "resident")
                 (is (= {:value expected :inline? false} (<! (run (:db reader)))) "cold")
