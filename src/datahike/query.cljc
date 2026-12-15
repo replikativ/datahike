@@ -1419,15 +1419,15 @@
      (dbi/ident-for db (:a datom) :error-on-missing))
    (:v datom)])
 
-(defn- -get-some
-  [db e & as]
-  (reduce
-   (fn [_ a]
-     (when-some [datom (when-not (= ::unresolvable (resolve-entity-arg db e))
-                         (first (dbi/search db [(resolve-entity-arg db e) (translate-for db a)])))]
-       (reduced (attribute-value db datom))))
-   nil
-   as))
+(defn- -get-some [db e & attrs]
+  (when (seq attrs)
+    (let [eid (resolve-entity-arg db e)]
+      (when-not (= ::unresolvable eid)
+        (loop [xs attrs]
+          (when xs
+            (if-some [datom (first (dbi/search db [eid (translate-for db (first xs))]))]
+              (attribute-value db datom)
+              (recur (next xs)))))))))
 
 (defn- -missing?
   [db e a]

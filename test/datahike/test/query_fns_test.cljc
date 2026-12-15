@@ -4,6 +4,7 @@
       :clj  [clojure.test :as t :refer        [is are deftest testing]])
    [datahike.api :as d]
    [datahike.db :as db]
+   [datahike.db.utils :as dbu]
    [datahike.query :as dq]
    [datahike.query.resolve :as qr])
   #?(:clj
@@ -482,6 +483,19 @@
       (is (= #{["al"]} (d/q '[:find ?v :where [(get-else $ [:uid "u100"] :nick "none") ?v]] db)))
       (is (= #{["none"]} (d/q '[:find ?v :where [(get-else $ [:uid "u101"] :nick "none") ?v]] db)))
       (is (= #{[[:nick "al"]]} (d/q '[:find ?v :where [(get-some $ [:uid "u100"] :nick) ?v]] db))))
+
+    (testing "get-some resolves each entity once across multiple attributes"
+      (let [lookup dbu/entid
+            calls (atom [])
+            get-some (get dq/built-ins 'get-some)]
+        (with-redefs [dbu/entid (fn
+                                  ([source eid]
+                                   (when (vector? eid) (swap! calls conj eid))
+                                   (lookup source eid nil))
+                                  ([source eid error-code] (lookup source eid error-code)))]
+          (is (= [:name "bob"] (get-some db [:uid "u101"] :nick :name :uid)))
+          (is (nil? (get-some db [:uid "unknown"] :nick :name)))
+          (is (= [[:uid "u101"] [:uid "unknown"]] @calls)))))
 
     (testing "lookup ref through :in"
       (is (= #{[[:uid "u100"] "al"]}
