@@ -24,6 +24,7 @@
             [clojure.core.async :refer [go <!]]
             [datahike.api :as d]
             [datahike.migrate :as m]
+            [datahike.migrate.fs :as mfs]
             [konserve.store :as ks]))
 
 (defn- take-or-throw [v]
@@ -72,6 +73,44 @@
                                 "\nSTACK:\n" (.-stack e)))))
              (<! (d/delete-database cfg))
              (done)))))
+
+(deftest a-store-target-import-builds-no-filesystem-path-on-node
+  (testing "an import from a konserve store target never builds a filesystem
+            path (`fs/join`): in a browser there is no filesystem, and the
+            commit-graph check used to build one before asking whether the
+            source is a store"
+    (async done
+           (go
+             (let [cfg {:store {:backend :memory :id (random-uuid)}
+                        :keep-history? true :schema-flexibility :write}
+                   c2 {:store {:backend :memory :id (random-uuid)}
+                       :keep-history? true :schema-flexibility :write}
+                   orig mfs/join
+                   joins (atom 0)]
+               (try
+                 (<! (d/create-database cfg))
+                 (<! (d/create-database c2))
+                 (let [conn (d/connect cfg)
+                       _ (<! (d/transact! conn [{:db/ident :name :db/valueType :db.type/string
+                                                 :db/cardinality :db.cardinality/one}]))
+                       _ (<! (d/transact! conn [{:name "a"}]))
+                       store (<! (ks/create-store {:backend :memory :id (random-uuid)} {:sync? false}))
+                       target {:store store :prefix "no-fs"}
+                       _ (take-or-throw (<! (m/export-db @conn target {:history? true :sort? false})))
+                       tgt (d/connect c2)]
+                   (set! mfs/join (fn [& parts] (swap! joins inc) (apply orig parts)))
+                   (let [rep (take-or-throw (<! (m/import-db tgt target {})))]
+                     (is (true? (:verified? rep)))
+                     (is (= 0 @joins) "no filesystem path was built"))
+                   (testing "and the count does see the import's own calls"
+                     (<! (m/import-db tgt "/nonexistent-datahike-dump-dir" {}))
+                     (is (pos? @joins))))
+                 (catch js/Error e
+                   (is false (str "store-target import failed: " (.-message e))))
+                 (finally (set! mfs/join orig)))
+               (<! (d/delete-database cfg))
+               (<! (d/delete-database c2))
+               (done))))))
 
 (deftest sync-is-refused-by-name-on-node
   (testing "there is no blocking take here, so `:sync? true` cannot be honoured.
