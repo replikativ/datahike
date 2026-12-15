@@ -4428,12 +4428,20 @@
   [schema]
   (dig/sha256-hex (pr-str (canonical schema))))
 
+(defn- datom-tuple [dm]
+  [(nth dm 0) (nth dm 1) (nth dm 2) (d/datom-tx dm) (d/datom-added dm)])
+
+(def ^:private ref-bootstrap
+  "The datoms an attribute-refs database's bootstrap installs, `[e a v tx
+   added]` (`ddb/ref-datoms`). A plain database's bootstrap is in no index."
+  (delay (into #{} (map datom-tuple) ddb/ref-datoms)))
+
 (defn- bootstrap-datom?
-  "A datom the target's bootstrap installs: a system entity's, at `tx0`
-   (attribute-refs databases only; a plain database's bootstrap is in no
-   index)."
-  [sys-ents dm]
-  (and (contains? sys-ents (nth dm 0)) (<= (long (d/datom-tx dm)) (long c/tx0))))
+  "A datom that is EXACTLY one the bootstrap installs (`boot`, the mode's
+   set): all five fields. Any other datom, at `tx0` or on a system entity
+   included, is data."
+  [boot dm]
+  (and (seq boot) (contains? boot (datom-tuple dm))))
 
 (defn- schema-record? [a]
   (or (ds/schema-attr? a) (ds/entity-spec-attr? a) (ds/secondary-index-attr? a)))
@@ -4478,7 +4486,7 @@
         sidents (system-idents db)
         max-tx (long (:max-tx db))
         enc (fn [dm] (mcbor/encode-record (datom->record db sys-ents sidents nil nil dm)))
-        boot? (partial bootstrap-datom? sys-ents)
+        boot? (partial bootstrap-datom? (if (attribute-refs? db) @ref-bootstrap #{}))
         acc #(volatile! (dig/accumulator))
         cur (acc) tmp (acc) crc (acc) past (acc) excl (acc)
         hraw (acc) hnet (acc) fold (acc)
@@ -4804,17 +4812,37 @@
 
 (declare replay-commit! line-end-digest)
 
+(defn- remove-temp!
+  "Delete the temporary replay directory `tmp`, and check that it is gone;
+   once more if not. If it survives, warn naming it (it holds source data)
+   and record it in `::leftover` of `opts`, which the report lists under
+   `:leftover-temp`. Never throws: it runs where a replay's own exception
+   may be on its way out."
+  [tmp opts]
+  (let [attempt! #(try (delete-tree! tmp) (catch #?(:clj Throwable :cljs :default) _ nil))]
+    (attempt!)
+    (when (fs/exists? tmp) (attempt!))
+    (when (fs/exists? tmp)
+      (warn! (str "[datahike.migrate] export-graph could not delete its temporary replay database at "
+                  tmp ". It holds source data: delete it by hand."))
+      (some-> (::leftover opts) (swap! conj (str tmp))))))
+
 (defn- replayed-scan
   "What replaying the dump of a commit exported whole (line directory `ldir`)
    produces, as the import replays it: the records are loaded, in batches cut
    at transaction boundaries, into a temporary database of the source's
    config (a file store in a temporary directory, deleted afterwards), the
    last batch at the commit's counters. Its `commit-scan`, with
-   `:history-digest` the digest the import checks the line's end against."
-  [db ldir max-tx max-eid history?]
+   `:history-digest` the digest the import checks the line's end against.
+
+   The temporary database lives under the export's target directory `dir`
+   (which already holds the source's data, with the same permissions), and
+   is deleted afterwards (`remove-temp!`)."
+  [db dir ldir max-tx max-eid history? opts]
   #?(:cljs (throw (ex-info "export-graph runs on the JVM only." {:error :migrate/graph-unsupported-platform}))
      :clj
-     (let [tmp (fs/temp-dir! "dh-graph-replay")
+     (let [tmp (fs/temp-dir-under! dir ".replay-")
+           _ (fs/restrict-perms! tmp true)
            cfg (assoc (select-keys (dbi/-config db) [:keep-history? :schema-flexibility :attribute-refs? :index])
                       :store {:backend :file :path (fs/join tmp "db") :id (random-uuid)})
            sync {:sync? true}]
@@ -4851,7 +4879,7 @@
              (finally (api/release conn))))
          (finally
            (try (api/delete-database cfg) (catch Throwable _ nil))
-           (delete-tree! tmp))))))
+           (remove-temp! tmp opts))))))
 
 (defn- unreplayable!
   "Refuse commit `cid`: replaying its content does not reproduce it."
@@ -4886,7 +4914,7 @@
           written (<?- (export-line! db (fs/join dir ldir)
                                      {:floor nil :ceiling max-tx :checks {} :highs [max-tx] :history? history?}
                                      opts))
-          replayed (replayed-scan db (fs/join dir ldir) max-tx (long (:max-eid db)) history?)
+          replayed (replayed-scan db dir (fs/join dir ldir) max-tx (long (:max-eid db)) history? opts)
           lost (cond-> (vec (for [k (sort (keys (:state scan)))
                                   :when (not= (get-in scan [:state k]) (get-in replayed [:state k]))]
                               k))
@@ -5133,7 +5161,31 @@
           (map (fn [k] [k (get cfg k)]))
           [:attribute-refs? :index :keep-history? :schema-flexibility])))
 
+(defn- unprintable-names
+  "The keywords and symbols in `x` that do not read back as themselves from
+   their EDN print: `(keyword \"feature,\")` prints as `:feature,` and reads
+   back as `:feature`."
+  [x]
+  (into (sorted-set-by #(compare (pr-str %1) (pr-str %2)))
+        (filter (fn [k] (and (or (keyword? k) (symbol? k))
+                             (not= k (try (edn/read-string (pr-str k))
+                                          (catch #?(:clj Exception :cljs :default) _ ::unreadable))))))
+        (tree-seq coll? seq x)))
+
+(defn- assert-printable-names!
+  "Refuse the export (`:export/graph-unprintable-branch`) when a branch name
+   or another keyword the manifest holds would not survive the manifest's
+   EDN round trip: the import would restore a different name."
+  [x]
+  (when-let [bad (seq (unprintable-names x))]
+    (throw (ex-info (str "export-graph: the branch name(s) " (pr-str (mapv #(str "\"" (subs (str %) (if (keyword? %) 1 0)) "\"") bad))
+                         " do not read back as themselves from EDN (the manifest's format): "
+                         (pr-str (vec bad)) " would be restored under another name. Rename the "
+                         "branch, or export the other branches with :branches.")
+                    {:error :export/graph-unprintable-branch :branches (vec bad)}))))
+
 (defn- write-graph-manifest! [dir manifest]
+  (assert-printable-names! manifest)
   (let [tmp (fs/join dir "manifest.edn.tmp")]
     (fs/spit-text! tmp (pr-str manifest))
     (fs/rename! tmp (fs/join dir "manifest.edn"))
@@ -5239,8 +5291,9 @@
                       :pins? true :commit-graph? true :on-unreplayable :fail}
                      opts
                      ;; per commit exported lossily, the scan of what the
-                     ;; import will hold (`export-full!`)
-                     {::replayed (atom {})})
+                     ;; import will hold (`export-full!`); the temporary
+                     ;; replay directories that could not be deleted
+                     {::replayed (atom {}) ::leftover (atom [])})
          dir (str target)
          _ (assert-codec-supported! opts)
          fallback (cond
@@ -5257,6 +5310,7 @@
        (fs/mkdirs! dir)
        (fs/restrict-perms! dir true)
        (let [heads (<?- (graph-heads store (:branches opts) opts))
+             _ (assert-printable-names! (keys heads))
              base (array-map
                    manifest-key mg/format-version
                    dump-kind-key mg/kind
@@ -5308,7 +5362,7 @@
                              :attribute-eids (vec (sort attrs))
                              :report {:fallback fallback :dropped-parents [] :missing-parents []
                                       :cut-cycles [] :resets [] :ambiguous [] :skipped-roots []
-                                      :lossy-resets lossy})))))
+                                      :lossy-resets lossy :leftover-temp @(::leftover opts)})))))
            ;; the commit graph
            (let [pins (if (:pins? opts) (<?- (graph-pins store opts)) [])
                  root-cids (vec (distinct (concat (vals heads) (map :commit pins))))
@@ -5390,7 +5444,8 @@
                                           :resets (get-in out [:report :resets])
                                           :ambiguous (get-in out [:report :ambiguous])
                                           :skipped-roots skipped
-                                          :lossy-resets (get-in out [:report :lossy-resets])})))
+                                          :lossy-resets (get-in out [:report :lossy-resets])
+                                          :leftover-temp @(::leftover opts)})))
                    (catch #?(:clj Throwable :cljs :default) e e))]
              (doseq [[id stop _] @protections] (quiet-release-root! db id stop))
              (if (instance? #?(:clj Throwable :cljs js/Error) res) (throw res) res)))))))))

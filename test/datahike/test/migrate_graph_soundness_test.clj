@@ -1349,7 +1349,7 @@
         dir (temp-dir)]
     (try
       (let [e (try (m/export-graph conn dir opts) nil (catch Exception e e))]
-        {:data (ex-data e) :want (get ids k)
+        {:data (ex-data e) :message (some-> e ex-message) :want (get ids k)
          :manifest? (.exists (io/file dir "manifest.edn"))})
       (finally (d/release conn) (d/delete-database cfg)))))
 
@@ -1432,6 +1432,78 @@
     (cut schema-without-a-transaction! :changed))
   (testing ":cut without history"
     (cut schema-without-a-transaction! :head {:keep-history? false})))
+
+(defn- system-entity-at-tx0!
+  "Under `:attribute-refs?`: a user value on a system entity, asserted with
+   `tx0`, the bootstrap's transaction id. Not a bootstrap datom."
+  [conn _]
+  (d/transact conn [{:db/ident :label :db/valueType :db.type/string
+                     :db/cardinality :db.cardinality/one}])
+  (dv/branch! conn :db :side)
+  (d/transact conn [[:db/add 10 :label "custom" datahike.constants/tx0]])
+  (let [c (cid conn)]
+    (d/transact conn [{:label "other"}])
+    {:c c}))
+
+(deftest a-user-datom-at-tx0-on-a-system-entity
+  (testing "it is not mistaken for the bootstrap: the export refuses the
+            commit instead of dropping the datom"
+    (refuses system-entity-at-tx0! :c :past {} {:attribute-refs? true}))
+  (testing ":cut lists the loss"
+    (cut system-entity-at-tx0! :c {:attribute-refs? true})))
+
+(defn- comma-branch! [conn _]
+  (schema! conn)
+  (tx! conn 2 [{:k "a"}])
+  (dv/branch! conn :db (keyword "feature,"))
+  {})
+
+(deftest a-branch-name-edn-cannot-carry
+  (testing "the export refuses a branch whose name does not read back from
+            the manifest's EDN, naming it, and writes no manifest"
+    (let [{:keys [data manifest?]} (export-refused comma-branch! nil {} {})]
+      (is (= :export/graph-unprintable-branch (:error data)) (pr-str data))
+      (is (= [(keyword "feature,")] (:branches data)))
+      (is (not manifest?))))
+  (testing "without the check, the import would restore it under another name"
+    (with-redefs-fn {#'datahike.migrate/assert-printable-names! (fn [_] nil)}
+      (fn []
+        (let [{:keys [rep error] :as rt} (round-trip comma-branch!)]
+          (try
+            (is (nil? error))
+            (is (not (contains? (:heads rep) (keyword "feature,"))))
+            (is (contains? (:heads rep) :feature))
+            (finally ((:cleanup rt)))))))))
+
+(defn- leftover-paths [dir]
+  (filter #(.startsWith (.getName ^java.io.File %) ".replay-") (.listFiles (io/file dir))))
+
+(deftest the-temporary-replay-database-is-removed
+  (testing "under the target, and gone afterwards"
+    (let [{:keys [man dir] :as rt} (round-trip reasserted-with-an-old-tx! {:on-unreplayable :cut})]
+      (try
+        (is (= [] (get-in man [:report :leftover-temp])))
+        (is (empty? (leftover-paths dir)))
+        (finally ((:cleanup rt))))))
+  (let [real @#'datahike.migrate/delete-tree!
+        stuck (fn [p] (when-not (.contains (str p) ".replay-") (real p)))]
+    (testing "one that cannot be deleted is warned about and reported"
+      (with-redefs-fn {#'datahike.migrate/delete-tree! stuck}
+        (fn []
+          (let [err (java.io.StringWriter.)
+                {:keys [man dir] :as rt} (binding [*err* err] (round-trip reasserted-with-an-old-tx! {:on-unreplayable :cut}))]
+            (try
+              (is (seq (get-in man [:report :leftover-temp])))
+              (is (= (set (map str (leftover-paths dir))) (set (get-in man [:report :leftover-temp]))))
+              (is (.contains (str err) ".replay-") "the warning names the path")
+              (finally ((:cleanup rt))))))))
+    (testing "a replay's own exception is not masked by the cleanup"
+      (with-redefs-fn {#'datahike.migrate/delete-tree! stuck
+                       #'datahike.migrate/line-end-digest (fn [& _] (throw (ex-info "replay boom" {})))}
+        (fn []
+          (let [{:keys [message]} (binding [*err* (java.io.StringWriter.)]
+                                    (export-refused reasserted-with-an-old-tx! :c4 {} {}))]
+            (is (= "replay boom" message) "the replay's exception, not a cleanup error")))))))
 
 (defn- sibling-schema-edits!
   "Two commits on one parent that differ from it only in a schema edit

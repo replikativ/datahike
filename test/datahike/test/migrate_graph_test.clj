@@ -177,7 +177,8 @@
                      {:commit (:kw ids) :reason :no-parents}])
    :ambiguous []
    :skipped-roots []
-   :lossy-resets []})
+   :lossy-resets []
+   :leftover-temp []})
 
 (defn- by-id [manifest] (into {} (map (juxt :id identity)) (:commits manifest)))
 

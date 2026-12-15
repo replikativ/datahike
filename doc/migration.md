@@ -239,6 +239,9 @@ the way `git fast-export` writes a repository, and `import-db` replays it:
 ```
 
 It takes the **connection**, not a db value: a graph belongs to the store.
+A branch whose name does not read back as itself from EDN (`(keyword
+"feature,")` prints as `:feature,` and reads as `:feature`) is refused with
+`:export/graph-unprintable-branch`, naming it.
 The target is a directory (a konserve store target is refused). The dump is
 format version 2; an importer that only knows version 1 refuses it by name,
 and this importer reads version 2 only. ClojureScript refuses both directions
@@ -289,7 +292,9 @@ same digest. A difference stops the import with
 differ. The state digest covers:
 
 - `:current`: the datoms of the current index (EAVT), each as `[e a v tx
-  true]` with its own transaction id, attribute as ident;
+  true]` with its own transaction id, attribute as ident, a datom at `tx0`
+  or on a system entity included unless it is exactly one the bootstrap
+  installs;
 - `:temporal`: the datoms of the temporal index (temporal EAVT), each as
   `[e a v tx added]`, as stored: not netted;
 - `:schema`: the SHA-256 of the stored schema map in a canonical form (maps
@@ -301,7 +306,7 @@ differ. The state digest covers:
 
 `:current` and `:temporal` are order-independent multiset digests (xor and
 sum of a hash per encoded datom, with a count). They leave out the bootstrap
-datoms (the system entities at `tx0`, `:attribute-refs?` only). The only
+datoms (`:attribute-refs?` only): exactly those, all five fields equal. The only
 other datoms they leave out are the documented loss of a line: for a commit
 inside a line, the current datoms of `:db/noHistory` attributes (other than
 `:db/txInstant`) written after the line's start that the line's end no longer
@@ -343,7 +348,10 @@ its predecessor when:
 A commit exported whole (the root, a reset, a head of the `:fallback`
 export) is replayed by the export itself, into a temporary database of the
 source's config, and its state compared: that is how a commit no replay
-reproduces is found (above). The ordinary `export-db` is unchanged: it nets
+reproduces is found (above). The temporary database is created under the
+export's target directory (`.replay-*`) and deleted afterwards; one that
+cannot be deleted is warned about and listed under `:report :leftover-temp`,
+and holds source data. The ordinary `export-db` is unchanged: it nets
 the history it writes, because its import replays transactions, which
 cannot store a retraction of an absent value.
 
@@ -489,6 +497,7 @@ not carry over as a plain edge:
 | `:resets` | commits exported with their full content, and why: `:no-parents` (every parent was dropped or missing), `:not-continuing` (no parent's history is a prefix of this commit's: a `force-branch!`, a purge, a history rewrite) or `:ambiguous-first-parent`. |
 | `:ambiguous` | merges where two parents both continue and neither is later; exported as a reset. |
 | `:skipped-roots` | pins or refs that name no readable commit. |
+| `:leftover-temp` | temporary replay directories under the target the export could not delete; they hold source data. Empty normally. |
 | `:lossy-resets` | with `:on-unreplayable :cut`: commits exported as what replaying their content reproduces, with the branches that reach them, their `:anomalies` and the parts of their state that are `:lost`. Empty otherwise. |
 
 A **purge** rewrites history, so the commit after it no longer continues its
