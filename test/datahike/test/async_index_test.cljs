@@ -10,6 +10,8 @@
             [is.simm.partial-cps.async :refer [await] :refer-macros [async]]
             [is.simm.partial-cps.sequence :as ps]))
 
+(def ^:private suspendable {:sync? false})
+
 (defn- row [i] (dd/datom i :score i (inc tx0)))
 
 (defn- fixture [order]
@@ -30,16 +32,23 @@
           snapshot (cold/snapshot! index)]
       (is (= 106 (count expected)))
       (is (= lo (di/-lookup-prefix index probe order)))
+      (is (= (row 7) (di/-lookup-ge index (dd/datom 6 :score 7 tx0))))
+      (doseq [opts [{} {:sync? true}]]
+        (is (= expected (vec (di/-slice index lo hi order opts))))
+        (is (= (rseq expected) (di/-rslice index hi lo order opts)))
+        (is (= (count expected) (di/-count-slice index lo hi cmp opts)))
+        (is (= lo (di/-lookup-prefix index probe order opts)))
+        (is (= lo (di/-lookup-ge index lo opts))))
       (doseq [[label read-index expected-value]
-              [[:forward #(scan (di/-slice-async % lo hi order) identity) expected]
-               [:reverse #(scan (di/-rslice-async % hi lo order) identity) (vec (rseq expected))]
-               [:count #(di/-count-slice-async % lo hi cmp) (count expected)]
-               [:prefix #(di/-lookup-prefix-async % probe order) lo]
-               [:prefix-miss #(di/-lookup-prefix-async % (row 150) order) nil]
-               [:ceiling #(di/-lookup-ge-async % (dd/datom 6 :score 7 tx0)) (row 7)]
-               [:past-end #(di/-lookup-ge-async % (row 150)) nil]
-               [:single #(scan (di/-slice-async % hi hi order) identity) [hi]]
-               [:empty #(scan (di/-slice-async % (row 150) (row 151) order) identity) []]]]
+              [[:forward #(scan (di/-slice % lo hi order suspendable) identity) expected]
+               [:reverse #(scan (di/-rslice % hi lo order suspendable) identity) (vec (rseq expected))]
+               [:count #(di/-count-slice % lo hi cmp suspendable) (count expected)]
+               [:prefix #(di/-lookup-prefix % probe order suspendable) lo]
+               [:prefix-miss #(di/-lookup-prefix % (row 150) order suspendable) nil]
+               [:ceiling #(di/-lookup-ge % (dd/datom 6 :score 7 tx0) suspendable) (row 7)]
+               [:past-end #(di/-lookup-ge % (row 150) suspendable) nil]
+               [:single #(scan (di/-slice % hi hi order suspendable) identity) [hi]]
+               [:empty #(scan (di/-slice % (row 150) (row 151) order suspendable) identity) []]]]
         (testing (str order " " label)
           (is (= {:value expected-value :inline? true} (<! (cold/run (read-index index)))))
           (is (= {:value expected-value :inline? false}
@@ -50,7 +59,7 @@
         reads (atom 0)
         restore #(cold/restore snapshot % (fn [_ node] (swap! reads inc) (a/go node)))
         index (restore 1)
-        open #(di/-slice-async % (row 1) (row 129) :eavt)]
+        open #(di/-slice % (row 1) (row 129) :eavt suspendable)]
     (is (zero? @reads) "restoring an index must not read the root")
     (is (= :storage/sync-read-unavailable
            (try (di/-slice index (row 1) (row 129) :eavt) nil
@@ -77,7 +86,7 @@
         error (ex-info "later page failed" {:error ::late-read})
         index (cold/restore (cold/snapshot! (fixture :eavt)) 1
                             (fn [_ node] (a/go (if @fail? error node))))
-        seek (<! (cold/run (di/-slice-async index (row 1) (row 129) :eavt)))]
+        seek (<! (cold/run (di/-slice index (row 1) (row 129) :eavt suspendable)))]
     (is (some? (:value seek)))
     (reset! fail? true)
     (let [out (<! (cold/run (ps/into [] (:value seek))))]
@@ -97,7 +106,7 @@
                                 (a/go (a/>! parked true) (<! gate) node)
                                 (a/go node))))
         scan! (fn [lo hi]
-                (cold/run (scan (di/-slice-async index (row lo) (row hi) :eavt) identity)))
+                (cold/run (scan (di/-slice index (row lo) (row hi) :eavt suspendable) identity)))
         first-result (scan! 1 75)
         [started _] (a/alts! [parked first-result])
         second-result (scan! 52 129)]
