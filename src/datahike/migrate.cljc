@@ -5042,7 +5042,9 @@
   "The graph manifest on its own: every commit after its parents, every
    parent, head and root a commit of the dump, every commit in exactly one
    line, each line's commits joined by first parents and transaction ranges,
-   record counts that add up. Pure; throws `:import/graph-damaged`."
+   record counts that add up, and every parent (a line's start, a merge's or
+   a reset's parents) produced by an earlier line in the order the lines are
+   replayed, or earlier in the same line. Pure; throws `:import/graph-damaged`."
   [m]
   (let [commits (:commits m)
         _ (when-not (and (vector? commits) (seq commits) (every? #(uuid? (:id %)) commits))
@@ -5068,13 +5070,24 @@
       (when-not (contains? pos (:commit r))
         (throw (graph-damaged (str "root " (:id r) " names a commit that is not in the dump.") {:root (:id r)}))))
     (let [lines (:lines m)
-          seen (volatile! #{})]
+          seen (volatile! #{})
+          ;; the commits replayed so far, in the order the replay runs
+          produced (volatile! #{})]
       (when-not (= (count lines) (count (set (map :line lines))))
         (throw (graph-damaged "a line is listed twice." {})))
       (doseq [{:keys [line kind start dir records] ids :commits :as l} lines]
-        (when-not (and (string? dir) (re-matches #"lines/[0-9]{6}" dir) (seq ids)
-                       (string? (:manifest-sha256 l)) (map? (:end-digest l)))
+        (when-not (and (int? line) (string? dir) (re-matches #"lines/[0-9]{6,}" dir)
+                       ;; the name the export gives the line, and no other
+                       (= dir (line-dir-name line))
+                       (seq ids) (string? (:manifest-sha256 l)) (map? (:end-digest l)))
           (throw (graph-damaged (str "line " line " is malformed.") {:line line})))
+        (doseq [c ids]
+          (doseq [p (:parents (by-id c))]
+            (when-not (contains? @produced p)
+              (throw (graph-damaged (str "line " line " is replayed before the line that produces "
+                                         p ", a parent of its commit " c ".")
+                                    {:line line :commit c :parent p}))))
+          (vswap! produced conj c))
         (doseq [c ids]
           (when (or (contains? @seen c) (not (contains? by-id c)) (not= line (:line (by-id c))))
             (throw (graph-damaged (str "commit " c " is not in line " line " exactly once.")

@@ -783,3 +783,71 @@
         (finally
           (d/release conn2) (d/delete-database cfg2)
           (d/release conn) (d/delete-database cfg))))))
+
+(deftest lines-out-of-replay-order-are-refused-before-writing
+  (testing "the commit list in order, the lines reversed: a line before the
+            line that produces its start is refused before anything is written"
+    (let [cfg (mem-cfg)
+          [conn _] (g/build-graph! cfg)
+          dir (temp-dir)
+          _ (m/export-graph conn dir)
+          _ (rewrite-manifest! dir #(update % :lines (comp vec reverse)))
+          cfg2 (mem-cfg)]
+      (d/create-database cfg2)
+      (let [conn2 (d/connect cfg2)]
+        (try
+          (is (= :import/graph-damaged
+                 (try (m/import-db conn2 dir) nil
+                      (catch clojure.lang.ExceptionInfo e (:error (ex-data e))))))
+          (is (= #{:db} (set (dv/branches conn2))))
+          (is (= 0 (count (d/datoms @conn2 :eavt))))
+          (finally
+            (d/release conn2) (d/delete-database cfg2)
+            (d/release conn) (d/delete-database cfg)))))))
+
+(defn- renumber-lines!
+  "Renumber every line of the dump at `dir` by `f`, its directory to `dir-of`
+   of the new number."
+  [dir f dir-of]
+  (let [m (edn/read-string {:readers {'datahike/Datom identity}} (slurp (str dir "/manifest.edn")))]
+    (doseq [l (:lines m)]
+      (rename! (str dir "/" (:dir l)) (str dir "/" (dir-of (f (:line l))) ".new")))
+    (doseq [l (:lines m)]
+      (rename! (str dir "/" (dir-of (f (:line l))) ".new") (str dir "/" (dir-of (f (:line l))))))
+    (rewrite-manifest! dir (fn [m]
+                             (-> m
+                                 (update :lines (fn [ls] (mapv #(-> % (update :line f) (assoc :dir (dir-of (f (:line %))))) ls)))
+                                 (update :commits (fn [cs] (mapv #(update % :line f) cs))))))))
+
+(deftest line-directories-past-six-digits
+  (let [cfg (mem-cfg)
+        _ (d/create-database cfg)
+        conn (d/connect cfg)
+        _ (two-sibling-lines! conn cfg)
+        canonical (fn [i] (let [s (str i)] (str "lines/" (apply str (repeat (- 6 (count s)) "0")) s)))]
+    (try
+      (testing "line numbers past 999999 have seven digits, as the export writes them"
+        (let [dir (temp-dir)
+              man (m/export-graph conn dir)
+              _ (renumber-lines! dir #(+ 999999 %) canonical)
+              cfg2 (mem-cfg)]
+          (d/create-database cfg2)
+          (let [conn2 (d/connect cfg2)]
+            (try
+              (let [rep (m/import-db conn2 dir)]
+                (is (= {} (g/line-ends-equal (:store @conn) (:store @conn2) man (:commit-map rep)))))
+              (finally (d/release conn2) (d/delete-database cfg2))))))
+      (testing "a directory that is not its line's canonical name is refused"
+        (let [dir (temp-dir)
+              _ (m/export-graph conn dir)
+              _ (renumber-lines! dir identity #(str "lines/0" (subs (canonical %) 6)))
+              cfg2 (mem-cfg)]
+          (d/create-database cfg2)
+          (let [conn2 (d/connect cfg2)]
+            (try
+              (is (= :import/graph-damaged
+                     (try (m/import-db conn2 dir) nil
+                          (catch clojure.lang.ExceptionInfo e (:error (ex-data e))))))
+              (is (= 0 (count (d/datoms @conn2 :eavt))))
+              (finally (d/release conn2) (d/delete-database cfg2))))))
+      (finally (d/release conn) (d/delete-database cfg)))))
