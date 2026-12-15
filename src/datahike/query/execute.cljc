@@ -3764,6 +3764,10 @@
     ;; collapse that entity's several driving rows.
     (or (some #(not (get-in % [:schema-info :card-one?] true)) merge-ops)
         (not (some #{e-var} find-vars))
+        ;; Two attributes of one entity can carry the same value, even
+        ;; when that value is ground or projected.
+        (and (or (nil? a-slot) (symbol? a-slot))
+             (not (some #{a-slot} find-vars)))
         ;; ... unless the value is a literal (one row per entity) or is
         ;; projected. `_`, `_x` and a missing value slot collapse rows exactly
         ;; like an unprojected ?var; testing for a ?var alone let

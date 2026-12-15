@@ -414,3 +414,14 @@
             expr (d/q {:query query :args [(:db reader)] :sync? false})]
         (testing (pr-str query)
           (is (= {:value (d/q query db) :inline? false} (<! (cold/run expr)))))))))
+
+(deftest-async distinct-demand-across-attributes
+  (let [snapshot (cold/snapshot-db!
+                  (d/db-with (db/empty-db) [{:db/id 1 :a "same" :b "same"}
+                                           {:db/id 2 :a "next" :b "same"}]))]
+    (doseq [query ['[:find ?e ?v :where [?e _ ?v]]
+                   '[:find ?e :where [?e ?a "same"]]]]
+      (let [reader (cold/restore-db snapshot)
+            expr (d/q {:query query :args [(:db reader)] :limit 2 :sync? false})]
+        (is (= 2 (count (set (:value (<! (cold/run expr)))))))
+        (is (seq @(:reads reader)))))))

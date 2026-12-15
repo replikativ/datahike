@@ -199,3 +199,16 @@
                        '[:find ?e ?v :where [?e :score ?v] [(= ?v 2)] [(>= ?v 3)]]]]
           (is (= #{} (d/q query db))))
         (is (= #{[1 2]} (d/q '[:find ?e ?v :where [?e :score ?v] [(>= ?v 2)] [(= ?v 2)]] db)))))))
+
+(deftest projecting-away-the-attribute-can-collapse-rows
+  (let [db (d/db-with (db/empty-db)
+                      [{:db/id 1 :a "same" :b "same"}
+                       {:db/id 2 :a "next" :b "same"}
+                       {:db/id 3 :a "other" :b "same"}])]
+    (doseq [disabled? [true false]
+            [query n] [['[:find ?e ?v :where [?e _ ?v]] 5]
+                       ['[:find ?e :where [?e ?a "same"]] 3]
+                       ['[:find ?e ?a :where [?e ?a "same"]] 4]]]
+      (binding [q/*disable-planner* disabled? q/*query-result-cache?* false]
+        (is (= n (count (vec (d/q query db)))))
+        (is (= 2 (count (set (d/q {:query query :args [db] :limit 2})))))))))
