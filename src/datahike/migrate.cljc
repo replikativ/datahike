@@ -4990,7 +4990,9 @@
                             digest), one history scan per commit; a commit
                             that fails cuts the line. The default checks
                             prove line ends exact, the commits inside a line
-                            by point reads and datom counts only.
+                            by point reads and datom counts only, where the
+                            counts can be trusted (`inner-commits-hold?`);
+                            elsewhere a line gets this exact check anyway.
      :chunk-size :sort-buffer :compression :progress-fn :sync?   as `export-db`
 
    Returns the manifest. Its `:report` names every edge dropped (a keyword

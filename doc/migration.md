@@ -265,7 +265,13 @@ A line is cut where continuity is not shown:
   in no temporal index) from the indexes' subtree counts,
   O(attributes · log n) per commit. It catches data that a later commit of
   the same line purged, and content a `force-branch!` replaced, whenever the
-  count changes. A store without subtree counts gets the point reads only.
+  count changes. The count is trusted only where it can be: every commit of
+  the line has subtree counts, and no attribute changes its schema policy
+  inside the line (an attribute whose `:db/valueType`, `:db/cardinality` or
+  `:db/noHistory` is written inside the line is new there, created by that
+  one transaction, and the attributes `:db/noHistory` at one end only are
+  such new attributes). A line where any of these does not hold gets the
+  exact check of `:verify-commits? true` (below) instead.
 
 **What the default checks prove, and what they do not.** For every line end
 they prove the restored snapshot exact: the start's history up to its
@@ -274,17 +280,15 @@ end's later records on the start gives the end, and the import checks the
 end's digest again. For a commit *inside* a line they prove less: that it
 continues its predecessor by point reads (the predecessor's last transaction
 entity is the same in both) and that it holds as many history datoms as the
-replay gives it. They do not prove its content. Two cases pass and are
-restored with the replay's content instead of their own:
+replay gives it. They do not prove its content. One case passes and is
+restored with the replay's content instead of its own: a commit a
+`force-branch!` replaced by a variant with the same transaction ids, the same
+transaction entities and the same datom counts (one value differs, say). The
+commit after it continues it by every point read and count. (A store without
+subtree counts, or a line that changes an attribute's schema policy, gets
+the exact check below automatically.)
 
-- a commit a `force-branch!` replaced by a variant with the same transaction
-  ids, the same transaction entities and the same datom counts (one value
-  differs, say): the commit after it continues it by every point read and
-  count;
-- any replaced or purged commit inside a line, in a store whose indexes keep
-  no subtree counts.
-
-**`:verify-commits? true`** closes both. It checks every commit inside a line
+**`:verify-commits? true`** closes it. It checks every commit inside a line
 against what the replay gives it: an id-sensitive digest of the commit's own
 history (outside the attributes that are `:db/noHistory` at both ends of the
 line) against the end's records at or below the commit's `max-tx`. That costs
@@ -342,13 +346,22 @@ What the importer checks:
   are replayed, each line in its canonical directory `lines/NNNNNN`, six
   digits or more), and each line's dump
   against its entry (the hash of its manifest, which holds its chunks'
-  hashes, and then the chunks themselves). A damaged or edited dump is
-  refused with `:import/graph-damaged`, and the target is untouched;
+  hashes, and then the chunks themselves). A dump that fails one of these
+  checks is refused with `:import/graph-damaged`, and the target is
+  untouched. They do not cover everything an edit can change: a well-formed
+  but wrong value the manifest does not hash (a line's `:end-digest`, say)
+  passes them and fails only during the replay;
 - **while replaying:** each commit lands at its source's `:max-tx` and
   `:max-eid`, and each line's end has its source's content (an id-sensitive
   digest of every record);
 - **at the end:** every commit records the mapped parents of its source, and
   every head names the commit it maps to.
+
+A failure during the replay or at the end (`:import/graph-diverged`,
+`:import/graph-replay-order`, a writer error) stops the import. It deletes
+the branches it created, but the commits it already replayed on the target's
+`:db` stay. The target is then partially populated: delete it and import
+again into a fresh one.
 
 The importer works on branches of its own: temporary ones named
 `:datahike.import/line-N-<nonce>`, and `:datahike.import/scratch-<nonce>`
@@ -414,6 +427,11 @@ pre-purge commits on other lines are still in the graph, and **they still hold
 the purged data**. If you purged and want the data gone, run the purge on
 every branch and a cutoff `gc-storage` before exporting (see
 [Erasing before you export](#erasing-before-you-export) and [GC](./gc.md)).
+A durable pin or ref (`datahike.gc-roots`) on a pre-purge commit keeps it
+through the collection, and the export includes the commits pins and refs
+name by default: release those roots before collecting, or export with
+`{:pins? false}`. The manifest's `:roots` lists every pin and ref the export
+included (`:report :skipped-roots` the ones it could not read).
 A `:db/noHistory` value a commit overwrote leaves no history. The line then
 carries its removal in a separate `removals.cbor` beside its dump. The removal
 is placed at the first commit of the line that no longer holds the value
@@ -1050,7 +1068,11 @@ So the sequence for a right-to-erasure request is purge first, export second —
 in that order, because a dump taken before the purge still holds the data and is
 not retroactively cleaned. For `export-graph`, purge on **every branch** and run a
 cutoff `gc-storage` first: the commits before the purge are part of the graph
-and still hold the data (see [Exporting branches](#exporting-branches-export-graph)). See [Time variance](./time_variance.md) for the
+and still hold the data. A durable pin or ref on a pre-purge commit keeps it
+through the collection, and `export-graph` includes pinned commits by
+default: release those roots first, or export with `{:pins? false}`; the
+manifest's `:roots` lists the ones an export included (see
+[Exporting branches](#exporting-branches-export-graph)). See [Time variance](./time_variance.md) for the
 purge operations in full.
 
 Two limits worth keeping in view. Purging rewrites the index but does **not** by
