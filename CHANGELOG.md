@@ -13,6 +13,8 @@ When something is added, it's typically marked *Experimental*. When the API cont
   continues the one before. `:branches` selects heads with everything they
   descend from, `:commit-graph? false` writes each branch as one independent
   line, and a database without history or commit records falls back to that.
+  `:verify-commits? true` checks every commit inside a line exactly, at one
+  history scan per commit.
   The manifest's report names every dropped keyword parent, missing parent,
   cut cycle, reset and ambiguous first parent. `import-db` recognises the dump
   and replays it into an empty database: linear commits, forks and merges are

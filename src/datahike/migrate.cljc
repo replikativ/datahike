@@ -4854,6 +4854,12 @@
                             the selected heads descend from comes along.
      :pins?          true   include the commits durable pins and refs name
      :commit-graph?  true   false: each branch as one independent line
+     :verify-commits? false  true: check every commit inside a line against
+                            what the replay gives it (an id-sensitive
+                            digest), one history scan per commit; a commit
+                            that fails cuts the line. The default checks
+                            prove line ends exact, the commits inside a line
+                            by point reads and datom counts only.
      :chunk-size :sort-buffer :compression :progress-fn :sync?   as `export-db`
 
    Returns the manifest. Its `:report` names every edge dropped (a keyword

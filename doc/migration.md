@@ -229,6 +229,9 @@ the way `git fast-export` writes a repository, and `import-db` replays it:
 ;; each branch as an independent line, no graph
 (m/export-graph conn "/backups/flat" {:commit-graph? false})
 
+;; check every commit inside a line exactly: one history scan per commit
+(m/export-graph conn "/backups/mydb-graph" {:verify-commits? true})
+
 ;; replay into an EMPTY database; restores branch names
 (m/import-db conn2 "/backups/mydb-graph")
 ;; => {:commit-map {old-commit-id new-commit-id ...} :heads {:db .. :feature ..} ...}
@@ -257,11 +260,39 @@ A line is cut where continuity is not shown:
   two scans per commit, and each commit that does not continue its
   predecessor becomes a reset;
 - where a commit inside the line does not hold what the line's end says it
-  held. This is checked by counting history datoms per commit from the
-  indexes' subtree counts, O(attributes · log n) per commit. It catches data
-  that a later commit of the same line purged, and content a
-  `force-branch!` replaced. A store without subtree counts gets the point
-  reads only.
+  held. By default this is checked by counting each commit's history datoms
+  (the temporal datoms plus the live cardinality-many assertions, which are
+  in no temporal index) from the indexes' subtree counts,
+  O(attributes · log n) per commit. It catches data that a later commit of
+  the same line purged, and content a `force-branch!` replaced, whenever the
+  count changes. A store without subtree counts gets the point reads only.
+
+**What the default checks prove, and what they do not.** For every line end
+they prove the restored snapshot exact: the start's history up to its
+`max-tx` has the same id-sensitive digest as the end's, so replaying the
+end's later records on the start gives the end, and the import checks the
+end's digest again. For a commit *inside* a line they prove less: that it
+continues its predecessor by point reads (the predecessor's last transaction
+entity is the same in both) and that it holds as many history datoms as the
+replay gives it. They do not prove its content. Two cases pass and are
+restored with the replay's content instead of their own:
+
+- a commit a `force-branch!` replaced by a variant with the same transaction
+  ids, the same transaction entities and the same datom counts (one value
+  differs, say): the commit after it continues it by every point read and
+  count;
+- any replaced or purged commit inside a line, in a store whose indexes keep
+  no subtree counts.
+
+**`:verify-commits? true`** closes both. It checks every commit inside a line
+against what the replay gives it: an id-sensitive digest of the commit's own
+history (outside the attributes that are `:db/noHistory` at both ends of the
+line) against the end's records at or below the commit's `max-tx`. That costs
+one history scan per commit instead of two per line, so it is off by
+default. A commit that fails cuts the line there, as the other checks do:
+the boundaries are checked one by one and each commit that does not continue
+its predecessor becomes a reset. What neither mode restores is a
+`:db/noHistory` value inside a line, which no history holds (below).
 
 The manifest also records the source store's `:id` (`:source-store-id`), and
 for each commit its `:max-eid`. The importer restores that counter, so an id
@@ -306,7 +337,10 @@ What the importer checks:
 - **before writing anything:** the format version, the graph (every commit
   after its parents, every parent, head and root in the dump, every commit in
   exactly one line, each line's commits joined by first parents and
-  transaction ranges, record counts that add up), and each line's dump
+  transaction ranges, record counts that add up, every line's start and every
+  merge or reset parent produced by an earlier line in the order the lines
+  are replayed, each line in its canonical directory `lines/NNNNNN`, six
+  digits or more), and each line's dump
   against its entry (the hash of its manifest, which holds its chunks'
   hashes, and then the chunks themselves). A damaged or edited dump is
   refused with `:import/graph-damaged`, and the target is untouched;
@@ -316,8 +350,11 @@ What the importer checks:
 - **at the end:** every commit records the mapped parents of its source, and
   every head names the commit it maps to.
 
-The importer works on temporary branches named `:datahike.import/line-N` and
-deletes them before it returns. A graph import cannot be resumed;
+The importer works on branches of its own: temporary ones named
+`:datahike.import/line-N-<nonce>`, and `:datahike.import/scratch-<nonce>`
+(below), with a random nonce drawn again while any of them is a branch of
+the dump or of the target. It deletes them before it returns. A failed import
+deletes every branch it created, so the target keeps only `:db`. A graph import cannot be resumed;
 `{:resume? true}` is refused (`:import/resume-unsupported-graph-dump`). It
 needs the connection's local writer (`:import/graph-needs-local-writer`).
 Pins are not recreated: the returned `:roots` name each pinned commit's new
@@ -327,19 +364,24 @@ id, so you can pin it again.
 a durable `:ref` root on each for its duration, so a branch deleted or moved
 meanwhile does not take its commits with it. A collection with a cutoff can
 still remove old commits. Before writing the manifest, the export checks that
-every captured commit is still there. A missing one fails the export
-(`:export/graph-commit-vanished`), and the directory then has no
-`manifest.edn`. The import protects the blobs it restores, as `import-db`
+every captured commit, every captured head included, is still there. A
+missing one fails the export (`:export/graph-commit-vanished`), and the
+directory then has no `manifest.edn`. Without a commit graph (the
+`:fallback` export) a head is read through its branch; a branch that moved
+after its head was captured fails the export
+(`:export/graph-head-moved`) rather than exporting new content under the
+old commit id. The import protects the blobs it restores, as `import-db`
 does: the in-process guard, and a checkpoint root from the first blob until
-the last commit names it.
+the last commit names it. When a write times out (`:writer-timeout-ms`) it
+may still land: then the connections, the import's branches, the root and
+the guard are all kept until it does.
 
 **Memory.** The commit graph's metadata is held in memory on both sides:
 about 1 KB per commit, measured on the JVM (200 000 commits: about 190 MB).
 Records are not: a line streams, and the import holds at most `:batch-size`
 records (default 100 000), cut at transaction boundaries, plus the rest of
 one transaction. A commit larger than that, a reset for instance, is built in
-batches on the scratch branch `:datahike.import/scratch` and then committed
-whole.
+batches on the import's scratch branch and then committed whole.
 
 **The report.** `:report` in the manifest names everything the export did
 not carry over as a plain edge:
