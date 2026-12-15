@@ -230,6 +230,80 @@
         (finally ((:cleanup rt)))))))
 
 ;; ---------------------------------------------------------------------------
+;; 3b. what the cheap inner check sees, and the exact mode
+
+(deftest card-many-value-purged-inside-a-line
+  (testing "a cardinality-many value added to an existing entity and purged in
+            the next commit of the same line: its live assertion is in no
+            temporal index, so a count of temporal datoms alone sees nothing;
+            the commit that held it is restored with it"
+    (let [{:keys [ids rep error dst src] :as rt}
+          (round-trip
+           (fn [conn _]
+             (schema! conn)
+             (tx! conn 2 [{:db/ident :tags :db/valueType :db.type/long
+                           :db/cardinality :db.cardinality/many}
+                          {:k "a" :v 1}])
+             (dv/branch! conn :db :side)
+             (tx! conn 3 [{:k "a" :tags 5}])
+             (let [c1 (cid conn)]
+               (tx! conn 4 [[:db/purge [:k "a"] :tags 5]])
+               (tx! conn 5 [{:k "b"}])
+               {:c1 c1})))]
+      (try
+        (is (nil? error))
+        (let [e (:db/id (d/entity (dv/commit-as-db src (:c1 ids)) [:k "a"]))]
+          (is (= [5] (current-values (dv/commit-as-db dst (get-in rep [:commit-map (:c1 ids)])) e :tags))))
+        (is (= {} (commit-diffs rt)))
+        (finally ((:cleanup rt)))))))
+
+(defn- same-shape-variants!
+  "A line whose middle commit a `force-branch!` replaced by a variant with the
+   same transaction ids, the same transaction entity and the same datom
+   counts, differing in one value only: point reads and counts cannot tell
+   it from the commit that follows."
+  [conn cfg]
+  (schema! conn)
+  (tx! conn 2 [{:k "a" :v 1}])
+  (dv/branch! conn :db :anchor)
+  (let [c1 (cid conn)
+        _ (dv/branch! conn :db :one)
+        _ (dv/branch! conn :db :two)
+        one (d/connect (assoc cfg :branch :one))
+        two (d/connect (assoc cfg :branch :two))]
+    (tx! one 3 [{:k "b" :v 1}])
+    (tx! two 3 [{:k "b" :v 2}])
+    (force-to! conn @one #{c1})
+    (let [c2 (cid conn)]
+      (force-to! conn @two #{c2})
+      (let [c3 (cid conn)]
+        (tx! conn 4 [{:k "c"}])
+        (d/release one) (d/release two)
+        (dv/delete-branch! conn :one)
+        (dv/delete-branch! conn :two)
+        {:c1 c1 :c2 c2 :c3 c3}))))
+
+(deftest verify-commits-catches-a-same-shape-force-branch
+  (testing "with :verify-commits? true every commit inside a line is checked
+            against what the replay gives it, one scan per commit: the
+            replaced commit is cut out and every commit is restored exactly"
+    (let [{:keys [ids man error] :as rt} (round-trip same-shape-variants! {:verify-commits? true})]
+      (try
+        (is (nil? error))
+        (is (= {} (commit-diffs rt)))
+        (is (some #(= (:c3 ids) (:commit %)) (get-in man [:report :resets]))
+            "the commit after the replaced one is a reset")
+        (finally ((:cleanup rt))))))
+  (testing "the default checks cannot see it (the residual doc/migration.md
+            names): the line passes and the replaced commit is restored with
+            the content of the one after it"
+    (let [{:keys [ids error] :as rt} (round-trip same-shape-variants!)]
+      (try
+        (is (nil? error))
+        (is (= #{(:c2 ids)} (set (keys (commit-diffs rt)))))
+        (finally ((:cleanup rt)))))))
+
+;; ---------------------------------------------------------------------------
 ;; 4. graph integrity
 
 (defn- two-sibling-lines! [conn cfg]

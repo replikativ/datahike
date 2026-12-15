@@ -4455,8 +4455,10 @@
      * the entities that are or ever were an attribute (`:db/valueType` or
        `:db/cardinality` asserted on them), for the manifest;
      * the records per commit, for the manifest;
+     * with `exact-excluded`, an accumulator per commit of the records it
+       adds, outside those attributes, for `inner-commits-exact?`;
      * only the records after `floor` pass on."
-  [{:keys [floor checks highs state count-excluded]}]
+  [{:keys [floor checks highs state count-excluded exact-excluded]}]
   (let [taps (into {} (for [[p {:keys [excluded threshold]}] checks]
                         [p (digest-tap [threshold] excluded)]))
         all (digest-tap [all-t] #{})
@@ -4467,6 +4469,11 @@
                            (not (contains? count-excluded (nth r 1))))
                   (vswap! state update-in [:hist (mg/commit-index-for-t highs (nth r 3))]
                           (fnil inc 0))))
+        bucket! (fn [r]
+                  (when (and exact-excluded (seq highs)
+                             (not (contains? exact-excluded (nth r 1))))
+                    (vswap! state update-in [:buckets (mg/commit-index-for-t highs (nth r 3))]
+                            (fnil dig/add-record (dig/accumulator)) (mcbor/encode-record r))))
         count! (fn [r]
                  (when (seq highs)
                    (vswap! state update-in [:counts (mg/commit-index-for-t highs (nth r 3))]
@@ -4480,6 +4487,7 @@
          (doseq [tap (vals taps)] (tap-record! tap r))
          (tap-record! all r)
          (hist! r)
+         (bucket! r)
          (when (and (contains? #{:db/valueType :db/cardinality} (nth r 1)) (nth r 4))
            (vswap! state update :attrs conj (nth r 0)))
          (if (or (nil? floor) (> (long (nth r 3)) (long floor)))
@@ -4580,43 +4588,74 @@
        :resets (if root? [] [{:commit c :reason reason}])
        :attrs (get-in written [:state :attrs])}))))
 
-(defn- temporal-count
-  "The temporal datoms of `db` whose attribute is outside `excluded`: for an
-   attribute that is not `:db/noHistory`, its whole history. From the
-   subtree counts, O(#attributes log n); nil when the index has none (then
-   only the point reads vouch for the commits inside a line)."
+(defn- history-count
+  "The datoms of `db`'s history view whose attribute is outside `excluded`:
+   the temporal datoms, plus the live datoms of cardinality-many attributes,
+   which never reach the temporal index (`history/temporal-from-eavt-sorted`
+   says why). For an attribute that is not `:db/noHistory`, that is its whole
+   history. From the subtree counts, O(#attributes log n); nil when the
+   indexes have none (then only the point reads vouch for the commits inside
+   a line)."
   [db excluded]
-  (let [taevt (:temporal-aevt db)]
-    (when (and taevt (di/-has-subtree-counts? taevt))
-      (reduce + 0 (for [[a n] (ddb/attr-counts db taevt (:temporal-eavt db) true)
-                        :when (not (contains? excluded a))]
-                    n)))))
+  (let [taevt (:temporal-aevt db)
+        aevt (:aevt db)]
+    (when (and taevt (di/-has-subtree-counts? taevt) (di/-has-subtree-counts? aevt))
+      (let [many (set (dbi/-attrs-by db :db.cardinality/many))
+            sum (fn [counts keep?]
+                  (reduce + 0 (for [[a n] counts
+                                    :when (and (keep? a) (not (contains? excluded a)))]
+                                n)))]
+        (+ (long (sum (ddb/attr-counts db taevt (:temporal-eavt db) true) any?))
+           (long (sum (ddb/attr-counts db aevt (:eavt db) false) many)))))))
 
 (defn- inner-commits-hold?
   "Whether every commit of `ids` holds what the line's end says it held: the
-   number of history datoms of the attributes that are noHistory at neither
-   end, against the end's records at or below the commit's `max-tx`. Both
-   sides count the same bootstrap, so they are compared by their offset from
-   the end's. A purge inside the line, or a commit whose content a
-   `force-branch!` replaced, shows here while the line's two ends agree. True
-   when the store has no subtree counts."
+   number of history-view datoms (`history-count`) of the attributes that are
+   noHistory at neither end, against the end's records at or below the
+   commit's `max-tx`. Both sides count the same bootstrap, so they are
+   compared by their offset from the end's. A purge inside the line, or a
+   commit whose content a `force-branch!` replaced, shows here while the
+   line's two ends agree, as long as it changes the count. True when the
+   store has no subtree counts."
   [store commits ids hist excluded opts]
   (async+sync
    (:sync? opts) *default-sync-translation*
    (go-try-
     (let [n (count ids)
           cum (vec (reductions + (map #(get hist % 0) (range n))))
-          end-own (temporal-count (<?- (commit-db store (peek ids) opts)) excluded)]
+          end-own (history-count (<?- (commit-db store (peek ids) opts)) excluded)]
       (if (or (nil? end-own) (< n 2))
         true
         (let [offset (- (long end-own) (long (peek cum)))]
           (loop [k 0]
             (if (< k (dec n))
-              (let [own (temporal-count (<?- (commit-db store (nth ids k) opts)) excluded)]
+              (let [own (history-count (<?- (commit-db store (nth ids k) opts)) excluded)]
                 (if (and own (not= (- (long own) (long (nth cum k))) offset))
                   false
                   (recur (inc k))))
               true))))))))
+
+(defn- inner-commits-exact?
+  "The exact check of `:verify-commits? true`: every commit of `ids` but the
+   last (the line's end, which the line's own check covers) has the history
+   digest, over the attributes outside `excluded`, that the replay of the
+   line gives it: the end's records at or below the commit's `max-tx`. One
+   history scan per commit. `buckets` holds the end's records per commit
+   index (`line-xform`), folded here into each commit's prefix."
+  [store ids highs buckets excluded opts]
+  (async+sync
+   (:sync? opts) *default-sync-translation*
+   (go-try-
+    (let [n (count ids)]
+      (loop [k 0 acc (dig/accumulator)]
+        (if (< k (dec n))
+          (let [acc (dig/combine acc (get buckets k (dig/accumulator)))
+                th (nth highs k)
+                own (get (history-digests (<?- (commit-db store (nth ids k) opts)) [th] excluded true) th)]
+            (if (= own (dig/finalize acc))
+              (recur (inc k) acc)
+              false))
+          true))))))
 
 (defn- try-chunk!
   "Export the run `ids` of a line as ONE replay from the best candidate start
@@ -4643,14 +4682,20 @@
           ;; `:db/txInstant` is noHistory too: its datoms are in no temporal
           ;; index, so it is counted on neither side
           count-excluded (when tentative (conj (:nh-union (get checks tentative)) :db/txInstant))
+          exact-excluded (when (and tentative (:verify-commits? opts))
+                           (:excluded (get checks tentative)))
           written (when tentative
                     (<?- (export-line! edb (fs/join dir ldir)
                                        {:floor start-max :checks checks :highs highs :history? true
-                                        :count-excluded count-excluded}
+                                        :count-excluded count-excluded
+                                        :exact-excluded exact-excluded}
                                        opts)))
           inner-ok? (or (nil? written)
-                        (<?- (inner-commits-hold? store commits ids (get-in written [:state :hist])
-                                                  count-excluded opts)))
+                        (and (<?- (inner-commits-hold? store commits ids (get-in written [:state :hist])
+                                                       count-excluded opts))
+                             (or (nil? exact-excluded)
+                                 (<?- (inner-commits-exact? store ids highs (get-in written [:state :buckets])
+                                                            exact-excluded opts)))))
           choice (if written
                    (mg/choose-first-parent commits (passing checks (end-digests-of (:state written) checks)))
                    (when (:ambiguous pick)

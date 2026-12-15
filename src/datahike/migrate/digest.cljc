@@ -199,6 +199,14 @@
      :sum   (add64 (:sum acc) h)
      :count (inc (long (:count acc)))}))
 
+(defn combine
+  "The accumulator of the records of `a` and of `b` together: xor and sum are
+   associative, so per-range accumulators fold into a prefix's."
+  [a b]
+  {:xor   (xor64 (:xor a) (:xor b))
+   :sum   (add64 (:sum a) (:sum b))
+   :count (+ (long (:count a)) (long (:count b)))})
+
 (defn finalize
   "Render an accumulator to the manifest shape: unsigned hex xor + hex sum + count."
   [acc]

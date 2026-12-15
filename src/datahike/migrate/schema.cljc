@@ -85,7 +85,8 @@
                         [:compression   {:optional true} :any]
                         [:branches      {:optional true} [:maybe [:set :keyword]]]
                         [:pins?         {:optional true} :boolean]
-                        [:commit-graph? {:optional true} :boolean]])))
+                        [:commit-graph? {:optional true} :boolean]
+                        [:verify-commits? {:optional true} :boolean]])))
 
 (def SinkOpts
   ;; No `:compression` and no `:sort?`: a sink writes no bytes, and `:sort?
