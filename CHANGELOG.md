@@ -22,7 +22,7 @@ When something is added, it's typically marked *Experimental*. When the API cont
   The import checks the dump against its manifest before writing, and each
   line's end against the source's content while replaying. JVM only. See
   [Exporting branches](doc/migration.md#exporting-branches-export-graph).
-  (0.8.NNNN, [#TODO])
+  (0.8.NNNN, [#1281])
 
 - **Resumable streaming import** — *Experimental.* `import-db`,
   `import-source` and `import-from-datomic!` take `:resume? true`: each batch
@@ -1846,3 +1846,4 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1203]: https://github.com/replikativ/datahike/pull/1203
 [#1273]: https://github.com/replikativ/datahike/issues/1273
 [#1274]: https://github.com/replikativ/datahike/pull/1274
+[#1281]: https://github.com/replikativ/datahike/pull/1281
