@@ -229,8 +229,8 @@ the way `git fast-export` writes a repository, and `import-db` replays it:
 ;; each branch as an independent line, no graph
 (m/export-graph conn "/backups/flat" {:commit-graph? false})
 
-;; check every commit inside a line exactly: one history scan per commit
-(m/export-graph conn "/backups/mydb-graph" {:verify-commits? true})
+;; opt out of the exact check of the commits inside a line (see below)
+(m/export-graph conn "/backups/mydb-graph" {:verify-commits? false})
 
 ;; replay into an EMPTY database; restores branch names
 (m/import-db conn2 "/backups/mydb-graph")
@@ -249,7 +249,7 @@ order and the lines, and `lines/NNNNNN/` holds one snapshot dump per line. A
 a fork, at a commit a pin names and at a head, and a merge is a line of its
 own. Each line is written as the transactions after its start, so a shared
 prefix is written once. A line is read with two history scans, its start's
-and its end's.
+and its end's, plus one per commit inside it for the exact check (below).
 
 A line is cut where continuity is not shown:
 
@@ -259,44 +259,55 @@ A line is cut where continuity is not shown:
   `force-branch!`). Then every boundary of the line is checked on its own,
   two scans per commit, and each commit that does not continue its
   predecessor becomes a reset;
-- where a commit inside the line does not hold what the line's end says it
-  held. By default this is checked by counting each commit's history datoms
-  (the temporal datoms plus the live cardinality-many assertions, which are
-  in no temporal index) from the indexes' subtree counts,
-  O(attributes · log n) per commit. It catches data that a later commit of
-  the same line purged, and content a `force-branch!` replaced, whenever the
-  count changes. The count is trusted only where it can be: every commit of
-  the line has subtree counts, and no attribute changes its schema policy
-  inside the line (an attribute whose `:db/valueType`, `:db/cardinality` or
-  `:db/noHistory` is written inside the line is new there, created by that
-  one transaction, and the attributes `:db/noHistory` at one end only are
-  such new attributes). A line where any of these does not hold gets the
-  exact check of `:verify-commits? true` (below) instead.
+- where a commit inside the line does not hold what the replay gives it
+  (below).
 
-**What the default checks prove, and what they do not.** For every line end
-they prove the restored snapshot exact: the start's history up to its
-`max-tx` has the same id-sensitive digest as the end's, so replaying the
-end's later records on the start gives the end, and the import checks the
-end's digest again. For a commit *inside* a line they prove less: that it
-continues its predecessor by point reads (the predecessor's last transaction
-entity is the same in both) and that it holds as many history datoms as the
-replay gives it. They do not prove its content. One case passes and is
-restored with the replay's content instead of its own: a commit a
-`force-branch!` replaced by a variant with the same transaction ids, the same
-transaction entities and the same datom counts (one value differs, say). The
-commit after it continues it by every point read and count. (A store without
-subtree counts, or a line that changes an attribute's schema policy, gets
-the exact check below automatically.)
+**Every commit is verified exactly, by default.** Each line end is: the
+start's history up to its `max-tx` has the same id-sensitive digest as the
+end's, so replaying the end's later records on the start gives the end, and
+the import checks the end's digest again. Each commit *inside* a line is too
+(`:verify-commits? true`, the default): an id-sensitive digest of the
+commit's own history (without the current values of the attributes that are
+`:db/noHistory` at both ends of the line, which no history holds) against
+the end's records at or below the commit's `max-tx`. A commit that fails
+cuts the line there: the boundaries are checked one by one and each commit
+that does not continue its predecessor becomes a reset. What no check
+restores is a `:db/noHistory` value inside a line (below).
 
-**`:verify-commits? true`** closes it. It checks every commit inside a line
-against what the replay gives it: an id-sensitive digest of the commit's own
-history (outside the attributes that are `:db/noHistory` at both ends of the
-line) against the end's records at or below the commit's `max-tx`. That costs
-one history scan per commit instead of two per line, so it is off by
-default. A commit that fails cuts the line there, as the other checks do:
-the boundaries are checked one by one and each commit that does not continue
-its predecessor becomes a reset. What neither mode restores is a
-`:db/noHistory` value inside a line, which no history holds (below).
+**What it costs.** One history scan per commit inside a line, on top of the
+two per line: roughly the number of commits times the size of the store's
+history. A store with a few commits per branch pays little; a long linear
+history of many commits over a large database pays that many full history
+reads.
+
+**The opt-out, `{:verify-commits? false}`.** Line ends are still verified
+exactly. The commits inside a line are checked only by point reads (the
+predecessor's last transaction entity is the same in both) and by counting
+each commit's history datoms (temporal datoms plus live cardinality-many
+assertions) from the indexes' subtree counts, O(attributes · log n) per
+commit. That catches a purge or a replaced commit whenever it changes a
+count, and does not prove content. Two cases are known to pass and be
+restored with other content than their own:
+
+- a commit a `force-branch!` replaced by a variant with the same transaction
+  ids, transaction entities and datom counts (one value differs, say);
+- an assertion purged in a later commit of the line and replaced by another
+  value asserted under the purged one's explicit transaction id
+  (`[[:db/purge e a v] [:db/add e a v2 t]]`): the earlier commit is
+  restored with the later value.
+
+The counts are used only where their preconditions hold (every commit of the
+line has subtree counts, and no attribute changes its schema policy inside
+the line: an attribute whose `:db/valueType`, `:db/cardinality` or
+`:db/noHistory` is written inside the line is new there, created by that one
+transaction, and the attributes `:db/noHistory` at one end only are such new
+attributes); elsewhere the line gets the exact check anyway. Consider the
+opt-out only for a history too long to scan per commit, and only when the
+commits inside a line need not be exact (the heads and every line end still
+are). Each line entry in the manifest records how its inner commits were
+checked, `:inner-check :exact` or `:counts`, and the import's
+`:verification` reports `:inner-checks` (lines per mode) and
+`:counts-only-lines`.
 
 The manifest also records the source store's `:id` (`:source-store-id`), and
 for each commit its `:max-eid`. The importer restores that counter, so an id
@@ -404,8 +415,8 @@ streamed: a line's `:db/noHistory` removals (one record per value a commit
 of the line removed without history, below): both sides hold all removals
 of one line at once. Neither are the current values of the attributes that
 are noHistory at both ends of a line: the export holds those of the line's
-start and of its end (and, with `:verify-commits? true`, of each commit in
-turn) to check them apart from their history. A database with many current
+start and of its end (and of each commit in turn, for the exact check) to
+check them apart from their history. A database with many current
 noHistory values needs that much memory besides.
 
 **The report.** `:report` in the manifest names everything the export did
@@ -428,10 +439,13 @@ the purged data**. If you purged and want the data gone, run the purge on
 every branch and a cutoff `gc-storage` before exporting (see
 [Erasing before you export](#erasing-before-you-export) and [GC](./gc.md)).
 A durable pin or ref (`datahike.gc-roots`) on a pre-purge commit keeps it
-through the collection, and the export includes the commits pins and refs
-name by default: release those roots before collecting, or export with
-`{:pins? false}`. The manifest's `:roots` lists every pin and ref the export
-included (`:report :skipped-roots` the ones it could not read).
+through the collection, and an export reaches it: through the pin, and
+through the parent edge of the purge commit, so `{:pins? false}` does not
+leave it out. Release those roots before collecting, then check that the
+pre-purge commits are gone: `commit-as-db` on an old commit id returns nil,
+and the export's manifest lists every commit it exported (`:commits`), the
+pins and refs it included (`:roots`) and the parent edges it cut because
+the parent is gone (`:report :missing-parents`).
 A `:db/noHistory` value a commit overwrote leaves no history. The line then
 carries its removal in a separate `removals.cbor` beside its dump. The removal
 is placed at the first commit of the line that no longer holds the value
@@ -1069,10 +1083,12 @@ in that order, because a dump taken before the purge still holds the data and is
 not retroactively cleaned. For `export-graph`, purge on **every branch** and run a
 cutoff `gc-storage` first: the commits before the purge are part of the graph
 and still hold the data. A durable pin or ref on a pre-purge commit keeps it
-through the collection, and `export-graph` includes pinned commits by
-default: release those roots first, or export with `{:pins? false}`; the
-manifest's `:roots` lists the ones an export included (see
-[Exporting branches](#exporting-branches-export-graph)). See [Time variance](./time_variance.md) for the
+through the collection, and the export reaches it through the purge
+commit's parent even with `{:pins? false}`: release those roots before
+collecting, then check the pre-purge commits are gone (`commit-as-db` on
+the old id returns nil; the manifest's `:commits` lists every exported
+commit). See
+[Exporting branches](#exporting-branches-export-graph). See [Time variance](./time_variance.md) for the
 purge operations in full.
 
 Two limits worth keeping in view. Purging rewrites the index but does **not** by

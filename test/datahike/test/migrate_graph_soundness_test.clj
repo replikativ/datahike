@@ -1224,3 +1224,47 @@
               (is (= 0 @joins) "no filesystem path was built"))
             (finally (d/release conn2) (d/delete-database cfg2))))
         (finally (d/release conn) (d/delete-database cfg))))))
+
+;; ---------------------------------------------------------------------------
+;; 14. the erasure procedure doc/migration.md gives
+
+(deftest erasure-before-a-graph-export
+  (testing "a pinned commit holds a value a later commit purged"
+    (let [path (str (java.nio.file.Files/createTempDirectory "dh-graph-erase-" (make-array java.nio.file.attribute.FileAttribute 0)) "/store")
+          cfg (assoc (mem-cfg) :store {:backend :file :id (random-uuid) :path path})
+          _ (d/create-database cfg)
+          conn (d/connect cfg)
+          store (:store @conn)
+          secret? (fn [db] (seq (filter #(= 4242 (:v %)) (d/datoms (d/history db) :eavt))))]
+      (try
+        (schema! conn)
+        (tx! conn 2 [{:k "s" :v 4242}])
+        (let [a (cid conn)
+              pin (datahike.gc-roots/pin! @conn {:ttl-ms nil} {:sync? true})]
+          ;; the purge commit is the head: its parent is the pinned commit
+          (tx! conn 3 [[:db.purge/entity [:k "s"]]])
+          (<?? S (d/gc-storage conn (java.util.Date.) {:min-age-ms 0}))
+          (testing "while the pin lives, the collection keeps the commit and
+                    even {:pins? false} exports it: the purge commit's parent
+                    still reaches it"
+            (let [man (m/export-graph conn (temp-dir) {:pins? false})]
+              (is (some #(= a (:id %)) (:commits man)))))
+          (testing "released, collected: the commit is gone, the export lists
+                    no such commit, and the restore holds no trace of the value"
+            (datahike.gc-roots/release! @conn pin {:sync? true})
+            (<?? S (d/gc-storage conn (java.util.Date.) {:min-age-ms 0}))
+            (is (nil? (dv/commit-as-db store a)) "commit-as-db on the old id finds nothing")
+            (let [dir (temp-dir)
+                  man (m/export-graph conn dir)
+                  cfg2 (mem-cfg)]
+              (is (not-any? #(= a (:id %)) (:commits man)) "the manifest lists every exported commit")
+              (d/create-database cfg2)
+              (let [conn2 (d/connect cfg2)]
+                (try
+                  (let [rep (m/import-db conn2 dir)]
+                    (is (:verified? rep))
+                    (is (every? (fn [new] (not (secret? (dv/commit-as-db (:store @conn2) new))))
+                                (vals (:commit-map rep)))
+                        "no restored commit holds the value, in its history either"))
+                  (finally (d/release conn2) (d/delete-database cfg2)))))))
+        (finally (d/release conn) (d/delete-database cfg))))))

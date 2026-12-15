@@ -4989,7 +4989,8 @@
        which each continues the one before; a merge is a line of its own) is
        read with two history scans, its start's and its end's, and written as
        the transactions after its start; the snapshot at the end of every
-       line is reproduced exactly. A line whose check fails is checked
+       line is reproduced exactly, and every commit inside it is checked
+       exactly with one more scan each (`:verify-commits?`). A line whose check fails is checked
        boundary by boundary, two scans per commit. The captured heads and
        roots are held by durable `:ref` roots while the export runs.
      * otherwise each selected branch as one independent line from its head:
@@ -4999,7 +5000,9 @@
    Opts:
      :branches       nil    a set of branch keywords; all when nil. Everything
                             the selected heads descend from comes along.
-     :pins?          true   include the commits durable pins and refs name
+     :pins?          true   include the commits durable pins and refs name.
+                            false does not leave out a pinned commit a head
+                            descends from: release the root for that
      :commit-graph?  true   false: each branch as one independent line
      :verify-commits? true  check every commit inside a line against what
                             the replay gives it (an id-sensitive digest),
