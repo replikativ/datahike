@@ -921,8 +921,8 @@
                                low (if fp (:max-tx (dv/commit-as-db store (id-of fp))) 536870912)]]
                      {:role role
                       :parents (vec (sort-by str (map pos* (remove #(contains? cut [id %])
-                                                                           (get-in (k/get store cid nil {:sync? true})
-                                                                                   [:meta :datahike/parents])))))
+                                                                   (get-in (k/get store cid nil {:sync? true})
+                                                                           [:meta :datahike/parents])))))
                       :first-parent (some-> fp pos)
                       :txs (insts db low (:max-tx db))}))
      :report (into (sorted-map)

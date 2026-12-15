@@ -4358,7 +4358,9 @@
    (:sync? opts) *default-sync-translation*
    (go-try-
     (let [n (count ids)
-          dbs (volatile! {})]
+          ;; an atom, not a volatile: inside `go` the volatile's type hint is
+          ;; lost and `vswap!` reflects
+          dbs (atom {})]
       (loop [rs (seq removals) out []]
         (if-let [[a dm] (first rs)]
           (let [k (loop [lo 0 hi (dec n)]
@@ -4366,7 +4368,7 @@
                       (let [mid (quot (+ lo hi) 2)
                             db (or (get @dbs mid)
                                    (let [x (<?- (commit-db store (nth ids mid) opts))]
-                                     (vswap! dbs assoc mid x)
+                                     (swap! dbs assoc mid x)
                                      x))]
                         (if (holds-exact? db (nth dm 0) a (nth dm 2) (d/datom-tx dm))
                           (recur (inc mid) hi)
