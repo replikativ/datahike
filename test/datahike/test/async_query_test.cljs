@@ -248,8 +248,8 @@
 
 (deftest-async nested-lookup-refs-stay-in-view
   (let [db (d/db-with (db/empty-db {:code {:db/unique :db.unique/identity}
-                                     :owner {:db/valueType :db.type/ref
-                                             :db/unique :db.unique/identity}})
+                                    :owner {:db/valueType :db.type/ref
+                                            :db/unique :db.unique/identity}})
                       [{:db/id 1 :code "A"} {:db/id 2 :owner 1 :name "Beth"}])
         snapshot (cold/snapshot-db! db)
         eid [:owner [:code "A"]]

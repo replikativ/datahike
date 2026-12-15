@@ -2,7 +2,7 @@
   (:require
    [clojure.data]
    [is.simm.partial-cps.async :as pa #?@(:cljs [:refer-macros [async+sync]]
-                                        :clj [:refer [async+sync]])]
+                                         :clj [:refer [async+sync]])]
    [clojure.set :as set]
    [clojure.walk]
    [datahike.constants :refer [e0 tx0 emax txmax]]
@@ -189,17 +189,17 @@
    original view before the physical index builds its two slice bounds."
   [db eid error-code read-async]
   (async+sync #?(:clj true :cljs (nil? read-async))
-    (let [target (lookup-key db eid error-code)]
-      (if (or (nil? target) (identical? target error-code))
-        target
-        (let [[a v] target
-              key (if (and (ref? db a) (not (numeric-entid? v)))
-                    [a (require-entid v (pa/await (lookup-entid db v nil read-async)) nil)]
-                    target)
-              datoms (if read-async
-                       (pa/await (read-async db :avet key 1))
-                       (dbi/datoms db :avet key))]
-          (:e (first datoms)))))))
+              (let [target (lookup-key db eid error-code)]
+                (if (or (nil? target) (identical? target error-code))
+                  target
+                  (let [[a v] target
+                        key (if (and (ref? db a) (not (numeric-entid? v)))
+                              [a (require-entid v (pa/await (lookup-entid db v nil read-async)) nil)]
+                              target)
+                        datoms (if read-async
+                                 (pa/await (read-async db :avet key 1))
+                                 (dbi/datoms db :avet key))]
+                    (:e (first datoms)))))))
 
 (defn entid
   ([db eid] (entid db eid nil))

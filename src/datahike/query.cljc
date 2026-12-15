@@ -7056,21 +7056,21 @@
                          :cljs execute/singleton-rel-consts)
                       (:rels context-in)))]
     (if (seq rel-consts)
-               (let [bind #?(:clj (requiring-resolve
-                                   'datahike.query.execute/bind-plan-consts)
-                             :cljs execute/bind-plan-consts)]
-                 ;; The relations stay in the context below, so the patterns
-                 ;; keep their variables: the fused scan seeks and prices a
-                 ;; bound pattern through its variable (see bind-plan-consts).
-                 ;; ClojureScript has no probe-driven scan, so there a
-                 ;; substituted literal is still the only way to a point seek —
-                 ;; tried first, and where that cannot be done soundly the
-                 ;; variable-keeping rebinding, which always can, takes over.
-                 ;; There is no third case: an unbound plan is a wrong answer.
-                 #?(:clj (bind plan rel-consts {:patterns? false})
-                    :cljs (or (bind plan rel-consts nil)
-                              (bind plan rel-consts {:patterns? false}))))
-               plan)))
+      (let [bind #?(:clj (requiring-resolve
+                          'datahike.query.execute/bind-plan-consts)
+                    :cljs execute/bind-plan-consts)]
+        ;; The relations stay in the context below, so the patterns
+        ;; keep their variables: the fused scan seeks and prices a
+        ;; bound pattern through its variable (see bind-plan-consts).
+        ;; ClojureScript has no probe-driven scan, so there a
+        ;; substituted literal is still the only way to a point seek —
+        ;; tried first, and where that cannot be done soundly the
+        ;; variable-keeping rebinding, which always can, takes over.
+        ;; There is no third case: an unbound plan is a wrong answer.
+        #?(:clj (bind plan rel-consts {:patterns? false})
+           :cljs (or (bind plan rel-consts nil)
+                     (bind plan rel-consts {:patterns? false}))))
+      plan)))
 
 (defn- execute-planned-relation
   "Relation path: fused scan → collect → dedup → aggregate/pull.
