@@ -4954,17 +4954,18 @@
                  ;; captured tip keeps what they reach for the export's
                  ;; duration, whatever happens to the branches meanwhile; a
                  ;; cutoff collection can still drop old commits, which the
-                 ;; check before the manifest is written catches.
-                 protections (loop [cs (seq root-cids) acc []]
-                               (if-let [c (first cs)]
-                                 (let [rec (<?- (k/get store c nil opts))]
-                                   (recur (next cs)
-                                          (if (map? rec)
-                                            (conj acc (quiet-root! db :ref rec graph-root-note))
-                                            acc)))
-                                 acc))
+                 ;; check before the manifest is written catches. Each root
+                 ;; is recorded the moment it is taken, and taking them is
+                 ;; inside the scope that releases them.
+                 protections (atom [])
                  res
                  (try
+                   (loop [cs (seq root-cids)]
+                     (when-let [c (first cs)]
+                       (let [rec (<?- (k/get store c nil opts))]
+                         (when (map? rec)
+                           (swap! protections conj (quiet-root! db :ref rec graph-root-note)))
+                         (recur (next cs)))))
                    (let [commits (<?- (gather-commits store root-cids opts))
                          ;; every captured head resolves: a manifest never
                          ;; names a head its dump lacks
@@ -5007,7 +5008,7 @@
                                                 "ran (a collection with a cutoff?). Export again.")
                                            {:error :export/graph-commit-vanished :commit c})))
                          (recur (next cs))))
-                     (doseq [[_ _ lost] protections] (assert-root-kept! lost "graph export"))
+                     (doseq [[_ _ lost] @protections] (assert-root-kept! lost "graph export"))
                      (write-graph-manifest!
                       dir (assoc base
                                  :history? true
@@ -5024,7 +5025,7 @@
                                           :ambiguous (get-in out [:report :ambiguous])
                                           :skipped-roots skipped})))
                    (catch #?(:clj Throwable :cljs :default) e e))]
-             (doseq [[id stop _] protections] (quiet-release-root! db id stop))
+             (doseq [[id stop _] @protections] (quiet-release-root! db id stop))
              (if (instance? #?(:clj Throwable :cljs js/Error) res) (throw res) res)))))))))
 
 ;; --- replaying a graph dump ---------------------------------------------------
@@ -5155,6 +5156,9 @@
                       (not= (long (:max-tx end)) (long (get-in lm [:stats :max-tx] -1))))
               (throw (graph-damaged (str "line " line "'s dump does not match its entry (records or end).")
                                     {:line line})))
+            (let [carried (get-in lm [:store-refs :carried])]
+              (when-not (or (nil? carried) (sequential? carried) (set? carried))
+                (throw (graph-damaged (str "line " line "'s carried blobs are not a list.") {:line line}))))
             (doseq [r (read-removals ldir removals)]
               (when-not (and (> (long (nth r 3)) start-max) (<= (long (nth r 3)) (long (:max-tx end)))
                              (false? (nth r 4)))
@@ -5454,17 +5458,18 @@
           ;; the same protection `import-db` gives a dump's blobs: the
           ;; in-process guard, and a root for every other collector, from
           ;; before the first blob is written until the last commit names it
-          gc-sid (dh-store/canonical-store-id (:store @conn) (get-in @conn [:config :store]))
-          gc-token (guard/writing! gc-sid)
-          root-db @conn
           carried (into #{} (mapcat #(get-in % [:store-refs :carried])) (vals lms))
-          [blob-root stop-blob-renewal! blob-lost]
-          (if (seq carried)
-            (quiet-root! root-db :checkpoint
-                         {:meta {:datahike/commit-id (random-uuid)} :datahike.gc/keys carried}
-                         "import-db graph carried blobs")
-            [nil nil nil])
+          gc-sid (dh-store/canonical-store-id (:store @conn) (get-in @conn [:config :store]))
+          root-db @conn
+          ;; nothing that can throw between the guard and the scope whose
+          ;; cleanup releases it; the root is taken inside that scope
+          gc-token (guard/writing! gc-sid)
+          blob-prot (atom [nil nil nil])
           res (try
+                (when (seq carried)
+                  (reset! blob-prot (quiet-root! root-db :checkpoint
+                                                 {:meta {:datahike/commit-id (random-uuid)} :datahike.gc/keys carried}
+                                                 "import-db graph carried blobs")))
                 (loop [ls (seq (:lines manifest))]
                   (when-let [line (first ls)]
                     (<?- (replay-line! conn conns cmap (get assign (:line line)) line
@@ -5499,8 +5504,9 @@
                                              got ", not " want ".")
                                         {:error :import/graph-diverged :commit id})))
                       (recur (next es)))))
-                (assert-root-kept! blob-lost "graph import")
-                (when blob-root (roots/assert-live! root-db blob-root nil {:sync? true}))
+                (let [[blob-root _ blob-lost] @blob-prot]
+                  (assert-root-kept! blob-lost "graph import")
+                  (when blob-root (roots/assert-live! root-db blob-root nil {:sync? true})))
                 nil
                 (catch #?(:clj Throwable :cljs :default) e e))]
       ;; The connections, the import's own branches (all of them on failure,
@@ -5510,17 +5516,24 @@
       (let [failed? (instance? #?(:clj Throwable :cljs js/Error) res)
             keep (if failed? #{} (set (keys (:heads manifest))))
             release! (fn []
-                       (try (quiet-release-root! root-db blob-root stop-blob-renewal!)
+                       (try (let [[blob-root stop! _] @blob-prot]
+                              (quiet-release-root! root-db blob-root stop!))
                             (finally (guard/done! gc-sid gc-token))))
             cleanup-err (if (some-> (::pending-write opts) deref)
-                          (do (release-when-landed!
-                               opts
-                               (fn []
-                                 (when-let [e (try (:error (graph-cleanup! conn conns keep release! (assoc opts :sync? true)))
-                                                   (catch #?(:clj Throwable :cljs :default) e e))]
-                                   (warn! (str "[datahike.migrate] graph import cleanup after a late write: "
-                                               (ex-message e))))))
-                              nil)
+                          ;; the cleanup runs later, on a connection of its
+                          ;; own: the caller may release `conn` meanwhile
+                          (let [own (try (<?- (api/connect (dbi/-config @conn) {:sync? (:sync? opts)}))
+                                         (catch #?(:clj Throwable :cljs :default) _ nil))]
+                            (release-when-landed!
+                             opts
+                             (fn []
+                               (when-let [e (try (:error (graph-cleanup! (or own conn) conns keep release!
+                                                                         (assoc opts :sync? true)))
+                                                 (catch #?(:clj Throwable :cljs :default) e e)
+                                                 (finally (when own (api/release own))))]
+                                 (warn! (str "[datahike.migrate] graph import cleanup after a late write: "
+                                             (ex-message e))))))
+                            nil)
                           (:error (<?- (graph-cleanup! conn conns keep release! opts))))]
         (when (and (not failed?) cleanup-err) (throw cleanup-err)))
       (if (instance? #?(:clj Throwable :cljs js/Error) res)

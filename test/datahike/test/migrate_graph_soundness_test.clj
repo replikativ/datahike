@@ -851,3 +851,105 @@
               (is (= 0 (count (d/datoms @conn2 :eavt))))
               (finally (d/release conn2) (d/delete-database cfg2))))))
       (finally (d/release conn) (d/delete-database cfg)))))
+
+;; ---------------------------------------------------------------------------
+;; 10. failure paths release what they acquired
+
+(deftest a-late-write-is-cleaned-up-after-the-caller-released-its-connection
+  (testing "the caller releases its connection after the timeout; the
+            import's branches are still deleted once the late write lands"
+    (let [cfg (mem-cfg)
+          [conn _] (g/build-graph! cfg)
+          dir (temp-dir)
+          _ (m/export-graph conn dir)
+          cfg2 (mem-cfg)
+          _ (d/create-database cfg2)
+          conn2 (d/connect cfg2)
+          store-id (dh-store/canonical-store-id (:store @conn2) (get-in @conn2 [:config :store]))
+          held (promise)
+          calls (atom 0)
+          orig dwriter/load-entities-migrating]
+      (try
+        (let [r (with-redefs [dwriter/load-entities-migrating
+                              (fn [& args]
+                                ;; hold a write on a branch of the import's own
+                                (if (and (not (realized? held)) (= 6 (swap! calls inc)))
+                                  (let [p (dt/throwable-promise)]
+                                    (deliver held [args p])
+                                    p)
+                                  (apply orig args)))]
+                  (try (m/import-db conn2 dir {:writer-timeout-ms 300}) nil
+                       (catch Exception e e)))]
+          (is (contains? (cause-errors r) :writer/timeout) (str "got " (pr-str r)))
+          (is (< 1 (count (dv/branches conn2))) "the import's branches wait for the write")
+          (d/release conn2)
+          (let [[args p] (deref held 1000 nil)]
+            (p (deref (apply orig args) 20000 ::late-write-hung)))
+          (let [deadline (+ (System/currentTimeMillis) 10000)]
+            (while (and (guard/in-flight? store-id) (< (System/currentTimeMillis) deadline))
+              (Thread/sleep 50)))
+          (Thread/sleep 200)
+          (is (not (guard/in-flight? store-id)))
+          (let [c (d/connect cfg2)]
+            (try
+              (is (= #{:db} (set (dv/branches c))) "no branch of the import is left")
+              (finally (d/release c)))))
+        (finally
+          (d/delete-database cfg2)
+          (d/release conn) (d/delete-database cfg))))))
+
+(defn- export-roots [store]
+  (filter #(= "export-graph: the captured graph" (:note %))
+          (vals (datahike.gc-roots/roots store {:sync? true}))))
+
+(deftest a-failure-while-protecting-the-graph-releases-the-roots
+  (testing "reading a later head's record throws while the export takes its
+            roots: the roots taken so far are released"
+    (let [cfg (mem-cfg)
+          [conn _] (g/build-graph! cfg)
+          dir (temp-dir)
+          store (:store @conn)
+          last-head (dv/commit-id (dv/branch-as-db store :kw))
+          orig k/get
+          fired (atom false)]
+      (try
+        (is (= ::injected
+               (try (with-redefs [k/get (fn [s key & more]
+                                          (when (and (= key last-head) (compare-and-set! fired false true))
+                                            (throw (ex-info "injected" {:error ::injected})))
+                                          (apply orig s key more))]
+                      (m/export-graph conn dir))
+                    nil
+                    (catch clojure.lang.ExceptionInfo e (some #(:error (ex-data %)) (take-while some? (iterate ex-cause e)))))))
+        (is @fired)
+        (is (empty? (export-roots store)) "no root of the export is left")
+        (finally (d/release conn) (d/delete-database cfg))))))
+
+(deftest a-malformed-carried-list-leaks-no-guard
+  (testing "a line manifest whose carried blobs are not a collection is
+            refused, and the import holds no guard afterwards"
+    (let [cfg (mem-cfg)
+          _ (d/create-database cfg)
+          conn (d/connect cfg)
+          _ (two-sibling-lines! conn cfg)
+          dir (temp-dir)
+          man (m/export-graph conn dir)
+          l (first (filter #(= :replay (:kind %)) (:lines man)))
+          lm-path (str dir "/" (:dir l) "/manifest.edn")
+          _ (spit lm-path (pr-str (assoc (edn/read-string {:readers {'datahike/Datom identity}} (slurp lm-path))
+                                         :store-refs {:carried 42 :external [] :self-contained? true})))
+          sha (datahike.migrate.digest/sha256-hex (.getBytes ^String (slurp lm-path) "UTF-8"))
+          _ (rewrite-manifest! dir (fn [m] (update m :lines (fn [ls] (mapv #(if (= (:line %) (:line l))
+                                                                              (assoc % :manifest-sha256 sha) %)
+                                                                           ls)))))
+          cfg2 (mem-cfg)
+          _ (d/create-database cfg2)
+          conn2 (d/connect cfg2)
+          store-id (dh-store/canonical-store-id (:store @conn2) (get-in @conn2 [:config :store]))]
+      (try
+        (is (thrown? Exception (m/import-db conn2 dir)))
+        (is (not (guard/in-flight? store-id)) "the guard is released")
+        (is (= #{:db} (set (dv/branches conn2))))
+        (finally
+          (d/release conn2) (d/delete-database cfg2)
+          (d/release conn) (d/delete-database cfg))))))
