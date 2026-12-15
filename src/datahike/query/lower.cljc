@@ -1002,16 +1002,21 @@
   (let [scans (.-scans ej)
         anti-scans (.-anti_scans ej)
         source (.-source ej)
-        total (if db (estimate/estimate-total-entities db) plan/default-in-collection-card)
         point? (and sole-node? (empty? anti-scans) (empty? pushdowns)
                     (unique-projection? db scans bound-vars))
+        ;; No count dependencies means this plan survives snapshot growth.
+        ;; A tiny initial extent would bias later scalar probes toward a scan.
+        total (cond
+                point? di/unknown-count-estimate
+                db (estimate/estimate-total-entities db)
+                :else plan/default-in-collection-card)
 
         ;; Build physical pattern-scan ops for each scan
         {scan-ops :ops new-consumed :consumed}
         (reduce
          (fn [acc scan]
            (let [ci (cond-> (scan->classified scan)
-                      point? (assoc ::plan/point-extent (max 2 total)))
+                      point? (assoc ::plan/point-extent total))
                  schema-info (when db (analyze/pattern-schema-info db ci))
                  preds (get pushdowns (:clause ci) [])
                  [op consumed-preds] (plan/plan-pattern-op db ci schema-info preds bound-vars)]
