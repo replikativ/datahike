@@ -3,6 +3,7 @@
    Extracted from datahike.query to break circular dependencies
    between datahike.query and datahike.query.execute."
   (:require
+   #?(:cljs [is.simm.partial-cps.async :refer [await] :refer-macros [async]])
    [clojure.set :as set]
    [datahike.array :as arr]
    [datahike.constants :as constants]
@@ -127,6 +128,52 @@
   (and (sequential? v) (= 2 (count v))
        (let [a (first v)] (or (keyword? a) (number? a) (string? a)))))
 
+#?(:cljs
+   (def ^:dynamic *join-ids*
+     "Snapshot-local keys for one synchronous hash join after a suspendable scan."
+     nil))
+
+#?(:cljs
+   (defn- join-entid [db value]
+     (if *join-ids*
+       (if (contains? *join-ids* value)
+         (get *join-ids* value)
+         (throw (ex-info "Unprepared entity join key" {:error :query/unsupported-async})))
+       (dbu/entid db value))))
+
+#?(:cljs
+   (defn prepare-join-ids
+     "Only bound columns that join an entity slot need translation. Leave
+      their tuples intact: two lookup refs can name the same entity and
+      still have distinct projected values. An unmatched key stays data."
+     [db rels slots opts]
+     (let [account (resource/account :join-lookup)
+           keys (for [{:keys [attrs tuples]} rels
+                      [v idx] attrs
+                      :let [slot (get slots v)]
+                      :when (or (= slot :entity) (and (free-var? slot) (contains? attrs slot)))
+                      t tuples
+                      :let [x (tget t idx)
+                            x (if (array? x) (array-seq x) x)]
+                      :when (or (keyword? x)
+                                (and (lookup-ref-shape? x) (dbu/is-attr? db (first x) :db/unique)))]
+                  x)]
+       (async
+        (loop [xs (seq keys) ids {}]
+          (if xs
+            (let [x (first xs)]
+              (if (contains? ids x)
+                (recur (next xs) ids)
+                (do
+                  (when account (resource/reserve! account 2))
+                  (let [eid (try (await (dbu/lookup-entid db x nil opts))
+                                 (catch :default e
+                                   (when-not (#{"lookup-ref" "entity-id"}
+                                              (some-> (:error (ex-data e)) namespace))
+                                     (throw e))))]
+                    (recur (next xs) (assoc ids x eid))))))
+            ids))))))
+
 (defn entity-slot-value [db db? lookup-refs? eid]
   (cond
     (number? eid) eid                               ;; quick path to avoid fn call
@@ -137,7 +184,7 @@
                                (dbu/is-attr? db (first eid) :db/unique))
                         ;; a value that is not a resolvable lookup
                         ;; ref stays what it is and matches nothing
-                        (or (try (dbu/entid db eid)
+                        (or (try #?(:clj (dbu/entid db eid) :cljs (join-entid db eid))
                                  (catch #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo) e
                                    ;; only a value that is not a resolvable
                                    ;; lookup ref; any other failure (a missing
@@ -152,7 +199,7 @@
                (entity-slot-value db db? lookup-refs? (array-seq eid))])
     ;; An ident names an entity where one is expected, as in Datomic:
     ;; `:in $ ?i` with `:an/ident` joins `[?e :ref-attr ?i]` (#75).
-    (and db? (keyword? eid)) (or (dbu/entid db eid) eid)
+    (and db? (keyword? eid)) (or #?(:clj (dbu/entid db eid) :cljs (join-entid db eid)) eid)
     :else eid))
 
 (defn attribute-slot-value

@@ -4980,7 +4980,7 @@
                   :when (dbu/db? db)]
             #?(:clj (dbu/entid-strict db v)
                :cljs (if pending
-                       (vswap! pending conj v)
+                       (vswap! pending conj [src v])
                        (dbu/entid-strict db v)))))))))
 
 (defn- validate-clause-bindings
@@ -5476,6 +5476,7 @@
                                (not (analyze/external-engine-meta (first head)))
                                (free-var? attr)
                                (every? #(or (free-var? %)
+                                            #?@(:cljs [(and (::async? context) (= '$ %))])
                                             (not (or (symbol? %) (seq? %))))
                                        (rest head)))
                           (and (= 3 (count clause)) (keyword? attr)
@@ -5530,20 +5531,22 @@
         (cond
           reason {:reason reason}
           ordered? {:context (assoc context-in :ordered-bindings? true)}
+          ;; Retain each input's representation. Each join interprets its
+          ;; own keys against the database that supplied that pattern.
+          #?@(:cljs [(::async? context-in)
+                     {:context (cond-> context-in
+                                 (seq (entity-input-vars context-in #{}))
+                                 (assoc :input-pattern-scan? true))}])
           :else
           (let [skip (when multi-source? (foreign-source-vars clauses (:in query)))
                 entity-vars (entity-input-vars context-in (if (= :all skip) #{} skip))
                 input-plan (entity-input-plan db context-in clauses skip entity-vars)]
             (cond
-              (and #?@(:cljs [(not (::async? context-in))])
-                   (not multi-source?) (input-pattern-scan? db clauses entity-vars))
+              (and (not multi-source?) (input-pattern-scan? db clauses entity-vars))
               {:context (assoc context-in :input-pattern-scan? true)}
 
               (:mixed? input-plan)
               {:reason "an entity-valued input is used both as an entity and as a value, or where only the rows tell"}
-
-              #?@(:cljs [(::async? context-in)
-                         {:context (assoc context-in ::entity-inputs (:resolve input-plan))}])
 
               :else
               (let [[ctx originals ambiguous?] (resolve-entity-bindings db context-in (:resolve input-plan))]
@@ -7233,33 +7236,13 @@
            (apply f args))))))
 
 #?(:cljs
-   (defn- async-inputs [db context read-opts]
-     ;; The planner identified which columns are entities. Resolve distinct
-     ;; keys serially before the existing, synchronous tuple rewrite. Never
-     ;; turn an I/O error or two names for the same ID into an empty answer.
+   (defn- validate-lookup-inputs [sources inputs opts]
      (async
-      (let [vars (::entity-inputs context)]
-        (if (empty? vars)
-          [context nil]
-          (let [values (distinct (mapcat #(input-values context %) vars))
-                ids (loop [xs (seq values) ids {}]
-                      (if xs
-                        (let [x (first xs)]
-                          (if (or (keyword? x) (lookup-ref-value? x))
-                            (let [eid (await (dbu/lookup-entid db x nil read-opts))]
-                              (when (contains? (::strict-inputs context) x)
-                                (dbu/require-entid x eid nil))
-                              (when-not eid
-                                (throw (ex-info "Unresolved entity input requires a per-row lookup"
-                                                {:error :query/unsupported-async})))
-                              (recur (next xs) (assoc ids x eid)))
-                            (recur (next xs) ids)))
-                        ids))
-                [ctx originals ambiguous?] (resolve-input-entities context vars ids)]
-            (when ambiguous?
-              (throw (ex-info "Ambiguous entity input requires a per-row lookup"
-                              {:error :query/unsupported-async})))
-            [ctx originals]))))))
+      (loop [xs (seq inputs)]
+        (when xs
+          (let [[src value] (first xs)]
+            (await (dbu/entid-strict (get sources src) value nil opts))
+            (recur (next xs))))))))
 
 #?(:cljs
    (defn- async-relation
@@ -7276,11 +7259,12 @@
                    (binding [estimate/*metadata-only?* true
                              logical/*fuse-optional?* false
                              logical/*source-plans* (logical/planning-sources (:sources ctx))]
-                     (-> (create-plan-via-ir db clauses (rel/context-bound-vars ctx)
-                                             (:rules ctx) (in-card-seed qin))
+                     (-> ((if (:ordered-bindings? ctx) create-ordered-binding-plan create-plan-via-ir)
+                          db clauses (rel/context-bound-vars ctx) (:rules ctx) (in-card-seed qin))
                          (bind-relation-plan ctx))))]
        (async
-        (let [[ctx originals] (await (async-inputs db context read-opts))
+        (let [ctx context
+              _ (await (validate-lookup-inputs (:sources ctx) (::strict-inputs ctx) read-opts))
               where (:where query)
               where (if (needs-slot-resolution? db where (:sources ctx))
                       (await (resolve-scan-ids (:sources ctx) where read-opts))
@@ -7289,7 +7273,7 @@
               execution (assoc ctx ::within within ::read-opts read-opts)
               out (await (execute/execute-plan-async plan execution db all-vars demand within))
               result (within finish-planned-relation ctx out query qfind find-elements all-vars
-                             result-arity originals order-spec offset limit false qreturnmaps)]
+                             result-arity nil order-spec offset limit false qreturnmaps)]
           (if (some #(instance? Pull %) find-elements) (with-fn-counts out (await result)) result))))))
 
 (defn- raw-q* [{:keys [query args offset limit order-by stats? count-fns? settings cancel] :as query-map}
@@ -7373,13 +7357,10 @@
              (async
               ;; LIMIT 0 skips execution, but scalar lookup validation is
               ;; part of input admission on both engines.
-              (loop [xs (seq @strict-inputs)]
-                (if xs
-                  (do (await (dbu/entid-strict primary-db (first xs) nil (read-options cancel)))
-                      (recur (next xs)))
-                  #{})))
+              (await (validate-lookup-inputs (:sources context-in) @strict-inputs (read-options cancel)))
+              #{})
              (and use-planner? (every? #(instance? DB %) (vals (:sources context-in)))
-                  (not (:ordered-bindings? context-in)) (empty? (:consts context-in)))
+                  (empty? (:consts context-in)))
              (async-relation primary-db (assoc context-in ::strict-inputs @strict-inputs) query qin qfind find-elements all-vars
                              result-arity order-spec offset limit qreturnmaps result-demand)
              :else (throw (ex-info "Unsupported asynchronous query"
@@ -7794,12 +7775,8 @@
                                        (symbol? (second body))))
                               (and (nil? src) (vector? c) (seq? (first c))
                                    (async-call? sources c)))))]
-       ;; A bound lookup key spanning several databases needs per-source
-       ;; normalization. Literal keys already resolve at their own scan.
-       (when-not (and (or (nil? in)
-                          (and (= '$ (first in))
-                               (not-any? (fn [b] (or (= '% b) (source? b))) (rest in)))
-                          (and (every? source? in) (= (count sources) (count in))))
+       (when-not (and (seq sources) (not-any? #{'%} in)
+                      (= (count sources) (count (filter source? (or in ['$]))))
                       (seq where)
                       (every? supported? where))
          (throw (ex-info "Unsupported asynchronous input or clause"

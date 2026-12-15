@@ -6601,8 +6601,9 @@
                                   [op]))) %))
     plan))
 
-(defn- attach-scan [ctx db op relation]
+(defn- attach-scan [ctx db op relation #?@(:cljs [ids])]
   (binding [rel/*implicit-source* db
+            #?@(:cljs [rel/*join-ids* ids])
             rel/*pattern-slots* (entity-slots-for-clauses db (:clause op) nil)]
     (update ctx :rels rel/collapse-rels relation)))
 
@@ -6660,8 +6661,11 @@
 
                     (= :pattern-scan (:op op))
                     (let [source (if-let [src (:source op)] (get (:sources ctx) src) db)
-                          rows (await (within async-scan source op cancel demand))]
-                      (within attach-scan ctx source op rows))
+                          rows (await (within async-scan source op cancel demand))
+                          slots (entity-slots-for-clauses source (:clause op) nil)
+                          ids (await (within rel/prepare-join-ids source (:rels ctx) slots
+                                             (:datahike.query/read-opts ctx)))]
+                      (within attach-scan ctx source op rows ids))
                     :else (within execute-plan {:ops [op]} ctx db))]
               (recur next-ctx (next remaining)))
             ctx))))))
@@ -6939,7 +6943,7 @@
                                         plan)]
                             (recur ctx' plan' (long (+ idx consumed))))
                           (let [new-rel (execute-pattern-scan op-db op (:cancel ctx) (:rels ctx))
-                                ctx' (attach-scan ctx op-db op new-rel)
+                                ctx' (attach-scan ctx op-db op new-rel #?@(:cljs [nil]))
                                 actual-card (count (:tuples new-rel))
                                 plan' (if (and (> (- (count (:ops plan)) idx) 2)
                                                (should-replan? actual-card estimated-card))
