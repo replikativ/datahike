@@ -292,9 +292,8 @@ same digest. A difference stops the import with
 differ. The state digest covers:
 
 - `:current`: the datoms of the current index (EAVT), each as `[e a v tx
-  true]` with its own transaction id, attribute as ident, a datom at `tx0`
-  or on a system entity included unless it is exactly one the bootstrap
-  installs;
+  true]` with its own transaction id, attribute as ident, the bootstrap's
+  datoms (`:attribute-refs?`) and any other datom at `tx0` included;
 - `:temporal`: the datoms of the temporal index (temporal EAVT), each as
   `[e a v tx added]`, as stored: not netted;
 - `:schema`: the SHA-256 of the stored schema map in a canonical form (maps
@@ -305,9 +304,11 @@ differ. The state digest covers:
 - `:max-tx` and `:max-eid`.
 
 `:current` and `:temporal` are order-independent multiset digests (xor and
-sum of a hash per encoded datom, with a count). They leave out the bootstrap
-datoms (`:attribute-refs?` only): exactly those, all five fields equal. The only
-other datoms they leave out are the documented loss of a line: for a commit
+sum of a hash per encoded datom, with a count). The bootstrap's datoms are
+the same in source and target for a mode, so a bootstrap datom a commit lost
+(a purge) or one it gained counts as a difference, and such a commit is not
+replayable (above). The only datoms they leave out are the documented loss
+of a line: for a commit
 inside a line, the current datoms of `:db/noHistory` attributes (other than
 `:db/txInstant`) written after the line's start that the line's end no longer
 holds. No history keeps such a value, so the replay cannot give it to the
@@ -456,7 +457,10 @@ id, so you can pin it again.
 
 **Concurrency and GC.** The export reads the heads and roots once and holds
 a durable `:ref` root on each for its duration, so a branch deleted or moved
-meanwhile does not take its commits with it. A collection with a cutoff can
+meanwhile does not take its commits with it. These roots are records in the
+SOURCE store (`[:datahike/gc-root id]`), as the snapshot pin `export-db`
+holds is; the export releases them at the end, and the next `gc-storage`
+removes the released records once they are older than its `:min-age-ms`. A collection with a cutoff can
 still remove old commits. Before writing the manifest, the export checks that
 every captured commit, every captured head included, is still there. A
 missing one fails the export (`:export/graph-commit-vanished`), and the

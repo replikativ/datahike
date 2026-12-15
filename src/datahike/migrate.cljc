@@ -4439,7 +4439,8 @@
 (defn- bootstrap-datom?
   "A datom that is EXACTLY one the bootstrap installs (`boot`, the mode's
    set): all five fields. Any other datom, at `tx0` or on a system entity
-   included, is data."
+   included, is data. Left out of the anomalies only (`commit-scan`): the
+   state digest holds every datom."
   [boot dm]
   (and (seq boot) (contains? boot (datom-tuple dm))))
 
@@ -4452,7 +4453,10 @@
 
      :state        the state digest (`state-digest`): `:current` and
                    `:temporal`, digests of the raw index datoms `[e a v tx
-                   added]` (attribute as ident, the bootstrap left out),
+                   added]` (attribute as ident), the bootstrap's included:
+                   it is the same in source and target for a mode, so a
+                   bootstrap datom that is missing, or extra, is a
+                   difference like any other,
                    `:schema` (`schema-digest` of `digested-schema`), `:max-tx`,
                    `:max-eid`. With `:exclude {:floor f :end edb}`, the
                    current datoms of `:db/noHistory` attributes (other than
@@ -4460,6 +4464,10 @@
                    are left out of `:current`: a value written and
                    overwritten inside a line, which no history keeps.
      :future       the datoms dated after the commit's `max-tx`
+     :bootstrap    the digests of the bootstrap datoms the current and the
+                   temporal index hold: a
+                   replay installs the target's bootstrap afresh, so a commit
+                   that lost one continues no predecessor that had it
      :anomalies    with `:predict?`, where the state is not what replaying
                    its own history produces: `:fold` (the current index
                    against the fold of the history), `:dedup` (history records
@@ -4488,6 +4496,9 @@
         enc (fn [dm] (mcbor/encode-record (datom->record db sys-ents sidents nil nil dm)))
         boot? (partial bootstrap-datom? (if (attribute-refs? db) @ref-bootstrap #{}))
         acc #(volatile! (dig/accumulator))
+        ;; the state: every datom, the bootstrap's included (`scur`,
+        ;; `stmp`); the anomalies: the data only
+        scur (acc) stmp (acc) bcur (acc) btmp (acc)
         cur (acc) tmp (acc) crc (acc) past (acc) excl (acc)
         hraw (acc) hnet (acc) fold (acc)
         future (volatile! 0)
@@ -4506,8 +4517,10 @@
                    (cond (<= t (long c/tx0)) (vswap! past dig/add-record @bs)
                          (> t max-tx) (vswap! future inc))))
         tap-c (fn [dm]
-                (when-not (boot? dm)
-                  (let [bs (delay (enc dm))]
+                (let [bs (delay (enc dm))]
+                  (vswap! scur dig/add-record @bs)
+                  (when (boot? dm) (vswap! bcur dig/add-record @bs))
+                  (when-not (boot? dm)
                     (vswap! cur dig/add-record @bs)
                     (range! dm bs)
                     (when (and predict? (rc? (nth dm 1)))
@@ -4520,8 +4533,10 @@
                           (vswap! excl dig/add-record @bs))))))
                 dm)
         tap-t (fn [dm]
-                (when-not (boot? dm)
-                  (let [bs (delay (enc dm))]
+                (let [bs (delay (enc dm))]
+                  (vswap! stmp dig/add-record @bs)
+                  (when (boot? dm) (vswap! btmp dig/add-record @bs))
+                  (when-not (boot? dm)
                     (vswap! tmp dig/add-record @bs)
                     (range! dm bs)))
                 dm)
@@ -4551,12 +4566,13 @@
                           (when (<= t (long th)) (vswap! (get prefix k) dig/add-record @bs))))))))
               (sequence (mman/net-same-tx-pairs db) merged))
         (close!)))
-    (cond-> {:state {:current (dig/finalize (dig/subtract @cur @excl))
-                     :temporal (dig/finalize @tmp)
+    (cond-> {:state {:current (dig/finalize (dig/subtract @scur @excl))
+                     :temporal (dig/finalize @stmp)
                      :schema (schema-digest (digested-schema db))
                      :max-tx max-tx
                      :max-eid (long (:max-eid db))}
              :future @future
+             :bootstrap [(dig/finalize @bcur) (dig/finalize @btmp)]
              :anomalies (cond-> {:past (dig/finalize @past)}
                           predict? (assoc :fold (dig/finalize (dig/subtract @cur @fold))
                                           :dedup (dig/finalize (dig/subtract (dig/combine @tmp @crc) @hraw))
@@ -4581,7 +4597,8 @@
 (defn- continues?
   "Whether replaying the records of `scan`'s commit after `lo` onto its
    predecessor (`prev`, its scan) reproduces its state, as far as the
-   export can tell: no datom dated after its `max-tx`, the same datoms dated
+   export can tell: no datom dated after its `max-tx`, the same bootstrap
+   datoms (a replay never removes one), the same datoms dated
    at or before `tx0` (a replay carries the predecessor's and writes none),
    and, unless a schema record was written in the range, the same anomalies
    (a replay carries them and makes no new ones) and the same schema. A
@@ -4590,6 +4607,7 @@
    the import's state check is what stands behind the replay."
   [prev scan lo]
   (and (zero? (long (:future scan)))
+       (= (:bootstrap prev) (:bootstrap scan))
        (= (get-in prev [:anomalies :past]) (get-in scan [:anomalies :past]))
        (or (boolean (some #(> (long %) (long lo)) (:schema-txs scan)))
            (and (= (:anomalies prev) (:anomalies scan))
@@ -4920,7 +4938,9 @@
                               k))
                  (not= (:end-digest written) (:history-digest replayed)) (conj :history))
           ;; what the scan found, and a schema no datom produces
-          anomalies (cond-> (anomalies-of scan) (some #{:schema} lost) (conj :schema))]
+          anomalies (cond-> (anomalies-of scan)
+                      (some #{:schema} lost) (conj :schema)
+                      (not= (:bootstrap scan) (:bootstrap replayed)) (conj :bootstrap))]
       (when (and (seq lost) (not= :cut (:on-unreplayable opts)))
         (unreplayable! cid anomalies lost opts))
       (if (seq lost)
@@ -5161,14 +5181,22 @@
           (map (fn [k] [k (get cfg k)]))
           [:attribute-refs? :index :keep-history? :schema-flexibility])))
 
+(defn- utf8-round-trip
+  "`s` encoded as UTF-8 and decoded, as the manifest file stores it
+   (`fs/spit-text!`): an unpaired surrogate does not survive."
+  [s]
+  #?(:clj (String. (.getBytes ^String s "UTF-8") "UTF-8")
+     :cljs (.decode (js/TextDecoder. "utf-8") (.encode (js/TextEncoder.) s))))
+
 (defn- unprintable-names
   "The keywords and symbols in `x` that do not read back as themselves from
-   their EDN print: `(keyword \"feature,\")` prints as `:feature,` and reads
-   back as `:feature`."
+   their EDN print as the manifest file carries it (printed, encoded as UTF-8,
+   decoded, read): `(keyword \"feature,\")` prints as `:feature,` and reads
+   back as `:feature`; an unpaired surrogate is replaced by the encoding."
   [x]
   (into (sorted-set-by #(compare (pr-str %1) (pr-str %2)))
         (filter (fn [k] (and (or (keyword? k) (symbol? k))
-                             (not= k (try (edn/read-string (pr-str k))
+                             (not= k (try (edn/read-string (utf8-round-trip (pr-str k)))
                                           (catch #?(:clj Exception :cljs :default) _ ::unreadable))))))
         (tree-seq coll? seq x)))
 

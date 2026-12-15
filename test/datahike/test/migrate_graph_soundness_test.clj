@@ -1445,6 +1445,24 @@
     (d/transact conn [{:label "other"}])
     {:c c}))
 
+(defn- bootstrap-datom-purged!
+  "Under `:attribute-refs?`: the bootstrap's own assertion of `tx0`'s
+   `:db/txInstant` purged from both indexes. A replay installs it again."
+  [conn _]
+  (d/transact conn [{:db/ident :label :db/valueType :db.type/string
+                     :db/cardinality :db.cardinality/one}])
+  (dv/branch! conn :db :side)
+  (d/transact conn [[:db.purge/attribute datahike.constants/tx0 :db/txInstant]])
+  (let [c (cid conn)]
+    (d/transact conn [{:label "other"}])
+    {:c c}))
+
+(deftest a-bootstrap-datom-that-is-missing
+  (testing "the export refuses the commit instead of restoring the datom"
+    (refuses bootstrap-datom-purged! :c nil {} {:attribute-refs? true}))
+  (testing ":cut lists the loss"
+    (cut bootstrap-datom-purged! :c {:attribute-refs? true})))
+
 (deftest a-user-datom-at-tx0-on-a-system-entity
   (testing "it is not mistaken for the bootstrap: the export refuses the
             commit instead of dropping the datom"
@@ -1458,12 +1476,24 @@
   (dv/branch! conn :db (keyword "feature,"))
   {})
 
+(defn- surrogate-branch! [conn _]
+  (schema! conn)
+  (tx! conn 2 [{:k "a"}])
+  (dv/branch! conn :db (keyword (str "feature" (char 0xD800))))
+  {})
+
 (deftest a-branch-name-edn-cannot-carry
   (testing "the export refuses a branch whose name does not read back from
             the manifest's EDN, naming it, and writes no manifest"
     (let [{:keys [data manifest?]} (export-refused comma-branch! nil {} {})]
       (is (= :export/graph-unprintable-branch (:error data)) (pr-str data))
       (is (= [(keyword "feature,")] (:branches data)))
+      (is (not manifest?))))
+  (testing "nor one the manifest file's UTF-8 cannot carry (an unpaired
+            surrogate, which the in-memory EDN round trip keeps)"
+    (let [{:keys [data manifest?]} (export-refused surrogate-branch! nil {} {})]
+      (is (= :export/graph-unprintable-branch (:error data)) (pr-str data))
+      (is (= [(keyword (str "feature" (char 0xD800)))] (:branches data)))
       (is (not manifest?))))
   (testing "without the check, the import would restore it under another name"
     (with-redefs-fn {#'datahike.migrate/assert-printable-names! (fn [_] nil)}
