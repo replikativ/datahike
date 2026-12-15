@@ -51,6 +51,26 @@
                               :warnings {:fn-deprecated false}
                               :closure-warnings {:useless-code :off}}}
           
+          ;; Opt-in read measurements. Kept out of the correctness suites.
+          :node-read-cost
+          {:target :node-script
+           :output-to "target/read-cost.js"
+           :main benchmark.node-read-cost/-main
+           :compiler-options {:optimizations :advanced
+                              :infer-externs :auto
+                              :externs ["externs/node_fs.js"]
+                              :warnings-as-errors true
+                              :closure-warnings {:useless-code :off}}}
+
+          :browser-read-cost
+          {:target :karma
+           :output-to "target/browser-read-cost.js"
+           :ns-regexp "^benchmark[.]browser-read-cost$"
+           :compiler-options {:optimizations :advanced
+                              :infer-externs :auto
+                              :warnings-as-errors true
+                              :closure-warnings {:useless-code :off}}}
+
           :browser-ci
           {:target :karma
            :output-to "target/browser-ci.js"
