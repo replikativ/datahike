@@ -4618,7 +4618,6 @@
                                ;; holds (`export-full!`)
                                :scan (or (some-> (::replayed opts) deref (get p)) (dissoc scan :digests))
                                :live-attrs both
-                               :nh-union (into (nh-attrs sdb) end-nh)
                                :viable? (nh-new-ok? sdb end-db pt)
                                :removals (nh-removals sdb end-db both)
                                :threshold pt})))

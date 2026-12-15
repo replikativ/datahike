@@ -229,8 +229,9 @@ the way `git fast-export` writes a repository, and `import-db` replays it:
 ;; each branch as an independent line, no graph
 (m/export-graph conn "/backups/flat" {:commit-graph? false})
 
-;; opt out of the exact prediction for the commits inside a line (see below)
-(m/export-graph conn "/backups/mydb-graph" {:verify-commits? false})
+;; export what replay reproduces of a commit no transaction produced, and
+;; say what is lost, instead of failing (see "What it supports")
+(m/export-graph conn "/backups/mydb-graph" {:on-unreplayable :cut})
 
 ;; replay into an EMPTY database; restores branch names
 (m/import-db conn2 "/backups/mydb-graph")
@@ -261,21 +262,41 @@ A line is cut where continuity is not shown:
   predecessor becomes a reset;
 - where replaying the line would not reproduce a commit's state (below).
 
+**What it supports.** The graph export restores commits that replaying their
+content through the transactor reproduces: the commits `transact`, `merge!`,
+`branch!`, purges and imports produce. It does not restore a state written
+directly, which no transaction can produce: a `force-branch!` to a database
+value edited by hand (a schema map changed without a datom, say), a purge
+that keeps a retraction without its assertion, a datom asserted with an
+explicit transaction id outside its commit, or a current index that is not
+the fold of its history. For such a commit the export fails by default with
+`:export/graph-unreplayable-commit`, naming the commit, the branches that
+reach it, its anomalies and what the replay would differ in, and writes no
+manifest. With `{:on-unreplayable :cut}` it exports the commit as a reset of
+what the replay reproduces instead: the report lists it under
+`:lossy-resets` with its anomalies and the parts of its state that are lost,
+its `:state-digest` is the digest of that replayed state, marked
+`:lossy? true`, and the import checks exactly that. A later commit that
+carries the same anomaly is cut the same way. Two commits with the same
+parents whose restored states would be equal would become one commit in the
+target; the export refuses them (`:export/graph-commit-collision`).
+
 **Every commit's state is checked.** For every exported commit the manifest
 records a *state digest*, `:state-digest` in its commit entry, and the import
-computes the same digest on the commit it restored, right after replaying
-it. A difference stops the import with `:import/graph-state-mismatch`, naming
-the source commit and the parts that differ. The state digest covers:
+reads each restored commit back from the store by its new id and computes the
+same digest. A difference stops the import with
+`:import/graph-state-mismatch`, naming the source commit and the parts that
+differ. The state digest covers:
 
 - `:current`: the datoms of the current index (EAVT), each as `[e a v tx
   true]` with its own transaction id, attribute as ident;
 - `:temporal`: the datoms of the temporal index (temporal EAVT), each as
-  `[e a v tx added]`, as stored: not netted, a retraction whose assertion a
-  purge removed included;
+  `[e a v tx added]`, as stored: not netted;
 - `:schema`: the SHA-256 of the stored schema map in a canonical form (maps
-  and sets ordered), without the entries the bootstrap installs (the
-  implicit schema, and under `:attribute-refs?` the system entities and their
-  idents), which are the datahike version's, not the data's;
+  and sets ordered), without the entries that are exactly the bootstrap's
+  defaults for the database's mode (the implicit schema, with or without
+  `:attribute-refs?`). A built-in entry the commit holds otherwise (a
+  `:db/doc` on `:db/txInstant`) is in;
 - `:max-tx` and `:max-eid`.
 
 `:current` and `:temporal` are order-independent multiset digests (xor and
@@ -292,8 +313,8 @@ nothing out.
 Not in the digest: AEVT and AVET (the same datoms as EAVT and temporal EAVT,
 ordered differently; which attributes AVET holds follows the schema), the
 reverse schema (rebuilt from the schema), the database's running `:hash`
-and `:op-count`, the commit's timestamps, its config (the target's own) and
-its parents and branch heads (checked separately, below).
+and `:op-count`, the commit's timestamps and meta, its config (the target's
+own) and its parents and branch heads (checked separately, below).
 
 **What the export predicts.** So that the import's check rarely fires, the
 export cuts a line where replaying it would not reproduce a commit, and
@@ -302,8 +323,7 @@ temporal index once and decides from the state itself. A commit continues
 its predecessor when:
 
 - its history up to its `max-tx` has the same id-sensitive digest as the
-  line's end up to there (`:verify-commits? true`, the default), so the
-  replay gives it its history;
+  line's end up to there, so the replay gives it its history;
 - no datom of it is dated after its `max-tx`, and the datoms dated at or
   before `tx0` are its predecessor's: a replay gives every datom to the
   commit its transaction id falls in, and never writes one at `tx0`;
@@ -320,57 +340,20 @@ its predecessor when:
   value in the temporal index too); there the import's check is what stands
   behind the replay.
 
-A reset carries the stored schema map (`:schema` in its line entry), and the
-import gives the restored commit that schema: a commit can hold a schema no
-datom wrote (`force-branch!` of a value whose schema map was edited). A
-reset with an anomaly, or with a datom dated outside its transactions, is
-exported as its indexes (`:load :raw`): its current datoms, then its
-temporal ones, which the import loads directly, in batches. That is not done
-for a database with `:attribute-refs?`, secondary indexes or
-`:db.type/store-ref` attributes, whose state the indexes do not hold alone:
-there the replay is exported, and the import refuses the commit if it does
-not reproduce it. The ordinary `export-db` is unchanged: it nets the history
-it writes, because its import replays transactions, which cannot store a
-retraction of an absent value.
+A commit exported whole (the root, a reset, a head of the `:fallback`
+export) is replayed by the export itself, into a temporary database of the
+source's config, and its state compared: that is how a commit no replay
+reproduces is found (above). The ordinary `export-db` is unchanged: it nets
+the history it writes, because its import replays transactions, which
+cannot store a retraction of an absent value.
 
 **What it costs.** One read of the current and temporal index per exported
 commit, on top of the line's dump: roughly the number of commits times the
-size of the store's history. The import reads each restored commit once more
-for its state digest. A store with a few commits per branch pays little; a
-long linear history of many commits over a large database pays that many
-full reads on both sides.
-
-**The opt-out, `{:verify-commits? false}`.** Every commit still gets its state
-digest, and the import still checks it. What the opt-out drops is the
-export's prediction for the commits inside a line: they are read for their
-state only, and predicted by point reads (the predecessor's last transaction
-entity is the same in both) and by counting each commit's history datoms
-(temporal datoms plus live cardinality-many assertions) from the indexes'
-subtree counts. It saves building and digesting each commit's history view,
-not reading its indexes. The counts catch a purge or a replaced commit
-whenever it changes a count, and do not prove content. Two cases are known
-to pass the export, and the import then refuses the commit
-(`:import/graph-state-mismatch`) instead of restoring it:
-
-- a commit a `force-branch!` replaced by a variant with the same transaction
-  ids, transaction entities and datom counts (one value differs, say);
-- an assertion purged in a later commit of the line and replaced by another
-  value asserted under the purged one's explicit transaction id
-  (`[[:db/purge e a v] [:db/add e a v2 t]]`): the earlier commit's replay
-  holds the later value.
-
-So do the states the default predicts (above) when they occur inside a line.
-The counts are used only where their preconditions hold (every commit of the
-line has subtree counts, and no attribute changes its schema policy inside
-the line: an attribute whose `:db/valueType`, `:db/cardinality` or
-`:db/noHistory` is written inside the line is new there, created by that one
-transaction, and the attributes `:db/noHistory` at one end only are such new
-attributes); elsewhere the line gets the exact prediction anyway. Consider
-the opt-out only where an import that may stop at such a commit is
-acceptable. Each line entry in the manifest records how its inner commits were
-checked, `:inner-check :exact` or `:counts`, and the import's
-`:verification` reports `:inner-checks` (lines per mode) and
-`:counts-only-lines`.
+size of the store's history. A commit exported whole is also replayed once
+on the export side. The import reads each restored commit once more for its
+state digest. A store with a few commits per branch pays little; a long
+linear history of many commits over a large database pays that many full
+reads on both sides.
 
 The manifest also records the source store's `:id` (`:source-store-id`), and
 for each commit its `:max-eid`. The importer restores that counter, so an id
@@ -382,7 +365,8 @@ deleted, an entity purged) is not handed out again.
  :datahike.migrate/dump-kind :commit-graph
  :heads {:db #uuid "5e0b…40c2" :feature #uuid "5e0b…ab40"}
  :commits [{:id #uuid "5e0b…8052" :role :root   :parents [] :max-tx 536870912 :tx-range [536870912 536870912] :line 1
-            ;; what the restored commit must reproduce
+            ;; what the restored commit must reproduce (`:lossy? true` for
+            ;; a commit exported with :on-unreplayable :cut)
             :state-digest {:current {:algo :xor64+sum64 :xor "…" :sum "…" :count 0}
                            :temporal {…} :schema "…" :max-tx 536870912 :max-eid 0}}
            {:id #uuid "5e0b…e8dc" :role :linear :parents [#uuid "5e0b…8052"] :max-tx 536870913 :tx-range [536870912 536870913] :line 2}
@@ -391,11 +375,9 @@ deleted, an entity purged) is not handed out again.
            ;; no transaction: an empty range
            {:id #uuid "5e0b…9129" :role :empty  :parents [#uuid "5e0b…047f"] :tx-range [536870916 536870916] … :line 5}
            …]
- :lines [{:line 1 :dir "lines/000001" :kind :root :commits [..] :schema {…} …}
+ :lines [{:line 1 :dir "lines/000001" :kind :root :commits [..] …}
          {:line 2 :dir "lines/000002" :kind :replay :start #uuid "5e0b…8052" :commits [..]
-          :records 14 :manifest-sha256 "…" :end-digest {…} :removals nil :inner-check :exact}
-         ;; a reset loaded as its indexes: :current datoms first, then the temporal ones
-         {:line 7 :dir "lines/000007" :kind :reset :load :raw :current 12 :hash 7656061372 :schema {…} …}
+          :records 14 :manifest-sha256 "…" :end-digest {…} :removals nil}
          …]
  :source-store-id #uuid "…"
  :roots [{:kind :pin :id .. :commit #uuid ".."}]
@@ -433,15 +415,17 @@ What the importer checks:
   but wrong value the manifest does not hash (a line's `:end-digest`, say)
   passes them and fails only during the replay;
 - **while replaying:** each commit lands at its source's `:max-tx` and
-  `:max-eid` and has its source's state digest (a full read of its current
-  and temporal index; `:import/graph-state-mismatch` otherwise), and each
-  replayed line's end has its source's history records (an id-sensitive
-  digest of every record);
+  `:max-eid`; read back from the store by its new id, it has its source's
+  state digest (a full read of its current and temporal index;
+  `:import/graph-state-mismatch` otherwise); no two source commits of a graph
+  are restored as one target commit (`:import/graph-commit-collision`); and
+  each replayed line's end has its source's history records (an
+  id-sensitive digest of every record);
 - **at the end:** every commit records the mapped parents of its source, and
   every head names the commit it maps to.
 
 A failure during the replay or at the end (`:import/graph-state-mismatch`,
-`:import/graph-diverged`, `:import/graph-replay-order`, a writer error) stops
+`:import/graph-commit-collision`, `:import/graph-diverged`, `:import/graph-replay-order`, a writer error) stops
 the import. It deletes
 the branches it created, but the commits it already replayed on the target's
 `:db` stay. The target is then partially populated: delete it and import
@@ -483,8 +467,8 @@ about 1 KB per commit, measured on the JVM (200 000 commits: about 190 MB).
 Records are not: a line streams, and the import holds at most `:batch-size`
 records (default 100 000), cut at transaction boundaries, plus the rest of
 one transaction. A commit larger than that, a reset for instance, is built in
-batches on the import's scratch branch and then committed whole; so is a
-reset loaded as its indexes. The state digests stream on both sides. Not
+batches on the import's scratch branch and then committed whole. The state
+digests stream on both sides. Not
 streamed: a line's `:db/noHistory` removals (one record per value a commit
 of the line removed without history, below): both sides hold all removals
 of one line at once. Neither are the current values of the attributes that
@@ -505,6 +489,7 @@ not carry over as a plain edge:
 | `:resets` | commits exported with their full content, and why: `:no-parents` (every parent was dropped or missing), `:not-continuing` (no parent's history is a prefix of this commit's: a `force-branch!`, a purge, a history rewrite) or `:ambiguous-first-parent`. |
 | `:ambiguous` | merges where two parents both continue and neither is later; exported as a reset. |
 | `:skipped-roots` | pins or refs that name no readable commit. |
+| `:lossy-resets` | with `:on-unreplayable :cut`: commits exported as what replaying their content reproduces, with the branches that reach them, their `:anomalies` and the parts of their state that are `:lost`. Empty otherwise. |
 
 A **purge** rewrites history, so the commit after it no longer continues its
 parent and is exported as a `:reset`: it holds its full content. The

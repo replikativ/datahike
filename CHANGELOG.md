@@ -13,17 +13,20 @@ When something is added, it's typically marked *Experimental*. When the API cont
   continues the one before. `:branches` selects heads with everything they
   descend from, `:commit-graph? false` writes each branch as one independent
   line, and a database without history or commit records falls back to that.
-  Every exported commit carries a state digest (its current and temporal
-  index datoms, its schema map, its counters), which the import checks after
-  replaying it, stopping with `:import/graph-state-mismatch` on a difference.
-  The export predicts that check per commit and cuts a line where the replay
-  would not reproduce a commit; such a commit is exported whole, with its
-  schema map, and as its indexes where no replay of its history reproduces it
-  (a value re-asserted under an older transaction id, a purge's orphaned
-  retraction, a datom dated outside its transactions). This costs one read
-  per commit on each side; `:verify-commits? false` drops the prediction for
-  the commits inside a line to counts and point reads, and each line records
-  which it got.
+  It restores the commits that replay through the transactor reproduces
+  (those of transact, `merge!`, `branch!`, purges and imports). A commit
+  written directly that no replay reproduces (a hand-edited value given to
+  `force-branch!`, a purge's orphaned retraction, a datom dated outside its
+  transactions) fails the export with `:export/graph-unreplayable-commit`;
+  `:on-unreplayable :cut` exports what the replay reproduces instead and lists
+  the loss under `:report :lossy-resets`. Every exported commit carries a
+  state digest (its current and temporal index datoms, its schema map without
+  unchanged bootstrap entries, its counters), which the import checks on the
+  commit it reads back by its new id, stopping with
+  `:import/graph-state-mismatch` on a difference; two source commits restored
+  as one stop it too. The export predicts that check per commit and cuts a
+  line where the replay would not reproduce a commit. This costs one read per
+  commit on each side.
   The manifest's report names every dropped keyword parent, missing parent,
   cut cycle, reset and ambiguous first parent. `import-db` recognises the dump
   and replays it into an empty database: linear commits, forks and merges are
