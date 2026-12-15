@@ -1,7 +1,7 @@
 (ns datahike.db.utils
   (:require
    [clojure.data]
-   [is.simm.partial-cps.async :as pa #?@(:cljs [:refer-macros [async+sync]]
+   [is.simm.partial-cps.async :as pa #?@(:cljs [:refer-macros [async+sync async]]
                                          :clj [:refer [async+sync]])]
    [clojure.set :as set]
    [clojure.walk]
@@ -187,18 +187,17 @@
 (defn lookup-entid
   "A unique ref may itself be named by a lookup ref. Resolve it on the
    original view before the physical index builds its two slice bounds."
-  [db eid error-code read-async]
-  (async+sync #?(:clj true :cljs (nil? read-async))
+  [db eid error-code read-opts]
+  (async+sync #?(:clj true :cljs (not (false? (:sync? read-opts))))
               (let [target (lookup-key db eid error-code)]
                 (if (or (nil? target) (identical? target error-code))
                   target
                   (let [[a v] target
                         key (if (and (ref? db a) (not (numeric-entid? v)))
-                              [a (require-entid v (pa/await (lookup-entid db v nil read-async)) nil)]
+                              [a (require-entid v (pa/await (lookup-entid db v nil read-opts)) nil)]
                               target)
-                        datoms (if read-async
-                                 (pa/await (read-async db :avet key 1))
-                                 (dbi/datoms db :avet key))]
+                        datoms (pa/await (dbi/datoms db :avet key
+                                                     #?@(:cljs [(when read-opts (assoc read-opts :limit 1))])))]
                     (:e (first datoms)))))))
 
 (defn entid
@@ -212,7 +211,15 @@
 (defn entid-strict
   ([db eid] (entid-strict db eid nil))
   ([db eid error-code]
-   (require-entid eid (entid db eid error-code) error-code)))
+   (require-entid eid (entid db eid error-code) error-code))
+  #?(:cljs
+     ([db eid error-code opts]
+      (if (false? (:sync? opts))
+        (pa/async
+         (if (numeric-entid? eid)
+           eid
+           (require-entid eid (pa/await (lookup-entid db eid error-code opts)) error-code)))
+        (entid-strict db eid error-code)))))
 
 (defn entid-some [db eid]
   (when eid

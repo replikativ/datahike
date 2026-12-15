@@ -21,7 +21,6 @@
    #?(:clj [datahike.index.secondary :as sec])
    #?(:clj [datahike.index.entity-set :as es])
    #?(:clj [datahike.query :as legacy])
-   #?(:cljs [org.replikativ.persistent-sorted-set :as psset])
    #?(:cljs [org.replikativ.persistent-sorted-set.btset :refer [BTSet]])
    [datahike.db :as db #?@(:cljs [:refer [AsOfDB SinceDB HistoricalDB FilteredDB]])]
    [replikativ.logging :as log])
@@ -782,7 +781,7 @@
    entity/value set, which the downstream join enforces anyway — so this never
    changes results, only how many datoms (and downstream merge lookups) are
    touched."
-  [db clause index pushdown-preds rels scan-n #?@(:cljs [slice])]
+  [db clause index pushdown-preds rels scan-n #?@(:cljs [read-opts])]
   (let [[e a v] clause
         resolved-a (when (and (some? a) (not (symbol? a))) (resolve-attr db a))
         resolved-e (when (and (some? e) (not (symbol? e)) (number? e)) #?(:clj (long e) :cljs e))
@@ -833,7 +832,7 @@
                            (probe-set-contains? ps (if (== field 0) (.-e d) (.-v d))))
                          (full)))))
            (full)))
-       :cljs (slice db-index from to index))))
+       :cljs (di/-slice db-index from to index read-opts))))
 
 (defn- scan-datom-tuple
   "Copy one physical datom after its owning scan has admitted the six slots."
@@ -863,7 +862,7 @@
                  (scan-datom-tuple d))))))
 
 (defn- execute-pattern-scan [db {:keys [clause index pushdown-preds estimated-card] :as op} cancel rels]
-  (let [datoms (scan-datoms db clause index pushdown-preds rels estimated-card #?@(:cljs [di/-slice]))
+  (let [datoms (scan-datoms db clause index pushdown-preds rels estimated-card #?@(:cljs [{:sync? true}]))
         var-map (rel/var-mapping clause (range))]
     (rel/->Relation var-map (into [] (scan-xf op var-map cancel) datoms))))
 
@@ -6615,7 +6614,7 @@
            ;; Check before filtering too, so a rejected range stays interruptible.
            xf (if cancel (comp (map (fn [d] (check-cancel! cancel) d)) xf) xf)]
        (async
-        (let [rows (await (scan-datoms db clause index pushdown-preds nil estimated-card di/-slice-async))
+        (let [rows (await (scan-datoms db clause index pushdown-preds nil estimated-card {:sync? false}))
               _ (check-cancel! cancel)
               tuples (await (ps/into [] xf rows))]
           (rel/->Relation attrs tuples))))))

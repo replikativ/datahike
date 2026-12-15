@@ -90,8 +90,20 @@
   (-rseek-datoms [db index components context])
   (-index-range [db attr start end context]))
 
-(defn datoms [db index components]
-  (-datoms db index components (-search-context db)))
+(defn datoms
+  "Read an index prefix through the database view. Internal CLJS callers
+   can pass {:sync? false} with resolved components to collect visible
+   datoms asynchronously. A limit counts only datoms passing the view."
+  ([db index components]
+   (-datoms db index components (-search-context db)))
+  #?(:cljs
+     ([db index components {:keys [sync? limit] :as opts}]
+      (let [context (cond-> (-search-context db)
+                      limit (context-with-xform-after (take limit))
+                      ;; Attach execution options last. View composition
+                      ;; constructs a fresh SearchContext at each step.
+                      (false? sync?) (assoc ::read-opts opts))]
+        (-datoms db index components context)))))
 
 (defn seek-datoms [db index components]
   (-seek-datoms db index components (-search-context db)))

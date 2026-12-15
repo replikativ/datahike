@@ -2,6 +2,8 @@
   (:refer-clojure :exclude [seqable?])
   (:require
    [clojure.data :as data]
+   #?(:cljs [is.simm.partial-cps.async :refer [await] :refer-macros [async]])
+   #?(:cljs [is.simm.partial-cps.sequence :as ps])
    [clojure.walk :refer [postwalk]]
    #?(:clj [clojure.pprint :as pp])
    [datahike.config :as dc]
@@ -380,15 +382,34 @@
     (-> ((contextual-search-fn context) db pattern-mask batch-fn)
         (post-process-datoms db context))))
 
+(defn- current-datoms [db index-type cs #?@(:cljs [opts])]
+  (di/-slice (get db index-type)
+             (dbu/components->pattern db index-type cs e0 tx0)
+             (dbu/components->pattern db index-type cs emax txmax)
+             index-type #?@(:cljs [opts])))
+
 (defn contextual-datoms [db index-type cs context]
-  (-> (case (dbi/context-temporal? context)
-        true (dbu/temporal-datoms db index-type cs)
-        false (di/-slice
-               (get db index-type)
-               (dbu/components->pattern db index-type cs e0 tx0)
-               (dbu/components->pattern db index-type cs emax txmax)
-               index-type))
-      (post-process-datoms db context)))
+  (cond
+    #?@(:cljs
+        [(::dbi/read-opts context)
+         (let [{:keys [check!] :as opts} (::dbi/read-opts context)]
+           (async
+            (when check! (check!))
+            (when (dbi/context-temporal? context)
+              (throw (ex-info "Unsupported asynchronous database view"
+                              {:error :query/unsupported-async})))
+            ;; Check cancellation even on rows a view hides. Compose the
+            ;; demand after filtering, and create the reducer per run.
+            (let [xf (or (dbi/context-xform context) identity)
+                  xf (if check! (comp (map (fn [d] (check!) d)) xf) xf)
+                  rows (await (current-datoms db index-type cs opts))]
+              (await (ps/into [] xf rows)))))])
+    :else
+    (post-process-datoms
+     (if (dbi/context-temporal? context)
+       (dbu/temporal-datoms db index-type cs)
+       (current-datoms db index-type cs #?@(:cljs [{:sync? true}])))
+     db context)))
 
 (defn contextual-seek-datoms [db index-type cs context]
   (-> (case (dbi/context-temporal? context)

@@ -3,6 +3,7 @@
             [clojure.core.async :as a :refer [<!]]
             [datahike.api :as d]
             [datahike.db :as db]
+            [datahike.db.interface :as dbi]
             [datahike.query :as q]
             [datahike.query.resource :as resource]
             [datahike.query.resolve :as qr]
@@ -434,4 +435,31 @@
             expr (d/q {:query query :args [db (:db reader)] :sync? false})]
         (is (= :entity-id/syntax (try (d/q query db db) (catch :default e (:error (ex-data e))))))
         (is (= :entity-id/syntax (-> (<! (cold/run expr)) :error ex-data :error)))))
+    (is (empty? @(:reads reader)))))
+
+(deftest-async prefix-through-view-context
+  (let [db (graph)
+        snapshot (cold/snapshot-db! db)
+        reader (cold/restore-db snapshot)
+        view (fn [db] (-> db
+                          (d/filter (fn [_ d] (not= "a" (:v d))))
+                          (d/filter (fn [_ d] (not= "b" (:v d))))))
+        prefix #(dbi/datoms (view %) :eavt [1 :tags] {:sync? false :limit 1})
+        expected (vec (dbi/datoms (view db) :eavt [1 :tags]))]
+    (is (= ["c"] (mapv :v expected)))
+    (is (= expected (dbi/datoms (view db) :eavt [1 :tags] {:sync? true :limit 1})))
+    (is (= {:inline? false :value expected} (<! (cold/run (prefix (:db reader))))))
+    (is (= {:tags ["c"]} (:value (<! (cold/run (d/pull (view (:db reader))
+                                                       {:selector '[(limit :tags 1)] :eid 1 :sync? false})))))))
+  (let [reader (cold/restore-db (cold/snapshot-db! (fixture)))
+        seen (atom 0)
+        hidden (d/filter (:db reader) (fn [_ _] (swap! seen inc) false))
+        check! #(when (= 3 @seen) (throw (ex-info "stop" {:error ::stop})))
+        expr (dbi/datoms hidden :aevt [:name] {:sync? false :limit 1 :check! check!})]
+    (is (= ::stop (-> (<! (cold/run expr)) :error ex-data :error)))
+    (is (= 3 @seen)))
+  (let [reader (cold/restore-db (cold/snapshot-db! (graph)))
+        view (d/filter (d/history (:db reader)) (constantly true))
+        expr (d/pull view {:selector [:name] :eid 1 :sync? false})]
+    (is (= :query/unsupported-async (-> (<! (cold/run expr)) :error ex-data :error)))
     (is (empty? @(:reads reader)))))

@@ -8,7 +8,6 @@
    [datahike.datom :as datom]
    [datahike.db.interface :as dbi]
    [datahike.db.utils :as dbu]
-   #?(:cljs [datahike.db.async :as reads])
    [datahike.index.interface :as di]
    [datahike.array :refer [a= wrap-comparable]]
    [datahike.impl.entity :as de]
@@ -3850,11 +3849,9 @@
               tuple)))))
 
 #?(:cljs
-   (defn- request-reader [cancel]
-     (if cancel
-       (let [check! #(check-cancel! cancel)]
-         (fn [db index cs limit] (reads/datoms db index cs limit check!)))
-       reads/datoms)))
+   (defn- read-options [cancel]
+     (cond-> {:sync? false}
+       cancel (assoc :check! #(check-cancel! cancel)))))
 
 #?(:cljs
    (defn- pull-async [find-elements context resultset]
@@ -3863,7 +3860,7 @@
      (let [columns (when (seq resultset) (vec (pull-columns find-elements context)))
            cancel (:cancel context)
            check! #(check-cancel! cancel)
-           read! (request-reader cancel)
+           read-opts (read-options cancel)
            ;; Force lazy aggregate groups while the query resolver is bound.
            rows (vec resultset)]
        (async
@@ -3875,7 +3872,7 @@
                           (let [v (nth tuple i)
                                 cell (if-let [[src spec] (nth columns i)]
                                        (do (check!)
-                                           (await (dpa/pull-spec-async src spec [v] false read!)))
+                                           (await (dpa/pull-spec src spec [v] false read-opts)))
                                        v)]
                             (recur (inc i) (conj acc cell)))
                           acc))]
@@ -7151,7 +7148,7 @@
           (:rels context))))
 
 #?(:cljs
-   (defn- resolve-scan-ids [sources clauses read!]
+   (defn- resolve-scan-ids [sources clauses read-opts]
      ;; Resolve only entity-bearing positions. A keyword in an ordinary
      ;; value slot is data. Keep the original clause arity and wildcards.
      (async
@@ -7168,12 +7165,12 @@
                 clause (cond
                          (or (not pattern?) (symbol? e) (dbu/numeric-entid? e)) clause
                          (or (attr? e) (lookup-ref? e))
-                         (assoc clause 0 (await (reads/entid-strict db e read!)))
+                         (assoc clause 0 (await (dbu/entid-strict db e nil read-opts)))
                          :else (assoc clause 0 (resolve-pattern-lookup-entity-id db e nil)))
                 clause (if (and pattern? (value-lookup? db a v))
-                         (assoc clause 2 (await (reads/entid-strict db v read!))) clause)
+                         (assoc clause 2 (await (dbu/entid-strict db v nil read-opts))) clause)
                 clause (if (and pattern? (tx-lookup? tx))
-                         (assoc clause 3 (await (reads/entid-strict db tx read!))) clause)]
+                         (assoc clause 3 (await (dbu/entid-strict db tx nil read-opts))) clause)]
             (recur (next remaining) (conj out (if src (into [src] clause) clause))))
           out)))))
 
@@ -7192,7 +7189,7 @@
            (apply f args))))))
 
 #?(:cljs
-   (defn- async-inputs [db context read!]
+   (defn- async-inputs [db context read-opts]
      ;; The planner identified which columns are entities. Resolve distinct
      ;; keys serially before the existing, synchronous tuple rewrite. Never
      ;; turn an I/O error or two names for the same ID into an empty answer.
@@ -7205,7 +7202,7 @@
                       (if xs
                         (let [x (first xs)]
                           (if (or (keyword? x) (lookup-ref-value? x))
-                            (let [eid (await (dbu/lookup-entid db x nil read!))]
+                            (let [eid (await (dbu/lookup-entid db x nil read-opts))]
                               (when (contains? (::strict-inputs context) x)
                                 (dbu/require-entid x eid nil))
                               (when-not eid
@@ -7226,7 +7223,7 @@
       offset limit qreturnmaps result-demand]
      (let [cancel (:cancel context)
            within (request-scope cancel)
-           read! (request-reader cancel)
+           read-opts (read-options cancel)
            demand (when (and (instance? FindRel qfind) (not (:with query))
                              (empty? (:rels context)) (not qreturnmaps)
                              (every? #(instance? Variable %) find-elements))
@@ -7238,10 +7235,10 @@
                                              (:rules ctx) (in-card-seed qin))
                          (bind-relation-plan ctx))))]
        (async
-        (let [[ctx originals] (await (async-inputs db context read!))
+        (let [[ctx originals] (await (async-inputs db context read-opts))
               where (:where query)
               where (if (needs-slot-resolution? db where (:sources ctx))
-                      (await (resolve-scan-ids (:sources ctx) where read!))
+                      (await (resolve-scan-ids (:sources ctx) where read-opts))
                       where)
               plan (within plan! where ctx)
               out (await (execute/execute-plan-async plan ctx db all-vars demand within))
@@ -7332,7 +7329,7 @@
               ;; part of input admission on both engines.
               (loop [xs (seq @strict-inputs)]
                 (if xs
-                  (do (await (reads/entid-strict primary-db (first xs) (request-reader cancel)))
+                  (do (await (dbu/entid-strict primary-db (first xs) nil (read-options cancel)))
                       (recur (next xs)))
                   #{})))
              (and use-planner? (every? #(instance? DB %) (vals (:sources context-in)))
