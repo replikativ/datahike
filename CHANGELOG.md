@@ -6,6 +6,17 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **Suspendable ClojureScript reads** — *Experimental.* Embedded callers can
+  pass `:sync? false` on the request map for `q`, `pull` and `pull-many` to
+  await cold index pages. See [supported reads and current limits](doc/cljs-support.md#suspendable-reads-experimental).
+  (0.8.NNNN, [#TODO])
+
+- **Indexed predicate correctness** — Preserve `false` as an index bound
+  and check conflicting equality and range predicates on the same value.
+  When the projection drops the attribute, count distinct rows before
+  applying the query limit.
+  (0.8.NNNN, [#TODO])
+
 - **Resumable streaming import** — *Experimental.* `import-db`,
   `import-source` and `import-from-datomic!` take `:resume? true`: each batch
   commits a small cursor in the same commit as its datoms, compare-and-set

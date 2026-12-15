@@ -2,19 +2,66 @@
 
 **This feature is in beta. Please try it out and provide feedback.**
 
-Datahike runs in ClojureScript on both Node.js and browser environments. The
-core query engine, pull API, and entity API work identically to Clojure. The
-main differences are in storage backends and async operation.
+Datahike runs in ClojureScript on Node.js and in browsers. Whether a read
+can complete synchronously depends on the index pages available locally.
 
 ## Async Storage Model
 
-ClojureScript environments often require async I/O (IndexedDB, network). To
-support this, Datahike's persistent-sorted-set indices use *partial
-continuation-passing style* (partial-cps): storage operations return channels
-instead of values, while in-memory operations remain synchronous.
+Some stores deliver data through core.async channels. The index reader
+uses partial-cps so that a traversal can continue inline on resident pages
+and suspend when a page has to be fetched. The return convention depends
+on the API operation. For example, callers can take the result of an
+asynchronous connection from a channel.
 
-This is transparent when using `datahike.api` - async backends return channels
-from `create-database`, `connect`, `transact!`, etc.
+### Suspendable reads (experimental)
+
+In embedded CLJS, put `:sync? false` on the **outer request map**. The same
+`q`, `pull` and `pull-many` functions return a partial-cps expression.
+Run it with success and error callbacks or use `await` in a partial-cps
+`async` block. Calling the expression starts a fresh execution on the
+supplied immutable database value. Either callback may run inline.
+
+```clojure
+(require '[datahike.api :as d])
+(defn names [db]
+  (d/q {:query '[:find ?e ?name :where [?e :name ?name]]
+        :args [db]
+        :sync? false}))
+
+((names db) prn #(js/console.error %))
+((d/pull db {:selector [:name] :eid 1 :sync? false}) prn #(js/console.error %))
+((d/pull-many db {:selector [:name] :eids [2 1 2] :sync? false})
+ prn #(js/console.error %))
+```
+
+Omit the option for the usual direct result. Positional query inputs,
+including maps that contain `:sync?`, remain data. A direct read that needs
+an unavailable page can raise `:storage/sync-read-unavailable`. The JVM
+continues to use synchronous query and pull. The embedded JavaScript API
+keeps its Promise interface.
+
+```javascript
+const rows = await d.q({query: '[:find ?e ?n :where [?e :name ?n]]',
+                        args: [db], 'sync?': false});
+```
+
+The experimental path supports current database snapshots with persistent
+sorted indexes, datom patterns with keyword or variable attributes, joins,
+comparisons, aggregates, and pull expressions. A single default source can also take scalar, tuple,
+collection or relation inputs. Multiple database sources can be joined
+when all inputs are sources. Pull supports nested and reverse references,
+including filtered current snapshots. Standalone `pull-many` keeps input
+order and duplicates and omits missing maps.
+
+Unsupported plans reject with `:query/unsupported-async` in the exception
+data. These include rules, disjunction, negation, function clauses, temporal
+queries, queries on filtered views, and queries requiring the fallback
+engine. Some input combinations require per-row lookup and are also
+unsupported. The experimental path bypasses the query and plan caches.
+Query deadlines cover suspended reads. Cancellation is cooperative and
+does not abort an outstanding storage request. Async reads can still do
+substantial CPU work and materialize entire intermediate relations.
+This option does not change transaction or lazy entity access.
 
 ## Node.js
 
@@ -59,7 +106,7 @@ Persistent browser storage via
 {:store {:backend :indexeddb :id #uuid "550e8400-e29b-41d4-a716-446655440000"}}
 ```
 
-IndexedDB is async, so all operations return channels.
+IndexedDB requires asynchronous I/O. See [Async Storage Model](#async-storage-model) for the read interfaces.
 
 ### TieredStore
 
@@ -131,7 +178,7 @@ console.log(results);
 
 ## Limitations
 
-- **History queries**: Work but may be slower due to async index traversal
+- History queries still require synchronously accessible index pages.
 - **Large datasets**: Browser memory constraints apply; consider server-side
   queries for large result sets
 - **Concurrent tabs**: Each tab has its own connection; use KabelWriter for

@@ -418,7 +418,7 @@
 (deftest-async distinct-demand-across-attributes
   (let [snapshot (cold/snapshot-db!
                   (d/db-with (db/empty-db) [{:db/id 1 :a "same" :b "same"}
-                                           {:db/id 2 :a "next" :b "same"}]))]
+                                            {:db/id 2 :a "next" :b "same"}]))]
     (doseq [query ['[:find ?e ?v :where [?e _ ?v]]
                    '[:find ?e :where [?e ?a "same"]]]]
       (let [reader (cold/restore-db snapshot)
