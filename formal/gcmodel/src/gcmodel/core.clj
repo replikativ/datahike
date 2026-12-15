@@ -593,7 +593,11 @@
                   (into (set (keys d))
                         (mapcat #(get-in w [:objs % :delta]))
                         (for [[id k] d :when (= k :record)] id)))
-          keep (into {} (remove (fn [[id {:keys [at]}]] (or (named id) (> (- now at) (param w :RW)))))
+          ;; With `:retired-drop-margin` a writer drops an entry only S
+          ;; later than the collector would: the stamp may come from another
+          ;; writer whose clock differs from this one's by up to 2S.
+          life (+ (param w :RW) (if (rule w :retired-drop-margin) (param w :S) 0))
+          keep (into {} (remove (fn [[id {:keys [at]}]] (or (named id) (> (- now at) life))))
                      (:retired old))]
       (reduce-kv (fn [m id kind] (if (or (named id) (m id)) m (assoc m id {:kind kind :at now})))
                  keep (head-deps old own?)))))
@@ -995,6 +999,8 @@
               (or (not (rule w :window)) (in-flight-ok? w)))
      [[[:tick] (tick w)]])))
 
+(def ^:dynamic *fp* "Fingerprinted visited set, as GCMODEL_FP=1." false)
+
 (defn- fingerprint
   "64 bits from two structural hashes, Clojure's hasheq and Java's hashCode.
   Both are independent of insertion order and cached on persistent
@@ -1016,7 +1022,7 @@
   satisfies it."
   ([w0] (explore w0 nil))
   ([w0 {:keys [goal]}]
-   (let [fp? (= "1" (System/getenv "GCMODEL_FP"))
+   (let [fp? (or *fp* (= "1" (System/getenv "GCMODEL_FP")))
          seen (java.util.HashSet.)
          key-of (if fp? fingerprint identity)
          pub (volatile! #{})
@@ -1106,10 +1112,10 @@
   written. The others are rules this model adds, each with a scenario in
   `gcmodel.run` that loses data or breaks a property without it:
   `:head-names-record`, `:resend-window-check`,
-  `:retry-window-from-first-write`."
+  `:retry-window-from-first-write`, `:retired-drop-margin`."
   {:v09 true :records-fresh true :gap-replay true :retired-list true
    :head-names-record true :resend-window-check true
-   :retry-window-from-first-write true})
+   :retry-window-from-first-write true :retired-drop-margin true})
 
 (defn world09
   "A 0.9 world. `objs` as in `world`, and 0.9 records as maps with `:roots`

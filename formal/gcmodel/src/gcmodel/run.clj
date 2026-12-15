@@ -378,7 +378,7 @@
             :heads {:main :A1}
             :actors {:w {:type :writer09 :branch :main :ambiguous true}
                      :gc {:type :collector}}
-            :params {:W 2 :F 4 :max-clock 8}}
+            :params {:W 2 :F 4 :max-clock 5}}
     :must-publish #{:w}
     :weaken {:retry-window-from-first-write false}}
 
@@ -431,7 +431,18 @@
                      :gc {:type :collector}}
             :params {:max-clock 3}}
     :must-publish #{:fork :w}
-    :weaken {:head-names-record false}}])
+    :weaken {:head-names-record false}}
+   {:name "0.9 (b): writers on different clocks; the later one drops a retired entry (8.2)"
+    :world {:objs {:l [] :r [:l] :s [] :wr [] :n1 []}
+            :heads {:main {:off true :roots #{:r} :meta M :delta #{:n1}}}
+            :actors {:rd {:type :reader :branch :main}
+                     :a {:type :writer09 :branch :main :checkpoint true :off :behind}
+                     :b {:type :writer09 :branch :main :off :ahead}
+                     :gc {:type :collector}}
+            ;; W + D + S = 3 < F; G = RW - (W + D + S) = 1
+            :params {:S 1 :F 4 :RW 4 :max-clock 4}}
+    :must-publish #{:a :b}
+    :weaken {:retired-drop-margin false}}])
 
 (defn- summarize [r]
   (if (:violation r)
