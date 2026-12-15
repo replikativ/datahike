@@ -136,11 +136,9 @@
   (let [db (fixture)
         reader (cold/restore-db (cold/snapshot-db! db))]
     (doseq [source [db (:db reader)]
-            [query & inputs] [['[:find ?n :where [[:code "B"] :name ?n]]]
-                              ['[:find ?e :where [?e :friend [:code "B"]]]]
-                              ['[:find ?e :where [?e :name ?n :bad/tx]]]
-                              ['[:find ?v :in $ ?e :where [?e :name ?v]] [:code "A"]]
-                              ['[:find ?n :where [?e :name ?n] [?e :enabled false]]]]]
+            [query & inputs] [['[:find ?v :in $ $other :where [?e :name ?v]] db]
+                              ['[:find ?n :where [?e :name ?n] [(custom/side-effect 1) ?foo]]]
+                              ['[:find ?n :where [?e :name ?n] (not [?e :enabled false])]]]]
       (let [expr (d/q {:query query :args (into [source] inputs) :sync? false})]
         (is (= :query/unsupported-async (-> (<! (cold/run expr)) :error ex-data :error)))))
     (is (empty? @(:reads reader)))))
@@ -288,3 +286,82 @@
         expr (d/pull (:db reader) {:selector [:name] :eid 1 :sync? false})]
     (is (= {:value 2 :inline? false} (<! (cold/run (catch-twice expr)))))
     (is (= 2 (count @(:reads reader))))))
+
+(deftest-async query-lookup-refs
+  (let [db (graph)
+        snapshot (cold/snapshot-db! db)]
+    (doseq [[query expected]
+            [['[:find ?n :where [[:code "B"] :name ?n]] #{["Beth"]}]
+             ['[:find ?e :where [?e :friend [:code "B"]]] #{[1]}]
+             ['[:find ?n :where [[:code "A"] :friend ?f] [?f :name ?n]] #{["Beth"] ["Charles"]}]]]
+      (let [reader (cold/restore-db snapshot)
+            expr (d/q {:query query :args [(:db reader)] :sync? false})]
+        (is (= expected (d/q query db)))
+        (is (= {:value expected :inline? false} (<! (cold/run expr))))
+        (is (= :avet (ffirst @(:reads reader))))))
+    (doseq [query ['[:find ?n :where [[:code "absent"] :name ?n]]
+                   '[:find ?e :where [?e :name ?n :bad/tx]]]]
+      (let [reader (cold/restore-db snapshot)
+            expr (d/q {:query query :args [(:db reader)] :sync? false})]
+        (is (= :entity-id/missing (-> (<! (cold/run expr)) :error ex-data :error)))))))
+
+(deftest-async ordinary-plans
+  (let [db (graph)
+        snapshot (cold/snapshot-db! db)]
+    (doseq [query ['[:find ?e ?name :where [?e :name ?name] [?e :code "B"]]
+                   '[:find ?name ?friend :where [?e :name ?name] [?e :friend ?f] [?f :name ?friend]]
+                   '[:find ?name (count ?tag) :where [?e :name ?name] [?e :tags ?tag]]
+                   '[:find ?e :where [?e :friend ?e]]
+                   '[:find ?e ?f :where [?e :code "A"] [?f :name ?name]]
+                   '[:find ?e :where [?e :code "A"] [?f :name "absent"]]
+                   '[:find ?name :where [?e :name ?name] [(not= ?name "Ada")]]
+                   '[:find ?name :where [?e :name ?name] [(> ?e 2)]]
+                   '[:find ?e :where [?e :friend ?f] [(> ?f 1)]]
+                   '[:find ?e ?f :where [?e :friend ?f] [(= ?f 2)] [(= ?f 3)]]
+                   '[:find (pull ?e [:name]) :where [?e :name ?n] [?e :friend 2]]]]
+      (let [reader (cold/restore-db snapshot)
+            run #(d/q {:query query :args [%] :sync? false})
+            expected (d/q query db)]
+        (testing (pr-str query)
+          (is (= {:value expected :inline? true} (<! (cold/run (run db)))))
+          (is (= {:value expected :inline? false} (<! (cold/run (run (:db reader))))))
+          (is (seq @(:reads reader))))))))
+
+(deftest-async input-relations
+  (let [db (graph)
+        snapshot (cold/snapshot-db! db)]
+    (doseq [[query & args]
+            [['[:find ?e :in $ ?s :where [?e :name ?s]] "Ada"]
+             ['[:find ?n :in $ ?e :where [?e :name ?n]] 2]
+             ['[:find ?n ?e :in $ ?e :where [?e :name ?n]] [:code "B"]]
+             ['[:find ?n :in $ [?e ...] :where [?e :name ?n]] [1 2 3]]
+             ['[:find ?e ?n :in $ [?e ...] :where [?e :name ?n]] [1 [:code "C"]]]
+             ['[:find ?n ?e :in $ [?e ?n] :where [?e :name ?n]] [1 "Ada"]]
+             ['[:find ?n ?e :in $ [[?e ?n]] :where [?e :name ?n]] [[1 "Ada"] [2 "Wrong"]]]
+             ['[:find (pull ?e ?selector) :in $ ?selector :where [?e :name "Beth"]] [:name :code]]
+             ['[:find ?n :in $ ?min :where [?e :name ?n] [(> ?e ?min)]] 2]]]
+      (let [reader (cold/restore-db snapshot)
+            run #(d/q {:query query :args (into [%] args) :sync? false})
+            expected (apply d/q query db args)]
+        (testing (pr-str [query args])
+          (is (= {:value expected :inline? true} (<! (cold/run (run db)))))
+          (is (= {:value expected :inline? false} (<! (cold/run (run (:db reader))))))
+          (is (seq @(:reads reader))))))))
+
+(deftest-async input-validation-precedes-demand
+  (let [db (graph)
+        reader (cold/restore-db (cold/snapshot-db! db))]
+    (doseq [query ['[:find ?n :where [false :name ?n]]
+                   '[:find ?n :where [true :name ?n]]
+                   '[:find ?n :where [[42 "B"] :name ?n]]]]
+      (let [run #(d/q {:query query :args [%] :sync? false})]
+        (is (= :entity-id/syntax (try (d/q query db) (catch :default e (:error (ex-data e))))))
+        (is (= :entity-id/syntax (-> (<! (cold/run (run (:db reader)))) :error ex-data :error)))))
+    (is (empty? @(:reads reader)))
+    (let [req {:query '[:find ?n ?e :in $ ?e :where [?e :name ?n]] :limit 0}
+          args #(assoc req :args [% [:code "Z"]])]
+      (is (= :entity-id/missing (try (d/q (args db)) (catch :default e (:error (ex-data e))))))
+      (is (= :entity-id/missing
+             (-> (<! (cold/run (d/q (assoc (args (:db reader)) :sync? false))))
+                 :error ex-data :error)))
+      (is (= #{:avet} (set (map first @(:reads reader))))))))

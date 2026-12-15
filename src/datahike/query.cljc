@@ -2657,6 +2657,12 @@
     (rule-table/solve context clause -resolve-clause collect)
     (expand-rule-stack context clause)))
 
+(defn- value-lookup? [source attr v]
+  (and v (rel/ref-slot? source attr) (or (lookup-ref? v) (attr? v))))
+
+(defn- tx-lookup? [tx]
+  (or (keyword? tx) (lookup-ref? tx)))
+
 (defn resolve-pattern-lookup-entity-id [source e error-code]
   (cond
     (dbu/numeric-entid? e) e
@@ -2685,10 +2691,10 @@
        (dt/with-destructured-vector pattern
          e (resolve-pattern-lookup-entity-id source e error-code)
          a attr
-         v (if (and v (rel/ref-slot? source attr) (or (lookup-ref? v) (attr? v)))
+         v (if (value-lookup? source attr v)
              (dbu/entid-strict source v error-code)
              v)
-         tx (if (or (keyword? tx) (lookup-ref? tx))
+         tx (if (tx-lookup? tx)
               (dbu/entid-strict source tx error-code)
               tx)
          added added))
@@ -2986,14 +2992,10 @@
     (case (int pattern-index)
       0 (resolve-pattern-lookup-entity-id source pattern-value error-code)
       1 (resolve-attribute-slot source pattern-value error-code)
-      2 (if (and pattern-value
-                 ;; under :attribute-refs? the clean pattern names the
-                 ;; attribute by its entity id
-                 (rel/ref-slot? source a)
-                 (or (lookup-ref? pattern-value) (attr? pattern-value)))
+      2 (if (value-lookup? source a pattern-value)
           (dbu/entid-strict source pattern-value error-code)
           pattern-value)
-      3 (if (or (keyword? pattern-value) (lookup-ref? pattern-value))
+      3 (if (tx-lookup? pattern-value)
           (dbu/entid-strict source pattern-value error-code)
           pattern-value)
       4 pattern-value
@@ -3848,15 +3850,20 @@
               tuple)))))
 
 #?(:cljs
+   (defn- request-reader [cancel]
+     (if cancel
+       (let [check! #(check-cancel! cancel)]
+         (fn [db index cs limit] (reads/datoms db index cs limit check!)))
+       reads/datoms)))
+
+#?(:cljs
    (defn- pull-async [find-elements context resultset]
      ;; A missing pull is a nil cell. pull-many drops such cells, so never
      ;; zip its results back onto the input tuples.
      (let [columns (when (seq resultset) (vec (pull-columns find-elements context)))
            cancel (:cancel context)
            check! #(check-cancel! cancel)
-           read! (if cancel
-                   (fn [db index cs limit] (reads/datoms db index cs limit check!))
-                   reads/datoms)
+           read! (request-reader cancel)
            ;; Force lazy aggregate groups while the query resolver is bound.
            rows (vec resultset)]
        (async
@@ -4905,7 +4912,7 @@
    folded: it is not used undeclared inside an or-join / not-join (see
    `undeclared-scoped-inputs`), and as a lookup ref in entity position it resolves, or
    raises exactly as the folded path does."
-  [where qin args sources]
+  [where qin args sources #?@(:cljs [pending])]
   (let [{:keys [scalars undeclared entity-sources]}
         (form-memo [::scalar-input-shape where qin] #(scalar-input-shape where qin))]
     (when (seq scalars)
@@ -4925,7 +4932,10 @@
                   src (get entity-sources sym)
                   :let [db (get sources src)]
                   :when (dbu/db? db)]
-            (dbu/entid-strict db v)))))))
+            #?(:clj (dbu/entid-strict db v)
+               :cljs (if pending
+                       (vswap! pending conj v)
+                       (dbu/entid-strict db v)))))))))
 
 (defn- validate-clause-bindings
   "Raise if a predicate references a var nothing can bind, or a negation
@@ -5444,7 +5454,8 @@
    resolution wholesale."
   [db context-in query multi-source?]
   (let [clauses (:where query)]
-    (if (and (not multi-source?) (paired-input-scan? db context-in clauses))
+    (if (and #?@(:cljs [(not (::async? context-in))])
+             (not multi-source?) (paired-input-scan? db context-in clauses))
       {:context (assoc context-in :input-pattern-scan? true)}
       (let [slot (planner-slot-requirement db context-in '$ clauses)
             order-sensitive? (or (= :keyword-as-entity slot)
@@ -5478,11 +5489,15 @@
                 entity-vars (entity-input-vars context-in (if (= :all skip) #{} skip))
                 input-plan (entity-input-plan db context-in clauses skip entity-vars)]
             (cond
-              (and (not multi-source?) (input-pattern-scan? db clauses entity-vars))
+              (and #?@(:cljs [(not (::async? context-in))])
+                   (not multi-source?) (input-pattern-scan? db clauses entity-vars))
               {:context (assoc context-in :input-pattern-scan? true)}
 
               (:mixed? input-plan)
               {:reason "an entity-valued input is used both as an entity and as a value, or where only the rows tell"}
+
+              #?@(:cljs [(::async? context-in)
+                         {:context (assoc context-in ::entity-inputs (:resolve input-plan))}])
 
               :else
               (let [[ctx originals ambiguous?] (resolve-entity-bindings db context-in (:resolve input-plan))]
@@ -7025,12 +7040,7 @@
       (post-process-result deduped context-in context-out query qfind find-elements
                            result-arity order-spec offset limit stats? qreturnmaps))))
 
-(defn- execute-planned-relation
-  "Relation path: fused scan → collect → dedup → aggregate/pull.
-   Returns final result."
-  [plan db qfind find-elements context-in query all-vars
-   result-arity lookup-ref-reverse-map order-spec offset limit
-   stats? qreturnmaps]
+(defn- bind-relation-plan [plan context-in]
   (let [ordered-bindings? (boolean (:ordered-stages plan))
         ;; Prepared scalar/tuple inputs remain one-tuple relations so the
         ;; cached plan is value-free. The direct prepared executor rebinds its
@@ -7044,8 +7054,8 @@
                      (#?(:clj (requiring-resolve
                                'datahike.query.execute/singleton-rel-consts)
                          :cljs execute/singleton-rel-consts)
-                      (:rels context-in)))
-        plan (if (seq rel-consts)
+                      (:rels context-in)))]
+    (if (seq rel-consts)
                (let [bind #?(:clj (requiring-resolve
                                    'datahike.query.execute/bind-plan-consts)
                              :cljs execute/bind-plan-consts)]
@@ -7060,7 +7070,16 @@
                  #?(:clj (bind plan rel-consts {:patterns? false})
                     :cljs (or (bind plan rel-consts nil)
                               (bind plan rel-consts {:patterns? false}))))
-               plan)
+               plan)))
+
+(defn- execute-planned-relation
+  "Relation path: fused scan → collect → dedup → aggregate/pull.
+   Returns final result."
+  [plan db qfind find-elements context-in query all-vars
+   result-arity lookup-ref-reverse-map order-spec offset limit
+   stats? qreturnmaps]
+  (let [ordered-bindings? (boolean (:ordered-stages plan))
+        plan (bind-relation-plan plan context-in)
         exec-direct-rel #?(:clj (requiring-resolve 'datahike.query.execute/execute-plan-direct-rel)
                            :cljs execute/execute-plan-direct-rel)
         ;; Only take the direct-rel fast path when there are NO input relations.
@@ -7127,38 +7146,93 @@
           (:rels context))))
 
 #?(:cljs
-   (defn- async-relation
-     [db context query qfind find-elements all-vars result-arity order-spec
-      offset limit qreturnmaps result-demand]
-     ;; Use the normal logical plan and lowering, with no plan cache lookup,
-     ;; validation, literal preparation or sampling against a cold database.
-     (let [plan (binding [estimate/*metadata-only?* true]
-                  (create-plan-via-ir db (:where query) #{} (:rules context) {}))
-           ops (:ops plan)
-           op (first ops)
-           cancel (:cancel context)
-           resolver qr/*symbol-resolver*
+   (defn- resolve-scan-ids [db clauses read!]
+     ;; Resolve only entity-bearing positions. A keyword in an ordinary
+     ;; value slot is data. Keep the original clause arity and wildcards.
+     (async
+      (loop [remaining (seq clauses) out []]
+        (if-let [clause (first remaining)]
+          (let [[e a v tx] clause
+                pattern? (analyze/data-pattern? clause)
+                clause (cond
+                         (or (not pattern?) (nil? e) (symbol? e) (number? e)) clause
+                         (or (attr? e) (lookup-ref? e))
+                         (assoc clause 0 (await (reads/entid-strict db e read!)))
+                         :else (assoc clause 0 (resolve-pattern-lookup-entity-id db e nil)))
+                clause (if (and pattern? (value-lookup? db a v))
+                         (assoc clause 2 (await (reads/entid-strict db v read!))) clause)
+                clause (if (and pattern? (tx-lookup? tx))
+                         (assoc clause 3 (await (reads/entid-strict db tx read!))) clause)]
+            (recur (next remaining) (conj out clause)))
+          out)))))
+
+#?(:cljs
+   (defn- request-scope [cancel]
+     ;; Dynamic bindings in CLJS last only until the current callback
+     ;; returns. Bind each synchronous segment without leaking to its caller.
+     (let [resolver qr/*symbol-resolver*
            slots resource/*max-intermediate-slots*]
-       (when-not (and (= 1 (count ops)) (= :pattern-scan (:op op))
-                      (not (:optional? op)) (empty? (:attached-preds op))
-                      (not (:has-passthrough? plan)))
-         (throw (ex-info "Unsupported asynchronous plan"
-                         {:error :query/unsupported-async :ops (mapv :op ops)})))
-       (let [demand (when (and (instance? FindRel qfind)
-                               (not (:with query)) (not qreturnmaps)
-                               (every? #(instance? Variable %) find-elements))
-                      result-demand)
-             scan (execute/execute-async-scan db plan context all-vars demand)]
-         (async
-          (let [out (await scan)
-                result (binding [qr/*symbol-resolver* resolver
-                                 resource/*max-intermediate-slots* slots
-                                 qcancel/*cancel* cancel
-                                 *query-cancel* cancel]
-                         (check-cancel! cancel)
-                         (finish-planned-relation (assoc context ::async? true) out query qfind find-elements all-vars
-                                                  result-arity nil order-spec offset limit false qreturnmaps))]
-            (if (some #(instance? Pull %) find-elements) (await result) result)))))))
+       (fn [f & args]
+         (binding [qr/*symbol-resolver* resolver
+                   resource/*max-intermediate-slots* slots
+                   qcancel/*cancel* cancel
+                   *query-cancel* cancel]
+           (check-cancel! cancel)
+           (apply f args))))))
+
+#?(:cljs
+   (defn- async-inputs [db context read!]
+     ;; The planner identified which columns are entities. Resolve distinct
+     ;; keys serially before the existing, synchronous tuple rewrite. Never
+     ;; turn an I/O error or two names for the same ID into an empty answer.
+     (async
+      (let [vars (::entity-inputs context)]
+        (if (empty? vars)
+          [context nil]
+          (let [values (distinct (mapcat #(input-values context %) vars))
+                ids (loop [xs (seq values) ids {}]
+                      (if xs
+                        (let [x (first xs)]
+                          (if (or (keyword? x) (lookup-ref-value? x))
+                            (let [eid (await (dbu/lookup-entid db x nil read!))]
+                              (when (contains? (::strict-inputs context) x)
+                                (dbu/require-entid x eid nil))
+                              (when-not eid
+                                (throw (ex-info "Unresolved entity input requires a per-row lookup"
+                                                {:error :query/unsupported-async})))
+                              (recur (next xs) (assoc ids x eid)))
+                            (recur (next xs) ids)))
+                        ids))
+                [ctx originals ambiguous?] (resolve-input-entities context vars ids)]
+            (when ambiguous?
+              (throw (ex-info "Ambiguous entity input requires a per-row lookup"
+                              {:error :query/unsupported-async})))
+            [ctx originals]))))))
+
+#?(:cljs
+   (defn- async-relation
+     [db context query qin qfind find-elements all-vars result-arity order-spec
+      offset limit qreturnmaps result-demand]
+     (let [cancel (:cancel context)
+           within (request-scope cancel)
+           read! (request-reader cancel)
+           demand (when (and (instance? FindRel qfind) (not (:with query))
+                             (empty? (:rels context)) (not qreturnmaps)
+                             (every? #(instance? Variable %) find-elements))
+                    result-demand)
+           plan! (fn [clauses ctx]
+                   (binding [estimate/*metadata-only?* true]
+                     (-> (create-plan-via-ir db clauses (rel/context-bound-vars ctx)
+                                             (:rules ctx) (in-card-seed qin))
+                         (bind-relation-plan ctx))))]
+       (async
+        (let [[ctx originals] (await (async-inputs db context read!))
+              where (await (resolve-scan-ids db (:where query) read!))
+              plan (within plan! where ctx)
+              out (await (execute/execute-plan-async plan ctx db all-vars demand within))
+              result (within finish-planned-relation ctx out query qfind find-elements all-vars
+                             result-arity originals order-spec offset limit false qreturnmaps)]
+          (if (some #(instance? Pull %) find-elements) (await result) result))))))
 
 (defn- raw-q* [{:keys [query args offset limit order-by stats? count-fns? settings cancel] :as query-map}
                realized-inputs]
@@ -7211,7 +7285,11 @@
                                (dbu/db? primary-db)
                                (planner-eligible-db? primary-db))
         resolved (when planner-eligible?
-                   (resolve-planner-inputs primary-db context-in query multi-source?))
+                   (resolve-planner-inputs primary-db
+                                           #?(:clj context-in
+                                              :cljs (cond-> context-in
+                                                      (::async? query-map) (assoc ::async? true)))
+                                           query multi-source?))
         use-planner? (some? (:context resolved))
         relational-context context-in
         [context-in lookup-ref-reverse-map] (if use-planner?
@@ -7222,7 +7300,8 @@
         ;; Memoized on [where bound-var-set]: the check either raises or
         ;; passes, and both are pure functions of form + binding shape.
         ;; Both engines, and before anything is folded: see `undeclared-scoped-inputs`.
-        _ (check-scalar-inputs! user-where qin args (:sources context-in))
+        #?@(:cljs [strict-inputs (when (::async? query-map) (volatile! #{}))])
+        _ (check-scalar-inputs! user-where qin args (:sources context-in) #?@(:cljs [strict-inputs]))
         _ (when use-planner?
             (let [bv (rel/context-bound-vars context-in)]
               (form-memo [::validated (:where query) bv]
@@ -7232,11 +7311,19 @@
       #?@(:cljs
           [(::async? query-map)
            (cond
-             (and limit (zero? limit)) (async #{})
+             (and limit (zero? limit))
+             (async
+              ;; LIMIT 0 skips execution, but scalar lookup validation is
+              ;; part of input admission on both engines.
+              (loop [xs (seq @strict-inputs)]
+                (if xs
+                  (do (await (reads/entid-strict primary-db (first xs) (request-reader cancel)))
+                      (recur (next xs)))
+                  #{})))
              (and use-planner? (instance? DB primary-db)
                   (= 1 (count (:sources context-in))) (contains? (:sources context-in) '$)
-                  (empty? (:rels context-in)) (empty? (:consts context-in)))
-             (async-relation primary-db context-in query qfind find-elements all-vars
+                  (not (:ordered-bindings? context-in)) (empty? (:consts context-in)))
+             (async-relation primary-db (assoc context-in ::strict-inputs @strict-inputs) query qin qfind find-elements all-vars
                              result-arity order-spec offset limit qreturnmaps result-demand)
              :else (throw (ex-info "Unsupported asynchronous query"
                                    {:error :query/unsupported-async})))])
@@ -7623,6 +7710,26 @@
                    result))))))))))
 
 #?(:cljs
+   (defn- validate-async-query!
+     "Check supported forms before resolving inputs or evaluating literal
+      bindings. A rejected request must not run a user callback."
+     [{:keys [where in]}]
+     (let [supported? (fn [c]
+                        (or (and (analyze/data-pattern? c)
+                                 (not (source-prefixed-clause? c))
+                                 (not (coll? (second c))))
+                            (and (vector? c) (= 1 (count c))
+                                 (seq? (first c))
+                                 (contains? analyze/range-ops (ffirst c)))))]
+       (when-not (and (or (nil? in)
+                          (and (= '$ (first in))
+                               (not-any? (fn [b] (or (= '% b) (source? b))) (rest in))))
+                      (seq where)
+                      (every? supported? where))
+         (throw (ex-info "Unsupported asynchronous input or clause"
+                         {:error :query/unsupported-async}))))))
+
+#?(:cljs
    (defn- run-async-query
      "Fresh state on every invocation. A parked read can outlive the timer.
       Check elapsed time in CPU loops too, where a JS timer cannot run."
@@ -7653,15 +7760,7 @@
                        (finish resolve result))]
          (try
            (check-cancel! cancel)
-           ;; Reject unsupported forms before resolving inputs. A lookup
-           ;; ref in :in can otherwise trigger a synchronous AVET probe.
-           (let [{:keys [where in]} (:query query-map)]
-             (when-not (and (or (nil? in) (= '[$] in))
-                            (= 1 (count where))
-                            (analyze/data-pattern? (first where))
-                            (not (clauses-have-lookup-candidates? where)))
-               (throw (ex-info "Unsupported asynchronous input or clause"
-                               {:error :query/unsupported-async}))))
+           (validate-async-query! (:query query-map))
            (when ms
              ;; JS timers have a signed 32-bit delay and may fire early.
              (letfn [(arm! []

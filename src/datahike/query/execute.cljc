@@ -3799,25 +3799,6 @@
                (direct-group-output-unique? g find-vars temporal))
       requested)))
 
-#?(:cljs
-   (defn execute-async-scan
-     "A relation scan over the same bounds, residual filters, tuple layout
-      and resource account as execute-pattern-scan. No synchronous probing."
-     [db plan context find-vars requested]
-     (let [ops (:ops plan)
-           {:keys [clause index pushdown-preds estimated-card] :as op} (first ops)
-           cancel (:cancel context)
-           demand (safe-direct-demand requested ops ops find-vars nil)
-           var-map (rel/var-mapping clause (range))
-           xf (cond-> (scan-xf op var-map nil)
-                demand (comp (take demand)))
-           xf (if cancel (comp (map (fn [d] (check-cancel! cancel) d)) xf) xf)]
-       (async
-        (let [rows (await (scan-datoms db clause index pushdown-preds nil estimated-card di/-slice-async))
-              _ (check-cancel! cancel)
-              tuples (await (ps/into [] xf rows))]
-          (assoc context :rels [(rel/->Relation var-map tuples)]))))))
-
 (defn- ground-value?
   "Is the value slot of a pattern a ground value to compare with? The rule the
    planner and the generic executor use everywhere: present and not a symbol.
@@ -6605,6 +6586,71 @@
                                 (filterv #(not (identical? % f)) rest-ops))]
                 (assoc plan :ops (into (subvec ops 0 idx) rest'))))))))))
 
+(defn- relation-plan
+  "Re-promote attached predicates after their group, once their variables
+   have been bound. Both relation drivers require the same ordering."
+  [plan]
+  (if (some #(seq (:attached-preds %)) (:ops plan))
+    (update plan :ops
+            #(into [] (mapcat (fn [op]
+                                (if-let [preds (seq (:attached-preds op))]
+                                  (cons (dissoc op :attached-preds) preds)
+                                  [op]))) %))
+    plan))
+
+(defn- attach-scan [ctx db op relation]
+  (binding [rel/*implicit-source* db
+            rel/*pattern-slots* (entity-slots-for-clauses db (:clause op) nil)]
+    (update ctx :rels rel/collapse-rels relation)))
+
+#?(:cljs
+   (defn- async-scan [db {:keys [clause index pushdown-preds estimated-card] :as op} cancel demand]
+     (let [attrs (rel/var-mapping clause (range))
+           xf (cond-> (scan-xf op attrs nil)
+                demand (comp (take demand)))
+           ;; Check before filtering too, so a rejected range stays interruptible.
+           xf (if cancel (comp (map (fn [d] (check-cancel! cancel) d)) xf) xf)]
+       (async
+        (let [rows (await (scan-datoms db clause index pushdown-preds nil estimated-card di/-slice-async))
+              _ (check-cancel! cancel)
+              tuples (await (ps/into [] xf rows))]
+          (rel/->Relation attrs tuples))))))
+
+#?(:cljs
+   (defn execute-plan-async
+     "Open one scan at a time. Unfuse ordinary entity groups into the
+      planner's ordered scans. All joins, predicates and projections still
+      use the relation engine. Reject the entire plan before executing it
+      if a step needs an unsupported kind of read."
+     [plan context db find-vars requested within]
+     (let [ops (:ops (relation-plan plan))
+           steps (into [] (mapcat (fn [op]
+                                    (if (= :entity-group (:op op))
+                                      (cons (:scan-op op) (:merge-ops op))
+                                      [op]))) ops)
+           demand (when (= 1 (count steps))
+                    (safe-direct-demand requested steps steps find-vars nil))
+           cancel (:cancel context)]
+       (when-not (and (seq steps) (not (:has-passthrough? plan))
+                      (every? (fn [op]
+                                (and (not (:source op)) (not (:optional? op)) (not (:anti? op))
+                                     (or (= :pattern-scan (:op op))
+                                         (and (= :predicate (:op op))
+                                              (contains? analyze/range-ops (:fn-sym op))))))
+                              steps))
+         (throw (ex-info "Unsupported asynchronous plan"
+                         {:error :query/unsupported-async :ops (mapv :op ops)})))
+       (async
+        (loop [ctx context remaining (seq steps)]
+          (if-let [op (first remaining)]
+            (let [next-ctx
+                  (if (= :pattern-scan (:op op))
+                    (let [rows (await (within async-scan db op cancel demand))]
+                      (within attach-scan ctx db op rows))
+                    (within execute-plan {:ops [op]} ctx db))]
+              (recur next-ctx (next remaining)))
+            ctx))))))
+
 (defn execute-plan
   "Execute a query plan with adaptive replanning.
    After each op, compares actual cardinality to estimate. If the ratio
@@ -6633,19 +6679,7 @@
                         (binding [logical/*source-plans* (logical/planning-sources (:sources context))]
                           (plan/replan plan idx actual (logical/planning-db db))))
                       plan/replan)
-          ;; Re-promote attached-preds to standalone ops for the Relation engine.
-          ;; Each group is followed by its attached predicate ops so var deps are met.
-          plan (let [ops (:ops plan)
-                     has-attached? (some #(seq (:attached-preds %)) ops)]
-                 (if has-attached?
-                   (assoc plan :ops
-                          (into [] (mapcat (fn [op]
-                                             (if (seq (:attached-preds op))
-                                               (cons (dissoc op :attached-preds)
-                                                     (:attached-preds op))
-                                               [op])))
-                                ops))
-                   plan))]
+          plan (relation-plan plan)]
       (loop [ctx context
              plan plan
              idx 0]
@@ -6890,9 +6924,7 @@
                                         plan)]
                             (recur ctx' plan' (long (+ idx consumed))))
                           (let [new-rel (execute-pattern-scan op-db op (:cancel ctx) (:rels ctx))
-                                ctx' (binding [rel/*implicit-source* op-db
-                                               rel/*pattern-slots* (entity-slots-for-clauses op-db (:clause op) nil)]
-                                       (update ctx :rels rel/collapse-rels new-rel))
+                                ctx' (attach-scan ctx op-db op new-rel)
                                 actual-card (count (:tuples new-rel))
                                 plan' (if (and (> (- (count (:ops plan)) idx) 2)
                                                (should-replan? actual-card estimated-card))
