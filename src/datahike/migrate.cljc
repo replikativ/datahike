@@ -4911,6 +4911,15 @@
                  (let [hdb (<?- (dv/commit-as-db store cid opts))
                        ;; a store without commit records still has the heads
                        hdb (or hdb (<?- (dv/branch-as-db store (key (first (filter #(= cid (val %)) heads))) opts)))
+                       ;; read through the branch, which may have moved since
+                       ;; its head was captured: never new content under the
+                       ;; captured id
+                       _ (when-not (and hdb (= cid (dv/commit-id hdb)))
+                           (throw (ex-info (str "export-graph: a branch moved from " cid " to "
+                                                (some-> hdb dv/commit-id) " while the export ran. "
+                                                "Export again.")
+                                           {:error :export/graph-head-moved :commit cid
+                                            :found (some-> hdb dv/commit-id)})))
                        ldir (line-dir-name i)
                        written (<?- (export-line! hdb (fs/join dir ldir)
                                                   {:floor nil :checks {} :highs [] :history? hist?}
@@ -4951,6 +4960,14 @@
                  res
                  (try
                    (let [commits (<?- (gather-commits store root-cids opts))
+                         ;; every captured head resolves: a manifest never
+                         ;; names a head its dump lacks
+                         _ (doseq [[b c] heads]
+                             (when-not (contains? commits c)
+                               (throw (ex-info (str "export-graph: the head " c " of branch " b
+                                                    " vanished while the export ran (a collection "
+                                                    "with a cutoff?). Export again.")
+                                               {:error :export/graph-commit-vanished :commit c :branch b}))))
                          skipped (vec (for [p pins :when (not (contains? commits (:commit p)))]
                                         (assoc p :reason :commit-not-found)))
                          pins (vec (filter #(contains? commits (:commit %)) pins))
@@ -4977,7 +4994,7 @@
                                  out))]
                      ;; every captured commit is still there, and so are the
                      ;; roots that protected them
-                     (loop [cs (seq (keys commits))]
+                     (loop [cs (seq (distinct (concat (vals heads) (keys commits))))]
                        (when-let [c (first cs)]
                          (when-not (<?- (k/exists? store c opts))
                            (throw (ex-info (str "export-graph: commit " c " vanished while the export "

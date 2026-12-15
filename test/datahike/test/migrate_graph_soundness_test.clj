@@ -578,6 +578,51 @@
       (is (not (.exists (io/file dir "manifest.edn"))) "no manifest, so no dump")
       (finally (d/release conn) (d/delete-database cfg)))))
 
+(deftest a-head-collected-before-the-walk-fails-the-export
+  (testing "a captured head whose record is gone before the graph is walked
+            is an error, not a manifest naming a head the dump lacks"
+    (let [cfg (mem-cfg)
+          [conn _] (g/build-graph! cfg)
+          dir (temp-dir)
+          head (dv/commit-id (dv/branch-as-db (:store @conn) :feature))
+          orig @#'datahike.migrate/graph-pins]
+      (try
+        (is (= :export/graph-commit-vanished
+               (try (with-redefs-fn {#'datahike.migrate/graph-pins
+                                     (fn [& args]
+                                       (k/dissoc (:store @conn) head {:sync? true})
+                                       (apply orig args))}
+                      #(m/export-graph conn dir))
+                    nil
+                    (catch clojure.lang.ExceptionInfo e (:error (ex-data e))))))
+        (is (not (.exists (io/file dir "manifest.edn"))) "no manifest, so no dump")
+        (finally (d/release conn) (d/delete-database cfg))))))
+
+(deftest a-moved-branch-fails-the-fallback-export
+  (testing "a store without commit records is read through the branch: a
+            branch that moved after its head was captured is an error, not new
+            content under the captured commit id"
+    (let [cfg (assoc (mem-cfg) :commit-graph? false)
+          _ (d/create-database cfg)
+          conn (d/connect cfg)
+          dir (temp-dir)
+          orig dv/branch-as-db
+          fired (atom false)]
+      (try
+        (schema! conn)
+        (tx! conn 2 [{:k "a" :v 1}])
+        (is (= :export/graph-head-moved
+               (try (with-redefs [dv/branch-as-db (fn [& args]
+                                                    (when (compare-and-set! fired false true)
+                                                      (tx! conn 3 [{:k "b" :v 2}]))
+                                                    (apply orig args))]
+                      (m/export-graph conn dir))
+                    nil
+                    (catch clojure.lang.ExceptionInfo e (:error (ex-data e))))))
+        (is @fired)
+        (is (not (.exists (io/file dir "manifest.edn"))) "no manifest, so no dump")
+        (finally (d/release conn) (d/delete-database cfg))))))
+
 (deftest restored-blobs-are-protected-until-named
   (testing "the blobs a graph import writes are under a root and the guard
             from the first blob to the last commit, as in `import-db`"
