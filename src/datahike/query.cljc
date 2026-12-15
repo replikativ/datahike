@@ -7146,14 +7146,20 @@
           (:rels context))))
 
 #?(:cljs
-   (defn- resolve-scan-ids [db clauses read!]
+   (defn- resolve-scan-ids [sources clauses read!]
      ;; Resolve only entity-bearing positions. A keyword in an ordinary
      ;; value slot is data. Keep the original clause arity and wildcards.
      (async
       (loop [remaining (seq clauses) out []]
         (if-let [clause (first remaining)]
-          (let [[e a v tx] clause
+          (let [src (when (source-prefixed-clause? clause) (first clause))
+                db (get sources (or src '$))
+                clause (if src (subvec clause 1) clause)
                 pattern? (analyze/data-pattern? clause)
+                [e a v tx] clause
+                clause (if (and pattern? (keyword? a) (:attribute-refs? (dbi/-config db)))
+                         (assoc clause 1 (resolve-attribute-slot db a lookup-miss))
+                         clause)
                 clause (cond
                          (or (not pattern?) (nil? e) (symbol? e) (number? e)) clause
                          (or (attr? e) (lookup-ref? e))
@@ -7163,7 +7169,7 @@
                          (assoc clause 2 (await (reads/entid-strict db v read!))) clause)
                 clause (if (and pattern? (tx-lookup? tx))
                          (assoc clause 3 (await (reads/entid-strict db tx read!))) clause)]
-            (recur (next remaining) (conj out clause)))
+            (recur (next remaining) (conj out (if src (into [src] clause) clause))))
           out)))))
 
 #?(:cljs
@@ -7221,13 +7227,14 @@
                              (every? #(instance? Variable %) find-elements))
                     result-demand)
            plan! (fn [clauses ctx]
-                   (binding [estimate/*metadata-only?* true]
+                   (binding [estimate/*metadata-only?* true
+                             logical/*source-plans* (logical/planning-sources (:sources ctx))]
                      (-> (create-plan-via-ir db clauses (rel/context-bound-vars ctx)
                                              (:rules ctx) (in-card-seed qin))
                          (bind-relation-plan ctx))))]
        (async
         (let [[ctx originals] (await (async-inputs db context read!))
-              where (await (resolve-scan-ids db (:where query) read!))
+              where (await (resolve-scan-ids (:sources ctx) (:where query) read!))
               plan (within plan! where ctx)
               out (await (execute/execute-plan-async plan ctx db all-vars demand within))
               result (within finish-planned-relation ctx out query qfind find-elements all-vars
@@ -7320,8 +7327,7 @@
                   (do (await (reads/entid-strict primary-db (first xs) (request-reader cancel)))
                       (recur (next xs)))
                   #{})))
-             (and use-planner? (instance? DB primary-db)
-                  (= 1 (count (:sources context-in))) (contains? (:sources context-in) '$)
+             (and use-planner? (every? #(instance? DB %) (vals (:sources context-in)))
                   (not (:ordered-bindings? context-in)) (empty? (:consts context-in)))
              (async-relation primary-db (assoc context-in ::strict-inputs @strict-inputs) query qin qfind find-elements all-vars
                              result-arity order-spec offset limit qreturnmaps result-demand)
@@ -7714,16 +7720,24 @@
      "Check supported forms before resolving inputs or evaluating literal
       bindings. A rejected request must not run a user callback."
      [{:keys [where in]}]
-     (let [supported? (fn [c]
-                        (or (and (analyze/data-pattern? c)
-                                 (not (source-prefixed-clause? c))
-                                 (not (coll? (second c))))
-                            (and (vector? c) (= 1 (count c))
-                                 (seq? (first c))
-                                 (contains? analyze/range-ops (ffirst c)))))]
+     (let [sources (if in (set (filter source? in)) #{'$})
+           supported? (fn [c]
+                        (let [src (when (source-prefixed-clause? c) (first c))
+                              body (if (and src (vector? c)) (subvec c 1) c)]
+                          (or (and (contains? sources (or src '$))
+                                   (analyze/data-pattern? body)
+                                   (<= 1 (count body) 5)
+                                   (not (coll? (second body)))
+                                   (not (number? (second body))))
+                              (and (nil? src) (vector? c) (= 1 (count c))
+                                   (seq? (first c))
+                                   (contains? analyze/range-ops (ffirst c))))))]
+       ;; A bound lookup key spanning several databases needs per-source
+       ;; normalization. Literal keys already resolve at their own scan.
        (when-not (and (or (nil? in)
                           (and (= '$ (first in))
-                               (not-any? (fn [b] (or (= '% b) (source? b))) (rest in))))
+                               (not-any? (fn [b] (or (= '% b) (source? b))) (rest in)))
+                          (and (every? source? in) (= (count sources) (count in))))
                       (seq where)
                       (every? supported? where))
          (throw (ex-info "Unsupported asynchronous input or clause"

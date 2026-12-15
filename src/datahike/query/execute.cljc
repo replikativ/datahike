@@ -6633,7 +6633,8 @@
            cancel (:cancel context)]
        (when-not (and (seq steps) (not (:has-passthrough? plan))
                       (every? (fn [op]
-                                (and (not (:source op)) (not (:optional? op)) (not (:anti? op))
+                                (and (not (:optional? op)) (not (:anti? op))
+                                     (or (nil? (:source op)) (contains? (:sources context) (:source op)))
                                      (or (= :pattern-scan (:op op))
                                          (and (= :predicate (:op op))
                                               (contains? analyze/range-ops (:fn-sym op))))))
@@ -6645,8 +6646,9 @@
           (if-let [op (first remaining)]
             (let [next-ctx
                   (if (= :pattern-scan (:op op))
-                    (let [rows (await (within async-scan db op cancel demand))]
-                      (within attach-scan ctx db op rows))
+                    (let [source (if-let [src (:source op)] (get (:sources ctx) src) db)
+                          rows (await (within async-scan source op cancel demand))]
+                      (within attach-scan ctx source op rows))
                     (within execute-plan {:ops [op]} ctx db))]
               (recur next-ctx (next remaining)))
             ctx))))))

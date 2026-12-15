@@ -136,7 +136,7 @@
   (let [db (fixture)
         reader (cold/restore-db (cold/snapshot-db! db))]
     (doseq [source [db (:db reader)]
-            [query & inputs] [['[:find ?v :in $ $other :where [?e :name ?v]] db]
+            [query & inputs] [['[:find ?v :in $ $other ?e :where [$other ?e :name ?v]] db 1]
                               ['[:find ?n :where [?e :name ?n] [(custom/side-effect 1) ?foo]]]
                               ['[:find ?n :where [?e :name ?n] (not [?e :enabled false])]]]]
       (let [expr (d/q {:query query :args (into [source] inputs) :sync? false})]
@@ -365,3 +365,52 @@
              (-> (<! (cold/run (d/q (assoc (args (:db reader)) :sync? false))))
                  :error ex-data :error)))
       (is (= #{:avet} (set (map first @(:reads reader))))))))
+
+(deftest-async independent-sources
+  (let [left (graph)
+        right (d/db-with (db/empty-db {:code {:db/unique :db.unique/identity}}
+                                      {} {:datahike/branching-factor 8})
+                         [{:db/id 1 :name "Alice" :code "B"}
+                          {:db/id 2 :name "Bob" :code "A"}])
+        l (cold/snapshot-db! left)
+        r (cold/snapshot-db! right)]
+    (doseq [[query expected]
+            [['[:find ?n ?m :in $ $b :where [?e :name ?n] [$b ?e :name ?m]]
+              #{["Ada" "Alice"] ["Beth" "Bob"]}]
+             ['[:find ?n ?m :in $a $b :where [$a ?e :code ?c] [$b ?f :code ?c]
+                [$a ?e :name ?n] [$b ?f :name ?m]]
+              #{["Ada" "Bob"] ["Beth" "Alice"]}]
+             ['[:find ?n ?m :in $ $b :where [[:code "A"] :name ?n] [$b [:code "A"] :name ?m]]
+              #{["Ada" "Bob"]}]
+             ['[:find ?e ?f :in $ $b :where [?e :friend 1] [$b ?f :name ?v]]
+              #{[2 1] [2 2]}]
+             ['[:find ?e :in $ $b :where [?e :friend 1] [$b ?f :name "missing"]]
+              #{}]
+             ['[:find ?n (pull $b ?e [:name]) :in $ $b :where [?e :name ?n] [$b ?e :code "A"]]
+              [["Beth" {:name "Bob"}]]]]]
+      (testing (pr-str query)
+        (is (= expected (d/q query left right)))
+        (doseq [[cold-l? cold-r?] [[true true] [true false] [false true]]]
+          (let [a (cold/restore-db l)
+                b (cold/restore-db r)
+                args [(if cold-l? (:db a) left) (if cold-r? (:db b) right)]
+                result (<! (cold/run (d/q {:query query :args args :sync? false})))]
+            (is (= {:value expected :inline? false} result))
+            (is (= cold-l? (boolean (seq @(:reads a)))))
+            (is (= cold-r? (boolean (seq @(:reads b)))))))))))
+
+(deftest-async attribute-references
+  (let [db (-> (db/empty-db nil {:attribute-refs? true :keep-history? true
+                                 :schema-flexibility :write})
+               (d/db-with [{:db/ident :name :db/valueType :db.type/string
+                            :db/cardinality :db.cardinality/one}])
+               (d/db-with [{:db/id 10000 :name "Alice"}]))
+        snapshot (cold/snapshot-db! db)]
+    (doseq [query ['[:find ?e :where [?e :name "Alice"]]
+                   '[:find ?v :where [10000 :name ?v]]
+                   '[:find ?a ?v :where [10000 ?a ?v]]
+                   '[:find (pull ?e [:name]) :where [?e :name "Alice"]]]]
+      (let [reader (cold/restore-db snapshot)
+            expr (d/q {:query query :args [(:db reader)] :sync? false})]
+        (testing (pr-str query)
+          (is (= {:value (d/q query db) :inline? false} (<! (cold/run expr)))))))))
