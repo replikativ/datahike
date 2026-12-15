@@ -356,8 +356,10 @@
                           {:db/id 2 :name "Bob" :code "A"}])
         l (cold/snapshot-db! left)
         r (cold/snapshot-db! right)]
-    (doseq [[query expected]
-            [['[:find ?n ?m :in $ $b :where [?e :name ?n] [$b ?e :name ?m]]
+    (doseq [[query expected & inputs]
+            [['[:find ?n ?m :in $ $b % :where (named ?n) ($b named ?m)]
+              #{["Ada" "Bob"]} '[[(named ?n) [[:code "A"] :name ?n]]]]
+             ['[:find ?n ?m :in $ $b :where [?e :name ?n] [$b ?e :name ?m]]
               #{["Ada" "Alice"] ["Beth" "Bob"]}]
              ['[:find ?n ?m :in $a $b :where [$a ?e :code ?c] [$b ?f :code ?c]
                 [$a ?e :name ?n] [$b ?f :name ?m]]
@@ -371,15 +373,38 @@
              ['[:find ?n (pull $b ?e [:name]) :in $ $b :where [?e :name ?n] [$b ?e :code "A"]]
               [["Beth" {:name "Bob"}]]]]]
       (testing (pr-str query)
-        (is (= expected (d/q query left right)))
+        (is (= expected (apply d/q query left right inputs)))
         (doseq [[cold-l? cold-r?] [[true true] [true false] [false true]]]
           (let [a (cold/restore-db l)
                 b (cold/restore-db r)
                 args [(if cold-l? (:db a) left) (if cold-r? (:db b) right)]
-                result (<! (cold/run (d/q {:query query :args args :sync? false})))]
+                result (<! (cold/run (d/q {:query query :args (into args inputs) :sync? false})))]
             (is (= {:value expected :inline? false} result))
             (is (= cold-l? (boolean (seq @(:reads a)))))
             (is (= cold-r? (boolean (seq @(:reads b)))))))))))
+
+(deftest-async named-rule-ownership
+  (let [snapshot (cold/snapshot-db! (graph))
+        unused (cold/restore-db snapshot)
+        selected (cold/restore-db snapshot)
+        run (fn [query rules]
+              (cold/run (d/q {:query query :args [(:db unused) (:db selected) rules] :sync? false})))]
+    (is (= :parser/query
+           (-> (<! (run '[:find ?x :in $ $b % :where ($other reach 1 ?x)] reach-rules)) :error ex-data :error)))
+    (is (= :query/unsupported-async
+           (-> (<! (run '[:find ?x :in $ $b % :where ($b reach 1 ?x)] '[[(reach ?a ?x) [$ ?a :friend ?x]]]))
+               :error ex-data :error)))
+    (let [rules (conj reach-rules '[(reach ?a ?b) [?a :name ?b]])
+          query '[:find ?a :in $ $b % ?x :where ($b reach ?a ?x)]]
+      (is (= :query/unsupported-async
+             (-> (<! (cold/run (d/q {:query query :sync? false
+                                     :args [(:db unused) (:db selected) rules [:code "A"]]})))
+                 :error ex-data :error))))
+    (is (empty? @(:reads selected)))
+    (is (= #{[1] [2] [3]}
+           (:value (<! (run '[:find ?x :in $ $b % :where ($b reach 1 ?x)] reach-rules)))))
+    (is (seq @(:reads selected)))
+    (is (empty? @(:reads unused)))))
 
 (deftest-async distinct-demand-across-attributes
   (let [snapshot (cold/snapshot-db!

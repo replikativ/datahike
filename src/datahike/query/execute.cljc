@@ -6640,7 +6640,8 @@
               (recur (next xs) (assoc inputs key r)))
             (let [seed (assoc ctx :rels [] ::rule-inputs inputs ::lookup-vars #{})
                   result (within execute-recursive-rule db op seed)
-                  slots ((:datahike.query/rule-slots ctx) (:clause op))]
+                  slots (rel/input-slots ((:datahike.query/rule-slots ctx) db (:clause op))
+                                         (::lookup-vars ctx))]
               (await (join-rows ctx db slots (first (:rels result)) within)))))))))
 
 #?(:cljs

@@ -14,14 +14,16 @@ When something is added, it's typically marked *Experimental*. When the API cont
 - **Suspendable ClojureScript reads** — *Experimental.* Embedded callers can
   pass `:sync? false` on the request map for `q`, `pull` and `pull-many` to
   await cold index pages. This includes ordered bindings, disjunction,
-  negation, recursive rules over fixed scans and reads through filtered,
-  history, as-of, since and valid-time views. Applying `as-of` outside
-  `valid-at` is rejected even after composing filters or clearing markers.
+  negation, recursive rules over fixed scans on default or named sources,
+  and reads through filtered, history, as-of, since and valid-time views.
+  Applying `as-of` outside `valid-at` is rejected even after composing
+  filters or clearing markers.
   See [supported reads and current limits](doc/cljs-support.md#suspendable-reads-experimental).
   (0.8.NNNN, [#TODO])
 
-- **Recursive rule calls** — Enforce constant arguments when
-  reading intermediate rule results. A recursive call constrained to an
+- **Recursive rule calls** — Multi-source rule queries now handle lookup
+  inputs without passing unresolved vectors to entity scans. Intermediate
+  results respect constant arguments. A recursive call constrained to an
   unreachable endpoint could previously return unrelated paths.
   (0.8.NNNN, [#TODO])
 

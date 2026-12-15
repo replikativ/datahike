@@ -104,14 +104,16 @@ one matching datom per attribute and respects the indicated source.
       :sync? false})
 ```
 
-Rules on one default database can use fixed pattern scans. For example,
-this expression finds the nonempty paths from entity 1, including paths
-through cycles.
+A rule can run on the default database or a named source. Its unqualified
+patterns and nested calls inherit the invoking view. For example, this
+expression finds the nonempty paths from entity 1 in an earlier snapshot,
+including paths through cycles.
 
 ```clojure
-(d/q {:query '[:find ?b :in $ % :where (reach 1 ?b)]
-      :args [db '[[(reach ?a ?b) [?a :friend ?b]]
-                  [(reach ?a ?b) [?a :friend ?c] (reach ?c ?b)]]]
+(d/q {:query '[:find ?b :in $old % :where ($old reach 1 ?b)]
+      :args [(d/as-of db earlier-tx)
+             '[[(reach ?a ?b) [?a :friend ?b]]
+               [(reach ?a ?b) [?a :friend ?c] (reach ?c ?b)]]]
       :sync? false})
 ```
 
@@ -121,11 +123,12 @@ the call. A bound endpoint can still require reading an entire edge
 relation. Treat this as a memory cost when choosing a query.
 
 Unsupported plans reject with `:query/unsupported-async` in the exception
-data. Examples include fallback-only plans, rules with multiple database
-sources, and recursive branches that require caller-supplied columns or
-further database functions. Some combinations of input slots, literal rule
-arguments and ordered bindings inside nested scopes also require the
-fallback engine.
+data. Examples include fallback-only plans, switching the source of a
+pattern or nested call inside a rule, passing a lookup input to a rule
+position that mixes entity IDs and raw values, and recursive branches
+that require caller-supplied columns or further database functions.
+Some combinations of input slots, literal rule arguments and ordered
+bindings inside nested scopes also require the fallback engine.
 
 The experimental path bypasses the query and plan caches.
 Query deadlines cover suspended reads. Cancellation is cooperative and

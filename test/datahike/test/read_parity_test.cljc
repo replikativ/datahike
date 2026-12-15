@@ -61,6 +61,7 @@
   (is (true? (<! (check-reads
                   (graph)
                   [['[:find ?b :in $ % :where (reach 1 ?b)] #{[1] [2] [3]} reach-rules]
+                   ['[:find ?b :in $old % :where ($old reach 1 ?b)] #{[1] [2] [3]} reach-rules]
                    ['[:find ?a :in $ % :where (reach ?a 3)] #{[1] [2]} reach-rules]
                    ['[:find ?a ?b :in $ % :where (reach ?a ?b)]
                     #{[1 1] [1 2] [1 3] [2 1] [2 2] [2 3]} reach-rules]
@@ -90,7 +91,8 @@
     (is (true? (<! (check-reads db
                                 [['[:find ?x :where [100 :payload ?x] [100 :friend ?x]] #{}]
                                  ['[:find ?x :where [100 :friend ?x] [100 :payload ?x]] #{}]
-                                 ['[:find ?x :where [100 :payload ?x] [?x :uid _]] #{}]]))))))
+                                 ['[:find ?x :where [100 :payload ?x] [?x :uid _]] #{}]
+                                 ['[:find ?x :in $ % :where [100 :payload ?x] (reach 100 ?x)] #{} reach-rules]]))))))
 
 (deftest-async attribute-from-an-earlier-scan
   (let [db (d/db-with (db/empty-db nil {:schema-flexibility :read} {:datahike/branching-factor 8})
@@ -226,6 +228,31 @@
                   :where [$then ?e :name ?then] [$now ?e :name ?now]]
                 #{["Ada" "Alice"]}]]]
     (is (true? (<! (check-reads db [#(d/as-of % t1) visible] cases))))))
+
+(deftest-async named-rule-scans
+  (let [[db t1] (parity/timeline)
+        rules '[[(named ?n) [(:code "A") :name ?n]]
+                [(indirect ?n) (named ?n)]]]
+    (is (true? (<! (check-reads db [identity #(d/as-of % t1)]
+                                [['[:find ?n ?p :in $ $old % :where (named ?n) ($old named ?p)]
+                                  #{["Alice" "Ada"]} rules]
+                                 ['[:find ?p :in $ $old % :where ($old indirect ?p)]
+                                  #{["Ada"]} rules]
+                                 ['[:find ?p :in $now $old % :where (or ($old named ?p) ($now named ?p))]
+                                  #{["Ada"] ["Alice"]} rules]])))))
+  (let [db (d/db-with (graph) [[:db/add 3 :friend 4]])]
+    (is (true? (<! (check-reads db [identity #(d/filter % (fn [_ d] (not= 3 (:e d))))]
+                                [['[:find ?x :in $ $visible % :where ($visible reach 1 ?x)]
+                                  #{[1] [2] [3]} reach-rules]])))))
+  (let [before (graph)
+        db (d/db-with before [[:db/add 3 :friend 4]])]
+    (is (true? (<! (check-reads db [identity #(d/as-of % (:max-tx before))]
+                                [['[:find ?x :in $ $old % :where ($old reach 1 ?x)]
+                                  #{[1] [2] [3]} reach-rules]
+                                 ['[:find ?x :in $ $old % :where (reach 1 ?x) (not ($old reach 1 ?x))]
+                                  #{[4]} reach-rules]
+                                 ['[:find ?x :in $ $old % ?e :where ($old reach ?e ?x)]
+                                  #{[1] [2] [3]} reach-rules [:code "A"]]]))))))
 
 (deftest-async attribute-references
   (doseq [cutoff [:current :date :id]]

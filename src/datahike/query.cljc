@@ -4832,7 +4832,8 @@
                   (when (and (not @literal-call?) (some (complement symbol?) (rest call)))
                     (vreset! literal-call? true))
                   (cond
-                    (and (not= '$ source) (nil? (logical/planning-db (get (:sources context) source))))
+                    (and (not= '$ source) #?@(:cljs [(not (::async? context))])
+                         (nil? (logical/planning-db (get (:sources context) source))))
                     "rule source has no planner-eligible database"
 
                     (plan-rule-literals context source call arguments)
@@ -5087,7 +5088,7 @@
   [where-clauses in-spec]
   (let [foreign? (fn [x] (and (symbol? x) (source? x) (not= '$ x)))
         parts (fn [clause] (tree-seq coll? seq (list clause)))]
-    (if (some #(= '% %) in-spec)
+    (if (some #{'%} in-spec)
       :all
       (into #{}
             (comp (filter (fn [c] (some foreign? (parts c))))
@@ -7217,18 +7218,18 @@
          nil))))
 
 #?(:cljs
-   (defn- resolve-scan-ids [sources clauses read-opts]
+   (defn- resolve-scan-ids [sources implicit clauses read-opts]
      ;; Resolve only entity-bearing positions. A keyword in an ordinary
      ;; value slot is data. Keep the original clause arity and wildcards.
      (async
       (loop [remaining (seq clauses) out []]
         (if-let [clause (first remaining)]
-          (let [src (when (source-prefixed-clause? clause) (first clause))
-                db (get sources (or src '$))
+          (let [src (when (and (vector? clause) (source-prefixed-clause? clause)) (first clause))
+                db (get sources (or src implicit))
                 clause (if src (subvec clause 1) clause)
                 prefix (scope-prefix clause)
                 clause (if prefix
-                         (let [body (await (resolve-scan-ids sources (drop prefix clause) read-opts))]
+                         (let [body (await (resolve-scan-ids sources implicit (drop prefix clause) read-opts))]
                            (apply list (concat (take prefix clause) body)))
                          clause)
                 pattern? (analyze/data-pattern? clause)
@@ -7272,18 +7273,19 @@
             (recur (next xs))))))))
 
 #?(:cljs
-   (defn- resolve-rule-scans [ctx opts]
-     ;; Only reached rules are normalized. Their heads declare variables,
-     ;; so only the body clauses can contain index lookup literals.
+   (defn- resolve-rule-scans [ctx plans opts]
+     ;; A rule can be called on several snapshots. Resolve its literals
+     ;; once per reached source, preserving the original definitions.
      (async
-      (loop [xs (seq (for [[_ rule] (:plan-rule-scopes ctx)
+      (loop [xs (seq (for [[src rule] (:plan-rule-scopes ctx)
                            [i branch] (map-indexed vector (get (:rules ctx) rule))]
-                       [rule i branch]))
-             rules (:rules ctx)]
-        (if-let [[rule i [head & body]] (first xs)]
-          (let [body (await (resolve-scan-ids (:sources ctx) body opts))]
-            (recur (next xs) (assoc-in rules [rule i] (into [head] body))))
-          (assoc ctx :rules rules))))))
+                       [src rule i branch]))
+             plans plans]
+        (if-let [[src rule i [head & body]] (first xs)]
+          (let [body (await (resolve-scan-ids (:sources ctx) src body opts))
+                rules (get-in plans [src :rules] (:rules ctx))]
+            (recur (next xs) (assoc-in plans [src :rules] (assoc-in rules [rule i] (into [head] body)))))
+          plans)))))
 
 #?(:cljs
    (defn- read-basis
@@ -7306,29 +7308,34 @@
                              (empty? (:rels context)) (not qreturnmaps)
                              (every? #(instance? Variable %) find-elements))
                     result-demand)
-           plan! (fn [clauses ctx]
+           plan! (fn [clauses ctx plans]
                    (binding [estimate/*metadata-only?* true
                              logical/*fuse-outer-scans?* false
-                             logical/*source-plans* (logical/planning-sources (:sources ctx) read-basis)]
+                             logical/*source-plans* plans]
                      (-> ((if (:ordered-bindings? ctx) create-ordered-binding-plan create-plan-via-ir)
-                          (read-basis db) clauses (rel/context-bound-vars ctx) (:rules ctx) (in-card-seed qin))
+                          (read-basis db) clauses (rel/context-bound-vars ctx)
+                          (get-in plans ['$ :rules] (:rules ctx)) (in-card-seed qin))
                          (bind-relation-plan ctx))))]
        (async
         (let [ctx context
               _ (await (validate-lookup-inputs (:sources ctx) (::strict-inputs ctx) read-opts))
               where (:where query)
               where (if (needs-slot-resolution? db where (:sources ctx))
-                      (await (resolve-scan-ids (:sources ctx) where read-opts))
+                      (await (resolve-scan-ids (:sources ctx) '$ where read-opts))
                       where)
-              ctx (if (seq (:plan-rule-scopes ctx))
-                    (await (resolve-rule-scans ctx read-opts)) ctx)
-              plan (within plan! where ctx)
+              plans (logical/planning-sources (:sources ctx) read-basis)
+              plans (if (seq (:plan-rule-scopes ctx))
+                      (await (resolve-rule-scans ctx plans read-opts)) plans)
+              plan (within plan! where ctx plans)
               execution (assoc ctx ::within within ::read-opts read-opts
-                               ::rule-slots (fn [call]
-                                              (into {} (for [v (rest call)
-                                                             :when (and (free-var? v)
-                                                                        (contains? (ident-uses db ctx [call] v) :entity))]
-                                                         [v :entity]))))
+                               ;; Lowering can encode a named call as a vector.
+                               ;; Recover rule syntax before tracing its arguments.
+                               ::rule-slots (fn [source-db clause]
+                                              (let [call (seq clause)]
+                                                (into {} (for [v (rest call)
+                                                               :when (and (free-var? v)
+                                                                          (contains? (ident-uses source-db ctx [call] v) :entity))]
+                                                           [v :entity])))))
               out (await (execute/execute-plan-async plan execution db all-vars demand within))
               result (within finish-planned-relation ctx out query qfind find-elements all-vars
                              result-arity nil order-spec offset limit false qreturnmaps)]
@@ -7354,30 +7361,42 @@
       bindings or reading storage."
      [{:keys [where in]} context]
      (let [sources (if in (set (filter source? in)) #{'$})
+           lookup-inputs (delay (entity-input-vars context #{}))
            visited (volatile! #{})
-           supported? (fn supported? [c]
+           supported? (fn supported? [implicit c]
                         (if-let [prefix (scope-prefix c)]
                           (let [body (drop prefix c)]
-                            (and (seq body) (every? supported? body)))
+                            (and (seq body) (every? #(supported? implicit %) body)))
                           (let [src (when (source-prefixed-clause? c) (first c))
-                                body (if (and src (vector? c)) (subvec c 1) c)]
-                            (or (and (seq? c) (nil? src) (rule? context c)
-                                     (= sources #{'$})
-                                     (every? #(or (symbol? %) (number? %) (string? %) (boolean? %)) (rest c))
-                                     (or (contains? @visited (first c))
-                                         (do (vswap! visited conj (first c))
-                                             (every? supported? (mapcat rest (get (:rules context) (first c)))))))
-                                (and (contains? sources (or src '$))
-                                     (analyze/data-pattern? body)
-                                     (<= 1 (count body) 5)
-                                     (or (= 1 (count body)) (keyword? (second body))
-                                         (symbol? (second body))))
-                                (and (nil? src) (vector? c) (seq? (first c))
-                                     (async-call? sources c))))))]
+                                source (or src implicit '$)
+                                body (cond (nil? src) c (vector? c) (subvec c 1) :else (rest c))]
+                            (cond
+                              ;; A rule's fixed scans must stay on its invoking view.
+                              (and implicit src (not= src implicit)) false
+                              (and (vector? c) (not (analyze/data-pattern? c))) (async-call? sources c)
+                              (not (contains? sources source)) false
+                              (and (seq? c) (rule? context c))
+                              (let [rule (first body) key [source rule]]
+                                (and (every? #(or (symbol? %) (number? %) (string? %) (boolean? %)) (rest body))
+                                     ;; A single join cannot normalize a lookup both as
+                                     ;; a raw value and as an entity in different branches.
+                                     (or implicit
+                                         (not (:mixed? (entity-input-plan (get (:sources context) source)
+                                                                          context [body] #{}
+                                                                          (filter @lookup-inputs (rest body))))))
+                                     (or (contains? @visited key)
+                                         (do (vswap! visited conj key)
+                                             (every? #(supported? source %)
+                                                     (mapcat rest (get (:rules context) rule)))))))
+                              :else
+                              (and (analyze/data-pattern? body)
+                                   (<= 1 (count body) 5)
+                                   (or (= 1 (count body)) (keyword? (second body))
+                                       (symbol? (second body))))))))]
        (when-not (and (seq sources)
                       (= (count sources) (count (filter source? (or in ['$]))))
                       (seq where)
-                      (every? supported? where))
+                      (every? #(supported? nil %) where))
          (throw (ex-info "Unsupported asynchronous input or clause"
                          {:error :query/unsupported-async}))))))
 
