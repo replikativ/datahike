@@ -108,13 +108,22 @@
   "Pull pattern options map."
   [:map
    [:selector [:vector :any]]
-   [:eid SEId]])
+   [:eid SEId]
+   #?@(:cljs [[:sync? {:optional true} :boolean]])])
+
+(def SPullManyOptions
+  "Pull selector with a collection of entity IDs."
+  [:map
+   [:selector [:vector :any]]
+   [:eids [:sequential SEId]]
+   #?@(:cljs [[:sync? {:optional true} :boolean]])])
 
 (def SQueryArgs
   "Query arguments map."
   [:map
    [:query [:or :string [:vector :any] :map]]
    [:args {:optional true} [:sequential :any]]
+   #?@(:cljs [[:sync? {:optional true} :boolean]])
    [:limit {:optional true} :int]
    [:offset {:optional true} :int]])
 
@@ -185,6 +194,7 @@
     :datahike/STransactionReport STransactionReport
     :datahike/STransactions STransactions
     :datahike/SPullOptions SPullOptions
+    :datahike/SPullManyOptions SPullManyOptions
     :datahike/SQueryArgs SQueryArgs
     :datahike/SWithArgs SWithArgs
     :datahike/SIndexLookupArgs SIndexLookupArgs
@@ -211,6 +221,7 @@
    :SSchema "Map<Object, Object>"
    :SMetrics "Map<String, Object>"
    :SPullOptions "Map<String, Object>"
+   :SPullManyOptions "Map<String, Object>"
    :SQueryArgs "Map<String, Object>"
    :SIndexLookupArgs "Map<String, Object>"
    :SIndexRangeArgs "Map<String, Object>"
@@ -245,6 +256,7 @@
    :SSchema "Schema"
    :SMetrics "Metrics"
    :SPullOptions "PullOptions"
+   :SPullManyOptions "PullManyOptions"
    :SQueryArgs "QueryArgs"
    :SIndexLookupArgs "IndexLookupArgs"
    :SIndexRangeArgs "IndexRangeArgs"

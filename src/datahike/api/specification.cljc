@@ -426,7 +426,7 @@
 
     pull-many
     {:args [:function
-            [:=> [:cat :datahike/SDB :datahike/SPullOptions] [:sequential :map]]
+            [:=> [:cat :datahike/SDB :datahike/SPullManyOptions] [:sequential :map]]
             [:=> [:cat :datahike/SDB [:vector :any] [:sequential :datahike/SEId]] [:sequential :map]]]
      :ret [:sequential :map]
      :categories [:query :pull]

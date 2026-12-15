@@ -11,7 +11,7 @@
 (def ^:private imported-types
   ["Connection" "ConnectOptions" "Database" "DatabaseConfig" "DatahikeUuid"
    "Datom" "EntityId" "GcOptions" "IndexLookupArgs" "IndexRangeArgs"
-   "Keyword" "Metrics" "PullOptions" "QueryArgs" "Schema" "Transaction"
+   "Keyword" "Metrics" "PullOptions" "PullManyOptions" "QueryArgs" "Schema" "Transaction"
    "TransactionReport" "UuidValue" "VersionRef" "WithArgs"])
 
 (defn- jsdoc [doc]

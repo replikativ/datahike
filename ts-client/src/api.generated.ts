@@ -1,6 +1,6 @@
 // Generated from datahike.api.specification. DO NOT EDIT.
 import { request } from "./core.js";
-import type { Connection, ConnectOptions, Database, DatabaseConfig, DatahikeUuid, Datom, EntityId, GcOptions, IndexLookupArgs, IndexRangeArgs, Keyword, Metrics, PullOptions, QueryArgs, Schema, Transaction, TransactionReport, UuidValue, VersionRef, WithArgs } from "./core.js";
+import type { Connection, ConnectOptions, Database, DatabaseConfig, DatahikeUuid, Datom, EntityId, GcOptions, IndexLookupArgs, IndexRangeArgs, Keyword, Metrics, PullOptions, PullManyOptions, QueryArgs, Schema, Transaction, TransactionReport, UuidValue, VersionRef, WithArgs } from "./core.js";
 
 /**
  * Returns database state at given time point (Date or transaction ID).
@@ -200,7 +200,7 @@ export function pull(...args: unknown[]): Promise<any> {
 /**
  * Same as pull, but accepts sequence of ids and returns sequence of maps.
  */
-export function pullMany<T extends Record<string, any> = Record<string, any>>(db: Database, patternOrOptions: PullOptions): Promise<T[]>;
+export function pullMany<T extends Record<string, any> = Record<string, any>>(db: Database, patternOrOptions: PullManyOptions): Promise<T[]>;
 export function pullMany<T extends Record<string, any> = Record<string, any>>(db: Database, patternOrOptions: Array<any>, eids: Array<number | [string, any] | string>): Promise<T[]>;
 export function pullMany(...args: unknown[]): Promise<any> {
   return request("pull-many", true, args, false);
