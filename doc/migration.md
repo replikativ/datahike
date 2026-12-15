@@ -356,7 +356,12 @@ The importer works on branches of its own: temporary ones named
 the dump or of the target. It deletes them before it returns. A failed import
 deletes every branch it created, so the target keeps only `:db`. A graph import cannot be resumed;
 `{:resume? true}` is refused (`:import/resume-unsupported-graph-dump`). It
-needs the connection's local writer (`:import/graph-needs-local-writer`).
+needs the connection's local writer (`:import/graph-needs-local-writer`) and
+a connection to the target's `:db` branch, which the replay builds the graph
+from (`:import/graph-needs-db-branch`). A commit graph needs a target that
+records commits: one created with `:commit-graph? false` is refused before
+anything is written (`:import/graph-target-without-commit-graph`). A dump
+of independent lines (the `:fallback` export) imports into either.
 Pins are not recreated: the returned `:roots` name each pinned commit's new
 id, so you can pin it again.
 
@@ -381,7 +386,14 @@ about 1 KB per commit, measured on the JVM (200 000 commits: about 190 MB).
 Records are not: a line streams, and the import holds at most `:batch-size`
 records (default 100 000), cut at transaction boundaries, plus the rest of
 one transaction. A commit larger than that, a reset for instance, is built in
-batches on the import's scratch branch and then committed whole.
+batches on the import's scratch branch and then committed whole. Not
+streamed: a line's `:db/noHistory` removals (one record per value a commit
+of the line removed without history, below): both sides hold all removals
+of one line at once. Neither are the current values of the attributes that
+are noHistory at both ends of a line: the export holds those of the line's
+start and of its end (and, with `:verify-commits? true`, of each commit in
+turn) to check them apart from their history. A database with many current
+noHistory values needs that much memory besides.
 
 **The report.** `:report` in the manifest names everything the export did
 not carry over as a plain edge:
@@ -408,7 +420,18 @@ is placed at the first commit of the line that no longer holds the value
 (found by bisection over point reads), and the replay applies it there
 without history, as the source did. An attribute whose `:db/noHistory`
 setting changed inside a line is compared in full. If it lost a value without
-history, the line is cut there.
+history, the line is cut there. An attribute that is noHistory at both ends
+is compared by the history it kept from before it became noHistory, without
+its current values: a purge of that history inside a line cuts the line, as
+any purge does.
+
+**Reified references** (`:dh.ref/*`, see `datahike.reference`) are not
+translated. A reference whose `:dh.ref/temporal` pins a commit of the
+exported graph (`commit=<id>`) would name that commit's old id after the
+restore, so the export refuses it (`:export/graph-commit-reference`) and
+writes no manifest. Other references are carried as they are, as `export-db`
+carries them: `:dh.ref/db` keeps naming the store it named, the source store
+included (its id is in the manifest as `:source-store-id`).
 
 ### Transforming on the way out: `export-transformed`
 
