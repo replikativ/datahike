@@ -229,7 +229,7 @@ the way `git fast-export` writes a repository, and `import-db` replays it:
 ;; each branch as an independent line, no graph
 (m/export-graph conn "/backups/flat" {:commit-graph? false})
 
-;; opt out of the exact check of the commits inside a line (see below)
+;; opt out of the exact prediction for the commits inside a line (see below)
 (m/export-graph conn "/backups/mydb-graph" {:verify-commits? false})
 
 ;; replay into an EMPTY database; restores branch names
@@ -248,8 +248,8 @@ order and the lines, and `lines/NNNNNN/` holds one snapshot dump per line. A
 *line* is a run of commits in which each continues the one before. It ends at
 a fork, at a commit a pin names and at a head, and a merge is a line of its
 own. Each line is written as the transactions after its start, so a shared
-prefix is written once. A line is read with two history scans, its start's
-and its end's, plus one per commit inside it for the exact check (below).
+prefix is written once. Every commit is read once for its state (below), the
+end of a line twice (its state, and its records for the dump).
 
 A line is cut where continuity is not shown:
 
@@ -257,54 +257,117 @@ A line is cut where continuity is not shown:
   `max-tx`, or the earlier one's last transaction entity differs in the two);
 - where the line's start history is not a prefix of its end's (a purge, a
   `force-branch!`). Then every boundary of the line is checked on its own,
-  two scans per commit, and each commit that does not continue its
+  two reads per commit, and each commit that does not continue its
   predecessor becomes a reset;
-- where a commit inside the line does not hold what the replay gives it
-  (below).
+- where replaying the line would not reproduce a commit's state (below).
 
-**Every commit is verified exactly, by default.** Each line end is: the
-start's history up to its `max-tx` has the same id-sensitive digest as the
-end's, so replaying the end's later records on the start gives the end, and
-the import checks the end's digest again. Each commit *inside* a line is too
-(`:verify-commits? true`, the default): an id-sensitive digest of the
-commit's own history (without the current values of the attributes that are
-`:db/noHistory` at both ends of the line, which no history holds) against
-the end's records at or below the commit's `max-tx`. A commit that fails
-cuts the line there: the boundaries are checked one by one and each commit
-that does not continue its predecessor becomes a reset. What no check
-restores is a `:db/noHistory` value inside a line (below).
+**Every commit's state is checked.** For every exported commit the manifest
+records a *state digest*, `:state-digest` in its commit entry, and the import
+computes the same digest on the commit it restored, right after replaying
+it. A difference stops the import with `:import/graph-state-mismatch`, naming
+the source commit and the parts that differ. The state digest covers:
 
-**What it costs.** One history scan per commit inside a line, on top of the
-two per line: roughly the number of commits times the size of the store's
-history. A store with a few commits per branch pays little; a long linear
-history of many commits over a large database pays that many full history
-reads.
+- `:current`: the datoms of the current index (EAVT), each as `[e a v tx
+  true]` with its own transaction id, attribute as ident;
+- `:temporal`: the datoms of the temporal index (temporal EAVT), each as
+  `[e a v tx added]`, as stored: not netted, a retraction whose assertion a
+  purge removed included;
+- `:schema`: the SHA-256 of the stored schema map in a canonical form (maps
+  and sets ordered), without the entries the bootstrap installs (the
+  implicit schema, and under `:attribute-refs?` the system entities and their
+  idents), which are the datahike version's, not the data's;
+- `:max-tx` and `:max-eid`.
 
-**The opt-out, `{:verify-commits? false}`.** Line ends are still verified
-exactly. The commits inside a line are checked only by point reads (the
-predecessor's last transaction entity is the same in both) and by counting
-each commit's history datoms (temporal datoms plus live cardinality-many
-assertions) from the indexes' subtree counts, O(attributes · log n) per
-commit. That catches a purge or a replaced commit whenever it changes a
-count, and does not prove content. Two cases are known to pass and be
-restored with other content than their own:
+`:current` and `:temporal` are order-independent multiset digests (xor and
+sum of a hash per encoded datom, with a count). They leave out the bootstrap
+datoms (the system entities at `tx0`, `:attribute-refs?` only). The only
+other datoms they leave out are the documented loss of a line: for a commit
+inside a line, the current datoms of `:db/noHistory` attributes (other than
+`:db/txInstant`) written after the line's start that the line's end no longer
+holds. No history keeps such a value, so the replay cannot give it to the
+commit (below); the exporter leaves exactly those out of the commit's
+`:current`, and the restored commit lacks them. Line ends and resets leave
+nothing out.
+
+Not in the digest: AEVT and AVET (the same datoms as EAVT and temporal EAVT,
+ordered differently; which attributes AVET holds follows the schema), the
+reverse schema (rebuilt from the schema), the database's running `:hash`
+and `:op-count`, the commit's timestamps, its config (the target's own) and
+its parents and branch heads (checked separately, below).
+
+**What the export predicts.** So that the import's check rarely fires, the
+export cuts a line where replaying it would not reproduce a commit, and
+exports that commit whole, as a reset. It reads every commit's current and
+temporal index once and decides from the state itself. A commit continues
+its predecessor when:
+
+- its history up to its `max-tx` has the same id-sensitive digest as the
+  line's end up to there (`:verify-commits? true`, the default), so the
+  replay gives it its history;
+- no datom of it is dated after its `max-tx`, and the datoms dated at or
+  before `tx0` are its predecessor's: a replay gives every datom to the
+  commit its transaction id falls in, and never writes one at `tx0`;
+- unless a schema datom was written since the predecessor, its stored
+  schema is the predecessor's, and its *anomalies* are the predecessor's. An
+  anomaly is where a state is not what replaying its own history produces:
+  the current index against the fold of the history (a value asserted again
+  under an older transaction id is current, while its history shows it
+  retracted), history records the temporal and current index both hold, and
+  records the export's netting changes (a same-transaction pair, a
+  retraction whose assertion was purged). A replay carries its start's
+  anomalies and makes no new ones. A schema write can change both
+  legitimately (an attribute that becomes cardinality-many keeps its current
+  value in the temporal index too); there the import's check is what stands
+  behind the replay.
+
+A reset carries the stored schema map (`:schema` in its line entry), and the
+import gives the restored commit that schema: a commit can hold a schema no
+datom wrote (`force-branch!` of a value whose schema map was edited). A
+reset with an anomaly, or with a datom dated outside its transactions, is
+exported as its indexes (`:load :raw`): its current datoms, then its
+temporal ones, which the import loads directly, in batches. That is not done
+for a database with `:attribute-refs?`, secondary indexes or
+`:db.type/store-ref` attributes, whose state the indexes do not hold alone:
+there the replay is exported, and the import refuses the commit if it does
+not reproduce it. The ordinary `export-db` is unchanged: it nets the history
+it writes, because its import replays transactions, which cannot store a
+retraction of an absent value.
+
+**What it costs.** One read of the current and temporal index per exported
+commit, on top of the line's dump: roughly the number of commits times the
+size of the store's history. The import reads each restored commit once more
+for its state digest. A store with a few commits per branch pays little; a
+long linear history of many commits over a large database pays that many
+full reads on both sides.
+
+**The opt-out, `{:verify-commits? false}`.** Every commit still gets its state
+digest, and the import still checks it. What the opt-out drops is the
+export's prediction for the commits inside a line: they are read for their
+state only, and predicted by point reads (the predecessor's last transaction
+entity is the same in both) and by counting each commit's history datoms
+(temporal datoms plus live cardinality-many assertions) from the indexes'
+subtree counts. It saves building and digesting each commit's history view,
+not reading its indexes. The counts catch a purge or a replaced commit
+whenever it changes a count, and do not prove content. Two cases are known
+to pass the export, and the import then refuses the commit
+(`:import/graph-state-mismatch`) instead of restoring it:
 
 - a commit a `force-branch!` replaced by a variant with the same transaction
   ids, transaction entities and datom counts (one value differs, say);
 - an assertion purged in a later commit of the line and replaced by another
   value asserted under the purged one's explicit transaction id
-  (`[[:db/purge e a v] [:db/add e a v2 t]]`): the earlier commit is
-  restored with the later value.
+  (`[[:db/purge e a v] [:db/add e a v2 t]]`): the earlier commit's replay
+  holds the later value.
 
+So do the states the default predicts (above) when they occur inside a line.
 The counts are used only where their preconditions hold (every commit of the
 line has subtree counts, and no attribute changes its schema policy inside
 the line: an attribute whose `:db/valueType`, `:db/cardinality` or
 `:db/noHistory` is written inside the line is new there, created by that one
 transaction, and the attributes `:db/noHistory` at one end only are such new
-attributes); elsewhere the line gets the exact check anyway. Consider the
-opt-out only for a history too long to scan per commit, and only when the
-commits inside a line need not be exact (the heads and every line end still
-are). Each line entry in the manifest records how its inner commits were
+attributes); elsewhere the line gets the exact prediction anyway. Consider
+the opt-out only where an import that may stop at such a commit is
+acceptable. Each line entry in the manifest records how its inner commits were
 checked, `:inner-check :exact` or `:counts`, and the import's
 `:verification` reports `:inner-checks` (lines per mode) and
 `:counts-only-lines`.
@@ -318,15 +381,22 @@ deleted, an entity purged) is not handed out again.
 {:datahike.migrate/format-version 2
  :datahike.migrate/dump-kind :commit-graph
  :heads {:db #uuid "5e0b…40c2" :feature #uuid "5e0b…ab40"}
- :commits [{:id #uuid "5e0b…8052" :role :root   :parents [] :max-tx 536870912 :tx-range [536870912 536870912] :line 1}
+ :commits [{:id #uuid "5e0b…8052" :role :root   :parents [] :max-tx 536870912 :tx-range [536870912 536870912] :line 1
+            ;; what the restored commit must reproduce
+            :state-digest {:current {:algo :xor64+sum64 :xor "…" :sum "…" :count 0}
+                           :temporal {…} :schema "…" :max-tx 536870912 :max-eid 0}}
            {:id #uuid "5e0b…e8dc" :role :linear :parents [#uuid "5e0b…8052"] :max-tx 536870913 :tx-range [536870912 536870913] :line 2}
            ;; a merge: first parent first
            {:id #uuid "5e0b…047f" :role :merge  :parents [#uuid "5e0b…0d75" #uuid "5e0b…ab40"] … :line 5}
            ;; no transaction: an empty range
            {:id #uuid "5e0b…9129" :role :empty  :parents [#uuid "5e0b…047f"] :tx-range [536870916 536870916] … :line 5}
            …]
- :lines [{:line 2 :dir "lines/000002" :kind :replay :start #uuid "5e0b…8052" :commits [..]
-          :records 14 :manifest-sha256 "…" :end-digest {…} :removals nil} …]
+ :lines [{:line 1 :dir "lines/000001" :kind :root :commits [..] :schema {…} …}
+         {:line 2 :dir "lines/000002" :kind :replay :start #uuid "5e0b…8052" :commits [..]
+          :records 14 :manifest-sha256 "…" :end-digest {…} :removals nil :inner-check :exact}
+         ;; a reset loaded as its indexes: :current datoms first, then the temporal ones
+         {:line 7 :dir "lines/000007" :kind :reset :load :raw :current 12 :hash 7656061372 :schema {…} …}
+         …]
  :source-store-id #uuid "…"
  :roots [{:kind :pin :id .. :commit #uuid ".."}]
  :attribute-eids [1 2 3]   ; every entity that is or was an attribute
@@ -340,12 +410,12 @@ parent of a merge is the parent its line continues. A commit record in 0.8
 stores its parents as a set, so that order exists only in the manifest. A
 restored merge records all of its parents.
 
-On import every line end, the six indexes datom for datom, is the source's.
-Entity and transaction ids are kept. Linear commits keep their boundaries,
-forks become `branch!`es, and merges and resets record all their parents. A
-commit inside a line is rebuilt from the end's history: it lacks a
-`:db/noHistory` value that a later commit of the same line overwrote, as
-`as-of` does in 0.8.
+On import every commit has its source's state digest. Entity and transaction
+ids are kept. Linear commits keep their boundaries, forks become `branch!`es,
+and merges and resets record all their parents. A commit inside a line is
+rebuilt from the end's history: it lacks a `:db/noHistory` value that a
+later commit of the same line overwrote, as `as-of` does in 0.8, and its
+state digest leaves exactly that out.
 
 What the importer checks:
 
@@ -363,13 +433,16 @@ What the importer checks:
   but wrong value the manifest does not hash (a line's `:end-digest`, say)
   passes them and fails only during the replay;
 - **while replaying:** each commit lands at its source's `:max-tx` and
-  `:max-eid`, and each line's end has its source's content (an id-sensitive
+  `:max-eid` and has its source's state digest (a full read of its current
+  and temporal index; `:import/graph-state-mismatch` otherwise), and each
+  replayed line's end has its source's history records (an id-sensitive
   digest of every record);
 - **at the end:** every commit records the mapped parents of its source, and
   every head names the commit it maps to.
 
-A failure during the replay or at the end (`:import/graph-diverged`,
-`:import/graph-replay-order`, a writer error) stops the import. It deletes
+A failure during the replay or at the end (`:import/graph-state-mismatch`,
+`:import/graph-diverged`, `:import/graph-replay-order`, a writer error) stops
+the import. It deletes
 the branches it created, but the commits it already replayed on the target's
 `:db` stay. The target is then partially populated: delete it and import
 again into a fresh one.
@@ -410,12 +483,13 @@ about 1 KB per commit, measured on the JVM (200 000 commits: about 190 MB).
 Records are not: a line streams, and the import holds at most `:batch-size`
 records (default 100 000), cut at transaction boundaries, plus the rest of
 one transaction. A commit larger than that, a reset for instance, is built in
-batches on the import's scratch branch and then committed whole. Not
+batches on the import's scratch branch and then committed whole; so is a
+reset loaded as its indexes. The state digests stream on both sides. Not
 streamed: a line's `:db/noHistory` removals (one record per value a commit
 of the line removed without history, below): both sides hold all removals
 of one line at once. Neither are the current values of the attributes that
 are noHistory at both ends of a line: the export holds those of the line's
-start and of its end (and of each commit in turn, for the exact check) to
+start and of its end (and of each commit in turn, for the exact prediction) to
 check them apart from their history. A database with many current
 noHistory values needs that much memory besides.
 

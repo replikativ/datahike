@@ -13,15 +13,23 @@ When something is added, it's typically marked *Experimental*. When the API cont
   continues the one before. `:branches` selects heads with everything they
   descend from, `:commit-graph? false` writes each branch as one independent
   line, and a database without history or commit records falls back to that.
-  Every commit inside a line is verified exactly by default, at one history
-  scan per commit; `:verify-commits? false` opts out to counts and point
-  reads, and each line records which check it got.
+  Every exported commit carries a state digest (its current and temporal
+  index datoms, its schema map, its counters), which the import checks after
+  replaying it, stopping with `:import/graph-state-mismatch` on a difference.
+  The export predicts that check per commit and cuts a line where the replay
+  would not reproduce a commit; such a commit is exported whole, with its
+  schema map, and as its indexes where no replay of its history reproduces it
+  (a value re-asserted under an older transaction id, a purge's orphaned
+  retraction, a datom dated outside its transactions). This costs one read
+  per commit on each side; `:verify-commits? false` drops the prediction for
+  the commits inside a line to counts and point reads, and each line records
+  which it got.
   The manifest's report names every dropped keyword parent, missing parent,
   cut cycle, reset and ambiguous first parent. `import-db` recognises the dump
   and replays it into an empty database: linear commits, forks and merges are
   kept, branch names restored, and it returns the old-to-new commit id map.
-  The import checks the dump against its manifest before writing, and each
-  line's end against the source's content while replaying. JVM only. See
+  The import checks the dump against its manifest before writing, and every
+  commit's state while replaying. JVM only. See
   [Exporting branches](doc/migration.md#exporting-branches-export-graph).
   (0.8.NNNN, [#1281])
 
