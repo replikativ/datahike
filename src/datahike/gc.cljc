@@ -562,23 +562,13 @@
                                                  current)]
                             (cond
                               (empty? stale-keys) walked
-                              ;; A writer rewriting its checkpoint faster than we
-                              ;; can walk it must not starve the sweep forever —
-                              ;; but neither may its LAST content go unwalked.
-                              ;; Walk what is known stale once more, then stop:
-                              ;; anything newer still is younger than any sane
-                              ;; floor.
+                              ;; A new record can point at arbitrarily old payloads.
+                              ;; Keep the retry bound, but defer physical deletion
+                              ;; unless a recheck actually observes a stable mark.
                               (= attempt 8)
                               (do (log/warn :datahike/gc-roots-unstable
                                             {:count (count stale-keys)})
-                                  (into walked
-                                        (require-complete-mark
-                                         stale-keys
-                                         (->> stale-keys
-                                              (map #(reachable-in-branch store % remove-before config
-                                                                         schema-cache {:sync? false}))
-                                              async/merge
-                                              (<<? S)))))
+                                  nil)
                               :else
                               (do (log/debug :datahike/gc-late-roots {:count (count stale-keys)})
                                   (recur (into walked
@@ -590,26 +580,20 @@
                                                      async/merge
                                                      (<<? S))))
                                          current
-                                         (inc attempt))))))
-                 ;; Store-refs are unioned into the whitelist here. For an object that
-                 ;; lives in THIS store that means the sweep spares it (and reclaims it
-                 ;; once no datom names it). For an object that lives elsewhere it is a
-                 ;; harmless no-op — whitelisting a key the store does not have does
-                 ;; nothing — and `reachable-store-refs` is how the application gets at
-                 ;; the same set to sweep wherever it actually put the bytes.
-                 reachable (-> (apply set/union (map :reachable walked))
-                               (set/union (apply set/union (map :store-refs walked)))
-                               (conj :branches)
-                               (conj roots/registry-key))
-                 building-secondary? (boolean (some :building-secondary? walked))]
-             (log/trace :datahike/gc-reachable {:reachable-count (count reachable)
-                                                :cutoff cutoff})
-             (if building-secondary?
-               (do
-                 (log/debug :datahike/gc-deferred-secondary-build
-                            {:reason :secondary-index-backfill-in-progress})
-                 #{})
-               (<? S (sweep! store reachable cutoff)))))))
+                                         (inc attempt))))))]
+             (cond
+               (nil? walked) #{}
+               (some :building-secondary? walked)
+               (do (log/debug :datahike/gc-deferred-secondary-build
+                              {:reason :secondary-index-backfill-in-progress})
+                   #{})
+               :else
+               (let [reachable (-> (apply set/union (map :reachable walked))
+                                   (set/union (apply set/union (map :store-refs walked)))
+                                   (conj :branches roots/registry-key))]
+                 (log/trace :datahike/gc-reachable {:reachable-count (count reachable)
+                                                    :cutoff cutoff})
+                 (<? S (sweep! store reachable cutoff))))))))
 
 (defn reachable-store-refs
   "The set of `:db.type/store-ref` values the database still names — its live blob
