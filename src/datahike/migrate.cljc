@@ -4294,11 +4294,11 @@
    shared by the taps of one scan."
   ([tap r] (tap-record! tap r (delay (mcbor/encode-record r))))
   ([{:keys [ts excluded accs]} r bs]
-  (when (and (seq ts) (not (contains? excluded (nth r 1))))
-    (let [t (long (nth r 3))]
-      (doseq [th ts]
-        (when (<= t (long th))
-          (vswap! accs update th dig/add-record @bs)))))))
+   (when (and (seq ts) (not (contains? excluded (nth r 1))))
+     (let [t (long (nth r 3))]
+       (doseq [th ts]
+         (when (<= t (long th))
+           (vswap! accs update th dig/add-record @bs)))))))
 
 (defn- tap-result [{:keys [accs]}]
   (into {} (map (fn [[th acc]] [th (dig/finalize acc)])) @accs))
