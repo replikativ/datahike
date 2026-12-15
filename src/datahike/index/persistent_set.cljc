@@ -303,36 +303,36 @@
     :aevt dd/cmp-datoms-aevt-replace
     :avet dd/cmp-datoms-av-only))
 
-#?(:cljs
-   (extend-type BTSet
-     di/IAsyncIndex
-     (-slice-async [pset from to index-type]
-       (psset/slice pset from to (slice-comparator-constructor index-type from to) {:sync? false}))
-     (-rslice-async [pset from to index-type]
-       (psset/rslice pset from to (slice-comparator-constructor index-type from to) {:sync? false}))
-     (-lookup-prefix-async [pset key index-type]
-       (psset/lookup pset key (prefix-comparator index-type) {:sync? false}))
-     (-lookup-ge-async [pset key]
-       (btset/lookup-ge pset key nil {:sync? false}))
-     (-count-slice-async [pset from to cmp]
-       (psset/count-slice pset from to cmp {:sync? false}))))
+;; BTSet implements both arities on its prototype. ^not-native lets CLJS
+;; call the options arity directly without a second protocol dispatch.
+#?(:cljs (def ^:private sync-read {:sync? true}))
 
 (extend-type #?(:clj PersistentSortedSet :cljs BTSet)
   IIndex
-  (-slice [^PersistentSortedSet pset from to index-type]
-    (psset/slice pset from to (slice-comparator-constructor index-type from to)))
-  (-rslice [^PersistentSortedSet pset from to index-type]
-    ;; rslice iterates DESCENDING from `from` down to `to` (from = upper
-    ;; bound). Lazy: only the seek path + consumed range restore nodes.
-    ;; The generated comparator inspects nil components of both bounds
-    ;; symmetrically, so the same constructor serves both directions.
-    (psset/rslice pset from to (slice-comparator-constructor index-type from to)))
-  (-lookup-prefix [^PersistentSortedSet pset key index-type]
-    (let [cmp (prefix-comparator index-type)]
-      #?(:clj  (.lookup pset key cmp)
-         :cljs (psset/lookup pset key cmp))))
-  (-count-slice [^PersistentSortedSet pset from to cmp]
-    (psset/count-slice pset from to cmp))
+  (-slice
+    #?(:cljs ([pset from to index-type] (di/-slice ^not-native pset from to index-type sync-read)))
+    ([^PersistentSortedSet pset from to index-type #?@(:cljs [opts])]
+     (psset/slice pset from to (slice-comparator-constructor index-type from to) #?@(:cljs [opts]))))
+  (-rslice
+    #?(:cljs ([pset from to index-type] (di/-rslice ^not-native pset from to index-type sync-read)))
+    ([^PersistentSortedSet pset from to index-type #?@(:cljs [opts])]
+     ;; Reverse bounds start at the upper end. The comparator handles
+     ;; nil components of both bounds symmetrically.
+     (psset/rslice pset from to (slice-comparator-constructor index-type from to) #?@(:cljs [opts]))))
+  (-lookup-prefix
+    #?(:cljs ([pset key index-type] (di/-lookup-prefix ^not-native pset key index-type sync-read)))
+    ([^PersistentSortedSet pset key index-type #?@(:cljs [opts])]
+     (let [cmp (prefix-comparator index-type)]
+       #?(:clj  (.lookup pset key cmp)
+          :cljs (psset/lookup pset key cmp opts)))))
+  #?(:cljs
+     (-lookup-ge
+      ([pset key] (di/-lookup-ge ^not-native pset key sync-read))
+      ([pset key opts] (btset/lookup-ge pset key nil opts))))
+  (-count-slice
+    #?(:cljs ([pset from to cmp] (di/-count-slice ^not-native pset from to cmp sync-read)))
+    ([^PersistentSortedSet pset from to cmp #?@(:cljs [opts])]
+     (psset/count-slice pset from to cmp #?@(:cljs [opts]))))
   (-has-subtree-counts? [^PersistentSortedSet pset]
     #?(:clj  (psset/has-subtree-counts? pset)
        :cljs true))

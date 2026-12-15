@@ -22,7 +22,7 @@
    #?(:clj [datahike.index.entity-set :as es])
    #?(:clj [datahike.query :as legacy])
    #?(:cljs [org.replikativ.persistent-sorted-set :as psset])
-   #?(:cljs [org.replikativ.persistent-sorted-set.btset :as btset :refer [BTSet]])
+   #?(:cljs [org.replikativ.persistent-sorted-set.btset :refer [BTSet]])
    [datahike.db :as db #?@(:cljs [:refer [AsOfDB SinceDB HistoricalDB FilteredDB]])]
    [replikativ.logging :as log])
   #?(:cljs (:require-macros [datahike.query.execute :refer [scan-filter scan-filter-temporal emit-tuple check-cancel!]]))
@@ -93,7 +93,7 @@
   "Cross-platform lookupGE: first element >= key."
   [pss key]
   #?(:clj  (.lookupGE ^PersistentSortedSet pss key)
-     :cljs (btset/lookup-ge pss key nil {:sync? true})))
+     :cljs (di/-lookup-ge pss key)))
 
 (defn- make-result-list
   "Create a mutable list for collecting results."
