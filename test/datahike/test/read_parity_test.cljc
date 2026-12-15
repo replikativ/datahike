@@ -198,6 +198,19 @@
     (is (true? (<! (check-reads db view [[names #{[1 "Alice"] [2 "Beth"]}]
                                          ['[:find ?v :where [1 :tags ?v]] #{["b"] ["c"]}]]))))))
 
+(deftest-async out-of-order-tx-instants
+  ;; The last tx is visible at the cutoff, but the previous one is not.
+  (let [build #(-> (db/empty-db {} {:keep-history? true})
+                   (parity/tx-at parity/first-instant [{:db/id 1 :name "Ada" :code "A"}])
+                   (parity/tx-at #inst "2024-01-03T00:00:00Z" [[:db/add 1 :name "Alice"]])
+                   (parity/tx-at parity/second-instant [{:db/id 2 :name "Beth"}]))]
+    (is (true? (<! (check-reads (build) #(d/as-of % parity/second-instant)
+                                [[names #{[1 "Ada"] [2 "Beth"]}]
+                                 ['[:find ?n :where [?e :code "A"] [?e :name ?n]] #{["Ada"]}]
+                                 [{:selector [:name] :eid 1} {:name "Ada"}]]))))
+    (is (true? (<! (check-reads (build) #(d/since % parity/second-instant)
+                                [[names #{[1 "Alice"]}]]))))))
+
 (deftest-async same-tx-ties
   (let [[db] (parity/timeline)
         db (d/db-with db [[:db/retract 1 :tags "b"] [:db/add 1 :tags "b"]
@@ -230,3 +243,23 @@
                                    ['[:find ?v :where [10000 :name ?v]] #{[n]}]
                                    ['[:find ?a ?v :where [10000 ?a ?v]] #{[(get-in db [:ident-ref-map :name]) n]}]
                                    ['[:find (pull ?e [:name]) :where [?e :name _]] [[{:name n}]]]])))))))
+
+(deftest-async since-can-select-an-older-value
+  (let [db (-> (db/empty-db {:code {:db/unique :db.unique/identity}}
+                            {:keep-history? true})
+               (parity/tx-at #inst "2024-01-03T00:00:00Z" [{:db/id 1 :code "A" :name "Alice"}])
+               (parity/tx-at parity/first-instant [[:db/add 1 :name "Beth"]]))
+        cases [['[:find ?n :where [?e :code "A"] [?e :name ?n]] #{["Alice"]}]
+               ['[:find ?n :where [?e :code "A"] [(get-else $ ?e :name "none") ?n]] #{["Alice"]}]]]
+    (is (true? (<! (check-reads db #(d/since % parity/second-instant) cases))))))
+
+(deftest-async sibling-snapshot-cutoffs
+  ;; Same branch, same tx ids, different transaction timestamps.
+  (let [base (parity/tx-at (db/empty-db {} {:keep-history? true})
+                           parity/first-instant [{:db/id 1 :name "Ada"}])
+        as-at #(d/as-of (parity/tx-at base % [[:db/add 1 :name "Alice"]])
+                        parity/second-instant)
+        early (as-at parity/second-instant)
+        late (as-at #inst "2024-01-03T00:00:00Z")]
+    (is (= #{[1 "Alice"]} (d/q names early)))
+    (is (= #{[1 "Ada"]} (d/q names late)))))

@@ -17,6 +17,7 @@
    [datahike.query.relation :as rel]
    [datahike.query.resource :as resource]
    [datahike.query.resolve :as qr]
+   [datahike.tools :refer [date->epoch-ms]]
    #?(:clj [datahike.index.secondary :as sec])
    #?(:clj [datahike.index.entity-set :as es])
    #?(:clj [datahike.query :as legacy])
@@ -963,51 +964,40 @@
 ;; ---------------------------------------------------------------------------
 ;; Temporal query support helpers
 
-(def ^:private date-tx-id-cache
-  "Memoizes Date→tx-id resolution. `temporal-info` is recomputed per plan-op, so a
-   single date-based `(d/as-of db <Date>)` query would otherwise re-scan the whole
-   `:db/txInstant` log once per op (~Nx). Keyed on the origin-db's store id +
-   branch + `:max-tx` (which together identify an immutable db state, so the cached
-   tx-id can never be stale) plus the Date. Bounded; dropped wholesale when large."
-  (atom {}))
+(def ^:private date-cutoffs (atom {}))
 
-(defn- date-tx-id-cache-key [origin-db date]
-  (let [cfg (dbi/-config origin-db)
-        sid (get-in cfg [:store :id])
-        mt  (:max-tx origin-db)]
-    (when (and sid mt) [sid (:branch cfg) mt date])))
+(defn- date-prefix
+  "AEVT orders txInstants by transaction id. A date can use the numeric
+   fast path exactly when the matching transactions form a prefix. Return
+   false for holes, imported out-of-order matches or revised timestamps."
+  [origin cutoff]
+  (let [attr (dbu/attr-ref-or-ident origin :db/txInstant)
+        rows (dbi/-datoms origin :aevt [attr] dbu/temporal-context)]
+    (loop [xs (seq rows) last-id (long tx0) bound (long tx0)]
+      (if-let [^Datom d (first xs)]
+        (let [id (long (.-e d))
+              included? (<= (date->epoch-ms (.-v d)) cutoff)]
+          (if (or (not= id (inc last-id)) (not= id (datom/datom-tx d))
+                  (and included? (not= bound last-id)))
+            false
+            (recur (next xs) id (if included? id bound))))
+        (if (= last-id (:max-tx origin)) bound false)))))
 
-(defn- resolve-date-to-tx-id*
-  [origin-db date]
-  (let [txInstant-attr (if (:attribute-refs? (dbi/-config origin-db))
-                         (dbi/ref-for origin-db :db/txInstant :error-on-missing)
-                         :db/txInstant)
-        all-instants (dbi/-datoms origin-db :aevt [txInstant-attr] dbu/temporal-context)
-        matching (filter (fn [^Datom d]
-                           #?(:clj  (<= (compare (.-v d) date) 0)
-                              :cljs (<= (.getTime (.-v d)) (.getTime date))))
-                         all-instants)]
-    (if (seq matching)
-      (long (.-e ^Datom (last matching)))
-      (long tx0))))
-
-(defn- resolve-date-to-tx-id
-  "Resolve a Date time-point to the max numeric tx-id where :db/txInstant <= date.
-   Scans AEVT for :db/txInstant datoms on the origin DB. Returns tx0 if none.
-   Memoized per (origin-db :commit-id, date) — see `date-tx-id-cache`."
-  [origin-db date]
-  (let [k   (date-tx-id-cache-key origin-db date)
-        hit (when k (get @date-tx-id-cache k))]
-    (if (some? hit)
-      hit
-      (let [v (resolve-date-to-tx-id* origin-db date)]
-        (when k
-          (swap! date-tx-id-cache (fn [m] (assoc (if (> (count m) 2048) {} m) k v))))
-        v))))
+(defn- date-cutoff [origin cutoff]
+  ;; Forks can share store, branch and max-tx while assigning different
+  ;; timestamps. Only finished snapshots have a stable cache identity.
+  (if-let [snapshot (db/snapshot-id origin)]
+    (let [k [snapshot cutoff]]
+      (if-some [hit (get @date-cutoffs k)]
+        hit
+        (let [result (date-prefix origin cutoff)]
+          (swap! date-cutoffs #(assoc (if (>= (count %) 2048) {} %) k result))
+          result)))
+    (date-prefix origin cutoff)))
 
 (defn- temporal-info
   "Extract temporal metadata from a DB wrapper.
-   Date-based time-points are resolved to numeric tx-ids via AVET lookup on the origin DB.
+   A date selects a set of transactions, not necessarily a prefix of tx ids.
    Returns nil for regular DBs.
 
    Recurses through `FilteredDB` so a composition like
@@ -1023,30 +1013,25 @@
     (instance? HistoricalDB db)
     {:type :historical :origin-db (dbi/-origin db)}
 
-    (instance? AsOfDB db)
-    (let [tp (dbi/-time-point db)
-          origin-db (dbi/-origin db)
-          numeric-tp (if (number? tp) (long tp) (resolve-date-to-tx-id origin-db tp))]
-      {:type :as-of :origin-db origin-db :time-point numeric-tp})
-
-    (instance? SinceDB db)
-    (let [tp (dbi/-time-point db)
-          origin-db (dbi/-origin db)
-          numeric-tp (if (number? tp) (long tp) (resolve-date-to-tx-id origin-db tp))]
-      {:type :since :origin-db origin-db :time-point numeric-tp})
+    (or (instance? AsOfDB db) (instance? SinceDB db))
+    (let [origin (dbi/-origin db)
+          tp (dbi/-time-point db)]
+      {:type (if (instance? AsOfDB db) :as-of :since)
+       :origin-db origin
+       :time-point (if (number? tp) tp (date-cutoff origin (date->epoch-ms tp)))})
 
     :else nil))
 
 (defn- build-temporal-tx-filter
-  "Build a tx filter function for as-of/since temporal queries.
-   Returns nil for non-temporal or historical queries."
-  [temporal]
-  (when temporal
-    (let [tp (long (or (:time-point temporal) 0))]
-      (case (:type temporal)
+  "Only numeric cutoffs permit direct current-index probes. Explicit
+   txInstants can be backdated, so non-prefix views need the assembled slice
+   even for a cardinality-one merge or an optional get-else."
+  [{:keys [type time-point]}]
+  (when (number? time-point)
+    (let [tp (long time-point)]
+      (case type
         :since (fn [^Datom d] (> (datom/datom-tx d) tp))
-        :as-of (fn [^Datom d] (<= (datom/datom-tx d) tp))
-        nil))))
+        :as-of (fn [^Datom d] (<= (datom/datom-tx d) tp))))))
 
 #?(:clj
    (defn- fast-merge-scan
@@ -1211,8 +1196,7 @@
     (maybe-post-process (di/-slice db-index from-datom to-datom index) db origin-db)
     (let [temporal-type (:type temporal)
           as-of-at-max-tx? (and (= temporal-type :as-of)
-                                (= (long (:time-point temporal))
-                                   (long (:max-tx origin-db))))
+                                (= (:time-point temporal) (:max-tx origin-db)))
           temporal-index-key (keyword (str "temporal-" (name index)))]
       (case temporal-type
         :historical
@@ -2260,7 +2244,7 @@
                                                           (eq-ok? eq-tx (datom/datom-tx dd) dd scan-d merge-datoms))
                                                  (aset merge-datoms mi dd)
                                                  (process-merges (inc mi))))))))
-                                   ;; Historical: full temporal-merge-slice (needs all versions)
+                                   ;; History and date cutoffs need the full temporal slice.
                                      (let [from-d (datom eid ra (when vg? vgv) tx0)
                                            to-d (datom eid ra (when vg? vgv) txmax)
                                            mslice (temporal-merge-slice origin-db from-d to-d temporal-type temporal-tx-filter db)
@@ -2383,12 +2367,9 @@
                                      (when (temporal-merge-datom-match? d eid ra vg? vgv eq-v eq-tx scan-d temporal-tx-filter added-filter merge-datoms)
                                        (aset merge-datoms mi d)
                                        (process-merges (inc mi)))))))
-                             (if (= temporal-type :historical)
-                               ;; The JVM arm has a dedicated `:historical` branch here; this one had
-                               ;; none, so it answered from the CURRENT eavt — every `history` query
-                               ;; whose merge is card-one (which `get-else` always is) got the current
-                               ;; value back. `history` needs the merged slice, and an optional merge
-                               ;; reads ONE version from it: the first, the one `get-else` returns.
+                             (if (nil? temporal-tx-filter)
+                               ;; Same as the JVM full-slice branch. An optional merge
+                               ;; reads the first visible version, as get-else does.
                                (let [optional? (and merge-optional (aget merge-optional mi))
                                      eq-v (aget merge-eq-v mi)
                                      eq-tx (aget merge-eq-tx mi)

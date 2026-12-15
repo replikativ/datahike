@@ -6985,8 +6985,7 @@
 
 (defn- planner-eligible-db?
   "Check if db is eligible for the query planner.
-   Accepts regular DB and all temporal wrappers (AsOfDB, SinceDB, HistoricalDB).
-   Date-based time-points are resolved to tx-ids at execution time via AVET lookup."
+   Accepts regular DB and all temporal wrappers (AsOfDB, SinceDB, HistoricalDB)."
   [db]
   (or (instance? DB db)
       (instance? SinceDB db)
