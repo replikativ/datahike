@@ -176,7 +176,8 @@
                      {:commit (:forced ids) :reason :not-continuing}
                      {:commit (:kw ids) :reason :no-parents}])
    :ambiguous []
-   :skipped-roots []})
+   :skipped-roots []
+   :lossy-resets []})
 
 (defn- by-id [manifest] (into {} (map (juxt :id identity)) (:commits manifest)))
 

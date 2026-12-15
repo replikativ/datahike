@@ -290,26 +290,16 @@
         (dv/delete-branch! conn :two)
         {:c1 c1 :c2 c2 :c3 c3}))))
 
-(deftest verify-commits-catches-a-same-shape-force-branch
-  (testing "by default (:verify-commits? true) every commit inside a line is
-            checked against what the replay gives it, one scan per commit:
-            the replaced commit is cut out and every commit is restored exactly"
+(deftest every-commit-inside-a-line-is-checked
+  (testing "every commit inside a line is checked against what the replay
+            gives it, one scan per commit: the replaced commit is cut out and
+            every commit is restored exactly"
     (let [{:keys [ids man error] :as rt} (round-trip same-shape-variants!)]
       (try
         (is (nil? error))
         (is (= {} (commit-diffs rt)))
         (is (some #(= (:c3 ids) (:commit %)) (get-in man [:report :resets]))
             "the commit after the replaced one is a reset")
-        (finally ((:cleanup rt))))))
-  (testing "the opt-out (:verify-commits? false) cannot see it (a case
-            doc/migration.md names): the line passes by counts, the manifest
-            says so, and the import refuses the replaced commit, whose
-            restored state differs from the state digest its entry records"
-    (let [{:keys [ids man error] :as rt} (round-trip same-shape-variants! {:verify-commits? false})]
-      (try
-        (is (some #(= :counts (:inner-check %)) (:lines man)))
-        (is (= :import/graph-state-mismatch (:error (ex-data error))))
-        (is (= (:c2 ids) (:commit (ex-data error))))
         (finally ((:cleanup rt)))))))
 
 ;; ---------------------------------------------------------------------------
@@ -1184,21 +1174,14 @@
       {:c1 c1 :e e})))
 
 (deftest a-backdated-assertion-after-a-purge
-  (testing "by default the commit that held :v 1 is restored with it"
+  (testing "the commit that held :v 1 is restored with it"
     (let [{:keys [ids rep error dst man] :as rt} (round-trip backdated-after-purge!)]
       (try
         (is (nil? error) (str error))
         (is (= [1] (current-values (dv/commit-as-db dst (get-in rep [:commit-map (:c1 ids)])) (:e ids) :v)))
         (is (= {} (commit-diffs rt)))
-        (is (every? #(= :exact (:inner-check %)) (:lines man)))
-        (is (= [] (get-in rep [:verification :counts-only-lines])))
-        (finally ((:cleanup rt))))))
-  (testing "the opt-out's counts cannot see it (a case doc/migration.md
-            names); the import refuses the commit"
-    (let [{:keys [ids error] :as rt} (round-trip backdated-after-purge! {:verify-commits? false})]
-      (try
-        (is (= :import/graph-state-mismatch (:error (ex-data error))))
-        (is (= (:c1 ids) (:commit (ex-data error))))
+        (is (every? (comp not :lossy? :state-digest) (:commits man)))
+        (is (= [] (get-in rep [:verification :lossy-commits])))
         (finally ((:cleanup rt)))))))
 
 (deftest a-store-target-import-builds-no-filesystem-path
@@ -1271,8 +1254,9 @@
         (finally (d/release conn) (d/delete-database cfg))))))
 
 ;; ---------------------------------------------------------------------------
-;; 14. states no replay of the history reproduces: each commit is checked by
-;; its whole state, and restored as its indexes where it must be
+;; 14. states no replay reproduces (written directly, not by a transaction):
+;; the export refuses them, or with :on-unreplayable :cut exports what the
+;; replay reproduces and says what is lost
 
 (defn- tags-schema! [conn]
   (schema! conn)
@@ -1336,111 +1320,157 @@
       (tx! conn 4 [{:k "c"}])
       {:c c :e e})))
 
-(defn- schema-without-a-transaction!
-  "A commit whose stored schema was changed with no datom: `force-branch!`
-   of a database value with an edited schema map."
-  [conn _]
-  (schema! conn)
-  (tx! conn 2 [{:k "a"}])
-  (dv/branch! conn :db :side)
-  (let [p (cid conn)]
-    (dv/force-branch! (assoc-in @conn [:schema :v :db/doc] "changed") :db #{p})
-    (let [changed (cid conn)]
-      (tx! conn 4 [{:k "c"}])
-      {:changed changed})))
+(defn- schema-edited!
+  "A builder of a commit whose stored schema was changed with no datom:
+   `force-branch!` of a database value whose schema map has `value` at
+   `path`."
+  [path value]
+  (fn [conn _]
+    (schema! conn)
+    (tx! conn 2 [{:k "a"}])
+    (dv/branch! conn :db :side)
+    (let [p (cid conn)]
+      (dv/force-branch! (assoc-in @conn (into [:schema] path) value) :db #{p})
+      (let [changed (cid conn)]
+        (tx! conn 4 [{:k "c"}])
+        {:changed changed :head (cid conn)}))))
 
-(defn- schema-diffs
-  "The exported commits whose restored stored schema differs from the
-   source's."
-  [{:keys [man rep src dst]}]
-  (set (for [{:keys [id]} (:commits man)
-             :let [new (get-in rep [:commit-map id])]
-             :when (not= (:schema (dv/commit-as-db src id))
-                         (when new (:schema (dv/commit-as-db dst new))))]
-         id)))
+(def ^:private schema-without-a-transaction! (schema-edited! [:v :db/doc] "changed"))
 
-(defn- restores-exactly [build! k]
-  (let [{:keys [ids man rep error] :as rt} (round-trip build!)]
+(defn- export-refused
+  "Build a source with `build!`, export it with `opts`: the ex-data of the
+   export's failure (nil if it succeeded), and whether a manifest was
+   written."
+  [build! k opts config]
+  (let [cfg (merge (mem-cfg) config)
+        _ (d/create-database cfg)
+        conn (d/connect cfg)
+        ids (build! conn cfg)
+        dir (temp-dir)]
     (try
-      (is (nil? error) (str error))
-      (is (= {} (commit-diffs rt)) "every commit's indexes")
-      (is (= #{} (schema-diffs rt)) "every commit's stored schema")
-      (is (some #(= (get ids k) (:commit %)) (get-in man [:report :resets]))
-          "the commit no replay reproduces is a reset")
-      (is (every? :state-digest (:commits man)))
-      (is (some #{:commit-state} (get-in rep [:verification :checked])))
-      man
-      (finally ((:cleanup rt))))))
+      (let [e (try (m/export-graph conn dir opts) nil (catch Exception e e))]
+        {:data (ex-data e) :want (get ids k)
+         :manifest? (.exists (io/file dir "manifest.edn"))})
+      (finally (d/release conn) (d/delete-database cfg)))))
 
-(defn- line-of [man id]
-  (let [n (:line (some #(when (= id (:id %)) %) (:commits man)))]
-    (some #(when (= n (:line %)) %) (:lines man))))
+(defn- refuses
+  "The export of `build!` fails on the commit named `k`, naming it, its
+   branches and an anomaly, and writes no manifest."
+  ([build! k anomaly] (refuses build! k anomaly {} {}))
+  ([build! k anomaly opts config]
+   (let [{:keys [data want manifest?]} (export-refused build! k opts config)]
+     (is (= :export/graph-unreplayable-commit (:error data)) (pr-str data))
+     (is (= want (:commit data)))
+     (is (some #{:db} (:branches data)) "the branch that reaches it")
+     (when anomaly (is (some #{anomaly} (:anomalies data)) (pr-str (:anomalies data))))
+     (is (seq (:differs data)) "what the replay would differ in")
+     (is (not manifest?) "no manifest"))))
+
+(defn- cut
+  "The export of `build!` with `:on-unreplayable :cut`: the commit named `k`
+   is listed as lossy with what it loses, its state digest is the replay's,
+   and the import restores it as that state and checks every commit."
+  ([build! k] (cut build! k {}))
+  ([build! k config]
+   (let [{:keys [ids man rep error] :as rt} (round-trip build! {:on-unreplayable :cut} {:config config})]
+     (try
+       (is (nil? error) (str error))
+       (let [lossy (some #(when (= (get ids k) (:commit %)) %) (get-in man [:report :lossy-resets]))
+             entry (some #(when (= (get ids k) (:id %)) %) (:commits man))]
+         (is lossy "listed under :lossy-resets")
+         (is (seq (:lost lossy)) "with what it loses")
+         (is (some #{:db} (:branches lossy)))
+         (is (:lossy? (:state-digest entry)))
+         (is (some #{(get ids k)} (get-in rep [:verification :lossy-commits])))
+         (is (contains? (get-in rep [:commit-map]) (get ids k)) "restored"))
+       (is (every? (fn [{:keys [id state-digest]}]
+                     (or (:lossy? state-digest) (not (contains? (commit-diffs rt) id))))
+                   (:commits man))
+           "every commit not listed as lossy is restored exactly")
+       (is (some #{:commit-state} (get-in rep [:verification :checked])))
+       man
+       (finally ((:cleanup rt)))))))
 
 (deftest a-re-assertion-with-an-old-transaction-id
-  (testing "the current datom the history hides is restored, at its commit
-            and after it"
-    (let [{:keys [ids] :as rt} (round-trip reasserted-with-an-old-tx!)
-          man (:man rt)]
-      (try
-        (is (nil? (:error rt)) (str (:error rt)))
-        (is (= ["x"] (current-values (dv/commit-as-db (:dst rt) (get-in rt [:rep :commit-map (:c4 ids)]))
-                                     (:e ids) :tags)))
-        (is (= :raw (:load (line-of man (:c4 ids)))) "restored as its indexes")
-        (finally ((:cleanup rt))))
-      (restores-exactly reasserted-with-an-old-tx! :c4)))
-  (testing "loaded in batches of two datoms, through the scratch branch"
-    (let [rt (round-trip reasserted-with-an-old-tx! {} {:import-opts {:batch-size 2}})]
-      (try
-        (is (nil? (:error rt)) (str (:error rt)))
-        (is (= {} (commit-diffs rt)))
-        (finally ((:cleanup rt))))))
+  (testing "the export refuses the commit"
+    (refuses reasserted-with-an-old-tx! :c4 nil))
+  (testing "under :attribute-refs? too"
+    (refuses reasserted-with-an-old-tx! :c4 nil {} {:attribute-refs? true}))
   (testing "as a head of the fallback dump (each branch on its own)"
-    (let [rt (round-trip reasserted-with-an-old-tx! {:commit-graph? false})]
+    (let [{:keys [data]} (export-refused reasserted-with-an-old-tx! :c4 {:commit-graph? false} {})]
+      (is (= :export/graph-unreplayable-commit (:error data)))))
+  (testing ":cut exports what the replay reproduces"
+    (cut reasserted-with-an-old-tx! :c4))
+  (testing ":cut, imported in batches of two datoms through the scratch branch"
+    (let [rt (round-trip reasserted-with-an-old-tx! {:on-unreplayable :cut} {:import-opts {:batch-size 2}})]
       (try
         (is (nil? (:error rt)) (str (:error rt)))
-        (is (some #(= :raw (:load %)) (:lines (:man rt))))
-        (is (= #{} (set (for [[b c] (:heads (:man rt))
-                              :when (not= (g/snapshot (dv/commit-as-db (:src rt) c))
-                                          (g/snapshot (dv/commit-as-db (:dst rt) (get-in rt [:rep :heads b]))))]
-                          b))))
-        (finally ((:cleanup rt)))))))
-
-(deftest a-commit-whose-indexes-cannot-be-loaded-directly
-  (testing "under :attribute-refs? the indexes are not loaded directly: the
-            commit is exported as its replay, and the import refuses it by
-            its state rather than restoring it wrongly"
-    (let [{:keys [ids error] :as rt} (round-trip reasserted-with-an-old-tx! {}
-                                                 {:config {:attribute-refs? true}})]
-      (try
-        (is (= :import/graph-state-mismatch (:error (ex-data error))))
-        (is (= (:c4 ids) (:commit (ex-data error))))
-        (is (not-any? :load (:lines (:man rt))))
         (finally ((:cleanup rt)))))))
 
 (deftest a-purge-that-leaves-an-orphan-retraction
-  (testing "the retraction whose assertion was purged is restored, and the
-            commits after it replay on top of it"
-    (let [man (restores-exactly purge-leaving-an-orphan! :purged)]
-      (is (= 1 (count (filter #(= :raw (:load %)) (:lines man))))
-          "one commit restored as its indexes, the next replayed on it"))))
+  (testing "the export refuses the commit"
+    (refuses purge-leaving-an-orphan! :purged nil))
+  (testing ":cut exports what the replay reproduces"
+    (cut purge-leaving-an-orphan! :purged)))
 
 (deftest datoms-dated-outside-their-commits
   (testing "a value dated after its commit's max-tx"
-    (restores-exactly dated-ahead! :ahead))
+    (refuses dated-ahead! :ahead :future)
+    (cut dated-ahead! :ahead))
   (testing "a value dated tx0"
-    (restores-exactly dated-at-tx0! :c)))
+    (refuses dated-at-tx0! :c :past)
+    (cut dated-at-tx0! :c)))
 
 (deftest a-schema-changed-without-a-transaction
-  (testing "the stored schema is restored, by a reset that carries it"
-    (let [man (restores-exactly schema-without-a-transaction! :changed)]
-      (is (every? #(nil? (:load %)) (:lines man)) "replayed, not loaded as indexes"))))
+  (testing "the export refuses the commit"
+    (refuses schema-without-a-transaction! :changed :schema))
+  (testing "an edit to a built-in entry is part of the state too"
+    (refuses (schema-edited! [:db/txInstant :db/doc] "edited") :changed nil))
+  (testing "in a database without history (each branch on its own)"
+    (refuses schema-without-a-transaction! :head :schema {} {:keep-history? false}))
+  (testing ":cut exports what the replay reproduces"
+    (cut schema-without-a-transaction! :changed))
+  (testing ":cut without history"
+    (cut schema-without-a-transaction! :head {:keep-history? false})))
+
+(defn- sibling-schema-edits!
+  "Two commits on one parent that differ from it only in a schema edit
+   without a transaction: replayed, both are their parent's state. (The
+   second also differs in its meta: the source's commit id does not cover
+   the schema map, and two values differing in it alone get one id.)"
+  [conn _]
+  (schema! conn)
+  (tx! conn 2 [{:k "a"}])
+  (let [p (cid conn)
+        base @conn]
+    (dv/branch! conn :db :other)
+    (dv/force-branch! (assoc-in base [:schema :v :db/doc] "one") :db #{p})
+    (let [one (cid conn)]
+      (dv/force-branch! (-> base (assoc-in [:schema :v :db/doc] "two") (assoc-in [:meta :note] "two"))
+                        :other #{p})
+      {:one one})))
+
+(deftest two-commits-restored-as-one
+  (testing "the export refuses commits the restore would make one"
+    (let [{:keys [data manifest?]} (export-refused sibling-schema-edits! :one {:on-unreplayable :cut} {})]
+      (is (= :export/graph-commit-collision (:error data)) (pr-str data))
+      (is (= 2 (count (:commits data))))
+      (is (not manifest?))))
+  (testing "an export that missed it: the import refuses the second commit
+            restored under the first one's id"
+    (with-redefs-fn {#'datahike.migrate/assert-distinct-restores! (fn [& _] nil)}
+      (fn []
+        (let [{:keys [error] :as rt} (round-trip sibling-schema-edits! {:on-unreplayable :cut})]
+          (try
+            (is (= :import/graph-commit-collision (:error (ex-data error))) (pr-str (ex-data error)))
+            (is (= 2 (count (:commits (ex-data error)))))
+            (finally ((:cleanup rt)))))))))
 
 (deftest the-import-checks-every-commit-s-state
   (testing "an exporter that predicts wrongly (here: every commit continues
-            its predecessor, none needs its indexes) writes a line that does
-            not reproduce a commit; the import refuses it by its state digest"
-    (with-redefs-fn {#'datahike.migrate/continues? (fn [& _] true)
-                     #'datahike.migrate/needs-raw? (fn [& _] false)}
+            its predecessor) writes a line that does not reproduce a commit;
+            the import refuses it by its state digest"
+    (with-redefs-fn {#'datahike.migrate/continues? (fn [& _] true)}
       (fn []
         (let [{:keys [ids error] :as rt} (round-trip reasserted-with-an-old-tx!)]
           (try

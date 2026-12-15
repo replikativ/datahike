@@ -2239,10 +2239,6 @@
   ;;                   of `old`'s content, keeping `old`'s config, store and
   ;;                   writer. A reset carries its full content, which is not a
   ;;                   delta on the branch head it lands on.
-  ;;   :schema-fn      the source commit's schema, from the schema the records
-  ;;                   produced: a reset carries the schema map it had, which
-  ;;                   a commit can hold without a datom that wrote it. The
-  ;;                   reverse schema is rebuilt from the result.
   ([old entities migration cursor commit-opts]
    (log/debug :datahike/load-entities-migrating {:entity-count (count entities)})
    ;; A dump may put several source transactions in one import batch. If one of
@@ -2341,10 +2337,7 @@
                             ;; noHistory value deleted, an entity purged) is
                             ;; still not handed out again
                             (:max-eid commit-opts) (update :max-eid max (long (:max-eid commit-opts)))
-                            (:max-tx commit-opts) (update :max-tx max (long (:max-tx commit-opts)))
-                            (:schema-fn commit-opts)
-                            (as-> d (let [s ((:schema-fn commit-opts) (:schema d))]
-                                      (assoc d :schema s :rschema (dbu/rschema s))))))
+                            (:max-tx commit-opts) (update :max-tx max (long (:max-tx commit-opts)))))
               :tx-data tx-data
               :tempids tempids
               :tx-meta nil
