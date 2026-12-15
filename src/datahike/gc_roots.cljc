@@ -382,18 +382,18 @@
                 (when on-lost (on-lost e)))]
     (let [done
           (go-loop [interval interval-ms]
-      (if (nil? interval)
+            (if (nil? interval)
         ;; First pass: derive the cadence from the entry itself.
-        (let [reg (<! (roots (:store db) {:sync? false}))]
-          (if (instance? #?(:clj Throwable :cljs js/Error) reg)
-            (fail! reg)
-            (if-let [entry (get reg id)]
-              (recur (quot (or (:ttl-ms entry) DEFAULT_TTL_MS) 3))
-              (fail! (ex-info (str "GC root " id " is gone.") {:type :gc/root-lost :id id})))))
-        (let [[_ port] (alts! [stop (timeout interval)])]
-          (when-not (= port stop)
-            (let [res (<! (renew! db id {:sync? false}))]
-              (if (instance? #?(:clj Throwable :cljs js/Error) res)
-                (fail! res)
-                (recur interval)))))))]
+              (let [reg (<! (roots (:store db) {:sync? false}))]
+                (if (instance? #?(:clj Throwable :cljs js/Error) reg)
+                  (fail! reg)
+                  (if-let [entry (get reg id)]
+                    (recur (quot (or (:ttl-ms entry) DEFAULT_TTL_MS) 3))
+                    (fail! (ex-info (str "GC root " id " is gone.") {:type :gc/root-lost :id id})))))
+              (let [[_ port] (alts! [stop (timeout interval)])]
+                (when-not (= port stop)
+                  (let [res (<! (renew! db id {:sync? false}))]
+                    (if (instance? #?(:clj Throwable :cljs js/Error) res)
+                      (fail! res)
+                      (recur interval)))))))]
       (fn stop-renewal! [] (close! stop) done))))
