@@ -3194,12 +3194,7 @@
                                    #?(:clj (catch ClassCastException _ false))
                                    #?(:clj (catch IllegalArgumentException _ false)
                                       :cljs (catch :default e
-                                              (let [d (ex-data e)]
-                                                (if (or (resource/limit-exceeded? e)
-                                                        (:datahike/canceled d)
-                                                        (= :datahike/query-timeout (:type d)))
-                                                  (throw e)
-                                                  false)))))
+                                              (rel/predicate-failure (:fn-sym (nth pred-ops pi)) e))))
                             (recur (inc pi))
                             false))))]
           (if pass?

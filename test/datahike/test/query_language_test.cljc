@@ -221,3 +221,24 @@
     (doseq [disabled? [true false]]
       (binding [q/*disable-planner* disabled? q/*query-result-cache?* false]
         (is (= #{[1] [3]} (d/q query db)))))))
+
+(deftest repeated-index-bounds
+  (let [db (d/db-with (db/empty-db {:flag {:db/index true} :name {:db/index true}})
+                      [{:db/id 1 :flag false :name "A"} {:db/id 2 :flag true :name "B"}])]
+    (doseq [disabled? [true false]
+            [attr lo hi] [[:flag false true] [:name "A" "B"]]
+            [a b] [[lo hi] [hi lo]]
+            [op expected] [['<= #{[1]}] ['>= #{[2]}]]]
+      (binding [q/*disable-planner* disabled? q/*query-result-cache?* false]
+        (is (= expected
+               (d/q [:find '?e :where ['?e attr '?v] [(list op '?v a)] [(list op '?v b)]] db)))))))
+
+(deftest predicate-errors-reach-caller-once
+  (doseq [disabled? [true false]]
+    (let [calls (atom 0)
+          check (fn [_] (swap! calls inc) (throw (ex-info "boom" {:reason ::failed})))]
+      (binding [q/*disable-planner* disabled? q/*query-result-cache?* false
+                qr/*symbol-resolver* {'app/check check}]
+        (is (= ::failed (try (d/q '[:find ?v . :where [?e :id ?v] [(app/check ?v)]] (query-db))
+                             (catch #?(:clj Exception :cljs :default) e (:reason (ex-data e))))))
+        (is (= 1 @calls))))))

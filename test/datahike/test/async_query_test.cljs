@@ -614,3 +614,22 @@
           (is (= expected (d/q query db)))
           (is (= {:value expected :inline? true} (<! (cold/run (run db)))))
           (is (= {:value expected :inline? false} (<! (cold/run (run (:db reader)))))))))))
+
+(deftest-async portable-comparisons-and-deadlines
+  (let [db (d/db-with (db/empty-db {:flag {:db/index true} :name {:db/index true}})
+                      [{:db/id 1 :flag false :name "A"} {:db/id 2 :flag true :name "B"}])
+        snapshot (cold/snapshot-db! db)]
+    (doseq [[query expected]
+            [['[:find ?x ?y :where [?x :name ?a] [?y :name ?b] [(< ?a ?b)]] #{[1 2]}]
+             ['[:find ?x ?y :where [?x :flag ?a] [?y :flag ?b] [(> ?a ?b)]] #{[2 1]}]
+             ['[:find ?x :where [?x :flag ?v] [(<= ?v false)] [(<= ?v true)]] #{[1]}]
+             ['[:find ?x :where [?x :name ?v] [(>= ?v "B")] [(>= ?v "A")]] #{[2]}]]]
+      (let [reader (cold/restore-db snapshot)]
+        (is (= expected (d/q query db)))
+        (is (= expected (:value (<! (cold/run (d/q {:query query :args [(:db reader)] :sync? false}))))))))
+    (let [request {:query names-query :args [db] :timeout 0}]
+      (is (= :datahike/query-timeout
+             (try (d/q request) (catch :default e (:type (ex-data e))))))
+      (is (= :datahike/query-timeout
+             (-> (<! (cold/run (d/q (assoc request :sync? false)))) :error ex-data :type)))
+      (is (= #{[1] [2]} (d/q names-query db))))))

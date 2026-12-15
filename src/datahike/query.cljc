@@ -88,8 +88,8 @@
   "The ambient query deadline in milliseconds. nil means no limit. A query's
    own :timeout may shorten this limit but cannot extend it.
 
-   JVM only in practice: on ClojureScript a query runs synchronously, so
-   the `js/setTimeout` below cannot fire before the query returns."
+   CLJS checks elapsed time during execution and arms a timer while
+   an asynchronous request may be waiting on storage."
   nil)
 
 (def ^:dynamic ^:private *query-cancel* nil)
@@ -159,20 +159,31 @@
         limits (remove nil? [*query-timeout-ms* query-timeout map-timeout])]
     (when (seq limits) (apply min limits))))
 
+#?(:cljs
+   (defn- elapsed-deadline [ms start]
+     (when (some? ms)
+       (let [expired (volatile! nil)]
+         (reify IDeref
+           (-deref [_]
+             (or @expired
+                 (let [elapsed (- (js/performance.now) start)]
+                   (when (>= elapsed ms)
+                     (vreset! expired {:type :datahike/query-timeout
+                                       :timeout-ms ms :elapsed-ms (long elapsed)}))))))))))
+
 (defn- run-with-query-timeout [query-map f]
   (let [timeout-ms (effective-query-timeout query-map)
-        timeout-cell (when (some? timeout-ms) (volatile! nil))
-        started #?(:clj (System/nanoTime) :cljs (.now js/Date))
-        fire! (fn []
-                (vreset! timeout-cell
-                         {:type :datahike/query-timeout
-                          :timeout-ms timeout-ms
-                          :elapsed-ms #?(:clj (long (/ (- (System/nanoTime) started) 1000000))
-                                         :cljs (long (- (.now js/Date) started)))}))
-        scheduled #?(:clj (when timeout-cell
-                            (.schedule query-timeout-scheduler
-                                       ^Runnable fire! (long timeout-ms) TimeUnit/MILLISECONDS))
-                     :cljs (when timeout-cell (js/setTimeout fire! timeout-ms)))
+        #?@(:clj [timeout-cell (when (some? timeout-ms) (volatile! nil))
+                  started (System/nanoTime)
+                  fire! (fn []
+                          (vreset! timeout-cell
+                                   {:type :datahike/query-timeout
+                                    :timeout-ms timeout-ms
+                                    :elapsed-ms (long (/ (- (System/nanoTime) started) 1000000))}))
+                  scheduled (when timeout-cell
+                              (.schedule query-timeout-scheduler
+                                         ^Runnable fire! (long timeout-ms) TimeUnit/MILLISECONDS))]
+            :cljs [timeout-cell (elapsed-deadline timeout-ms (js/performance.now))])
         cancel (combined-cancel [(:cancel query-map) timeout-cell *query-cancel*])]
     (try
       (binding [*query-cancel* cancel
@@ -180,12 +191,13 @@
                 ;; is reached as `(reduce rel/hash-join (:rels ctx))`,
                 ;; with no room to pass the context down.
                 qcancel/*cancel* cancel]
+        #?(:cljs (check-cancel! cancel))
         (let [result (f (assoc query-map :cancel cancel))]
           (check-cancel! cancel)
           result))
       (finally
         #?(:clj (when scheduled (.cancel scheduled false))
-           :cljs (when scheduled (js/clearTimeout scheduled)))))))
+           :cljs nil)))))
 
 (declare -collect collect -resolve-clause resolve-clause raw-q)
 
@@ -1482,7 +1494,7 @@
                                          true (map vector (cons x more) more))
                             :cljs (apply >= x more)))
 
-  #?(:clj Object :cljs object) ;; default
+  #?(:clj Object :cljs default)
   (-strictly-decreasing? [x more] (reduce (fn [res [v1 s2]] (if (neg? (compare  v1 s2))
                                                               res
                                                               (reduced false)))
@@ -2346,10 +2358,7 @@
                                     (try (tuple-pred tuple)
                                          #?(:clj (catch ClassCastException _ false)
                                             :cljs (catch :default e
-                                                    (when (or (cancellation? e)
-                                                              (resource/limit-exceeded? e))
-                                                      (throw e))
-                                                    false))
+                                                    (rel/predicate-failure f e)))
                                          #?(:clj (catch IllegalArgumentException _ false))))]
                     (update production :tuples #(filter safe-pred %)))
                   (assoc production :tuples []))]
@@ -7806,15 +7815,7 @@
      (fn [resolve reject]
        (let [ms (effective-query-timeout query-map)
              start (js/performance.now)
-             timeout (fn [] {:type :datahike/query-timeout :timeout-ms ms
-                             :elapsed-ms (long (- (js/performance.now) start))})
-             expired (volatile! nil)
-             deadline (when ms
-                        (reify IDeref
-                          (-deref [_]
-                            (or @expired
-                                (when (>= (- (js/performance.now) start) ms)
-                                  (vreset! expired (timeout)))))))
+             deadline (elapsed-deadline ms start)
              cancel (combined-cancel [(:cancel query-map) deadline *query-cancel*])
              done? (volatile! false)
              timer (volatile! nil)

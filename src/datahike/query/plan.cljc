@@ -51,8 +51,16 @@
 ;; ---------------------------------------------------------------------------
 ;; Pushdown bound computation
 
-(defn- update-bound [bounds bound-key aggr-fn const-val]
-  (update bounds bound-key (fn [cur] (if cur (aggr-fn cur const-val) const-val))))
+(defn- update-bound [bounds bound-key const-val]
+  ;; false is an inclusive endpoint. Use the same value order as the
+  ;; residual comparison, including for strings, booleans and dates.
+  (let [cur (get bounds bound-key)]
+    (if (or (nil? cur)
+            (if (= :from-v bound-key)
+              (pos? (compare const-val cur))
+              (neg? (compare const-val cur))))
+      (assoc bounds bound-key const-val)
+      bounds)))
 
 (defn pushdown-to-bounds
   "Convert pushdown predicates into tighter datom bounds for index slice.
@@ -69,12 +77,12 @@
        ;; all comparisons/equality fail, while not= succeeds.
        (update bounds :strict-preds (fnil conj []) pred)
        (case op
-         >  (-> (update-bound bounds :from-v max const-val)
+         >  (-> (update-bound bounds :from-v const-val)
                 (update :strict-preds (fnil conj []) pred))
-         >= (update-bound bounds :from-v max const-val)
-         <  (-> (update-bound bounds :to-v min const-val)
+         >= (update-bound bounds :from-v const-val)
+         <  (-> (update-bound bounds :to-v const-val)
                 (update :strict-preds (fnil conj []) pred))
-         <= (update-bound bounds :to-v min const-val)
+         <= (update-bound bounds :to-v const-val)
          (= ==)
          ;; A second equality cannot replace the first. Nor can it erase
          ;; an earlier range. Seek the point and check every other condition

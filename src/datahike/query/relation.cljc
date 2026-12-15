@@ -85,6 +85,14 @@
     (aget ^objects tuple (int idx))
     (get tuple idx)))
 
+#?(:cljs
+   (defn predicate-failure [sym e]
+     ;; Incomparable values can fail an ordinary comparison. User errors,
+     ;; storage failures and structured exceptions must reach the caller.
+     (if (and (contains? analyze/range-ops sym) (nil? (ex-data e)))
+       false
+       (throw e))))
+
 (defn tuple-call
   "Bind static operands once for this execution. Only tuple columns vary by row.
    Arguments retained by a user function stay valid after the next row."
