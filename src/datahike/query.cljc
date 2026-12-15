@@ -2475,7 +2475,7 @@
   (let [[[f & args] out] clause
         _ (analyze/check-fn-args clause args)
         binding (dpi/parse-binding out)
-        #?@(:cljs [within (::within context)])
+        #?@(:cljs [within (when (contains? '#{get-else get-some missing?} f) (::within context))])
         fun (or #?@(:cljs [(when within (async-db-fn f (::read-opts context)))])
                 (get built-ins f)
                 (qr/*symbol-resolver* f)
@@ -7773,7 +7773,9 @@
    (defn- async-call? [sources clause]
      (let [[f source _ & attrs] (first clause)
            forward? (fn [a] (and (keyword? a) (not= :db/id a) (not (dbu/reverse-ref? a))))]
-       (or (and (= 1 (count clause)) (contains? analyze/range-ops f))
+       (or (and (<= 1 (count clause) 2)
+                (not-any? source? (rest (first clause)))
+                (execute/portable-call? f))
            (and (contains? sources source)
                 (case f
                   get-else (and (= 2 (count clause)) (= 2 (count attrs)) (forward? (first attrs)))

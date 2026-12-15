@@ -6603,6 +6603,17 @@
           (rel/->Relation attrs tuples))))))
 
 #?(:cljs
+   (defn portable-call?
+     "Direct expressions with no database access. Never invoke a registered
+      callback during plan admission."
+     [f]
+     (and (symbol? f)
+          (not (contains? '#{get-else get-some missing? q datahike.query/q} f))
+          (or (contains? @registered-built-ins f)
+              (and (identical? qr/*symbol-resolver* qr/safe-symbol-resolver)
+                   (contains? qr/safe-fns f))))))
+
+#?(:cljs
    (defn- async-steps
      "Validate the entire tree before executing a branch. Expand fused
       entity groups into their constituent scans in planner order."
@@ -6617,9 +6628,9 @@
                  (reject!))
                (case (:op op)
                  :pattern-scan op
-                 :function (if (contains? '#{get-else get-some} (:fn-sym op)) op (reject!))
-                 :predicate (if (or (= 'missing? (:fn-sym op))
-                                    (contains? analyze/range-ops (:fn-sym op))) op (reject!))
+                 (:function :predicate)
+                 (if (or (portable-call? (:fn-sym op))
+                         (contains? '#{get-else get-some missing?} (:fn-sym op))) op (reject!))
                  (:or :or-join) (update op :branches #(mapv (fn [p] (async-steps p sources)) %))
                  (:not :not-join) (update op :sub-plan async-steps sources)
                  (reject!)))
@@ -6652,7 +6663,9 @@
                     (within finish-negation ctx op outer result))
 
                   (= :function (:op op))
-                  (await (within bind-by-fn-strict ctx (:clause op)))
+                  (if (contains? '#{get-else get-some} (:fn-sym op))
+                    (await (within bind-by-fn-strict ctx (:clause op)))
+                    (within bind-by-fn-strict ctx (:clause op)))
 
                   (= 'missing? (:fn-sym op))
                   (await (within bind-by-fn-strict ctx (conj (:clause op) '_)))

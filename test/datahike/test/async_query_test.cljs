@@ -633,3 +633,22 @@
       (is (= :datahike/query-timeout
              (-> (<! (cold/run (d/q (assoc request :sync? false)))) :error ex-data :type)))
       (is (= #{[1] [2]} (d/q names-query db))))))
+
+(deftest-async portable-functions
+  (let [db (graph)
+        snapshot (cold/snapshot-db! db)]
+    (doseq [[query expected]
+            [['[:find ?x :where [?e :name "Beth"] [(inc ?e) ?x]] #{[3]}]
+             ['[:find ?x :where [?e :name ?name] [(clojure.string/upper-case ?name) ?x]
+                [(clojure.string/starts-with? ?x "B")]] #{["BETH"]}]
+             ['[:find ?x :where [?e :code "B"] [(vector ?e 0) ?pair] [(first ?pair) ?x]] #{[2]}]
+             ['[:find ?x :where [?e :name "Ada"] [(hash-map :key ?e) ?obj] [(get ?obj :key) ?x]] #{[1]}]
+             ['[:find ?x :where [?e :code "B"] [(clojure.core/inc ?e) ?x]] #{[3]}]
+             ['[:find ?x :where [?e :name "Dana"] [(clojure.math/sqrt ?e) ?x]] #{[2]}]]]
+      (testing (pr-str query)
+        (let [run #(d/q {:query query :args [%] :sync? false})]
+          (is (= expected (d/q query db)))
+          (is (= {:value expected :inline? true} (<! (cold/run (run db)))))
+          (is (= {:value expected :inline? false} (<! (cold/run (run (:db (cold/restore-db snapshot))))))))))
+    (is (= :query/where (try (d/q '[:find ?x :where [(get $ :config) ?x]] db)
+                             (catch :default e (:error (ex-data e))))))))
