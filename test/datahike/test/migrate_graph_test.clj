@@ -285,7 +285,7 @@
                       (spit (str dir "/manifest.edn") (pr-str man))))))))
   (testing "the consistency check switched off: the purged line is replayed on its unpurged start"
     (is (caught? (with-redefs-fn {#'datahike.migrate/passing
-                                  (fn [checks _] (vec (for [[p m] checks :when (:viable? m)] p)))}
+                                  (fn [checks _ _] (vec (for [[p m] checks :when (:viable? m)] p)))}
                    #(export-and-restore-findings m/export-graph (fn [& _]))))))
   (testing "the replay records only the first parent of a merge (and of a reset's line)"
     (let [orig @#'datahike.migrate/replay-commit!]

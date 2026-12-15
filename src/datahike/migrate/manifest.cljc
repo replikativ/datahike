@@ -490,7 +490,7 @@
             (recur (rest events) (boolean (d/datom-added (last event))) (into out event))))
         out))))
 
-(defn- same-eav?
+(defn ^:no-doc same-eav?
   "Whether datoms `p` and `dm` are records of one `[e a v]`, as the index
    orders them."
   [^datahike.datom.Datom p ^datahike.datom.Datom dm]
@@ -586,6 +586,17 @@
     (sequence (net-same-tx-pairs db) (api/datoms (api/history db) :eavt))
     (api/datoms db :eavt)))
 
+(defn ^:no-doc record-fn
+  "The conversion `export-records` applies to each datom it keeps: a datom to
+   the record a dump of `db` carries."
+  [db history?]
+  (let [sys-ents (if (attribute-refs? db) (dbi/-system-entities db) #{})
+        sidents  (system-idents db)
+        sec-read (secondary-only-reader db)
+        renamed  (not-empty (set (keys (dump-timeline db history?))))
+        named    (if history? identity (name-from-the-start db))]
+    (fn [dm] (datom->record db sys-ents sidents sec-read renamed (named dm)))))
+
 (defn export-records
   "Lazy seq of encoded record vectors for `db` (UNSORTED — the external merge sort
    in `export-db` imposes the `(t, kind, e, a, op)` order). Emits only
@@ -594,14 +605,9 @@
    translated (#508/#531) rather than re-inserted — and is a no-op for plain dbs,
    whose bootstrap never appears in :eavt."
   [db {:keys [history?]}]
-  (let [sys-ents (if (attribute-refs? db) (dbi/-system-entities db) #{})
-        sidents  (system-idents db)
-        sec-read (secondary-only-reader db)
-        renamed  (not-empty (set (keys (dump-timeline db history?))))
-        named    (if history? identity (name-from-the-start db))]
-    (->> (export-datoms db history?)
-         (filter (fn [dm] (> (d/datom-tx dm) c/tx0)))
-         (map (fn [dm] (datom->record db sys-ents sidents sec-read renamed (named dm)))))))
+  (->> (export-datoms db history?)
+       (filter (fn [dm] (> (d/datom-tx dm) c/tx0)))
+       (map (record-fn db history?))))
 
 (defn export-records-streaming
   "Lazy seq of encoded records for `db` in a load-safe order WITHOUT sorting (so

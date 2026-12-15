@@ -301,15 +301,14 @@
             "the commit after the replaced one is a reset")
         (finally ((:cleanup rt))))))
   (testing "the opt-out (:verify-commits? false) cannot see it (a case
-            doc/migration.md names): the line passes by counts and the replaced
-            commit is restored with the content of the one after it, and the
-            manifest and the import report say the line was checked by counts"
-    (let [{:keys [ids man rep error] :as rt} (round-trip same-shape-variants! {:verify-commits? false})]
+            doc/migration.md names): the line passes by counts, the manifest
+            says so, and the import refuses the replaced commit, whose
+            restored state differs from the state digest its entry records"
+    (let [{:keys [ids man error] :as rt} (round-trip same-shape-variants! {:verify-commits? false})]
       (try
-        (is (nil? error))
-        (is (= #{(:c2 ids)} (set (keys (commit-diffs rt)))))
         (is (some #(= :counts (:inner-check %)) (:lines man)))
-        (is (seq (get-in rep [:verification :counts-only-lines])))
+        (is (= :import/graph-state-mismatch (:error (ex-data error))))
+        (is (= (:c2 ids) (:commit (ex-data error))))
         (finally ((:cleanup rt)))))))
 
 ;; ---------------------------------------------------------------------------
@@ -1193,11 +1192,12 @@
         (is (every? #(= :exact (:inner-check %)) (:lines man)))
         (is (= [] (get-in rep [:verification :counts-only-lines])))
         (finally ((:cleanup rt))))))
-  (testing "the opt-out's counts cannot see it (a case doc/migration.md names)"
+  (testing "the opt-out's counts cannot see it (a case doc/migration.md
+            names); the import refuses the commit"
     (let [{:keys [ids error] :as rt} (round-trip backdated-after-purge! {:verify-commits? false})]
       (try
-        (is (nil? error))
-        (is (= #{(:c1 ids)} (set (keys (commit-diffs rt)))))
+        (is (= :import/graph-state-mismatch (:error (ex-data error))))
+        (is (= (:c1 ids) (:commit (ex-data error))))
         (finally ((:cleanup rt)))))))
 
 (deftest a-store-target-import-builds-no-filesystem-path
@@ -1268,3 +1268,153 @@
                         "no restored commit holds the value, in its history either"))
                   (finally (d/release conn2) (d/delete-database cfg2)))))))
         (finally (d/release conn) (d/delete-database cfg))))))
+
+;; ---------------------------------------------------------------------------
+;; 14. states no replay of the history reproduces: each commit is checked by
+;; its whole state, and restored as its indexes where it must be
+
+(defn- tags-schema! [conn]
+  (schema! conn)
+  (tx! conn 1 [{:db/ident :tags :db/valueType :db.type/string
+                :db/cardinality :db.cardinality/many}]))
+
+(defn- reasserted-with-an-old-tx!
+  "A card-many value asserted at t2, retracted at t3, asserted again at t4
+   with t2 as its explicit transaction: the current index holds it, the
+   history shows the re-assertion as the original one."
+  [conn _]
+  (tags-schema! conn)
+  (tx! conn 2 [{:k "a" :tags "x"}])
+  (dv/branch! conn :db :side)
+  (let [e (:db/id (d/entity @conn [:k "a"]))
+        t2 (:max-tx @conn)]
+    (tx! conn 3 [[:db/retract e :tags "x"]])
+    (tx! conn 4 [[:db/add e :tags "x" t2]])
+    (let [c4 (cid conn)]
+      (tx! conn 5 [{:k "b"}])
+      {:c4 c4 :e e})))
+
+(defn- purge-leaving-an-orphan!
+  "A value replaced, then the history purged before a cutoff between the
+   two: the retraction of the first value stays, its assertion is gone."
+  [conn _]
+  (schema! conn)
+  (tx! conn 2 [{:k "a" :v 1}])
+  (dv/branch! conn :db :side)
+  (tx! conn 3 [{:k "a" :v 2}])
+  (tx! conn 4 [{:k "b"}])
+  (tx! conn 5 [[:db.history.purge/before (t 3)]])
+  (let [p (cid conn)]
+    (tx! conn 6 [{:k "c"}])
+    {:purged p}))
+
+(defn- dated-ahead!
+  "A value asserted with the id of the NEXT transaction, which then writes
+   other data."
+  [conn _]
+  (schema! conn)
+  (tx! conn 2 [{:k "a"}])
+  (dv/branch! conn :db :side)
+  (let [e (:db/id (d/entity @conn [:k "a"]))
+        t3 (inc (long (:max-tx @conn)))]
+    (tx! conn 3 [[:db/add e :v 7 (inc t3)]])
+    (let [ahead (cid conn)]
+      (tx! conn 4 [{:k "b" :v 1}])
+      (tx! conn 5 [{:k "c"}])
+      {:ahead ahead :e e})))
+
+(defn- dated-at-tx0!
+  "A value asserted with `tx0`, the bootstrap's transaction id."
+  [conn _]
+  (schema! conn)
+  (tx! conn 2 [{:k "a"}])
+  (dv/branch! conn :db :side)
+  (let [e (:db/id (d/entity @conn [:k "a"]))]
+    (tx! conn 3 [[:db/add e :v 7 datahike.constants/tx0]])
+    (let [c (cid conn)]
+      (tx! conn 4 [{:k "c"}])
+      {:c c :e e})))
+
+(defn- schema-without-a-transaction!
+  "A commit whose stored schema was changed with no datom: `force-branch!`
+   of a database value with an edited schema map."
+  [conn _]
+  (schema! conn)
+  (tx! conn 2 [{:k "a"}])
+  (dv/branch! conn :db :side)
+  (let [p (cid conn)]
+    (dv/force-branch! (assoc-in @conn [:schema :v :db/doc] "changed") :db #{p})
+    (let [changed (cid conn)]
+      (tx! conn 4 [{:k "c"}])
+      {:changed changed})))
+
+(defn- schema-diffs
+  "The exported commits whose restored stored schema differs from the
+   source's."
+  [{:keys [man rep src dst]}]
+  (set (for [{:keys [id]} (:commits man)
+             :let [new (get-in rep [:commit-map id])]
+             :when (not= (:schema (dv/commit-as-db src id))
+                         (when new (:schema (dv/commit-as-db dst new))))]
+         id)))
+
+(defn- restores-exactly [build! k]
+  (let [{:keys [ids man rep error] :as rt} (round-trip build!)]
+    (try
+      (is (nil? error) (str error))
+      (is (= {} (commit-diffs rt)) "every commit's indexes")
+      (is (= #{} (schema-diffs rt)) "every commit's stored schema")
+      (is (some #(= (get ids k) (:commit %)) (get-in man [:report :resets]))
+          "the commit no replay reproduces is a reset")
+      (is (every? :state-digest (:commits man)))
+      (is (some #{:commit-state} (get-in rep [:verification :checked])))
+      man
+      (finally ((:cleanup rt))))))
+
+(defn- line-of [man id]
+  (let [n (:line (some #(when (= id (:id %)) %) (:commits man)))]
+    (some #(when (= n (:line %)) %) (:lines man))))
+
+(deftest a-re-assertion-with-an-old-transaction-id
+  (testing "the current datom the history hides is restored, at its commit
+            and after it"
+    (let [{:keys [ids] :as rt} (round-trip reasserted-with-an-old-tx!)
+          man (:man rt)]
+      (try
+        (is (nil? (:error rt)) (str (:error rt)))
+        (is (= ["x"] (current-values (dv/commit-as-db (:dst rt) (get-in rt [:rep :commit-map (:c4 ids)]))
+                                     (:e ids) :tags)))
+        (is (= :raw (:load (line-of man (:c4 ids)))) "restored as its indexes")
+        (finally ((:cleanup rt))))
+      (restores-exactly reasserted-with-an-old-tx! :c4))))
+
+(deftest a-purge-that-leaves-an-orphan-retraction
+  (testing "the retraction whose assertion was purged is restored, and the
+            commits after it replay on top of it"
+    (let [man (restores-exactly purge-leaving-an-orphan! :purged)]
+      (is (= 1 (count (filter #(= :raw (:load %)) (:lines man))))
+          "one commit restored as its indexes, the next replayed on it"))))
+
+(deftest datoms-dated-outside-their-commits
+  (testing "a value dated after its commit's max-tx"
+    (restores-exactly dated-ahead! :ahead))
+  (testing "a value dated tx0"
+    (restores-exactly dated-at-tx0! :c)))
+
+(deftest a-schema-changed-without-a-transaction
+  (testing "the stored schema is restored, by a reset that carries it"
+    (let [man (restores-exactly schema-without-a-transaction! :changed)]
+      (is (every? #(nil? (:load %)) (:lines man)) "replayed, not loaded as indexes"))))
+
+(deftest the-import-checks-every-commit-s-state
+  (testing "an exporter that predicts wrongly (here: every commit continues
+            its predecessor, none needs its indexes) writes a line that does
+            not reproduce a commit; the import refuses it by its state digest"
+    (with-redefs-fn {#'datahike.migrate/continues? (fn [& _] true)
+                     #'datahike.migrate/needs-raw? (fn [& _] false)}
+      (fn []
+        (let [{:keys [ids error] :as rt} (round-trip reasserted-with-an-old-tx!)]
+          (try
+            (is (= :import/graph-state-mismatch (:error (ex-data error))))
+            (is (= (:c4 ids) (:commit (ex-data error))))
+            (finally ((:cleanup rt)))))))))
