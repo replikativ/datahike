@@ -7195,6 +7195,14 @@
           (:rels context))))
 
 #?(:cljs
+   (defn- scope-prefix [clause]
+     (when (seq? clause)
+       (case (first clause)
+         (or not and) 1
+         (or-join not-join) 2
+         nil))))
+
+#?(:cljs
    (defn- resolve-scan-ids [sources clauses read-opts]
      ;; Resolve only entity-bearing positions. A keyword in an ordinary
      ;; value slot is data. Keep the original clause arity and wildcards.
@@ -7204,6 +7212,11 @@
           (let [src (when (source-prefixed-clause? clause) (first clause))
                 db (get sources (or src '$))
                 clause (if src (subvec clause 1) clause)
+                prefix (scope-prefix clause)
+                clause (if prefix
+                         (let [body (await (resolve-scan-ids sources (drop prefix clause) read-opts))]
+                           (apply list (concat (take prefix clause) body)))
+                         clause)
                 pattern? (analyze/data-pattern? clause)
                 [e a v tx] clause
                 clause (if (and pattern? (keyword? a) (:attribute-refs? (dbi/-config db)))
@@ -7257,7 +7270,7 @@
                     result-demand)
            plan! (fn [clauses ctx]
                    (binding [estimate/*metadata-only?* true
-                             logical/*fuse-optional?* false
+                             logical/*fuse-outer-scans?* false
                              logical/*source-plans* (logical/planning-sources (:sources ctx))]
                      (-> ((if (:ordered-bindings? ctx) create-ordered-binding-plan create-plan-via-ir)
                           db clauses (rel/context-bound-vars ctx) (:rules ctx) (in-card-seed qin))
@@ -7765,16 +7778,19 @@
       bindings. A rejected request must not run a user callback."
      [{:keys [where in]}]
      (let [sources (if in (set (filter source? in)) #{'$})
-           supported? (fn [c]
-                        (let [src (when (source-prefixed-clause? c) (first c))
-                              body (if (and src (vector? c)) (subvec c 1) c)]
-                          (or (and (contains? sources (or src '$))
-                                   (analyze/data-pattern? body)
-                                   (<= 1 (count body) 5)
-                                   (or (= 1 (count body)) (keyword? (second body))
-                                       (symbol? (second body))))
-                              (and (nil? src) (vector? c) (seq? (first c))
-                                   (async-call? sources c)))))]
+           supported? (fn supported? [c]
+                        (if-let [prefix (scope-prefix c)]
+                          (let [body (drop prefix c)]
+                            (and (seq body) (every? supported? body)))
+                          (let [src (when (source-prefixed-clause? c) (first c))
+                                body (if (and src (vector? c)) (subvec c 1) c)]
+                            (or (and (contains? sources (or src '$))
+                                     (analyze/data-pattern? body)
+                                     (<= 1 (count body) 5)
+                                     (or (= 1 (count body)) (keyword? (second body))
+                                         (symbol? (second body))))
+                                (and (nil? src) (vector? c) (seq? (first c))
+                                     (async-call? sources c))))))]
        (when-not (and (seq sources) (not-any? #{'%} in)
                       (= (count sources) (count (filter source? (or in ['$]))))
                       (seq where)

@@ -212,3 +212,12 @@
       (binding [q/*disable-planner* disabled? q/*query-result-cache?* false]
         (is (= n (count (vec (d/q query db)))))
         (is (= 2 (count (set (d/q {:query query :args [db] :limit 2})))))))))
+
+(deftest optional-lookup-needs-outer-entity
+  (let [db (query-db)
+        query '[:find ?e :where [?e :id _]
+                (or-join [?e] (and [(get-else $ ?e :flag true) ?f] [(= ?f false)])
+                         [?e :id "a4"])]]
+    (doseq [disabled? [true false]]
+      (binding [q/*disable-planner* disabled? q/*query-result-cache?* false]
+        (is (= #{[1] [3]} (d/q query db)))))))

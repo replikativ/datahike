@@ -138,7 +138,7 @@
         reader (cold/restore-db (cold/snapshot-db! db))]
     (doseq [source [db (:db reader)]
             [query & inputs] [['[:find ?n :where [?e :name ?n] [(custom/side-effect 1) ?foo]]]
-                              ['[:find ?n :where [?e :name ?n] (not [?e :enabled false])]]]]
+                              ['[:find ?n :where [?e :name ?n] (not [?e :enabled false] [(custom/side-effect 1) ?v])]]]]
       (let [expr (d/q {:query query :args (into [source] inputs) :sync? false})]
         (is (= :query/unsupported-async (-> (<! (cold/run expr)) :error ex-data :error)))))
     (is (empty? @(:reads reader)))))
@@ -588,3 +588,29 @@
     (is (= :entity-id/missing
            (-> (<! (cold/run (d/q {:query query :args [(:db l) (:db r) [:code "B"]]
                                    :limit 0 :sync? false}))) :error ex-data :error)))))
+
+(deftest-async scoped-plans
+  (let [db (graph)
+        snapshot (cold/snapshot-db! db)]
+    (doseq [[query expected]
+            [['[:find ?e :where (or [?e :code "A"] [?e :code "B"])] #{[1] [2]}]
+             ['[:find ?e :where [?e :name _] (not [?e :code _])] #{[4] [5]}]
+             ['[:find ?e :where [?e :name _] (not-join [?e] [?e :code ?x] [?other :name "absent"])]
+              #{[1] [2] [3] [4] [5]}]
+             ['[:find ?e :where [?e :name _] (or-join [?e] [?e :code ?x] [?e :part ?p])]
+              #{[1] [2] [3] [4]}]
+             ['[:find ?e :where (or (and [?e :name _] (not [?e :code _])) [?e :code "B"])] #{[2] [4] [5]}]
+             ['[:find ?e :where [?e :name _] (not (or [?e :code "B"] [?e :code "A"]))] #{[3] [4] [5]}]
+             ['[:find ?e :where [?e :name _] (not [?e :friend [:code "A"]])] #{[1] [3] [4] [5]}]
+             ['[:find ?e :where [?e :name _] (or [?e :friend [:code "B"]] [?e :code "C"])] #{[1] [3]}]
+             ['[:find ?e :where [?e :name _] (not-join [?e] [?e :friend ?f] [(missing? $ ?f :part)])]
+              #{[2] [3] [4] [5]}]
+             ['[:find ?e :where [?e :name _]
+                (or-join [?e] (and [(get-else $ ?e :code "D") ?c] [(= ?c "D")]) [?e :code "B"])]
+              #{[2] [4] [5]}]]]
+      (testing (pr-str query)
+        (let [reader (cold/restore-db snapshot)
+              run #(d/q {:query query :args [%] :sync? false})]
+          (is (= expected (d/q query db)))
+          (is (= {:value expected :inline? true} (<! (cold/run (run db)))))
+          (is (= {:value expected :inline? false} (<! (cold/run (run (:db reader)))))))))))

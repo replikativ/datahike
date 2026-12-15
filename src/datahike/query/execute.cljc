@@ -2964,7 +2964,7 @@
   "Can `sub-plan` execute in its PLANNED ORDER with no outer relations?
 
    A negation's sub-plan is planned believing the outer join vars are bound —
-   true on the Relation path, where `execute-not-join` seeds it with them — so
+   true on the Relation path, where `negation-input` seeds it with them — so
    a cheap op reading one may be ordered first. The fused path runs the same
    ops unseeded, and there that op finds its input unbound: `(not-join [?e]
    (r ?e ?f) [(identity ?e) ?f])` raised \"Cannot resolve any more clauses\"
@@ -5047,7 +5047,7 @@
   ::branch-false)
 
 (defn- or-branch-rel
-  "Run one or/or-join branch and reduce it to a relation over `vars`, or to
+  "Reduce one completed or/or-join branch to a relation over `vars`, or to
    branch-true / branch-false when it has no column among them.
 
    The boolean cases are the ones the const fold creates: `(or-join [?E] [?E
@@ -5055,8 +5055,8 @@
    `[101 :tag :green]`, whose relation has no columns. rel/limit-rel maps
    BOTH outcomes to nil, and nil read as \"no such branch\" — so an
    unsatisfied branch silently made the disjunction TRUE."
-  [db sub-plan branch-ctx vars]
-  (let [rels (:rels (execute-plan sub-plan branch-ctx db))]
+  [branch-ctx vars]
+  (let [rels (:rels branch-ctx)]
     (if (empty? rels)
       ;; Nothing bound and nothing failed — vacuously satisfied. (Also keeps
       ;; `reduce rel/hash-join` off an empty seq, which throws on arity 0.)
@@ -5099,7 +5099,7 @@
   ;; Project to OR's visible vars — critical for rules where branches
   ;; introduce auto-generated temp vars.
   ;;
-  ;; `limit-context` for the same reason `execute-or-join` does it. Without it
+  ;; Use `limit-context` for both or and or-join. Without it
   ;; every branch was handed the FULL relation set, including relations sharing
   ;; no variable with the branch — and `hash-join` on an empty common-attribute
   ;; set degenerates to a Cartesian product (`tuple-key-fn` over zero getters
@@ -5108,40 +5108,23 @@
   ;; duplicate copies survive into the enclosing scope and the next nested OR
   ;; multiplies them again. Three nested OR levels therefore cost |in|^3.
   ;; The previous `(assoc ctx :rels (:rels ctx))` was a no-op.
-  (let [limited-ctx (rel/limit-context ctx (:vars op))]
+  (let [vars (if (= :or-join (:op op)) (:join-vars op) (:vars op))
+        limited-ctx (rel/limit-context ctx vars)]
     (combine-or-branches
      ctx op
-     (mapv #(or-branch-rel db % limited-ctx (:vars op))
-           (:branches op)))))
+     (mapv #(or-branch-rel (execute-plan % limited-ctx db) vars) (:branches op)))))
 
-(defn- execute-or-join [db op ctx]
-  (let [join-vars (:join-vars op)
-        limited-ctx (rel/limit-context ctx join-vars)]
-    (combine-or-branches
-     ctx op
-     (mapv #(or-branch-rel db % limited-ctx join-vars) (:branches op)))))
+(defn- negation-input [ctx op]
+  ;; Even an all-constant query starts with one empty row to constrain.
+  (let [outer (if (seq (:rels ctx)) (reduce rel/hash-join (:rels ctx)) (rel/unit-rel))
+        seed (assoc ctx :rels [outer])]
+    [outer (if (= :not-join (:op op)) (rel/limit-context seed (:join-vars op)) seed)]))
 
-(defn- execute-not [db op ctx]
-  ;; No relations bound yet — every var the query mentions came from :in as a
-  ;; scalar — does NOT mean "nothing to constrain": the negation is still a gate
-  ;; over the single (empty) row the query has so far. Bailing out here dropped
-  ;; the clause and returned rows it should have excluded. The unit relation is
-  ;; hash-join's identity, so seeding it leaves the normal path untouched.
-  (let [ctx (cond-> ctx (empty? (:rels ctx)) (assoc :rels [(rel/unit-rel)]))]
-    (let [join-rel (reduce rel/hash-join (:rels ctx))
-          neg-ctx (execute-plan (:sub-plan op) (assoc ctx :rels [join-rel]) db)
-          neg-join (when (and neg-ctx (seq (:rels neg-ctx)))
-                     (reduce rel/hash-join (:rels neg-ctx)))
-          result (if neg-join (rel/subtract-rel join-rel neg-join) join-rel)]
-      (assoc ctx :rels [result]))))
-
-(defn- execute-not-join [db op ctx]
-  ;; See execute-not: an all-const context is one empty row, not "no rows".
-  (let [ctx (cond-> ctx (empty? (:rels ctx)) (assoc :rels [(rel/unit-rel)]))]
+(defn- finish-negation [ctx op join-rel neg-ctx]
+  (if (= :not (:op op))
+    (let [matches (when (seq (:rels neg-ctx)) (reduce rel/hash-join (:rels neg-ctx)))]
+      (assoc ctx :rels [(if matches (rel/subtract-rel join-rel matches) join-rel)]))
     (let [join-vars (:join-vars op)
-          join-rel (reduce rel/hash-join (:rels ctx))
-          limited-ctx (rel/limit-context (assoc ctx :rels [join-rel]) join-vars)
-          neg-ctx (execute-plan (:sub-plan op) limited-ctx db)
           neg-rels (:rels neg-ctx)
           ;; Satisfiability is decided on the FULL negation, before projecting
           ;; to the join vars: `limit-context` drops every relation with no
@@ -5170,6 +5153,10 @@
         (assoc ctx :rels [(rel/->Relation (:attrs join-rel) [])])
 
         :else (assoc ctx :rels [join-rel])))))
+
+(defn- execute-not [db op ctx]
+  (let [[outer seed] (negation-input ctx op)]
+    (finish-negation ctx op outer (execute-plan (:sub-plan op) seed db))))
 
 ;; ---------------------------------------------------------------------------
 ;; Recursive rule execution (semi-naive fixpoint with clause versions)
@@ -6621,54 +6608,76 @@
           (rel/->Relation attrs tuples))))))
 
 #?(:cljs
-   (defn execute-plan-async
-     "Open one scan at a time. Unfuse ordinary entity groups into the
-      planner's ordered scans. All joins, predicates and projections still
-      use the relation engine. Reject the entire plan before executing it
-      if a step needs an unsupported kind of read."
-     [plan context db find-vars requested within]
+   (defn- async-steps
+     "Validate the entire tree before executing a branch. Expand fused
+      entity groups into their constituent scans in planner order."
+     [plan sources]
      (let [ops (:ops (relation-plan plan))
-           steps (into [] (mapcat (fn [op]
-                                    (if (= :entity-group (:op op))
-                                      (cons (:scan-op op) (:merge-ops op))
-                                      [op]))) ops)
+           reject! #(throw (ex-info "Unsupported asynchronous plan"
+                                    {:error :query/unsupported-async :ops (mapv :op ops)}))]
+       (when (or (empty? ops) (:has-passthrough? plan)) (reject!))
+       (mapv (fn [op]
+               (when (or (:optional? op) (:anti? op)
+                         (and (:source op) (not (contains? sources (:source op)))))
+                 (reject!))
+               (case (:op op)
+                 :pattern-scan op
+                 :function (if (contains? '#{get-else get-some} (:fn-sym op)) op (reject!))
+                 :predicate (if (or (= 'missing? (:fn-sym op))
+                                    (contains? analyze/range-ops (:fn-sym op))) op (reject!))
+                 (:or :or-join) (update op :branches #(mapv (fn [p] (async-steps p sources)) %))
+                 (:not :not-join) (update op :sub-plan async-steps sources)
+                 (reject!)))
+             (mapcat (fn [op]
+                       (if (= :entity-group (:op op))
+                         (cons (:scan-op op) (:merge-ops op))
+                         [op])) ops)))))
+
+#?(:cljs
+   (defn- run-steps [steps context db demand within]
+     (async
+      (loop [ctx context remaining (seq steps)]
+        (if-let [op (first remaining)]
+          (let [source (if-let [src (:source op)] (get (:sources ctx) src) db)
+                next-ctx
+                (cond
+                  (#{:or :or-join} (:op op))
+                  (let [vars (if (= :or-join (:op op)) (:join-vars op) (:vars op))
+                        seed (within rel/limit-context ctx vars)
+                        outcomes (loop [xs (seq (:branches op)) acc []]
+                                   (if xs
+                                     (let [branch (await (run-steps (first xs) seed source nil within))]
+                                       (recur (next xs) (conj acc (within or-branch-rel branch vars))))
+                                     acc))]
+                    (within combine-or-branches ctx op outcomes))
+
+                  (#{:not :not-join} (:op op))
+                  (let [[outer seed] (within negation-input ctx op)
+                        result (await (run-steps (:sub-plan op) seed source nil within))]
+                    (within finish-negation ctx op outer result))
+
+                  (= :function (:op op))
+                  (await (within bind-by-fn-strict ctx (:clause op)))
+
+                  (= 'missing? (:fn-sym op))
+                  (await (within bind-by-fn-strict ctx (conj (:clause op) '_)))
+
+                  (= :pattern-scan (:op op))
+                  (let [rows (await (within async-scan source op (:cancel ctx) demand))
+                        slots (entity-slots-for-clauses source (:clause op) nil)
+                        ids (await (within rel/prepare-join-ids source (:rels ctx) slots
+                                           (:datahike.query/read-opts ctx)))]
+                    (within attach-scan ctx source op rows ids))
+                  :else (within execute-plan {:ops [op]} ctx db))]
+            (recur next-ctx (next remaining)))
+          ctx)))))
+
+#?(:cljs
+   (defn execute-plan-async [plan context db find-vars requested within]
+     (let [steps (async-steps plan (:sources context))
            demand (when (= 1 (count steps))
-                    (safe-direct-demand requested steps steps find-vars nil))
-           cancel (:cancel context)]
-       (when-not (and (seq steps) (not (:has-passthrough? plan))
-                      (every? (fn [op]
-                                (and (not (:optional? op)) (not (:anti? op))
-                                     (or (nil? (:source op)) (contains? (:sources context) (:source op)))
-                                     (case (:op op)
-                                       :pattern-scan true
-                                       :function (contains? '#{get-else get-some} (:fn-sym op))
-                                       :predicate (or (= 'missing? (:fn-sym op))
-                                                      (contains? analyze/range-ops (:fn-sym op)))
-                                       false)))
-                              steps))
-         (throw (ex-info "Unsupported asynchronous plan"
-                         {:error :query/unsupported-async :ops (mapv :op ops)})))
-       (async
-        (loop [ctx context remaining (seq steps)]
-          (if-let [op (first remaining)]
-            (let [next-ctx
-                  (cond
-                    (= :function (:op op))
-                    (await (within bind-by-fn-strict ctx (:clause op)))
-
-                    (= 'missing? (:fn-sym op))
-                    (await (within bind-by-fn-strict ctx (conj (:clause op) '_)))
-
-                    (= :pattern-scan (:op op))
-                    (let [source (if-let [src (:source op)] (get (:sources ctx) src) db)
-                          rows (await (within async-scan source op cancel demand))
-                          slots (entity-slots-for-clauses source (:clause op) nil)
-                          ids (await (within rel/prepare-join-ids source (:rels ctx) slots
-                                             (:datahike.query/read-opts ctx)))]
-                      (within attach-scan ctx source op rows ids))
-                    :else (within execute-plan {:ops [op]} ctx db))]
-              (recur next-ctx (next remaining)))
-            ctx))))))
+                    (safe-direct-demand requested steps steps find-vars nil))]
+       (run-steps steps context db demand within))))
 
 (defn execute-plan
   "Execute a query plan with adaptive replanning.
@@ -7004,10 +7013,8 @@
                       ;; run the function now; mark probed so we don't re-probe.
                         (recur (run-fn ctx op) plan (inc idx))))))
 
-                :or (recur (execute-or op-db op ctx) plan (inc idx))
-                :or-join (recur (execute-or-join op-db op ctx) plan (inc idx))
-                :not (recur (execute-not op-db op ctx) plan (inc idx))
-                :not-join (recur (execute-not-join op-db op ctx) plan (inc idx))
+                (:or :or-join) (recur (execute-or op-db op ctx) plan (inc idx))
+                (:not :not-join) (recur (execute-not op-db op ctx) plan (inc idx))
 
                 :rule-lookup
                 (let [;; Harvest the demand this lookup places on the accumulator

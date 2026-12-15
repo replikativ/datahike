@@ -1397,7 +1397,11 @@
     (:entity-group :pattern-scan)
     (let [scans (cons (:scan-op op) (:merge-ops op))
           all-clauses (filter some? (cons (:clause op) (map :clause scans)))]
-      (into #{} (filter analyze/free-var?) (mapcat seq all-clauses)))
+      ;; A standalone optional lookup consumes its entity. A group has
+      ;; a mandatory driver that really does produce the entity.
+      (if (:optional? op)
+        (into #{} (filter analyze/free-var?) (drop 2 (:clause op)))
+        (into #{} (filter analyze/free-var?) (mapcat seq all-clauses))))
 
     :function
     (into #{} (filter analyze/free-var?) (analyze/extract-vars (:binding op)))

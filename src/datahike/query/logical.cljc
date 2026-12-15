@@ -26,8 +26,8 @@
   '$)
 
 #?(:cljs
-   (def ^:dynamic *fuse-optional?*
-     "Only fuse get-else when the executor supports optional index merges."
+   (def ^:dynamic *fuse-outer-scans?*
+     "Only fuse get-else and negation when the executor supports outer and anti merges."
      true))
 
 (def ^:dynamic *source-plans*
@@ -226,7 +226,7 @@
                   ;; Function binding → LBind (or LOptionalScan for get-else)
                   :function
                   (if (and (= 'get-else (:fn-sym ci))
-                           #?@(:cljs [*fuse-optional?*])
+                           #?@(:cljs [*fuse-outer-scans?*])
                            (or (= '$ *implicit-source*) (= *implicit-source* (first (:args ci))))
                            ;; Preserve legacy `get-else` semantics: a nil
                            ;; default is rejected at runtime with
@@ -411,7 +411,8 @@
          foldable-nots
          (reduce
           (fn [acc not-entry]
-            (if (and (nil? (:ir-node not-entry))  ;; not already an IR node from AND flattening
+            (if (and #?@(:cljs [*fuse-outer-scans?*])
+                     (nil? (:ir-node not-entry))  ;; not already an IR node from AND flattening
                      (foldable-not? not-entry scan-groups bound-vars var->clause-idxs))
               (let [sub-ci (analyze/classify-clause (first (:sub-clauses (:ci not-entry))))
                     anti-scan (make-scan sub-ci nil)]
