@@ -4,8 +4,51 @@
             [clojure.core.async :refer [<!]]
             [datahike.api :as d]
             [datahike.db :as db]
+            [datahike.query :as q]
+            [org.replikativ.persistent-sorted-set :as pss]
             [datahike.test.async #?(:clj :refer :cljs :refer-macros) [deftest-async]]
             [datahike.test.read-parity :as parity :refer [check-reads graph reach-rules]]))
+
+(defn- counted-attributes [db [query expected & args]]
+  (let [attrs (atom #{})
+        count-slice pss/count-slice]
+    (binding [q/*query-result-cache?* false q/*disable-planner* false]
+      (with-redefs [pss/count-slice (fn
+                                      ([index from to cmp]
+                                       (swap! attrs conj (:a from))
+                                       (count-slice index from to cmp))
+                                      #?(:cljs ([index from to cmp opts]
+                                                (swap! attrs conj (:a from))
+                                                (count-slice index from to cmp opts))))]
+        (is (= expected (apply d/q query (db/new-snapshot db) args)))))
+    @attrs))
+
+(deftest-async unique-key-projection
+  (let [db (graph)
+        literal '[:find ?n :where [?e :code "A"] [?e :name ?n]]
+        scalar '[:find ?n :in $ ?code :where [?e :name ?n] [?e :code ?code]]
+        coll '[:find ?n :in $ [?code ...] :where [?e :name ?n] [?e :code ?code]]
+        nonunique '[:find ?k :where [?e :part 4] [?e :code ?k]]
+        many '[:find ?tag :where [?e :code "A"] [?e :tags ?tag]]
+        point [[literal #{["Ada"]}] [scalar #{["Ada"]} "A"]
+               [scalar #{["Beth"]} "B"] [scalar #{} "absent"]]
+        ordinary [[coll #{["Ada"] ["Beth"]} ["A" "B"]] [many #{["a"] ["b"] ["c"]}]
+                  [nonunique #{["A"]}]]]
+    ;; Cover compilation and refreshing a cached plan on a new snapshot.
+    (doseq [request point] (is (empty? (counted-attributes db request)) (str request)))
+    (doseq [request ordinary] (is (seq (counted-attributes db request)) (str request)))
+    (is (true? (<! (check-reads db (into point ordinary)))))))
+
+(deftest-async ordered-stage-output-is-not-a-scalar-input
+  (let [db (d/db-with (db/empty-db {:owner {:db/valueType :db.type/ref :db/unique :db.unique/identity}
+                                    :link {:db/valueType :db.type/ref}})
+                      [{:db/id 1 :owner 4 :name "A" :link 5}
+                       {:db/id 2 :owner 5 :name "B" :link 4}])
+        request ['[:find ?n :where [?a :link ?u] [(identity ?u) ?v]
+                   [?e :owner ?v] [?e :name ?n]] #{["A"] ["B"]}]]
+    ;; The last stage receives two ?v values. It still needs ordinary costing.
+    (is (contains? (counted-attributes db request) :name))
+    (is (true? (<! (check-reads db [request]))))))
 
 (deftest-async dependent-scans
   (is (true? (<! (check-reads (graph)
@@ -230,7 +273,9 @@
 
 (deftest-async history-events
   (let [[db t1 t2] (parity/timeline)
-        cases [['[:find ?v ?tx ?op :where [1 :name ?v ?tx ?op]]
+        ;; A point estimate must never truncate historical versions.
+        cases [['[:find ?n :where [?e :code "A"] [?e :name ?n]] #{["Ada"] ["Alice"]}]
+               ['[:find ?v ?tx ?op :where [1 :name ?v ?tx ?op]]
                 #{["Ada" t1 true] ["Ada" t2 false] ["Alice" t2 true]}]
                ['[:find ?v ?tx ?at :where [1 :name ?v ?tx false] [?tx :db/txInstant ?at]]
                 #{["Ada" t2 parity/second-instant]}]

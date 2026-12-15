@@ -971,22 +971,47 @@
 ;; ---------------------------------------------------------------------------
 ;; Entity group construction from LEntityJoin
 
+(defn- unique-projection?
+  "One indexed key and one unconstrained single-valued projection. With no
+   competing joins, counting either attribute cannot improve the driver choice.
+   This is a cost hint only, never a limit on the rows a view may return."
+  [db scans bound-vars]
+  (when (and (= 2 (count scans)) (:avet db))
+    (let [[x y] scans
+          bound-value? (fn [v] (or (and (some? v) (not (symbol? v)))
+                                   (contains? *scalar-input-vars* v)))
+          [key-scan projection] (if (bound-value? (:v x)) [x y] [y x])
+          e (:e key-scan)
+          v (:v projection)
+          a (:a key-scan)]
+      (and (bound-value? (:v key-scan))
+           (analyze/free-var? v) (not= v e)
+           (not (contains? bound-vars v)) (not (contains? bound-vars e))
+           (every? #(and (instance? datahike.query.ir.LScan %)
+                         (= 3 (count (:clause %))) (keyword? (:a %))) scans)
+           (dbu/is-attr? db a :db/unique) (dbu/indexing? db a)
+           (not (dbu/multival? db (:a projection)))))))
+
 (defn- lower-entity-join
   "Lower an LEntityJoin to an :entity-group physical op.
    - Builds pattern-scan ops for each scan via plan/plan-pattern-op
    - Applies DP merge ordering
    - Sorts anti-merges by selectivity
    - Computes output cardinality estimate"
-  [^datahike.query.ir.LEntityJoin ej db pushdowns consumed-acc bound-vars]
+  [^datahike.query.ir.LEntityJoin ej db pushdowns sole-node? bound-vars]
   (let [scans (.-scans ej)
         anti-scans (.-anti_scans ej)
         source (.-source ej)
+        total (if db (estimate/estimate-total-entities db) plan/default-in-collection-card)
+        point? (and sole-node? (empty? anti-scans) (empty? pushdowns)
+                    (unique-projection? db scans bound-vars))
 
         ;; Build physical pattern-scan ops for each scan
         {scan-ops :ops new-consumed :consumed}
         (reduce
          (fn [acc scan]
-           (let [ci (scan->classified scan)
+           (let [ci (cond-> (scan->classified scan)
+                      point? (assoc ::plan/point-extent (max 2 total)))
                  schema-info (when db (analyze/pattern-schema-info db ci))
                  preds (get pushdowns (:clause ci) [])
                  [op consumed-preds] (plan/plan-pattern-op db ci schema-info preds bound-vars)]
@@ -1009,7 +1034,7 @@
         ;; and pipeline construction to the shared primitive.
         {:keys [op merge-lost-preds]}
         (plan/assemble-entity-group db (.-entity_var ej) source
-                                    scan-ops anti-ops (if db (estimate/estimate-total-entities db) plan/default-in-collection-card))]
+                                    scan-ops anti-ops total)]
 
     {:op (assoc op :merge-lost-preds merge-lost-preds)
      :consumed new-consumed}))
@@ -1305,8 +1330,7 @@
                ;; LEntityJoin → entity-group op
                (instance? datahike.query.ir.LEntityJoin node)
                (let [{:keys [op consumed]}
-                     (lower-entity-join node db pushdowns (:actual-consumed acc)
-                                        bvc)]
+                     (lower-entity-join node db pushdowns (= 1 (count nodes)) bvc)]
                  (-> acc
                      (update :ops conj op)
                      (update :actual-consumed into consumed)))
