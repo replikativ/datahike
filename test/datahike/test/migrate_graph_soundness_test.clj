@@ -46,17 +46,18 @@
    commit ids), export it, import it. `{:ids :man :rep :src :dst :cleanup}`, or
    `:error` when the import threw."
   ([build!] (round-trip build! {}))
-  ([build! export-opts]
-   (let [cfg (mem-cfg)
+  ([build! export-opts] (round-trip build! export-opts {}))
+  ([build! export-opts {:keys [config import-opts]}]
+   (let [cfg (merge (mem-cfg) config)
          _ (d/create-database cfg)
          conn (d/connect cfg)
          ids (build! conn cfg)
          dir (temp-dir)
          man (m/export-graph conn dir export-opts)
-         cfg2 (mem-cfg)
+         cfg2 (merge (mem-cfg) config)
          _ (d/create-database cfg2)
          conn2 (d/connect cfg2)
-         rep (try (m/import-db conn2 dir) (catch Exception e e))]
+         rep (try (m/import-db conn2 dir (or import-opts {})) (catch Exception e e))]
      {:ids ids :man man :dir dir
       :rep (when-not (instance? Exception rep) rep)
       :error (when (instance? Exception rep) rep)
@@ -1386,7 +1387,35 @@
                                      (:e ids) :tags)))
         (is (= :raw (:load (line-of man (:c4 ids)))) "restored as its indexes")
         (finally ((:cleanup rt))))
-      (restores-exactly reasserted-with-an-old-tx! :c4))))
+      (restores-exactly reasserted-with-an-old-tx! :c4)))
+  (testing "loaded in batches of two datoms, through the scratch branch"
+    (let [rt (round-trip reasserted-with-an-old-tx! {} {:import-opts {:batch-size 2}})]
+      (try
+        (is (nil? (:error rt)) (str (:error rt)))
+        (is (= {} (commit-diffs rt)))
+        (finally ((:cleanup rt))))))
+  (testing "as a head of the fallback dump (each branch on its own)"
+    (let [rt (round-trip reasserted-with-an-old-tx! {:commit-graph? false})]
+      (try
+        (is (nil? (:error rt)) (str (:error rt)))
+        (is (some #(= :raw (:load %)) (:lines (:man rt))))
+        (is (= #{} (set (for [[b c] (:heads (:man rt))
+                              :when (not= (g/snapshot (dv/commit-as-db (:src rt) c))
+                                          (g/snapshot (dv/commit-as-db (:dst rt) (get-in rt [:rep :heads b]))))]
+                          b))))
+        (finally ((:cleanup rt)))))))
+
+(deftest a-commit-whose-indexes-cannot-be-loaded-directly
+  (testing "under :attribute-refs? the indexes are not loaded directly: the
+            commit is exported as its replay, and the import refuses it by
+            its state rather than restoring it wrongly"
+    (let [{:keys [ids error] :as rt} (round-trip reasserted-with-an-old-tx! {}
+                                                 {:config {:attribute-refs? true}})]
+      (try
+        (is (= :import/graph-state-mismatch (:error (ex-data error))))
+        (is (= (:c4 ids) (:commit (ex-data error))))
+        (is (not-any? :load (:lines (:man rt))))
+        (finally ((:cleanup rt)))))))
 
 (deftest a-purge-that-leaves-an-orphan-retraction
   (testing "the retraction whose assertion was purged is restored, and the

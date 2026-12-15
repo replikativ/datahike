@@ -4407,17 +4407,6 @@
             (if (<= (long (nth r 3)) (long th)) (dig/add-record acc (mcbor/encode-record r)) acc))
           (dig/accumulator) records))
 
-(defn- retained-digest
-  "The digest of `db`'s history records at or below `th`, without the CURRENT
-   values of `live-attrs` (`:db/noHistory` attributes): those no history
-   records, and they are compared on their own (`nh-new-ok?`, the removals).
-   The history such an attribute retained from before it became noHistory
-   stays in, so a purge of it shows. One scan."
-  [db th live-attrs]
-  (let [tap (digest-tap [th] #{})]
-    (run! #(tap-record! tap %) (export-records db {:history? true}))
-    (dig/finalize (dig/subtract (get @(:accs tap) th) (live-acc (live-records db live-attrs) th)))))
-
 ;; --- the state of a commit ---------------------------------------------------
 
 (def ^:private zero-digest
@@ -4488,8 +4477,14 @@
                    values), `:past` (datoms dated at or before `tx0` that are
                    not the bootstrap). A replay carries a start's anomalies
                    unchanged, and cannot make new ones.
-     :digests      with `:taps {k {:th :live-attrs}}`, per `k` the history
-                   digest `retained-digest` forms
+     :digests      with `:taps {k {:th :live-attrs}}`, per `k` the RETAINED
+                   digest: of the history records at or below `th` (as
+                   `export-records` writes them), without the CURRENT values
+                   of `live-attrs` (`:db/noHistory` attributes), which no
+                   history records and which are compared on their own
+                   (`nh-new-ok?`, the removals). The history such an
+                   attribute retained from before it became noHistory stays
+                   in, so a purge of it shows.
      :schema-txs   with `:predict?`, the transactions of schema records
 
    History-view records are read once, merged from the two scans as
@@ -4594,14 +4589,19 @@
 (defn- continues?
   "Whether replaying the records of `scan`'s commit after `lo` onto its
    predecessor (`prev`, its scan) reproduces its state, as far as the
-   export can tell: the same anomalies (a replay carries them and makes no
-   new ones), no datom dated after its `max-tx`, and a schema that changed
-   only where a schema record was written."
+   export can tell: no datom dated after its `max-tx`, the same datoms dated
+   at or before `tx0` (a replay carries the predecessor's and writes none),
+   and, unless a schema record was written in the range, the same anomalies
+   (a replay carries them and makes no new ones) and the same schema. A
+   schema write can change both legitimately (an attribute that becomes
+   cardinality-many keeps its current value in the temporal index too); there
+   the import's state check is what stands behind the replay."
   [prev scan lo]
-  (and (= (:anomalies prev) (:anomalies scan))
-       (zero? (long (:future scan)))
-       (or (= (get-in prev [:state :schema]) (get-in scan [:state :schema]))
-           (boolean (some #(> (long %) (long lo)) (:schema-txs scan))))))
+  (and (zero? (long (:future scan)))
+       (= (get-in prev [:anomalies :past]) (get-in scan [:anomalies :past]))
+       (or (boolean (some #(> (long %) (long lo)) (:schema-txs scan)))
+           (and (= (:anomalies prev) (:anomalies scan))
+                (= (get-in prev [:state :schema]) (get-in scan [:state :schema]))))))
 
 (defn- start-checks
   "Everything the check needs from each candidate start: its history digest and
@@ -4680,7 +4680,7 @@
        `:db/cardinality` asserted on them), for the manifest;
      * the records per commit, for the manifest;
      * with `buckets?`, an accumulator per commit of the records it adds,
-       for `inner-commits-exact?`;
+       for `inner-commits-exact`;
      * per attribute entity, the transactions inside the line (after
        `floor`) that wrote its `:db/valueType`, `:db/cardinality` or
        `:db/noHistory`, for `cheap-check-sound?`;
@@ -4801,7 +4801,7 @@
         rs))))
 
 (defn- end-digests-of
-  "The end's half of each candidate's check, as `retained-digest` forms it:
+  "The end's half of each candidate's check, the retained digest (`commit-scan`):
    the line scan's digest without the end's current values of the
    candidate's `:live-attrs`."
   [state checks edb]
@@ -4831,21 +4831,24 @@
    ;; import checks after replaying it
    :state-digest state})
 
+(defn- raw-loadable?
+  "Whether a direct load of `db`'s indexes (`export-raw!`) restores all of
+   its state: not where an attribute is a ref (`:attribute-refs?`, whose
+   ident maps the load does not build), a secondary index holds values, or a
+   datom names a blob the dump would have to carry."
+  [db]
+  (not (or (attribute-refs? db)
+           (seq (:secondary-indices db))
+           (mblobs/schema-has-store-refs? db))))
+
 (defn- export-raw!
   "Export `db`'s indexes as they are: its current datoms, then its temporal
    ones, each `[e a v tx added]` (`:current` says how many lead), through
    `line-xform`. For a commit no replay of its history reproduces
-   (`needs-raw?`); the import loads the datoms into the indexes directly.
-   Refused where a direct load would miss state the indexes do not hold."
+   (`needs-raw?`) and whose indexes hold all of its state
+   (`raw-loadable?`); the import loads the datoms into the indexes
+   directly."
   [db dir opts]
-  (when-let [why (cond (attribute-refs? db) "it uses attribute refs (:attribute-refs? true)"
-                       (seq (:secondary-indices db)) "it has secondary indexes"
-                       (mblobs/schema-has-store-refs? db) "it has :db.type/store-ref attributes")]
-    (throw (ex-info (str "export-graph: commit " (dv/commit-id db) " holds a state that replaying its "
-                         "history does not reproduce (a datom dated outside its transactions, a "
-                         "history record without its assertion, or a current datom its history "
-                         "retracts), and it cannot be exported as its indexes either: " why ".")
-                    {:error :export/graph-commit-unrestorable :commit (dv/commit-id db)})))
   (let [state (volatile! {:attrs #{} :counts {}})
         xf (line-xform {:floor nil :checks {} :highs [] :state state
                         :graph-commits (::graph-commits opts)})
@@ -4866,7 +4869,9 @@
 (defn- export-full!
   "Export commit `db` with its full content to line directory `ldir` of
    `dir`: its history (or its current datoms without `history?`) to replay,
-   or, where that does not reproduce it, its indexes (`export-raw!`).
+   or, where that does not reproduce it, its indexes (`export-raw!`) if they
+   hold all of its state (`raw-loadable?`). Else the replay is exported, and
+   the import's state check refuses it if it does not reproduce the commit.
    `{:written :scan :entry-keys}`, the last to merge into the line entry: the
    schema map a reset restores, and for a direct load its shape."
   [db dir ldir history? opts]
@@ -4874,7 +4879,9 @@
    (:sync? opts) *default-sync-translation*
    (go-try-
     (let [scan (commit-scan db {:predict? history?})
-          raw? (needs-raw? scan)
+          ;; where a direct load cannot be used, the replay is exported all
+          ;; the same: the import's state check decides
+          raw? (and (needs-raw? scan) (raw-loadable? db))
           written (if raw?
                     (export-raw! db (fs/join dir ldir) opts)
                     (<?- (export-line! db (fs/join dir ldir)
@@ -4974,8 +4981,10 @@
        another value asserted with the purged one's explicit transaction id
        (`[[:db/purge e a v] [:db/add e a v2 t]]`): the earlier commit is
        restored with the later value.
-   That is why it is not the default. `try-chunk!` runs the exact check
-   (`inner-commits-exact?`, one scan per commit) unless the export opts out,
+   The import refuses such a commit: its restored state differs from the
+   state digest its entry records (`check-state!`). The export cannot tell,
+   which is why this is not the default. `try-chunk!` runs the exact check
+   (`inner-commits-exact`, one read per commit) unless the export opts out,
    and also then whenever a precondition does not hold. Returns true, false,
    or nil when (a) does not hold."
   [store commits ids hist excluded temporal-only opts]
@@ -5004,7 +5013,7 @@
   "The exact check of `:verify-commits? true`: every commit of `ids` but the
    last (the line's end, whose own check covers its history) has the history
    digest that the replay of the line gives it, the end's records at or below
-   the commit's `max-tx`, as `retained-digest` forms them (without the
+   the commit's `max-tx`, as the retained digest forms them (without the
    current values of `live-attrs`), and `continues?` the commit before it
    (the first: `start-scan`). One `commit-scan` per commit, which also
    yields its state (`:exclude` the values written and overwritten inside
@@ -5046,8 +5055,9 @@
 
 (defn- try-chunk!
   "Export the run `ids` of a line as ONE replay from the best candidate start
-   in `cands`: two history scans, the start's and the end's (the export
-   itself). `{:ok part}` when the check passes, else `{:failed choice}` with
+   in `cands`: a read of the start (`commit-scan`), the export of the end and
+   a read of its state, and a read of each commit between (the exact check,
+   or with `:verify-commits? false` its state only). `{:ok part}` when the check passes, else `{:failed choice}` with
    nothing written, `choice` being what `mg/choose-first-parent` made of the
    candidates that passed (nil, `{:first ..}` or `{:ambiguous ..}`)."
   [store commits parents dir ids cands i opts]
@@ -5270,12 +5280,17 @@
        durable pins and refs (`datahike.gc-roots`) that name a commit, when the
        store keeps commit records and history. Each line (a run of commits in
        which each continues the one before; a merge is a line of its own) is
-       read with two history scans, its start's and its end's, and written as
-       the transactions after its start; the snapshot at the end of every
-       line is reproduced exactly, and every commit inside it is checked
-       exactly with one more scan each (`:verify-commits?`). A line whose check fails is checked
-       boundary by boundary, two scans per commit. The captured heads and
-       roots are held by durable `:ref` roots while the export runs.
+       written as the transactions after its start. Every commit's STATE is
+       digested (its current and temporal index datoms, its schema map, its
+       counters: `commit-scan`), stored in its manifest entry, and checked by
+       the import after the commit is replayed. The export predicts, per
+       commit, whether replaying its line reproduces that state, and cuts the
+       line where it does not: such a commit is exported whole (a reset),
+       as its indexes where no replay of its history reproduces it
+       (`export-raw!`). Every commit is read once, the end of a line twice; a
+       line whose check fails is checked boundary by boundary. The captured
+       heads and roots are held by durable `:ref` roots while the export
+       runs.
      * otherwise each selected branch as one independent line from its head:
        its full history, or its current value when the database keeps no
        history (`:report :fallback` says which and why).
@@ -5287,15 +5302,17 @@
                             false does not leave out a pinned commit a head
                             descends from: release the root for that
      :commit-graph?  true   false: each branch as one independent line
-     :verify-commits? true  check every commit inside a line against what
-                            the replay gives it (an id-sensitive digest),
-                            one history scan per commit; a commit that fails
-                            cuts the line. false: line ends are still
-                            verified exactly, the commits inside a line only
-                            by point reads and datom counts, where those can
+     :verify-commits? true  predict for every commit inside a line whether
+                            the replay reproduces it (its history against
+                            the line's, an id-sensitive digest, and its
+                            state, `continues?`); a commit that fails cuts
+                            the line. false: the commits inside a line are
+                            read for their state digest only, and predicted
+                            by point reads and datom counts where those can
                             be trusted (`inner-commits-hold?`, which names
-                            what they miss), else exactly. Each line entry's
-                            `:inner-check` says which.
+                            what they miss), else exactly. What they miss
+                            the import refuses instead of restoring. Each
+                            line entry's `:inner-check` says which.
      :chunk-size :sort-buffer :compression :progress-fn :sync?   as `export-db`
 
    Returns the manifest. Its `:report` names every edge dropped (a keyword
