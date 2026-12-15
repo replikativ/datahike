@@ -212,30 +212,30 @@
    Returns `{:assign {line branch} :temp [branch ..]}`."
   ([manifest] (assign-branches manifest temp-branch))
   ([{:keys [heads roots lines]} temp-of]
-  (let [end-of (into {} (map (fn [l] [(peek (:commits l)) (:line l)])) lines)
-        by-line (into {} (map (fn [l] [(:line l) l])) lines)
-        walk (fn [assign root w]
-               (loop [assign assign, l (get end-of root)]
-                 (if (and l (not (contains? assign l)))
-                   (let [line (get by-line l)]
-                     (recur (assoc assign l w)
-                            (when (= :replay (:kind line)) (get end-of (:start line)))))
-                   assign)))
-        named (concat (when (contains? heads :db) [[:db (get heads :db)]])
-                      (sort-by (comp str key) (dissoc heads :db)))
-        assign (reduce (fn [a [b cid]] (walk a cid b)) {} named)
-        [assign temp] (reduce (fn [[a temp] {:keys [commit]}]
-                                (if (contains? a (get end-of commit))
-                                  [a temp]
-                                  (let [w (temp-of (get end-of commit))]
-                                    [(walk a commit w) (conj temp w)])))
-                              [assign []]
-                              (sort-by (comp str :id) roots))
-        [assign temp] (reduce (fn [[a temp] l]
-                                (if (contains? a (:line l))
-                                  [a temp]
-                                  (let [w (temp-of (:line l))]
-                                    [(walk a (peek (:commits l)) w) (conj temp w)])))
-                              [assign temp]
-                              (reverse lines))]
-    {:assign assign :temp temp})))
+   (let [end-of (into {} (map (fn [l] [(peek (:commits l)) (:line l)])) lines)
+         by-line (into {} (map (fn [l] [(:line l) l])) lines)
+         walk (fn [assign root w]
+                (loop [assign assign, l (get end-of root)]
+                  (if (and l (not (contains? assign l)))
+                    (let [line (get by-line l)]
+                      (recur (assoc assign l w)
+                             (when (= :replay (:kind line)) (get end-of (:start line)))))
+                    assign)))
+         named (concat (when (contains? heads :db) [[:db (get heads :db)]])
+                       (sort-by (comp str key) (dissoc heads :db)))
+         assign (reduce (fn [a [b cid]] (walk a cid b)) {} named)
+         [assign temp] (reduce (fn [[a temp] {:keys [commit]}]
+                                 (if (contains? a (get end-of commit))
+                                   [a temp]
+                                   (let [w (temp-of (get end-of commit))]
+                                     [(walk a commit w) (conj temp w)])))
+                               [assign []]
+                               (sort-by (comp str :id) roots))
+         [assign temp] (reduce (fn [[a temp] l]
+                                 (if (contains? a (:line l))
+                                   [a temp]
+                                   (let [w (temp-of (:line l))]
+                                     [(walk a (peek (:commits l)) w) (conj temp w)])))
+                               [assign temp]
+                               (reverse lines))]
+     {:assign assign :temp temp})))
