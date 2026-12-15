@@ -45,13 +45,23 @@ const rows = await d.q({query: '[:find ?e ?n :where [?e :name ?n]]',
                         args: [db], 'sync?': false});
 ```
 
-The experimental path supports current database snapshots with persistent
-sorted indexes, datom patterns with keyword or variable attributes, joins,
-comparisons, aggregates, and pull expressions. A single default source can
-also take scalar, tuple, collection or relation inputs. Multiple database
-sources can be joined when all inputs are sources. Pull supports nested
-and reverse references, including filtered current snapshots.
-Standalone `pull-many` keeps input order and duplicates and omits missing maps.
+The experimental query path uses current database snapshots with
+persistent sorted indexes. It handles datom patterns, joins, aggregates,
+pull expressions, and scalar, tuple, collection and relation inputs. Each
+source resolves lookup refs against its own snapshot. Projecting the
+input variable keeps the caller's representation. A tuple read from
+storage stays data even if it has the shape of a lookup ref.
+
+The planner can stage a function before a dependent scan. It also supports
+`or`, `or-join`, `not`, `not-join`, and `and` inside branches. Portable
+functions include `get`, `first`, `clojure.string/upper-case` and
+`clojure.math/sqrt`. The CLJS resolver compiles the available functions
+from the shared allowlist. JVM interop and custom resolver functions are
+outside the suspendable subset.
+
+Standalone pull supports nested and reverse references, including filtered
+current snapshots. `pull-many` keeps input order and duplicates and omits
+missing maps. Inside query results, a missing pull keeps its column as nil.
 
 The same relation executor can bind `get-else` and `get-some` and test
 `missing?` with literal forward keyword attributes. Use positive entity
@@ -67,12 +77,29 @@ one matching datom per attribute and respects the indicated source.
       :sync? false})
 ```
 
+Rules on one default database can use fixed pattern scans. For example,
+this expression finds the nonempty paths from entity 1, including paths
+through cycles.
+
+```clojure
+(d/q {:query '[:find ?b :in $ % :where (reach 1 ?b)]
+      :args [db '[[(reach ?a ?b) [?a :friend ?b]]
+                  [(reach ?a ?b) [?a :friend ?c] (reach ?c ?b)]]]
+      :sync? false})
+```
+
+Each recursive call materializes its fixed scans before entering the
+shared fixpoint evaluator. Identical scan plans reuse their rows during
+the call. A bound endpoint can still require reading an entire edge
+relation. Treat this as a memory cost when choosing a query.
+
 Unsupported plans reject with `:query/unsupported-async` in the exception
-data. These include rules, disjunction, negation, other function clauses,
-temporal queries, queries on filtered views and plans requiring ordered
-binding stages or the fallback engine. For example, a function result
-used as an entity in a subsequent scan can require ordered stages. Some input
-combinations require per-row lookup and are also unsupported.
+data. Examples include temporal and filtered query sources, fallback-only
+plans, rules with multiple database sources, and recursive branches that
+require caller-supplied columns or further database functions. Some
+combinations of input slots, literal rule arguments and ordered bindings
+inside nested scopes also require the fallback engine.
+
 The experimental path bypasses the query and plan caches.
 Query deadlines cover suspended reads. Cancellation is cooperative and
 does not abort an outstanding storage request. Async reads can still do

@@ -89,7 +89,7 @@
    (defn predicate-failure [sym e]
      ;; Incomparable values can fail an ordinary comparison. User errors,
      ;; storage failures and structured exceptions must reach the caller.
-     (if (and (contains? analyze/range-ops sym) (nil? (ex-data e)))
+     (if (and (or (contains? analyze/range-ops sym) (#{'before? 'after?} sym)) (nil? (ex-data e)))
        false
        (throw e))))
 
@@ -156,15 +156,21 @@
       still have distinct projected values. An unmatched key stays data."
      [db rels slots opts]
      (let [account (resource/account :join-lookup)
+           check! (:check! opts)
            keys (for [{:keys [attrs tuples]} rels
                       [v idx] attrs
                       :let [slot (get slots v)]
-                      :when (or (= slot :entity) (and (free-var? slot) (contains? attrs slot)))
+                      :when (or (#{:entity :ident :attribute} slot) (and (free-var? slot) (contains? attrs slot)))
                       t tuples
-                      :let [x (tget t idx)
+                      :let [_ (when check! (check!))
+                            x (tget t idx)
                             x (if (array? x) (array-seq x) x)]
-                      :when (or (keyword? x)
-                                (and (lookup-ref-shape? x) (dbu/is-attr? db (first x) :db/unique)))]
+                      :when (if (= slot :attribute)
+                              (and (number? x) (not (:attribute-refs? (dbi/-config db)))
+                                   (integer? x) (<= 1 x constants/emax))
+                              (or (keyword? x)
+                                  (and (not= slot :ident) (lookup-ref-shape? x)
+                                       (dbu/is-attr? db (first x) :db/unique))))]
                   x)]
        (async
         (loop [xs (seq keys) ids {}]
@@ -174,13 +180,26 @@
                 (recur (next xs) ids)
                 (do
                   (when account (resource/reserve! account 2))
-                  (let [eid (try (await (dbu/lookup-entid db x nil opts))
+                  (let [eid (try (if (number? x)
+                                   (:v (first (await (dbi/datoms db :eavt [x :db/ident] (assoc opts :limit 1)))))
+                                   (await (dbu/lookup-entid db x nil opts)))
                                  (catch :default e
                                    (when-not (#{"lookup-ref" "entity-id"}
                                               (some-> (:error (ex-data e)) namespace))
                                      (throw e))))]
                     (recur (next xs) (assoc ids x eid))))))
             ids))))))
+
+(defn input-slots
+  "Caller bindings may denote lookup refs. Stored tuples are plain data,
+   even when their first element happens to be a unique attribute."
+  [slots lookup-vars]
+  (reduce-kv (fn [out v slot]
+               (cond
+                 (contains? lookup-vars v) out
+                 (= slot :entity) (assoc out v :ident)
+                 (free-var? slot) (dissoc out v)
+                 :else out)) slots slots))
 
 (defn entity-slot-value [db db? lookup-refs? eid]
   (cond
@@ -219,7 +238,9 @@
       (and refs? (number? value)) (if (dbi/-ident-for db value) value missing)
       (and (not refs?) (number? value))
       (or (when (and (integer? value) (<= 1 value constants/emax))
-            (:v (first (dbi/datoms db :eavt [value :db/ident]))))
+            #?(:clj (:v (first (dbi/datoms db :eavt [value :db/ident])))
+               :cljs (if *join-ids* (join-entid db value)
+                         (:v (first (dbi/datoms db :eavt [value :db/ident]))))))
           missing)
       (or (sequential? value) #?(:cljs (array? value) :clj false))
       (let [eid (entity-slot-value db true true value)]
@@ -566,6 +587,7 @@
   [context rels]
   (-> (select-keys context [:sources :consts :cancel :settings :rules :literal-values
                             :rule-accumulators :entity-filters
+                            #?@(:cljs [:datahike.query.execute/rule-inputs])
                             ;; The recursive fixpoint's demand sink: a
                             ;; `:rule-lookup` inside a branch SUB-PLAN is where
                             ;; demand is harvested, so dropping it here loses

@@ -1950,15 +1950,24 @@
               (reduce #(assoc %1 %2 entry) info group)))
           {} (rule-graph/components rules (keys rules))))
 
+(defn rule-call-checks
+  "The normalizer already rewrites blanks and repeated variables.
+   Compile literal constraints once, outside the fixpoint loop."
+  [args]
+  (into [] (keep-indexed (fn [i arg]
+                           (when-not (analyze/free-var? arg) [i arg]))) args))
+
 (defn plan-rule-lookup-op
   "Create a plan op for a rule-call inside a recursive branch.
    The :mode is :delta or :main, indicating which accumulator to read from."
   [clause-info mode]
-  (let [[rule-name & call-args] (:clause clause-info)]
+  (let [[rule-name & args] (:clause clause-info)
+        call-args (vec args)]
     {:op :rule-lookup
      :clause (:clause clause-info)
      :rule-name rule-name
-     :call-args (vec call-args)
+     :call-args call-args
+     :checks (rule-call-checks call-args)
      :mode mode
      :vars (:vars clause-info)
      :estimated-card 100}))

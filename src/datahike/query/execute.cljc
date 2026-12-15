@@ -846,13 +846,13 @@
              (aset t 4 (datom/datom-added d))
              t)))
 
-(defn- scan-xf [{:keys [clause index pushdown-preds]} var-map cancel]
+(defn- scan-xf [{:keys [clause index pushdown-preds] :as op} var-map cancel]
   (let [bounds (when (seq pushdown-preds) (plan/pushdown-to-bounds pushdown-preds))
         ground (build-ground-filter clause index)
         strict (when-let [preds (:strict-preds bounds)]
                  (when-let [v (first (keep :var pushdown-preds))]
                    (build-strict-filter preds (get var-map v))))
-        account (resource/account :pattern-scan-output)]
+        account (or #?(:cljs (::rule-account op)) (resource/account :pattern-scan-output))]
     (comp (if ground (filter ground) identity)
           (if strict (filter strict) identity)
           (map (fn [^Datom d]
@@ -5547,6 +5547,15 @@
         (when (.add demand-set v)
           (.add new-batch v))))))
 
+(defn- rule-call-tuples
+  "Match literals before renaming or dropping accumulator columns."
+  [tuples checks]
+  (if (seq checks)
+    (filterv (fn [row]
+               (every? (fn [[i value]] (= (rel/tget row i) value))
+                       checks)) tuples)
+    tuples))
+
 (defn- execute-ground-closure
   "Evaluate E+ from one endpoint. Each round uses the planned edge relation to
    extend the previous round's new endpoints. Only nonempty paths produce answers."
@@ -5662,8 +5671,10 @@
       (execute-ground-closure db ctx (first (:base-plans op)) head-vars call-args ground-pos)
 
       (or (nil? scc-rule-plans) (= :unresolvable pass-rels) demand-unbounded?)
-      ;; No pre-built plans — fall back to legacy
+      ;; A suspendable request cannot fall back to synchronous storage.
       (let [clause (:clause op)]
+        #?(:cljs (when (::rule-inputs ctx)
+                   (throw (ex-info "Unsupported recursive fallback" {:error :query/unsupported-async}))))
         (binding [rel/*implicit-source* db]
           (or (#?(:clj legacy/solve-rule :cljs (rel/get-legacy-fn :solve-rule)) ctx clause)
               (throw (ex-info "Cannot resolve any more clauses — insufficient rule bindings"
@@ -6030,26 +6041,7 @@
             ;; Extract result for the called rule
             called-state (get final-states rule-name)
             main-rel (:main-rel called-state)
-            ;; Post-filter: restrict to tuples matching constant call-args
-            filtered-tuples
-            (if (every? analyze/free-var? call-args)
-              (:tuples main-rel)
-              (let [const-filters (keep-indexed
-                                   (fn [i arg]
-                                     (when-not (analyze/free-var? arg)
-                                       [i arg]))
-                                   call-args)]
-                (filterv (fn [tuple]
-                           (every? (fn [[i expected]]
-                                     (= #?(:clj (if (instance? object-array-class tuple)
-                                                  (aget ^objects tuple (int i))
-                                                  (nth tuple i))
-                                           :cljs (if (array? tuple)
-                                                   (aget tuple i)
-                                                   (nth tuple i)))
-                                        expected))
-                                   const-filters))
-                         (:tuples main-rel))))
+            filtered-tuples (rule-call-tuples (:tuples main-rel) (plan/rule-call-checks call-args))
             ;; Project to only the output vars (free vars from call-args)
             output-vars (vec (filter analyze/free-var? call-args))
             output-indices #?(:clj (int-array (mapv (fn [ov]
@@ -6583,10 +6575,10 @@
                                   [op]))) %))
     plan))
 
-(defn- attach-scan [ctx db op relation #?@(:cljs [ids])]
+(defn- attach-scan [ctx db slots relation #?@(:cljs [ids])]
   (binding [rel/*implicit-source* db
             #?@(:cljs [rel/*join-ids* ids])
-            rel/*pattern-slots* (entity-slots-for-clauses db (:clause op) nil)]
+            rel/*pattern-slots* slots]
     (update ctx :rels rel/collapse-rels relation)))
 
 #?(:cljs
@@ -6614,6 +6606,68 @@
                    (contains? qr/safe-fns f))))))
 
 #?(:cljs
+   (defn- scan-steps [plan]
+     (mapcat (fn [op]
+               (if (= :entity-group (:op op))
+                 (cons (:scan-op op) (:merge-ops op))
+                 [op]))
+             (:ops (relation-plan plan)))))
+
+#?(:cljs
+   (defn- prepare-rule [op reject!]
+     ;; A recursive round can reuse immutable scan results. Compile each
+     ;; static scan to an input of the ordinary fixpoint executor. Reject
+     ;; branches that could perform more reads inside a round.
+     (let [inputs (volatile! {})
+           step (fn [s]
+                  (when (or (:source s) (:optional? s) (:anti? s) (:demand-unbounded? s)) (reject!))
+                  (case (:op s)
+                    :rule-lookup s
+                    (:predicate :function) (if (portable-call? (:fn-sym s)) s (reject!))
+                    :pattern-scan
+                    (let [key (select-keys s [:index :clause :pushdown-preds])]
+                      (vswap! inputs assoc key s)
+                      (assoc s :op ::rule-input ::key key))
+                    (reject!)))
+           branch (fn [plan]
+                    (when (or (:has-passthrough? plan) (seq (:pass-through-vars plan)) (seq (:caller-inputs plan))) (reject!))
+                    (assoc plan :ops (mapv step (scan-steps plan))))
+           prepare #(mapv branch %)
+           plans (into {} (map (fn [[k p]]
+                                 [k (-> p
+                                        (update :base-plans prepare)
+                                        (update :rec-clause-versions prepare))]))
+                       (:scc-rule-plans op))
+           root (get plans (:rule-name op))]
+       (when-not root (reject!))
+       (assoc op :scc-rule-plans plans :base-plans (:base-plans root)
+              :rec-clause-versions (:rec-clause-versions root) ::inputs @inputs))))
+
+#?(:cljs
+   (defn- join-slots [ctx db op]
+     (rel/input-slots (entity-slots-for-clauses db (:clause op) nil) (::lookup-vars ctx))))
+
+#?(:cljs
+   (defn- join-rows [ctx db slots rows within]
+     (async
+      (let [ids (await (within rel/prepare-join-ids db (:rels ctx) slots
+                               (:datahike.query/read-opts ctx)))]
+        (within attach-scan ctx db slots rows ids)))))
+
+#?(:cljs
+   (defn- run-rule [op ctx db within]
+     (let [account (resource/account :rule-inputs)]
+       (async
+        (loop [xs (seq (::inputs op)) inputs {}]
+          (if-let [[key scan] (first xs)]
+            (let [r (await (within async-scan db (assoc scan ::rule-account account) (:cancel ctx) nil))]
+              (recur (next xs) (assoc inputs key r)))
+            (let [seed (assoc ctx :rels [] ::rule-inputs inputs ::lookup-vars #{})
+                  result (within execute-recursive-rule db op seed)
+                  slots ((:datahike.query/rule-slots ctx) (:clause op))]
+              (await (join-rows ctx db slots (first (:rels result)) within)))))))))
+
+#?(:cljs
    (defn- async-steps
      "Validate the entire tree before executing a branch. Expand fused
       entity groups into their constituent scans in planner order."
@@ -6628,16 +6682,14 @@
                  (reject!))
                (case (:op op)
                  :pattern-scan op
+                 :recursive-rule (prepare-rule op reject!)
                  (:function :predicate)
                  (if (or (portable-call? (:fn-sym op))
                          (contains? '#{get-else get-some missing?} (:fn-sym op))) op (reject!))
                  (:or :or-join) (update op :branches #(mapv (fn [p] (async-steps p sources)) %))
                  (:not :not-join) (update op :sub-plan async-steps sources)
                  (reject!)))
-             (mapcat (fn [op]
-                       (if (= :entity-group (:op op))
-                         (cons (:scan-op op) (:merge-ops op))
-                         [op])) ops)))))
+             (scan-steps plan)))))
 
 #?(:cljs
    (defn- run-steps [steps context db demand within]
@@ -6645,8 +6697,13 @@
       (loop [ctx context remaining (seq steps)]
         (if-let [op (first remaining)]
           (let [source (if-let [src (:source op)] (get (:sources ctx) src) db)
+                _ (when (seq (:required-rule-vars op))
+                    (within rel/check-all-bound ctx (:required-rule-vars op) (:clause op)))
                 next-ctx
                 (cond
+                  (= :recursive-rule (:op op))
+                  (await (within run-rule op ctx source within))
+
                   (#{:or :or-join} (:op op))
                   (let [vars (if (= :or-join (:op op)) (:join-vars op) (:vars op))
                         seed (within rel/limit-context ctx vars)
@@ -6672,12 +6729,12 @@
 
                   (= :pattern-scan (:op op))
                   (let [rows (await (within async-scan source op (:cancel ctx) demand))
-                        slots (entity-slots-for-clauses source (:clause op) nil)
-                        ids (await (within rel/prepare-join-ids source (:rels ctx) slots
-                                           (:datahike.query/read-opts ctx)))]
-                    (within attach-scan ctx source op rows ids))
+                        slots (join-slots ctx source op)]
+                    (await (join-rows ctx source slots rows within)))
                   :else (within execute-plan {:ops [op]} ctx db))]
-            (recur next-ctx (next remaining)))
+            (recur (cond-> next-ctx
+                     (= :function (:op op)) (update ::lookup-vars into (analyze/extract-vars (:binding op))))
+                   (next remaining)))
           ctx)))))
 
 #?(:cljs
@@ -6685,7 +6742,7 @@
      (let [steps (async-steps plan (:sources context))
            demand (when (= 1 (count steps))
                     (safe-direct-demand requested steps steps find-vars nil))]
-       (run-steps steps context db demand within))))
+       (run-steps steps (assoc context ::lookup-vars (rel/context-bound-vars context)) db demand within))))
 
 (defn execute-plan
   "Execute a query plan with adaptive replanning.
@@ -6960,7 +7017,7 @@
                                         plan)]
                             (recur ctx' plan' (long (+ idx consumed))))
                           (let [new-rel (execute-pattern-scan op-db op (:cancel ctx) (:rels ctx))
-                                ctx' (attach-scan ctx op-db op new-rel #?@(:cljs [nil]))
+                                ctx' (attach-scan ctx op-db (entity-slots-for-clauses op-db (:clause op) nil) new-rel #?@(:cljs [nil]))
                                 actual-card (count (:tuples new-rel))
                                 plan' (if (and (> (- (count (:ops plan)) idx) 2)
                                                (should-replan? actual-card estimated-card))
@@ -7046,12 +7103,17 @@
                                                                  (when (analyze/free-var? call-var)
                                                                    [call-var (get (:attrs acc-rel) acc-var)])))
                                                          (map vector acc-vars call-args))]
-                                     (rel/->Relation new-attrs (:tuples acc-rel))))]
+                                     (rel/->Relation new-attrs (rule-call-tuples (:tuples acc-rel) (:checks op)))))]
                   (recur (if mapped-rel
                            (update ctx :rels rel/collapse-rels mapped-rel)
                            ctx)
                          plan (inc idx)))
 
+                #?@(:cljs
+                    [::rule-input
+                     (let [r (get (::rule-inputs ctx) (::key op))]
+                       (when-not r (throw (ex-info "Missing recursive input" {:error :query/unsupported-async})))
+                       (recur (attach-scan ctx op-db (join-slots ctx op-db op) r {}) plan (inc idx)))])
                 :recursive-rule
                 (recur (execute-recursive-rule op-db op ctx) plan (inc idx))
 

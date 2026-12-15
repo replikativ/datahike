@@ -1467,32 +1467,32 @@
 (extend-protocol CollectionOrder
 
   #?(:clj Number :cljs number)
-  (-strictly-decreasing? [x more] (apply < x more))
-  (-decreasing? [x more] (apply <= x more))
-  (-strictly-increasing? [x more] (apply > x more))
-  (-increasing? [x more] (apply >= x more))
+  (-strictly-decreasing? [x more] (and #?@(:cljs [(every? number? more)]) (apply < x more)))
+  (-decreasing? [x more] (and #?@(:cljs [(every? number? more)]) (apply <= x more)))
+  (-strictly-increasing? [x more] (and #?@(:cljs [(every? number? more)]) (apply > x more)))
+  (-increasing? [x more] (and #?@(:cljs [(every? number? more)]) (apply >= x more)))
 
   #?(:clj Date :cljs js/Date)
   (-strictly-decreasing? [x more] #?(:clj (reduce (fn [res [d1 d2]] (if (.before ^Date d1 ^Date d2)
                                                                       res
                                                                       (reduced false)))
                                                   true (map vector (cons x more) more))
-                                     :cljs (apply < x more)))
+                                     :cljs (and (every? inst? more) (apply < x more))))
   (-decreasing? [x more] #?(:clj (reduce (fn [res [d1 d2]] (if (.after ^Date d1 ^Date d2)
                                                              (reduced false)
                                                              res))
                                          true (map vector (cons x more) more))
-                            :cljs (apply <= x more)))
+                            :cljs (and (every? inst? more) (apply <= x more))))
   (-strictly-increasing? [x more] #?(:clj (reduce (fn [res [d1 d2]] (if (.after ^Date d1 ^Date d2)
                                                                       res
                                                                       (reduced false)))
                                                   true (map vector (cons x more) more))
-                                     :cljs (apply > x more)))
+                                     :cljs (and (every? inst? more) (apply > x more))))
   (-increasing? [x more] #?(:clj (reduce (fn [res [d1 d2]] (if (.before ^Date d1 ^Date d2)
                                                              (reduced false)
                                                              res))
                                          true (map vector (cons x more) more))
-                            :cljs (apply >= x more)))
+                            :cljs (and (every? inst? more) (apply >= x more))))
 
   #?(:clj Object :cljs default)
   (-strictly-decreasing? [x more] (reduce (fn [res [v1 s2]] (if (neg? (compare  v1 s2))
@@ -3575,10 +3575,10 @@
                              :clj [e a0 v0 tx true])]))
                  [])
         new-rel (rel/->Relation var-map tuples)]
-    ;; The point lookup compares stored tuples as data. Only ident keywords
-    ;; need entity resolution when this pattern joins an existing binding.
     (binding [rel/*implicit-source* source
-              rel/*pattern-slots* (pattern-slots source pattern1 :ident)]
+              rel/*pattern-slots* (if-let [vars (::lookup-vars context)]
+                                    (rel/input-slots (pattern-slots source pattern1 :entity) vars)
+                                    (pattern-slots source pattern1 :ident))]
       (cond-> (update context :rels collapse-rels new-rel)
         (:stats context) (assoc :tmp-stats {:type :lookup})))))
 
@@ -7165,7 +7165,9 @@
   "Legacy engine path: -q → collect → dedup → aggregate/pull."
   [context-in query qfind find-elements all-vars result-arity
    order-spec offset limit stats? qreturnmaps]
-  (let [context-out (-q context-in (:where query))
+  (let [context-in (cond-> context-in
+                     (seq (:rels context-in)) (assoc ::lookup-vars (rel/context-bound-vars context-in)))
+        context-out (-q context-in (:where query))
         resultset (collect context-out all-vars)
         deduped (tuple-set resultset)]
     (with-fn-counts context-out
@@ -7267,6 +7269,20 @@
             (recur (next xs))))))))
 
 #?(:cljs
+   (defn- resolve-rule-scans [ctx opts]
+     ;; Only reached rules are normalized. Their heads declare variables,
+     ;; so only the body clauses can contain index lookup literals.
+     (async
+      (loop [xs (seq (for [[_ rule] (:plan-rule-scopes ctx)
+                           [i branch] (map-indexed vector (get (:rules ctx) rule))]
+                       [rule i branch]))
+             rules (:rules ctx)]
+        (if-let [[rule i [head & body]] (first xs)]
+          (let [body (await (resolve-scan-ids (:sources ctx) body opts))]
+            (recur (next xs) (assoc-in rules [rule i] (into [head] body))))
+          (assoc ctx :rules rules))))))
+
+#?(:cljs
    (defn- async-relation
      [db context query qin qfind find-elements all-vars result-arity order-spec
       offset limit qreturnmaps result-demand]
@@ -7291,12 +7307,66 @@
               where (if (needs-slot-resolution? db where (:sources ctx))
                       (await (resolve-scan-ids (:sources ctx) where read-opts))
                       where)
+              ctx (if (seq (:plan-rule-scopes ctx))
+                    (await (resolve-rule-scans ctx read-opts)) ctx)
               plan (within plan! where ctx)
-              execution (assoc ctx ::within within ::read-opts read-opts)
+              execution (assoc ctx ::within within ::read-opts read-opts
+                               ::rule-slots (fn [call]
+                                              (into {} (for [v (rest call)
+                                                             :when (and (free-var? v)
+                                                                        (contains? (ident-uses db ctx [call] v) :entity))]
+                                                         [v :entity]))))
               out (await (execute/execute-plan-async plan execution db all-vars demand within))
               result (within finish-planned-relation ctx out query qfind find-elements all-vars
                              result-arity nil order-spec offset limit false qreturnmaps)]
           (if (some #(instance? Pull %) find-elements) (with-fn-counts out (await result)) result))))))
+
+#?(:cljs
+   (defn- async-call? [sources clause]
+     (let [[f source _ & attrs] (first clause)
+           forward? (fn [a] (and (keyword? a) (not= :db/id a) (not (dbu/reverse-ref? a))))]
+       (or (and (<= 1 (count clause) 2)
+                (not-any? source? (rest (first clause)))
+                (execute/portable-call? f))
+           (and (contains? sources source)
+                (case f
+                  get-else (and (= 2 (count clause)) (= 2 (count attrs)) (forward? (first attrs)))
+                  get-some (and (= 2 (count clause)) (seq attrs) (every? forward? attrs))
+                  missing? (and (= 1 (count clause)) (= 1 (count attrs)) (forward? (first attrs)))
+                  false))))))
+
+#?(:cljs
+   (defn- validate-async-query!
+     "Check the complete clause and rule trees before evaluating literal
+      bindings or reading storage."
+     [{:keys [where in]} context]
+     (let [sources (if in (set (filter source? in)) #{'$})
+           visited (volatile! #{})
+           supported? (fn supported? [c]
+                        (if-let [prefix (scope-prefix c)]
+                          (let [body (drop prefix c)]
+                            (and (seq body) (every? supported? body)))
+                          (let [src (when (source-prefixed-clause? c) (first c))
+                                body (if (and src (vector? c)) (subvec c 1) c)]
+                            (or (and (seq? c) (nil? src) (rule? context c)
+                                     (= sources #{'$})
+                                     (every? #(or (symbol? %) (number? %) (string? %) (boolean? %)) (rest c))
+                                     (or (contains? @visited (first c))
+                                         (do (vswap! visited conj (first c))
+                                             (every? supported? (mapcat rest (get (:rules context) (first c)))))))
+                                (and (contains? sources (or src '$))
+                                     (analyze/data-pattern? body)
+                                     (<= 1 (count body) 5)
+                                     (or (= 1 (count body)) (keyword? (second body))
+                                         (symbol? (second body))))
+                                (and (nil? src) (vector? c) (seq? (first c))
+                                     (async-call? sources c))))))]
+       (when-not (and (seq sources)
+                      (= (count sources) (count (filter source? (or in ['$]))))
+                      (seq where)
+                      (every? supported? where))
+         (throw (ex-info "Unsupported asynchronous input or clause"
+                         {:error :query/unsupported-async}))))))
 
 (defn- raw-q* [{:keys [query args offset limit order-by stats? count-fns? settings cancel] :as query-map}
                realized-inputs]
@@ -7310,6 +7380,7 @@
                              (Context. [] {} built-in-rules {} settings cancel))
                            (resolve-ins qin args (:where query))
                            (cond-> count-fns? (assoc :count-fns? true))))
+        #?@(:cljs [_ (when (::async? query-map) (validate-async-query! query context-in))])
         user-where (:where query)
         [bindings where] (if (or stats? (and limit (zero? limit)))
                            [nil user-where]
@@ -7770,46 +7841,6 @@
                    result))))))))))
 
 #?(:cljs
-   (defn- async-call? [sources clause]
-     (let [[f source _ & attrs] (first clause)
-           forward? (fn [a] (and (keyword? a) (not= :db/id a) (not (dbu/reverse-ref? a))))]
-       (or (and (<= 1 (count clause) 2)
-                (not-any? source? (rest (first clause)))
-                (execute/portable-call? f))
-           (and (contains? sources source)
-                (case f
-                  get-else (and (= 2 (count clause)) (= 2 (count attrs)) (forward? (first attrs)))
-                  get-some (and (= 2 (count clause)) (seq attrs) (every? forward? attrs))
-                  missing? (and (= 1 (count clause)) (= 1 (count attrs)) (forward? (first attrs)))
-                  false))))))
-
-#?(:cljs
-   (defn- validate-async-query!
-     "Check supported forms before resolving inputs or evaluating literal
-      bindings. A rejected request must not run a user callback."
-     [{:keys [where in]}]
-     (let [sources (if in (set (filter source? in)) #{'$})
-           supported? (fn supported? [c]
-                        (if-let [prefix (scope-prefix c)]
-                          (let [body (drop prefix c)]
-                            (and (seq body) (every? supported? body)))
-                          (let [src (when (source-prefixed-clause? c) (first c))
-                                body (if (and src (vector? c)) (subvec c 1) c)]
-                            (or (and (contains? sources (or src '$))
-                                     (analyze/data-pattern? body)
-                                     (<= 1 (count body) 5)
-                                     (or (= 1 (count body)) (keyword? (second body))
-                                         (symbol? (second body))))
-                                (and (nil? src) (vector? c) (seq? (first c))
-                                     (async-call? sources c))))))]
-       (when-not (and (seq sources) (not-any? #{'%} in)
-                      (= (count sources) (count (filter source? (or in ['$]))))
-                      (seq where)
-                      (every? supported? where))
-         (throw (ex-info "Unsupported asynchronous input or clause"
-                         {:error :query/unsupported-async}))))))
-
-#?(:cljs
    (defn- run-async-query
      "Fresh state on every invocation. A parked read can outlive the timer.
       Check elapsed time in CPU loops too, where a JS timer cannot run."
@@ -7832,7 +7863,6 @@
                        (finish resolve result))]
          (try
            (check-cancel! cancel)
-           (validate-async-query! (:query query-map))
            (when ms
              ;; JS timers have a signed 32-bit delay and may fire early.
              (letfn [(arm! []
