@@ -4802,8 +4802,6 @@
    ;; import checks after replaying it
    :state-digest state})
 
-
-
 (declare replay-commit! line-end-digest)
 
 (defn- replayed-scan
@@ -4954,7 +4952,6 @@
               (recur (inc k) acc scan th (conj scans (dissoc scan :digests)))
               nil))
           scans))))))
-
 
 (defn- try-chunk!
   "Export the run `ids` of a line as ONE replay from the best candidate start
@@ -5746,57 +5743,57 @@
               n (count entries)]
           ;; records, commit by commit; `scratch` is the connection of a
           ;; commit being built in batches, nil while it fits in one
-            (loop [files (seq (:files dump)) recs nil cur 0 acc [] scratch nil]
-              (cond
-                (seq recs)
-                (let [r (prep (first recs))
-                      ci (long (if full? 0 (mg/commit-index-for-t highs (nth r 3))))]
-                  (cond
-                    (not= ci (long cur))
+          (loop [files (seq (:files dump)) recs nil cur 0 acc [] scratch nil]
+            (cond
+              (seq recs)
+              (let [r (prep (first recs))
+                    ci (long (if full? 0 (mg/commit-index-for-t highs (nth r 3))))]
+                (cond
+                  (not= ci (long cur))
                   ;; commit `cur` is complete
-                    (let [cid (if scratch
-                                (do (<?- (replay-commit! scratch acc {} sids opts))
-                                    (let [built (select-keys @scratch base-keys)]
-                                      (<?- (close-scratch! conn conns scratch opts))
-                                      (<?- (replay-commit! wconn [] (assoc (dissoc (commit-opts cur) :removals)
-                                                                           :base built)
-                                                           sids opts))))
-                                (<?- (replay-commit! wconn acc (commit-opts cur) sids opts)))]
-                      (landed! cur cid)
-                      (loop [k (inc (long cur))]
-                        (when (< k ci)
-                          (landed! k (<?- (replay-commit! wconn [] (commit-opts k) sids opts)))
-                          (recur (inc k))))
-                      (recur files (next recs) ci [r] nil))
+                  (let [cid (if scratch
+                              (do (<?- (replay-commit! scratch acc {} sids opts))
+                                  (let [built (select-keys @scratch base-keys)]
+                                    (<?- (close-scratch! conn conns scratch opts))
+                                    (<?- (replay-commit! wconn [] (assoc (dissoc (commit-opts cur) :removals)
+                                                                         :base built)
+                                                         sids opts))))
+                              (<?- (replay-commit! wconn acc (commit-opts cur) sids opts)))]
+                    (landed! cur cid)
+                    (loop [k (inc (long cur))]
+                      (when (< k ci)
+                        (landed! k (<?- (replay-commit! wconn [] (commit-opts k) sids opts)))
+                        (recur (inc k))))
+                    (recur files (next recs) ci [r] nil))
 
                   ;; a full batch, at a transaction boundary: into the scratch
-                    (and (>= (count acc) batch) (not= (nth r 3) (nth (peek acc) 3)))
-                    (let [sc (or scratch (<?- (open-scratch! conn conns (if full? (:cid init) (dv/commit-id @wconn)) opts)))
-                          first? (nil? scratch)]
-                      (<?- (replay-commit! sc acc (if first? (select-keys (commit-opts cur) [:removals]) {})
-                                           sids opts))
-                      (recur files (next recs) cur [r] sc))
+                  (and (>= (count acc) batch) (not= (nth r 3) (nth (peek acc) 3)))
+                  (let [sc (or scratch (<?- (open-scratch! conn conns (if full? (:cid init) (dv/commit-id @wconn)) opts)))
+                        first? (nil? scratch)]
+                    (<?- (replay-commit! sc acc (if first? (select-keys (commit-opts cur) [:removals]) {})
+                                         sids opts))
+                    (recur files (next recs) cur [r] sc))
 
-                    :else
-                    (recur files (next recs) cur (conj acc r) scratch)))
+                  :else
+                  (recur files (next recs) cur (conj acc r) scratch)))
 
-                files
-                (recur (next files) (seq (<?- (fs-read-chunk lm (first files) opts))) cur acc scratch)
+              files
+              (recur (next files) (seq (<?- (fs-read-chunk lm (first files) opts))) cur acc scratch)
 
-                :else
-                (let [cid (if scratch
-                            (do (<?- (replay-commit! scratch acc {} sids opts))
-                                (let [built (select-keys @scratch base-keys)]
-                                  (<?- (close-scratch! conn conns scratch opts))
-                                  (<?- (replay-commit! wconn [] (assoc (dissoc (commit-opts cur) :removals)
-                                                                       :base built)
-                                                       sids opts))))
-                            (<?- (replay-commit! wconn acc (commit-opts cur) sids opts)))]
-                  (landed! cur cid)
-                  (loop [k (inc (long cur))]
-                    (when (< k n)
-                      (landed! k (<?- (replay-commit! wconn [] (commit-opts k) sids opts)))
-                      (recur (inc k)))))))
+              :else
+              (let [cid (if scratch
+                          (do (<?- (replay-commit! scratch acc {} sids opts))
+                              (let [built (select-keys @scratch base-keys)]
+                                (<?- (close-scratch! conn conns scratch opts))
+                                (<?- (replay-commit! wconn [] (assoc (dissoc (commit-opts cur) :removals)
+                                                                     :base built)
+                                                     sids opts))))
+                          (<?- (replay-commit! wconn acc (commit-opts cur) sids opts)))]
+                (landed! cur cid)
+                (loop [k (inc (long cur))]
+                  (when (< k n)
+                    (landed! k (<?- (replay-commit! wconn [] (commit-opts k) sids opts)))
+                    (recur (inc k)))))))
           ;; a replayed line's end has the source's history, record for
           ;; record
           (when (not= (:end-digest line) (line-end-digest @wconn history?))
