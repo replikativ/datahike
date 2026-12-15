@@ -421,3 +421,45 @@
         runs (vec (repeatedly reps one))
         med (fn [kk] (/ (Math/round (* 10.0 (nth (sort (map kk runs)) (quot reps 2)))) 10.0))]
     {:open (med :open) :attr (med :attr) :full (med :full)}))
+
+;; ---- per-commit anatomy: what is written, and what a reader fetches ----
+
+(defn trace
+  "Warm up `warm` commits, then trace `n` commits one by one. Per commit:
+   :w  writes  {:commit-rec b :head-rec b :segment b :leaves [n bytes] :branches [n bytes] :other [n bytes]}
+   :open-head  [gets bytes] to obtain this commit as the head, cold, before any tree node
+   :open-hist  [gets bytes] to obtain it later as a historical commit"
+  [n-entities every warm n]
+  (reset! tail/checkpoint-every nil) (tail/reset-state!)
+  (let [ht (make-tail "trace") wlog (atom []) r (Random. 5)]
+    (try
+      (m/seed! ht n-entities 2000)
+      (reset! tail/checkpoint-budgets [0 0]) (reset! tail/checkpoint-every every)
+      (m/hook! ht wlog)
+      (let [store (:store @(:conn ht))
+            flen (fn [kk] (.length (io/file (:path ht) (kd/key->store-key kk))))
+            step (fn [] (reset! wlog [])
+                   (let [ra (d/transact (:conn ht) [(m/update-datom r n-entities)])]
+                     [(get-in ra [:db-after :meta :datahike/commit-id]) (vec (distinct @wlog))]))]
+        (dotimes [_ warm] (step))
+        (vec (for [i (range n)]
+               (let [[cid ws] (step)
+                     cls (map #(assoc %2 :key %1) ws (m/classify ht ws))
+                     sum (fn [p] (let [xs (filter p cls)] [(count xs) (reduce + 0 (map :bytes xs))]))
+                     seg? #(and (= :record (:kind %)) (not= cid (:key %)))
+                     head (k/get store :db nil {:sync? true})
+                     crec (k/get store cid nil {:sync? true})
+                     io (fn [self rec] (let [ks (cons self (tail/deps store rec))]
+                                         [(count ks) (reduce + 0 (map flen ks))]))]
+                 {:i (+ warm i)
+                  :kind (if (:tail crec) :tail :checkpoint)
+                  :w {:commit-rec (flen cid) :head-rec (flen :db)
+                      :segment (second (sum seg?))
+                      :leaves (sum #(= :leaf (:kind %))) :branches (sum #(= :branch (:kind %)))
+                      :other (sum #(and (keyword? (:kind %)) (not= :db (:kind %))))}
+                  :total [(count ws) (reduce + 0 (map :bytes cls))]
+                  :open-head (io :db head) :open-hist (io cid crec)}))))
+      (finally
+        (reset! tail/checkpoint-every nil)
+        (try (d/release (:conn ht)) (catch Throwable _))
+        (m/del-tree! (io/file (:path ht)))))))
