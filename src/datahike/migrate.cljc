@@ -4430,17 +4430,8 @@
   (let [sys (system-schema-keys db)]
     (into {} (remove (fn [[k _]] (contains? sys k))) (:schema db))))
 
-(defn- canonical
-  "`x` with every map and set in one order, so that equal values print
-   equally."
-  [x]
-  (cond (map? x) (into [:map] (sort-by pr-str (map (fn [[k v]] [(canonical k) (canonical v)]) x)))
-        (set? x) (into [:set] (sort-by pr-str (map canonical x)))
-        (sequential? x) (mapv canonical x)
-        :else x))
-
 (defn- schema-digest
-  "The hex SHA-256 of a schema map in canonical form."
+  "The hex SHA-256 of a schema map in canonical form (`canonical`)."
   [schema]
   (dig/sha256-hex (pr-str (canonical schema))))
 
