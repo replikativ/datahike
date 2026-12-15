@@ -2,7 +2,7 @@
   (:require [clojure.string]
             [konserve.utils :as ku]
             [org.replikativ.persistent-sorted-set :as psset]
-            #?(:cljs [org.replikativ.persistent-sorted-set.btset :refer [BTSet]])
+            #?(:cljs [org.replikativ.persistent-sorted-set.btset :as btset :refer [BTSet]])
             #?(:cljs [org.replikativ.persistent-sorted-set.branch :as branch :refer [Branch]])
             #?(:cljs [org.replikativ.persistent-sorted-set.leaf :refer [Leaf]])
             #?(:cljs [org.replikativ.persistent-sorted-set.impl.storage :refer [IStorage]])
@@ -297,6 +297,26 @@
         (psset/walk-addresses pset (fn [address] (swap! addresses conj address)))
         @addresses))))
 
+(defn- prefix-comparator [index-type]
+  (case index-type
+    :eavt dd/cmp-datoms-eavt-replace
+    :aevt dd/cmp-datoms-aevt-replace
+    :avet dd/cmp-datoms-av-only))
+
+#?(:cljs
+   (extend-type BTSet
+     di/IAsyncIndex
+     (-slice-async [pset from to index-type]
+       (psset/slice pset from to (slice-comparator-constructor index-type from to) {:sync? false}))
+     (-rslice-async [pset from to index-type]
+       (psset/rslice pset from to (slice-comparator-constructor index-type from to) {:sync? false}))
+     (-lookup-prefix-async [pset key index-type]
+       (psset/lookup pset key (prefix-comparator index-type) {:sync? false}))
+     (-lookup-ge-async [pset key]
+       (btset/lookup-ge pset key nil {:sync? false}))
+     (-count-slice-async [pset from to cmp]
+       (psset/count-slice pset from to cmp {:sync? false}))))
+
 (extend-type #?(:clj PersistentSortedSet :cljs BTSet)
   IIndex
   (-slice [^PersistentSortedSet pset from to index-type]
@@ -308,10 +328,7 @@
     ;; symmetrically, so the same constructor serves both directions.
     (psset/rslice pset from to (slice-comparator-constructor index-type from to)))
   (-lookup-prefix [^PersistentSortedSet pset key index-type]
-    (let [cmp (case index-type
-                :eavt dd/cmp-datoms-eavt-replace
-                :aevt dd/cmp-datoms-aevt-replace
-                :avet dd/cmp-datoms-av-only)]
+    (let [cmp (prefix-comparator index-type)]
       #?(:clj  (.lookup pset key cmp)
          :cljs (psset/lookup pset key cmp))))
   (-count-slice [^PersistentSortedSet pset from to cmp]

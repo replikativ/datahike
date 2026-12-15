@@ -59,6 +59,19 @@
    An index type that has no node cache, or no way to learn a level's addresses before fetching it, implements this as a NO-OP returning `(zero-warm-report opts)` — the point of the protocol is that such a type stays usable through `datahike.api/warm-db` rather than having to be special-cased there. Clojure protocols have no true defaults, so every implementation must say which it is; a type that omits the method entirely will throw, exactly as it does for `-root-node` and `-has-subtree-counts?`.")
   (-seed-root! [index root-node] "Seeds the in-memory root node after restoring a db-record that inlined it (root fusion). MUTATES the index — call it only on an OWNED, unpublished copy (e.g. the with-storage copy made at attach), never on a stored record's index: records may be shared through the store's cache by every reader of that key. Returns the index."))
 
+#?(:cljs
+   (defprotocol IAsyncIndex
+     "Optional, pull-based reads for CLJS indexes. Each method returns a
+      partial-cps expression. A slice resolves to a PAsyncSeq or nil and
+      may support PAsyncChunkedSeq. Seeking and consuming the tail can
+      suspend independently. Bounds and comparators follow IIndex."
+     (-slice-async [index from to index-type])
+     (-rslice-async [index from to index-type])
+     (-lookup-prefix-async [index key index-type])
+     (-lookup-ge-async [index key]
+       "First datom at or above key in the index's full order, or nil.")
+     (-count-slice-async [index from to cmp])))
+
 (def default-warm-budget
   "EXPERIMENTAL. Nodes a warm may fetch before it stops. See
    `datahike.index.persistent-set.warm` on sizing: the interior of a B-tree is

@@ -15,6 +15,9 @@
            :output-to "target/out/node-test.js"
            :main datahike.test.nodejs-test/-main
            :compiler-options {:optimizations :advanced
+                              ;; This is a node-script target. Release builds otherwise
+                              ;; omit every deftest while the runner still exits green.
+                              :load-tests true
                               :infer-externs :auto
                               :elide-asserts false
                               :externs ["externs/node_fs.js"]

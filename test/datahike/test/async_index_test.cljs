@@ -1,0 +1,109 @@
+(ns datahike.test.async-index-test
+  (:require [cljs.test :refer [is testing] :include-macros true]
+            [clojure.core.async :as a :refer [<!]]
+            [datahike.constants :refer [tx0]]
+            [datahike.datom :as dd]
+            [datahike.index.interface :as di]
+            [datahike.index.persistent-set :as dip]
+            [datahike.test.async :refer-macros [deftest-async]]
+            [datahike.test.cold-index :as cold]
+            [is.simm.partial-cps.async :refer [await] :refer-macros [async]]
+            [is.simm.partial-cps.sequence :as ps]))
+
+(defn- row [i] (dd/datom i :score i (inc tx0)))
+
+(defn- fixture [order]
+  (di/init-index :datahike.index/persistent-set {:datahike/branching-factor 8}
+                 (mapv row (range 1 130)) order 0 {:indexed #{:score}}))
+
+(defn- scan [expr xf]
+  (async (await (ps/into [] xf (await expr)))))
+
+(deftest-async index-read-parity
+  (doseq [order [:eavt :aevt :avet]]
+    (let [index (fixture order)
+          lo (row 6)
+          hi (row 111)
+          cmp (dip/slice-comparator-constructor order lo hi)
+          probe (if (= order :avet) (dd/datom 0 :score 6 tx0) (dd/datom 6 :score nil tx0))
+          expected (vec (di/-slice index lo hi order))
+          snapshot (cold/snapshot! index)]
+      (is (= 106 (count expected)))
+      (is (= lo (di/-lookup-prefix index probe order)))
+      (doseq [[label read-index expected-value]
+              [[:forward #(scan (di/-slice-async % lo hi order) identity) expected]
+               [:reverse #(scan (di/-rslice-async % hi lo order) identity) (vec (rseq expected))]
+               [:count #(di/-count-slice-async % lo hi cmp) (count expected)]
+               [:prefix #(di/-lookup-prefix-async % probe order) lo]
+               [:prefix-miss #(di/-lookup-prefix-async % (row 150) order) nil]
+               [:ceiling #(di/-lookup-ge-async % (dd/datom 6 :score 7 tx0)) (row 7)]
+               [:past-end #(di/-lookup-ge-async % (row 150)) nil]
+               [:single #(scan (di/-slice-async % hi hi order) identity) [hi]]
+               [:empty #(scan (di/-slice-async % (row 150) (row 151) order) identity) []]]]
+        (testing (str order " " label)
+          (is (= {:value expected-value :inline? true} (<! (cold/run (read-index index)))))
+          (is (= {:value expected-value :inline? false}
+                 (<! (cold/run (read-index (cold/restore snapshot)))))))))))
+
+(deftest-async lazy-demand-and-cache-residency
+  (let [snapshot (cold/snapshot! (fixture :eavt))
+        reads (atom 0)
+        restore #(cold/restore snapshot % (fn [_ node] (swap! reads inc) (a/go node)))
+        index (restore 1)
+        open #(di/-slice-async % (row 1) (row 129) :eavt)]
+    (is (zero? @reads) "restoring an index must not read the root")
+    (is (= :storage/sync-read-unavailable
+           (try (di/-slice index (row 1) (row 129) :eavt) nil
+                (catch :default e (:error (ex-data e))))))
+    (is (zero? @reads) "synchronous failure must not start background reads")
+    (let [first-page (<! (cold/run (open index)))
+          seek-reads @reads
+          cursor (:value first-page)]
+      (is (false? (:inline? first-page)))
+      (is (satisfies? ps/PAsyncChunkedSeq cursor))
+      (is (= [(row 1)] (:value (<! (cold/run (ps/into [] (take 1) cursor))))))
+      (is (< @reads (count (:nodes snapshot))) "early stop leaves interior leaves unread")
+      (is (> seek-reads 1) "a multi-level seek loads more than the root"))
+    (let [resident (restore 512)
+          all #(scan (open resident) identity)
+          first-pass (<! (cold/run (all)))
+          before @reads]
+      (is (= {:inline? false :value (mapv row (range 1 130))} first-pass))
+      (is (= (assoc first-pass :inline? true) (<! (cold/run (all)))))
+      (is (= before @reads) "a fully resident traversal stays on the calling stack"))))
+
+(deftest-async failure-after-the-seek
+  (let [fail? (atom false)
+        error (ex-info "later page failed" {:error ::late-read})
+        index (cold/restore (cold/snapshot! (fixture :eavt)) 1
+                            (fn [_ node] (a/go (if @fail? error node))))
+        seek (<! (cold/run (di/-slice-async index (row 1) (row 129) :eavt)))]
+    (is (some? (:value seek)))
+    (reset! fail? true)
+    (let [out (<! (cold/run (ps/into [] (:value seek))))]
+      ;; Konserve may wrap the original exception at the channel boundary.
+      (is (= ::late-read (:error (ex-data (:error out)))))
+      (is (false? (:inline? out))))))
+
+(deftest-async overlapping-readers
+  ;; Park the first root load. A second reader must be able to finish
+  ;; independently even if it evicts nodes the first reader will revisit.
+  (let [gate (a/promise-chan)
+        parked (a/promise-chan)
+        first? (atom true)
+        index (cold/restore (cold/snapshot! (fixture :eavt)) 1
+                            (fn [_ node]
+                              (if (compare-and-set! first? true false)
+                                (a/go (a/>! parked true) (<! gate) node)
+                                (a/go node))))
+        scan! (fn [lo hi]
+                (cold/run (scan (di/-slice-async index (row lo) (row hi) :eavt) identity)))
+        first-result (scan! 1 75)
+        [started _] (a/alts! [parked first-result])
+        second-result (scan! 52 129)]
+    (try
+      (is (true? started) "the first root read must be parked")
+      (is (= {:value (mapv row (range 52 130)) :inline? false} (<! second-result)))
+      (is (nil? (a/poll! first-result)))
+      (finally (a/close! gate)))
+    (is (= {:value (mapv row (range 1 76)) :inline? false} (<! first-result)))))
