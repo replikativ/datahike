@@ -129,10 +129,14 @@
         ;; existing assemble-entity-group pass-rate semantics (pass-rate is
         ;; merge-est / total-entities, which assumes merge-est is the full
         ;; attribute count, not a bound-aware filtered count).
-        base-est (if db
-                   (or (estimate/estimate-pattern db pattern-info schema-info)
-                       (di/estimated-count (:index (dbi/-config db)) (:eavt db)))
-                   default-in-collection-card)
+        ;; For a unique projection, only the key probe costs one. Preserve a
+        ;; full-scan estimate for a scalar :in key until the binding is applied.
+        point-extent (::point-extent pattern-info)
+        base-est (cond
+                   point-extent (if v? 1 point-extent)
+                   db (or (estimate/estimate-pattern db pattern-info schema-info)
+                          (di/estimated-count (:index (dbi/-config db)) (:eavt db)))
+                   :else default-in-collection-card)
         ;; Build a partial scan-op for sampling context
         scan-ctx {:clause (:clause pattern-info) :index index}
         est (if (seq effective-preds)
@@ -156,7 +160,9 @@
         v-bound? (and (analyze/free-var? v)
                       (contains? bound-var-cards v)
                       (let [vc (get bound-var-cards v)] (number? vc)))
-        bound-aware (when (and db (seq bound-var-cards))
+        bound-aware (cond
+                      point-extent (when v-bound? 1)
+                      (and db (seq bound-var-cards))
                       (estimate/estimate-pattern-with-bindings
                        db pattern-info schema-info bound-var-cards est))
         output-est (long (or bound-aware est))

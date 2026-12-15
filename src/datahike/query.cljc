@@ -5470,19 +5470,8 @@
                 (update rules name #(mapv resolve-body %))))
             rules scopes)))
 
-(defn- create-plan-via-ir
-  "Build a plan using the IR pipeline: logical IR → lowering.
-   `in-cards` is the value-independent :in cardinality seed (see in-card-seed)."
-  [db clauses bound-vars rules in-cards]
-  (let [bound-set (if (map? bound-vars) (set (keys bound-vars)) (set bound-vars))
-        scalar-input-vars (set/difference bound-set (set (keys in-cards)))
-        logical (logical/build-logical-plan db clauses bound-vars rules)]
-    ;; Cardinality cannot distinguish a root scalar from a correlated outer var
-    ;; estimated at one row. Lowering consumes this provenance at top level;
-    ;; recursive sub-plan factories deliberately clear it until prepared-plan
-    ;; rebinding can rewrite nested plans soundly.
-    (binding [lower/*scalar-input-vars* scalar-input-vars]
-      (lower/lower logical db rules in-cards))))
+(defn- lower-stage [db clauses bound-vars rules in-cards]
+  (lower/lower (logical/build-logical-plan db clauses bound-vars rules) db rules in-cards))
 
 (defn- assign-binding-stage
   "Assign a runnable clause to its earliest compatible stage. A variable
@@ -5533,10 +5522,22 @@
       (if-let [stage (first remaining)]
         (recur (next remaining)
                (into bound (mapcat clause-output-vars) stage)
-               (conj plans (create-plan-via-ir db stage bound rules in-cards)))
+               (conj plans (lower-stage db stage bound rules in-cards)))
         (let [unsupported (some :unsupported-op plans)]
           {:ordered-stages plans :ops (into [] (mapcat :ops) plans)
            :unsupported-op unsupported :has-passthrough? (some? unsupported)})))))
+
+(defn- create-plan-via-ir
+  "Build a plan using the IR pipeline: logical IR → lowering.
+   `in-cards` is the value-independent :in cardinality seed (see in-card-seed)."
+  [db clauses bound-vars rules in-cards ordered?]
+  ;; Identify scalar inputs once, before any stage adds its own bindings.
+  ;; A stage output or correlated outer var can have many rows even when
+  ;; estimated at one. Recursive sub-plans clear this provenance separately.
+  (let [bound-set (if (map? bound-vars) (set (keys bound-vars)) (set bound-vars))]
+    (binding [lower/*scalar-input-vars* (set/difference bound-set (set (keys in-cards)))]
+      ((if ordered? create-ordered-binding-plan lower-stage)
+       db clauses bound-vars rules in-cards))))
 
 #?(:clj
    (defn- key-has-bigdec?
@@ -5626,8 +5627,8 @@
                          (vswap! observations assoc-in [source request] n)))
         plan (binding [logical/*source-plans* planning-sources
                        estimate/*record-count* record-count]
-               ((if ordered? create-ordered-binding-plan create-plan-via-ir)
-                (or (get-in planning-sources ['$ :db]) db) clauses bound-vars rules in-cards))
+               (create-plan-via-ir (or (get-in planning-sources ['$ :db]) db)
+                                   clauses bound-vars rules in-cards ordered?))
         statistics (reduce-kv (fn [m source counts]
                                 (let [source-db (if (= source '$) db (get-in source-plans [source :db]))]
                                   (assoc m source {:counts counts

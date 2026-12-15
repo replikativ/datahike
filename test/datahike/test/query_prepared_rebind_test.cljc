@@ -6,6 +6,7 @@
   (:require
    #?(:cljs [cljs.test :as t :refer-macros [deftest is testing]]
       :clj  [clojure.test :as t :refer [deftest is testing]])
+   [org.replikativ.persistent-sorted-set :as pss]
    [datahike.api :as d]
    [datahike.db :as db]
    [datahike.metrics :as metrics]
@@ -710,3 +711,69 @@
           (is (not= (db/snapshot-id empty-target) (db/snapshot-id published)))
           (is (= 25 (count (d/q query published))))
           (is (= :miss (last @events))))))))
+
+(defn- counted-attributes [db [query expected & args]]
+  (let [attrs (atom #{})
+        count-slice pss/count-slice]
+    (binding [dq/*query-result-cache?* false dq/*disable-planner* false]
+      (with-redefs [pss/count-slice (fn
+                                      ([index from to cmp]
+                                       (swap! attrs conj (:a from))
+                                       (count-slice index from to cmp))
+                                      #?(:cljs ([index from to]
+                                                (swap! attrs conj (:a from))
+                                                (count-slice index from to))))]
+        (is (= expected (apply d/q query (db/new-snapshot db) args)))))
+    @attrs))
+
+(deftest unique-key-projection
+  (let [db (d/db-with (db/empty-db {:code {:db/unique :db.unique/identity}
+                                    :part {:db/valueType :db.type/ref}
+                                    :tags {:db/cardinality :db.cardinality/many}}
+                                   {:keep-history? true})
+                      [{:db/id 1 :code "A" :name "Ada" :tags ["a" "b" "c"] :part 4}
+                       {:db/id 2 :code "B" :name "Beth"}])
+        literal '[:find ?n :where [?e :code "A"] [?e :name ?n]]
+        scalar '[:find ?n :in $ ?code :where [?e :name ?n] [?e :code ?code]]
+        coll '[:find ?n :in $ [?code ...] :where [?e :name ?n] [?e :code ?code]]
+        nonunique '[:find ?k :where [?e :part 4] [?e :code ?k]]
+        many '[:find ?tag :where [?e :code "A"] [?e :tags ?tag]]
+        point [[literal #{["Ada"]}] [scalar #{["Ada"]} "A"]
+               [scalar #{["Beth"]} "B"] [scalar #{} "absent"]]
+        ordinary [[coll #{["Ada"] ["Beth"]} ["A" "B"]] [many #{["a"] ["b"] ["c"]}]
+                  [nonunique #{["A"]}]]]
+    ;; Cover compilation and refreshing a cached plan on a new snapshot.
+    (doseq [request point] (is (empty? (counted-attributes db request)) (str request)))
+    (doseq [request ordinary] (is (seq (counted-attributes db request)) (str request)))
+    (is (= #{["Ada"] ["Alice"]}
+           (d/q literal (d/history (d/db-with db [[:db/add 1 :name "Alice"]])))))))
+
+(deftest ordered-stage-output-is-not-a-scalar-input
+  (let [db (d/db-with (db/empty-db {:owner {:db/valueType :db.type/ref :db/unique :db.unique/identity}
+                                    :link {:db/valueType :db.type/ref}})
+                      [{:db/id 1 :owner 4 :name "A" :link 5}
+                       {:db/id 2 :owner 5 :name "B" :link 4}])
+        request ['[:find ?n :where [?a :link ?u] [(identity ?u) ?v]
+                   [?e :owner ?v] [?e :name ?n]] #{["A"] ["B"]}]]
+    ;; The last stage receives two ?v values. It still needs ordinary costing.
+    (is (contains? (counted-attributes db request) :name))))
+
+#?(:clj
+   (deftest scalar-probe-survives-snapshot-growth
+     ;; Pull forces the relation path. A cached estimate based on the empty
+     ;; snapshot made the JVM scan all serials even after the database grew.
+     (let [empty (db/empty-db {:serial {:db/unique :db.unique/value}})
+           grown (d/db-with empty (mapv (fn [i] {:db/id i :serial i :title (str "T" i)})
+                                        (range 1 4100)))
+           query '[:find (pull ?e [:title]) ?n :in $ ?key
+                   :where [?e :title ?n] [?e :serial ?key]]
+           slice pss/slice
+           seen (atom [])]
+       (binding [dq/*disable-planner* false dq/*query-result-cache?* false]
+         (is (empty? (d/q query empty 3999)))
+         (with-redefs [pss/slice (fn [index from to cmp]
+                                   (when (= :aevt (:index-type (meta index)))
+                                     (swap! seen conj (:a from)))
+                                   (slice index from to cmp))]
+           (is (= [[{:title "T3999"} "T3999"]] (d/q query grown 3999)))
+           (is (empty? @seen)))))))
