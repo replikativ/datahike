@@ -1,0 +1,51 @@
+T1 hist K bf commits ckpts merges B/ckpt writes/ckpt B/plain-ckpt recIdxB idxB/commit pct-of-15KB
+single-10k 10 512 10000 1000 0 10847.4 2.0 10847.4 111.9 1196.7 7.8
+single-100k 10 512 100000 10000 0 18490.3 2.0 18490.3 112.3 1961.3 12.8
+branches 10 512 20000 2000 0 10677.7 2.0 10677.7 111.2 1179.0 7.7
+branches-merged 10 512 20100 2100 100 11151.1 2.1 10474.9 111.5 1276.5 8.3
+pingpong-10k 10 512 10201 1113 200 12906.1 2.4 10909.2 126.0 1534.2 10.0
+single-10k 50 512 10000 200 0 11793.7 2.1 11793.7 112.9 348.8 2.3
+single-100k 50 512 100000 2000 0 19507.8 2.2 19507.8 113.1 503.2 3.3
+branches 50 512 20000 400 0 11942.0 2.2 11942.0 111.5 350.3 2.3
+branches-merged 50 512 20100 500 100 15336.0 2.7 12320.4 111.7 493.2 3.2
+pingpong-10k 50 512 10201 313 200 18606.9 3.4 11789.0 123.3 694.2 4.5
+single-10k 200 512 10000 50 0 15206.3 2.7 15206.3 108.8 184.9 1.2
+single-100k 200 512 100000 500 0 23202.1 2.8 23202.1 109.2 225.2 1.5
+branches 200 512 20000 150 0 16173.0 2.8 16173.0 108.2 229.5 1.5
+branches-merged 200 512 20100 250 100 20861.8 3.5 17224.6 107.8 367.3 2.4
+pingpong-10k 200 512 10201 202 200 22920.2 4.2 532.0 123.2 577.1 3.8
+single-10k 1000 512 10000 10 0 32036.5 5.3 32036.5 110.1 142.1 0.9
+single-100k 1000 512 100000 100 0 43145.6 5.8 43145.6 110.6 153.7 1.0
+branches 1000 512 20000 110 0 26726.7 4.4 26726.7 109.1 256.1 1.7
+branches-merged 1000 512 20100 210 100 24760.2 4.1 23999.4 108.4 367.0 2.4
+pingpong-10k 1000 512 10201 202 200 22928.9 4.2 532.0 122.6 576.6 3.8
+single-10k 50 64 10000 200 0 6083.7 4.4 6083.7 112.4 234.1 1.5
+single-10k 50 128 10000 200 0 7404.9 2.9 7404.9 112.7 260.8 1.7
+T2 merges
+branches-merged 10 {:n 100.0, :inserted 100.0, :node-writes 4.2, :bytes 24674.0, :ms 10.2, :ms-max 91.7}
+pingpong-10k 10 {:n 200.0, :inserted 50.9, :node-writes 4.1, :bytes 22022.0, :ms 7.2, :ms-max 56.8}
+branches-merged 50 {:n 100.0, :inserted 100.0, :node-writes 4.2, :bytes 27398.2, :ms 6.6, :ms-max 17.8}
+pingpong-10k 50 {:n 200.0, :inserted 50.9, :node-writes 4.2, :bytes 22459.0, :ms 6.1, :ms-max 26.0}
+branches-merged 200 {:n 100.0, :inserted 100.0, :node-writes 4.2, :bytes 26317.8, :ms 5.7, :ms-max 20.0}
+pingpong-10k 200 {:n 200.0, :inserted 50.9, :node-writes 4.3, :bytes 23144.1, :ms 5.4, :ms-max 15.1}
+branches-merged 1000 {:n 100.0, :inserted 100.0, :node-writes 4.2, :bytes 25597.1, :ms 5.7, :ms-max 14.9}
+pingpong-10k 1000 {:n 200.0, :inserted 50.9, :node-writes 4.3, :bytes 23152.9, :ms 6.1, :ms-max 36.4}
+sweep {:inserted 10.0, :node-writes 3.0, :node-bytes 12709.0, :lines-bytes 276.0, :ms 3.7, :lacks 10.0}
+sweep {:inserted 100.0, :node-writes 4.0, :node-bytes 15189.0, :lines-bytes 277.0, :ms 3.7, :lacks 100.0}
+sweep {:inserted 1000.0, :node-writes 7.0, :node-bytes 38023.0, :lines-bytes 277.0, :ms 8.3, :lacks 1000.0}
+sweep {:inserted 10000.0, :node-writes 43.0, :node-bytes 276192.0, :lines-bytes 278.0, :ms 57.3, :lacks 10000.0}
+T3 cold
+single-100k 10 {:as-of {:idx-rt 4.0, :idx-node-reads 2.0, :idx-gap 9.0, :idx-ms 7.2, :walk-rt 57747.0, :walk-ms 10526.9}, :log100 {:n 100.0, :idx-rt 4.0, :idx-node-reads 2.0, :idx-ms 32.6, :walk-rt 100.0, :walk-ms 31.5}, :log1000 {:n 1000.0, :idx-rt 7.0, :idx-node-reads 5.0, :idx-ms 32.5, :walk-rt 1000.0, :walk-ms 156.6}}
+branches 10 {:branch-as-of {:as-of {:idx-rt 5.0, :idx-node-reads 3.0, :idx-gap 9.0, :idx-ms 6.4, :walk-rt 6471.0, :walk-ms 1766.7}, :log100 {:n 100.0, :idx-rt 4.0, :idx-node-reads 2.0, :idx-ms 7.9, :walk-rt 100.0, :walk-ms 34.7}, :log1000 {:n 1000.0, :idx-rt 7.0, :idx-node-reads 5.0, :idx-ms 9.7, :walk-rt 1000.0, :walk-ms 386.9}}, :merge-base {:idx-rt 4.0, :idx-node-reads 2.0, :idx-ms 6.9, :walk-rt 2339.0, :walk-ms 786.5}}
+pingpong-10k 10 {:merge-base {:idx-rt 3.0, :idx-node-reads 1.0, :idx-ms 3.7, :walk-rt 3.0, :walk-ms 0.9}, :as-of {:as-of {:idx-rt 4.0, :idx-node-reads 2.0, :idx-gap 3.0, :idx-ms 3.3, :walk-rt 3592.0, :walk-ms 513.3}, :log100 {:n 100.0, :idx-rt 5.0, :idx-node-reads 3.0, :idx-ms 6.0, :walk-rt 100.0, :walk-ms 14.5}, :log1000 {:n 1000.0, :idx-rt 9.0, :idx-node-reads 7.0, :idx-ms 7.3, :walk-rt 1000.0, :walk-ms 177.7}}}
+single-100k 50 {:as-of {:idx-rt 4.0, :idx-node-reads 2.0, :idx-gap 49.0, :idx-ms 11.2, :walk-rt 57747.0, :walk-ms 6417.2}, :log100 {:n 100.0, :idx-rt 4.0, :idx-node-reads 2.0, :idx-ms 15.0, :walk-rt 100.0, :walk-ms 7.3}, :log1000 {:n 1000.0, :idx-rt 7.0, :idx-node-reads 5.0, :idx-ms 22.6, :walk-rt 1000.0, :walk-ms 93.9}}
+branches 50 {:branch-as-of {:as-of {:idx-rt 5.0, :idx-node-reads 3.0, :idx-gap 49.0, :idx-ms 5.9, :walk-rt 6471.0, :walk-ms 722.9}, :log100 {:n 100.0, :idx-rt 4.0, :idx-node-reads 2.0, :idx-ms 1.6, :walk-rt 100.0, :walk-ms 14.4}, :log1000 {:n 1000.0, :idx-rt 6.0, :idx-node-reads 4.0, :idx-ms 3.0, :walk-rt 1000.0, :walk-ms 79.6}}, :merge-base {:idx-rt 4.0, :idx-node-reads 2.0, :idx-ms 7.0, :walk-rt 2339.0, :walk-ms 320.2}}
+pingpong-10k 50 {:merge-base {:idx-rt 3.0, :idx-node-reads 1.0, :idx-ms 4.5, :walk-rt 3.0, :walk-ms 0.4}, :as-of {:as-of {:idx-rt 4.0, :idx-node-reads 2.0, :idx-gap 23.0, :idx-ms 3.7, :walk-rt 3592.0, :walk-ms 313.6}, :log100 {:n 100.0, :idx-rt 5.0, :idx-node-reads 3.0, :idx-ms 3.7, :walk-rt 100.0, :walk-ms 19.3}, :log1000 {:n 1000.0, :idx-rt 9.0, :idx-node-reads 7.0, :idx-ms 10.1, :walk-rt 1000.0, :walk-ms 122.8}}}
+single-100k 200 {:as-of {:idx-rt 4.0, :idx-node-reads 2.0, :idx-gap 199.0, :idx-ms 11.2, :walk-rt 57747.0, :walk-ms 6391.8}, :log100 {:n 100.0, :idx-rt 4.0, :idx-node-reads 2.0, :idx-ms 4.5, :walk-rt 100.0, :walk-ms 8.5}, :log1000 {:n 1000.0, :idx-rt 7.0, :idx-node-reads 5.0, :idx-ms 10.2, :walk-rt 1000.0, :walk-ms 98.6}}
+branches 200 {:branch-as-of {:as-of {:idx-rt 5.0, :idx-node-reads 3.0, :idx-gap 99.0, :idx-ms 8.2, :walk-rt 6471.0, :walk-ms 765.7}, :log100 {:n 100.0, :idx-rt 4.0, :idx-node-reads 2.0, :idx-ms 3.7, :walk-rt 100.0, :walk-ms 8.2}, :log1000 {:n 1000.0, :idx-rt 6.0, :idx-node-reads 4.0, :idx-ms 10.5, :walk-rt 1000.0, :walk-ms 99.7}}, :merge-base {:idx-rt 4.0, :idx-node-reads 2.0, :idx-ms 11.9, :walk-rt 2339.0, :walk-ms 233.5}}
+pingpong-10k 200 {:merge-base {:idx-rt 3.0, :idx-node-reads 1.0, :idx-ms 5.6, :walk-rt 3.0, :walk-ms 0.3}, :as-of {:as-of {:idx-rt 4.0, :idx-node-reads 2.0, :idx-gap 23.0, :idx-ms 2.2, :walk-rt 3592.0, :walk-ms 359.3}, :log100 {:n 100.0, :idx-rt 4.0, :idx-node-reads 2.0, :idx-ms 2.2, :walk-rt 100.0, :walk-ms 7.5}, :log1000 {:n 1000.0, :idx-rt 7.0, :idx-node-reads 5.0, :idx-ms 5.5, :walk-rt 1000.0, :walk-ms 94.8}}}
+single-100k 1000 {:as-of {:idx-rt 4.0, :idx-node-reads 2.0, :idx-gap 999.0, :idx-ms 84.7, :walk-rt 57747.0, :walk-ms 12754.1}, :log100 {:n 100.0, :idx-rt 3.0, :idx-node-reads 1.0, :idx-ms 47.2, :walk-rt 100.0, :walk-ms 16.0}, :log1000 {:n 1000.0, :idx-rt 6.0, :idx-node-reads 4.0, :idx-ms 28.5, :walk-rt 1000.0, :walk-ms 159.5}}
+branches 1000 {:branch-as-of {:as-of {:idx-rt 5.0, :idx-node-reads 3.0, :idx-gap 99.0, :idx-ms 4.1, :walk-rt 6471.0, :walk-ms 1091.7}, :log100 {:n 100.0, :idx-rt 3.0, :idx-node-reads 1.0, :idx-ms 23.4, :walk-rt 100.0, :walk-ms 15.8}, :log1000 {:n 1000.0, :idx-rt 5.0, :idx-node-reads 3.0, :idx-ms 30.0, :walk-rt 1000.0, :walk-ms 191.8}}, :merge-base {:idx-rt 4.0, :idx-node-reads 2.0, :idx-ms 7.0, :walk-rt 2339.0, :walk-ms 378.2}}
+pingpong-10k 1000 {:merge-base {:idx-rt 3.0, :idx-node-reads 1.0, :idx-ms 6.6, :walk-rt 3.0, :walk-ms 0.8}, :as-of {:as-of {:idx-rt 4.0, :idx-node-reads 2.0, :idx-gap 23.0, :idx-ms 2.3, :walk-rt 3592.0, :walk-ms 303.2}, :log100 {:n 100.0, :idx-rt 4.0, :idx-node-reads 2.0, :idx-ms 1.8, :walk-rt 100.0, :walk-ms 15.6}, :log1000 {:n 1000.0, :idx-rt 7.0, :idx-node-reads 5.0, :idx-ms 6.1, :walk-rt 1000.0, :walk-ms 105.7}}}
+=> nil
+*======== user | clj ========*
