@@ -3,6 +3,7 @@
   (:require
    [#?(:cljs cljs.reader :clj clojure.edn) :as edn]
    [clojure.set :as set]
+   #?(:cljs [is.simm.partial-cps.async :as pa :refer [await] :refer-macros [async]])
    [clojure.walk :as walk]
    [datahike.datom :as datom]
    [datahike.db.interface :as dbi]
@@ -956,7 +957,10 @@
         auto-inject-built-in-rules)))
 
 (defn q [query & inputs]
-  (raw-q (normalize-q-input query inputs)))
+  #?(:cljs (if (and (map? query) (contains? query :query) (false? (:sync? query)))
+             (async (await (raw-q (assoc (normalize-q-input query inputs) ::async? true))))
+             (raw-q (normalize-q-input query inputs)))
+     :clj (raw-q (normalize-q-input query inputs))))
 
 (defn query-stats [query & inputs]
   (-> query
@@ -6944,6 +6948,35 @@
     (cond-> result (coll? result) (vary-meta assoc :fn-counts fc))
     result))
 
+(defn- finish-planned-relation
+  [context-in context-out query qfind find-elements all-vars
+   result-arity lookup-ref-reverse-map order-spec offset limit stats? qreturnmaps]
+  (let [resultset (collect context-out all-vars)
+        deduped (tuple-set resultset)
+        deduped (if lookup-ref-reverse-map
+                  (let [var-vec (vec all-vars)
+                        idx-maps (keep-indexed
+                                  (fn [i v]
+                                    (when-let [rm (get lookup-ref-reverse-map v)]
+                                      [i rm]))
+                                  var-vec)]
+                    (if (seq idx-maps)
+                      (into #{}
+                            (map (fn [tuple]
+                                   (reduce (fn [t [idx rm]]
+                                             (let [eid (nth t idx)]
+                                               (if-let [orig (get rm eid)]
+                                                 (assoc t idx orig)
+                                                 t)))
+                                           tuple
+                                           idx-maps)))
+                            deduped)
+                      deduped))
+                  deduped)]
+    (with-fn-counts context-out
+      (post-process-result deduped context-in context-out query qfind find-elements
+                           result-arity order-spec offset limit stats? qreturnmaps))))
+
 (defn- execute-planned-relation
   "Relation path: fused scan → collect → dedup → aggregate/pull.
    Returns final result."
@@ -6999,37 +7032,9 @@
         context-out (if fused-rel
                       (update context-in :rels collapse-rels fused-rel)
                       (#?(:clj (requiring-resolve 'datahike.query.execute/execute-plan)
-                          :cljs execute/execute-plan) plan context-in db))
-        resultset (collect context-out all-vars)
-        deduped (if (and (not order-spec)
-                         (:unique-results? context-out)
-                         (not offset)
-                         (or (nil? limit) (neg? limit)))
-                  (tuple-set resultset)
-                  (tuple-set resultset))
-        deduped (if lookup-ref-reverse-map
-                  (let [var-vec (vec all-vars)
-                        idx-maps (keep-indexed
-                                  (fn [i v]
-                                    (when-let [rm (get lookup-ref-reverse-map v)]
-                                      [i rm]))
-                                  var-vec)]
-                    (if (seq idx-maps)
-                      (into #{}
-                            (map (fn [tuple]
-                                   (reduce (fn [t [idx rm]]
-                                             (let [eid (nth t idx)]
-                                               (if-let [orig (get rm eid)]
-                                                 (assoc t idx orig)
-                                                 t)))
-                                           tuple
-                                           idx-maps)))
-                            deduped)
-                      deduped))
-                  deduped)]
-    (with-fn-counts context-out
-      (post-process-result deduped context-in context-out query qfind find-elements
-                           result-arity order-spec offset limit stats? qreturnmaps))))
+                          :cljs execute/execute-plan) plan context-in db))]
+    (finish-planned-relation context-in context-out query qfind find-elements all-vars
+                             result-arity lookup-ref-reverse-map order-spec offset limit stats? qreturnmaps)))
 
 (defn- execute-legacy
   "Legacy engine path: -q → collect → dedup → aggregate/pull."
@@ -7072,6 +7077,39 @@
                                                           (map #(rel/tget tuple %) (vals attrs))))
                                                 tuples))))
           (:rels context))))
+
+#?(:cljs
+   (defn- async-relation
+     [db context query qfind find-elements all-vars result-arity order-spec
+      offset limit qreturnmaps result-demand]
+     ;; Use the normal logical plan and lowering, with no plan cache lookup,
+     ;; validation, literal preparation or sampling against a cold database.
+     (let [plan (binding [estimate/*metadata-only?* true]
+                  (create-plan-via-ir db (:where query) #{} (:rules context) {}))
+           ops (:ops plan)
+           op (first ops)
+           cancel (:cancel context)
+           resolver qr/*symbol-resolver*
+           slots resource/*max-intermediate-slots*]
+       (when-not (and (= 1 (count ops)) (= :pattern-scan (:op op))
+                      (not (:optional? op)) (empty? (:attached-preds op))
+                      (not (:has-passthrough? plan)))
+         (throw (ex-info "Unsupported asynchronous plan"
+                         {:error :query/unsupported-async :ops (mapv :op ops)})))
+       (let [demand (when (and (instance? FindRel qfind)
+                               (not (:with query)) (not qreturnmaps)
+                               (every? #(instance? Variable %) find-elements))
+                      result-demand)
+             scan (execute/execute-async-scan db plan context all-vars demand)]
+         (async
+          (let [out (await scan)]
+            (binding [qr/*symbol-resolver* resolver
+                      resource/*max-intermediate-slots* slots
+                      qcancel/*cancel* cancel
+                      *query-cancel* cancel]
+              (check-cancel! cancel)
+              (finish-planned-relation context out query qfind find-elements all-vars
+                                       result-arity nil order-spec offset limit false qreturnmaps))))))))
 
 (defn- raw-q* [{:keys [query args offset limit order-by stats? count-fns? settings cancel] :as query-map}
                realized-inputs]
@@ -7141,9 +7179,23 @@
               (form-memo [::validated (:where query) bv]
                          #(do (validate-clause-bindings (:where query) bv) true))))]
 
-    (if (and limit (zero? limit))
-      #{}
+    (cond
+      #?@(:cljs
+          [(::async? query-map)
+           (cond
+             (and limit (zero? limit)) (async #{})
+             (and use-planner? (instance? DB primary-db)
+                  (= 1 (count (:sources context-in))) (contains? (:sources context-in) '$)
+                  (empty? (:rels context-in)) (empty? (:consts context-in))
+                  (not-any? #(instance? Pull %) find-elements))
+             (async-relation primary-db context-in query qfind find-elements all-vars
+                             result-arity order-spec offset limit qreturnmaps result-demand)
+             :else (throw (ex-info "Unsupported asynchronous query"
+                                   {:error :query/unsupported-async})))])
 
+      (and limit (zero? limit)) #{}
+
+      :else
       ;; Cartesian-product detection: if the where-clauses split into
       ;; two-or-more components sharing no free vars, the executor's
       ;; assumption of a connected join graph is violated. Recursively
@@ -7522,15 +7574,71 @@
                    (result-cache-put! db cache-key result attr-deps)
                    result))))))))))
 
+#?(:cljs
+   (defn- run-async-query
+     "Fresh state on every invocation. A parked read can outlive the timer.
+      Check elapsed time in CPU loops too, where a JS timer cannot run."
+     [query-map]
+     (fn [resolve reject]
+       (let [ms (effective-query-timeout query-map)
+             start (js/performance.now)
+             timeout (fn [] {:type :datahike/query-timeout :timeout-ms ms
+                             :elapsed-ms (long (- (js/performance.now) start))})
+             expired (volatile! nil)
+             deadline (when ms
+                        (reify IDeref
+                          (-deref [_]
+                            (or @expired
+                                (when (>= (- (js/performance.now) start) ms)
+                                  (vreset! expired (timeout)))))))
+             cancel (combined-cancel [(:cancel query-map) deadline *query-cancel*])
+             done? (volatile! false)
+             timer (volatile! nil)
+             finish (fn [f value]
+                      (when-not @done?
+                        (vreset! done? true)
+                        (when @timer (js/clearTimeout @timer))
+                        (pa/invoke-continuation f value)))
+             fail #(finish reject %)
+             succeed (fn [result]
+                       (check-cancel! cancel)
+                       (finish resolve result))]
+         (try
+           (check-cancel! cancel)
+           ;; Reject unsupported forms before resolving inputs. A lookup
+           ;; ref in :in can otherwise trigger a synchronous AVET probe.
+           (let [{:keys [where in]} (:query query-map)]
+             (when-not (and (or (nil? in) (= '[$] in))
+                            (= 1 (count where))
+                            (analyze/data-pattern? (first where))
+                            (not (clauses-have-lookup-candidates? where)))
+               (throw (ex-info "Unsupported asynchronous input or clause"
+                               {:error :query/unsupported-async}))))
+           (when ms
+             ;; JS timers have a signed 32-bit delay and may fire early.
+             (letfn [(arm! []
+                       (if-let [reason @deadline]
+                         (fail (ex-info "query timed out" reason))
+                         (let [left (- ms (- (js/performance.now) start))]
+                           (vreset! timer (js/setTimeout arm! (min 2147483647 (max 1 left)))))))]
+               (arm!)))
+           (let [expr (binding [*query-cancel* cancel qcancel/*cancel* cancel]
+                        (raw-q* (assoc query-map :cancel cancel) nil))]
+             (check-cancel! cancel)
+             (expr succeed fail))
+           (catch :default e (fail e)))))))
+
 (defn raw-q [query-map]
-  (if (or *query-cancel* *query-timeout-ms*
+  (cond
+    #?@(:cljs [(::async? query-map) (run-async-query query-map)])
+    (or *query-cancel* *query-timeout-ms*
           ;; BOTH spellings. `:timeout` was read only from inside the
           ;; query, so `{:query '[…] :args [db] :timeout 3000}` never
           ;; entered the timeout path -- no deadline, no error, and a
           ;; runaway query. Every other option here works in either
           ;; place (see `extra-ks`), and this one now does too.
-          (some? (:timeout query-map))
-          (some? (:timeout (:query query-map)))
+        (some? (:timeout query-map))
+        (some? (:timeout (:query query-map)))
           ;; …and a caller's own `:cancel` cell, which had the same
           ;; problem for the same reason: setting it did nothing unless
           ;; a timeout happened to be set too, because this is what
@@ -7541,10 +7649,10 @@
           ;; a cell that can never fire: +2.3us, +30% on a cached point
           ;; query. `combined-cancel` drops nil cells anyway, so there
           ;; was nothing to gain.
-          (some? (:cancel query-map))
-          (some? (:cancel (:query query-map))))
+        (some? (:cancel query-map))
+        (some? (:cancel (:query query-map))))
     (run-with-query-timeout query-map raw-q-unbounded)
-    (raw-q-unbounded query-map)))
+    :else (raw-q-unbounded query-map)))
 
 ;; ---------------------------------------------------------------------------
 ;; Register legacy functions for CLJS execute.cljc (breaks circular dep)

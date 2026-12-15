@@ -4,6 +4,8 @@
    anti-merge NOT, and direct-to-HashSet output."
   (:require
    [clojure.set :as set]
+   #?(:cljs [is.simm.partial-cps.async :refer [await] :refer-macros [async]])
+   #?(:cljs [is.simm.partial-cps.sequence :as ps])
    [datahike.constants :refer [e0 tx0 emax txmax]]
    [datahike.array :as da]
    [datahike.datom :as datom :refer [datom]]
@@ -780,26 +782,26 @@
    entity/value set, which the downstream join enforces anyway — so this never
    changes results, only how many datoms (and downstream merge lookups) are
    touched."
-  [db clause index pushdown-preds rels scan-n]
+  [db clause index pushdown-preds rels scan-n #?@(:cljs [slice])]
   (let [[e a v] clause
         resolved-a (when (and (some? a) (not (symbol? a))) (resolve-attr db a))
         resolved-e (when (and (some? e) (not (symbol? e)) (number? e)) #?(:clj (long e) :cljs e))
         pushdown-bounds (when (seq pushdown-preds) (plan/pushdown-to-bounds pushdown-preds))
         [from to] (compute-slice-bounds clause index pushdown-bounds resolved-a resolved-e)
         db-index (get db index)
-        scan-n (long (or scan-n (di/estimated-count (:index (dbi/-config db)) db-index)))
-        full (fn [] (di/-slice db-index from to index))
+        #?@(:clj [scan-n (long (or scan-n (di/estimated-count (:index (dbi/-config db)) db-index)))
+                  full (fn [] (di/-slice db-index from to index))
         ;; seeks bypass the slice bounds `from`/`to`; see `build-pushdown-filter`
         ;; ... and what the PLANNED index would have enforced by position: a
         ;; ground value under AVET, a ground entity under EAVT. A seek goes through
         ;; whichever index its bound key needs, so `build-ground-filter` is asked
         ;; for no index at all and checks both.
-        bounded (fn [datoms]
-                  (let [pf (build-pushdown-filter clause pushdown-preds)
-                        gf (build-ground-filter clause nil)]
-                    (cond->> datoms
-                      gf (filter gf)
-                      pf (filter pf))))]
+                  bounded (fn [datoms]
+                            (let [pf (build-pushdown-filter clause pushdown-preds)
+                                  gf (build-ground-filter clause nil)]
+                              (cond->> datoms
+                                gf (filter gf)
+                                pf (filter pf))))])]
     #?(:clj
        (if-let [groups (when (and (:avet db)
                                   (nil? resolved-a)
@@ -831,7 +833,7 @@
                            (probe-set-contains? ps (if (== field 0) (.-e d) (.-v d))))
                          (full)))))
            (full)))
-       :cljs (full))))
+       :cljs (slice db-index from to index))))
 
 (defn- scan-datom-tuple
   "Copy one physical datom after its owning scan has admitted the six slots."
@@ -845,33 +847,25 @@
              (aset t 4 (datom/datom-added d))
              t)))
 
-(defn- execute-pattern-scan [db op cancel rels]
-  (let [{:keys [clause index pushdown-preds]} op
-        pushdown-bounds (when (seq pushdown-preds) (plan/pushdown-to-bounds pushdown-preds))
-        datoms (scan-datoms db clause index pushdown-preds rels (:estimated-card op))
-        var-map (rel/var-mapping clause (range))
-        ground-filter (build-ground-filter clause index)
-        scan-var-map (rel/var-mapping clause (range))
-        strict-filter (when-let [strict (:strict-preds pushdown-bounds)]
-                        (let [pushdown-var (first (keep :var pushdown-preds))]
-                          (when pushdown-var
-                            (build-strict-filter strict (get scan-var-map pushdown-var)))))
-        account (resource/account :pattern-scan-output)
-        tuples (into []
-                     (comp (if ground-filter (filter ground-filter) identity)
-                           (if strict-filter (filter strict-filter) identity)
-                           (map (fn [^Datom d]
-                                  (check-cancel! cancel)
-                                  ;; Five physical datom cells plus their retained
-                                  ;; output entry, before the vector/array constructor.
-                                  (when account (resource/reserve! account 6))
-                                  ;; 5th component is the datom's actual added flag, NOT a
-                                  ;; hardcoded true — history/temporal scans emit retraction
-                                  ;; datoms whose op-var (e.g. [?e :age ?a ?t ?op]) must bind
-                                  ;; false. Mirrors the fused path's find-src-scan-added slot.
-                                  (scan-datom-tuple d))))
-                     datoms)]
-    (rel/->Relation var-map tuples)))
+(defn- scan-xf [{:keys [clause index pushdown-preds]} var-map cancel]
+  (let [bounds (when (seq pushdown-preds) (plan/pushdown-to-bounds pushdown-preds))
+        ground (build-ground-filter clause index)
+        strict (when-let [preds (:strict-preds bounds)]
+                 (when-let [v (first (keep :var pushdown-preds))]
+                   (build-strict-filter preds (get var-map v))))
+        account (resource/account :pattern-scan-output)]
+    (comp (if ground (filter ground) identity)
+          (if strict (filter strict) identity)
+          (map (fn [^Datom d]
+                 (check-cancel! cancel)
+                 ;; Five physical cells and the retained row, before allocation.
+                 (when account (resource/reserve! account 6))
+                 (scan-datom-tuple d))))))
+
+(defn- execute-pattern-scan [db {:keys [clause index pushdown-preds estimated-card] :as op} cancel rels]
+  (let [datoms (scan-datoms db clause index pushdown-preds rels estimated-card #?@(:cljs [di/-slice]))
+        var-map (rel/var-mapping clause (range))]
+    (rel/->Relation var-map (into [] (scan-xf op var-map cancel) datoms))))
 
 ;; ---------------------------------------------------------------------------
 ;; Fused scan+merge execution (single entity group, direct to output)
@@ -3805,6 +3799,25 @@
                (direct-group-output-unique? g find-vars temporal))
       requested)))
 
+#?(:cljs
+   (defn execute-async-scan
+     "A relation scan over the same bounds, residual filters, tuple layout
+      and resource account as execute-pattern-scan. No synchronous probing."
+     [db plan context find-vars requested]
+     (let [ops (:ops plan)
+           {:keys [clause index pushdown-preds estimated-card] :as op} (first ops)
+           cancel (:cancel context)
+           demand (safe-direct-demand requested ops ops find-vars nil)
+           var-map (rel/var-mapping clause (range))
+           xf (cond-> (scan-xf op var-map nil)
+                demand (comp (take demand)))
+           xf (if cancel (comp (map (fn [d] (check-cancel! cancel) d)) xf) xf)]
+       (async
+        (let [rows (await (scan-datoms db clause index pushdown-preds nil estimated-card di/-slice-async))
+              _ (check-cancel! cancel)
+              tuples (await (ps/into [] xf rows))]
+          (assoc context :rels [(rel/->Relation var-map tuples)]))))))
+
 (defn- ground-value?
   "Is the value slot of a pattern a ground value to compare with? The rule the
    planner and the generic executor use everywhere: present and not a symbol.
@@ -4846,7 +4859,8 @@
             ;; scan datom, so restricting the scan to the bound entities/values
             ;; is what keeps an :in-bound join O(bound) rather than O(attribute).
             filtered-datoms (cond->> (scan-datoms db clause index pushdown-preds
-                                                  (:rels context) (:estimated-card scan-op))
+                                                  (:rels context) (:estimated-card scan-op)
+                                                  #?@(:cljs [di/-slice]))
                               ground-filter (filter ground-filter)
                               strict-filter (filter strict-filter))
 

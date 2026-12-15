@@ -33,6 +33,12 @@
   "Bound during plan creation to record the index counts used by the estimator."
   nil)
 
+#?(:cljs
+   (def ^:dynamic *metadata-only?*
+     "During synchronous lowering for a suspendable read, even a counted
+      index can have a cold root. Never open it for planning statistics."
+     false))
+
 (defn- slice-count
   ([db index from to cmp] (slice-count db index from to cmp true))
   ([db index from to cmp track?]
@@ -41,7 +47,9 @@
      n)))
 
 (defn- total-count [db]
-  (let [n (di/estimated-count (:index (dbi/-config db)) (:eavt db))]
+  (let [n (if #?(:cljs *metadata-only?* :clj false)
+            di/unknown-count-estimate
+            (di/estimated-count (:index (dbi/-config db)) (:eavt db)))]
     (when *record-count* (*record-count* db [:eavt] n))
     n))
 
@@ -53,7 +61,7 @@
    Uses total datom count (O(1)) divided by pattern-specific factors.
    Rough but gives differential estimates so the planner can still order joins."
   [db pattern-info schema-info]
-  (when-not @heuristic-warned?
+  (when-not (or #?(:cljs *metadata-only?* :clj false) @heuristic-warned?)
     (reset! heuristic-warned? true)
     (log/info :datahike/estimate-heuristic-fallback
               "An index root has no element count (#1108); planning from heuristics. For a persistent-set database, (datahike.index.recount/recount! conn) stores the counts."))
@@ -191,7 +199,8 @@
    `(count db)` gives EAVT its count and leaves AEVT and AVET as they were, and a
    `-count-slice` over an uncounted one reads its way down (#1108)."
   [db]
-  (and (di/-has-subtree-counts? (:eavt db))
+  (and #?@(:cljs [(not *metadata-only?*)])
+       (di/-has-subtree-counts? (:eavt db))
        (di/-has-subtree-counts? (:aevt db))
        (or (nil? (:avet db)) (di/-has-subtree-counts? (:avet db)))))
 
@@ -377,7 +386,7 @@
     (> < >= <=) 0.33
     0.5))
 
-(defn sample-predicate-selectivity
+(defn- sample-index-selectivity
   "Sample datoms from the index and apply the predicate to estimate
    actual selectivity. Returns a double in (0.01, 1.0].
 
@@ -478,6 +487,11 @@
                  {:pred-op pred-op :error #?(:clj (.getMessage ^Exception e) :cljs (str e))})
       (estimate-predicate-selectivity-heuristic pred-op))))
 
+(defn sample-predicate-selectivity [db scan-op pred-op pred-var const-val]
+  (if #?(:cljs *metadata-only?* :clj false)
+    (estimate-predicate-selectivity-heuristic pred-op)
+    (sample-index-selectivity db scan-op pred-op pred-var const-val)))
+
 (defn estimate-pushdown-range
   "Estimate cardinality after applying pushdown predicates to a pattern.
    Uses sampled predicate selectivity when db and scan-op are provided,
@@ -515,5 +529,6 @@
    NOTE: counts total datoms, not distinct entities. This overestimates
    for entities with many attributes but is acceptable for merge ordering."
   [db]
-  (let [eavt (:eavt db)]
-    (max 1 (di/estimated-count (:index (dbi/-config db)) eavt))))
+  (if #?(:cljs *metadata-only?* :clj false)
+    di/unknown-count-estimate
+    (max 1 (di/estimated-count (:index (dbi/-config db)) (:eavt db)))))
