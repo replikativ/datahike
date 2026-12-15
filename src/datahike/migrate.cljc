@@ -5166,6 +5166,18 @@
                         {:error :writer/malformed-reply :reply r})))
       (get-in r [:db-after :meta :datahike/commit-id])))))
 
+(defn- own-branch!
+  "Create branch `b` at `from`, and record it in `opts`'s `::owned` the
+   moment it exists: the import deletes what it created, whatever happens
+   after."
+  [conn from b opts]
+  (async+sync
+   (:sync? opts) *default-sync-translation*
+   (go-try-
+    (<?- (dv/branch! conn from b {:sync? (:sync? opts)}))
+    (vswap! (::owned opts) conj b)
+    b)))
+
 (defn- graph-conn!
   "The connection replaying on branch `w`: `conn` itself for `:db`, else one
    opened (and the branch created from `from`) on first use."
@@ -5177,26 +5189,38 @@
       (= :db w) conn
       (contains? @conns w) (get @conns w)
       :else
-      (do (<?- (dv/branch! conn from w {:sync? (:sync? opts)}))
+      (do (<?- (own-branch! conn from w opts))
           (let [c (<?- (api/connect (assoc (dbi/-config @conn) :branch w) {:sync? (:sync? opts)}))]
             (vswap! conns assoc w c)
             c))))))
 
-(def ^:private scratch-branch
-  "Where a commit too large for one load is built in batches before it is
-   committed whole on its own branch."
-  :datahike.import/scratch)
+(defn- import-branch-names
+  "The branches of the import's own: a temporary branch per chain no source
+   branch names, and the scratch branch where a commit too large for one load
+   is built in batches before it is committed whole. Named with a random
+   nonce, drawn again while any of them is a branch of the dump or of the
+   target. `{:assign :temp :scratch}`."
+  [manifest target-branches]
+  (let [taken (into (set target-branches) (keys (:heads manifest)))]
+    (loop []
+      (let [nonce (subs (str (random-uuid)) 0 8)
+            plan (mg/assign-branches manifest #(mg/temp-branch % nonce))
+            scratch (keyword "datahike.import" (str "scratch-" nonce))]
+        (if (some taken (conj (:temp plan) scratch))
+          (recur)
+          (assoc plan :scratch scratch))))))
 
 (defn- open-scratch!
-  "A scratch branch forked at `from`, and a connection to it, registered in
-   `conns` so that a failing import releases it with the others."
+  "The scratch branch (`::scratch` of `opts`) forked at `from`, and a
+   connection to it, registered in `conns` so that a failing import releases
+   it with the others."
   [conn conns from opts]
   (async+sync
    (:sync? opts) *default-sync-translation*
    (go-try-
-    (<?- (dv/branch! conn from scratch-branch {:sync? (:sync? opts)}))
-    (let [c (<?- (api/connect (assoc (dbi/-config @conn) :branch scratch-branch) {:sync? (:sync? opts)}))]
-      (vswap! conns assoc scratch-branch c)
+    (let [b (<?- (own-branch! conn from (::scratch opts) opts))
+          c (<?- (api/connect (assoc (dbi/-config @conn) :branch b) {:sync? (:sync? opts)}))]
+      (vswap! conns assoc b c)
       c))))
 
 (defn- close-scratch!
@@ -5204,9 +5228,11 @@
   (async+sync
    (:sync? opts) *default-sync-translation*
    (go-try-
-    (api/release scratch)
-    (vswap! conns dissoc scratch-branch)
-    (<?- (dv/delete-branch! conn scratch-branch {:sync? (:sync? opts)})))))
+    (let [b (::scratch opts)]
+      (api/release scratch)
+      (vswap! conns dissoc b)
+      (<?- (dv/delete-branch! conn b {:sync? (:sync? opts)}))
+      (vswap! (::owned opts) disj b)))))
 
 (defn- line-end-digest
   "The digest of every record of `db`, as the export took it of the line's end."
@@ -5348,6 +5374,29 @@
                     {:error :import/graph-needs-local-writer
                      :writer (get-in (dbi/-config db) [:writer :backend])}))))
 
+(defn- graph-cleanup!
+  "The end of a graph import, on success and on failure: release the working
+   connections, delete the branches the import created (`::owned` of `opts`)
+   other than those in `keep`, then `release!` the GC protection, which runs
+   even if a deletion throws. Returns `{:error e}`, the first error a release
+   or deletion threw (nil when none did): a value, never a thrown one."
+  [conn conns keep release! opts]
+  (async+sync
+   (:sync? opts) *default-sync-translation*
+   (go-try-
+    (let [err (atom nil)]
+      (try
+        (doseq [[_ c] @conns]
+          (try (api/release c)
+               (catch #?(:clj Throwable :cljs :default) e (compare-and-set! err nil e))))
+        (loop [bs (seq (sort-by str (remove keep @(::owned opts))))]
+          (when-let [b (first bs)]
+            (try (<?- (dv/delete-branch! conn b {:sync? (:sync? opts)}))
+                 (catch #?(:clj Throwable :cljs :default) e (compare-and-set! err nil e)))
+            (recur (next bs))))
+        (finally (release!)))
+      {:error @err}))))
+
 (defn- import-graph*
   "Replay a commit-graph dump into the empty database behind `conn`. See
    `import-db`."
@@ -5379,7 +5428,8 @@
           lms (validate-graph-lines! dir manifest by-id opts)
           history? (boolean (:history? manifest))
           init {:cid (dv/commit-id @conn) :db (select-keys @conn base-keys)}
-          {:keys [assign temp]} (mg/assign-branches manifest)
+          {:keys [assign scratch]} (import-branch-names manifest (<?- (dv/branches conn {:sync? (:sync? opts)})))
+          opts (assoc opts ::scratch scratch ::owned (volatile! #{}))
           cmap (volatile! {})
           conns (volatile! {})
           ;; the same protection `import-db` gives a dump's blobs: the
@@ -5415,7 +5465,7 @@
                             (throw (ex-info (str "Graph replay: branch " b " ended at " at
                                                  ", not at the commit its head maps to.")
                                             {:error :import/graph-replay-order :branch b}))))
-                        (<?- (dv/branch! conn new-cid b {:sync? (:sync? opts)})))
+                        (<?- (own-branch! conn new-cid b opts)))
                       (recur (next hs)))))
                 ;; every commit records the mapped parents of its source (a
                 ;; target that keeps no commit records has none to check)
@@ -5434,16 +5484,26 @@
                 (when blob-root (roots/assert-live! root-db blob-root nil {:sync? true}))
                 nil
                 (catch #?(:clj Throwable :cljs :default) e e))]
-      ;; the working connections, then the temporary branches
-      (doseq [[_ c] @conns] (api/release c))
-      (when-not (instance? #?(:clj Throwable :cljs js/Error) res)
-        (loop [ts (seq temp)]
-          (when-let [w (first ts)]
-            (when (contains? @conns w)
-              (<?- (dv/delete-branch! conn w {:sync? (:sync? opts)})))
-            (recur (next ts)))))
-      (try (quiet-release-root! root-db blob-root stop-blob-renewal!)
-           (finally (guard/done! gc-sid gc-token)))
+      ;; The connections, the import's own branches (all of them on failure,
+      ;; the temporary ones on success) and the GC protection. A write that
+      ;; timed out (`await-writer`) may still land: then all of it waits for
+      ;; that write, as `import-db`'s own cleanup does (`release-when-landed!`).
+      (let [failed? (instance? #?(:clj Throwable :cljs js/Error) res)
+            keep (if failed? #{} (set (keys (:heads manifest))))
+            release! (fn []
+                       (try (quiet-release-root! root-db blob-root stop-blob-renewal!)
+                            (finally (guard/done! gc-sid gc-token))))
+            cleanup-err (if (some-> (::pending-write opts) deref)
+                          (do (release-when-landed!
+                               opts
+                               (fn []
+                                 (when-let [e (try (:error (graph-cleanup! conn conns keep release! (assoc opts :sync? true)))
+                                                   (catch #?(:clj Throwable :cljs :default) e e))]
+                                   (warn! (str "[datahike.migrate] graph import cleanup after a late write: "
+                                               (ex-message e))))))
+                              nil)
+                          (:error (<?- (graph-cleanup! conn conns keep release! opts))))]
+        (when (and (not failed?) cleanup-err) (throw cleanup-err)))
       (if (instance? #?(:clj Throwable :cljs js/Error) res)
         (throw res)
         {:graph? (boolean (:graph? manifest))

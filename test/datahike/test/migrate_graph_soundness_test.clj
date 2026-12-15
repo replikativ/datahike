@@ -8,10 +8,14 @@
             [clojure.test :refer [deftest is testing]]
             [datahike.api :as d]
             [datahike.blob]
+            [datahike.gc-guard :as guard]
             [datahike.gc-roots]
             [datahike.migrate :as m]
+            [datahike.store :as dh-store]
+            [datahike.tools :as dt]
             [datahike.test.migrate-graph-test :as g]
             [datahike.versioning :as dv]
+            [datahike.writer :as dwriter]
             [konserve.core :as k]
             [superv.async :refer [<?? S]]))
 
@@ -664,3 +668,118 @@
           (finally
             (d/release conn2) (d/delete-database cfg2)
             (d/release conn) (d/delete-database cfg)))))))
+
+(defn- cause-errors [e]
+  (set (keep #(:error (ex-data %)) (take-while some? (iterate ex-cause e)))))
+
+(deftest a-timed-out-replay-keeps-its-gc-protection
+  (testing "a replayed commit whose write timed out may still land: the
+            guard, the blob root, the connections and the import's branches
+            stay until it does, then all of them go"
+    (let [path (str (java.nio.file.Files/createTempDirectory "dh-graph-to-" (make-array java.nio.file.attribute.FileAttribute 0)) "/store")
+          cfg (assoc (mem-cfg) :store {:backend :file :id (random-uuid) :path path})
+          _ (d/create-database cfg)
+          conn (d/connect cfg)
+          bytes (.getBytes "a blob" "UTF-8")
+          bid (datahike.blob/blob-id bytes)]
+      (k/bassoc (:store @conn) bid bytes {:sync? true})
+      (tx! conn 1 [{:db/ident :k :db/valueType :db.type/string :db/cardinality :db.cardinality/one
+                    :db/unique :db.unique/identity}
+                   {:db/ident :file :db/valueType :db.type/store-ref :db/cardinality :db.cardinality/one}])
+      (dv/branch! conn :db :other)
+      (tx! conn 2 [{:k "doc" :file bid}])
+      (let [o (d/connect (assoc cfg :branch :other))]
+        (tx! o 3 [{:k "other"}])
+        (d/release o))
+      (let [dir (temp-dir)
+            _ (m/export-graph conn dir)
+            cfg2 (mem-cfg)
+            _ (d/create-database cfg2)
+            conn2 (d/connect cfg2)
+            store-id (dh-store/canonical-store-id (:store @conn2) (get-in @conn2 [:config :store]))
+            checkpoints (fn [] (filter #(= :checkpoint (:kind %))
+                                       (vals (datahike.gc-roots/roots (:store @conn2) {:sync? true}))))
+            held (promise)
+            orig dwriter/load-entities-migrating]
+        (try
+          (let [r (with-redefs [dwriter/load-entities-migrating
+                                (fn [& args]
+                                  (if (realized? held)
+                                    (apply orig args)
+                                    (let [p (dt/throwable-promise)]
+                                      (deliver held [args p])
+                                      p)))]
+                    (try (m/import-db conn2 dir {:writer-timeout-ms 300}) nil
+                         (catch Exception e e)))]
+            (is (contains? (cause-errors r) :writer/timeout) (str "got " (pr-str r)))
+            (is (guard/in-flight? store-id) "the guard is still held")
+            (is (seq (checkpoints)) "the blob root is still registered")
+            ;; the late write lands
+            (let [[args p] (deref held 1000 nil)]
+              (p (deref (apply orig args) 20000 ::late-write-hung)))
+            (let [deadline (+ (System/currentTimeMillis) 10000)]
+              (while (and (or (guard/in-flight? store-id) (seq (checkpoints))
+                              (not= #{:db} (set (dv/branches conn2))))
+                          (< (System/currentTimeMillis) deadline))
+                (Thread/sleep 50)))
+            (is (not (guard/in-flight? store-id)) "the guard is released once the write resolved")
+            (is (empty? (checkpoints)) "and so is the root")
+            (is (= #{:db} (set (dv/branches conn2))) "and the import's branches are gone"))
+          (finally
+            (d/release conn2) (d/delete-database cfg2)
+            (d/release conn) (d/delete-database cfg)))))))
+
+(deftest source-branches-named-like-the-import-s-own
+  (testing "a source whose branches are named like the import's scratch and
+            temporary branches: restored exactly, and only its own branches
+            remain"
+    (let [cfg (mem-cfg)
+          [conn ids] (g/build-graph! cfg)
+          ;; a branch named like the scratch, with a commit of its own, early
+          ;; in the graph, so that its line is replayed before large commits
+          _ (dv/branch! conn (:mid ids) :datahike.import/scratch)
+          _ (let [c (d/connect (assoc cfg :branch :datahike.import/scratch))]
+              (tx! c 20 [{:k "on-scratch" :v 1}])
+              (d/release c))
+          ;; and branches named like the temporary ones this graph needs
+          probe-dir (temp-dir)
+          temp (:temp (datahike.migrate.graph/assign-branches (m/export-graph conn probe-dir)))
+          _ (doseq [b temp] (dv/branch! conn :db b))
+          dir (temp-dir)
+          man (m/export-graph conn dir)
+          cfg2 (mem-cfg)]
+      (is (seq temp))
+      (d/create-database cfg2)
+      (let [conn2 (d/connect cfg2)]
+        (try
+          (let [rep (m/import-db conn2 dir {:batch-size 2})]
+            (is (= {} (g/line-ends-equal (:store @conn) (:store @conn2) man (:commit-map rep))))
+            (is (= [] (g/shape-diffs (:store @conn) (:store @conn2) man (:commit-map rep))))
+            (is (= (set (dv/branches conn)) (set (dv/branches conn2)))))
+          (finally
+            (d/release conn2) (d/delete-database cfg2)
+            (d/release conn) (d/delete-database cfg)))))))
+
+(deftest a-failed-import-leaves-no-branch-behind
+  (let [cfg (mem-cfg)
+        [conn _] (g/build-graph! cfg)
+        dir (temp-dir)
+        _ (m/export-graph conn dir)
+        cfg2 (mem-cfg)
+        orig @#'datahike.migrate/replay-line!
+        calls (atom 0)]
+    (d/create-database cfg2)
+    (let [conn2 (d/connect cfg2)]
+      (try
+        (is (thrown? Exception
+                     (with-redefs-fn {#'datahike.migrate/replay-line!
+                                      (fn [& args]
+                                        (when (= 5 (swap! calls inc))
+                                          (throw (ex-info "injected" {:error ::injected})))
+                                        (apply orig args))}
+                       #(m/import-db conn2 dir {:batch-size 2}))))
+        (is (= 5 @calls))
+        (is (= #{:db} (set (dv/branches conn2))) "no branch the import created is left")
+        (finally
+          (d/release conn2) (d/delete-database cfg2)
+          (d/release conn) (d/delete-database cfg))))))

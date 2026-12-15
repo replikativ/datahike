@@ -192,9 +192,10 @@
       lo)))
 
 (defn temp-branch
-  "The working branch the replay uses for a chain no source branch names."
-  [i]
-  (keyword "datahike.import" (str "line-" i)))
+  "The working branch the replay uses for a chain no source branch names. The
+   import passes a `nonce` that makes it its own (see `assign-branches`)."
+  ([i] (keyword "datahike.import" (str "line-" i)))
+  ([i nonce] (keyword "datahike.import" (str "line-" i "-" nonce))))
 
 (defn assign-branches
   "Which branch each line of a graph dump is replayed on.
@@ -206,8 +207,11 @@
    then every line still unassigned, last line first, on a temporary branch.
    Within a chain the lines keep the dump's order, which is topological.
 
+   `temp-of` names the temporary branch of a line (`temp-branch` by default).
+
    Returns `{:assign {line branch} :temp [branch ..]}`."
-  [{:keys [heads roots lines]}]
+  ([manifest] (assign-branches manifest temp-branch))
+  ([{:keys [heads roots lines]} temp-of]
   (let [end-of (into {} (map (fn [l] [(peek (:commits l)) (:line l)])) lines)
         by-line (into {} (map (fn [l] [(:line l) l])) lines)
         walk (fn [assign root w]
@@ -223,15 +227,15 @@
         [assign temp] (reduce (fn [[a temp] {:keys [commit]}]
                                 (if (contains? a (get end-of commit))
                                   [a temp]
-                                  (let [w (temp-branch (get end-of commit))]
+                                  (let [w (temp-of (get end-of commit))]
                                     [(walk a commit w) (conj temp w)])))
                               [assign []]
                               (sort-by (comp str :id) roots))
         [assign temp] (reduce (fn [[a temp] l]
                                 (if (contains? a (:line l))
                                   [a temp]
-                                  (let [w (temp-branch (:line l))]
+                                  (let [w (temp-of (:line l))]
                                     [(walk a (peek (:commits l)) w) (conj temp w)])))
                               [assign temp]
                               (reverse lines))]
-    {:assign assign :temp temp}))
+    {:assign assign :temp temp})))
