@@ -11,12 +11,14 @@
             [datahike.gc-guard :as guard]
             [datahike.gc-roots]
             [datahike.migrate :as m]
+            [datahike.migrate.fs]
             [datahike.store :as dh-store]
             [datahike.tools :as dt]
             [datahike.test.migrate-graph-test :as g]
             [datahike.versioning :as dv]
             [datahike.writer :as dwriter]
             [konserve.core :as k]
+            [konserve.memory]
             [superv.async :refer [<?? S]]))
 
 (def ^:private base-ms (.getTime #inst "2020-01-01T00:00:00.000-00:00"))
@@ -288,23 +290,26 @@
         {:c1 c1 :c2 c2 :c3 c3}))))
 
 (deftest verify-commits-catches-a-same-shape-force-branch
-  (testing "with :verify-commits? true every commit inside a line is checked
-            against what the replay gives it, one scan per commit: the
-            replaced commit is cut out and every commit is restored exactly"
-    (let [{:keys [ids man error] :as rt} (round-trip same-shape-variants! {:verify-commits? true})]
+  (testing "by default (:verify-commits? true) every commit inside a line is
+            checked against what the replay gives it, one scan per commit:
+            the replaced commit is cut out and every commit is restored exactly"
+    (let [{:keys [ids man error] :as rt} (round-trip same-shape-variants!)]
       (try
         (is (nil? error))
         (is (= {} (commit-diffs rt)))
         (is (some #(= (:c3 ids) (:commit %)) (get-in man [:report :resets]))
             "the commit after the replaced one is a reset")
         (finally ((:cleanup rt))))))
-  (testing "the default checks cannot see it (the residual doc/migration.md
-            names): the line passes and the replaced commit is restored with
-            the content of the one after it"
-    (let [{:keys [ids error] :as rt} (round-trip same-shape-variants!)]
+  (testing "the opt-out (:verify-commits? false) cannot see it (a case
+            doc/migration.md names): the line passes by counts and the replaced
+            commit is restored with the content of the one after it, and the
+            manifest and the import report say the line was checked by counts"
+    (let [{:keys [ids man rep error] :as rt} (round-trip same-shape-variants! {:verify-commits? false})]
       (try
         (is (nil? error))
         (is (= #{(:c2 ids)} (set (keys (commit-diffs rt)))))
+        (is (some #(= :counts (:inner-check %)) (:lines man)))
+        (is (seq (get-in rep [:verification :counts-only-lines])))
         (finally ((:cleanup rt)))))))
 
 ;; ---------------------------------------------------------------------------
@@ -1157,4 +1162,65 @@
               (is (= (g/snapshot (dv/branch-as-db (:store @conn) :db))
                      (g/snapshot (dv/branch-as-db (:store @conn2) :alias))))
               (finally (d/release conn2) (d/delete-database cfg2)))))
+        (finally (d/release conn) (d/delete-database cfg))))))
+
+;; ---------------------------------------------------------------------------
+;; 13. a backdated assertion after a purge; store targets need no filesystem
+
+(defn- backdated-after-purge!
+  "An existing entity; inside a line, `:v 1` asserted in one commit, then purged
+   and replaced in the next by `:v 2` asserted with the first assertion's own
+   transaction id."
+  [conn _]
+  (schema! conn)
+  (tx! conn 2 [{:k "a"}])
+  (dv/branch! conn :db :side)
+  (let [e (:db/id (d/entity @conn [:k "a"]))
+        t (inc (long (:max-tx @conn)))]
+    (tx! conn 3 [[:db/add e :v 1]])
+    (let [c1 (cid conn)]
+      (tx! conn 4 [[:db/purge e :v 1] [:db/add e :v 2 t]])
+      (tx! conn 5 [{:k "b"}])
+      {:c1 c1 :e e})))
+
+(deftest a-backdated-assertion-after-a-purge
+  (testing "by default the commit that held :v 1 is restored with it"
+    (let [{:keys [ids rep error dst man] :as rt} (round-trip backdated-after-purge!)]
+      (try
+        (is (nil? error) (str error))
+        (is (= [1] (current-values (dv/commit-as-db dst (get-in rep [:commit-map (:c1 ids)])) (:e ids) :v)))
+        (is (= {} (commit-diffs rt)))
+        (is (every? #(= :exact (:inner-check %)) (:lines man)))
+        (is (= [] (get-in rep [:verification :counts-only-lines])))
+        (finally ((:cleanup rt))))))
+  (testing "the opt-out's counts cannot see it (a case doc/migration.md names)"
+    (let [{:keys [ids error] :as rt} (round-trip backdated-after-purge! {:verify-commits? false})]
+      (try
+        (is (nil? error))
+        (is (= #{(:c1 ids)} (set (keys (commit-diffs rt)))))
+        (finally ((:cleanup rt)))))))
+
+(deftest a-store-target-import-builds-no-filesystem-path
+  (testing "an ordinary dump in a konserve store imports without any
+            filesystem path: a browser has none"
+    (let [cfg (mem-cfg)
+          _ (d/create-database cfg)
+          conn (d/connect cfg)
+          store (konserve.memory/new-mem-store (atom {}) {:sync? true})
+          target {:store store :prefix "dump"}
+          cfg2 (mem-cfg)]
+      (try
+        (schema! conn)
+        (tx! conn 2 [{:k "a" :v 1}])
+        (m/export-db @conn target {:sort? false})
+        (d/create-database cfg2)
+        (let [conn2 (d/connect cfg2)
+              joins (atom 0)
+              orig datahike.migrate.fs/join]
+          (try
+            (let [rep (with-redefs [datahike.migrate.fs/join (fn [& parts] (swap! joins inc) (apply orig parts))]
+                        (m/import-db conn2 target))]
+              (is (:verified? rep))
+              (is (= 0 @joins) "no filesystem path was built"))
+            (finally (d/release conn2) (d/delete-database cfg2))))
         (finally (d/release conn) (d/delete-database cfg))))))

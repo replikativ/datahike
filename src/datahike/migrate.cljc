@@ -4140,12 +4140,15 @@
    when `source` is not a directory holding one (a snapshot dump, a legacy
    file, anything else: the snapshot reader then reports what it is)."
   [source]
-  (let [f (str source)
-        mf (fs/join f "manifest.edn")]
-    (when (and (not (mstore/store-target? source)) (fs/directory? f) (fs/exists? mf))
-      (let [m (try (read-manifest-map (fs/slurp-text mf))
-                   (catch #?(:clj Exception :cljs :default) _ nil))]
-        (when (graph-manifest? m) m)))))
+  ;; a store target first, before any filesystem path is built: in a
+  ;; browser there is no filesystem, and a store import must not need one
+  (when-not (mstore/store-target? source)
+    (let [f (str source)
+          mf (fs/join f "manifest.edn")]
+      (when (and (fs/directory? f) (fs/exists? mf))
+        (let [m (try (read-manifest-map (fs/slurp-text mf))
+                     (catch #?(:clj Exception :cljs :default) _ nil))]
+          (when (graph-manifest? m) m))))))
 
 (defn- delete-tree!
   "Remove a directory and everything below it. For a line the exporter writes
@@ -4620,6 +4623,10 @@
   "The manifest's description of one written line."
   [i dir kind start ids written removals]
   {:line i :dir dir :kind kind :start start :commits (vec ids)
+   ;; how the commits inside the line were verified: `:exact` (each
+   ;; against its own history, or a line of one commit) or `:counts`
+   ;; (`:verify-commits? false`, `inner-commits-hold?`)
+   :inner-check :exact
    :records (get-in written [:manifest :stats :datom-count])
    :manifest-sha256 (:manifest-sha256 written)
    :end-digest (:end-digest written)
@@ -4690,7 +4697,8 @@
            nh-changed)))
 
 (defn- inner-commits-hold?
-  "The cheap check of the commits inside a line: whether every commit of
+  "The cheap check of the commits inside a line, used only when the export
+   opts out of the exact one (`:verify-commits? false`): whether every commit of
    `ids` holds as many history-view datoms (`history-count`) as the replay
    gives it, the end's records at or below the commit's `max-tx`. Both sides
    count the same bootstrap, so they are compared by their offset from the
@@ -4712,11 +4720,17 @@
          so `excluded` (those, and `:db/txInstant`) leaves out only values
          that no commit kept in history.
 
-   Under them it still proves a count, not content: a commit replaced by one
-   with the same number of records in each attribute and transaction (a
-   same-shape `force-branch!`) passes. `try-chunk!` runs the exact check
-   (`inner-commits-exact?`, one scan per commit) whenever a precondition does
-   not hold, and always under `:verify-commits? true`. Returns true, false,
+   Under them it still proves a count, not content. Known to pass a commit
+   restored with other content than its own:
+     - a commit replaced by one with the same number of records in each
+       attribute and transaction (a same-shape `force-branch!`);
+     - an assertion purged and replaced, in a later commit of the line, by
+       another value asserted with the purged one's explicit transaction id
+       (`[[:db/purge e a v] [:db/add e a v2 t]]`): the earlier commit is
+       restored with the later value.
+   That is why it is not the default. `try-chunk!` runs the exact check
+   (`inner-commits-exact?`, one scan per commit) unless the export opts out,
+   and also then whenever a precondition does not hold. Returns true, false,
    or nil when (a) does not hold."
   [store commits ids hist excluded temporal-only opts]
   (async+sync
@@ -4794,7 +4808,7 @@
           ;; by the history it retained.
           count-excluded (when tentative
                            (conj (reduce disj (:nh-union (get checks tentative)) live-attrs) :db/txInstant))
-          verify? (boolean (:verify-commits? opts))
+          verify? (not (false? (:verify-commits? opts)))
           ;; the end's current values of `live-attrs`, per commit index: the
           ;; line scan counts them, the inner checks leave them out
           end-live (when tentative
@@ -4807,7 +4821,7 @@
                                        opts)))
           ;; the cheap check where its preconditions hold, the exact one
           ;; wherever one does not (`inner-commits-hold?`)
-          sound? (when (and written (> (count ids) 1))
+          sound? (when (and written (> (count ids) 1) (not verify?))
                    (cheap-check-sound? (<?- (commit-db store tentative opts)) edb
                                        (get-in written [:state :policy])
                                        (reduce disj (:nh-union (get checks tentative)) live-attrs)))
@@ -4816,10 +4830,11 @@
                                               (reduce-kv (fn [m k rs] (update m k (fnil - 0) (count rs)))
                                                          (get-in written [:state :hist]) end-live)
                                               count-excluded live-attrs opts)))
+          inner-check (if (and (> (count ids) 1) (true? counted)) :counts :exact)
           inner-ok? (or (nil? written)
                         (<= (count ids) 1)
                         (and (not (false? counted))
-                             (or (and (true? counted) (not verify?))
+                             (or (true? counted)
                                  (<?- (inner-commits-exact?
                                        store ids highs
                                        (reduce-kv (fn [m k rs]
@@ -4836,7 +4851,8 @@
         (let [ranges (mg/commit-ranges commits ids start-max)
               counts (get-in written [:state :counts])
               removals (write-removals! (fs/join dir ldir) (removal-records edb placed))]
-          {:ok {:lines [(line-entry i ldir :replay tentative ids written removals)]
+          {:ok {:lines [(assoc (line-entry i ldir :replay tentative ids written removals)
+                               :inner-check inner-check)]
                 :commits (vec (map-indexed
                                (fn [k cid]
                                  (let [[lo hi] (nth ranges k)
@@ -4985,14 +5001,15 @@
                             the selected heads descend from comes along.
      :pins?          true   include the commits durable pins and refs name
      :commit-graph?  true   false: each branch as one independent line
-     :verify-commits? false  true: check every commit inside a line against
-                            what the replay gives it (an id-sensitive
-                            digest), one history scan per commit; a commit
-                            that fails cuts the line. The default checks
-                            prove line ends exact, the commits inside a line
-                            by point reads and datom counts only, where the
-                            counts can be trusted (`inner-commits-hold?`);
-                            elsewhere a line gets this exact check anyway.
+     :verify-commits? true  check every commit inside a line against what
+                            the replay gives it (an id-sensitive digest),
+                            one history scan per commit; a commit that fails
+                            cuts the line. false: line ends are still
+                            verified exactly, the commits inside a line only
+                            by point reads and datom counts, where those can
+                            be trusted (`inner-commits-hold?`, which names
+                            what they miss), else exactly. Each line entry's
+                            `:inner-check` says which.
      :chunk-size :sort-buffer :compression :progress-fn :sync?   as `export-db`
 
    Returns the manifest. Its `:report` names every edge dropped (a keyword
@@ -5013,7 +5030,7 @@
          cfg (dbi/-config db)
          opts (merge {:sync? default-sync? :compression mz/default-codec
                       :chunk-size default-chunk-size :sort-buffer 1000000
-                      :pins? true :commit-graph? true}
+                      :pins? true :commit-graph? true :verify-commits? true}
                      opts)
          dir (str target)
          _ (assert-codec-supported! opts)
@@ -5220,7 +5237,8 @@
         (when-not (and (int? line) (string? dir) (re-matches #"lines/[0-9]{6,}" dir)
                        ;; the name the export gives the line, and no other
                        (= dir (line-dir-name line))
-                       (seq ids) (string? (:manifest-sha256 l)) (map? (:end-digest l)))
+                       (seq ids) (string? (:manifest-sha256 l)) (map? (:end-digest l))
+                       (contains? #{:exact :counts} (:inner-check l)))
           (throw (graph-damaged (str "line " line " is malformed.") {:line line})))
         (doseq [c ids]
           (doseq [p (:parents (by-id c))]
@@ -5710,7 +5728,14 @@
          :verified? true
          :verification {:status :ok
                         :checked [:dump-integrity :commit-counters :line-end-content
-                                  :commit-parents :heads]}
+                                  :commit-parents :heads]
+                        ;; how the export verified the commits inside each
+                        ;; line: the lines it checked by counts only
+                        ;; (`export-graph` with `:verify-commits? false`)
+                        :inner-checks (into (sorted-map) (frequencies (map :inner-check (:lines manifest))))
+                        :counts-only-lines (vec (for [l (:lines manifest)
+                                                      :when (= :counts (:inner-check l))]
+                                                  (:line l)))}
          :max-tx (:max-tx @conn)
          :commit-map @cmap
          :heads (into (sorted-map) (map (fn [[b cid]] [b (get @cmap cid)])) (:heads manifest))
