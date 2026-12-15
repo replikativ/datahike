@@ -4560,6 +4560,14 @@
               :else true))]
     (boolean (some scan-clause clauses))))
 
+(defn- needs-slot-resolution? [db clauses sources]
+  ;; Keep both planners on the same literal-validation path, including
+  ;; the single-source fast path for clauses with no lookup candidates.
+  (or (next sources)
+      (and (dbu/db? db) (:attribute-refs? (dbi/-config db)))
+      (form-memo [::lookup-candidates clauses]
+                 #(clauses-have-lookup-candidates? clauses))))
+
 (defn- substitute-consts-with-lookup-refs
   "Like substitute-consts but also resolves lookup refs in pattern positions.
    Used by the query planner which needs patterns normalized before planning.
@@ -4568,10 +4576,7 @@
    against its own db."
   ([db where-clauses consts] (substitute-consts-with-lookup-refs db where-clauses consts nil))
   ([db where-clauses consts sources]
-   (if (and (empty? consts) (nil? sources)
-            (not (and (dbu/db? db) (:attribute-refs? (dbi/-config db))))
-            (not (form-memo [::lookup-candidates where-clauses]
-                            #(clauses-have-lookup-candidates? where-clauses))))
+   (if (and (empty? consts) (not (needs-slot-resolution? db where-clauses sources)))
      ;; Nothing to substitute and nothing resolvable — the walk is an identity.
      where-clauses
      (substitute-consts-with-lookup-refs* db where-clauses consts sources))))
@@ -7161,7 +7166,7 @@
                          (assoc clause 1 (resolve-attribute-slot db a lookup-miss))
                          clause)
                 clause (cond
-                         (or (not pattern?) (nil? e) (symbol? e) (number? e)) clause
+                         (or (not pattern?) (symbol? e) (dbu/numeric-entid? e)) clause
                          (or (attr? e) (lookup-ref? e))
                          (assoc clause 0 (await (reads/entid-strict db e read!)))
                          :else (assoc clause 0 (resolve-pattern-lookup-entity-id db e nil)))
@@ -7234,7 +7239,10 @@
                          (bind-relation-plan ctx))))]
        (async
         (let [[ctx originals] (await (async-inputs db context read!))
-              where (await (resolve-scan-ids (:sources ctx) (:where query) read!))
+              where (:where query)
+              where (if (needs-slot-resolution? db where (:sources ctx))
+                      (await (resolve-scan-ids (:sources ctx) where read!))
+                      where)
               plan (within plan! where ctx)
               out (await (execute/execute-plan-async plan ctx db all-vars demand within))
               result (within finish-planned-relation ctx out query qfind find-elements all-vars
@@ -7727,8 +7735,8 @@
                           (or (and (contains? sources (or src '$))
                                    (analyze/data-pattern? body)
                                    (<= 1 (count body) 5)
-                                   (not (coll? (second body)))
-                                   (not (number? (second body))))
+                                   (or (= 1 (count body)) (keyword? (second body))
+                                       (symbol? (second body))))
                               (and (nil? src) (vector? c) (= 1 (count c))
                                    (seq? (first c))
                                    (contains? analyze/range-ops (ffirst c))))))]

@@ -425,3 +425,13 @@
             expr (d/q {:query query :args [(:db reader)] :limit 2 :sync? false})]
         (is (= 2 (count (set (:value (<! (cold/run expr)))))))
         (is (seq @(:reads reader)))))))
+
+(deftest-async named-source-literal-validation
+  (let [db (graph)
+        reader (cold/restore-db (cold/snapshot-db! db))]
+    (doseq [eid [nil -1 0]]
+      (let [query (conj '[:find ?v :in $ $b :where] ['$b eid :name '?v])
+            expr (d/q {:query query :args [db (:db reader)] :sync? false})]
+        (is (= :entity-id/syntax (try (d/q query db db) (catch :default e (:error (ex-data e))))))
+        (is (= :entity-id/syntax (-> (<! (cold/run expr)) :error ex-data :error)))))
+    (is (empty? @(:reads reader)))))
