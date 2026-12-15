@@ -735,3 +735,49 @@
     (doseq [bf [64 128]]
       (let [s (hist-single "m" 10000 {:K 50 :bf bf})] (w (assoc (summary s) :hist "single-10k")) (drop-sim! s)))
     (w :done)))
+
+;; ---------------------------------------------------------------- 0.8 comparison
+;; A 0.8 database (plain copy-on-write store, zstd, :keep-history? true), 200k datoms,
+;; then n one-datom transactions. Cold (fresh connection): d/as-of T + one entity's
+;; datoms, against opening the commit at T (dv/commit-as-db) + the same datoms.
+
+(defn compare-08 [n-txs n-q]
+  (let [m-make (requiring-resolve 'benchmark.commit-anatomy/make)
+        seed! (requiring-resolve 'benchmark.commit-anatomy/seed!)
+        upd (requiring-resolve 'benchmark.commit-anatomy/update-datom)
+        store-cfg (requiring-resolve 'benchmark.tail-replay/store-cfg)
+        transact (requiring-resolve 'datahike.api/transact)
+        connect (requiring-resolve 'datahike.api/connect)
+        release (requiring-resolve 'datahike.api/release)
+        as-of (requiring-resolve 'datahike.api/as-of)
+        datoms (requiring-resolve 'datahike.api/datoms)
+        commit-as-db (requiring-resolve 'datahike.versioning/commit-as-db)
+        h (m-make "ci-08" {:store (store-cfg "ci-08")})
+        r (Random. 5)
+        _ (seed! h 40000 2000)
+        txs (vec (for [_ (range n-txs)]
+                   (let [ra (transact (:conn h) [(upd r 40000)])
+                         d (first (remove #(= :db/txInstant (:a %)) (:tx-data ra)))
+                         inst (some #(when (= :db/txInstant (:a %)) (:v %)) (:tx-data ra))]
+                     {:cid (get-in ra [:db-after :meta :datahike/commit-id]) :e (:e d) :inst inst})))
+        _ (release (:conn h))
+        reads (fn [db] (:reads @(:stats (._storage ^PersistentSortedSet (:eavt db)))))
+        ms (fn [t0] (/ (- (System/nanoTime) t0) 1e6))
+        one (fn [{:keys [cid e inst]}]
+              (let [conn (connect (:cfg h)) db @conn r0 (reads db)
+                    t0 (System/nanoTime)
+                    a (vec (datoms (as-of db inst) :eavt e))
+                    t-asof (ms t0) r-asof (- (reads db) r0)]
+                (release conn)
+                (let [conn (connect (:cfg h)) db @conn r0 (reads db)
+                      t0 (System/nanoTime)
+                      cdb (commit-as-db (:store db) cid)
+                      b (vec (datoms cdb :eavt e))
+                      t-c (ms t0) r-c (- (reads cdb) r0)]
+                  (release conn)
+                  (assert (= (map (juxt :e :a :v) a) (map (juxt :e :a :v) b)) "different answers")
+                  {:asof-08-reads r-asof :asof-08-ms t-asof :commit-reads r-c :commit-ms t-c})))
+        _ (dotimes [_ 3] (one (nth txs (.nextInt r n-txs))))
+        runs (vec (for [_ (range n-q)] (one (nth txs (.nextInt r n-txs)))))]
+    (del-tree! (io/file (:path h)))
+    (assoc (medians runs) :n-txs n-txs :store-dir (:path h))))
