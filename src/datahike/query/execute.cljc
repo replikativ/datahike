@@ -5,7 +5,6 @@
   (:require
    [clojure.set :as set]
    #?(:cljs [is.simm.partial-cps.async :refer [await] :refer-macros [async]])
-   #?(:cljs [is.simm.partial-cps.sequence :as ps])
    [datahike.constants :refer [e0 tx0 emax txmax]]
    [datahike.array :as da]
    [datahike.datom :as datom :refer [datom]]
@@ -581,7 +580,7 @@
   [strict-preds datom-field-idx]
   (when (seq strict-preds)
     (fn [^Datom d]
-      (let [dv (case (int datom-field-idx) 0 (.-e d) 1 (.-a d) 2 (.-v d) 3 (.-tx d))]
+      (let [dv (case (int datom-field-idx) 0 (.-e d) 1 (.-a d) 2 (.-v d) 3 (datom/datom-tx d))]
         (every? (fn [{:keys [op const-val] :as pred}]
                   (if (nil? const-val)
                     ;; Preserve the ordinary predicate's nil behavior. Numeric
@@ -787,8 +786,8 @@
         resolved-e (when (and (some? e) (not (symbol? e)) (number? e)) #?(:clj (long e) :cljs e))
         pushdown-bounds (when (seq pushdown-preds) (plan/pushdown-to-bounds pushdown-preds))
         [from to] (compute-slice-bounds clause index pushdown-bounds resolved-a resolved-e)
-        db-index (get db index)
-        #?@(:clj [scan-n (long (or scan-n (di/estimated-count (:index (dbi/-config db)) db-index)))
+        #?@(:clj [db-index (get db index)
+                  scan-n (long (or scan-n (di/estimated-count (:index (dbi/-config db)) db-index)))
                   full (fn [] (di/-slice db-index from to index))
         ;; seeks bypass the slice bounds `from`/`to`; see `build-pushdown-filter`
         ;; ... and what the PLANNED index would have enforced by position: a
@@ -832,7 +831,9 @@
                            (probe-set-contains? ps (if (== field 0) (.-e d) (.-v d))))
                          (full)))))
            (full)))
-       :cljs (di/-slice db-index from to index read-opts))))
+       :cljs (if (:sync? read-opts)
+               (di/-slice (get db index) from to index read-opts)
+               (dbi/scan db index from to (:xf read-opts) (dissoc read-opts :xf))))))
 
 (defn- scan-datom-tuple
   "Copy one physical datom after its owning scan has admitted the six slots."
@@ -842,7 +843,7 @@
              (aset t 0 (.-e d))
              (aset t 1 (.-a d))
              (aset t 2 (.-v d))
-             (aset t 3 (.-tx d))
+             (aset t 3 (datom/datom-tx d))
              (aset t 4 (datom/datom-added d))
              t)))
 
@@ -4839,7 +4840,7 @@
             ;; is what keeps an :in-bound join O(bound) rather than O(attribute).
             filtered-datoms (cond->> (scan-datoms db clause index pushdown-preds
                                                   (:rels context) (:estimated-card scan-op)
-                                                  #?@(:cljs [di/-slice]))
+                                                  #?@(:cljs [{:sync? true}]))
                               ground-filter (filter ground-filter)
                               strict-filter (filter strict-filter))
 
@@ -6574,12 +6575,15 @@
      (let [attrs (rel/var-mapping clause (range))
            xf (cond-> (scan-xf op attrs nil)
                 demand (comp (take demand)))
-           ;; Check before filtering too, so a rejected range stays interruptible.
-           xf (if cancel (comp (map (fn [d] (check-cancel! cancel) d)) xf) xf)]
+           account (when (and resource/*max-intermediate-slots*
+                              (dbi/context-temporal? (dbi/-search-context db)))
+                     (resource/account :temporal-scan))
+           opts (cond-> {:sync? false :xf xf}
+                  account (assoc :retain! #(resource/reserve! account 1))
+                  cancel (assoc :check! #(check-cancel! cancel)))]
        (async
-        (let [rows (await (scan-datoms db clause index pushdown-preds nil estimated-card {:sync? false}))
-              _ (check-cancel! cancel)
-              tuples (await (ps/into [] xf rows))]
+        (let [tuples (await (scan-datoms db clause index pushdown-preds nil estimated-card opts))]
+          (check-cancel! cancel)
           (rel/->Relation attrs tuples))))))
 
 #?(:cljs
@@ -6728,8 +6732,11 @@
 #?(:cljs
    (defn execute-plan-async [plan context db find-vars requested within]
      (let [steps (async-steps plan (:sources context))
-           demand (when (= 1 (count steps))
-                    (safe-direct-demand requested steps steps find-vars nil))]
+           demand (when (and requested (= 1 (count steps)))
+                    (let [source (get (:sources context) (:source (first steps)) db)
+                          historical? (dbi/context-historical? (dbi/-search-context source))]
+                      (when-not historical?
+                        (safe-direct-demand requested steps steps find-vars nil))))]
        (run-steps steps (assoc context ::lookup-vars (rel/context-bound-vars context)) db demand within))))
 
 (defn execute-plan

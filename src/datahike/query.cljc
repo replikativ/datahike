@@ -5517,7 +5517,11 @@
             order-sensitive? (or (= :keyword-as-entity slot)
                                  (binding-order-sensitive? db context-in clauses))
             ordered? (and order-sensitive? (ordered-binding-scope? db context-in clauses))
-            local-reason (or (when-not (and ordered? (= :keyword-as-entity slot))
+            local-reason (or (when (and multi-source? #?@(:cljs [(not (::async? context-in))])
+                                        (some #(and (dbu/db? %) (nil? (logical/planning-db %)))
+                                              (vals (:sources context-in))))
+                               "a secondary view requires contextual reads")
+                             (when-not (and ordered? (= :keyword-as-entity slot))
                                (slot-requirement-reason slot))
                              (when (and order-sensitive? (not ordered?))
                                "a binding's representation depends on clause order"))
@@ -7283,6 +7287,16 @@
           (assoc ctx :rules rules))))))
 
 #?(:cljs
+   (defn- read-basis
+     "Only schema and statistics may bypass a view. The read driver keeps
+      the original source for every scan, lookup, function and pull."
+     [source]
+     (cond
+       (instance? DB source) source
+       (instance? ddb/FilteredDB source) (recur (.-unfiltered-db source))
+       (planner-eligible-db? source) (recur (dbi/-origin source)))))
+
+#?(:cljs
    (defn- async-relation
      [db context query qin qfind find-elements all-vars result-arity order-spec
       offset limit qreturnmaps result-demand]
@@ -7296,9 +7310,9 @@
            plan! (fn [clauses ctx]
                    (binding [estimate/*metadata-only?* true
                              logical/*fuse-outer-scans?* false
-                             logical/*source-plans* (logical/planning-sources (:sources ctx))]
+                             logical/*source-plans* (logical/planning-sources (:sources ctx) read-basis)]
                      (-> ((if (:ordered-bindings? ctx) create-ordered-binding-plan create-plan-via-ir)
-                          db clauses (rel/context-bound-vars ctx) (:rules ctx) (in-card-seed qin))
+                          (read-basis db) clauses (rel/context-bound-vars ctx) (:rules ctx) (in-card-seed qin))
                          (bind-relation-plan ctx))))]
        (async
         (let [ctx context
@@ -7400,9 +7414,10 @@
         result-demand (unordered-result-demand order-spec offset limit)
 
         ;; Find the primary db for planning: $ if available, else first eligible source
+        #?@(:cljs [eligible-source? (if (::async? query-map) read-basis planner-eligible-db?)])
         primary-db (let [sources (:sources context-in)]
                      (or (get sources '$)
-                         (some (fn [[_k v]] (when (and (dbu/db? v) (planner-eligible-db? v)) v))
+                         (some (fn [[_k v]] (when (and (dbu/db? v) (#?(:clj planner-eligible-db? :cljs eligible-source?) v)) v))
                                sources)))
         multi-source? (> (count (:sources context-in)) 1)
         planner-eligible? (and (not *disable-planner*)
@@ -7418,7 +7433,7 @@
                                          (literal-inputs-need-relational? context-in where)))
                                (some? primary-db)
                                (dbu/db? primary-db)
-                               (planner-eligible-db? primary-db))
+                               (#?(:clj planner-eligible-db? :cljs eligible-source?) primary-db))
         resolved (when planner-eligible?
                    (resolve-planner-inputs primary-db
                                            #?(:clj context-in
@@ -7452,7 +7467,7 @@
               ;; part of input admission on both engines.
               (await (validate-lookup-inputs (:sources context-in) @strict-inputs (read-options cancel)))
               #{})
-             (and use-planner? (every? #(instance? DB %) (vals (:sources context-in)))
+             (and use-planner? (every? read-basis (vals (:sources context-in)))
                   (empty? (:consts context-in)))
              (async-relation primary-db (assoc context-in ::strict-inputs @strict-inputs) query qin qfind find-elements all-vars
                              result-arity order-spec offset limit qreturnmaps result-demand)

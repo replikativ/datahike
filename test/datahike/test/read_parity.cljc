@@ -35,17 +35,41 @@
 
 (defn check-reads
   "Pass an owned, fresh DB and rows of [query-or-pull expected & inputs].
+   A vector of view functions supplies multiple sources from the same DB.
    One flush per suite. Every cold run opens an independent reader."
-  [db cases]
-  (a/go
-    (let [snapshot #?(:cljs (cold/snapshot-db! db) :clj nil)]
-      (doseq [[request expected & args] cases]
-        (testing (pr-str [request args])
-          (is (= expected (read-request db request args {})) "direct")
-          #?(:cljs
-             (let [run #(cold/run (read-request % request args {:sync? false}))
-                   reader (cold/restore-db snapshot)]
-               (is (= {:value expected :inline? true} (<! (run db))) "resident")
-               (is (= {:value expected :inline? false} (<! (run (:db reader)))) "cold")
-               (is (seq @(:reads reader)) "exercised the store")))))
-      true)))
+  ([db cases] (check-reads db identity cases))
+  ([db view cases]
+   (a/go
+     (let [snapshot #?(:cljs (cold/snapshot-db! db) :clj nil)
+           views (if (vector? view) view [view])
+           read! (fn [source request args options]
+                   (let [[primary & others] (mapv #(% source) views)]
+                     (read-request primary request (concat others args) options)))]
+       (doseq [[request expected & args] cases]
+         (testing (pr-str [request args])
+           (is (= expected (read! db request args {})) "direct")
+           #?(:cljs
+              (let [run  #(cold/run (read! % request args {:sync? false}))
+                    reader (cold/restore-db snapshot)]
+                (is (= {:value expected :inline? true} (<! (run db))) "resident")
+                (is (= {:value expected :inline? false} (<! (run (:db reader)))) "cold")
+                (is (seq @(:reads reader)) "exercised the store")))))
+       true))))
+
+(def first-instant #inst "2024-01-01T00:00:00Z")
+(def second-instant #inst "2024-01-02T00:00:00Z")
+
+(defn tx-at [db instant data]
+  (:db-after (d/with db {:tx-data data :tx-meta {:db/txInstant instant}})))
+
+(defn timeline []
+  (let [start (db/empty-db {:name {:db/index true}
+                            :code {:db/unique :db.unique/identity}
+                            :tags {:db/cardinality :db.cardinality/many}}
+                           {:keep-history? true} {:datahike/branching-factor 8})
+        before (tx-at start first-instant [{:db/id 1 :name "Ada" :code "A" :tags ["a" "b"]}
+                                           {:db/id 2 :name "Beth" :code "B"}])
+        after (tx-at before second-instant [[:db/add 1 :name "Alice"]
+                                            [:db/retract 1 :tags "a"]
+                                            [:db/add 1 :tags "c"]])]
+    [after (:max-tx before) (:max-tx after)]))

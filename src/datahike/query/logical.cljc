@@ -46,8 +46,10 @@
       (when (instance? DB origin) origin))
     :else nil))
 
-(defn planning-sources [sources]
-  (reduce-kv (fn [m source view] (assoc m source {:db (planning-db view)})) {} sources))
+(defn planning-sources
+  ([sources] (planning-sources sources planning-db))
+  ([sources basis]
+   (reduce-kv (fn [m source view] (assoc m source {:db (basis view)})) {} sources)))
 
 (defn source-db
   "An unqualified operator uses its lexical db. A qualified collection source

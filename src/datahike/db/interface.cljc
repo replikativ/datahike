@@ -105,6 +105,16 @@
                       (false? sync?) (assoc ::read-opts opts))]
         (-datoms db index components context)))))
 
+#?(:cljs
+   (defn scan
+     "Reduce a bounded asynchronous query scan after the view has selected
+      its visible datoms. The physical index bounds are already resolved."
+     [db index from to xf opts]
+     (-datoms db index []
+              (-> (-search-context db)
+                  (context-with-xform-after xf)
+                  (assoc ::bounds [from to] ::read-opts opts)))))
+
 (defn seek-datoms [db index components]
   (-seek-datoms db index components (-search-context db)))
 

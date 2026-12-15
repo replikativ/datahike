@@ -243,6 +243,10 @@
 ;; indices can statically require them without closing a cycle back
 ;; through `api.impl` → `query` → `secondary`.
 
+(defn- valid-time-filter [db pred]
+  ;; The valid-time predicates perform additional synchronous index seeks.
+  (dcore/filter db #?(:clj pred :cljs (with-meta pred {::dbi/sync-only true}))))
+
 (defn valid-at
   "Snapshot `db` at valid-time `time-point` with **supersession**
    semantics: among historical events about the same `(e, a, v)`, the
@@ -293,7 +297,7 @@
       (dcore/is-filtered db)
       (vary-meta assoc :datahike/secondary-filter-provenance :opaque))
     (let [composed? (dcore/is-filtered db)]
-      (-> (dcore/filter db (bp.pred/mk-vt-pred time-point))
+      (-> (valid-time-filter db (bp.pred/mk-vt-pred time-point))
           (vary-meta assoc
                      :datahike/valid-at time-point
                      :datahike/secondary-filter-provenance
@@ -316,7 +320,7 @@
       (dcore/is-filtered db)
       (vary-meta assoc :datahike/secondary-filter-provenance :opaque))
     (let [composed? (dcore/is-filtered db)]
-      (-> (dcore/filter db (bp.pred/mk-vt-overlap-pred from to))
+      (-> (valid-time-filter db (bp.pred/mk-vt-overlap-pred from to))
           (vary-meta assoc
                      :datahike/valid-between [from to]
                      :datahike/secondary-filter-provenance
@@ -336,7 +340,7 @@
       (dcore/is-filtered db)
       (vary-meta assoc :datahike/secondary-filter-provenance :opaque))
     (let [composed? (dcore/is-filtered db)]
-      (-> (dcore/filter db (bp.pred/mk-vt-during-pred from to))
+      (-> (valid-time-filter db (bp.pred/mk-vt-during-pred from to))
           (vary-meta assoc
                      :datahike/valid-during [from to]
                      :datahike/secondary-filter-provenance

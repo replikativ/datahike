@@ -9,7 +9,8 @@ When something is added, it's typically marked *Experimental*. When the API cont
 - **Suspendable ClojureScript reads** — *Experimental.* Embedded callers can
   pass `:sync? false` on the request map for `q`, `pull` and `pull-many` to
   await cold index pages. This includes ordered bindings, disjunction,
-  negation and recursive rules over fixed scans.
+  negation, recursive rules over fixed scans and reads through filtered,
+  history, as-of and since views.
   See [supported reads and current limits](doc/cljs-support.md#suspendable-reads-experimental).
   (0.8.NNNN, [#TODO])
 

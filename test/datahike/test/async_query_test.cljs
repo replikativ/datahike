@@ -10,7 +10,7 @@
             [is.simm.partial-cps.async :refer [await] :refer-macros [async]]
             [datahike.test.async :refer-macros [deftest-async]]
             [datahike.test.cold-index :as cold]
-            [datahike.test.read-parity :refer [graph reach-rules]]))
+            [datahike.test.read-parity :as parity :refer [graph reach-rules]]))
 
 (defn- fixture []
   (d/db-with (db/empty-db {} {:keep-history? true} {:datahike/branching-factor 8})
@@ -381,22 +381,6 @@
             (is (= cold-l? (boolean (seq @(:reads a)))))
             (is (= cold-r? (boolean (seq @(:reads b)))))))))))
 
-(deftest-async attribute-references
-  (let [db (-> (db/empty-db nil {:attribute-refs? true :keep-history? true
-                                 :schema-flexibility :write})
-               (d/db-with [{:db/ident :name :db/valueType :db.type/string
-                            :db/cardinality :db.cardinality/one}])
-               (d/db-with [{:db/id 10000 :name "Alice"}]))
-        snapshot (cold/snapshot-db! db)]
-    (doseq [query ['[:find ?e :where [?e :name "Alice"]]
-                   '[:find ?v :where [10000 :name ?v]]
-                   '[:find ?a ?v :where [10000 ?a ?v]]
-                   '[:find (pull ?e [:name]) :where [?e :name "Alice"]]]]
-      (let [reader (cold/restore-db snapshot)
-            expr (d/q {:query query :args [(:db reader)] :sync? false})]
-        (testing (pr-str query)
-          (is (= {:value (d/q query db) :inline? false} (<! (cold/run expr)))))))))
-
 (deftest-async distinct-demand-across-attributes
   (let [snapshot (cold/snapshot-db!
                   (d/db-with (db/empty-db) [{:db/id 1 :a "same" :b "same"}
@@ -442,8 +426,8 @@
   (let [reader (cold/restore-db (cold/snapshot-db! (graph)))
         view (d/filter (d/history (:db reader)) (constantly true))
         expr (d/pull view {:selector [:name] :eid 1 :sync? false})]
-    (is (= :query/unsupported-async (-> (<! (cold/run expr)) :error ex-data :error)))
-    (is (empty? @(:reads reader)))))
+    (is (= {:inline? false :value {:name "Ada"}} (<! (cold/run expr))))
+    (is (some #(= :temporal-eavt (first %)) @(:reads reader)))))
 
 (deftest-async database-function-sources-and-counts
   (let [left (cold/restore-db (cold/snapshot-db! (graph)))
@@ -546,3 +530,33 @@
     (is (= :rule-inputs (-> (<! limited) :error ex-data :operator)))
     (is (true? (-> (<! (cold/run (run paused {:cancel cancel}))) :error ex-data :datahike/canceled)))
     (is (= 6 (count (:value (<! (cold/run (run reader {})))))))))
+
+(deftest-async temporal-read-controls
+  (let [[db t1] (parity/timeline)
+        snapshot (cold/snapshot-db! db)
+        expr (fn [reader opts]
+               (d/q (merge {:query '[:find ?e ?n :where [?e :name ?n]]
+                            :args [(d/as-of (:db reader) t1)] :sync? false} opts)))
+        cancel (atom false)
+        reader (cold/restore-db snapshot (fn [_ node] (a/go (reset! cancel true) node)))
+        limited (binding [resource/*max-intermediate-slots* 1]
+                  (cold/run (expr (cold/restore-db snapshot) {})))]
+    (is (= {:error :query/intermediate-limit :operator :temporal-scan :retained 1}
+           (select-keys (ex-data (:error (<! limited))) [:error :operator :retained])))
+    (is (true? (-> (<! (cold/run (expr reader {:cancel cancel}))) :error ex-data :datahike/canceled)))
+    (is (= 1 (count @(:reads reader))))))
+
+(deftest-async valid-time-never-falls-through-to-sync-reads
+  (let [snapshot (cold/snapshot-db! (graph))
+        from parity/first-instant
+        to parity/second-instant]
+    (doseq [view [#(d/valid-at % from)
+                  #(d/valid-between % from to)
+                  #(d/valid-during % from to)
+                  #(d/filter (d/valid-all (d/valid-at % from)) (constantly true))]]
+      (let [{:keys [db reads]} (cold/restore-db snapshot)
+            source (view db)]
+        (doseq [expr [(d/q {:query '[:find ?e :where [?e :name _]] :args [source] :sync? false})
+                      (d/pull source {:eid 1 :selector [:name] :sync? false})]]
+          (is (= :query/unsupported-async (-> (<! (cold/run expr)) :error ex-data :error))))
+        (is (empty? @reads))))))

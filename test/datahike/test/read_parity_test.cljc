@@ -5,7 +5,7 @@
             [datahike.api :as d]
             [datahike.db :as db]
             [datahike.test.async #?(:clj :refer :cljs :refer-macros) [deftest-async]]
-            [datahike.test.read-parity :refer [check-reads graph reach-rules]]))
+            [datahike.test.read-parity :as parity :refer [check-reads graph reach-rules]]))
 
 (deftest-async dependent-scans
   (is (true? (<! (check-reads (graph)
@@ -142,3 +142,91 @@
                                   #{[1] [2] [3] [4] [5]}]
                                  ['[:find ?v :in $ ?e :where [(get-else $ ?e :name false) ?v]]
                                   #{["Beth"]} [:code "B"]]]))))))
+
+(def names '[:find ?e ?name :where [?e :name ?name]])
+
+(deftest-async filtered-reads
+  (let [view #(d/filter % (fn [_ d] (not= 1 (:e d))))
+        cases [[names #{[2 "Beth"] [3 "Charles"] [4 "Dana"] [5 "Ellie"]}]
+               [{:query '[:find ?e :where [?e :code _]] :limit 2} #{[2] [3]}]
+               ['[:find ?e :where [?e :name ?n] [(>= ?n "Ada")] [(<= ?n "Beth")]] #{[2]}]
+               ['[:find ?e :where [?e :code "A"]] #{}]
+               ['[:find ?e :where [?e :name _] [(missing? $ ?e :code)]] #{[4] [5]}]
+               [{:selector [:name] :eids [1 2 1]} [{:name "Beth"}]]]]
+    (is (true? (<! (check-reads (graph) view cases))))))
+
+(deftest-async history-events
+  (let [[db t1 t2] (parity/timeline)
+        cases [['[:find ?v ?tx ?op :where [1 :name ?v ?tx ?op]]
+                #{["Ada" t1 true] ["Ada" t2 false] ["Alice" t2 true]}]
+               ['[:find ?v ?tx ?at :where [1 :name ?v ?tx false] [?tx :db/txInstant ?at]]
+                #{["Ada" t2 parity/second-instant]}]
+               ['[:find ?e :where [?e :name "Ada" _ false]] #{[1]}]
+               ['[:find ?tx :where [1 :name _ ?tx false] [(> ?tx 0)]] #{[t2]}]
+               [{:query '[:find ?e :where [?e :name _]] :limit 2} #{[1] [2]}]
+               ['[:find ?tag ?op :where [1 :tags ?tag _ ?op]]
+                #{["a" true] ["a" false] ["b" true] ["c" true]}]]]
+    (is (true? (<! (check-reads db d/history cases))))))
+
+(deftest-async time-selected-reads
+  (doseq [date? [false true]]
+    (let [[db t1] (parity/timeline)
+          view #(d/as-of % (if date? parity/first-instant t1))
+          cases [[names #{[1 "Ada"] [2 "Beth"]}]
+                 ['[:find ?v :where [1 :name ?v _ true]] #{["Ada"]}]
+                 ['[:find ?v :where [1 :name ?v _ false]] #{}]
+                 ['[:find ?e :where [?e :name "Alice"]] #{}]
+                 ['[:find ?name :where [[:code "A"] :name ?name]] #{["Ada"]}]
+                 ['[:find (pull ?e [:name]) . :where [?e :code "A"]] {:name "Ada"}]
+                 [{:selector [:name] :eid [:code "A"]} {:name "Ada"}]
+                 [{:selector [:name] :eids [2 1 2]} [{:name "Beth"} {:name "Ada"} {:name "Beth"}]]
+                 ['[:find ?v :where [1 :tags ?v]] #{["a"] ["b"]}]]]
+      (is (true? (<! (check-reads db view cases)))))
+    (let [[db t1] (parity/timeline)
+          view #(d/since % (if date? parity/first-instant t1))]
+      (is (true? (<! (check-reads db view [[names #{[1 "Alice"]}]
+                                           ['[:find ?v :where [1 :tags ?v]] #{["c"]}]
+                                           [{:selector [:name] :eid 1} {:name "Alice"}]])))))))
+
+(deftest-async nested-views
+  (let [[db t1] (parity/timeline)
+        view #(d/history (d/as-of % t1))]
+    (is (true? (<! (check-reads db view [[names #{[1 "Ada"] [2 "Beth"]}]
+                                         ['[:find ?x :where [1 :tags ?x _ false]] #{}]])))))
+  (let [[db _ t2] (parity/timeline)
+        view #(d/filter (d/as-of % t2) (fn [_ d] (and (:added d) (not= :db/txInstant (:a d)))))]
+    (is (true? (<! (check-reads db view [[names #{[1 "Alice"] [2 "Beth"]}]
+                                         ['[:find ?v :where [1 :tags ?v]] #{["b"] ["c"]}]]))))))
+
+(deftest-async same-tx-ties
+  (let [[db] (parity/timeline)
+        db (d/db-with db [[:db/retract 1 :tags "b"] [:db/add 1 :tags "b"]
+                          [:db/add 1 :tags "d"] [:db/retract 1 :tags "d"]])
+        at (:max-tx db)]
+    (is (true? (<! (check-reads db #(d/as-of % at)
+                                [['[:find ?v :where [1 :tags ?v]] #{["b"] ["c"]}]]))))))
+
+(deftest-async named-views
+  (let [[db t1] (parity/timeline)
+        visible #(d/filter % (fn [_ d] (= 1 (:e d))))
+        cases [['[:find ?then ?now :in $then $now
+                  :where [$then ?e :name ?then] [$now ?e :name ?now]]
+                #{["Ada" "Alice"]}]]]
+    (is (true? (<! (check-reads db [#(d/as-of % t1) visible] cases))))))
+
+(deftest-async attribute-references
+  (doseq [past? [false true]]
+    (let [before (-> (db/empty-db nil {:attribute-refs? true :keep-history? true
+                                       :schema-flexibility :write})
+                     (d/db-with [{:db/ident :name :db/valueType :db.type/string
+                                  :db/cardinality :db.cardinality/one}])
+                     (d/db-with [{:db/id 10000 :name "Alice"}]))
+          tx (:max-tx before)
+          db (d/db-with before [[:db/add 10000 :name "Beth"]])
+          view (if past? #(d/as-of % tx) identity)
+          n (if past? "Alice" "Beth")]
+      (is (true? (<! (check-reads db view
+                                  [['[:find ?e :where [?e :name "Alice"]] (if past? #{[10000]} #{})]
+                                   ['[:find ?v :where [10000 :name ?v]] #{[n]}]
+                                   ['[:find ?a ?v :where [10000 ?a ?v]] #{[(get-in db [:ident-ref-map :name]) n]}]
+                                   ['[:find (pull ?e [:name]) :where [?e :name _]] [[{:name n}]]]])))))))
