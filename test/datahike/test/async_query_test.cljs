@@ -177,3 +177,114 @@
   (let [reader (cold/restore-db (cold/snapshot-db! (fixture))
                                 (fn [_ node] (a/go (<! (a/timeout 3)) node)))]
     (is (= 1 (count (:value (<! (cold/run (names-expr reader {:timeout 2147483648 :limit 1})))))))))
+
+(defn- graph []
+  (d/db-with
+   (db/empty-db {:code {:db/unique :db.unique/identity}
+                 :friend {:db/valueType :db.type/ref :db/cardinality :db.cardinality/many}
+                 :part {:db/valueType :db.type/ref :db/isComponent true}
+                 :tags {:db/cardinality :db.cardinality/many}}
+                {:keep-history? true}
+                {:datahike/branching-factor 8})
+   [{:db/id 1 :name "Ada" :code "A" :tags ["a" "b" "c"] :friend [2 3] :part 4}
+    {:db/id 2 :name "Beth" :code "B" :friend [1]}
+    {:db/id 3 :name "Charles" :code "C"}
+    {:db/id 4 :name "Dana" :part 5}
+    {:db/id 5 :name "Ellie"}]))
+
+(deftest-async pull-frames
+  (let [db (graph)
+        snapshot (cold/snapshot-db! db)]
+    (doseq [[selector eid] [['[:db/id :name :tags :friend] 1]
+                            ['[:name {:friend [:name]}] [:code "A"]]
+                            ['[:name {:_friend [:name]}] 2]
+                            ['[:name {:friend ...}] 1]
+                            ['[:name {:friend 2}] 1]
+                            ['[*] 1]
+                            ['[* {:_friend [:name]}] 2]
+                            ['[[:name :as :title] (default :age 42) (limit :tags 2)] 1]
+                            ['[:name] 999]
+                            ['[:db/id] 999]]]
+      (let [reader (cold/restore-db snapshot)
+            expected (d/pull db selector eid)
+            run #(d/pull % {:selector selector :eid eid :sync? false})]
+        (testing (pr-str [selector eid])
+          (is (= {:value expected :inline? true} (<! (cold/run (run db)))))
+          (is (= {:value expected :inline? false} (<! (cold/run (run (:db reader))))))
+          (is (seq @(:reads reader))))))
+    (let [ids '(2 1 2 999)
+          expected [{:name "Beth"} {:name "Ada"} {:name "Beth"}]
+          reader (cold/restore-db snapshot)
+          expr (d/pull-many (:db reader) {:selector [:name] :eids ids :sync? false})]
+      (is (= expected (d/pull-many db {:selector [:name] :eids ids})))
+      (is (= expected (:value (<! (cold/run expr)))))
+      (is (= expected (:value (<! (cold/run expr))))))
+    (doseq [[eid reason] [[[:name "Ada"] :lookup-ref/unique]
+                          [[:code "Z"] :entity-id/missing]
+                          [[:code] :lookup-ref/syntax]]]
+      (let [reader (cold/restore-db snapshot)
+            expr (d/pull (:db reader) {:selector [:name] :eid eid :sync? false})]
+        (is (= reason (-> (<! (cold/run expr)) :error ex-data :error)))))))
+
+(deftest-async pull-limit-after-filter
+  (let [reader (cold/restore-db (cold/snapshot-db! (graph)))
+        view (d/filter (:db reader) (fn [_ datom] (not= "a" (:v datom))))
+        expr (d/pull view {:selector '[(limit :tags 1)] :eid 1 :sync? false})]
+    (is (= {:tags ["b"]} (:value (<! (cold/run expr)))))))
+
+(deftest-async query-pull-retains-row-identity
+  (let [db (graph)
+        snapshot (cold/snapshot-db! db)]
+    (doseq [query ['[:find ?e (pull ?e [:name {:friend [:name]}]) :where [?e :name _]]
+                   '[:find ?e (pull ?e [:tags]) :where [?e :name _]]
+                   '[:find (pull ?e [:name]) (count ?f) :where [?e :friend ?f]]
+                   '[:find (pull ?e [:name]) . :where [?e :name "Ada"]]
+                   '[:find (pull ?e [:tags]) . :where [?e :name "Beth"]]]]
+      (let [reader (cold/restore-db snapshot)
+            run #(d/q {:query query :args [%] :sync? false})
+            expected (d/q query db)]
+        (testing (pr-str query)
+          (is (= expected (:value (<! (cold/run (run db))))))
+          (is (= {:value expected :inline? false} (<! (cold/run (run (:db reader))))))
+          (is (= #{:aevt :eavt} (set (map first @(:reads reader))))))))))
+
+(deftest-async nested-lookup-refs-stay-in-view
+  (let [db (d/db-with (db/empty-db {:code {:db/unique :db.unique/identity}
+                                     :owner {:db/valueType :db.type/ref
+                                             :db/unique :db.unique/identity}})
+                      [{:db/id 1 :code "A"} {:db/id 2 :owner 1 :name "Beth"}])
+        snapshot (cold/snapshot-db! db)
+        eid [:owner [:code "A"]]
+        run #(d/pull % {:selector [:name] :eid eid :sync? false})
+        filtered (d/filter (:db (cold/restore-db snapshot))
+                           (fn [_ datom] (not= :code (:a datom))))]
+    (is (= {:name "Beth"} (d/pull db [:name] eid)))
+    (is (= {:name "Beth"} (:value (<! (cold/run (run (:db (cold/restore-db snapshot))))))))
+    (is (= :entity-id/missing
+           (try (d/pull (d/filter db (fn [_ datom] (not= :code (:a datom)))) [:name] eid)
+                (catch :default e (:error (ex-data e))))))
+    (is (= :entity-id/missing (-> (<! (cold/run (run filtered))) :error ex-data :error)))))
+
+(deftest-async query-pull-demand
+  (let [db (fixture)
+        snapshot (cold/snapshot-db! db)]
+    (doseq [query ['[:find (pull ?e [:name]) . :where [?e :name _]]
+                   '[:find [(pull ?e [:name]) ?e] :where [?e :name _]]]]
+      (let [reader (cold/restore-db snapshot)
+            result (<! (cold/run (d/q {:query query :args [(:db reader)] :sync? false})))
+            eavt (filter #(= :eavt (first %)) @(:reads reader))]
+        (is (= (d/q query db) (:value result)))
+        (is (< 0 (count eavt) 10))))))
+
+(deftest-async empty-query-does-not-parse-unused-selector
+  (let [reader (cold/restore-db (cold/snapshot-db! (graph)))
+        expr (d/q {:query '[:find (pull ?e [123]) . :where [?e :name "absent"]]
+                   :args [(:db reader)] :sync? false})]
+    (is (= {:inline? false :value nil} (<! (cold/run expr))))))
+
+(deftest-async failed-pull-resumes-recur
+  (let [reader (cold/restore-db (cold/snapshot-db! (graph))
+                                (fn [_ _] (a/go (ex-info "failure" {:type :datahike/query-timeout}))))
+        expr (d/pull (:db reader) {:selector [:name] :eid 1 :sync? false})]
+    (is (= {:value 2 :inline? false} (<! (cold/run (catch-twice expr)))))
+    (is (= 2 (count @(:reads reader))))))

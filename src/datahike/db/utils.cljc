@@ -1,6 +1,8 @@
 (ns datahike.db.utils
   (:require
    [clojure.data]
+   [is.simm.partial-cps.async :as pa #?@(:cljs [:refer-macros [async+sync]]
+                                        :clj [:refer [async+sync]])]
    [clojure.set :as set]
    [clojure.walk]
    [datahike.constants :refer [e0 tx0 emax txmax]]
@@ -145,46 +147,72 @@
 (defn numeric-entid? [x]
   (and (number? x) (pos? x)))
 
+(defn- lookup-key
+  "Validate a non-numeric ID without doing I/O. Return the AVET key to
+   resolve against this view, nil or the caller's explicit error sentinel."
+  [db eid error-code]
+  (cond
+    (sequential? eid)
+    (let [[attr value] eid]
+      (cond
+        (not= (count eid) 2)
+        (or error-code
+            (log/raise "Lookup ref should contain 2 elements: " eid
+                       {:error :lookup-ref/syntax, :entity-id eid}))
+        (not (is-attr? db attr :db/unique))
+        (or error-code
+            (log/raise "Lookup ref attribute should be marked as :db/unique: " eid
+                       {:error :lookup-ref/unique, :entity-id eid}))
+        (nil? value)
+        nil
+        :else
+        eid))
+
+    #?@(:cljs [(array? eid) (recur db (array-seq eid) error-code)])
+
+    (keyword? eid)
+    [:db/ident eid]
+
+    :else
+    (or error-code
+        (log/raise "Expected number or lookup ref for entity id, got " eid
+                   {:error :entity-id/syntax, :entity-id eid}))))
+
+(defn require-entid [eid result error-code]
+  (or result error-code
+      (log/raise "Nothing found for entity id " eid
+                 {:error :entity-id/missing
+                  :entity-id eid})))
+
+(defn lookup-entid
+  "A unique ref may itself be named by a lookup ref. Resolve it on the
+   original view before the physical index builds its two slice bounds."
+  [db eid error-code read-async]
+  (async+sync #?(:clj true :cljs (nil? read-async))
+    (let [target (lookup-key db eid error-code)]
+      (if (or (nil? target) (identical? target error-code))
+        target
+        (let [[a v] target
+              key (if (and (ref? db a) (not (numeric-entid? v)))
+                    [a (require-entid v (pa/await (lookup-entid db v nil read-async)) nil)]
+                    target)
+              datoms (if read-async
+                       (pa/await (read-async db :avet key 1))
+                       (dbi/datoms db :avet key))]
+          (:e (first datoms)))))))
+
 (defn entid
   ([db eid] (entid db eid nil))
   ([db eid error-code]
    {:pre [(db? db)]}
-   (cond
-     (numeric-entid? eid) eid
-     (sequential? eid)
-     (let [[attr value] eid]
-       (cond
-         (not= (count eid) 2)
-         (or error-code
-             (log/raise "Lookup ref should contain 2 elements: " eid
-                        {:error :lookup-ref/syntax, :entity-id eid}))
-         (not (is-attr? db attr :db/unique))
-         (or error-code
-             (log/raise "Lookup ref attribute should be marked as :db/unique: " eid
-                        {:error :lookup-ref/unique, :entity-id eid}))
-         (nil? value)
-         nil
-         :else
-         (-> (dbi/datoms db :avet eid) first :e)))
-
-     #?@(:cljs [(array? eid) (recur db (array-seq eid) error-code)])
-
-     (keyword? eid)
-     (-> (dbi/datoms db :avet [:db/ident eid]) first :e)
-
-     :else
-     (or error-code
-         (log/raise "Expected number or lookup ref for entity id, got " eid
-                    {:error :entity-id/syntax, :entity-id eid})))))
+   (if (numeric-entid? eid)
+     eid
+     (lookup-entid db eid error-code nil))))
 
 (defn entid-strict
   ([db eid] (entid-strict db eid nil))
   ([db eid error-code]
-   (or (entid db eid error-code)
-       error-code
-       (log/raise "Nothing found for entity id " eid
-                  {:error :entity-id/missing
-                   :entity-id eid}))))
+   (require-entid eid (entid db eid error-code) error-code)))
 
 (defn entid-some [db eid]
   (when eid

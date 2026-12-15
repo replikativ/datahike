@@ -8,6 +8,7 @@
    [datahike.datom :as datom]
    [datahike.db.interface :as dbi]
    [datahike.db.utils :as dbu]
+   #?(:cljs [datahike.db.async :as reads])
    [datahike.index.interface :as di]
    [datahike.array :refer [a= wrap-comparable]]
    [datahike.impl.entity :as de]
@@ -3823,12 +3824,14 @@
   (-post-process [_ tuples]
     (first tuples)))
 
+(defn- pull-columns [find-elements context]
+  (for [find find-elements]
+    (when (instance? Pull find)
+      [(-context-resolve (:source find) context)
+       (dpp/parse-pull (-context-resolve (:pattern find) context))])))
+
 (defn- pull [find-elements context resultset]
-  (let [resolved (for [find find-elements]
-                   (when (instance? Pull find)
-                     [(-context-resolve (:source find) context)
-                      (dpp/parse-pull
-                       (-context-resolve (:pattern find) context))]))]
+  (let [resolved (pull-columns find-elements context)]
     ;; Per tuple. `pull` materialises a map per row, so a
     ;; `[:find (pull ?e [*])]` over a few million rows exhausts the heap
     ;; before the exit check ever runs -- 600x600 with a 1000ms deadline
@@ -3843,6 +3846,34 @@
                   el))
               resolved
               tuple)))))
+
+#?(:cljs
+   (defn- pull-async [find-elements context resultset]
+     ;; A missing pull is a nil cell. pull-many drops such cells, so never
+     ;; zip its results back onto the input tuples.
+     (let [columns (when (seq resultset) (vec (pull-columns find-elements context)))
+           cancel (:cancel context)
+           check! #(check-cancel! cancel)
+           read! (if cancel
+                   (fn [db index cs limit] (reads/datoms db index cs limit check!))
+                   reads/datoms)
+           ;; Force lazy aggregate groups while the query resolver is bound.
+           rows (vec resultset)]
+       (async
+        (loop [xs (seq rows) out []]
+          (if xs
+            (let [tuple (first xs)
+                  row (loop [i 0 acc []]
+                        (if (< i (count columns))
+                          (let [v (nth tuple i)
+                                cell (if-let [[src spec] (nth columns i)]
+                                       (do (check!)
+                                           (await (dpa/pull-spec-async src spec [v] false read!)))
+                                       v)]
+                            (recur (inc i) (conj acc cell)))
+                          acc))]
+              (recur (next xs) (conj out row)))
+            out))))))
 
 (def ^:private query-cache (volatile! (datahike.lru/lru lru-cache-size)))
 
@@ -6914,17 +6945,9 @@
           (exec-prepared plan db find-var-syms (:rels context-in) (:consts context-in)
                          max-results (:cancel context-in) context-in))))))
 
-(defn- post-process-result
-  "Shared post-processing pipeline for both planned-relation and legacy paths.
-   Applies :with truncation, aggregation, pull, post-process, return-maps,
-   ordering, offset/limit, and stats wrapping."
-  [deduped context-in context-out query qfind find-elements
-   result-arity order-spec offset limit stats? qreturnmaps]
-  (cond->> deduped
-    (:with query)                                 (mapv #(subvec % 0 result-arity))
-    (some #(instance? Aggregate %) find-elements) (aggregate find-elements context-in)
-    (some #(instance? Pull %) find-elements)      (pull find-elements context-in)
-    true                                          (-post-process qfind)
+(defn- shape-result
+  [tuples context-out query qfind order-spec offset limit stats? qreturnmaps]
+  (cond->> (-post-process qfind tuples)
     qreturnmaps                                   (convert-to-return-maps qreturnmaps)
     order-spec                                    (#(apply-order-by % order-spec offset limit))
     (and (not order-spec) (or offset (and limit (pos? limit))))
@@ -6938,6 +6961,31 @@
                                                                   ;; Subtract built-ins; stats only show user-supplied rules.
                                                                   (apply dissoc rs (keys built-in-rules))))
                                                         (assoc :ret % :query query)))))
+
+(defn- post-process-result
+  "Aggregate before pulling, and shape only after all pull cells settle."
+  [deduped context-in context-out query qfind find-elements
+   result-arity order-spec offset limit stats? qreturnmaps]
+  (let [rows (cond->> deduped
+               (:with query) (mapv #(subvec % 0 result-arity))
+               (some #(instance? Aggregate %) find-elements) (aggregate find-elements context-in))
+        pull? (some #(instance? Pull %) find-elements)]
+    (cond
+      #?@(:cljs
+          [(and pull? (::async? context-in))
+           (let [rows (if (or (instance? FindScalar qfind) (instance? FindTuple qfind))
+                        (take 1 rows)
+                        rows)
+                 expr (pull-async find-elements context-in rows)
+                 cancel (:cancel context-in)
+                 slots resource/*max-intermediate-slots*]
+             (async
+              (let [tuples (await expr)]
+                (binding [qcancel/*cancel* cancel resource/*max-intermediate-slots* slots]
+                  (check-cancel! cancel)
+                  (shape-result tuples context-out query qfind order-spec offset limit stats? qreturnmaps)))))])
+      :else (shape-result (if pull? (pull find-elements context-in rows) rows)
+                          context-out query qfind order-spec offset limit stats? qreturnmaps))))
 
 (defn- with-fn-counts
   "Surface the engine-collected {fn-sym → invocations} map (accumulated in the
@@ -7102,14 +7150,15 @@
                       result-demand)
              scan (execute/execute-async-scan db plan context all-vars demand)]
          (async
-          (let [out (await scan)]
-            (binding [qr/*symbol-resolver* resolver
-                      resource/*max-intermediate-slots* slots
-                      qcancel/*cancel* cancel
-                      *query-cancel* cancel]
-              (check-cancel! cancel)
-              (finish-planned-relation context out query qfind find-elements all-vars
-                                       result-arity nil order-spec offset limit false qreturnmaps))))))))
+          (let [out (await scan)
+                result (binding [qr/*symbol-resolver* resolver
+                                 resource/*max-intermediate-slots* slots
+                                 qcancel/*cancel* cancel
+                                 *query-cancel* cancel]
+                         (check-cancel! cancel)
+                         (finish-planned-relation (assoc context ::async? true) out query qfind find-elements all-vars
+                                                  result-arity nil order-spec offset limit false qreturnmaps))]
+            (if (some #(instance? Pull %) find-elements) (await result) result)))))))
 
 (defn- raw-q* [{:keys [query args offset limit order-by stats? count-fns? settings cancel] :as query-map}
                realized-inputs]
@@ -7186,8 +7235,7 @@
              (and limit (zero? limit)) (async #{})
              (and use-planner? (instance? DB primary-db)
                   (= 1 (count (:sources context-in))) (contains? (:sources context-in) '$)
-                  (empty? (:rels context-in)) (empty? (:consts context-in))
-                  (not-any? #(instance? Pull %) find-elements))
+                  (empty? (:rels context-in)) (empty? (:consts context-in)))
              (async-relation primary-db context-in query qfind find-elements all-vars
                              result-arity order-spec offset limit qreturnmaps result-demand)
              :else (throw (ex-info "Unsupported asynchronous query"
