@@ -3,7 +3,7 @@
   (:require
    [clojure.data :as data]
    #?(:cljs [is.simm.partial-cps.async :refer [await] :refer-macros [async]])
-   #?(:cljs [is.simm.partial-cps.sequence :as ps])
+   #?(:cljs [is.simm.partial-cps.sequence :as ps :include-macros true])
    [clojure.walk :refer [postwalk]]
    #?(:clj [clojure.pprint :as pp])
    [datahike.config :as dc]
@@ -428,16 +428,42 @@
           (into [] (dbi/nil-comp check-xf xf) rows))))))
 
 #?(:cljs
+   (defn- filter-slice [db index from to context opts check-xf]
+     ;; A nested metadata lookup cannot inherit the caller's limit or
+     ;; scan transform. Only visit the next row if the consumer needs it.
+     (let [pred-opts (cond-> (select-keys opts [:sync? :check!])
+                       (not (dbi/context-temporal? context)) (assoc ::dbi/current-only? true))
+           check! (:check! opts)]
+       (async
+        (when check! (check!))
+        (let [rows (if (dbi/context-temporal? context)
+                     (await (temporal-slice db index from to (assoc context :xform nil) opts check-xf))
+                     (await (di/-slice (get db index) from to index opts)))
+              visible (reduce (fn [xs pred]
+                                (let [test-row (::dbi/async-pred (meta pred))]
+                                  (ps/for [d xs
+                                           :when (do (when check! (check!))
+                                                     (if test-row (await (test-row d pred-opts)) (pred d)))]
+                                    d)))
+                              rows (::dbi/filters context))]
+          (when check! (check!))
+          (let [result (await (ps/into [] (or (::dbi/output-xf context) identity) visible))]
+            (when check! (check!))
+            result))))))
+
+#?(:cljs
    (defn- read-slice [db index cs context]
      (let [{:keys [check!] :as opts} (::dbi/read-opts context)
            [from to] (or (::dbi/bounds context)
                          [(dbu/components->pattern db index cs e0 tx0)
                           (dbu/components->pattern db index cs emax txmax)])
            check-xf (if check! (map (fn [d] (check!) d)) identity)]
-       (if (dbi/context-temporal? context)
-         (temporal-slice db index from to context opts check-xf)
-         (collect-slice (get db index) index from to opts
-                        (dbi/nil-comp check-xf (dbi/context-xform context)))))))
+       (cond
+         (some #(::dbi/async-pred (meta %)) (::dbi/filters context))
+         (filter-slice db index from to context opts check-xf)
+         (dbi/context-temporal? context) (temporal-slice db index from to context opts check-xf)
+         :else (collect-slice (get db index) index from to opts
+                              (dbi/nil-comp check-xf (dbi/context-xform context)))))))
 
 (defn contextual-datoms [db index-type cs context]
   (cond
@@ -667,11 +693,11 @@
 
   dbi/IIndexAccess
   (-datoms [db index cs context]
-           #?(:cljs
-              (when (and (::dbi/read-opts context) (::dbi/sync-only (meta (.-pred db))))
-                (throw (ex-info "Valid-time predicates require synchronous reads"
-                                {:error :query/unsupported-async}))))
-           (dbi/-datoms (.-unfiltered-db db) index cs context))
+           (dbi/-datoms (.-unfiltered-db db) index cs
+                        #?(:clj context
+                           :cljs (cond-> context
+                                   (::dbi/read-opts context)
+                                   (update ::dbi/filters conj (.-pred db))))))
 
   (-seek-datoms [db index cs context]
                 (dbi/-seek-datoms (.-unfiltered-db db) index cs context))

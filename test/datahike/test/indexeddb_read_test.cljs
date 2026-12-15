@@ -17,7 +17,7 @@
         name (str "datahike-read-" id)
         attach #(di/add-konserve-handlers {:index :datahike.index/persistent-set
                                            :store {:id id} :store-cache-size 1} %)
-        [source t1] (parity/timeline)]
+        [source t1] (parity/validity)]
     (try
       (let [writer (attach (<! (idb/connect-idb-store name)))
             {:keys [basis roots]}
@@ -41,7 +41,7 @@
             (is (= {:value "Alice" :inline? false} result))
             (is (pos? after-query))
             (is (= {:value {:name "Ada"} :inline? false}
-                   (<! (cold/run (d/pull (d/as-of reopened t1)
+                   (<! (cold/run (d/pull (d/valid-at (d/as-of reopened t1) parity/second-instant)
                                          {:selector [:name] :eid [:code "A"] :sync? false})))))
             (is (> (reads) after-query)))
           (finally (<! (.close (:backing reader))))))

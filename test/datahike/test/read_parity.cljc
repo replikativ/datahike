@@ -73,3 +73,21 @@
                                             [:db/retract 1 :tags "a"]
                                             [:db/add 1 :tags "c"]])]
     [after (:max-tx before) (:max-tx after)]))
+
+(defn validity []
+  ;; Distinguish valid time from system time. The third transaction
+  ;; retracts Ada only in the period beginning on January 2.
+  (let [add (fn [db tx from to data]
+              (:db-after (d/with db {:tx-data data
+                                     :tx-meta (cond-> {:db/txInstant tx}
+                                                from (assoc :db.valid/from from)
+                                                to (assoc :db.valid/to to))})))
+        start (db/empty-db {:name {:db/index true}
+                            :code {:db/unique :db.unique/identity}}
+                           {:keep-history? true} {:datahike/branching-factor 8})
+        db (add start #inst "2025-01-01" nil nil [{:db/id 3 :name "Cara"}])
+        before (add db #inst "2025-01-02" first-instant nil
+                    [{:db/id 1 :name "Ada" :code "A"}])
+        after (add before #inst "2025-01-03" second-instant #inst "2024-01-03"
+                   [[:db/add 1 :name "Alice"] {:db/id 2 :name "Beth"}])]
+    [after (:max-tx before) (:max-tx after)]))

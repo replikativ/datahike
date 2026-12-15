@@ -122,14 +122,12 @@
         combined (if orig-pred
                    #(and (orig-pred %) (pred orig-db %))
                    #(pred orig-db %))
-        ;; Keep read requirements on the predicate. View metadata can be
-        ;; cleared independently of the predicate (e.g. valid-all).
-        #?@(:cljs [combined (if (or (::dbi/sync-only (meta orig-pred))
-                                    (::dbi/sync-only (meta pred)))
-                              (with-meta combined {::dbi/sync-only true})
-                              combined)])]
-    (vary-meta (FilteredDB. orig-db combined (volatile! nil))
-               assoc :datahike/secondary-filter-provenance :opaque)))
+        ;; Capture the same source and short-circuit order in both modes.
+        ;; View metadata can be cleared without removing the predicate.
+        #?@(:cljs [combined (dbi/with-async-filter combined orig-pred pred orig-db)])]
+    (cond-> (vary-meta (FilteredDB. orig-db combined (volatile! nil))
+                       assoc :datahike/secondary-filter-provenance :opaque)
+      (::dbi/point-filter (meta db)) (vary-meta assoc ::dbi/point-filter true))))
 
 ; Changing DB
 

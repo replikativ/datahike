@@ -15,7 +15,8 @@ When something is added, it's typically marked *Experimental*. When the API cont
   pass `:sync? false` on the request map for `q`, `pull` and `pull-many` to
   await cold index pages. This includes ordered bindings, disjunction,
   negation, recursive rules over fixed scans and reads through filtered,
-  history, as-of and since views.
+  history, as-of, since and valid-time views. Applying `as-of` outside
+  `valid-at` is rejected even after composing filters or clearing markers.
   See [supported reads and current limits](doc/cljs-support.md#suspendable-reads-experimental).
   (0.8.NNNN, [#TODO])
 

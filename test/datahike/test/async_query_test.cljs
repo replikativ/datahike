@@ -546,17 +546,37 @@
     (is (true? (-> (<! (cold/run (expr reader {:cancel cancel}))) :error ex-data :datahike/canceled)))
     (is (= 1 (count @(:reads reader))))))
 
-(deftest-async valid-time-never-falls-through-to-sync-reads
-  (let [snapshot (cold/snapshot-db! (graph))
-        from parity/first-instant
-        to parity/second-instant]
-    (doseq [view [#(d/valid-at % from)
-                  #(d/valid-between % from to)
-                  #(d/valid-during % from to)
-                  #(d/filter (d/valid-all (d/valid-at % from)) (constantly true))]]
-      (let [{:keys [db reads]} (cold/restore-db snapshot)
-            source (view db)]
-        (doseq [expr [(d/q {:query '[:find ?e :where [?e :name _]] :args [source] :sync? false})
-                      (d/pull source {:eid 1 :selector [:name] :sync? false})]]
-          (is (= :query/unsupported-async (-> (<! (cold/run expr)) :error ex-data :error))))
-        (is (empty? @reads))))))
+(defn- eavt-leaf? [snapshot [idx address]]
+  (and (= :eavt idx) (nil? (get-in snapshot [:roots idx :nodes address :addresses]))))
+
+(deftest-async suspended-valid-time-reads
+  (let [snapshot (cold/snapshot-db! (first (parity/validity)))
+        cancel (atom false)
+        run (fn [db] (cold/run (d/q {:query '[:find ?n :where [?e :name ?n]]
+                                     :args [(d/valid-at db parity/second-instant)]
+                                     :cancel cancel :sync? false})))
+        ;; Opening an index may fetch branch nodes before its first leaf.
+        ;; Interrupt at the leaf and ensure no further reads start.
+        interrupted (cold/restore-db snapshot
+                                     (fn [request node]
+                                       (a/go (when (eavt-leaf? snapshot request) (reset! cancel true)) node)))]
+    (is (true? (-> (<! (run (:db interrupted))) :error ex-data :datahike/canceled)))
+    (is (= 1 (count (drop-while #(not (eavt-leaf? snapshot %)) @(:reads interrupted)))))
+    (reset! cancel false)
+    (let [fail? (atom true)
+          reader (cold/restore-db snapshot
+                                  (fn [[idx _] node]
+                                    (a/go (if (and (= idx :eavt) (compare-and-set! fail? true false))
+                                            (ex-info "metadata" {:error ::metadata}) node))))
+          view (d/valid-at (:db reader) parity/second-instant)
+          expr (d/q {:query '[:find ?n :where [?e :name ?n]] :args [view] :sync? false})]
+      (is (= ::metadata (-> (<! (cold/run expr)) :error ex-data :error)))
+      (is (= #{["Alice"] ["Beth"] ["Cara"]} (:value (<! (cold/run expr))))))))
+
+(deftest-async valid-time-current-reads-only-transaction-metadata
+  (let [source (fixture)
+        snapshot (cold/snapshot-db! source)
+        {:keys [db reads]} (cold/restore-db snapshot)
+        result (<! (cold/run (d/q {:query names-query :args [(d/valid-at db parity/first-instant)] :sync? false})))]
+    (is (= (d/q names-query source) (:value result)))
+    (is (= 1 (count (filter #(eavt-leaf? snapshot %) @reads))))))

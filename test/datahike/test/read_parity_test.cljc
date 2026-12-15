@@ -267,3 +267,55 @@
         late (as-at #inst "2024-01-03T00:00:00Z")]
     (is (= #{[1 "Alice"]} (d/q names early)))
     (is (= #{[1 "Ada"]} (d/q names late)))))
+
+(deftest-async valid-time-windows
+  (let [from parity/first-instant
+        at parity/second-instant
+        until #inst "2024-01-03"
+        all #{[1 "Alice"] [2 "Beth"] [3 "Cara"]}]
+    (doseq [[view expected]
+            [[#(d/valid-at % from) #{[3 "Cara"]}]
+             [#(d/valid-at % at) all]
+             [#(d/valid-at % until) #{[3 "Cara"]}]
+             [#(d/valid-between % from at) #{[3 "Cara"]}]
+             [#(d/valid-between % at until) all]
+             [#(d/valid-between % until #inst "2024-01-04") #{[3 "Cara"]}]
+             [#(d/valid-during % at until) #{[1 "Alice"] [2 "Beth"]}]
+             [#(d/valid-during % from at) #{}]
+             [#(d/valid-at (d/valid-during % at until) until) #{}]
+             [#(d/valid-all (d/valid-at % until)) #{[3 "Cara"]}]]]
+      (is (true? (<! (check-reads (first (parity/validity)) view [[names expected]])))))))
+
+(deftest-async valid-time-supersession
+  (let [query '[:find ?n ?tx ?op :where [1 :name ?n ?tx ?op]]]
+    (doseq [at [parity/first-instant parity/second-instant #inst "2024-01-03"]]
+      (let [[db before after] (parity/validity)
+            events (if (= at parity/second-instant)
+                     #{["Ada" after false] ["Alice" after true]}
+                     #{["Ada" before true]})]
+        (is (true? (<! (check-reads db #(d/valid-at (d/history %) at)
+                                    [[query events]]))))))
+    (let [[db before] (parity/validity)]
+      (is (true? (<! (check-reads db #(d/valid-at (d/as-of % before) parity/second-instant)
+                                  [[query #{["Ada" before true]}]
+                                   [{:selector [:name] :eid [:code "A"]} {:name "Ada"}]])))))))
+
+(deftest-async valid-time-visible-demand
+  (let [view #(-> %
+                  (d/filter (fn [_ d] (not= 1 (:e d))))
+                  (d/valid-at parity/second-instant)
+                  (d/filter (fn [_ d] (not= 3 (:e d)))))
+        cases [[{:query names :limit 1} #{[2 "Beth"]}]
+               [{:selector [:name] :eids [1 2 3 2]} [{:name "Beth"} {:name "Beth"}]]
+               ['[:find (pull ?e [:name]) . :where [?e :name "Beth"]] {:name "Beth"}]]]
+    (is (true? (<! (check-reads (first (parity/validity)) view cases))))))
+
+(deftest-async valid-time-wrap-order
+  (let [[db before] (parity/validity)
+        point (d/valid-at (d/history db) parity/second-instant)]
+    (doseq [view [point (d/filter point (constantly true))
+                  (d/valid-all point) (d/valid-at point nil)
+                  (d/history (d/filter point (constantly true)))]]
+      (is (= :temporal/wrap-order
+             (try (d/as-of view before) nil
+                  (catch #?(:clj Exception :cljs :default) ex (:error (ex-data ex)))))))))

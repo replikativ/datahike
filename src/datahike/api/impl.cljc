@@ -194,6 +194,14 @@
     (SinceDB. db time-point (volatile! nil))
     (log/raise "since is only allowed on temporal indexed databases." {:config (dbi/-config db)})))
 
+(defn- point-filter? [db]
+  ;; valid-all clears optimization markers, but retains the predicate.
+  (cond
+    (or (::dbi/point-filter (meta db)) (some? (:datahike/valid-at (meta db)))) true
+    (instance? FilteredDB db) (recur (.-unfiltered-db ^FilteredDB db))
+    (or (instance? HistoricalDB db) (instance? SinceDB db) (instance? AsOfDB db))
+    (recur (dbi/-origin db))))
+
 (defn as-of
   "Snapshot `db` at tx-time `time-point` (a `java.util.Date` or
    tx-id long). Returns an `AsOfDB` wrapper whose reads filter to
@@ -209,7 +217,7 @@
    when invoked on a `d/valid-at`-wrapped db to surface the
    inversion at call-site rather than silently."
   [db time-point]
-  (when (some? (:datahike/valid-at (meta db)))
+  (when (point-filter? db)
     (log/raise (str "Cannot wrap d/as-of around a db already filtered by "
                     "d/valid-at — the supersession check would not see the "
                     "tx-time bound. Compose as (d/valid-at (d/as-of db t) v) "
@@ -236,16 +244,6 @@
     (instance? HistoricalDB db) db
     (dbi/-temporal-index? db) (HistoricalDB. db (volatile! nil))
     :else (log/raise "history is only allowed on temporal indexed databases." {:config (dbi/-config db)})))
-
-;; `vt-meta-attrs`, `tx-covers-at?`, `find-eav-winner`, `mk-vt-pred`,
-;; `mk-vt-overlap-pred` and `mk-vt-during-pred` live in the leaf
-;; namespace `datahike.bitemporal.predicate` so that vt-aware secondary
-;; indices can statically require them without closing a cycle back
-;; through `api.impl` → `query` → `secondary`.
-
-(defn- valid-time-filter [db pred]
-  ;; The valid-time predicates perform additional synchronous index seeks.
-  (dcore/filter db #?(:clj pred :cljs (with-meta pred {::dbi/sync-only true}))))
 
 (defn valid-at
   "Snapshot `db` at valid-time `time-point` with **supersession**
@@ -297,8 +295,9 @@
       (dcore/is-filtered db)
       (vary-meta assoc :datahike/secondary-filter-provenance :opaque))
     (let [composed? (dcore/is-filtered db)]
-      (-> (valid-time-filter db (bp.pred/mk-vt-pred time-point))
+      (-> (dcore/filter db (bp.pred/mk-vt-pred time-point))
           (vary-meta assoc
+                     ::dbi/point-filter true
                      :datahike/valid-at time-point
                      :datahike/secondary-filter-provenance
                      (if composed? :composed :valid-only))))))
@@ -320,7 +319,7 @@
       (dcore/is-filtered db)
       (vary-meta assoc :datahike/secondary-filter-provenance :opaque))
     (let [composed? (dcore/is-filtered db)]
-      (-> (valid-time-filter db (bp.pred/mk-vt-overlap-pred from to))
+      (-> (dcore/filter db (bp.pred/mk-vt-overlap-pred from to))
           (vary-meta assoc
                      :datahike/valid-between [from to]
                      :datahike/secondary-filter-provenance
@@ -340,7 +339,7 @@
       (dcore/is-filtered db)
       (vary-meta assoc :datahike/secondary-filter-provenance :opaque))
     (let [composed? (dcore/is-filtered db)]
-      (-> (valid-time-filter db (bp.pred/mk-vt-during-pred from to))
+      (-> (dcore/filter db (bp.pred/mk-vt-during-pred from to))
           (vary-meta assoc
                      :datahike/valid-during [from to]
                      :datahike/secondary-filter-provenance

@@ -68,7 +68,18 @@ For example, this reads a past entity by its lookup ref.
         {:selector [:name] :eid [:code "A"] :sync? false})
 ```
 
-A filter predicate must be synchronous and work on local values. Calling
+Valid-time views support `valid-at`, `valid-between` and `valid-during`.
+Use `(d/valid-at (d/as-of db tx) at)` to see which facts applied at
+`at` given what was known at transaction `tx`. Put `as-of` inside
+`valid-at` so later corrections cannot affect the earlier answer.
+`valid-all` clears the optimization markers and retains the predicate.
+Use the original database to remove a filter.
+
+The reader fetches transaction windows on demand. Point queries over
+history can also read earlier versions of each fact to resolve overlapping
+corrections. On current data, each visible fact has a single candidate.
+
+A user filter predicate must be synchronous and work on local values. Calling
 a database operation inside it can require a synchronous page fetch.
 Time-selected views collect the bounded current and history slices before
 assembly. They can read transaction metadata once per distinct transaction
@@ -110,8 +121,7 @@ the call. A bound endpoint can still require reading an entire edge
 relation. Treat this as a memory cost when choosing a query.
 
 Unsupported plans reject with `:query/unsupported-async` in the exception
-data. Examples include valid-time views (`valid-at`, `valid-between` and
-`valid-during`), fallback-only plans, rules with multiple database
+data. Examples include fallback-only plans, rules with multiple database
 sources, and recursive branches that require caller-supplied columns or
 further database functions. Some combinations of input slots, literal rule
 arguments and ordered bindings inside nested scopes also require the
