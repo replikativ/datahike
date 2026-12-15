@@ -632,10 +632,10 @@
     :aevt [(datom e0 resolved-a nil tx0)
            (datom emax resolved-a nil txmax)]
     :avet (let [v (get clause 2)
-                from-v (or (:from-v pushdown-bounds)
-                           (when (and (some? v) (not (symbol? v))) v))
-                to-v (or (:to-v pushdown-bounds)
-                         (when (and (some? v) (not (symbol? v))) v))]
+                literal (when-not (symbol? v) v)
+                ;; A pushed (= ?v false) has two real endpoints.
+                from-v (if-some [x (:from-v pushdown-bounds)] x literal)
+                to-v (if-some [x (:to-v pushdown-bounds)] x literal)]
             [(datom e0 resolved-a from-v tx0)
              (datom emax resolved-a to-v txmax)])))
 

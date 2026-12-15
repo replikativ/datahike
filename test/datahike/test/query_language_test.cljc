@@ -180,3 +180,11 @@
             (is (= :done (:item/status (d/entity updated id))))
             (is (= #{} (d/q missing updated marked)))
             (is (= #{[other-id]} (d/q missing updated other)))))))))
+
+(deftest indexed-boolean-pushdown-keeps-false-bounds
+  (let [db (d/db-with (db/empty-db {:flag {:db/index true}})
+                      [{:db/id 1 :flag false} {:db/id 2 :flag true}])]
+    (doseq [disabled? [true false]]
+      (binding [q/*disable-planner* disabled? q/*query-result-cache?* false]
+        (is (= #{[1]} (d/q '[:find ?e :where [?e :flag ?v] [(= ?v false)]] db)))
+        (is (= #{[2]} (d/q '[:find ?e :where [?e :flag ?v] [(= ?v true)]] db)))))))
