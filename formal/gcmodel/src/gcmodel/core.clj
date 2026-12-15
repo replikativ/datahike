@@ -68,27 +68,40 @@
   `mode` or `[mode floor]`; walking it raises the cutoff to its floor, so a
   window never widens through an edge (contract section 1a). Ids of deleted
   objects are included, so a caller can see that something reachable is
-  gone."
+  gone.
+
+  0.9 commit records (design note 7.3) add two edge kinds: `:delta`, the
+  nodes the record's own delta names, followed on every visit, and `:gap`,
+  the records of the commits since its checkpoint, each visited in `:delta`
+  mode (the record and the nodes its delta names, not its own descriptor:
+  note 8.2). `opts` `{:gap-window true}` instead follows gap edges only where
+  parent edges are followed (the alternative reading of 8.2)."
   ([objs seeds] (reach objs seeds nil))
-  ([objs seeds h] (into #{} (map first) (reach-visits objs seeds h))))
+  ([objs seeds h] (reach objs seeds h nil))
+  ([objs seeds h opts] (into #{} (map first) (reach-visits objs seeds h opts))))
 
 (defn reach-visits
   "The visits of `reach`: each [id mode cutoff]."
-  [objs seeds h]
-  (loop [todo (mapv (fn [[x m c :as s]] [x m (if (= 3 (count s)) c h)]) seeds) seen #{}]
-    (if-let [[[x m c :as s] & more] (seq todo)]
-      (if (seen s)
-        (recur (vec more) seen)
-        (let [o (get objs x)]
-          (recur (-> (vec more)
-                     (into (for [r (:refs o)] [r :snapshot nil]))
-                     (into (when (and (= m :ancestry)
-                                      (or (nil? c) (nil? (:born o)) (>= (:born o) c)))
-                             (for [[p v] (:parents o)
-                                   :let [pm (edge-mode v)]]
-                               [p pm (when (= pm :ancestry) (later c (edge-floor v)))]))))
-                 (conj seen s))))
-      seen)))
+  ([objs seeds h] (reach-visits objs seeds h nil))
+  ([objs seeds h {:keys [gap-window]}]
+   (loop [todo (mapv (fn [[x m c :as s]] [x m (if (= 3 (count s)) c h)]) seeds) seen #{}]
+     (if-let [[[x m c :as s] & more] (seq todo)]
+       (if (seen s)
+         (recur (vec more) seen)
+         (let [o (get objs x)
+               full? (not= m :delta)
+               expand? (and (= m :ancestry)
+                            (or (nil? c) (nil? (:born o)) (>= (:born o) c)))]
+           (recur (cond-> (vec more)
+                    full? (into (for [r (:refs o)] [r :snapshot nil]))
+                    (:delta o) (into (for [r (:delta o)] [r :snapshot nil]))
+                    (and (:gap o) full? (or (not gap-window) expand?))
+                    (into (for [g (:gap o)] [g :delta nil]))
+                    expand? (into (for [[p v] (:parents o)
+                                        :let [pm (edge-mode v)]]
+                                    [p pm (when (= pm :ancestry) (later c (edge-floor v)))])))
+                  (conj seen s))))
+       seen))))
 
 (defn- root-retained?
   "A registry entry retains its targets. With leases by presence (the contract)
@@ -114,29 +127,62 @@
   [w b]
   (later (cutoff-of w b) (get-in w [:heads b :floor])))
 
+;; 0.9 heads (design note 7.2): a head is a copy of its branch's latest commit
+;; record, `:desc`, plus branch fields: `:commit` (nil with commit records
+;; off), `:retired` {id {:kind :tree|:record :at stamp}} (8.2) and `:off`.
+;; A walk visits it as the virtual object [:head b]; it never exists in
+;; `:objs` and is never deleted (class III).
+
+(defn- v09? [h] (contains? h :desc))
+
+(defn- head-obj
+  "The virtual object of a 0.9 head. With `own?` (`:head-names-record`) it
+  also names its own commit record, which the copy does not need to open."
+  [{:keys [desc commit]} own?]
+  (cond-> desc (and own? commit) (update :refs conj commit)))
+
+(defn- view
+  "`objs` plus the virtual object of every 0.9 head in `heads` {b head}."
+  [objs heads own?]
+  (reduce-kv (fn [o b h] (if (:desc h) (assoc o [:head b] (head-obj h own?)) o)) objs heads))
+
 (defn retained-seeds [w]
   (concat
    (for [b (get-in w [:branches :val])
-         :let [{:keys [commit mode]} (get-in w [:heads b])]
-         :when commit]
-     [commit mode (head-cutoff w b)])
+         :let [{:keys [commit mode desc]} (get-in w [:heads b])]
+         :when (or commit desc)]
+     [(if desc [:head b] commit) mode (head-cutoff w b)])
    (for [[_ e] (get-in w [:roots :val])
          :when (root-retained? w e)
          t (:targets e)]
      [t (:mode e) (later (hwm w) (:floor e))])))
 
 (defn live
-  "Retained now, under the durable retention cutoff."
-  [w] (reach (:objs w) (retained-seeds w) (hwm w)))
+  "Retained now, under the durable retention cutoff. The oracle's replay
+  closure: a head does not need its own record, and a gap record is needed
+  whatever the window (design note 7.3, 9)."
+  [w] (reach (view (:objs w) (:heads w) false) (retained-seeds w) (hwm w)))
+
+(defn- reader-lost
+  "Property (b): a reader that read a head at `at` can fetch everything it
+  needs to open it while the guarantee `:G` lasts."
+  [w]
+  (some (fn [[rid {:keys [at need]}]]
+          (when (<= (- (:clock w) at) (param w :G))
+            (some (fn [id] (when-not (contains? (:objs w) id) [:reader-lost rid id])) need)))
+        (:readers w)))
 
 (defn violation
   "What is wrong in `w`, or nil: a reachable object that is deleted or has a
-  delete pending, or a commit that dropped its parent's ancestry."
+  delete pending, a commit that dropped its parent's ancestry, a deleted
+  commit record written again, or a reader inside its guarantee that cannot
+  finish opening its head."
   [w]
   (or (:semantic w)
       (let [lv (live w)]
-        (or (some (fn [id] (when-not (contains? (:objs w) id) [:deleted id])) lv)
-            (some (fn [id] (when (lv id) [:pending id])) (:inflight w))))))
+        (or (some (fn [id] (when-not (or (vector? id) (contains? (:objs w) id)) [:deleted id])) lv)
+            (some (fn [id] (when (lv id) [:pending id])) (:inflight w))))
+      (reader-lost w)))
 
 ;; ---------------------------------------------------------------------------
 ;; Actors. Each step is one storage operation; `step` returns the new world or
@@ -226,6 +272,10 @@
     (let [{:keys [commit mode]} (get-in w [:heads b])]
       (when commit [commit mode (head-cutoff w b)]))))
 
+(defn- rec-desc
+  "A head's copy of commit record `o`, nil when the record is gone."
+  [o] (when o (select-keys o [:refs :roots :meta :delta :gap :parents :born :cp])))
+
 (defn- floor-if [w f] (when (rule w :edge-floor) f))
 
 (defn- earliest
@@ -241,7 +291,8 @@
   Without `:target-cutoff` the floor is the default mark instead; without
   `:same-mode`, any visit of `x` suffices."
   [w x]
-  (let [visits (reach-visits (:objs w) (retained-seeds w) (hwm w))
+  (let [visits (reach-visits (view (:objs w) (:heads w) (rule w :head-names-record))
+                             (retained-seeds w) (hwm w) {:gap-window (false? (rule w :gap-replay))})
         anc (for [[y m c] visits :when (and (= y x) (= m :ancestry))] c)]
     (cond
       (not (rule w :same-mode)) (when (some #(= x (first %)) visits) [:ok (hwm w)])
@@ -332,9 +383,17 @@
                                    :branch (head-source w id)
                                    ;; a bare commit id: its ancestry closure must
                                    ;; be retained under the durable cutoff
-                                   :commit (when-let [[_ f] (covered w id)] [id :ancestry f]))]
-                     (if c
-                       (goto w aid :check :commit c :mode m :floor (floor-if w f)
+                                   :commit (when-let [[_ f] (covered w id)] [id :ancestry f]))
+                         ;; 0.9: the new head is a copy of the source's commit
+                         ;; record (the source head's copy for a branch). A
+                         ;; branch without records has none (7.4 handoff: not
+                         ;; modelled, so refused).
+                         desc (when (and c (rule w :v09))
+                                (if (= kind :branch)
+                                  (get-in w [:heads id :desc])
+                                  (rec-desc (get-in w [:objs c]))))]
+                     (if (and c (or (not (rule w :v09)) desc))
+                       (goto w aid :check :commit c :mode m :floor (floor-if w f) :desc desc
                              :t0 (or (:t0 locals) (lclock w aid)))
                        (finish w aid root-op?)))
       :check (if (window-ok? w aid locals)
@@ -343,7 +402,8 @@
       :write-head (let [[w r] (fresh-rev w)]
                     (-> w (assoc-in [:heads dest] (cond-> {:commit (:commit locals) :rev r
                                                            :mode (:mode locals)}
-                                                    (:floor locals) (assoc :floor (:floor locals))))
+                                                    (:floor locals) (assoc :floor (:floor locals))
+                                                    (:desc locals) (assoc :desc (:desc locals) :retired {})))
                         (goto aid :register)))
       :register (let [[w r] (fresh-rev w)
                       w (-> w (update-in [:branches :val] conj dest)
@@ -411,6 +471,13 @@
                            (assoc-in [:roots :rev] r))]
                  (finish w aid root-op?)))))
 
+(defn- drop-readers
+  "The reader guarantee ends when the branch is deleted (contract 1a)."
+  [w b]
+  (if (:readers w)
+    (update w :readers #(into {} (remove (fn [[_ r]] (= b (:branch r)))) %))
+    w))
+
 (defmethod step :deleter [w aid]
   (let [{:keys [pc branch]} (get-in w [:actors aid])
         root-op? (withdrawal-intent? w)]
@@ -419,10 +486,12 @@
       :tombstone (if (rule w :delete-writes-head)
                    (let [[w r] (fresh-rev w)]
                      (-> w (assoc-in [:heads branch] {:commit nil :rev r})
+                         (drop-readers branch)
                          (goto aid :unregister)))
                    (goto w aid :unregister))
       :unregister (let [[w r] (fresh-rev w)
                         w (-> w (update-in [:branches :val] disj branch)
+                              (drop-readers branch)
                               (assoc-in [:branches :rev] r))]
                     (finish w aid root-op?)))))
 
@@ -480,6 +549,190 @@
                 (done w aid))
       :done (done w aid))))
 
+;; ---------------------------------------------------------------------------
+;; 0.9 commits (design note 7.3-7.9). A commit record is an object with
+;; `:commit true`, `:refs` (its checkpoint roots and its schema and writer
+;; records, `:meta`), `:delta` (the nodes its own delta names), `:gap` (the
+;; records of the commits since its checkpoint, excluding itself) and
+;; `:parents`. A checkpoint record has `:cp true`, fresh roots, no delta and an
+;; empty gap. Commit keys are fresh per attempt (7.1), so with
+;; `:records-fresh` a collector may delete them.
+
+(defn- put-rec
+  "Write object `o` under `id`, stamped on `aid`'s clock. Writing a commit
+  key a collector deleted breaks property (c) (7.1: a deleted key is never
+  written again)."
+  [w id o aid]
+  (cond-> (assoc-in w [:objs id] (assoc o :born (lclock w aid)))
+    (contains? (:dead-records w) id) (assoc :semantic [:record-rewritten id])))
+
+(defn- head-deps
+  "What a head names directly, {id kind}: `:record` for its gap records (and
+  with `own?` its own record), `:tree` for its roots, schema and writer
+  records and the nodes its delta names."
+  [{:keys [desc commit]} own?]
+  (merge (zipmap (:refs desc) (repeat :tree))
+         (zipmap (:delta desc) (repeat :tree))
+         (zipmap (:gap desc) (repeat :record))
+         (when (and own? commit) {commit :record})))
+
+(defn- retire
+  "The retired list of a head that replaces `old` by `new` (8.2): the entries
+  of `old` the writer does not yet judge expired (retirement time plus the
+  reader window `:RW`, on its own clock), plus everything `old` named that
+  `new` does not, stamped `now`. The stamp is taken when the attempt is
+  built, before its first write (the earliest a writer may take it), so the
+  head lands up to W + D after it. Old roots are retired as typed root
+  closures: the collector walks them."
+  [w now old new]
+  (if-not (rule w :retired-list)
+    {}
+    (let [own? (rule w :head-names-record)
+          ;; named by `new`, directly or as the delta of a record it names
+          named (let [d (head-deps new own?)]
+                  (into (set (keys d))
+                        (mapcat #(get-in w [:objs % :delta]))
+                        (for [[id k] d :when (= k :record)] id)))
+          keep (into {} (remove (fn [[id {:keys [at]}]] (or (named id) (> (- now at) (param w :RW)))))
+                     (:retired old))]
+      (reduce-kv (fn [m id kind] (if (or (named id) (m id)) m (assoc m id {:kind kind :at now})))
+                 keep (head-deps old own?)))))
+
+(defn- next-desc
+  "The descriptor of the commit a writer builds on head `base`."
+  [base {:keys [node roots meta]} checkpoint]
+  (let [{:keys [desc commit off mode]} base
+        refs (into (set roots) (vals meta))
+        common {:refs refs :roots roots :meta meta}]
+    (cond
+      checkpoint (assoc common :delta #{} :gap [] :cp true :parents (if commit {commit mode} {}))
+      ;; commit records off (7.7): the head carries every delta since its
+      ;; checkpoint, and no lineage
+      off (assoc common :delta (conj (:delta desc) node) :gap [] :parents {})
+      ;; a delta commit: the gap runs from the checkpoint to its parent,
+      ;; inclusive (empty when the parent is the checkpoint)
+      :else (assoc common :delta #{node} :gap (if (:cp desc) [] (conj (:gap desc) commit))
+                   :parents {commit mode}))))
+
+;; A 0.9 group commit on `:branch` (7.6): stage the nodes, write the commit
+;; record (unless the branch keeps no records), check the window, then write
+;; the head by compare-and-set. `:checkpoint` writes full trees: per tree (the
+;; data tree, and the commit-graph index of 7.9 when the head has an index
+;; root) a fresh leaf and a fresh root over the old root's children (7.8).
+;; `:schema` writes a new schema record. `:ambiguous` loses the head write's
+;; acknowledgement: the request stays in flight and may still land, and the
+;; writer recovers as 7.6 says (walk first parents for its commit, else fence
+;; the target revision and retry under a new operation id, else report
+;; indeterminate). `:resend` sends the record's bytes once more, as a retry
+;; after a lost acknowledgement of the record write does.
+(defmethod step :writer09 [w aid]
+  (let [{:keys [pc locals branch checkpoint schema ambiguous resend]} (get-in w [:actors aid])]
+    (case pc
+      :start (goto w aid :read-head)
+      :read-head (let [h (get-in w [:heads branch])]
+                   (cond (not (:desc h)) (done w aid)
+                         (and (:retry locals) (not (:restage locals))) (goto w aid :write-record :base h)
+                         :else (goto w aid :write-nodes :base h)))
+      :write-nodes
+      (let [{:keys [base]} locals
+            {:keys [roots meta]} (:desc base)
+            [w n] (fresh-id w)
+            w (put-rec w n {:refs #{}} aid)
+            [w roots'] (if checkpoint
+                         (reduce (fn [[w acc] [i r]]
+                                   (let [[w leaf] (if (zero? i) [w n] (fresh-id w))
+                                         w (if (zero? i) w (put-rec w leaf {:refs #{}} aid))
+                                         [w r'] (fresh-id w)]
+                                     [(put-rec w r' {:refs (conj (get-in w [:objs r :refs] #{}) leaf)} aid)
+                                      (conj acc r')]))
+                                 [w #{}] (map-indexed vector (sort roots)))
+                         [w roots])
+            [w meta'] (if schema
+                        (let [[w s'] (fresh-id w)]
+                          [(put-rec w s' {:refs #{}} aid) (assoc meta :schema s')])
+                        [w meta])
+            w (goto w aid :write-record :node n :roots roots' :meta meta' :t0 (lclock w aid))]
+        (if (:off base)
+          (goto w aid :check :desc (assoc (next-desc base (get-in w [:actors aid :locals]) checkpoint)
+                                          :born (lclock w aid)))
+          w))
+      :write-record (let [[w k] (fresh-id w)
+                          d (next-desc (:base locals) locals checkpoint)
+                          w (put-rec w k (assoc d :commit true) aid)
+                          d (assoc d :born (get-in w [:objs k :born]))]
+                      (goto w aid (if (and resend (not (:resent locals))) :resend-check :check)
+                            :commit k :desc d))
+      ;; With `:resend-window-check` a resend is a publication step: it
+      ;; passes the window check first and lands within D.
+      :resend-check (if (rule w :resend-window-check)
+                      (if (window-ok? w aid locals)
+                        (goto w aid :resend :checked-at (:clock w))
+                        (done w aid))
+                      (goto w aid :resend))
+      :resend (-> w (put-rec (:commit locals) (assoc (:desc locals) :commit true) aid)
+                  (goto aid :check :resent true :checked-at nil))
+      :check (if (window-ok? w aid locals)
+               (goto w aid :cas :checked-at (:clock w))
+               (done w aid))
+      :cas (let [{:keys [base commit desc]} locals
+                 new (cond-> {:commit commit :desc desc :mode :ancestry}
+                       (:off base) (assoc :off true))
+                 new (assoc new :retired (retire w (:t0 locals) base new))
+                 target (:rev base)]
+             (cond
+               (and ambiguous (not (:retry locals)))
+               (-> w (assoc-in [:cas-inflight aid] {:branch branch :target target :head new
+                                                    :checked-at (:checked-at locals)})
+                   (goto aid :recover :checked-at nil))
+               (= target (get-in w [:heads branch :rev]))
+               (let [[w r] (fresh-rev w)]
+                 (-> w (assoc-in [:heads branch] (assoc new :rev r)) (published aid) (done aid)))
+               :else (done w aid)))
+      ;; 7.6: read the head and walk first parents back to the attempt's base.
+      :recover (let [{:keys [base commit]} locals
+                     found (loop [c (get-in w [:heads branch :commit]) i 0]
+                             (cond (= c commit) :found
+                                   (or (nil? c) (= c (:commit base)) (> i 20)) :absent
+                                   :else (if-let [o (get-in w [:objs c])]
+                                           (recur (ffirst (:parents o)) (inc i))
+                                           :unknown)))]
+                 (if (= found :found)
+                   (-> w (published aid) (done aid))
+                   (goto w aid :fence)))
+      ;; Absence proves nothing: fence the attempt out by a compare-and-set on
+      ;; the revision it targeted, then retry under a new operation id. An
+      ;; attempt older than the window is abandoned and its objects staged
+      ;; again (7.3); a younger one's retry reuses the staged nodes, and its
+      ;; window counts from their first write with
+      ;; `:retry-window-from-first-write`, else from the retry.
+      :fence (if (= (:rev (:base locals)) (get-in w [:heads branch :rev]))
+               (let [[w r] (fresh-rev w)
+                     w (assoc-in w [:heads branch :rev] r)]
+                 (if (window-ok? w aid locals)
+                   (goto w aid :read-head :retry true :commit nil :desc nil :base nil
+                         :t0 (if (rule w :retry-window-from-first-write)
+                               (:t0 locals)
+                               (lclock w aid)))
+                   (goto w aid :read-head :retry true :restage true :commit nil :desc nil :base nil
+                         :node nil :roots nil :meta nil)))
+               ;; the head moved: indeterminate, nothing is replayed
+               (done w aid)))))
+
+;; A reader opens the head of `:branch`: one read of the head, then the
+;; second round trip (section 9) at any later point. Property (b) is checked
+;; on the ghost `:readers` entry while its guarantee `:G` lasts.
+(defmethod step :reader [w aid]
+  (let [{:keys [branch]} (get-in w [:actors aid])
+        h (get-in w [:heads branch])]
+    (if (and (contains? (get-in w [:branches :val]) branch) (:desc h))
+      (-> w (assoc-in [:readers aid]
+                      {:branch branch :at (:clock w)
+                       :need (disj (reach (view (:objs w) {branch h} false)
+                                          [[[:head branch] :snapshot nil]])
+                                   [:head branch])})
+          (done aid))
+      (done w aid))))
+
 ;; The external store's owner: reads holds, then the latest report, then
 ;; deletes the external objects neither retains.
 (defmethod step :owner [w aid]
@@ -506,20 +759,38 @@
 (defn- read-key [w k]
   (case (first k)
     :branches [(get-in w [:branches :val]) (get-in w [:branches :rev])]
-    :head (let [{:keys [commit rev mode floor]} (get-in w [:heads (second k)])]
-            [[commit mode floor] rev])
+    :head (let [{:keys [commit rev mode floor] :as h} (get-in w [:heads (second k)])]
+            ;; a 0.9 head is read whole: its copy and its retired list
+            [(if (:desc h) (dissoc h :rev) [commit mode floor]) rev])
     :roots [(into {} (filter (fn [[_ e]] (root-retained? w e))) (get-in w [:roots :val]))
             (get-in w [:roots :rev])]
     :control [(dissoc (:control w) :rev) (get-in w [:control :rev])]))
 
+(defn- captured-heads
+  "The 0.9 heads of a capture, {b head}."
+  [cap]
+  (into {} (for [[[kind b] [v]] cap :when (and (= kind :head) (map? v))] [b v])))
+
 (defn- captured-seeds
   "Seeds of a capture, each with its cutoff: `cut` gives a branch's cutoff
-  for the round, `h` the default one."
-  [cap cut h]
-  (concat (for [[[kind b] [v]] cap :when (= kind :head) :let [[c m f] v] :when c]
-            [c m (later (cut b) f)])
+  for the round, `h` the default one. A 0.9 head seeds its virtual object
+  and, with `:retired-list`, every retired entry whose retirement time plus
+  the reader window `rw` has not passed at `t0` (8.2): a retired root as a
+  typed closure, a retired record with the nodes its delta names."
+  ([cap cut h] (captured-seeds cap cut h nil nil))
+  ([cap cut h t0 rw]
+  (concat (for [[[kind b] [v]] cap :when (= kind :head)
+                s (if (map? v)
+                    (when (:desc v)
+                      (cons [[:head b] (:mode v) (later (cut b) (:floor v))]
+                            (when rw
+                              (for [[id {:keys [kind at]}] (:retired v)
+                                    :when (<= (- t0 at) rw)]
+                                [id (if (= kind :record) :delta :snapshot) nil]))))
+                    (let [[c m f] v] (when c [[c m (later (cut b) f)]])))]
+            s)
           (for [[_ e] (first (get cap [:roots])) t (:targets e)]
-            [t (:mode e) (later h (:floor e))])))
+            [t (:mode e) (later h (:floor e))]))))
 
 (defn- arm
   "Arm by CAS when no live intent is registered; expired intents are dropped,
@@ -632,15 +903,21 @@
                     cut (fn [b] (if (contains? windows b)
                                   (or (get-in locals [:hs b]) (cutoff-of w b))
                                   h))
-                    lv (reach (:objs w) (captured-seeds (:cap locals) cut h))
+                    cap (:cap locals)
+                    lv (reach (view (:objs w) (captured-heads cap) (rule w :head-names-record))
+                              (captured-seeds cap cut h (:cutoff locals)
+                                              (when (rule w :retired-list) (param w :RW)))
+                              h {:gap-window (false? (rule w :gap-replay))})
                     F (param w :F)
                     ;; the sweep cutoff is taken before the capture (T0 - F);
                     ;; with :frozen-cutoff off it is taken at selection time
                     t0 (if (rule w :frozen-cutoff) (:cutoff locals) (lclock w aid))
                     old? (fn [[_ {:keys [born]}]] (>= (- t0 born) F))
-                    ;; commit records are class II: never in a batch
+                    ;; commit records are class II, never in a batch, unless
+                    ;; their keys are fresh (0.9, `:records-fresh`)
                     batch (->> (:objs w)
-                               (remove (fn [[id o]] (or (lv id) (:ext o) (:commit o))))
+                               (remove (fn [[id o]] (or (lv id) (:ext o)
+                                                        (and (:commit o) (not (rule w :records-fresh))))))
                                (filter (if (rule w :floor) old? (constantly true)))
                                (map key) set)]
                 ;; The capture is dead from here on. Dropping dead locals is a
@@ -673,11 +950,38 @@
   "The timing assumption: a publication that passed its window check lands
   within D ticks."
   [w]
-  (let [D (param w :D)]
-    (every? (fn [[_ a]]
-              (let [c (get-in a [:locals :checked-at])]
-                (or (nil? c) (< (- (:clock w) c) D))))
-            (:actors w))))
+  (let [D (param w :D)
+        ok? (fn [c] (or (nil? c) (< (- (:clock w) c) D)))]
+    (and (every? (fn [[_ a]] (ok? (get-in a [:locals :checked-at]))) (:actors w))
+         (every? (fn [[_ c]] (ok? (:checked-at c))) (:cas-inflight w)))))
+
+(defn- cas-successors
+  "A head write whose acknowledgement was lost (7.6) lands if its target
+  revision is still current, or is lost; a stale one fails."
+  [w]
+  (for [[aid {:keys [branch target head]}] (:cas-inflight w)
+        :let [w' (update w :cas-inflight dissoc aid)]
+        x (if (= target (get-in w [:heads branch :rev]))
+            [[[:cas-land aid] (let [[w' r] (fresh-rev w')]
+                                (-> w' (assoc-in [:heads branch] (assoc head :rev r))
+                                    (published aid)))]
+             [[:cas-lost aid] w']]
+            [[[:cas-fail aid] w']])]
+    x))
+
+(defn- tick
+  "Advance the clock; a reader whose guarantee has passed is dropped."
+  [w]
+  (let [w (update w :clock inc)]
+    (if (:readers w)
+      (update w :readers #(into {} (remove (fn [[_ {:keys [at]}]] (> (- (:clock w) at) (param w :G)))) %))
+      w)))
+
+(defn- land
+  "A delete lands. A commit record's key is remembered for property (c)."
+  [w d]
+  (cond-> (-> w (update :inflight disj d) (update :objs dissoc d))
+    (get-in w [:objs d :commit]) (update :dead-records (fnil conj #{}) d)))
 
 (defn successors [w]
   (concat
@@ -685,10 +989,11 @@
          :let [w' (step w aid)] :when w']
      [[:step aid (get-in w [:actors aid :pc])] w'])
    (for [d (:inflight w)]
-     [[:land d] (-> w (update :inflight disj d) (update :objs dissoc d))])
+     [[:land d] (land w d)])
+   (cas-successors w)
    (when (and (< (:clock w) (param w :max-clock))
               (or (not (rule w :window)) (in-flight-ok? w)))
-     [[[:tick] (update w :clock inc)]])))
+     [[[:tick] (tick w)]])))
 
 (defn- fingerprint
   "64 bits from two structural hashes, Clojure's hasheq and Java's hashCode.
@@ -706,21 +1011,29 @@
   actors that published in some interleaving. With the environment variable
   GCMODEL_FP=1 the visited set keeps 64-bit fingerprints instead of states
   (as TLC does), which cuts memory by an order of magnitude at a negligible
-  risk of pruning an unvisited state."
-  [w0]
-  (let [fp? (= "1" (System/getenv "GCMODEL_FP"))
-        seen (java.util.HashSet.)
-        key-of (if fp? fingerprint identity)
-        pub (volatile! #{})]
-    (letfn [(go [w trace]
-              (let [v (violation w)]
-                (cond
-                  v {:violation v :trace (reverse trace)}
-                  (not (.add seen (key-of w))) nil
-                  :else (do (vswap! pub into (:published w))
-                            (some (fn [[label w']] (go w' (cons label trace)))
-                                  (successors w))))))]
-      (or (go w0 ()) {:states (.size seen) :published @pub}))))
+  risk of pruning an unvisited state. `goal`, a predicate on states, is a
+  weak liveness check: the result says whether some reachable state
+  satisfies it."
+  ([w0] (explore w0 nil))
+  ([w0 {:keys [goal]}]
+   (let [fp? (= "1" (System/getenv "GCMODEL_FP"))
+         seen (java.util.HashSet.)
+         key-of (if fp? fingerprint identity)
+         pub (volatile! #{})
+         reached (volatile! nil)]
+     (letfn [(go [w trace]
+               (let [v (violation w)]
+                 (cond
+                   v {:violation v :trace (reverse trace)}
+                   (not (.add seen (key-of w))) nil
+                   :else (do (vswap! pub into (:published w))
+                             (when (and goal (nil? @reached) (goal w))
+                               (vreset! reached (reverse trace)))
+                             (some (fn [[label w']] (go w' (cons label trace)))
+                                   (successors w))))))]
+       (or (go w0 ())
+           (cond-> {:states (.size seen) :published @pub}
+             goal (assoc :goal (some? @reached))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Building worlds
@@ -786,3 +1099,59 @@
                 (cond-> (assoc-in w [:heads b] (cond-> {:commit c :rev r :mode m} f (assoc :floor f)))
                   (not (contains? (set stale) b)) (update-in [:branches :val] conj b))))
             w heads)))
+
+(def rules09
+  "The 0.9 commit layout (design note 7.1-7.9, 8.1-8.2). `:v09`,
+  `:records-fresh`, `:gap-replay` and `:retired-list` are the note as
+  written. The others are rules this model adds, each with a scenario in
+  `gcmodel.run` that loses data or breaks a property without it:
+  `:head-names-record`, `:resend-window-check`,
+  `:retry-window-from-first-write`."
+  {:v09 true :records-fresh true :gap-replay true :retired-list true
+   :head-names-record true :resend-window-check true
+   :retry-window-from-first-write true})
+
+(defn world09
+  "A 0.9 world. `objs` as in `world`, and 0.9 records as maps with `:roots`
+  (a set), `:meta` ({:schema s :writer wr}), `:delta` (a set), `:gap` (a
+  vector), `:parents`, `:cp` and `:born`. `heads` {b commit}, {b [commit
+  mode]} or, for a branch with commit records off, {b {:off true :roots ..
+  :meta .. :delta ..}}. Params: `:RW`, the reader window of retired entries
+  (default 3), and `:G`, the reader guarantee checked by property (b)
+  (default RW - (W + D + S))."
+  [{:keys [objs heads] :as spec}]
+  (let [rec? (fn [v] (and (map? v) (or (contains? v :gap) (:cp v) (contains? v :delta))))
+        plain (into {} (for [[id v] objs]
+                         [id (if (rec? v)
+                               {:refs (into (set (:roots v)) (vals (:meta v)))
+                                :parents (or (:parents v) {}) :born (:born v)}
+                               v)]))
+        off (into {} (filter (comp :off val)) heads)
+        w (world (-> spec
+                     (assoc :objs plain :heads (apply dissoc heads (keys off)))
+                     (update :rules #(merge rules09 %))))
+        w (reduce (fn [w [id v]]
+                    (if (rec? v)
+                      (update-in w [:objs id] merge
+                                 (cond-> {:commit true :roots (set (:roots v)) :meta (:meta v)
+                                          :delta (set (:delta v)) :gap (vec (:gap v))}
+                                   (:cp v) (assoc :cp true)))
+                      w))
+                  w objs)
+        w (reduce (fn [w b]
+                    (let [c (get-in w [:heads b :commit])]
+                      (update-in w [:heads b] assoc :desc (rec-desc (get-in w [:objs c])) :retired {})))
+                  w (keys (:heads w)))
+        w (reduce (fn [w [b {:keys [roots meta delta]}]]
+                    (let [[w r] (fresh-rev w)]
+                      (-> w (assoc-in [:heads b]
+                                      {:commit nil :rev r :mode :ancestry :off true :retired {}
+                                       :desc {:refs (into (set roots) (vals meta)) :roots (set roots)
+                                              :meta meta :delta (set delta) :gap [] :parents {}
+                                              :born (- (param w :F))}})
+                          (update-in [:branches :val] conj b))))
+                  w off)
+        {:keys [W D S RW G]} (:params w)
+        RW (or RW 3)]
+    (-> w (assoc-in [:params :RW] RW)
+        (assoc-in [:params :G] (or G (- RW (+ W D S)))))))

@@ -295,25 +295,170 @@
     :must-publish #{:fork}
     :weaken {:edge-floor false}}])
 
+;; ---------------------------------------------------------------------------
+;; 0.9 commit layout (design note 7.1-7.9 on design/0.9-format). Worlds are
+;; built by `m/world09`; `:goal` is a weak liveness check (some interleaving
+;; reaches it).
+
+(def ^:private M {:schema :s :writer :wr})
+
+;; Checkpoint K (root r over leaf l), then delta commits A1, A2, A3 on one
+;; line: Ai names K's root, the gap since K, and the node ni its delta wrote.
+(def ^:private line09
+  {:l [] :r [:l] :s [] :wr []
+   :K {:roots #{:r} :meta M :cp true :gap [] :delta #{}}
+   :n1 [] :A1 {:roots #{:r} :meta M :gap [] :delta #{:n1} :parents {:K :ancestry}}
+   :n2 [] :A2 {:roots #{:r} :meta M :gap [:A1] :delta #{:n2} :parents {:A1 :ancestry}}
+   :n3 [] :A3 {:roots #{:r} :meta M :gap [:A1 :A2] :delta #{:n3} :parents {:A2 :ancestry}}})
+
+(defn- gone? [& ids] (fn [w] (not-any? #(contains? (:objs w) %) ids)))
+
+(def scenarios09
+  [{:name "0.9: a commit's gap names its parent's record, which only the head's copy carries"
+    :world {:objs (select-keys line09 [:l :r :s :wr :K :n1 :A1])
+            :heads {:main :A1}
+            :actors {:w {:type :writer09 :branch :main}
+                     :gc {:type :collector}}}
+    :must-publish #{:w}
+    :weaken {:head-names-record false}}
+
+   {:name "0.9 (d): delete a branch that another forked from at a delta commit"
+    :world {:objs line09
+            :heads {:x :A3 :y :A2}
+            :actors {:del {:type :deleter :branch :x}
+                     :w {:type :writer09 :branch :y}
+                     :gc {:type :collector}}}
+    :must-publish #{:w}
+    :goal (gone? :A3 :n3)
+    :weaken {:head-names-record false}}
+
+   {:name "0.9 (d): ... and the fork's first commit is a checkpoint (7.9)"
+    :world {:objs line09
+            :heads {:x :A3 :y :A2}
+            :actors {:del {:type :deleter :branch :x}
+                     :w {:type :writer09 :branch :y :checkpoint true}
+                     :gc {:type :collector}}}
+    :must-publish #{:w}
+    :goal (gone? :A3 :n3)
+    :weaken {:head-names-record false}}
+
+   {:name "0.9 (e): a commit inside the window names expired commits in its gap"
+    :world {:objs (-> line09
+                      (assoc-in [:K :born] -10) (assoc-in [:A1 :born] -9) (assoc-in [:A2 :born] -8)
+                      (assoc-in [:A3 :born] 0) (assoc :n3 {:born 0}))
+            :heads {:main :A3}
+            :actors {:w {:type :writer09 :branch :main}
+                     :gc {:type :collector}}
+            :params {:retention 2}}
+    :must-publish #{:w}
+    ;; K is outside the window and in no gap: expiry collects its record
+    :goal (gone? :K)
+    :weaken {:gap-replay false}}
+
+   {:name "0.9 (b): a reader of a records-off head that a checkpoint replaced"
+    :world {:objs {:l [] :r [:l] :s [] :wr [] :n1 []}
+            :heads {:main {:off true :roots #{:r} :meta M :delta #{:n1}}}
+            :actors {:rd {:type :reader :branch :main}
+                     :w {:type :writer09 :branch :main :checkpoint true}
+                     :gc {:type :collector}}}
+    :must-publish #{:w}
+    :goal (gone? :r :n1)
+    :weaken {:retired-list false}}
+
+   {:name "0.9 (c): a writer resends its record's bytes after a pause"
+    :world {:objs (select-keys line09 [:l :r :s :wr :K :n1 :A1])
+            :heads {:main :A1}
+            :actors {:w {:type :writer09 :branch :main :resend true}
+                     :gc {:type :collector}}}
+    :must-publish #{:w}
+    :weaken {:resend-window-check false}}
+
+   {:name "0.9: ambiguous head acknowledgement, fence and retry (7.6)"
+    :world {:objs (select-keys line09 [:l :r :s :wr :K :n1 :A1])
+            :heads {:main :A1}
+            :actors {:w {:type :writer09 :branch :main :ambiguous true}
+                     :gc {:type :collector}}
+            :params {:W 2 :F 4 :max-clock 8}}
+    :must-publish #{:w}
+    :weaken {:retry-window-from-first-write false}}
+
+   {:name "0.9 (a): a pinned delta commit outside the window, after its branch checkpointed"
+    :world {:objs (-> line09
+                      (assoc-in [:K :born] -10) (assoc-in [:A1 :born] -9) (assoc-in [:A2 :born] -8)
+                      (assoc-in [:A3 :born] -7))
+            :heads {:main :A3} :pins {:p :A2}
+            :actors {:w {:type :writer09 :branch :main :checkpoint true}
+                     :gc {:type :collector}}
+            :params {:retention 2}}
+    :must-publish #{:w}
+    ;; A3 leaves the window and the retired list; the pin keeps A2's replay
+    ;; closure, which includes the gap record A1
+    :goal (gone? :A3 :n3 :K)
+    :weaken {:gap-replay false}}
+
+   {:name "0.9 (b): a reader of a records-on head at window zero that a checkpoint replaced"
+    :world {:objs (select-keys line09 [:l :r :s :wr :K :n1 :A1 :n2 :A2])
+            :heads {:main :A2}
+            :actors {:rd {:type :reader :branch :main}
+                     :w {:type :writer09 :branch :main :checkpoint true}
+                     :gc {:type :collector}}
+            :params {:retention 0}}
+    :must-publish #{:w}
+    :goal (gone? :r :A1 :A2 :n1 :n2)
+    :weaken {:retired-list false}}
+
+   {:name "0.9 (b): a checkpoint replaces the commit-graph index root (7.9)"
+    :world {:objs {:l [] :r [:l] :il [] :ix [:il] :s [] :wr []
+                   :K {:roots #{:r :ix} :meta M :cp true :gap [] :delta #{}}
+                   :n1 [] :B1 {:roots #{:r :ix} :meta M :gap [] :delta #{:n1} :parents {:K :ancestry}}}
+            :heads {:main :B1}
+            :actors {:rd {:type :reader :branch :main}
+                     :w {:type :writer09 :branch :main :checkpoint true}
+                     :gc {:type :collector}}
+            :params {:retention 0}}
+    :must-publish #{:w}
+    ;; the old roots go once retired long enough; the leaves they share with
+    ;; the new roots stay (property (a))
+    :goal (gone? :r :ix)
+    :weaken {:retired-list false}}
+
+   {:name "0.9 (d): fork by commit id from a branch being deleted, then commit on the fork"
+    :world {:objs line09
+            :heads {:x :A3}
+            :actors {:fork {:type :forker :source [:commit :A2] :dest :y}
+                     :del {:type :deleter :branch :x}
+                     :w {:type :writer09 :branch :y}
+                     :gc {:type :collector}}
+            :params {:max-clock 3}}
+    :must-publish #{:fork :w}
+    :weaken {:head-names-record false}}])
+
 (defn- summarize [r]
   (if (:violation r)
     (str "VIOLATION " (pr-str (:violation r)) " after " (count (:trace r)) " steps")
-    (str "safe, " (:states r) " states, published " (pr-str (sort (:published r))))))
+    (str "safe, " (:states r) " states, published " (pr-str (sort (:published r)))
+         (when (contains? r :goal) (str ", goal " (if (:goal r) "reached" "NOT reached"))))))
 
 (defn- run
   ([world rules] (run world rules nil))
-  ([world rules params]
-   (m/explore (m/world (-> world (update :rules merge rules) (update :params merge params))))))
+  ([world rules params] (run world rules params nil))
+  ([world rules params {:keys [v09 goal]}]
+   (m/explore ((if v09 m/world09 m/world)
+               (-> world (update :rules merge rules) (update :params merge params)))
+              {:goal goal})))
+
+(def all-scenarios (into scenarios (map #(assoc % :v09 true)) scenarios09))
 
 (defn -main
   "Runs all scenarios, or those whose 1-based indices are given."
   [& idx]
   (let [ok (atom true)
         pick (if (seq idx)
-               (map #(nth scenarios (dec (parse-long %))) idx)
-               scenarios)]
-    (doseq [{:keys [name world weaken weaken-params must-publish alone blocked-without]} pick]
-      (let [full (run world {})]
+               (map #(nth all-scenarios (dec (parse-long %))) idx)
+               all-scenarios)]
+    (doseq [{:keys [name world weaken weaken-params must-publish alone blocked-without goal] :as sc} pick]
+      (let [opts (select-keys sc [:v09])
+            full (run world {} nil (assoc opts :goal goal))]
         (println name)
         (println "  full rules:      " (summarize full))
         (when (:violation full)
@@ -323,19 +468,22 @@
                                 (seq (remove (:published full) must-publish)))]
           (reset! ok false)
           (println "  expected to publish:" (pr-str missing)))
+        (when (and goal (not (:violation full)) (not (:goal full)))
+          (reset! ok false)
+          (println "  expected the goal to be reachable"))
         (when (or weaken weaken-params)
-          (let [weak (run world weaken weaken-params)]
+          (let [weak (run world weaken weaken-params opts)]
             (println "  without" (pr-str (or weaken weaken-params)) ":" (summarize weak))
             (when-not (:violation weak)
               (reset! ok false)
               (println "  expected a counterexample with the rule off"))))
         (when blocked-without
-          (let [r (run world blocked-without)]
+          (let [r (run world blocked-without nil opts)]
             (println "  without" (pr-str blocked-without) ":" (summarize r))
             (when (or (:violation r) (seq (filter (:published r) must-publish)))
               (reset! ok false)
               (println "  expected no violation and no publication with the rule off"))))
         (doseq [r alone]
-          (println "  only" (pr-str r) ":" (summarize (run world r))))))
+          (println "  only" (pr-str r) ":" (summarize (run world r nil opts))))))
     (shutdown-agents)
     (System/exit (if @ok 0 1))))
