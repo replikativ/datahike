@@ -365,6 +365,17 @@
     :goal (gone? :r :n1)
     :weaken {:retired-list false}}
 
+   {:name "0.9 (b): the reader guarantee RW - (W + D + S) is tight"
+    :world {:objs {:l [] :r [:l] :s [] :wr [] :n1 []}
+            :heads {:main {:off true :roots #{:r} :meta M :delta #{:n1}}}
+            :actors {:rd {:type :reader :branch :main}
+                     :w {:type :writer09 :branch :main :checkpoint true}
+                     :gc {:type :collector}}}
+    :must-publish #{:w}
+    ;; the retirement stamp is taken at the attempt's first write, so the
+    ;; head lands up to W + D later: one more tick of guarantee fails
+    :weaken-params {:G 2}}
+
    {:name "0.9 (c): a writer resends its record's bytes after a pause"
     :world {:objs (select-keys line09 [:l :r :s :wr :K :n1 :A1])
             :heads {:main :A1}
