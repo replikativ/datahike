@@ -454,9 +454,11 @@
   ([world rules] (run world rules nil))
   ([world rules params] (run world rules params nil))
   ([world rules params {:keys [v09 goal]}]
-   (m/explore ((if v09 m/world09 m/world)
-               (-> world (update :rules merge rules) (update :params merge params)))
-              {:goal goal})))
+   (let [w0 ((if v09 m/world09 m/world)
+             (-> world (update :rules merge rules) (update :params merge params)))
+         r (m/explore w0 {:goal goal})]
+     ;; 0.9 scenarios report a shrunk counterexample
+     (cond-> r (and v09 (:trace r)) (update :trace #(m/shrink w0 %))))))
 
 (def all-scenarios (into scenarios (map #(assoc % :v09 true)) scenarios09))
 

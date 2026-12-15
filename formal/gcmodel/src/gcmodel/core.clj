@@ -1044,6 +1044,30 @@
 ;; ---------------------------------------------------------------------------
 ;; Building worlds
 
+(defn replay
+  "Apply a trace of successor labels to `w0`. Returns the violation it ends
+  in, or nil when the trace does not apply or ends safe."
+  [w0 trace]
+  (loop [w w0 [l & more :as tr] (seq trace)]
+    (if-let [v (violation w)]
+      (when (empty? tr) v)
+      (when l
+        (when-let [w' (some (fn [[l' w']] (when (= l l') w')) (successors w))]
+          (recur w' more))))))
+
+(defn shrink
+  "Greedily drop runs of steps, longest first, from a violating trace while
+  it still ends in a violation (any): a shorter counterexample than
+  depth-first search finds, not necessarily the shortest."
+  [w0 trace]
+  (reduce (fn [tr k]
+            (loop [tr tr i 0]
+              (if (> (+ i k) (count tr))
+                tr
+                (let [cand (into (subvec tr 0 i) (subvec tr (+ i k)))]
+                  (if (replay w0 cand) (recur cand i) (recur tr (inc i)))))))
+          (vec trace) (range (min 24 (count trace)) 0 -1)))
+
 (def full-rules
   "The contract."
   {:root-ops true :capture :revisions :floor true :window true
