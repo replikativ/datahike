@@ -10,25 +10,32 @@
             [org.replikativ.persistent-sorted-set.btset :refer [BTSet]]
             [org.replikativ.persistent-sorted-set.impl.nodes :as nodes]))
 
+(defn store-root! [^BTSet index storage]
+  {:root (pss/store index storage {:sync? true})
+   :comparator (.-comparator index)
+   :settings (.-settings index)})
+
+(defn restore-root [{:keys [root comparator settings]} storage]
+  (pss/restore {:root-address root :comparator comparator} storage settings))
+
 (defn snapshot!
   "Flush an owned, never-stored index once. PSS assigns addresses in place.
    Reuse the resulting snapshot across readers, never re-flush to a new sink."
   [^BTSet index]
   (let [sink (dip/create-storage nil {:store-cache-size 1})
-        root (pss/store index sink {:sync? true})
+        {:keys [root] :as stored} (store-root! index sink)
         ;; A live branch retains its child objects and would make every
         ;; traversal after the root appear warm. Keep only stored fields.
         nodes (into {} (map (fn [[address node]] [address (nodes/node->blob node)]))
                     @(:pending-writes sink))]
     (assert (contains? nodes root) "snapshot! requires a fresh index")
-    {:root root :nodes nodes :comparator (.-comparator index)
-     :settings (.-settings index)}))
+    (assoc stored :nodes nodes)))
 
 (defn restore
   "A lazy root over an async-only backend. on-read receives the node address
    and its value and returns a channel, so tests can park or fail a read."
   ([snapshot] (restore snapshot 1 (fn [_ node] (a/go node))))
-  ([{:keys [root nodes comparator settings]} cache-size on-read]
+  ([{:keys [nodes] :as stored} cache-size on-read]
    (let [ctx (nodes/reader-context {})
          store (reify
                  kp/PLockFreeStore
@@ -43,18 +50,17 @@
                                 (nodes/blob->branch ctx blob)
                                 (nodes/blob->leaf ctx blob))
                               missing))))]
-     (pss/restore {:root-address root :comparator comparator}
-                  (dip/create-storage store {:store-cache-size cache-size})
-                  settings))))
+     (restore-root stored (dip/create-storage store {:store-cache-size cache-size})))))
 
 (defn snapshot-db!
   "Flush every nonempty root of a fresh owned database, including history.
    Keep schema, ident maps, configuration and basis with the roots."
-  [db]
-  (let [indexes (filter #(some-> (get db %) di/-count pos?)
-                        [:eavt :aevt :avet :temporal-eavt :temporal-aevt :temporal-avet])]
-    {:basis (reduce #(assoc %1 %2 nil) db indexes)
-     :roots (into {} (map (fn [k] [k (snapshot! (get db k))])) indexes)}))
+  ([db] (snapshot-db! db snapshot!))
+  ([db save!]
+   (let [indexes (filter #(some-> (get db %) di/-count pos?)
+                         [:eavt :aevt :avet :temporal-eavt :temporal-aevt :temporal-avet])]
+     {:basis (reduce #(assoc %1 %2 nil) db indexes)
+      :roots (into {} (map (fn [k] [k (save! (get db k))])) indexes)})))
 
 (defn restore-db
   "Return an independent reader and its physical requests in order. Each

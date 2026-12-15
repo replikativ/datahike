@@ -45,12 +45,13 @@ const rows = await d.q({query: '[:find ?e ?n :where [?e :name ?n]]',
                         args: [db], 'sync?': false});
 ```
 
-The experimental query path uses current database snapshots with
-persistent sorted indexes. It handles datom patterns, joins, aggregates,
-pull expressions, and scalar, tuple, collection and relation inputs. Each
-source resolves lookup refs against its own snapshot. Projecting the
-input variable keeps the caller's representation. A tuple read from
-storage stays data even if it has the shape of a lookup ref.
+The experimental query path uses snapshots with persistent sorted indexes,
+including `filter`, `history`, `as-of` and `since` views. It handles datom
+patterns, joins, aggregates, pull expressions, and scalar, tuple,
+collection and relation inputs. Each source resolves lookup refs against
+its own snapshot. Projecting the input variable keeps the caller's
+representation. A tuple read from storage stays data even if it has the
+shape of a lookup ref.
 
 The planner can stage a function before a dependent scan. It also supports
 `or`, `or-join`, `not`, `not-join`, and `and` inside branches. Portable
@@ -59,9 +60,24 @@ functions include `get`, `first`, `clojure.string/upper-case` and
 from the shared allowlist. JVM interop and custom resolver functions are
 outside the suspendable subset.
 
-Standalone pull supports nested and reverse references, including filtered
-current snapshots. `pull-many` keeps input order and duplicates and omits
-missing maps. Inside query results, a missing pull keeps its column as nil.
+Queries and pull apply the source view before counting visible rows.
+For example, this reads a past entity by its lookup ref.
+
+```clojure
+(d/pull (d/as-of db cutoff)
+        {:selector [:name] :eid [:code "A"] :sync? false})
+```
+
+A filter predicate must be synchronous and work on local values. Calling
+a database operation inside it can require a synchronous page fetch.
+Time-selected views collect the bounded current and history slices before
+assembly. They can read transaction metadata once per distinct transaction
+in each slice, even for a small result limit. Date cutoffs use the actual
+transaction timestamps, which can be out of order after imports.
+
+Standalone pull supports nested and reverse references. `pull-many` keeps
+input order and duplicates and omits missing maps. Inside query results, a
+missing pull keeps its column as nil.
 
 The same relation executor can bind `get-else` and `get-some` and test
 `missing?` with literal forward keyword attributes. Use positive entity
@@ -94,11 +110,12 @@ the call. A bound endpoint can still require reading an entire edge
 relation. Treat this as a memory cost when choosing a query.
 
 Unsupported plans reject with `:query/unsupported-async` in the exception
-data. Examples include temporal and filtered query sources, fallback-only
-plans, rules with multiple database sources, and recursive branches that
-require caller-supplied columns or further database functions. Some
-combinations of input slots, literal rule arguments and ordered bindings
-inside nested scopes also require the fallback engine.
+data. Examples include valid-time views (`valid-at`, `valid-between` and
+`valid-during`), fallback-only plans, rules with multiple database
+sources, and recursive branches that require caller-supplied columns or
+further database functions. Some combinations of input slots, literal rule
+arguments and ordered bindings inside nested scopes also require the
+fallback engine.
 
 The experimental path bypasses the query and plan caches.
 Query deadlines cover suspended reads. Cancellation is cooperative and
@@ -130,7 +147,7 @@ Node.js supports the file backend via
 
 ## Browser
 
-Browsers cannot use file storage directly. Datahike provides two browser-compatible backends:
+Browsers cannot use file storage directly. Use memory or a tiered store.
 
 ### Memory backend
 
@@ -140,16 +157,13 @@ Fast but not persistent across page reloads:
 {:store {:backend :memory :id #uuid "550e8400-e29b-41d4-a716-446655440000"}}
 ```
 
-### IndexedDB backend
+### IndexedDB reads
 
-Persistent browser storage via
-[konserve-indexeddb](https://github.com/replikativ/konserve):
-
-```clojure
-{:store {:backend :indexeddb :id #uuid "550e8400-e29b-41d4-a716-446655440000"}}
-```
-
-IndexedDB requires asynchronous I/O. See [Async Storage Model](#async-storage-model) for the read interfaces.
+The browser tests store persistent sorted index nodes in Konserve's
+IndexedDB backend and reopen them with a fresh reader and cache. They
+keep the database basis and schema in memory. Datahike still rejects a
+direct `:indexeddb` connection because other operations require synchronous
+access. The read option does not enable asynchronous transactions.
 
 ### TieredStore
 
