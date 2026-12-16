@@ -392,19 +392,37 @@
     DEFAULT_SWEEP_MIN_AGE_MS
     DEFAULT_SHARED_SWEEP_MIN_AGE_MS))
 
-;; Collections with a cutoff started in this process, per store id. A cutoff
+;; Collections with a cutoff in this process, per store id: how many are
+;; running (`:active`) and how many have started (`:generation`). A cutoff
 ;; drops commits older than it from the mark, which durable roots do not
 ;; prevent (a `:ref` root keeps its ancestry under the same `remove-before`
 ;; gating as a branch). A long reader of old commits — the graph export —
-;; compares this count before and after and fails if it moved. In-process
-;; only, like the guard: a collector in another process is not seen.
+;; refuses to start while one is active and fails if the generation moved by
+;; its end. A collection registers before it reads anything and deregisters in
+;; a `finally`. In-process only, like the guard: a collector in another
+;; process is not seen. One small entry per distinct store collected with a
+;; cutoff, so the map is bounded by the stores this process has opened.
 (defonce ^:private cutoff-runs (atom {}))
 
 (defn cutoff-collections
-  "How many collections with a cutoff (`remove-before` after the epoch) this
-   process has started on `store-id`."
+  "`{:active n :generation g}` for the collections with a cutoff
+   (`remove-before` after the epoch) on `store-id` in this process: how many
+   are running and how many have started."
   [store-id]
-  (get @cutoff-runs store-id 0))
+  (merge {:active 0 :generation 0} (get @cutoff-runs store-id)))
+
+(defn- cutoff? [remove-before]
+  (boolean (and remove-before (pos? (get-time remove-before)))))
+
+(defn- begin-cutoff! [store-id]
+  (swap! cutoff-runs update store-id
+         (fn [{:keys [active generation] :or {active 0 generation 0}}]
+           {:active (inc active) :generation (inc generation)})))
+
+(defn- end-cutoff! [store-id]
+  (swap! cutoff-runs update-in [store-id :active] dec))
+
+(declare ^:private collect-storage!)
 
 (defn gc-storage!
   "Invokes garbage collection on the database by whitelisting currently known branches.
@@ -472,12 +490,27 @@
   deferral unnecessary."
   ([db] (gc-storage! db (#?(:clj Date. :cljs js/Date.) 0) nil))
   ([db remove-before] (gc-storage! db remove-before nil))
+  ([db remove-before opts]
+   (if-not (cutoff? remove-before)
+     (collect-storage! db remove-before opts)
+     ;; registered before the collection reads anything, released when its
+     ;; channel delivers, whatever it delivers
+     (let [store-id (ds/canonical-store-id (:store db) (get-in db [:config :store]))
+           _ (begin-cutoff! store-id)
+           ch (try (collect-storage! db remove-before opts)
+                   (catch #?(:clj Throwable :cljs :default) e
+                     (end-cutoff! store-id)
+                     (throw e)))]
+       (async/go
+         (try (async/<! ch)
+              (finally (end-cutoff! store-id))))))))
+
+(defn- collect-storage!
+  "The body of `gc-storage!`."
   ([db remove-before {:keys [min-age-ms]}]
    (go-try S
            (let [{:keys [config store]} db
                  store-id (ds/canonical-store-id store (:store config))
-                 _ (when (and remove-before (pos? (get-time remove-before)))
-                     (swap! cutoff-runs update store-id (fnil inc 0)))
                  min-age-ms (or min-age-ms (default-min-age-ms config))
                  ;; Cutoff from konserve's monotonic write clock — the SAME
                  ;; source that stamps :last-write. Strictly increasing, so a

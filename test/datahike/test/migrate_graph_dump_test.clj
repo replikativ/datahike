@@ -7,7 +7,8 @@
    the source commit. The histories are the cases that broke the replay design
    of #1281."
   (:require [clojure.java.io :as io]
-            [clojure.test :refer [deftest is testing]]
+            [clojure.string :as str]
+            [clojure.test :refer [deftest is testing use-fixtures]]
             [datahike.api :as d]
             [datahike.constants :as c]
             [datahike.db]
@@ -18,7 +19,6 @@
             [datahike.migrate.cbor :as mcbor]
             [datahike.migrate.compress :as mz]
             [datahike.migrate.digest :as dig]
-            [datahike.migrate.fs :as mfs]
             [datahike.migrate.graph-dump :as gd]
             [datahike.versioning :as dv]
             [konserve.core :as k]
@@ -32,9 +32,32 @@
 (defn- mem-cfg [] {:store {:backend :memory :id (random-uuid)} :keep-history? true
                    :schema-flexibility :write})
 
-(defn- temp-dir []
-  (str (java.nio.file.Files/createTempDirectory "dh-graph-dump-" (make-array java.nio.file.attribute.FileAttribute 0))
-       "/dump"))
+(def ^:private temp-roots
+  "The temp directories the running test created; removed after it."
+  (atom []))
+
+(defn- delete-tree! [path]
+  (let [root (.toPath (io/file path))]
+    (when (java.nio.file.Files/exists root (make-array java.nio.file.LinkOption 0))
+      (with-open [s (java.nio.file.Files/walk root (make-array java.nio.file.FileVisitOption 0))]
+        (doseq [^java.nio.file.Path p (reverse (vec (iterator-seq (.iterator s))))]
+          (java.nio.file.Files/deleteIfExists p))))))
+
+(use-fixtures :each
+  (fn [f]
+    (try (f)
+         (finally
+           (run! delete-tree! @temp-roots)
+           (reset! temp-roots [])))))
+
+(defn- temp-root!
+  "A fresh directory under java.io.tmpdir, removed after the test."
+  [prefix]
+  (let [d (str (java.nio.file.Files/createTempDirectory prefix (make-array java.nio.file.attribute.FileAttribute 0)))]
+    (swap! temp-roots conj d)
+    d))
+
+(defn- temp-dir [] (str (temp-root! "dh-graph-dump-") "/dump"))
 
 (defn- schema! [conn]
   (tx! conn 1 [{:db/ident :k :db/valueType :db.type/string :db/cardinality :db.cardinality/one
@@ -91,7 +114,7 @@
                                 :state (if full? {:eavt #{} :temporal-eavt #{}}
                                            (select-keys b [:eavt :temporal-eavt]))}))
          :datoms (swap! cur update :state apply-part item)
-         :secondary-only nil
+         (:secondary-only :secondary-only-lost) nil
          :end (let [{:keys [header state]} @cur
                     id (:id header)
                     src (source-state conn manifest id)]
@@ -149,8 +172,9 @@
   (is (nil? error) (some-> error ex-message))
   (is (pos? (:commits fold 0)))
   (is (= [] (:mismatches fold)))
-  (is (:ok? verify) (pr-str (:first-mismatch verify)))
-  (is (= (:commits fold) (:entries verify) (:checked verify))))
+  (is (:ok? verify) (pr-str (select-keys verify [:first-mismatch :heads :unavailable])))
+  (is (= :complete (:source-comparison verify)))
+  (is (= (:commits fold) (:entries verify) (:compared verify) (:checked verify))))
 
 (defn- entries
   "The commit headers of a dump, in order."
@@ -457,7 +481,7 @@
                                                       {}))]
         (try
           (is (= :export/graph-unprintable-branch (:error (ex-data error))))
-          (is (= [b] (:branches (ex-data error))))
+          (is (= [b] (:names (ex-data error))))
           (is (not (.exists (io/file dir "manifest.edn"))))
           (finally (cleanup)))))))
 
@@ -692,26 +716,34 @@
         (let [added-at (cid conn)]
           (tx! conn 4 [[:db/retract [:k "a"] :x 42]])
           (let [x42? (fn [d] (= 42 (:v d)))
-                real gd/diff-sets
-                lossy (fn [a b] (-> (real a b)
-                                    (update :added #(vec (remove x42? %)))
-                                    (update :removed #(vec (remove x42? %)))))
-                run (fn [] (try (m/export-graph-dump conn (temp-dir)) nil (catch Exception e e)))]
-            (binding [gd/diff-sets lossy]
-              (let [e (run)]
-                (is (= :export/graph-digest-mismatch (:error (ex-data e))))
-                (is (= added-at (:commit (ex-data e))) "caught at the commit that added it")))
+                lossy (fn [real] (fn [a b] (-> (real a b)
+                                               (update :added #(vec (remove x42? %)))
+                                               (update :removed #(vec (remove x42? %))))))
+                run (fn [] (let [dir (temp-dir)]
+                             (try [(m/export-graph-dump conn dir) dir] (catch Exception e [e dir]))))]
+            (testing "a lossy tree difference is retried by the canonical scan, which is exact"
+              (binding [gd/diff-sets (lossy gd/diff-sets)]
+                (let [[man dir] (run)]
+                  (is (map? man) (some-> man ex-message))
+                  (is (= 2 (get-in man [:report :canonical-retries])))
+                  (is (= [] (:mismatches (reference-fold conn dir)))))))
+            (testing "when the canonical scan misses it too, the commit fails"
+              (binding [gd/diff-sets (lossy gd/diff-sets)
+                        gd/canonical-diff (lossy gd/canonical-diff)]
+                (let [[e dir] (run)]
+                  (is (= :export/graph-digest-mismatch (:error (ex-data e))))
+                  (is (= added-at (:commit (ex-data e))) "caught at the commit that added it")
+                  (is (not (.exists (io/file dir "manifest.edn")))))))
             (testing "the head's own state is right, so a scan at the head alone passes"
-              (binding [gd/diff-sets lossy]
-                (is (= (gd/scan-digest (:eavt @conn))
-                       (gd/node-digest (:eavt @conn) (#'gd/node-cache 100))))))))
+              (is (= (gd/scan-digest (:eavt @conn))
+                     (gd/node-digest (:eavt @conn) (#'gd/node-cache 100)))))))
         (finally (d/release conn) (d/delete-database cfg))))))
 
 ;; ---------------------------------------------------------------------------
 ;; :db.secondary/only values (review item 1)
 
 (defn- secondary-only-store! [commit-graph?]
-  (let [cfg {:store {:backend :file :path (str (mfs/temp-dir! "dh-gd-sec-store-") "/db") :id (random-uuid)}
+  (let [cfg {:store {:backend :file :path (str (temp-root! "dh-gd-sec-store-") "/db") :id (random-uuid)}
              :keep-history? true :schema-flexibility :write :commit-graph? commit-graph?}
         _ (d/create-database cfg)
         conn (d/connect cfg)]
@@ -720,7 +752,7 @@
                       {:db/ident :doc/body :db/valueType :db.type/string :db/cardinality :db.cardinality/one
                        :db.secondary/only true}])
     (d/transact conn [{:db/ident :idx/ft :db.secondary/type :scriptum :db.secondary/attrs [:doc/body]
-                       :db.secondary/config {:path (mfs/temp-dir! "dh-gd-sec-")}}])
+                       :db.secondary/config {:path (temp-root! "dh-gd-sec-")}}])
     (Thread/sleep 400)
     (d/transact conn [{:doc/title "a" :doc/body "first body"}])
     (d/transact conn [{:doc/title "a" :doc/body "second body"}])
@@ -765,10 +797,10 @@
   (System/gc) (System/gc)
   (.getUsed (.getHeapMemoryUsage (java.lang.management.ManagementFactory/getMemoryMXBean))))
 
-(deftest memory-shape-of-a-long-linear-history
+(deftest ^:slow memory-shape-of-a-long-linear-history
   (testing "over a 20k-commit linear history the exporter holds the compact
             index and nothing else that grows: measured, not assumed"
-    (let [cfg {:store {:backend :file :path (str (mfs/temp-dir! "dh-gd-mem-") "/db") :id (random-uuid)}
+    (let [cfg {:store {:backend :file :path (str (temp-root! "dh-gd-mem-") "/db") :id (random-uuid)}
                :keep-history? true :schema-flexibility :write}
           _ (d/create-database cfg)
           conn (d/connect cfg)
