@@ -348,23 +348,14 @@
      :ident-ref-map (or (:ident-ref-map sm) (:ident-ref-map rec))}))
 
 (defn store-ref-attrs
-  "The `:db.type/store-ref` attributes of `schema`: `{:idents #{..} :stored
-   #{..}}`, the stored attribute values including the ids under attribute
-   refs."
-  [schema ident-ref-map]
-  (let [idents (into #{}
-                     (keep (fn [[k v]]
-                             (when (and (map? v) (= :db.type/store-ref (:db/valueType v)))
-                               (let [i (or (:db/ident v) k)]
-                                 (when (du/ident-name? i) i)))))
-                     schema)]
-    {:idents idents
-     :stored (into (set idents)
-                   (concat (keep #(get ident-ref-map %) idents)
-                           (keep (fn [[k v]] (when (and (int? k) (map? v)
-                                                        (= :db.type/store-ref (:db/valueType v)))
-                                               k))
-                                 schema)))}))
+  "The idents of the `:db.type/store-ref` attributes of `schema`, as a set."
+  [schema]
+  (into #{}
+        (keep (fn [[k v]]
+                (when (and (map? v) (= :db.type/store-ref (:db/valueType v)))
+                  (let [i (or (:db/ident v) k)]
+                    (when (du/ident-name? i) i)))))
+        schema))
 
 (defn- schema-key
   "What identifies a record's effective schema metadata: its
@@ -556,7 +547,7 @@
             idents (if (contains? @seen k)
                      (get @seen k)
                      (let [sm (record-schema-meta store rec)
-                           i (vec (sort-by str (:idents (store-ref-attrs (:schema sm) (:ident-ref-map sm)))))]
+                           i (vec (sort-by str (store-ref-attrs (:schema sm))))]
                        (vswap! seen assoc k i)
                        i))]
         (when (seq idents)
@@ -1077,9 +1068,6 @@
         sec-attrs (if schema-changed?
                     (secondary-only-attrs (:schema smeta) (:ident-ref-map smeta))
                     (:sec-attrs base-state))
-        srefs (if schema-changed?
-                (:stored (store-ref-attrs (:schema smeta) (:ident-ref-map smeta)))
-                (:srefs base-state))
         ident-of (let [rev (into {} (map (fn [[k v]] [v k])) (:ident-ref-map smeta))]
                    (fn [a] (get rev a a)))
         nchildren (aget ^ints children i)
@@ -1101,11 +1089,6 @@
                     :temporal-eavt+ (if history? (w :temporal-eavt :add :added) 0)
                     :temporal-eavt- (if history? (w :temporal-eavt :remove :removed) 0)}
             sec-of (fn [datoms] (filter #(contains? sec-attrs (.-a ^Datom %)) datoms))]
-        ;; the store-ref values the entry asserts, counted for the manifest
-        (when (seq srefs)
-          (vswap! report update :store-ref-values (fnil + 0)
-                  (count (filter #(and (dd/datom-added %) (contains? srefs (.-a ^Datom %)))
-                                 (get-in d [(if history? :temporal-eavt :eavt) :added])))))
         ;; review item 1: the current secondary-only values, keyed by hash
         (when (seq sec-attrs)
           (write-secondary-only! ctx db-delay cid (sec-of (get-in d [:eavt :added])))
@@ -1116,7 +1099,7 @@
                  :digest (state-digest (:eavt run) (:temporal-eavt run) sh (:max-tx rec) (:max-eid rec))}))
       (finally (close-secondaries! db-delay)))
     {:eavt (:eavt run) :temporal-eavt (:temporal-eavt run) :schema-key skey :schema-hash sh
-     :schema-meta smeta :sec-attrs sec-attrs :srefs srefs
+     :schema-meta smeta :sec-attrs sec-attrs
      :left nchildren}))
 
 (defn- release-parents!
@@ -1359,8 +1342,7 @@
                               ;; declared only with :store-refs :external
                               :store-refs (when (seq @store-ref-idents)
                                             {:policy :external
-                                             :attributes (vec (sort-by str @store-ref-idents))
-                                             :count (get r :store-ref-values 0)})
+                                             :attributes (vec (sort-by str @store-ref-idents))})
                               :counts {:commits n
                                        :items (reduce + (map :count chunks))
                                        :full-states (get r :full-states 0)}
@@ -1622,7 +1604,7 @@
         seen (commit-index)
         st (volatile! {:entries 0 :compared 0 :checked 0 :unavailable 0 :mismatch nil
                        :open-max 0 :items 0 :full #{} :tips-seen #{} :cuts 0 :losses 0
-                       :sref-idents #{} :sref-values 0})
+                       :sref-idents #{}})
         mismatch! (fn [m] (when-not (:mismatch @st) (vswap! st assoc :mismatch m)))
         cur (volatile! nil)
         start! (fn [{:keys [id base parents full? schema children] :as h}]
@@ -1664,11 +1646,11 @@
                        (if (some #{[parent reason]} cuts)
                          (vswap! cut-confirmed inc)
                          (mismatch! {:entry id :reason :cut-edge-not-in-entry :cut s}))))
-                   (let [smeta (when schema {:schema schema :ident-ref-map (:ident-ref-map h)})
-                         srefs (when smeta (store-ref-attrs schema (:ident-ref-map h)))]
-                     (when srefs (vswap! st update :sref-idents into (:idents srefs)))
+                   (let [smeta (when schema {:schema schema :ident-ref-map (:ident-ref-map h)})]
+                     (when smeta
+                       (vswap! st update :sref-idents into
+                               (store-ref-attrs schema)))
                      (vreset! cur {:header h
-                                   :srefs (if srefs (:stored srefs) (:srefs bstate))
                                    :eavt (if full? (dig/accumulator) (or (:eavt bstate) (dig/accumulator)))
                                    :temporal-eavt (when history?
                                                     (if full? (dig/accumulator)
@@ -1717,12 +1699,6 @@
                                                  datoms))]
                         (when clash
                           (mismatch! {:entry id :reason :added-and-removed :index index :tuple clash}))
-                        (when (and (= :add op) (= index (if history? :temporal-eavt :eavt))
-                                   (seq (:srefs @cur)))
-                          (let [srefs (:srefs @cur)]
-                            (vswap! st update :sref-values +
-                                    (count (filter (fn [[_ a _ _ added]] (and added (contains? srefs a)))
-                                                   datoms)))))
                         (vswap! cur (fn [c]
                                       (cond-> (-> c
                                                   (update index (fn [acc] (reduce (if (= op :remove) subtract-tuple add-tuple)
@@ -1816,7 +1792,7 @@
                         (when (pos? (long (:children header)))
                           (.put open id {:eavt (:eavt c) :temporal-eavt (:temporal-eavt c)
                                          :schema-hash (:schema-hash c) :sec-attrs (:sec-attrs c)
-                                         :srefs (:srefs c) :left (:children header)}))
+                                         :left (:children header)}))
                         (vswap! st update :open-max max (.size open))))))]
     (try
       (reduce-items dir manifest
@@ -1849,9 +1825,9 @@
                        (= (count (:secondary-only-unexported rep)) (capped losses)))
           (mismatch! {:reason :secondary-only-loss-count :stated (:secondary-only-unexported-count rep)
                       :found losses})))
-      (let [{:keys [sref-idents sref-values]} @st
+      (let [{:keys [sref-idents]} @st
             implied (when (seq sref-idents)
-                      {:policy :external :attributes (vec (sort-by str sref-idents)) :count sref-values})]
+                      {:policy :external :attributes (vec (sort-by str sref-idents))})]
         (when-not (= implied (:store-refs manifest))
           (mismatch! {:reason :store-refs :stated (:store-refs manifest) :found implied})))
       (when-let [absent (seq (remove (:tips-seen @st) tips))]

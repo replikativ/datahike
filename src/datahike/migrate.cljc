@@ -5154,7 +5154,7 @@
    content ids only. With `:store-refs :fail` an exported commit whose schema
    has such an attribute fails the export
    (`:export/graph-store-ref-unsupported`); with `:external` the manifest
-   declares `:store-refs {:policy :external :attributes :count}` and the
+   declares `:store-refs {:policy :external :attributes}` and the
    objects must be moved separately (`datahike.gc/reachable-store-refs`;
    `export-db` carries in-store ones for one branch).
 

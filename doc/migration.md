@@ -1035,8 +1035,8 @@ while exporting.
   exported commit, not only the head's, has a store-ref attribute
   (`:export/graph-store-ref-unsupported`, naming the attribute and a commit).
   With `:store-refs :external` it exports, and the manifest declares
-  `:store-refs {:policy :external :attributes [..] :count n}`, `n` counting
-  the store-ref values the entries assert. The referenced objects must then be
+  `:store-refs {:policy :external :attributes [..]}`, the store-ref attributes
+  of every exported schema. It does not count or list the objects; they must be
   moved separately: `datahike.gc/reachable-store-refs` lists the ones still
   referenced, across branches and retained history, and `export-db` carries
   the in-store ones of one branch in its `store-refs/` directory. The verifier

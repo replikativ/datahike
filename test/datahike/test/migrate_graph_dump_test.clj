@@ -1445,19 +1445,34 @@
           (is (= with-ref (:commit (ex-data e))))
           (is (re-find #":store-refs :external" (ex-message e)))
           (is (not (.exists (io/file dir "manifest.edn"))))))))
-  (testing "with :store-refs :external the dump declares the attributes and
-            counts the values, and the verifier surfaces the declaration"
+  (testing "with :store-refs :external the dump declares the attributes, and
+            the verifier surfaces the declaration"
     (with-round-trip [rt store-ref-graph! {:export-opts {:store-refs :external}}]
       (exact? rt)
       (let [{:keys [man dir]} rt
-            declared {:policy :external :attributes [:doc/file] :count 1}]
+            declared {:policy :external :attributes [:doc/file]}]
         (is (= declared (:store-refs man)))
         (is (= declared (get-in rt [:verify :store-refs])))
         (testing "and checks it against the entries"
-          (spit (str dir "/manifest.edn") (pr-str (assoc-in man [:store-refs :count] 0)))
+          (spit (str dir "/manifest.edn") (pr-str (assoc-in man [:store-refs :attributes] [:doc/other])))
           (is (= :store-refs (verify-reason rt)))
           (spit (str dir "/manifest.edn") (pr-str (dissoc man :store-refs)))
           (is (= :store-refs (verify-reason rt)))))))
+  (testing "cardinality-many store-refs with history, two values live: the
+            declaration names the attribute and counts nothing (a live
+            many-valued assertion reaches the temporal index only when
+            retracted, so a count from it would be a wrong zero)"
+    (with-round-trip [rt (fn [conn _]
+                           (schema! conn)
+                           (tx! conn 2 [{:db/ident :doc/files :db/valueType :db.type/store-ref
+                                         :db/cardinality :db.cardinality/many}])
+                           (tx! conn 3 [{:k "f" :doc/files [(random-uuid) (random-uuid)]}])
+                           {})
+                      {:export-opts {:store-refs :external}}]
+      (exact? rt)
+      (is (= 2 (count (filter #(= :doc/files (second %)) (all-datoms (:dir rt))))))
+      (is (= {:policy :external :attributes [:doc/files]} (:store-refs (:man rt))))
+      (is (= (:store-refs (:man rt)) (get-in rt [:verify :store-refs])))))
   (testing "a store without store-ref attributes declares nothing"
     (with-round-trip [rt small-graph! {:export-opts {:store-refs :external}}]
       (exact? rt)
