@@ -1,13 +1,11 @@
 (ns datahike.test.query-stats-test
-  (:require #?(:cljs [cljs.test :as t :refer-macros [is deftest use-fixtures]]
-               :clj [clojure.test :as t :refer [is deftest use-fixtures]])
+  (:require #?(:cljs [cljs.test :as t :refer-macros [is deftest]]
+               :clj [clojure.test :as t :refer [is deftest]])
             [clojure.string :as str]
             [clojure.walk :as cw]
             [datahike.api :as d]
-            [datahike.query :refer [query-stats]]
-            [datahike.test.utils :refer [with-db]]))
-
-(def config {:store {:backend :memory :id #uuid "00190000-0000-0000-0000-000000000019"}})
+            [datahike.db :as db]
+            [datahike.query :refer [query-stats]]))
 
 (def test-schema [{:db/ident :name
                    :db/valueType :db.type/string
@@ -23,7 +21,8 @@
                 {:db/id 5 :name "Ivan" :age 50}
                 {:db/id 6 :name "Michal" :age 60}])
 
-(use-fixtures :once (partial with-db config (into test-schema test-data)))
+(defn- test-db []
+  (d/db-with (db/empty-db test-schema {:schema-flexibility :write}) test-data))
 
 (defn unify-stats [stats]
   (cw/postwalk
@@ -37,7 +36,7 @@
           :query  '{:find  [[?a ...]]
                     :where [[?e :age ?a]
                             (not [?e :age 60])]}
-          :ret    [10 20 40 30 50]
+          :ret    [10 20 30 40 50]
           :rules  {}
           :stats  [{:clause '[?e :age ?a]
                     :rels   [{:bound #{'?a '?e} :rows  6}]
@@ -51,10 +50,13 @@
                     :rels     [{:bound #{'?a '?e} :rows 5}]
                     :t        :measurement
                     :type     :not}]}
-         (unify-stats (query-stats '[:find [?a ...] :where
-                                     [?e :age ?a]
-                                     (not [?e :age 60])]
-                                   @(d/connect config))))))
+         ;; Collection results have no specified order. Preserve multiplicity.
+         (-> (query-stats '[:find [?a ...] :where
+                            [?e :age ?a]
+                            (not [?e :age 60])]
+                          (test-db))
+             unify-stats
+             (update :ret sort)))))
 
 (deftest test-not-join
   (is (= {:consts {}
@@ -94,7 +96,7 @@
                                      (not-join [?e]
                                                [?e :name "Oleg"]
                                                [?e :age ?a])]
-                                   @(d/connect config))))))
+                                   (test-db))))))
 
 (deftest test-or
   (is (= {:consts {}
@@ -126,7 +128,7 @@
                                      [?e :age ?a]
                                      (or [?e :name "Ivan"]
                                          [?e :name "Oleg"])]
-                                   @(d/connect config))))))
+                                   (test-db))))))
 
 (deftest test-rules
   (let [db [[1 :follow 2]

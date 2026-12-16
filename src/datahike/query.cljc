@@ -7126,8 +7126,9 @@
     (into #{}
           (comp (if offset (drop offset) identity)
                 (if (and limit (pos? limit)) (take limit) identity)))
+    ;; Only expose diagnostic fields. Execution context also contains private lookup and rule state.
     stats?                                        (#(-> context-out
-                                                        (dissoc :rels :sources :settings :cancel ::tabled-rules)
+                                                        (select-keys [:consts :rules :stats :count-fns? :fn-counts])
                                                         (update :rules
                                                                 (fn [rs]
                                                                   ;; Subtract built-ins; stats only show user-supplied rules.

@@ -65,6 +65,7 @@
             [datahike.test.async-storage-test]
             [datahike.test.async-index-test]
             [datahike.test.async-query-test]
+            [datahike.test.query-stats-test]
             [datahike.test.read-parity-test]
             ;; konserve-sync reachability walker — follows store-ref values so a
             ;; referenced blob replicates (a browser subscriber walks the same way).
@@ -136,7 +137,7 @@
             ;;    net-effect, online-gc, prepared-execution, query-cache,
             ;;    query-cartesian, query-cyclic-join, query-ident-input,
             ;;    query-merge-slot, query-nonground-value, query-scoped-input,
-            ;;    query-stats, redundant-assertion, schema-ident-rename, schema,
+            ;;    redundant-assertion, schema-ident-rename, schema,
             ;;    store, stress, temporal-insert, tuples, versioning
             ;;    (attribute-refs.differences, attribute-refs.transact and
             ;;    tuples each hold a few storeless tests that do pass here:
@@ -1058,6 +1059,7 @@
                'datahike.test.async-storage-test
                'datahike.test.async-index-test
                'datahike.test.async-query-test
+               'datahike.test.query-stats-test
                'datahike.test.read-parity-test
                'datahike.kabel.walker-test
                'datahike.test.experimental-diff-portable-test
