@@ -20,6 +20,14 @@ In embedded CLJS, put `:sync? false` on the **outer request map**. The same
 Run it with success and error callbacks or use `await` in a partial-cps
 `async` block. Calling the expression starts a fresh execution on the
 supplied immutable database value. Either callback may run inline.
+Keep the connection and backing store available until the read settles.
+Capturing the database value does not pin pages against storage retirement
+or garbage collection.
+
+On an index cache miss the reader first tries a synchronous Konserve
+lookup. A tiered store can serve a warm entry immediately. If the store
+cannot serve it synchronously, the reader can suspend for a cold page.
+A synchronous Node file backend can still block during that first probe.
 
 ```clojure
 (require '[datahike.api :as d])
@@ -34,7 +42,8 @@ supplied immutable database value. Either callback may run inline.
  prn #(js/console.error %))
 ```
 
-Omit the option for the usual direct result. Positional query inputs,
+Use `:eid` for one entity and `:eids` for a sequence. An empty sequence
+is valid. Omit the option `:sync?` for the usual direct result. Positional query inputs,
 including maps that contain `:sync?`, remain data. A direct read that needs
 an unavailable page can raise `:storage/sync-read-unavailable`. The JVM
 continues to use synchronous query and pull. The embedded JavaScript API
@@ -48,7 +57,7 @@ const rows = await d.q({query: '[:find ?e ?n :where [?e :name ?n]]',
 The experimental query path uses snapshots with persistent sorted indexes,
 including `filter`, `history`, `as-of` and `since` views. It handles datom
 patterns, joins, aggregates, pull expressions, and scalar, tuple,
-collection and relation inputs. A source can also be a local collection
+collection and relation inputs, including input-only queries. A source can also be a local collection
 of rows. Each database resolves lookup refs against its own snapshot.
 Projecting the input variable keeps the caller's representation.
 
@@ -68,7 +77,8 @@ that need to fetch database pages must use supported query forms.
 
 Function bindings can call `q`, `datahike.query/q`, `datahike.api/q`,
 `datahike.api/pull` or `datahike.api/pull-many`. The nested operation
-inherits the outer read mode, cancellation and resource policy. For example,
+inherits the outer read mode, cancellation and resource policy. A nested
+request cannot override that mode with its own `:sync?` flag. For example,
 the following subquery counts friends for named people with at least one friend.
 
 ```clojure
