@@ -6,6 +6,8 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- Async `commit-as-db`, `branch-as-db` and branch history now await cold schema metadata, enabling immutable snapshot reads on async-only stores such as IndexedDB.
+
 - **Commit-graph dump** — *Experimental.* `export-graph-dump` writes every
   retained commit of a store — all branches, merges and pinned commits — as
   its difference to one exported parent, read from the commits' own trees,

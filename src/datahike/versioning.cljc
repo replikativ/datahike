@@ -191,7 +191,7 @@
                      (recur r visited reachable)
                      (if-let [raw-db (<? S (k/get store to-check))]
                        (let [{{:keys [datahike/parents]} :meta
-                              :as db} (stored->db-read-only raw-db store)]
+                              :as db} (<? S (stored->db-read-only raw-db store false))]
                          (recur (concat r parents)
                                 (conj visited to-check)
                                 (conj reachable db)))
@@ -478,18 +478,20 @@
   (db-check db)
   (get-in db [:meta :datahike/parents]))
 
+(defn- read-snapshot [conn-or-store key {:keys [sync?]}]
+  (let [store (extract-store conn-or-store)]
+    (async+sync sync? *default-sync-translation*
+                (go-try-
+                 (when-let [raw-db (<?- (k/get store key nil {:sync? sync?}))]
+                   (<?- (stored->db-read-only raw-db store sync?)))))))
+
 (defn commit-as-db
   "Loads the database stored at this commit id.
    First argument can be a connection, db value, or raw konserve store."
   ([conn-or-store cid] (commit-as-db conn-or-store cid {:sync? true}))
   ([conn-or-store cid opts]
    (commit-id-check cid)
-   (let [store (extract-store conn-or-store)
-         opts (select-keys opts [:sync?])]
-     (async+sync (:sync? opts) *default-sync-translation*
-                 (go-try-
-                  (when-let [raw-db (<?- (k/get store cid nil opts))]
-                    (stored->db-read-only raw-db store)))))))
+   (read-snapshot conn-or-store cid opts)))
 
 (defn branch-as-db
   "Loads the database stored at this branch.
@@ -497,12 +499,7 @@
   ([conn-or-store branch] (branch-as-db conn-or-store branch {:sync? true}))
   ([conn-or-store branch opts]
    (branch-check branch)
-   (let [store (extract-store conn-or-store)
-         opts (select-keys opts [:sync?])]
-     (async+sync (:sync? opts) *default-sync-translation*
-                 (go-try-
-                  (when-let [raw-db (<?- (k/get store branch nil opts))]
-                    (stored->db-read-only raw-db store)))))))
+   (read-snapshot conn-or-store branch opts)))
 
 (defn merge!
   "Create a merge commit to the current branch of this connection for parent
