@@ -1009,3 +1009,75 @@
           "rebinding the default branch does not change where the first head goes")
       (is (false? (d/database-exists? cfg)))
       (finally (ks/delete-store (:store cfg) {:sync? true})))))
+
+(defn- reopen-config
+  "What the Kabel listener reopens a database with: the header's settings and
+   local store access."
+  [cfg]
+  (-> (:settings (raw-header cfg))
+      (assoc :store (:store cfg) :writer {:backend :self})))
+
+(deftest internal-connect-options-are-ignored
+  (let [cfg (assoc (mem-cfg) :keep-history? false)
+        backfill (assoc (mem-cfg) :allow-index-backfill? true)]
+    (try
+      (d/create-database cfg)
+      (d/create-database backfill)
+      (testing "no option selects the reopen policy"
+        (is (= :config-does-not-match-stored-db
+               (:type (thrown-data #(d/connect {:store (:store backfill)}
+                                               {:datahike.connector/adopt-stored-config? true}))))))
+      (testing "what the caller supplied cannot be injected"
+        (is (= :datahike.store/header-settings-mismatch
+               (:error (thrown-data #(d/connect (assoc cfg :keep-history? true)
+                                                {sh/supplied-key {}}))))))
+      (finally (teardown cfg) (teardown backfill)))))
+
+(deftest reopen-takes-the-rest-of-the-config-from-the-head
+  (let [cfg (assoc (mem-cfg) :allow-index-backfill? true :allow-unsafe-config false)]
+    (try
+      (d/create-database cfg)
+      (let [conn (dc/reopen (reopen-config cfg))]
+        (try
+          (is (true? (get-in @conn [:config :allow-index-backfill?])))
+          (finally (d/release conn))))
+      (finally (teardown cfg)))))
+
+(deftest reopen-reuses-a-live-connection
+  ;; e.g. the pg server opened the database before the Kabel listener starts
+  (let [cfg (assoc (mem-cfg) :allow-index-backfill? true)]
+    (try
+      (d/create-database cfg)
+      (let [reopen (reopen-config cfg)
+            conn (d/connect cfg)]
+        (try
+          (let [again (dc/reopen reopen)]
+            (is (identical? conn again))
+            (d/release again))
+          (testing "an ordinary connect omitting the setting is still refused"
+            (is (= :config-does-not-match-existing-connections
+                   (:type (thrown-data #(d/connect {:store (:store cfg)}))))))
+          (testing "the ordinary checks still run"
+            (is (= :datahike.store/header-settings-mismatch
+                   (:error (thrown-data #(dc/reopen (assoc reopen :keep-history? false)))))))
+          (finally (d/release conn))))
+      (finally (teardown cfg)))))
+
+(deftest a-stored-unsafe-flag-does-not-skip-the-consistency-check
+  (let [cfg (assoc (file-cfg "unsafe-head") :allow-unsafe-config true)
+        reopen (reopen-config (do (d/create-database cfg) cfg))]
+    (try
+      (testing "a database moved under another store id is refused"
+        (is (= :store-identity-mismatch
+               (:type (thrown-data #(dc/reopen (assoc-in reopen [:store :id] (random-uuid))))))))
+      (testing "under its own id it reopens"
+        (let [conn (dc/reopen reopen)]
+          (d/release conn)
+          (is (some? conn))))
+      (testing "the reopening process's own flag still skips it"
+        (let [conn (dc/reopen (-> reopen
+                                  (assoc-in [:store :id] (random-uuid))
+                                  (assoc :allow-unsafe-config true)))]
+          (d/release conn)
+          (is (some? conn))))
+      (finally (teardown cfg)))))

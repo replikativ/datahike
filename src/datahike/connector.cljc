@@ -452,11 +452,21 @@
 
 (declare release*)
 
+(defn- stored-config-to-adopt
+  "The part of a database's stored (or open connection's) config a trusted
+   reopen by store takes over (`reopen`): everything but the store access,
+   the writer, the branch and the per-process settings."
+  [config]
+  (dissoc config :store :writer :branch :initial-tx :name
+          :search-cache-size :store-cache-size :online-gc))
+
 (defn- check-reused-connection!
   "The checks a caller must pass before it is handed a connection that another
    connect built: its config must agree with that connection's, and a fencing
-   demand is judged against the writer the caller actually gets."
-  [config supplied conn]
+   demand is judged against the writer the caller actually gets. A trusted
+   reopen (`adopt-stored?`) first takes the settings it omits from the
+   connection, then passes the same checks."
+  [config supplied adopt-stored? conn]
   ;; The header was checked when the connection was built; the capabilities
   ;; this process understands may have changed since, and a 0.8 store is handed
   ;; out only to a caller that holds the legacy opt-in itself.
@@ -473,6 +483,9 @@
                      (merge config (apply dissoc (:settings header) (keys supplied))))
                  config)
         conn-config (:config @(:wrapped-atom conn))
+        config (if adopt-stored?
+                 (merge (stored-config-to-adopt conn-config) config)
+                 config)
   ;; replace store config with its identity
         cfg (normalize-config config)
         conn-cfg (normalize-config conn-config)]
@@ -524,9 +537,9 @@
   "`conn` is a registered connection on which this caller already holds one
    lease. Return it if the caller's config is compatible; otherwise give the
    lease back and rethrow, so a refused connect does not pin the connection."
-  [config supplied conn]
+  [config supplied adopt-stored? conn]
   (try
-    (check-reused-connection! config supplied conn)
+    (check-reused-connection! config supplied adopt-stored? conn)
     conn
     (catch #?(:clj Exception :cljs :default) e
       ;; Strict: only this connection is debited. The lease was taken a moment
@@ -646,22 +659,14 @@
 
 (declare -connect-impl**)
 
-(def adopt-stored-config-key
-  "INTERNAL `connect` option: take the database's configuration outside the
-   header's settings (for example `:allow-index-backfill?`) from its branch
-   head, after the header check, instead of from the caller. For a process
-   that reopens databases it knows only by store (the Kabel listener's
-   restart); removed before the options reach the store."
-  ::adopt-stored-config?)
-
 (defn -connect-impl* [config opts]
   (let [;; What the caller supplied, as the public `connect` captured it from
         ;; the map it was handed; a direct caller of this function is taken
-        ;; to supply every setting its config names.
+        ;; to supply every setting its config names. No option selects the
+        ;; trusted reopen policy (`reopen`).
         supplied (get opts sh/supplied-key (sh/supplied-settings config))
-        adopt-stored? (get opts adopt-stored-config-key)
-        opts (dissoc opts sh/supplied-key adopt-stored-config-key)]
-    (-connect-impl** config supplied adopt-stored? opts)))
+        opts (sh/without-internal-opts opts)]
+    (-connect-impl** config supplied false opts)))
 
 (defn- -connect-impl** [config supplied adopt-stored? opts]
   (async+sync (:sync? opts) *default-sync-translation*
@@ -682,7 +687,7 @@
                      ;; until the connection takes it over.
                      opened* (volatile! nil)]
                  (if-let [conn (get-connection conn-id)]
-                   (reuse-connection! config supplied conn)
+                   (reuse-connection! config supplied adopt-stored? conn)
                    (try
                      (let [raw-store (<?- (ks/connect-store store-config opts))
                            _         (when-not raw-store
@@ -813,15 +818,15 @@
                                                       (keys dc/default-value-caps)))
                            _ (version-check stored-db)
                            _ (warn-incomplete-counts! config stored-db)
-                         ;; A reopen by store alone takes the rest of the
+                         ;; Whether the consistency check is skipped is the
+                         ;; connecting process's own choice, never the head's.
+                           unsafe?   (:allow-unsafe-config config)
+                         ;; A trusted reopen by store alone takes the rest of the
                          ;; database's configuration from the checked head.
                            config (if adopt-stored?
-                                    (merge (dissoc (:config stored-db)
-                                                   :store :writer :branch :initial-tx :name
-                                                   :search-cache-size :store-cache-size :online-gc)
-                                           config)
+                                    (merge (stored-config-to-adopt (:config stored-db)) config)
                                     config)
-                           _ (when-not (:allow-unsafe-config config)
+                           _ (when-not unsafe?
                                (ensure-stored-config-consistency config (:config stored-db)))
                            conn      (conn-from-db (dsi/stored->db (assoc stored-db :config config) store))]
                        (let [writer (w/create-writer (:writer config) conn)
@@ -839,7 +844,7 @@
                            ;; now holds one lease on that connection.
                            registered
                            (do (discard-unpublished! conn)
-                               (reuse-connection! config supplied registered))
+                               (reuse-connection! config supplied adopt-stored? registered))
 
                            :else
                            (do
@@ -876,6 +881,21 @@
 
 ;; public API
 
+(defn ^:no-doc reopen
+  "INTERNAL, trusted: connect a local (`:self`) database known only by its
+   store, for a process that reopens the databases it serves (the Kabel
+   listener's restart). `config` names the store access and the header's
+   create-time settings; the rest of the database's configuration (for
+   example `:allow-index-backfill?`) is taken from its checked branch head,
+   or, when the database is already open in this process, from that
+   connection, before the ordinary consistency and compatibility checks.
+   Whether the consistency check is skipped is decided by `config` alone.
+   Not reachable through `connect` or any option. Blocks; returns the
+   connection."
+  [config]
+  (let [loaded (dissoc (dc/load-config config) :initial-tx :remote-peer :name)]
+    (-connect-impl** loaded (sh/supplied-settings config) true {:sync? true})))
+
 (defn connect
   "Connect to a Datahike database.
    
@@ -884,7 +904,8 @@
   ([] (connect {} {}))
   ([config] (connect config {}))
   ([config opts]
-   (let [opts (merge {:sync? true} opts)
+   (let [;; Internal option keys a caller passes are ignored.
+         opts (merge {:sync? true} (sh/without-internal-opts opts))
          normalized (cond
                       (string? config) (dc/uri->config config)
                       (map? config) config

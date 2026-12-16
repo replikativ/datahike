@@ -308,6 +308,18 @@
    before the options reach the store."
   ::supplied)
 
+(def ^:private internal-opt-namespaces
+  #{"datahike.store-header" "datahike.connector"})
+
+(defn without-internal-opts
+  "`opts` without the option keys internal to Datahike's connection
+   construction (`supplied-key` and anything else in these namespaces): a
+   caller of a public entry point cannot select them; they are ignored."
+  [opts]
+  (into {} (remove (fn [[k _]] (and (keyword? k)
+                                    (contains? internal-opt-namespaces (namespace k)))))
+        opts))
+
 (defn settings-conflicts
   "The settings in `supplied` (`supplied-settings`) with a value other than
    the header's, as `{key {:header v :config v}}`. A setting the caller did

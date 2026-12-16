@@ -222,7 +222,7 @@
                 ;; the rest of the database's configuration (e.g.
                 ;; :allow-index-backfill?) from its branch head, read after the
                 ;; header check and through the header's handlers
-                conn (connector/connect db-config {connector/adopt-stored-config-key true})]
+                conn (connector/reopen db-config)]
             (when-let [state (get config routes/report-bus-key)]
               (routes/register-report-listener! config state conn))
             (handlers/register-store-for-remote-access! store-id conn server)
