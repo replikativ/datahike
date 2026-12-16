@@ -297,72 +297,28 @@
    (e.g., add and retract of same datom, or two adds of same cardinality-one
    attribute with same entity but different values)."
   [rng schema entity-range model-state max-ops]
-  (let [initial-datoms (get-current-datoms model-state)]
-    (letfn [(accumulate [datoms [e a v added?]]
-              (if added?
-                (let [attr (lookup-attribute schema a)
-                      cardinality (or (:db/cardinality attr) :db.cardinality/one)]
-                  (case cardinality
-                    :db.cardinality/many
-                    (if (some (predicate-from-pattern [e a v]) datoms)
-                      datoms
-                      (conj datoms [e a v]))
-                    :db.cardinality/one
-                    (-> datoms
-                        (remove-pattern [e a nil])
-                        (conj [e a v]))))
-                (remove-pattern datoms [e a v])))
-
-            (apply-op-to-datoms [datoms [op e a v]]
-              (accumulate datoms [e a v (= op :db/add)]))
-
-            (equiv-key [op]
-              (op-equivalence schema op))
-
-            (step [ops current-datoms current-equiv n]
-              (if (>= n max-ops)
-                (vec ops)
-                (let [action (sample-action rng current-datoms)]
-                  (case action
-                    :transact
-                    (vec ops)
-
-                    :add
-                    (let [op (generate-add rng schema entity-range)
-                          equiv (equiv-key op)]
-                      (if (contains? current-equiv equiv)
-                        ;; Skip conflicting op, try again with same n
-                        (recur ops current-datoms current-equiv n)
-                        ;; Accept op
-                        (let [current-datoms' (apply-op-to-datoms current-datoms op)]
-                          (recur (conj ops op) current-datoms' (conj current-equiv equiv) (inc n)))))
-
-                    :remove
-                    (let [op (generate-remove rng current-datoms)
-                          equiv (equiv-key op)]
-                      (if (contains? current-equiv equiv)
-                        (recur ops current-datoms current-equiv n)
-                        (let [current-datoms' (apply-op-to-datoms current-datoms op)]
-                          (recur (conj ops op) current-datoms' (conj current-equiv equiv) (inc n)))))
-
-                    :tweak
-                    (let [op (generate-tweak rng schema entity-range current-datoms)
-                          equiv (equiv-key op)]
-                      (if (contains? current-equiv equiv)
-                        (recur ops current-datoms current-equiv n)
-                        (let [current-datoms' (apply-op-to-datoms current-datoms op)]
-                          (recur (conj ops op) current-datoms' (conj current-equiv equiv) (inc n)))))
-
-                    :combine
-                    (if-let [op (generate-combine rng current-datoms)]
-                      (let [equiv (equiv-key op)]
-                        (if (contains? current-equiv equiv)
-                          (recur ops current-datoms current-equiv n)
-                          (let [current-datoms' (apply-op-to-datoms current-datoms op)]
-                            (recur (conj ops op) current-datoms' (conj current-equiv equiv) (inc n)))))
-                      ;; combine failed, skip this iteration
-                      (recur ops current-datoms current-equiv (inc n)))))))]
-      (step [] initial-datoms #{} 0))))
+  (loop [ops [] datoms (get-current-datoms model-state) seen #{} n 0]
+    (if (>= n max-ops)
+      ops
+      (let [action (sample-action rng datoms)
+            op (case action
+                 :transact nil
+                 :add (generate-add rng schema entity-range)
+                 :remove (generate-remove rng datoms)
+                 :tweak (generate-tweak rng schema entity-range datoms)
+                 :combine (generate-combine rng datoms))
+            equiv (when op (op-equivalence schema op))]
+        (cond
+          (= action :transact) ops
+          ;; A failed combination consumes a draw. A conflict retries it.
+          (nil? op) (recur ops datoms seen (inc n))
+          (contains? seen equiv) (recur ops datoms seen n)
+          :else
+          (let [[operation e a v] op]
+            (recur (conj ops op)
+                   (accumulate-datom schema datoms [e a v (= operation :db/add)])
+                   (conj seen equiv)
+                   (inc n))))))))
 
 (defn generate-tx-batch
   "Generate a batch of transaction operations.
