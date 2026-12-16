@@ -208,6 +208,30 @@
   [nm]
   (path.join (os.tmpdir) nm))
 
+(deftest initial-transaction-errors-reach-the-creator
+  (async done
+         (go
+           (let [cfg {:store {:backend :memory :id (random-uuid)}
+                      :schema-flexibility :write}]
+             (try
+               (let [result (<! (d/create-database
+                                 (assoc cfg :initial-tx [[:db/add 17 :undeclared 1]])))]
+                 (is (instance? js/Error result))
+                 (is (= :transact/schema (:error (ex-data result))))
+                 (is (= :undeclared (:attribute (ex-data result)))))
+               ;; Creation succeeded. Reopen and install the missing schema.
+               (let [conn (<! (d/connect cfg {:sync? false}))]
+                 (try
+                   (is (empty? (d/datoms @conn :eavt 17)))
+                   (is (map? (<! (d/transact! conn [{:db/ident :undeclared
+                                                     :db/valueType :db.type/long
+                                                     :db/cardinality :db.cardinality/one}]))))
+                   (finally (d/release conn))))
+               (catch :default e (is false (str e)))
+               (finally
+                 (<! (d/delete-database cfg))
+                 (done)))))))
+
 (deftest transaction-backfill-option-is-local-in-cljs
   (async done
          (go
