@@ -6,6 +6,18 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **Commit-graph dump** — *Experimental.* `export-graph-dump` writes every
+  retained commit of a store — all branches, merges and pinned commits — as
+  its difference to one exported parent, read from the commits' own trees,
+  for Datahike 0.9 to import; there is no graph import in 0.8, and
+  `import-db` refuses such a dump by name. Each commit's running digest is
+  checked against a digest of its own nodes, and `verify-graph-dump` checks
+  a dump against its source store. JVM and persistent-sorted-set indexes only.
+  `:db.type/store-ref` objects are not carried: such stores are refused unless
+  exported with `:store-refs :external`.
+  See [The commit-graph dump](doc/migration.md#the-commit-graph-dump-for-datahike-09).
+  (0.8.NNNN, [#1286])
+
 - **Query statistics** — `query-stats` now returns only the public fields
   `:query`, `:ret`, `:stats`, `:consts`, `:rules` and, when present,
   `:count-fns?` and `:fn-counts`. Code that inspects additional execution
@@ -1889,3 +1901,4 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1203]: https://github.com/replikativ/datahike/pull/1203
 [#1273]: https://github.com/replikativ/datahike/issues/1273
 [#1274]: https://github.com/replikativ/datahike/pull/1274
+[#1286]: https://github.com/replikativ/datahike/pull/1286

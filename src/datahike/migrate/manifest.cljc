@@ -1072,6 +1072,16 @@
       (throw (ex-info (str "Not a datahike dump: " (pr-str source) " has " manifest-key " = "
                            (pr-str v) ", which is not a format version.")
                       {:error :import/not-a-dump :source source :found v})))
+    ;; Before the version test, so the refusal names what the dump is.
+    (when (= :graph-dump (get manifest :datahike.migrate/dump-kind))
+      (throw (ex-info (str (pr-str source) " is a commit-graph dump (format version " v
+                           ", written by export-graph-dump). Datahike 0.9 imports it; "
+                           "0.8 has no graph import. Check it with verify-graph-dump.")
+                      {:error :import/unsupported-format-version
+                       :dump-kind :graph-dump
+                       :source source
+                       :found v
+                       :supported format-version})))
     (when (> (long v) (long format-version))
       (throw (ex-info (str "Dump format version " v " is newer than this datahike "
                            "understands (" format-version "). Upgrade datahike to import it; "
