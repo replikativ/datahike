@@ -340,7 +340,8 @@
                 ;;   take. Bounded by MAX_SHARED_WRITER_BATCH.
                 (loop [old @(:wrapped-atom connection)
                        needs-reload? true
-                       pending 0]
+                       pending 0
+                       replay-left 0]
                   ;; THE WHOLE BATCHING POLICY, in one place and BEFORE we can
                   ;; park on an empty queue. A batch stays open only while there
                   ;; is queued work to chain onto it and it is under the bound;
@@ -361,6 +362,7 @@
                   ;; at worst, never left open wrongly.
                   (if (and #?(:clj shared? :cljs wait-for-commit?)
                            (pos? pending)
+                           (zero? replay-left)
                            (or #?(:cljs buffered?) (>= pending max-batch)
                                (pos? (count retry-queue-buffer))
                                (zero? (count transaction-queue-buffer))))
@@ -376,16 +378,13 @@
                       ;; lets the next reload recognise an unmoved head and skip
                       ;; rebuilding. Safe — `reset! connection commit-db` happens
                       ;; before the signals we just took.
-                      (recur @(:wrapped-atom connection) true 0))
-                    ;; RETRIES FIRST, and only with `pending` 0 — which by the
-                    ;; loop's invariant means the head was just re-read. A retry
-                    ;; taken mid-batch would be chained onto the very db that was
-                    ;; rejected, which is the opposite of re-applying it. Nothing
-                    ;; is starved: a non-empty transaction-queue keeps the batch
-                    ;; open only until the bound, after which it closes, `pending`
-                    ;; reaches 0, and the retry is taken.
+                      (recur @(:wrapped-atom connection) true 0 0))
+                    ;; Snapshot the retry count only after the previous batch
+                    ;; drained. Replay that FIFO prefix together. If A conflicts
+                    ;; again while B is still waiting, the new retry of A must
+                    ;; follow B's current attempt and precede B's next one.
                     (if-let [{:keys [op args callback bindings] :as invocation}
-                             (or (when (and (zero? pending) (pos? (count retry-queue-buffer)))
+                             (or (when (or (pos? replay-left) (and (zero? pending) (pos? (count retry-queue-buffer))))
                                    (let [inv (poll! retry-queue)
                                          n   (get inv :datahike/attempt 1)]
                                      ;; BACKOFF, exponential and JITTERED, before
@@ -406,7 +405,7 @@
                                      ;; ask for a wait measured in millennia. Neither
                                      ;; is a delay anyone chose. 2^16 units is already
                                      ;; far past any useful contention window.
-                                     (when (pos? backoff)
+                                     (when (and (zero? pending) (pos? backoff))
                                        (<! (timeout (+ (* backoff (bit-shift-left 1 (min 16 (dec n))))
                                                        (rand-int (inc backoff))))))
                                      inv))
@@ -414,7 +413,11 @@
                       (do
                         (when (> (count transaction-queue-buffer) (* 0.9 transaction-queue-size))
                           (log/warn :datahike/tx-queue-pressure "Transaction queue buffer >90% full" {:count (count transaction-queue-buffer) :size transaction-queue-size}))
-                        (let [install? (= op 'try-install-avet-build!)
+                        (let [replay-left (cond
+                                            (pos? replay-left) (dec replay-left)
+                                            (:datahike/attempt invocation) (count retry-queue-buffer)
+                                            :else 0)
+                              install? (= op 'try-install-avet-build!)
                               drain? (and install? (pos? pending))
                               _ (when drain?
                                   (loop [n pending]
@@ -620,7 +623,7 @@
                                 ;; commit-done that no commit will ever signal.
                                 ;; pending is 0 here by the loop invariant: we only
                                 ;; reload when the previous batch has drained.
-                                (recur @(:wrapped-atom connection) true 0)
+                                (recur @(:wrapped-atom connection) true 0 0)
 
                                 (chan? res)
                                 ;; async op, run in parallel in background, no sequential commit handling needed
@@ -650,7 +653,7 @@
                                   ;; for this arm to be ignorant of batching — the
                                   ;; check at the top of the loop closes the batch
                                   ;; if this turns out to be the last work there is.
-                                  (recur old needs-reload? pending))
+                                  (recur old needs-reload? pending replay-left))
 
                                 (not= res :error)
                                 (do
@@ -689,10 +692,10 @@
                                         (put! callback
                                               (ex-info "Writer is shut down (a previous fatal error closed it); release and reconnect."
                                                        {:type :writer-shut-down}))
-                                        (recur old needs-reload? pending))
+                                        (recur old needs-reload? pending replay-left))
 
                                     (not #?(:clj shared? :cljs wait-for-commit?))
-                                    (recur (:db-after res) false 0)
+                                    (recur (:db-after res) false 0 0)
 
                                     ;; Chain onto this transaction's db-after
                                     ;; without re-reading the head, so a batch
@@ -703,13 +706,13 @@
                                     ;; open is not decided here — see the top of
                                     ;; the loop.
                                     :else
-                                    (recur (:db-after res) false (inc pending))))
+                                    (recur (:db-after res) false (inc pending) replay-left)))
 
                                 :else
                                 ;; Failed op: same as above — no commit, so the
                                 ;; batch state is unchanged, and the top of the loop
                                 ;; closes the batch if nothing else is queued.
-                                (recur old needs-reload? pending))))
+                                (recur old needs-reload? pending replay-left))))
                       ;; Graceful shutdown. Any batch still open was closed by
                       ;; the check at the top of the loop before we could park
                       ;; here, so there is nothing left owed.

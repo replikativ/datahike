@@ -45,20 +45,28 @@
                   (pa/await (w/transact-async db args))))))
     #?(:clj {} :cljs {::writer/suspendable true})))
 
-(defn- hold-first-commit [id drained resume deadline]
+(defn- hold-first-commit [id drained resume deadline retries]
   (let [commit w/commit!
-        held? (atom false)]
+        held? (atom false)
+        stale (atom nil)]
     (fn
       ([db parents] (commit db parents))
       ([db parents sync? cid rev]
        (if (and (= id (get-in db [:config :store :id])) (compare-and-set! held? false true))
          (do
+           (when (= 2 retries) (reset! stale rev))
            (a/put! drained [(values db) rev])
            (a/go
              (if (first (a/alts! [resume deadline]))
                (<! (commit db parents sync? cid rev))
                (ex-info "Peer did not publish" {}))))
-         (commit db parents sync? cid rev))))))
+         ;; Force one more real revision mismatch on the first replay.
+         ;; A peer writes [0]. Only our replay contains both 0 and 1.
+         (let [old @stale
+               repeat? (and old (= id (get-in db [:config :store :id]))
+                            (= [0 1] (take 2 (values db)))
+                            (compare-and-set! stale old nil))]
+           (commit db parents sync? cid (if repeat? old rev))))))))
 
 (defn- compete [cfg retries drained resume deadline]
   (a/go
@@ -98,13 +106,13 @@
                 (is (= [:datahike/head-conflict :datahike/head-conflict]
                        (mapv #(:type (ex-data %)) [ra rb]))))
               (is (= expected (values (:db-after rc))) "C uses a fresh basis")
-              ;; B's replay can share a durable commit with C.
+              ;; A replay can share a durable commit with its followers.
               (let [reports (if replay? [ra rb rc] [rc])]
                 (is (= (count reports) (count @events)))
                 (is (every? true? (map identical? reports @events))))
-              (is (= (if replay?
-                       [[1 []] [2 [1]] [1 [0]] [2 [0 1]] [3 [0 1 2]]]
-                       [[1 []] [2 [1]] [3 [0]]])
+              (is (= (concat [[1 []] [2 [1]]]
+                             (apply concat (repeat retries [[1 [0]] [2 [0 1]]]))
+                             [[3 (if replay? [0 1 2] [0])]])
                      @attempts))
               ;; A third connection reads storage, independent of either
               ;; writer's published in-memory database.
@@ -120,7 +128,7 @@
           (d/release conn true))))))
 
 (deftest-async split-batch-conflict
-  (doseq [retries [0 1]]
+  (doseq [retries [0 1 2]]
     (testing (str "head-conflict-retries " retries)
       (let [id (random-uuid)
             cfg {:store {:backend :memory :id id} :schema-flexibility :read
@@ -132,7 +140,7 @@
         #?(:clj (d/create-database cfg) :cljs (<! (d/create-database cfg)))
         (try
           ;; JVM with-redefs introduces a function boundary around the body.
-          (with-redefs [w/commit! (hold-first-commit id drained resume deadline)]
+          (with-redefs [w/commit! (hold-first-commit id drained resume deadline retries)]
             (let [run (compete cfg retries drained resume deadline)
                   [result port] (#?(:clj a/alts!! :cljs a/alts!) [run deadline])]
               (is (and (= run port) (= :complete result)) "all callbacks completed before the deadline")))
