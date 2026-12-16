@@ -6,7 +6,8 @@
             #?(:cljs [org.replikativ.persistent-sorted-set.branch :as branch :refer [Branch]])
             #?(:cljs [org.replikativ.persistent-sorted-set.leaf :refer [Leaf]])
             #?(:cljs [org.replikativ.persistent-sorted-set.impl.storage :refer [IStorage]])
-            #?(:cljs [is.simm.partial-cps.async :as pa :refer-macros [async]])
+            [is.simm.partial-cps.async :as pa #?@(:cljs [:refer-macros [async async+sync]]
+                                                  :clj [:refer [async+sync]])]
             #?(:cljs [clojure.core.async :as async])
             [org.replikativ.persistent-sorted-set.arrays :as arrays]
             #?@(:clj  [[clojure.core.cache :as cache]
@@ -198,47 +199,57 @@
                                                   {:error e})))))
            ch)))))
 
-(defn remove-datom [pset ^Datom datom index-type]
-  (psset/disj pset datom (index-type->cmp-quick index-type false)))
+#?(:cljs (def ^:private sync-opts {:sync? true}))
 
-(defn insert [pset ^Datom datom index-type]
-  ;; Use lookup with prefix comparator - O(log n) with zero allocations
-  ;; Prefix comparator checks only (e,a,v) to find if ANY datom exists with same triple
-  (if #?(:clj (.lookup ^PersistentSortedSet pset datom (dd/index-type->cmp-prefix index-type))
-         :cljs (psset/lookup pset datom (dd/index-type->cmp-prefix index-type)))
-    pset
-    (psset/conj pset datom (index-type->cmp-quick index-type))))
+(defn remove-datom
+  #?(:cljs ([pset datom index-type] (remove-datom pset datom index-type sync-opts)))
+  ([pset ^Datom datom index-type #?@(:cljs [opts])]
+   (psset/disj pset datom (index-type->cmp-quick index-type false) #?@(:cljs [opts]))))
 
-(defn temporal-insert [pset ^Datom datom index-type]
-  (psset/conj pset datom (index-type->cmp-quick index-type false)))
+(defn insert
+  #?(:cljs ([pset datom index-type] (insert pset datom index-type sync-opts)))
+  ([pset ^Datom datom index-type #?@(:cljs [opts])]
+   ;; A repeated EAV must keep the original tx.
+   (async+sync
+    #?(:clj true :cljs (not (false? (:sync? opts))))
+    (if #?(:clj (.lookup ^PersistentSortedSet pset datom (dd/index-type->cmp-prefix index-type))
+           :cljs (pa/await (psset/lookup pset datom (dd/index-type->cmp-prefix index-type) opts)))
+      pset
+      (pa/await (psset/conj pset datom (index-type->cmp-quick index-type) #?@(:cljs [opts])))))))
 
-(defn upsert [pset ^Datom datom index-type old-datom]
-  (if old-datom
-    (if (= index-type :avet)
-      (-> pset
-          (psset/disj old-datom (index-type->cmp-quick index-type))
-          (psset/conj datom (index-type->cmp-quick index-type)))
+(defn temporal-insert
+  #?(:cljs ([pset datom index-type] (temporal-insert pset datom index-type sync-opts)))
+  ([pset ^Datom datom index-type #?@(:cljs [opts])]
+   (psset/conj pset datom (index-type->cmp-quick index-type false) #?@(:cljs [opts]))))
+
+(defn upsert
+  #?(:cljs ([pset datom index-type old-datom] (upsert pset datom index-type old-datom sync-opts)))
+  ([pset ^Datom datom index-type old-datom #?@(:cljs [opts])]
+   ;; Changing the value moves an AVET key. Only EA-ordered indexes can
+   ;; replace it in place, and only for a cardinality-one assertion.
+   (async+sync
+    #?(:clj true :cljs (not (false? (:sync? opts))))
+    (if (and old-datom (not= index-type :avet))
       #?(:clj (.replace ^PersistentSortedSet pset old-datom datom (dd/index-type->cmp-replace index-type))
-         :cljs (psset/replace pset old-datom datom (dd/index-type->cmp-replace index-type))))
-    (psset/conj pset datom (index-type->cmp-quick index-type))))
+         :cljs (pa/await (psset/replace pset old-datom datom (dd/index-type->cmp-replace index-type) opts)))
+      (let [cmp (index-type->cmp-quick index-type)
+            pset (if old-datom (pa/await (psset/disj pset old-datom cmp #?@(:cljs [opts]))) pset)]
+        (pa/await (psset/conj pset datom cmp #?@(:cljs [opts]))))))))
 
-(defn temporal-upsert [pset ^Datom datom index-type {old-val :v}]
-  (let [{:keys [e a v tx added]} datom]
-    (if added
-      (if (some? old-val)
-        (if (= v old-val)
-          pset
-          (-> pset
-              (psset/conj (dd/datom e a old-val tx false)
-                          (index-type->cmp-quick index-type false))
-              (psset/conj datom
-                          (index-type->cmp-quick index-type false))))
-        (psset/conj pset datom (index-type->cmp-quick index-type false)))
-      (if (some? old-val)
-        (psset/conj pset
-                    (dd/datom e a old-val tx false)
-                    (index-type->cmp-quick index-type false))
-        pset))))
+(defn temporal-upsert
+  #?(:cljs ([pset datom index-type old-datom] (temporal-upsert pset datom index-type old-datom sync-opts)))
+  ([pset ^Datom datom index-type {old-val :v} #?@(:cljs [opts])]
+   (async+sync
+    #?(:clj true :cljs (not (false? (:sync? opts))))
+    (let [{:keys [e a v tx added]} datom]
+      (if (and added (some? old-val) (= v old-val))
+        pset
+        (let [pset (if (some? old-val)
+                     (pa/await (temporal-insert pset (dd/datom e a old-val tx false) index-type #?@(:cljs [opts])))
+                     pset)]
+          (if added
+            (pa/await (temporal-insert pset datom index-type #?@(:cljs [opts])))
+            pset)))))))
 
 (declare durable-store)
 
@@ -305,32 +316,31 @@
 
 ;; BTSet implements both arities on its prototype. ^not-native lets CLJS
 ;; call the options arity directly without a second protocol dispatch.
-#?(:cljs (def ^:private sync-read {:sync? true}))
 
 (extend-type #?(:clj PersistentSortedSet :cljs BTSet)
   IIndex
   (-slice
-    #?(:cljs ([pset from to index-type] (di/-slice ^not-native pset from to index-type sync-read)))
+    #?(:cljs ([pset from to index-type] (di/-slice ^not-native pset from to index-type sync-opts)))
     ([^PersistentSortedSet pset from to index-type #?@(:cljs [opts])]
      (psset/slice pset from to (slice-comparator-constructor index-type from to) #?@(:cljs [opts]))))
   (-rslice
-    #?(:cljs ([pset from to index-type] (di/-rslice ^not-native pset from to index-type sync-read)))
+    #?(:cljs ([pset from to index-type] (di/-rslice ^not-native pset from to index-type sync-opts)))
     ([^PersistentSortedSet pset from to index-type #?@(:cljs [opts])]
      ;; Reverse bounds start at the upper end. The comparator handles
      ;; nil components of both bounds symmetrically.
      (psset/rslice pset from to (slice-comparator-constructor index-type from to) #?@(:cljs [opts]))))
   (-lookup-prefix
-    #?(:cljs ([pset key index-type] (di/-lookup-prefix ^not-native pset key index-type sync-read)))
+    #?(:cljs ([pset key index-type] (di/-lookup-prefix ^not-native pset key index-type sync-opts)))
     ([^PersistentSortedSet pset key index-type #?@(:cljs [opts])]
      (let [cmp (prefix-comparator index-type)]
        #?(:clj  (.lookup pset key cmp)
           :cljs (psset/lookup pset key cmp opts)))))
   #?(:cljs
      (-lookup-ge
-      ([pset key] (di/-lookup-ge ^not-native pset key sync-read))
+      ([pset key] (di/-lookup-ge ^not-native pset key sync-opts))
       ([pset key opts] (btset/lookup-ge pset key nil opts))))
   (-count-slice
-    #?(:cljs ([pset from to cmp] (di/-count-slice ^not-native pset from to cmp sync-read)))
+    #?(:cljs ([pset from to cmp] (di/-count-slice ^not-native pset from to cmp sync-opts)))
     ([^PersistentSortedSet pset from to cmp #?@(:cljs [opts])]
      (psset/count-slice pset from to cmp #?@(:cljs [opts]))))
   (-has-subtree-counts? [^PersistentSortedSet pset]
@@ -342,16 +352,31 @@
     (seq pset))
   (-count [^PersistentSortedSet pset]
     (count pset))
-  (-insert [^PersistentSortedSet pset datom index-type _op-count]
-    (insert pset datom index-type))
-  (-temporal-insert [^PersistentSortedSet pset datom index-type _op-count]
-    (temporal-insert pset datom index-type))
-  (-upsert [^PersistentSortedSet pset datom index-type _op-count old-datom]
-    (upsert pset datom index-type old-datom))
-  (-temporal-upsert [^PersistentSortedSet pset datom index-type _op-count old-val]
-    (temporal-upsert pset datom index-type old-val))
-  (-remove [^PersistentSortedSet pset datom index-type _op-count]
-    (remove-datom pset datom index-type))
+  (-insert
+    #?(:cljs ([pset datom index-type n]
+              (di/-insert ^not-native pset datom index-type n sync-opts)))
+    ([pset datom index-type _op-count #?@(:cljs [opts])]
+     (insert pset datom index-type #?@(:cljs [opts]))))
+  (-temporal-insert
+    #?(:cljs ([pset datom index-type n]
+              (di/-temporal-insert ^not-native pset datom index-type n sync-opts)))
+    ([pset datom index-type _op-count #?@(:cljs [opts])]
+     (temporal-insert pset datom index-type #?@(:cljs [opts]))))
+  (-upsert
+    #?(:cljs ([pset datom index-type n old-datom]
+              (di/-upsert ^not-native pset datom index-type n old-datom sync-opts)))
+    ([pset datom index-type _op-count old-datom #?@(:cljs [opts])]
+     (upsert pset datom index-type old-datom #?@(:cljs [opts]))))
+  (-temporal-upsert
+    #?(:cljs ([pset datom index-type n old-datom]
+              (di/-temporal-upsert ^not-native pset datom index-type n old-datom sync-opts)))
+    ([pset datom index-type _op-count old-datom #?@(:cljs [opts])]
+     (temporal-upsert pset datom index-type old-datom #?@(:cljs [opts]))))
+  (-remove
+    #?(:cljs ([pset datom index-type n]
+              (di/-remove ^not-native pset datom index-type n sync-opts)))
+    ([pset datom index-type _op-count #?@(:cljs [opts])]
+     (remove-datom pset datom index-type #?@(:cljs [opts]))))
   (-flush [^PersistentSortedSet pset _]
     (psset/store pset)
     pset)

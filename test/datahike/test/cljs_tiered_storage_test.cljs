@@ -10,9 +10,12 @@
    recoverable, including a write made after a cold reconnect."
   (:require [cljs.test :refer [deftest is async]]
             [datahike.api :as d]
+            [datahike.test.async :refer-macros [deftest-async]]
+            [datahike.tx-preds :as txp]
+            [konserve.core :as k]
             [konserve.node-filestore] ;; register :file backend for Node.js
             [cljs.nodejs :as nodejs]
-            [cljs.core.async :refer [go <!] :include-macros true]))
+            [clojure.core.async :refer [go <!] :include-macros true]))
 
 (def ^js os (nodejs/require "os"))
 (def ^js path (nodejs/require "path"))
@@ -67,3 +70,48 @@
          (<! (d/delete-database tiered))
          (catch :default e (is false (str "unexpected throw: " (.-message e)))))
        (done)))))
+
+(deftest-async rejected-attempt-does-not-leak-storage-state
+  (let [id (random-uuid)
+        file {:backend :file :path (tmp-dir) :id id}
+        cfg {:store {:backend :tiered :id id
+                     :frontend-config {:backend :memory :id id}
+                     :backend-config file}
+             :writer {:backend :self :async-transactions? true}
+             :store-cache-size 1 :index-config {:branching-factor 8}
+             :fuse-index-roots? false :schema-flexibility :read :keep-history? true}
+        opts {:sync? false}]
+    (<! (d/create-database cfg))
+    (try
+      (let [conn (<! (d/connect cfg opts))]
+        (try
+          (is (map? (<! (d/transact! conn (mapv #(hash-map :db/id % :age %) (range 1 65))))))
+          (finally (d/release conn true))))
+      (let [conn (<! (d/connect cfg opts))]
+        (try
+          (let [src @(:wrapped-atom conn)
+                store (:store src)
+                address (.-address (:aevt src))
+                storage (:storage store)
+                state #(mapv (fn [key] (deref (get storage key)))
+                             [:pending-writes :freed-addresses :freed-set])
+                before (state)]
+            (is (some? address))
+            (<! (k/dissoc (:frontend-store store) address opts))
+            ;; Reject after the index operations have had a chance to mark
+            ;; superseded nodes. A retry must still see the committed basis.
+            (txp/register-tx-pred! id (fn [_] (throw (ex-info "deny" {:error ::denied}))))
+            (is (= ::denied (:error (ex-data (<! (d/transact! conn [[:db/add 17 :age 999]]))))))
+            (is (= before (state)))
+            (is (= (:max-tx src) (:max-tx @(:wrapped-atom conn))))
+            (txp/unregister-tx-pred! id)
+            (is (map? (<! (d/transact! conn [[:db.fn/cas 17 :age 17 117]])))))
+          (finally
+            (txp/unregister-tx-pred! id)
+            (d/release conn true))))
+      (let [conn (<! (d/connect (assoc cfg :store file) opts))]
+        (try
+          (is (= 117 (d/q '[:find ?v . :where [17 :age ?v]] @conn)))
+          (is (= #{17 117} (set (d/q '[:find [?v ...] :where [17 :age ?v]] (d/history @conn)))))
+          (finally (d/release conn true))))
+      (finally (<! (d/delete-database cfg))))))

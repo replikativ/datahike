@@ -91,3 +91,8 @@
     (expr #(deliver {:value %}) #(deliver {:error %}))
     (vreset! inline? false)
     out))
+
+(defn facts
+  "Datom equality alone ignores transaction and polarity."
+  [rows]
+  (mapv (juxt :e :a :v :tx :added) rows))

@@ -227,6 +227,42 @@ does not abort an outstanding storage request. Async reads can still do
 substantial CPU work and materialize entire intermediate relations.
 This option does not change transaction or lazy entity access.
 
+## Experimental local writer
+
+On embedded ClojureScript, opt in when opening the local writer. This
+lets transaction evaluation wait for missing index pages. The public
+`transact!` API still returns a core.async channel. A transaction keeps
+its place in the writer queue across each wait.
+
+```clojure
+;; Inside a go block, using an existing database with a :score attribute.
+(let [cfg (assoc config :writer {:backend :self :async-transactions? true})
+      conn (<! (d/connect cfg {:sync? false}))]
+  (try
+    (let [result (<! (d/transact! conn [[:db/add 17 :score 42]]))]
+      (when (instance? js/Error result) (throw result))
+      (:tx-data result))
+    (finally (d/release conn))))
+```
+
+This first implementation supports additions, overwrites, simple entity
+maps, tempids, lookup refs in vector operations, and compare-and-swap.
+It updates current and history indexes and runs registered transaction
+predicates before commit. A failed attempt discards its own pending
+writes and page reclamation hints. Offline GC reclaims superseded pages.
+
+Use persistent sorted indexes without secondary indexes, tuple attributes
+or online GC. Schema changes, identity upserts in maps, tempid retries,
+retraction operations, purges, transaction functions and valid-time
+metadata are outside this subset. Unsupported operations return an
+error with `:error :transact/unsupported-async`. Release all connections
+to that database before changing the writer mode. The default writer,
+`d/with` and `d/db-with` still evaluate synchronously.
+
+A tiered store can serve missing pages during a write. Opening a
+connection may still populate the frontend. This option does not enable
+a direct IndexedDB connection or make application callbacks suspendable.
+
 ## Node.js
 
 Node.js supports the file backend via

@@ -65,6 +65,7 @@
             [datahike.test.async-storage-test]
             [datahike.test.async-index-test]
             [datahike.test.async-query-test]
+            [datahike.test.async-transaction-test]
             [datahike.test.query-stats-test]
             [datahike.test.read-parity-test]
             ;; konserve-sync reachability walker — follows store-ref values so a
@@ -1059,6 +1060,7 @@
                'datahike.test.async-storage-test
                'datahike.test.async-index-test
                'datahike.test.async-query-test
+               'datahike.test.async-transaction-test
                'datahike.test.query-stats-test
                'datahike.test.read-parity-test
                'datahike.kabel.walker-test

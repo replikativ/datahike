@@ -1,7 +1,11 @@
 (ns datahike.db.transaction
   (:require
    [clojure.spec.alpha :as s]
+   [is.simm.partial-cps.async :as pa #?@(:cljs [:refer-macros [async+sync async]]
+                                         :clj [:refer [async+sync]])]
+   #?(:cljs [is.simm.partial-cps.sequence :as ps])
    [clojure.string :as str]
+   #?(:clj [datahike.db.transaction-macros :refer [write-index]])
    [datahike.index :as di]
    [datahike.datom :as dd :refer [datom datom-tx datom-added datom?]]
    [datahike.db :as db #?@(:cljs [:refer [HistoricalDB]])]
@@ -26,18 +30,25 @@
    ;; owns mappings is the direction that keeps the two import paths agreeing.
    [datahike.migrate.ids :as mids]
    [org.replikativ.persistent-sorted-set.arrays :as arrays])
-  #?(:cljs (:require-macros [datahike.datom :refer [datom]]))
+  #?(:cljs (:require-macros [datahike.db.transaction-macros :refer [write-index]] [datahike.datom :refer [datom]]))
   #?(:clj (:import [clojure.lang ExceptionInfo]
                    [datahike.datom Datom]
                    [datahike.db HistoricalDB]
                    [java.util Date])))
 
-(defn validate-datom [db ^Datom datom]
-  (when (and (datom-added datom)
-             (dbu/is-attr? db (.-a datom) :db/unique))
-    (when-let [found (not-empty (dbi/datoms db :avet [(.-a datom) (.-v datom)]))]
-      (log/raise "Cannot add " datom " because of unique constraint: " found
-                 {:error :transact/unique :attribute (.-a datom) :datom datom}))))
+;; Internal transaction calls carry nil for direct execution or
+;; {:sync? false} for the suspendable CLJS writer. The JVM has no mode
+;; argument and async+sync erases await sites at macro expansion.
+(defn validate-datom
+  #?(:cljs ([db datom] (validate-datom db datom nil)))
+  ([db ^Datom datom #?@(:cljs [opts])]
+   (async+sync
+    #?(:clj true :cljs (nil? opts))
+    (when (and (datom-added datom)
+               (dbu/is-attr? db (.-a datom) :db/unique))
+      (when-let [found (not-empty (pa/await (dbi/datoms db :avet [(.-a datom) (.-v datom)] #?@(:cljs [opts]))))]
+        (log/raise "Cannot add " datom " because of unique constraint: " found
+                   {:error :transact/unique :attribute (.-a datom) :datom datom}))))))
 
 (defn- validate-val [v [_ _ a _ _ :as at] {:keys [config schema ref-ident-map] :as db}]
   (when (nil? v)
@@ -197,14 +208,19 @@
    (`:max-tx`). Returns nil only on a truly empty DB that has not
    even seen the bootstrap tx — in practice always returns at least
    the epoch sentinel from `tx0`."
-  [db]
-  (let [max-tx (:max-tx db)
-        ctx    (dbi/-search-context db)
-        a      (if (:attribute-refs? (dbi/-config db))
-                 (dbi/-ref-for db :db/txInstant)
-                 :db/txInstant)]
-    (when-let [^Datom tx-datom (first (dbi/-datoms db :eavt [max-tx a] ctx))]
-      (.-v tx-datom))))
+  [db #?@(:cljs [opts])]
+  (async+sync
+   #?(:clj true :cljs (nil? opts))
+   (let [attr (dbu/attr-ref-or-ident db :db/txInstant)
+         rows (pa/await (dbi/datoms db :eavt [(:max-tx db) attr] #?@(:cljs [opts])))]
+     (when-let [^Datom d (first rows)] (.-v d)))))
+
+(defn- allocate-instant [now-ms previous]
+  (let [prev-ms (some-> previous date->epoch-ms)
+        ms (if (or (nil? prev-ms) (< (long prev-ms) (long now-ms)))
+             (long now-ms)
+             (inc (long prev-ms)))]
+    #?(:clj (Date. ms) :cljs (js/Date. ms))))
 
 (defn ^:dynamic next-tx-instant
   "Strictly-monotonic `:db/txInstant` allocator. Returns
@@ -232,13 +248,17 @@
 
    See ADR for the design rationale."
   [db-before]
-  (let [now-ms  (date->epoch-ms (get-date))
-        prev-ms (some-> (last-tx-instant db-before) date->epoch-ms)
-        ms      (if (or (nil? prev-ms) (< (long prev-ms) (long now-ms)))
-                  (long now-ms)
-                  (inc (long prev-ms)))]
-    #?(:clj  (Date. ms)
-       :cljs (js/Date. ms))))
+  (allocate-instant (date->epoch-ms (get-date)) (last-tx-instant db-before #?@(:cljs [nil]))))
+
+#?(:cljs
+   (def ^:private default-clock next-tx-instant))
+
+#?(:cljs
+   (defn- tx-instant [db opts]
+     (async+sync (nil? opts)
+                 (if (and opts (identical? default-clock next-tx-instant))
+                   (allocate-instant (date->epoch-ms (get-date)) (pa/await (last-tx-instant db opts)))
+                   (next-tx-instant db)))))
 
 #?(:clj
    (defn- attrs-have-datoms?
@@ -641,63 +661,66 @@
    inside one transaction."
   ([db datom tx-meta] (with-datom db datom tx-meta ::not-looked-up false))
   ([db datom tx-meta removing-known] (with-datom db datom tx-meta removing-known false))
-  ([db ^Datom datom tx-meta removing-known as-given?]
-   (validate-datom db datom)
-   (let [{a-ident :ident} (dbu/attr-info db (.-a datom) :error-on-missing)
-         indexing? (dbu/indexing? db a-ident)
-         schema? (or (ds/schema-attr? a-ident) (ds/entity-spec-attr? a-ident)
-                     (ds/secondary-index-attr? a-ident))
-         keep-history? (and (dbi/-keep-history? db)
-                            (or as-given? (not (dbu/no-history? db a-ident))))
-         op-count (:op-count db)
-         has-secondary? (seq (get-in db [:rschema :db.secondary/index a-ident]))
-         secondary-only? (dbu/secondary-only? db a-ident)
+  #?(:cljs ([db datom tx-meta removing-known as-given?] (with-datom db datom tx-meta removing-known as-given? nil)))
+  ([db ^Datom datom tx-meta removing-known as-given? #?@(:cljs [opts])]
+   (async+sync
+    #?(:clj true :cljs (nil? opts))
+    (pa/await (validate-datom db datom #?@(:cljs [opts])))
+    (let [{a-ident :ident} (dbu/attr-info db (.-a datom) :error-on-missing)
+          indexing? (dbu/indexing? db a-ident)
+          schema? (or (ds/schema-attr? a-ident) (ds/entity-spec-attr? a-ident)
+                      (ds/secondary-index-attr? a-ident))
+          keep-history? (and (dbi/-keep-history? db)
+                             (or as-given? (not (dbu/no-history? db a-ident))))
+          op-count (:op-count db)
+          has-secondary? (seq (get-in db [:rschema :db.secondary/index a-ident]))
+          secondary-only? (dbu/secondary-only? db a-ident)
         ;; primary indexes hold the content hash for :db.secondary/only attrs;
         ;; the full value goes only to the secondary index (`datom` below).
-         prim ^Datom (project-primary secondary-only? datom)]
-     (when (and secondary-only? (datom-added datom) (not has-secondary?))
-       (log/raise "Attribute " a-ident " is :db.secondary/only but no secondary index covers it — its value would be lost"
-                  {:error :transact/secondary-only-uncovered :attribute a-ident :datom datom}))
-     (when (and secondary-only? (datom-added datom) has-secondary?)
-       (let [sec-idx-idents (get-in db [:rschema :db.secondary/index a-ident])]
-         (assert-secondary-only-transactional! db a-ident datom sec-idx-idents)
-         (assert-secondary-only-storable! db a-ident datom sec-idx-idents)))
-     (if (datom-added datom)
-       (cond-> db
-         true (tracking/changed a-ident schema?)
-         true (update-in [:eavt] #(di/-insert % prim :eavt op-count))
-         (effects/enabled? db) (effects/emit a-ident :current :insert prim nil)
-         true (update-in [:aevt] #(di/-insert % prim :aevt op-count))
-         indexing? (update-in [:avet] #(di/-insert % prim :avet op-count))
-         has-secondary? (update-secondary-indices a-ident datom true tx-meta)
-         true (advance-max-eid (.-e datom))
-         true (update :hash + (hash prim))
-         schema? (apply-schema-datom datom update-schema)
-         true (update :op-count inc))
+          prim ^Datom (project-primary secondary-only? datom)]
+      (when (and secondary-only? (datom-added datom) (not has-secondary?))
+        (log/raise "Attribute " a-ident " is :db.secondary/only but no secondary index covers it — its value would be lost"
+                   {:error :transact/secondary-only-uncovered :attribute a-ident :datom datom}))
+      (when (and secondary-only? (datom-added datom) has-secondary?)
+        (let [sec-idx-idents (get-in db [:rschema :db.secondary/index a-ident])]
+          (assert-secondary-only-transactional! db a-ident datom sec-idx-idents)
+          (assert-secondary-only-storable! db a-ident datom sec-idx-idents)))
+      (if (datom-added datom)
+        (cond-> db
+          true (tracking/changed a-ident schema?)
+          true (write-index :eavt di/-insert opts prim :eavt op-count)
+          (effects/enabled? db) (effects/emit a-ident :current :insert prim nil)
+          true (write-index :aevt di/-insert opts prim :aevt op-count)
+          indexing? (write-index :avet di/-insert opts prim :avet op-count)
+          has-secondary? (update-secondary-indices a-ident datom true tx-meta)
+          true (advance-max-eid (.-e datom))
+          true (update :hash + (hash prim))
+          schema? (apply-schema-datom datom update-schema)
+          true (update :op-count inc))
 
-       (if-some [removing ^Datom (if (= ::not-looked-up removing-known)
-                                   (first (dbi/search db [(.-e prim) (.-a prim) (.-v prim)]))
-                                   removing-known)]
-         (cond-> db
-           true (tracking/changed a-ident schema?)
-           true (update-in [:eavt] #(di/-remove % removing :eavt op-count))
-           (effects/enabled? db) (effects/emit a-ident :current :remove removing nil)
-           true (update-in [:aevt] #(di/-remove % removing :aevt op-count))
-           indexing? (update-in [:avet] #(di/-remove % removing :avet op-count))
-           has-secondary? (update-secondary-indices a-ident datom false tx-meta)
-           true (update :hash - (hash removing))
-           schema? (apply-schema-datom datom remove-schema)
-           keep-history? (update-in [:temporal-eavt] #(di/-temporal-insert % removing :eavt op-count))
-           keep-history? (update-in [:temporal-eavt] #(di/-temporal-insert % prim :eavt (inc op-count)))
-           (and keep-history? (effects/enabled? db)) (effects/emit a-ident :temporal :temporal-insert removing nil)
-           (and keep-history? (effects/enabled? db)) (effects/emit a-ident :temporal :temporal-insert prim nil)
-           keep-history? (update-in [:temporal-aevt] #(di/-temporal-insert % removing :aevt op-count))
-           keep-history? (update-in [:temporal-aevt] #(di/-temporal-insert % prim :aevt (inc op-count)))
-           keep-history? (update :hash + (hash prim))
-           (and keep-history? indexing?) (update-in [:temporal-avet] #(di/-temporal-insert % removing :avet op-count))
-           (and keep-history? indexing?) (update-in [:temporal-avet] #(di/-temporal-insert % prim :avet (inc op-count)))
-           true (update :op-count + (if (or keep-history? indexing?) 2 1)))
-         db)))))
+        (if-some [removing ^Datom (if (= ::not-looked-up removing-known)
+                                    (first (dbi/search db [(.-e prim) (.-a prim) (.-v prim)]))
+                                    removing-known)]
+          (cond-> db
+            true (tracking/changed a-ident schema?)
+            true (write-index :eavt di/-remove opts removing :eavt op-count)
+            (effects/enabled? db) (effects/emit a-ident :current :remove removing nil)
+            true (write-index :aevt di/-remove opts removing :aevt op-count)
+            indexing? (write-index :avet di/-remove opts removing :avet op-count)
+            has-secondary? (update-secondary-indices a-ident datom false tx-meta)
+            true (update :hash - (hash removing))
+            schema? (apply-schema-datom datom remove-schema)
+            keep-history? (write-index :temporal-eavt di/-temporal-insert opts removing :eavt op-count)
+            keep-history? (write-index :temporal-eavt di/-temporal-insert opts prim :eavt (inc op-count))
+            (and keep-history? (effects/enabled? db)) (effects/emit a-ident :temporal :temporal-insert removing nil)
+            (and keep-history? (effects/enabled? db)) (effects/emit a-ident :temporal :temporal-insert prim nil)
+            keep-history? (write-index :temporal-aevt di/-temporal-insert opts removing :aevt op-count)
+            keep-history? (write-index :temporal-aevt di/-temporal-insert opts prim :aevt (inc op-count))
+            keep-history? (update :hash + (hash prim))
+            (and keep-history? indexing?) (write-index :temporal-avet di/-temporal-insert opts removing :avet op-count)
+            (and keep-history? indexing?) (write-index :temporal-avet di/-temporal-insert opts prim :avet (inc op-count))
+            true (update :op-count + (if (or keep-history? indexing?) 2 1)))
+          db))))))
 
 (defn- with-temporal-datom
   "Purge `datom` from history and, when `purge-current?`, the current datom
@@ -751,23 +774,30 @@
    queue
    tuples))
 
-(defn validate-datom-upsert [db ^Datom datom]
-  (when (dbu/is-attr? db (.-a datom) :db/unique)
-    (when-let [old (first (dbi/datoms db :avet [(.-a datom) (.-v datom)]))]
-      (when-not (= (.-e datom) (.-e ^Datom old))
-        (log/raise "Cannot add " datom " because of unique constraint: " old
-                   {:error     :transact/unique
-                    :attribute (.-a datom)
-                    :datom     datom})))))
+(defn validate-datom-upsert #?(:cljs ([db datom] (validate-datom-upsert db datom nil)))
+  ([db ^Datom datom #?@(:cljs [opts])]
+   (async+sync
+    #?(:clj true :cljs (nil? opts))
+    (when (dbu/is-attr? db (.-a datom) :db/unique)
+      (when-let [old (first (pa/await (dbi/datoms db :avet [(.-a datom) (.-v datom)] #?@(:cljs [opts]))))]
+        (when-not (= (.-e datom) (.-e ^Datom old))
+          (log/raise "Cannot add " datom " because of unique constraint: " old
+                     {:error     :transact/unique
+                      :attribute (.-a datom)
+                      :datom     datom})))))))
 
-(defn- current-datom-for-ea
-  "The datom the current EAVT index holds for `[e a]`, or nil. Cardinality-one,
-   so there is at most one."
-  [db e a]
-  (first (di/-slice (:eavt db)
-                    (dd/datom e a nil tx0)
-                    (dd/datom e a nil txmax)
-                    :eavt)))
+(defn- first-eav
+  "Pass nil for v only when cardinality one makes the EA prefix unique."
+  [db e a v #?@(:cljs [opts])]
+  (let [rows (di/-slice (:eavt db) (dd/datom e a v tx0) (dd/datom e a v txmax)
+                        :eavt #?@(:cljs [(or opts {:sync? true})]))]
+    #?(:clj (first rows)
+       :cljs (if opts
+               (async (when-let [cursor (pa/await rows)] (pa/await (ps/first cursor))))
+               (first rows)))))
+
+(defn- current-datom-for-ea [db e a]
+  (first-eav db e a nil #?@(:cljs [nil])))
 
 (defn- with-datom-upsert
   "`old-datom` is the current `[e a]` datom. `transact-add` has already looked it
@@ -778,47 +808,50 @@
    (with-datom-upsert db datom
      (current-datom-for-ea db (.-e datom) (.-a datom))
      nil))
-  ([db ^Datom datom old-datom tx-meta]
-   (validate-datom-upsert db datom)
-   (let [indexing?     (dbu/indexing? db (.-a datom))
-         {a-ident :ident} (dbu/attr-info db (.-a datom) :error-on-missing)
-         schema?       (or (ds/schema-attr? a-ident)
-                           (ds/secondary-index-attr? a-ident))
-         keep-history? (and (dbi/-keep-history? db) (not (dbu/no-history? db a-ident))
-                            (not= :db/txInstant a-ident))
-         op-count      (:op-count db)
-         has-secondary? (seq (get-in db [:rschema :db.secondary/index a-ident]))
-         secondary-only? (dbu/secondary-only? db a-ident)
+  #?(:cljs ([db datom old-datom tx-meta] (with-datom-upsert db datom old-datom tx-meta nil)))
+  ([db ^Datom datom old-datom tx-meta #?@(:cljs [opts])]
+   (async+sync
+    #?(:clj true :cljs (nil? opts))
+    (pa/await (validate-datom-upsert db datom #?@(:cljs [opts])))
+    (let [indexing?     (dbu/indexing? db (.-a datom))
+          {a-ident :ident} (dbu/attr-info db (.-a datom) :error-on-missing)
+          schema?       (or (ds/schema-attr? a-ident)
+                            (ds/secondary-index-attr? a-ident))
+          keep-history? (and (dbi/-keep-history? db) (not (dbu/no-history? db a-ident))
+                             (not= :db/txInstant a-ident))
+          op-count      (:op-count db)
+          has-secondary? (seq (get-in db [:rschema :db.secondary/index a-ident]))
+          secondary-only? (dbu/secondary-only? db a-ident)
         ;; primary indexes hold the content hash for :db.secondary/only attrs;
         ;; the full value goes only to the secondary index (`datom` below).
-         prim ^Datom (project-primary secondary-only? datom)]
-     (when (and secondary-only? (not has-secondary?))
-       (log/raise "Attribute " a-ident " is :db.secondary/only but no secondary index covers it — its value would be lost"
-                  {:error :transact/secondary-only-uncovered :attribute a-ident :datom datom}))
-     (when (and secondary-only? has-secondary?)
-       (let [sec-idx-idents (get-in db [:rschema :db.secondary/index a-ident])]
-         (assert-secondary-only-transactional! db a-ident datom sec-idx-idents)
-         (assert-secondary-only-storable! db a-ident datom sec-idx-idents)))
-     (cond-> db
-       true (tracking/changed a-ident (or schema? (ds/entity-spec-attr? a-ident)))
+          prim ^Datom (project-primary secondary-only? datom)]
+      (when (and secondary-only? (not has-secondary?))
+        (log/raise "Attribute " a-ident " is :db.secondary/only but no secondary index covers it — its value would be lost"
+                   {:error :transact/secondary-only-uncovered :attribute a-ident :datom datom}))
+      (when (and secondary-only? has-secondary?)
+        (let [sec-idx-idents (get-in db [:rschema :db.secondary/index a-ident])]
+          (assert-secondary-only-transactional! db a-ident datom sec-idx-idents)
+          (assert-secondary-only-storable! db a-ident datom sec-idx-idents)))
+      (cond-> db
+        true (tracking/changed a-ident (or schema? (ds/entity-spec-attr? a-ident)))
 
-       keep-history? (update-in [:temporal-eavt] #(di/-temporal-upsert % prim :eavt op-count old-datom))
-       (and keep-history? (effects/enabled? db)) (effects/emit a-ident :temporal :temporal-upsert prim old-datom)
-       true          (update-in [:eavt] #(di/-upsert % prim :eavt op-count old-datom))
-       (effects/enabled? db) (effects/emit a-ident :current :upsert prim old-datom)
+        keep-history? (write-index :temporal-eavt di/-temporal-upsert opts prim :eavt op-count old-datom)
+        (and keep-history? (effects/enabled? db)) (effects/emit a-ident :temporal :temporal-upsert prim old-datom)
+        true          (write-index :eavt di/-upsert opts prim :eavt op-count old-datom)
+        (effects/enabled? db) (effects/emit a-ident :current :upsert prim old-datom)
 
-       keep-history? (update-in [:temporal-aevt] #(di/-temporal-upsert % prim :aevt op-count old-datom))
-       true          (update-in [:aevt] #(di/-upsert % prim :aevt op-count old-datom))
+        keep-history? (write-index :temporal-aevt di/-temporal-upsert opts prim :aevt op-count old-datom)
+        true          (write-index :aevt di/-upsert opts prim :aevt op-count old-datom)
 
-       (and keep-history? indexing?) (update-in [:temporal-avet] #(di/-temporal-upsert % prim :avet op-count old-datom))
-       indexing?                     (update-in [:avet] #(di/-upsert % prim :avet op-count old-datom))
+        (and keep-history? indexing?) (write-index :temporal-avet di/-temporal-upsert opts prim :avet op-count old-datom)
+        indexing?                     (write-index :avet di/-upsert opts prim :avet op-count old-datom)
 
       ;; Secondary indices: retract old, assert new (full value)
-       (and has-secondary? old-datom) (update-secondary-indices a-ident old-datom false tx-meta)
-       has-secondary? (update-secondary-indices a-ident datom true tx-meta)
+        (and has-secondary? old-datom) (update-secondary-indices a-ident old-datom false tx-meta)
+        has-secondary? (update-secondary-indices a-ident datom true tx-meta)
 
-       true    (update :op-count inc)
-       true    (advance-max-eid (.-e datom))
+        true    (update :op-count inc)
+        true    (advance-max-eid (.-e datom))
       ;; Drop the superseded value's term only when it survives NOWHERE. With
       ;; history kept it moves into the temporal index and stays counted — the
       ;; sum is over everything the database knows about, not over the current
@@ -837,11 +870,11 @@
       ;; one the cardinality-many path does not have. It is out of scope here:
       ;; this clause is about the sum, not about whether a re-assertion that
       ;; changes no value should be a transaction at all.
-       (and old-datom (or (not keep-history?)
-                          (= (hash old-datom) (hash prim))))
-       (update :hash - (hash old-datom))
-       true    (update :hash + (hash prim))
-       schema? (apply-schema-datom datom update-schema)))))
+        (and old-datom (or (not keep-history?)
+                           (= (hash old-datom) (hash prim))))
+        (update :hash - (hash old-datom))
+        true    (update :hash + (hash prim))
+        schema? (apply-schema-datom datom update-schema))))))
 
 (defn- vt-mode-attr?
   "True when a covering secondary index is in valid-time (SCD2) mode — i.e. keys
@@ -959,14 +992,26 @@
     (assoc report ::as-written true)
     report))
 
+(defn- exact-slice
+  "Only the entries at one EAV or EAVT key. A temporal key can hold
+   both polarities. Keep the direct cursor lazy."
+  [tree lo hi #?@(:cljs [opts])]
+  #?(:clj (di/-slice tree lo hi :eavt)
+     :cljs (if opts
+             (async (when-let [rows (pa/await (di/-slice tree lo hi :eavt opts))]
+                      (pa/await (ps/into [] rows))))
+             (di/-slice tree lo hi :eavt))))
+
 (defn- current-datom
   "The datom the current index holds for exactly this `[e a v]`, or nil. The
    hit is compared again: a slice of the hitchhiker tree treats a `false` value
    as an open bound and can answer with another value."
-  [db e a v]
-  (let [probe (dd/datom e a v tx0)]
-    (some (fn [^Datom d] (when (zero? (dd/cmp-datoms-eavt-prefix probe d)) d))
-          (di/-slice (:eavt db) probe (dd/datom e a v txmax) :eavt))))
+  [db e a v #?@(:cljs [opts])]
+  (async+sync
+   #?(:clj true :cljs (nil? opts))
+   (let [probe (dd/datom e a v tx0)]
+     (some (fn [^Datom d] (when (zero? (dd/cmp-datoms-eavt-prefix probe d)) d))
+           (pa/await (exact-slice (:eavt db) probe (dd/datom e a v txmax) #?@(:cljs [opts])))))))
 
 (defn- cmp-keys
   "Order of the bookkeeping's keys: datoms on `[e a v]`. Two values the index
@@ -998,22 +1043,24 @@
 
    A removal of a datom that carries this transaction's id and is not in
    `db-before` is the second write to a key this transaction asserted."
-  [report ^Datom k hash-delta]
-  (let [touched (or (::touched report) (sorted-map-by cmp-keys))
-        entry (get touched k)
-        db-before (:db-before report)]
-    (cond
-      entry
-      (assoc report ::rewritten true
-             ::touched (assoc touched k (-> entry (update :hd + hash-delta) (assoc :net? true))))
+  [report ^Datom k hash-delta #?@(:cljs [opts])]
+  (async+sync
+   #?(:clj true :cljs (nil? opts))
+   (let [touched (or (::touched report) (sorted-map-by cmp-keys))
+         entry (get touched k)
+         db-before (:db-before report)]
+     (cond
+       entry
+       (assoc report ::rewritten true
+              ::touched (assoc touched k (-> entry (update :hd + hash-delta) (assoc :net? true))))
 
-      (and (= (datom-tx k) (current-tx report))
-           (nil? (current-datom db-before (.-e k) (.-a k) (.-v k))))
-      (assoc report ::rewritten true
-             ::touched (assoc touched k {:before nil :hd (+ (hash k) hash-delta) :net? true}))
+       (and (= (datom-tx k) (current-tx report))
+            (nil? (pa/await (current-datom db-before (.-e k) (.-a k) (.-v k) #?@(:cljs [opts])))))
+       (assoc report ::rewritten true
+              ::touched (assoc touched k {:before nil :hd (+ (hash k) hash-delta) :net? true}))
 
-      :else
-      (assoc report ::touched (assoc touched k {:before k :hd hash-delta :net? false})))))
+       :else
+       (assoc report ::touched (assoc touched k {:before k :hd hash-delta :net? false}))))))
 
 (defn- track-assertion
   "Note that this transaction asserted `k`. Only a key it removed before is of
@@ -1034,88 +1081,90 @@
   ;; `old` is the current `[e a]` datom when the caller already has it — see
   ;; `with-datom-upsert`. `::not-looked-up` is distinct from `nil`, which is the
   ;; legitimate answer "the entity has no value for this attribute".
-  ([report ^Datom datom upsert? old]
-   (let [db      (:db-after report)
-         a       (:a datom)
-         tx-meta (:tx-meta report)
-         as-given? (::as-given report)
-         added?  (datom-added datom)
+  #?(:cljs ([report datom upsert? old] (transact-report report datom upsert? old nil)))
+  ([report ^Datom datom upsert? old #?@(:cljs [opts])]
+   (async+sync
+    #?(:clj true :cljs (nil? opts))
+    (let [db      (:db-after report)
+          a       (:a datom)
+          tx-meta (:tx-meta report)
+          as-given? (::as-given report)
+          added?  (datom-added datom)
          ;; A retraction is looked up here, once: it is reported and tracked
          ;; only when it removes something.
-         removing (when (and (not as-given?) (not upsert?) (not added?))
-                    (current-datom db (.-e datom) (.-a datom) (.-v datom)))]
-     (if (and (not as-given?) (not upsert?) (not added?) (nil? removing))
+          removing (when (and (not as-given?) (not upsert?) (not added?))
+                     (pa/await (current-datom db (.-e datom) (.-a datom) (.-v datom) #?@(:cljs [opts]))))]
+      (if (and (not as-given?) (not upsert?) (not added?) (nil? removing))
        ;; Retracts a fact the database does not hold: nothing changes, and
        ;; nothing is reported.
-       report
-       (let [a-ident (when-not as-given?
-                       (:ident (dbu/attr-info db (.-a datom) :error-on-missing)))
-             ^Datom old (if (and upsert? (= ::not-looked-up old))
-                          (current-datom-for-ea db (.-e datom) (.-a datom))
-                          (when upsert? old))
-             ^Datom prim (if (and (not as-given?) added?)
-                           (project-primary (dbu/secondary-only? db a-ident) datom)
-                           datom)
+        report
+        (let [a-ident (when-not as-given?
+                        (:ident (dbu/attr-info db (.-a datom) :error-on-missing)))
+              ^Datom old (if (and upsert? (= ::not-looked-up old))
+                           (current-datom-for-ea db (.-e datom) (.-a datom))
+                           (when upsert? old))
+              ^Datom prim (if (and (not as-given?) added?)
+                            (project-primary (dbu/secondary-only? db a-ident) datom)
+                            datom)
              ;; a cardinality-one assertion over another value removes it
-             supersedes? (and (not as-given?) upsert? (some? old)
-                              (not= :db/txInstant a-ident)
-                              (not (zero? (dd/compare-value (.-v old) (.-v prim)))))
+              supersedes? (and (not as-given?) upsert? (some? old)
+                               (not= :db/txInstant a-ident)
+                               (not (zero? (dd/compare-value (.-v old) (.-v prim)))))
              ;; Tracking is for keys written twice, and the first write that
              ;; counts is a removal: an assertion in a transaction that has
              ;; removed nothing has nothing to look up. The checks that read
              ;; the schema come last, so a plain insert pays for none of them.
-             track?  (and (not as-given?)
-                          (not (::as-written report))
-                          (or (not added?) supersedes? (some? (::touched report)))
-                          (not= :db/txInstant a-ident)
-                          (not (vt-mode-attr? db a-ident)))
-             hist?   (and (or track? supersedes?) (history-kept? db a-ident))
+              track?  (and (not as-given?)
+                           (not (::as-written report))
+                           (or (not added?) supersedes? (some? (::touched report)))
+                           (not= :db/txInstant a-ident)
+                           (not (vt-mode-attr? db a-ident)))
+              hist?   (and (or track? supersedes?) (history-kept? db a-ident))
              ;; an unequal value whose stored form hashes like the one it
              ;; supersedes: the upsert takes it for a restatement and drops
              ;; the old term
-             collision? (and supersedes? hist? (= (hash old) (hash prim)))
+              collision? (and supersedes? hist? (= (hash old) (hash prim)))
              ;; attributes that describe the schema or a secondary index all
              ;; live in a `db` namespace; asking the spec is for those only
-             db-attr? (and (not as-given?) (keyword? a-ident)
-                           (when-let [n (namespace a-ident)]
-                             (str/starts-with? n "db")))
-             write   (fn [db]
-                       (cond
-                         upsert?  (with-datom-upsert db datom old tx-meta)
-                         as-given? (with-datom db datom tx-meta ::not-looked-up true)
-                         added?   (with-datom db datom tx-meta)
-                         :else    (with-datom db datom tx-meta removing)))
-             report' (cond-> report
-                       (and track? (not added?))
+              db-attr? (and (not as-given?) (keyword? a-ident)
+                            (when-let [n (namespace a-ident)]
+                              (str/starts-with? n "db")))
+              report' (cond-> report
+                        (and track? (not added?))
                        ;; what `with-datom` does to `:hash`: the stored datom's
                        ;; term goes, and with history the retraction's own comes
-                       (track-removal removing (- (if hist? (hash datom) 0) (hash removing)))
+                        (as-> r (pa/await (track-removal r removing (- (if hist? (hash datom) 0) (hash removing)) #?@(:cljs [opts]))))
 
-                       (and track? supersedes?)
-                       (track-removal old (if hist? 0 (- (hash old))))
+                        (and track? supersedes?)
+                        (as-> r (pa/await (track-removal r old (if hist? 0 (- (hash old))) #?@(:cljs [opts]))))
 
-                       (and track? added?)
-                       (track-assertion prim))
-             report' (cond-> report'
-                       (not as-given?) (foreign-tx datom)
+                        (and track? added?)
+                        (track-assertion prim))
+              report' (cond-> report'
+                        (not as-given?) (foreign-tx datom)
                        ;; a write to an attribute's own entity: its keys are
                        ;; left as written (see `net-transaction`)
-                       (and db-attr? (ds/schema-attr? a-ident))
-                       (update ::schema-entities (fnil conj #{}) (.-e datom))
+                        (and db-attr? (ds/schema-attr? a-ident))
+                        (update ::schema-entities (fnil conj #{}) (.-e datom))
                        ;; a rename, or a change to a secondary index, reaches
                        ;; attributes other than the entity written to: the
                        ;; whole transaction is left as written
-                       (and db-attr?
-                            (or (= :db/ident a-ident) (ds/secondary-index-attr? a-ident)))
-                       (assoc ::as-written true)
-                       true (update-in [:db-after] write)
-                       (and db-attr? (#{:db/ident :db/index :db/unique :db/valueType} a-ident))
-                       (sync-new-attribute-index db (.-e datom))
-                       (and db-attr? (#{:db/noHistory :db/cardinality} a-ident))
-                       (update :db-after #(-> (follow-history-setting % db (.-e datom))
-                                              (drop-history-setting db (.-e datom))))
-                       collision? (update-in [:db-after :hash] + (hash old))
-                       true (update-in [:tx-data] conj datom))]
+                        (and db-attr?
+                             (or (= :db/ident a-ident) (ds/secondary-index-attr? a-ident)))
+                        (assoc ::as-written true)
+                        true (assoc :db-after
+                                    (if upsert?
+                                      (pa/await (with-datom-upsert db datom old tx-meta #?@(:cljs [opts])))
+                                      (pa/await (with-datom db datom tx-meta
+                                                  (if (or added? as-given?) ::not-looked-up removing)
+                                                  as-given? #?@(:cljs [opts])))))
+                        (and db-attr? (#{:db/ident :db/index :db/unique :db/valueType} a-ident))
+                        (sync-new-attribute-index db (.-e datom))
+                        (and db-attr? (#{:db/noHistory :db/cardinality} a-ident))
+                        (update :db-after #(-> (follow-history-setting % db (.-e datom))
+                                               (drop-history-setting db (.-e datom))))
+                        collision? (update-in [:db-after :hash] + (hash old))
+                        true (update-in [:tx-data] conj datom))]
          ;; ONE resolving lookup, not a resolving predicate plus a raw lookup.
          ;; `tuple-source?` resolved `a` ref→ident and answered yes; the `get` that
          ;; followed did not, so under `:attribute-refs?` (where `a` is a numeric
@@ -1123,12 +1172,12 @@
          ;; reduced over nothing — composite tuples were silently never derived,
          ;; and with them uniqueness on the composite silently unenforced. Asking
          ;; once for the value cannot disagree with itself.
-         (if-let [tuples (dbu/attr-props db a :db/attrTuples)]
-           (let [e     (:e datom)
-                 v     (if (datom-added datom) (:v datom) nil)
-                 queue (or (-> report' ::queued-tuples (get e)) {})]
-             (update report' ::queued-tuples assoc e (queue-tuples queue tuples db e v)))
-           report'))))))
+          (if-let [tuples (dbu/attr-props db a :db/attrTuples)]
+            (let [e     (:e datom)
+                  v     (if (datom-added datom) (:v datom) nil)
+                  queue (or (-> report' ::queued-tuples (get e)) {})]
+              (update report' ::queued-tuples assoc e (queue-tuples queue tuples db e v)))
+            report')))))))
 
 (defn- check-upsert-conflict [entity acc]
   (let [[e a v] acc
@@ -1368,18 +1417,21 @@
                      " — register it with datahike.attr-preds/register-attr-pred! (or ensure the symbol is resolvable)"
                      {:error :transact/attr-pred-unresolved :attribute a-ident :pred p :context ctx}))))))
 
-(defn- transact-add [{:keys [db-after] :as report} [_ e a v tx :as ent]]
-  (let [a (dbu/normalize-and-validate-attr a ent db-after)
-        _ (validate-val v ent db-after)
-        attribute-refs? (:attribute-refs? (dbi/-config db-after))
-        tx (or tx (current-tx report))
-        db db-after
-        e (dbu/entid-strict db e)
-        a-ident (if attribute-refs? (dbi/ident-for db a :error-on-missing) a)
-        _ (enforce-attr-constraints db a-ident v ent)
-        v (if (dbu/ref? db a-ident) (dbu/entid-strict db v) v)
-        new-datom (datom e a v tx)
-        upsert? (not (dbu/multival? db a))
+(defn- transact-add #?(:cljs ([report ent] (transact-add report ent nil)))
+  ([{:keys [db-after] :as report} [_ e a v tx :as ent] #?@(:cljs [opts])]
+   (async+sync
+    #?(:clj true :cljs (nil? opts))
+    (let [a (dbu/normalize-and-validate-attr a ent db-after)
+          _ (validate-val v ent db-after)
+          attribute-refs? (:attribute-refs? (dbi/-config db-after))
+          tx (or tx (current-tx report))
+          db db-after
+          e (pa/await (dbu/entid-strict db e #?@(:cljs [nil opts])))
+          a-ident (if attribute-refs? (dbi/ident-for db a :error-on-missing) a)
+          _ (enforce-attr-constraints db a-ident v ent)
+          v (if (dbu/ref? db a-ident) (pa/await (dbu/entid-strict db v #?@(:cljs [nil opts]))) v)
+          new-datom (datom e a v tx)
+          upsert? (not (dbu/multival? db a))
         ;; Cross-tx vf<vt guard: when a :db.valid/from or :db.valid/to
         ;; is written onto a PRIOR tx-entity, queue that tx-eid for
         ;; end-of-loop validation. Pattern mirrors ::queued-tuples
@@ -1389,11 +1441,11 @@
         ;; state, not the half-way state. Retracts can only broaden
         ;; the window so they're skipped — a retract+add in the same
         ;; tx is caught by the add side.
-        report (cond-> report
-                 (and (vt-meta-attr? a-ident)
-                      (>= ^long e ^long tx0)
-                      (not= e (current-tx report)))
-                 (update ::pending-vt-validation (fnil conj #{}) e))]
+          report (cond-> report
+                   (and (vt-meta-attr? a-ident)
+                        (>= ^long e ^long tx0)
+                        (not= e (current-tx report)))
+                   (update ::pending-vt-validation (fnil conj #{}) e))]
     ;; ONE index lookup decides all three cases, as DataScript's `transact-add`
     ;; does. It used to take up to three per cardinality-one write — a
     ;; `value-present?` probe, `with-datom-upsert`'s own slice for the datom it
@@ -1405,8 +1457,8 @@
     ;; cardinality-many asks for this exact `[e a v]`, since every value is its
     ;; own datom. Both probe through `-slice`, so `:db.secondary/only` attrs are
     ;; matched on the content hash the primary index actually stores.
-    (let [prim ^Datom (project-primary (dbu/secondary-only? db a-ident) new-datom)
-          pv (.-v prim)
+      (let [prim ^Datom (project-primary (dbu/secondary-only? db a-ident) new-datom)
+            pv (.-v prim)
           ;; `^Datom old`, NOT `old ^Datom (if …)`. Metadata on the VALUE form
           ;; hints the `if` expression and never reaches the local, so both
           ;; `(.-v old)` sites below compiled to REFLECTIVE field access. That
@@ -1414,19 +1466,14 @@
           ;; reflection metadata for the field: `No matching field found: v for
           ;; class datahike.datom.Datom`, which is what has been failing the
           ;; native bb-pod tests on main.
-          ^Datom old (if upsert?
-                       (current-datom-for-ea db e a)
-                       (first (di/-slice (:eavt db)
-                                         (dd/datom e a pv tx0)
-                                         (dd/datom e a pv txmax)
-                                         :eavt)))
+            ^Datom old (pa/await (first-eav db e a (when-not upsert? pv) #?@(:cljs [opts])))
           ;; Compared through `compare-value`, not `=`: byte, float and double
           ;; arrays do not implement Comparable and `=` compares them by
           ;; identity, so an unchanged blob would read as a change.
-          same-value? (and (some? old)
-                           (or (not upsert?)
-                               (zero? (dd/compare-value (.-v old) pv))))]
-      (cond
+            same-value? (and (some? old)
+                             (or (not upsert?)
+                                 (zero? (dd/compare-value (.-v old) pv))))]
+        (cond
         ;; Re-states a value the entity already holds: changes nothing anywhere
         ;; — no primary write, no secondary-index event, no :tx-data entry.
         ;; Datomic and DataScript both decide this here, at the operation rather
@@ -1439,8 +1486,8 @@
         ;; `vt-mode-attr?` is the one exception, and it documents itself: under a
         ;; bitemporal index a re-assertion in a new valid-time window is not a
         ;; restatement.
-        (and same-value? (not (vt-mode-attr? db a-ident)))
-        report
+          (and same-value? (not (vt-mode-attr? db a-ident)))
+          report
 
         ;; Cardinality-one over a DIFFERENT value. The supersession is a real
         ;; retraction — `-temporal-upsert` writes it into history at this very
@@ -1448,12 +1495,11 @@
         ;; contradicted its own :tx-data. Reported WITHOUT changing the write:
         ;; routing it through `with-datom` instead, as DataScript does having no
         ;; history to keep, drops the new value's own temporal record.
-        (and upsert? (some? old))
-        (-> report
-            (update :tx-data conj (datom (.-e old) (.-a old) (.-v old) tx false))
-            (transact-report new-datom upsert? old))
+          (and upsert? (some? old))
+          (pa/await (transact-report (update report :tx-data conj (datom (.-e old) (.-a old) (.-v old) tx false))
+                                     new-datom upsert? old #?@(:cljs [opts])))
 
-        :else (transact-report report new-datom upsert? old)))))
+          :else (pa/await (transact-report report new-datom upsert? old #?@(:cljs [opts])))))))))
 
 (defn- transact-retract-datom
   ([report] report)
@@ -1481,85 +1527,94 @@
 
 (defn- temporal-entry
   "The entry the history index holds for exactly this `[e a v tx added]`, or nil."
-  [db ^Datom d added?]
-  (let [probe (dd/datom (.-e d) (.-a d) (.-v d) (datom-tx d) (boolean added?))]
-    (some (fn [^Datom x] (when (zero? (dd/cmp-temporal-datoms-eavt-quick probe x)) x))
-          (di/-slice (:temporal-eavt db) d d :eavt))))
+  [db ^Datom d added? #?@(:cljs [opts])]
+  (async+sync
+   #?(:clj true :cljs (nil? opts))
+   (let [probe (dd/datom (.-e d) (.-a d) (.-v d) (datom-tx d) (boolean added?))]
+     (some (fn [^Datom x] (when (zero? (dd/cmp-temporal-datoms-eavt-quick probe x)) x))
+           (pa/await (exact-slice (:temporal-eavt db) d d #?@(:cljs [opts])))))))
 
 (defn- set-temporal-entry
   "Make the three history indexes hold `d` or not. An entry the database held
    before the transaction is never removed."
-  [db db-before a-ident ^Datom d want? indexing?]
-  (let [present (temporal-entry db d (datom-added d))
-        op-count (:op-count db)]
-    (cond
-      (and want? (not present))
-      (cond-> db
-        true (update :temporal-eavt #(di/-temporal-insert % d :eavt op-count))
-        (effects/enabled? db) (effects/emit a-ident :temporal :temporal-insert d nil)
-        true (update :temporal-aevt #(di/-temporal-insert % d :aevt op-count))
-        indexing? (update :temporal-avet #(di/-temporal-insert % d :avet op-count))
-        true (update :op-count inc))
+  [db db-before a-ident ^Datom d want? indexing? #?@(:cljs [opts])]
+  (async+sync
+   #?(:clj true :cljs (nil? opts))
+   (let [present (pa/await (temporal-entry db d (datom-added d) #?@(:cljs [opts])))
+         op-count (:op-count db)]
+     (cond
+       (and want? (not present))
+       (cond-> db
+         true (write-index :temporal-eavt di/-temporal-insert opts d :eavt op-count)
+         (effects/enabled? db) (effects/emit a-ident :temporal :temporal-insert d nil)
+         true (write-index :temporal-aevt di/-temporal-insert opts d :aevt op-count)
+         indexing? (write-index :temporal-avet di/-temporal-insert opts d :avet op-count)
+         true (update :op-count inc))
 
-      (and (not want?) present (nil? (temporal-entry db-before d (datom-added d))))
-      (cond-> db
-        true (update :temporal-eavt #(di/-remove % present :eavt op-count))
-        (effects/enabled? db) (effects/emit a-ident :temporal :remove present nil)
-        true (update :temporal-aevt #(di/-remove % present :aevt op-count))
-        true (update :temporal-avet #(di/-remove % present :avet op-count))
-        true (update :op-count inc))
+       (and (not want?) present (nil? (pa/await (temporal-entry db-before d (datom-added d) #?@(:cljs [opts])))))
+       (cond-> db
+         true (write-index :temporal-eavt di/-remove opts present :eavt op-count)
+         (effects/enabled? db) (effects/emit a-ident :temporal :remove present nil)
+         true (write-index :temporal-aevt di/-remove opts present :aevt op-count)
+         true (write-index :temporal-avet di/-remove opts present :avet op-count)
+         true (update :op-count inc))
 
-      :else db)))
+       :else db))))
 
 (defn- net-key
   "Bring what the transaction left for one re-written key `k` to its net effect.
    Returns `[db net]`, the second being what `:tx-data` reports for the key:
    the datom now current, the retraction of the one that was, or nil when the
    key ends as it began."
-  [db db-before a-ident ^Datom k {:keys [^Datom before hd]} tx]
-  (let [e (.-e k) a (.-a k) v (.-v k)
-        ^Datom after (current-datom db e a v)
-        indexing? (dbu/indexing? db a-ident)
-        multi? (dbu/multival? db a-ident)
-        hist? (history-kept? db a-ident)
-        created? (and (nil? before) (some? after))
-        removed? (and (some? before) (nil? after))
-        kept? (and (some? before) (some? after))
+  [db db-before a-ident ^Datom k {:keys [^Datom before hd]} tx #?@(:cljs [opts])]
+  (async+sync
+   #?(:clj true :cljs (nil? opts))
+   (let [e (.-e k) a (.-a k) v (.-v k)
+         ^Datom after (pa/await (current-datom db e a v #?@(:cljs [opts])))
+         indexing? (dbu/indexing? db a-ident)
+         multi? (dbu/multival? db a-ident)
+         hist? (history-kept? db a-ident)
+         created? (and (nil? before) (some? after))
+         removed? (and (some? before) (nil? after))
+         kept? (and (some? before) (some? after))
         ;; a value that is current again keeps the transaction it came from.
         ;; Two op-counts: the hitchhiker tree orders buffered operations by
         ;; them, and the removal has to run first.
-        db (if (and kept? (not= (datom-tx before) (datom-tx after)))
-             (let [oc (:op-count db) oc' (inc oc)]
-               (cond-> db
-                 true (update :eavt #(-> % (di/-remove after :eavt oc) (di/-insert before :eavt oc')))
-                 (effects/enabled? db) (effects/emit a-ident :current :remove after nil)
-                 (effects/enabled? db) (effects/emit a-ident :current :insert before nil)
-                 true (update :aevt #(-> % (di/-remove after :aevt oc) (di/-insert before :aevt oc')))
-                 indexing? (update :avet #(-> % (di/-remove after :avet oc) (di/-insert before :avet oc')))
-                 true (update :op-count + 2)))
-             db)
-        db (if hist?
-             (cond-> db
-               true (set-temporal-entry db-before a-ident (dd/datom e a v tx true)
-                                        (and created? (not multi?))
-                                        indexing?)
-               true (set-temporal-entry db-before a-ident (dd/datom e a v tx false)
-                                        removed? indexing?)
+         db (if (and kept? (not= (datom-tx before) (datom-tx after)))
+              (let [oc (:op-count db) oc' (inc oc)]
+                (cond-> db
+                  true (-> (write-index :eavt di/-remove opts after :eavt oc)
+                           (write-index :eavt di/-insert opts before :eavt oc'))
+                  (effects/enabled? db) (effects/emit a-ident :current :remove after nil)
+                  (effects/enabled? db) (effects/emit a-ident :current :insert before nil)
+                  true (-> (write-index :aevt di/-remove opts after :aevt oc)
+                           (write-index :aevt di/-insert opts before :aevt oc'))
+                  indexing? (-> (write-index :avet di/-remove opts after :avet oc)
+                                (write-index :avet di/-insert opts before :avet oc'))
+                  true (update :op-count + 2)))
+              db)
+         db (if hist?
+              (cond-> db
+                true (as-> tree (pa/await (set-temporal-entry tree db-before a-ident (dd/datom e a v tx true)
+                                                              (and created? (not multi?))
+                                                              indexing? #?@(:cljs [opts]))))
+                true (as-> tree (pa/await (set-temporal-entry tree db-before a-ident (dd/datom e a v tx false)
+                                                              removed? indexing? #?@(:cljs [opts]))))
                ;; the assertion a retraction closes
-               removed? (set-temporal-entry db-before a-ident before true indexing?)
+                removed? (as-> tree (pa/await (set-temporal-entry tree db-before a-ident before true indexing? #?@(:cljs [opts]))))
                ;; a retraction the transaction took back wrote that assertion
                ;; too; `set-temporal-entry` keeps it if it was there before
-               kept? (set-temporal-entry db-before a-ident before false indexing?))
-             db)
+                kept? (as-> tree (pa/await (set-temporal-entry tree db-before a-ident before false indexing? #?@(:cljs [opts])))))
+              db)
         ;; the stored datoms are hashed: under `:schema-flexibility :read` two
         ;; values can be one key and still hash apart (1 and 1.0)
-        net-hash (cond created? (hash after)
-                       removed? (if hist? 0 (- (hash before)))
-                       :else 0)]
-    [(update db :hash + (- net-hash hd))
-     (cond created? after
-           removed? (dd/datom e a (.-v before) tx false)
-           :else nil)]))
+         net-hash (cond created? (hash after)
+                        removed? (if hist? 0 (- (hash before)))
+                        :else 0)]
+     [(update db :hash + (- net-hash hd))
+      (cond created? after
+            removed? (dd/datom e a (.-v before) tx false)
+            :else nil)])))
 
 (defn- net-tx-data
   "`:tx-data` with every netted key reduced to its net entry, at the place of
@@ -1617,44 +1672,43 @@
    differ (`1` and `1.0` under `:db.type/any` or `:schema-flexibility :read`)
    are netted as one key; which of them history keeps is then the first one
    written."
-  [{:keys [db-before db-after] :as report}]
-  (let [touched (::touched report)
-        schema-entities (::schema-entities report)
-        report (dissoc report ::touched ::schema-entities ::as-written ::rewritten)]
-    (if (empty? touched)
-      report
-      (let [tx (current-tx report)
-            old-schema (dbi/-schema db-before)
-            new-schema (dbi/-schema db-after)
-            written-idents (into #{} (mapcat (fn [e] [(get old-schema e) (get new-schema e)]))
-                                 schema-entities)
-            attr-refs? (:attribute-refs? (dbi/-config db-after))
-            ident-of (fn [^Datom k]
-                       (let [a (.-a k)]
-                         (cond
-                           (and attr-refs? (contains? schema-entities a)) nil
-                           attr-refs? (get (:ref-ident-map db-after) a)
-                           :else a)))
-            [db net] (reduce (fn [[db net] [^Datom k entry]]
-                               (let [ident (when (:net? entry) (ident-of k))]
-                                 (if (and ident (not (contains? written-idents ident)))
-                                   ;; `net-key` first looks the key up, and
-                                   ;; changes nothing before that. Where the
-                                   ;; index cannot compare the key with what
-                                   ;; it holds now (two unequal maps of equal
-                                   ;; hash), the key is left as written.
-                                   (if-let [[db n] (try (net-key db db-before ident k entry tx)
-                                                        (catch ExceptionInfo ex
-                                                          (when-not (= :datahike/incomparable-values
-                                                                       (:error (ex-data ex)))
-                                                            (throw ex))))]
-                                     [db (assoc net k n)]
-                                     [db net])
-                                   [db net])))
-                             [db-after (sorted-map-by cmp-keys)]
-                             touched)]
-        (cond-> (assoc report :db-after db)
-          (seq net) (update :tx-data #(net-tx-data db % net)))))))
+  [{:keys [db-before db-after] :as report} #?@(:cljs [opts])]
+  (async+sync
+   #?(:clj true :cljs (nil? opts))
+   (let [touched (::touched report)
+         schema-entities (::schema-entities report)
+         report (dissoc report ::touched ::schema-entities ::as-written ::rewritten)]
+     (if (empty? touched)
+       report
+       (let [tx (current-tx report)
+             old-schema (dbi/-schema db-before)
+             new-schema (dbi/-schema db-after)
+             written-idents (into #{} (mapcat (fn [e] [(get old-schema e) (get new-schema e)]))
+                                  schema-entities)
+             attr-refs? (:attribute-refs? (dbi/-config db-after))
+             ident-of (fn [^Datom k]
+                        (let [a (.-a k)]
+                          (cond
+                            (and attr-refs? (contains? schema-entities a)) nil
+                            attr-refs? (get (:ref-ident-map db-after) a)
+                            :else a)))
+             [db net] (loop [db db-after net (sorted-map-by cmp-keys) entries (seq touched)]
+                        (if-let [[k entry] (first entries)]
+                          (let [ident (when (:net? entry) (ident-of k))
+                               ;; Leave an incomparable key as written. The first
+                               ;; lookup in net-key precedes all mutations.
+                                result (when (and ident (not (contains? written-idents ident)))
+                                         (try
+                                           (pa/await (net-key db db-before ident k entry tx #?@(:cljs [opts])))
+                                           (catch ExceptionInfo ex
+                                             (when-not (= :datahike/incomparable-values (:error (ex-data ex)))
+                                               (throw ex)))))]
+                            (if result
+                              (recur (first result) (assoc net k (second result)) (next entries))
+                              (recur db net (next entries))))
+                          [db net]))]
+         (cond-> (assoc report :db-after db)
+           (seq net) (update :tx-data #(net-tx-data db % net))))))))
 
 (defn- retract-components [db datoms]
   (into #{} (comp
@@ -1822,35 +1876,42 @@
         {:new-report (allocate-eid updated-report resolved-eid new-eid)
          :new-entities (explode db new-entity)}))))
 
-(defn compare-and-swap [db report op-vec]
-  (let [[_ e a ov nv] op-vec
-        e (dbu/entid-strict db e)
-        _ (dbu/validate-attr a op-vec db)
-        nv (if (dbu/ref? db a) (dbu/entid-strict db nv) nv)
-        datoms (dbi/search db [e a])]
-    (if (nil? ov)
-      (if (empty? datoms)
-        [(transact-add report [:db/add e a nv]) []]
-        (log/raise ":db.fn/cas failed on datom [" e " " a " " (if (dbu/multival? db a) (map :v datoms) (:v (first datoms))) "], expected nil"
-                   {:error :transact/cas, :old (if (dbu/multival? db a) datoms (first datoms)), :expected ov, :new nv}))
-      (let [ov (if (dbu/ref? db a) (dbu/entid-strict db ov) ov)]
-        (validate-val nv op-vec db)
-        (if (dbu/multival? db a)
+(defn compare-and-swap
+  #?(:cljs ([db report op-vec] (compare-and-swap db report op-vec nil)))
+  ([db report op-vec #?@(:cljs [opts])]
+   (async+sync
+    #?(:clj true :cljs (nil? opts))
+    (let [[_ e a ov nv] op-vec
+          e (pa/await (dbu/entid-strict db e #?@(:cljs [nil opts])))
+          _ (dbu/validate-attr a op-vec db)
+          nv (if (dbu/ref? db a) (pa/await (dbu/entid-strict db nv #?@(:cljs [nil opts]))) nv)
+          datoms #?(:clj (dbi/search db [e a])
+                    :cljs (if opts
+                            (pa/await (dbi/datoms db :eavt [e (dbu/attr-ref-or-ident db a)] opts))
+                            (dbi/search db [e a])))]
+      (if (nil? ov)
+        (if (empty? datoms)
+          [(pa/await (transact-add report [:db/add e a nv] #?@(:cljs [opts]))) []]
+          (log/raise ":db.fn/cas failed on datom [" e " " a " " (if (dbu/multival? db a) (map :v datoms) (:v (first datoms))) "], expected nil"
+                     {:error :transact/cas, :old (if (dbu/multival? db a) datoms (first datoms)), :expected ov, :new nv}))
+        (let [ov (if (dbu/ref? db a) (pa/await (dbu/entid-strict db ov #?@(:cljs [nil opts]))) ov)]
+          (validate-val nv op-vec db)
+          (if (dbu/multival? db a)
           ;; `a=`: CAS asks "is the stored value the one I expected", and the
           ;; INDEX says two equal-content arrays are one value. With `=` this
           ;; succeeded only when the caller passed back the very object it read
           ;; out of the database — a value reconstructed from the wire, a file
           ;; or another process failed the compare-and-swap with nothing wrong.
-          (if (some (fn [^Datom d] (arr/a= (.-v d) ov)) datoms)
-            [(transact-add report [:db/add e a nv]) []]
-            (log/raise ":db.fn/cas failed on datom [" e " " a " " (map :v datoms) "], expected " ov
-                       {:error :transact/cas, :old datoms, :expected ov, :new nv}))
-          (let [v (:v (first datoms))]
+            (if (some (fn [^Datom d] (arr/a= (.-v d) ov)) datoms)
+              [(pa/await (transact-add report [:db/add e a nv] #?@(:cljs [opts]))) []]
+              (log/raise ":db.fn/cas failed on datom [" e " " a " " (map :v datoms) "], expected " ov
+                         {:error :transact/cas, :old datoms, :expected ov, :new nv}))
+            (let [v (:v (first datoms))]
             ;; `a=` here too — see the card-many arm above
-            (if (arr/a= v ov)
-              [(transact-add report [:db/add e a nv]) []]
-              (log/raise ":db.fn/cas failed on datom [" e " " a " " v "], expected " ov
-                         {:error :transact/cas, :old (first datoms), :expected ov, :new nv}))))))))
+              (if (arr/a= v ov)
+                [(pa/await (transact-add report [:db/add e a nv] #?@(:cljs [opts]))) []]
+                (log/raise ":db.fn/cas failed on datom [" e " " a " " v "], expected " ov
+                           {:error :transact/cas, :old (first datoms), :expected ov, :new nv}))))))))))
 
 (def ^:dynamic ^:no-doc *expansion-remaining* nil)
 
@@ -1964,19 +2025,9 @@
        (contains? filtered-tx-ids (datom-tx d)))
      datoms)))
 
-(defn apply-db-op [db report op-vec]
-  (let [[op e a v] op-vec
-        ;; The resolved datom delta intentionally cannot represent operations
-        ;; such as purge, which remove history without asserting retractions.
-        ;; Preserve the operation kinds actually interpreted by the transactor
-        ;; so writer-side transaction predicates can distinguish an ordinary
-        ;; delta-local write from one that requires a wider snapshot audit.
-        ;; Recording happens here (rather than at API input) so operations
-        ;; returned by transaction functions are included as well.
-        report (update report :datahike/tx-ops (fnil conj #{}) op)]
+(defn- apply-other-op [db report op-vec]
+  (let [[op e a v] op-vec]
     (case op
-
-      :db/add [(transact-add report op-vec) []]
 
       :db/retract (if-some [e (dbu/entid db e)]
                     (let [a (dbu/normalize-and-validate-attr a op-vec db)
@@ -2077,10 +2128,6 @@
                                       {:error :transact/ensure :operation op :tx-data op-vec})
                            [report []]))
 
-      :db.fn/cas (compare-and-swap db report op-vec)
-
-      :db/cas (compare-and-swap db report op-vec)
-
       :db.fn/call (let [[_ f & args] op-vec]
                     [report (apply f db args)])
 
@@ -2106,6 +2153,25 @@
                         " or an ident corresponding to an installed transaction function"
                         " (e.g. {:db/ident <keyword> :db/fn <Ifn>}, usage of :db/ident requires {:db/unique :db.unique/identity} in schema)")
                    {:error :transact/syntax, :operation op, :tx-data op-vec})))))
+
+(defn apply-db-op
+  #?(:cljs ([db report op-vec] (apply-db-op db report op-vec nil)))
+  ([db report op-vec #?@(:cljs [opts])]
+   (let [op (first op-vec)
+        ;; The resolved datom delta intentionally cannot represent operations
+        ;; such as purge, which remove history without asserting retractions.
+        ;; Preserve the operation kinds actually interpreted by the transactor
+        ;; so writer-side transaction predicates can distinguish an ordinary
+        ;; delta-local write from one that requires a wider snapshot audit.
+        ;; Recording happens here (rather than at API input) so operations
+        ;; returned by transaction functions are included as well.
+         report (update report :datahike/tx-ops (fnil conj #{}) op)]
+     (case op
+       :db/add (async+sync
+                #?(:clj true :cljs (nil? opts))
+                [(pa/await (transact-add report op-vec #?@(:cljs [opts]))) []])
+       (:db.fn/cas :db/cas) (compare-and-swap db report op-vec #?@(:cljs [opts]))
+       (apply-other-op db report op-vec)))))
 
 (defn- validate-cross-tx-vt-windows!
   "Cross-tx vf<vt guard. For each prior tx-entity that received a
@@ -2713,181 +2779,213 @@
       (tracking/validate-options! (:track-dependencies tx-options))))
   tx-options)
 
+#?(:cljs
+   (defn- unsupported! [operation]
+     (throw (ex-info "Operation needs a resident transaction evaluator"
+                     {:error :transact/unsupported-async :operation operation}))))
+
+#?(:cljs
+   (defn- check-suspendable-op! [db entity]
+     ;; Gate expanded operations too. A map can introduce nested operations.
+     (cond
+       (map? entity)
+       (when (or (ds/schema-entity? entity)
+                 (sequential? (:db/id entity)) (and (keyword? (:db/id entity)) (not (tx-id? (:db/id entity))))
+                 (some #(dbu/is-attr? db % :db.unique/identity) (keys (dissoc entity :db/id))))
+         (unsupported! :entity-lookup))
+
+       (sequential? entity)
+       (let [[op _ a] entity
+             ident (dbu/attr-ident db a)]
+         (when-not (#{:db/add :db.fn/cas :db/cas} op) (unsupported! op))
+         (when (or (ds/schema-attr? ident) (ds/entity-spec-attr? ident)
+                   (ds/secondary-index-attr? ident) (vt-meta-attr? ident))
+           (unsupported! :schema-or-valid-time)))
+
+       :else (unsupported! :entity))))
+
 (defn ^:no-doc transact-tx-data-internal
-  [{:keys [db-before] :as initial-report} initial-es tx-options prepared]
-  #?(:clj (when prepared (admission/check! prepared db-before initial-es))
-     :cljs (when prepared (throw (ex-info "Prepared AVET admission requires the JVM." {}))))
-  (validate-tx-options! tx-options)
-  (when-not (or (nil? initial-es)
-                (sequential? initial-es))
-    (log/raise "Bad transaction data " initial-es ", expected sequential collection"
-               {:error :transact/syntax, :tx-data initial-es}))
-  (let [initial-report #?(:clj (if prepared
-                                 (assoc initial-report :db-after (admission/prepare-db prepared db-before))
-                                 initial-report)
-                          :cljs initial-report)
-        has-tuples? (seq (dbi/-attrs-by (:db-after initial-report) :db.type/tuple))
-        initial-es' (if has-tuples?
-                      (interleave initial-es (repeat ::flush-tuples))
-                      initial-es)
-        initial-report (-> initial-report
+  #?(:cljs ([report es tx-options prepared]
+            (transact-tx-data-internal report es tx-options prepared nil)))
+  ([{:keys [db-before] :as initial-report} initial-es tx-options prepared #?@(:cljs [opts])]
+   (async+sync
+    #?(:clj true :cljs (nil? opts))
+    #?(:clj (when prepared (admission/check! prepared db-before initial-es))
+       :cljs (when prepared (throw (ex-info "Prepared AVET admission requires the JVM." {}))))
+    (validate-tx-options! tx-options)
+    (when-not (or (nil? initial-es)
+                  (sequential? initial-es))
+      (log/raise "Bad transaction data " initial-es ", expected sequential collection"
+                 {:error :transact/syntax, :tx-data initial-es}))
+    (let [initial-report #?(:clj (if prepared
+                                   (assoc initial-report :db-after (admission/prepare-db prepared db-before))
+                                   initial-report)
+                            :cljs initial-report)
+          has-tuples? (seq (dbi/-attrs-by (:db-after initial-report) :db.type/tuple))
+          initial-es' (if has-tuples?
+                        (interleave initial-es (repeat ::flush-tuples))
+                        initial-es)
+          #?@(:cljs [stamp (pa/await (tx-instant db-before opts))])
+          initial-report (-> initial-report
                            ;; marked again by the caller when finished
-                           (update :db-after db/without-snapshot)
-                           (update :db-after tracking/enroll (:track-dependencies tx-options))
-                           (update :datahike/tx-ops #(or % #{}))
-                           (update :tx-meta
-                                   #(merge {:db/txInstant (next-tx-instant db-before)} %)))
+                             (update :db-after db/without-snapshot)
+                             (update :db-after tracking/enroll (:track-dependencies tx-options))
+                             (update :datahike/tx-ops #(or % #{}))
+                             (update :tx-meta
+                                     #(merge {:db/txInstant  #?(:clj (next-tx-instant db-before) :cljs stamp)} %)))
         ;; Reject zero-width or reverse valid-time windows. A tx
         ;; with `:db.valid/from >= :db.valid/to` would produce a
         ;; tx-entity that no `d/valid-at` query can ever match
         ;; (the AVET predicate is `vf <= at < vt`, unsatisfiable
         ;; when from >= to) — a silent data-quality bug. Throw at
         ;; the transactor so it surfaces immediately.
-        _ (let [tm (:tx-meta initial-report)
-                vf (:db.valid/from tm)
-                vt (:db.valid/to tm)]
-            (when (and vf vt (not (bp/date-before? vf vt)))
-              (log/raise (str "Invalid valid-time window: :db.valid/from "
-                              "must be strictly before :db.valid/to "
-                              "(got from=" vf ", to=" vt ")")
-                         {:error :transact/invalid-valid-times
-                          :db.valid/from vf
-                          :db.valid/to vt})))
-        meta-entities (flush-tx-meta initial-report)]
-    (loop [report (update initial-report :db-after db/db-transient)
-           es (if (dbi/-keep-history? db-before)
-                (concat meta-entities
-                        initial-es')
-                initial-es')]
-      (when (and *expansion-remaining* (seq es))
-        (spend-expansion! *expansion-remaining*))
-      (let [[entity & entities] es
-            {:keys [tempids db-after]} report
-            db db-after]
-        (cond
-          (and (empty? es) (or (::touched report) (::schema-entities report)
-                               (::as-written report)))
+          _ (let [tm (:tx-meta initial-report)
+                  vf (:db.valid/from tm)
+                  vt (:db.valid/to tm)]
+              (when (and vf vt (not (bp/date-before? vf vt)))
+                (log/raise (str "Invalid valid-time window: :db.valid/from "
+                                "must be strictly before :db.valid/to "
+                                "(got from=" vf ", to=" vt ")")
+                           {:error :transact/invalid-valid-times
+                            :db.valid/from vf
+                            :db.valid/to vt})))
+          meta-entities (flush-tx-meta initial-report)]
+      (loop [report (update initial-report :db-after db/db-transient)
+             es (if (dbi/-keep-history? db-before)
+                  (concat meta-entities
+                          initial-es')
+                  initial-es')]
+        (when (and *expansion-remaining* (seq es))
+          (spend-expansion! *expansion-remaining*))
+        (let [[entity & entities] es
+              {:keys [tempids db-after]} report
+              db db-after]
+          #?(:cljs (when (and opts (some? entity)) (check-suspendable-op! db entity)))
+          (cond
+            (and (empty? es) (or (::touched report) (::schema-entities report)
+                                 (::as-written report)))
           ;; `::rewritten`: some key was written more than once. Without it
           ;; there is nothing to net, whatever was tracked.
-          (recur (if (or (::as-written report) (not (::rewritten report)))
-                   (dissoc report ::touched ::schema-entities ::as-written ::rewritten)
-                   (net-transaction report))
-                 es)
+            (recur (if (or (::as-written report) (not (::rewritten report)))
+                     (dissoc report ::touched ::schema-entities ::as-written ::rewritten)
+                     (pa/await (net-transaction report #?@(:cljs [opts]))))
+                   es)
 
           ;; `:db/ensure` is checked against the entity as the transaction
           ;; leaves it — every other operation applied and the
           ;; transaction netted — so its checks run last.
-          (and (empty? es) (seq (::deferred-ensure report)))
-          (recur (-> report (dissoc ::deferred-ensure) (assoc ::ensuring true))
-                 (::deferred-ensure report))
+            (and (empty? es) (seq (::deferred-ensure report)))
+            (recur (-> report (dissoc ::deferred-ensure) (assoc ::ensuring true))
+                   (::deferred-ensure report))
 
-          (and (empty? es) (::ensuring report))
-          (recur (dissoc report ::ensuring) es)
+            (and (empty? es) (::ensuring report))
+            (recur (dissoc report ::ensuring) es)
 
-          (empty? es)
-          (let [transitions (schema-transitions report)]
+            (empty? es)
+            (let [transitions (schema-transitions report)]
             ;; Cross-tx vf<vt validation: any prior tx-entity touched
             ;; by this commit's vt-meta writes is checked against the
             ;; final combined state. Throws on invalid window. The
             ;; ::pending-vt-validation bookkeeping is stripped before
             ;; the report exits, matching the ::queued-tuples cleanup
             ;; discipline.
-            (validate-cross-tx-vt-windows! report)
+              (validate-cross-tx-vt-windows! report)
             ;; Deferred schema validation on the RESULTING state — covers
             ;; raw datom vectors, retracts and any datom order uniformly
             ;; (check-schema-update only sees the entity-map path).
-            (validate-ident-renames! report)
-            (validate-schema-changes! report tx-options prepared transitions)
-            (-> report
+              (validate-ident-renames! report)
+              (validate-schema-changes! report tx-options prepared transitions)
+              (-> report
                 ;; Index-backfill migration for :db/index / :db/unique
                 ;; enabled on existing attributes — must run while
                 ;; :db-after is still transient.
-                (cond-> transitions (backfill-enabled-indices prepared transitions))
-                (dissoc ::new-unique-checks)
+                  (cond-> transitions (backfill-enabled-indices prepared transitions))
+                  (dissoc ::new-unique-checks)
                 ;; The inverse transition is equally atomic: remove the full
                 ;; current AVET slice before this database value is published.
-                (cond-> transitions (remove-disabled-indices transitions))
-                (dissoc ::pending-vt-validation)
-                (assoc-in [:tempids :db/current-tx] (current-tx report))
-                (update-in [:db-after :max-tx] inc)
-                (update :db-after db/db-persistent!)
-                (update :db-after finalize-secondary-indices)
-                (#?(:clj (fn [report] (admission/finish prepared report))
-                    :cljs identity))
-                (update :db-after #(tracking/schema-transition db-before %))))
+                  (cond-> transitions (remove-disabled-indices transitions))
+                  (dissoc ::pending-vt-validation)
+                  (assoc-in [:tempids :db/current-tx] (current-tx report))
+                  (update-in [:db-after :max-tx] inc)
+                  (update :db-after db/db-persistent!)
+                  (update :db-after finalize-secondary-indices)
+                  (#?(:clj (fn [report] (admission/finish prepared report))
+                      :cljs identity))
+                  (update :db-after #(tracking/schema-transition db-before %))))
 
-          (nil? entity)
-          (recur report entities)
+            (nil? entity)
+            (recur report entities)
 
-          (= ::flush-tuples entity)
-          (if (contains? report ::queued-tuples)
-            (recur
-             (dissoc report ::queued-tuples)
-             (concat (flush-tuples report) entities))
-            (recur report entities))
+            (= ::flush-tuples entity)
+            (if (contains? report ::queued-tuples)
+              (recur
+               (dissoc report ::queued-tuples)
+               (concat (flush-tuples report) entities))
+              (recur report entities))
 
-          (map? entity)
-          (let [{:keys [new-report new-entities retry? old-eid upserted-eid]} (entity-map->op-vec db report entity)]
-            (if retry?
-              (retry-with-tempid initial-report report initial-es old-eid upserted-eid tx-options prepared)
-              (recur new-report (concat new-entities entities))))
+            (map? entity)
+            (let [{:keys [new-report new-entities retry? old-eid upserted-eid]} (entity-map->op-vec db report entity)]
+              (if retry?
+                (retry-with-tempid initial-report report initial-es old-eid upserted-eid tx-options prepared)
+                (recur new-report (concat new-entities entities))))
 
-          (sequential? entity)
-          (let [[op e a v] entity]
-            (when (dbu/tuple? db a)
-              (check-tuple db entity))
-            (cond
+            (sequential? entity)
+            (let [[op e a v] entity]
+              (when (dbu/tuple? db a)
+                (check-tuple db entity))
+              (cond
 
-              (tx-id? e)
-              (recur (allocate-eid report e (current-tx report)) (cons [op (current-tx report) a v] entities))
+                (tx-id? e)
+                (recur (allocate-eid report e (current-tx report)) (cons [op (current-tx report) a v] entities))
 
-              (and (dbu/ref? db a) (tx-id? v))
-              (recur (allocate-eid report v (current-tx report)) (cons [op e a (current-tx report)] entities))
+                (and (dbu/ref? db a) (tx-id? v))
+                (recur (allocate-eid report v (current-tx report)) (cons [op e a (current-tx report)] entities))
 
-              (tempid? e)
-              (let [allocated-eid (get tempids e)]
-                (cond
-                  (= op :db/add)
-                  (let [upserted-eid (when (dbu/is-attr? db a :db.unique/identity)
-                                       (:e (first (dbi/datoms db :avet [a v]))))]
-                    (if (and upserted-eid allocated-eid (not= upserted-eid allocated-eid))
-                      (retry-with-tempid initial-report report initial-es e upserted-eid tx-options prepared)
-                      (let [eid (or upserted-eid allocated-eid (next-eid db))]
-                        (recur (allocate-eid report e eid) (cons [op eid a v] entities)))))
+                (tempid? e)
+                (let [allocated-eid (get tempids e)]
+                  (cond
+                    (= op :db/add)
+                    (let [upserted-eid (when (dbu/is-attr? db a :db.unique/identity)
+                                         (:e (first (pa/await (dbi/datoms db :avet [a v] #?@(:cljs [opts]))))))]
+                      (if (and upserted-eid allocated-eid (not= upserted-eid allocated-eid))
+                        (do #?(:cljs (when opts (unsupported! :tempid-retry)))
+                            (retry-with-tempid initial-report report initial-es e upserted-eid tx-options prepared))
+                        (let [eid (or upserted-eid allocated-eid (next-eid db))]
+                          (recur (allocate-eid report e eid) (cons [op eid a v] entities)))))
 
-                  (contains? #{:db/retract :db.fn/retractAttribute
-                               :db/retractEntity :db.fn/retractEntity} op)
-                  (if allocated-eid
-                    (recur report (cons (into [op allocated-eid] (nnext entity)) entities))
-                    (log/raise "Cannot retract an unresolved tempid: " e
-                               {:error :transact/syntax, :op entity}))
+                    (contains? #{:db/retract :db.fn/retractAttribute
+                                 :db/retractEntity :db.fn/retractEntity} op)
+                    (if allocated-eid
+                      (recur report (cons (into [op allocated-eid] (nnext entity)) entities))
+                      (log/raise "Cannot retract an unresolved tempid: " e
+                                 {:error :transact/syntax, :op entity}))
 
-                  :else
-                  (log/raise "Can't use tempid in '" entity "'. Tempids are allowed in :db/add only"
-                             {:error :transact/syntax, :op entity})))
+                    :else
+                    (log/raise "Can't use tempid in '" entity "'. Tempids are allowed in :db/add only"
+                               {:error :transact/syntax, :op entity})))
 
-              (and (dbu/ref? db a) (tempid? v))
-              (if-let [vid (get tempids v)]
-                (recur report (cons [op e a vid] entities))
-                (recur (allocate-eid report v (next-eid db)) es))
+                (and (dbu/ref? db a) (tempid? v))
+                (if-let [vid (get tempids v)]
+                  (recur report (cons [op e a vid] entities))
+                  (recur (allocate-eid report v (next-eid db)) es))
 
-              (and (contains? #{:db.ensure/attrs :db.ensure/preds} op)
-                   (not (::ensuring report)))
-              (recur (update report ::deferred-ensure (fnil conj []) entity) entities)
+                (and (contains? #{:db.ensure/attrs :db.ensure/preds} op)
+                     (not (::ensuring report)))
+                (recur (update report ::deferred-ensure (fnil conj []) entity) entities)
 
-              :else
-              (let [[new-report new-entities] (apply-db-op db report entity)]
-                (recur new-report (concat new-entities entities)))))
+                :else
+                (let [[new-report new-entities] (pa/await (apply-db-op db report entity #?@(:cljs [opts])))]
+                  (recur new-report (concat new-entities entities)))))
 
-          (datom? entity)
-          (let [[e a v tx added] entity]
-            (if added
-              (recur (transact-add report [:db/add e a v tx]) entities)
-              (recur (transact-retract-datom report entity true) entities)))
+            (datom? entity)
+            (let [[e a v tx added] entity]
+              (if added
+                (recur (transact-add report [:db/add e a v tx]) entities)
+                (recur (transact-retract-datom report entity true) entities)))
 
-          :else
-          (log/raise "Bad entity type at " entity ", expected map or vector"
-                     {:error :transact/syntax, :tx-data entity}))))))
+            :else
+            (log/raise "Bad entity type at " entity ", expected map or vector"
+                       {:error :transact/syntax, :tx-data entity}))))))))
 
 (defn transact-tx-data
   ([initial-report initial-es] (transact-tx-data initial-report initial-es nil))

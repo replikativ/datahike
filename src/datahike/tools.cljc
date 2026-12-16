@@ -179,6 +179,22 @@
            (async-impl/put! p (error->ex-info val) handler)))))
    :cljs (def throwable-promise async/promise-chan))
 
+#?(:cljs
+   (defn pcps->chan
+     "Run a partial-cps expression for a core.async writer or bulk builder.
+      Deliver errors as channel values for <?-, including foreign rejections.
+      Both callers require a result, so an empty success is a failure."
+     [expr error-key]
+     (let [out (async/promise-chan)
+           fail (fn [e]
+                  (async/put! out (if (instance? js/Error e) e
+                                      (ex-info "Asynchronous index operation failed"
+                                               {:error error-key :cause e}))))]
+       (try
+         (expr (fn [v] (if (nil? v) (fail nil) (async/put! out v))) fail)
+         (catch :default e (fail e)))
+       out)))
+
 (defn delivered!
   "Guard a value taken from an async operation's channel. Returns `v`, or throws
    if the channel closed without delivering one.

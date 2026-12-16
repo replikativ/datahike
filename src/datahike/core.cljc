@@ -131,6 +131,9 @@
 
 ; Changing DB
 
+(defn ^:no-doc initial-report [db tx-meta]
+  (db/map->TxReport {:db-before db :db-after db :tx-data [] :tempids {} :tx-meta tx-meta}))
+
 (defn- with* [db tx-data tx-meta tx-options prepared]
   {:pre [(dbu/db? db)]}
   (if (is-filtered db)
@@ -139,12 +142,7 @@
           report (binding [sec/*secondary-transient-tracker* tracker]
                    (try
                      (dbt/transact-tx-data-internal
-                      (db/map->TxReport
-                       {:db-before db
-                        :db-after  db
-                        :tx-data   []
-                        :tempids   {}
-                        :tx-meta   tx-meta})
+                      (initial-report db tx-meta)
                       tx-data tx-options prepared)
                      (catch #?(:clj Throwable :cljs js/Error) failure
                        (sec/abort-tracked-secondary-transients!)

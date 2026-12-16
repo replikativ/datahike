@@ -1,6 +1,7 @@
 (ns datahike.writing
   "Manage all state changes and access to state of durable store."
-  (:require [datahike.connections :refer [invalidate-store-connections!]]
+  (:require #?(:cljs [is.simm.partial-cps.async :as pa :include-macros true])
+            [datahike.connections :refer [invalidate-store-connections!]]
             [datahike.db :as db]
             [datahike.dependency-tracking :as tracking]
             [datahike.gc-guard :as guard]
@@ -2123,10 +2124,49 @@
            :idx-idents (set new-building)
            :writer writer-config})))))
 
-(defn transact! [old {:keys [tx-data tx-meta tx-options] :as args}]
-  (let [tx-data (if-let [prepare (:datahike.writer/prepare-tx-data args)]
-                  (prepare old)
-                  tx-data)]
+(defn- transaction-data [old {:keys [tx-data] :as args}]
+  (if-let [prepare (:datahike.writer/prepare-tx-data args)]
+    (prepare old)
+    tx-data))
+
+#?(:cljs
+   (defn- bind-primary-storage [db storage]
+     (reduce (fn [db k]
+               (if-let [tree (get db k)]
+                 (assoc db k (di/with-storage :datahike.index/persistent-set tree storage))
+                 db))
+             db primary-index-keys)))
+
+#?(:cljs
+   (defn ^:no-doc transact-async
+     "Evaluate one local writer attempt. Only the commit loop may publish it.
+      Superseded nodes are speculative until publication. On this path leave
+      their reclamation to offline GC, including after a fencing conflict."
+     [old {:keys [tx-meta tx-options] :as args}]
+     (pa/async
+      (let [config (:config old)]
+        (when (or (not= :datahike.index/persistent-set (:index config))
+                  (get-in config [:online-gc :enabled?])
+                  (seq (:secondary-indices old))
+                  (seq (dbi/-attrs-by old :db.type/tuple)))
+          (throw (ex-info "Suspendable transactions require plain persistent sorted indexes and offline GC"
+                          {:error :transact/unsupported-async :operation :configuration}))))
+      (let [storage (get-in old [:store :storage])
+            attempt (when storage
+                      (assoc storage :pending-writes (atom []) :freed-addresses (atom [])
+                             :freed-set (atom #{})))
+            initial (cond-> (core/initial-report old tx-meta)
+                      attempt (update :db-after bind-primary-storage attempt))
+            report (pa/await (dbtx/transact-tx-data-internal
+                              initial (transaction-data old args) tx-options nil {:sync? false}))]
+        (when (and attempt (seq @(:pending-writes attempt)))
+          (throw (ex-info "Unexpected index flush during evaluation"
+                          {:error :transact/premature-flush})))
+        (complete-db-update old (cond-> report
+                                  attempt (update :db-after bind-primary-storage storage)))))))
+
+(defn transact! [old {:keys [tx-meta tx-options] :as args}]
+  (let [tx-data (transaction-data old args)]
     (log/debug :datahike/transact {:tx-count (count tx-data)})
     (log/trace :datahike/transact-detail {:tx-data tx-data :tx-meta tx-meta})
     (let [tx-report (binding [sec/*durable-secondary-write-context* :commit]

@@ -33,19 +33,25 @@
   (atom (cache/lru-cache-factory {} :threshold threshold)))
 
 (defprotocol IIndex
-  "Index reads are synchronous by default. In CLJS the options arity
+  "Index reads and mutations are synchronous by default. In CLJS the options arity
    accepts {:sync? false} to return a partial-cps expression. A slice
    then resolves to a PAsyncSeq or nil. Seeking and advancing the cursor
    may suspend independently. Bounds and comparators are identical in
-   both modes. An index without suspendable reads must reject this mode."
+   both modes. Mutations resolve to the updated index. An index without
+   suspendable operations must reject this mode."
   (-all [index] "Returns a sequence of all datoms in the index")
   (-seq [index] "Returns a sequence of all datoms in the index")
   (-count [index] "Returns the number of datoms in the index")
-  (-insert [index datom index-type op-count] "Inserts a datom into the index")
-  (-temporal-insert [index datom index-type op-count] "Inserts a datom in a history index")
-  (-upsert [index datom index-type op-count old-datom] "Inserts or updates a datom into the index")
-  (-temporal-upsert [index datom index-type op-count old-datom] "Inserts or updates a datom in a history index")
-  (-remove [index datom index-type op-count] "Removes a datom from the index")
+  (-insert [index datom index-type op-count] #?@(:cljs [[index datom index-type op-count opts]])
+    "Inserts a datom into the index")
+  (-temporal-insert [index datom index-type op-count] #?@(:cljs [[index datom index-type op-count opts]])
+    "Inserts a datom in a history index")
+  (-upsert [index datom index-type op-count old-datom] #?@(:cljs [[index datom index-type op-count old-datom opts]])
+    "Inserts or updates a datom into the index")
+  (-temporal-upsert [index datom index-type op-count old-datom] #?@(:cljs [[index datom index-type op-count old-datom opts]])
+    "Inserts or updates a datom in a history index")
+  (-remove [index datom index-type op-count] #?@(:cljs [[index datom index-type op-count opts]])
+    "Removes a datom from the index")
   (-slice [index from to index-type] #?@(:cljs [[index from to index-type opts]])
     "Return a forward slice from the lower through the upper bound.")
   (-rslice [index from to index-type] #?@(:cljs [[index from to index-type opts]])
