@@ -392,6 +392,20 @@
     DEFAULT_SWEEP_MIN_AGE_MS
     DEFAULT_SHARED_SWEEP_MIN_AGE_MS))
 
+;; Collections with a cutoff started in this process, per store id. A cutoff
+;; drops commits older than it from the mark, which durable roots do not
+;; prevent (a `:ref` root keeps its ancestry under the same `remove-before`
+;; gating as a branch). A long reader of old commits — the graph export —
+;; compares this count before and after and fails if it moved. In-process
+;; only, like the guard: a collector in another process is not seen.
+(defonce ^:private cutoff-runs (atom {}))
+
+(defn cutoff-collections
+  "How many collections with a cutoff (`remove-before` after the epoch) this
+   process has started on `store-id`."
+  [store-id]
+  (get @cutoff-runs store-id 0))
+
 (defn gc-storage!
   "Invokes garbage collection on the database by whitelisting currently known branches.
   All db snapshots on these branches before remove-before date will also be
@@ -462,6 +476,8 @@
    (go-try S
            (let [{:keys [config store]} db
                  store-id (ds/canonical-store-id store (:store config))
+                 _ (when (and remove-before (pos? (get-time remove-before)))
+                     (swap! cutoff-runs update store-id (fnil inc 0)))
                  min-age-ms (or min-age-ms (default-min-age-ms config))
                  ;; Cutoff from konserve's monotonic write clock — the SAME
                  ;; source that stamps :last-write. Strictly increasing, so a
