@@ -18,8 +18,9 @@
    already used to open the replica. A serialized physical operation gate avoids
    an older pending subscribe stealing a newer epoch's topic.
 
-   Optional store-header hooks: `:check-header!` (fn [] -> channel) runs before
-   every subscribe and fails it when the server's header is refused;
+   Optional store-header hooks: `:check-header!` (fn [timeout-ms] -> channel)
+   runs before every subscribe and fails it when the server's header is
+   refused or does not arrive within `timeout-ms`;
    `:check-key!` (fn [key value] -> boolean) sees every synchronized key and
    admits the branch head only while the header allows it."
   [{:keys [peer topic strategy] :as opts}]
@@ -109,8 +110,14 @@
               (try
                 (assert-current! controller generation)
                 ;; The store header first: nothing of the store is synchronized
-                ;; again until the server's header has been checked.
-                (when check-header! (<?- (check-header!)))
+                ;; again until the server's header has been checked. Unlike the
+                ;; subscribe below, the fetch is a read with no physical effect
+                ;; on the topic, so it is abandoned -- and the gate released --
+                ;; as soon as this operation times out or is cancelled
+                ;; (superseded or closed), instead of holding the gate until the
+                ;; server answers.
+                (when check-header!
+                  (<?- (bounded! (check-header! handshake-timeout-ms) handshake-timeout-ms result)))
                 (assert-current! controller generation)
                 (<?- (release-owned! controller handshake-timeout-ms))
                 (assert-current! controller generation)

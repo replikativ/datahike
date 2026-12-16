@@ -315,12 +315,17 @@
                   ;; runs on the CALLER's thread and needs no writer at all — which is
                   ;; exactly why the guard lives in the store rather than in the writer.
                   (let [;; The store's header, before the guard is taken and
-                        ;; before any head is read (`checked-store!`).
-                        _        (<?- (sh/checked-store! (:store db) opts))
+                        ;; before any head is read (`checked-store!`), and the
+                        ;; db's create-time settings against it, before anything
+                        ;; is prepared or written: the head this publishes
+                        ;; carries exactly the header's settings.
+                        store    (<?- (sh/checked-store! (:store db) opts))
+                        db       (sh/with-header-settings
+                                   store
+                                   (sh/check-head! store (assoc db :store store)))
                         gc-sid   (ds/canonical-store-id
-                                  (:store db) (get-in db [:config :store]))
+                                  store (get-in db [:config :store]))
                         gc-token (guard/writing! gc-sid)
-                        store (:store db)
                         attempt-id (random-uuid)
                         preparations* (atom {})
                         primary-commit-id* (atom nil)

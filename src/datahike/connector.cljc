@@ -439,23 +439,11 @@
 
 (defn- check-header-fixed-settings!
   "Refuse a reuse whose config names a different value for a create-time
-   setting that `normalize-config` leaves out of the comparison: the store
-   header is the authority, whatever `:allow-unsafe-config` says. A fresh
-   connect refuses the same conflicts (`adopt-create-time-fixed`)."
+   setting than the store header: the header is the authority, whatever
+   `:allow-unsafe-config` says. A fresh connect refuses the same conflicts
+   (`sh/adopt-settings`)."
   [config header]
-  (let [settings (:settings header)
-        fixed-ic (select-keys (:index-config settings) create-time-fixed-index-keys)
-        given-ic (:index-config config)
-        conflicts (into (into {}
-                              (keep (fn [[k v]]
-                                      (when (and (contains? given-ic k) (not= v (get given-ic k)))
-                                        [[:index-config k] {:header v :config (get given-ic k)}])))
-                              fixed-ic)
-                        (keep (fn [k]
-                                (when (and (contains? config k) (contains? settings k)
-                                           (not= (get config k) (get settings k)))
-                                  [k {:header (get settings k) :config (get config k)}])))
-                        store-fixed-record-keys)]
+  (let [conflicts (sh/settings-conflicts config header)]
     (when (seq conflicts)
       (throw (ex-info "The config names create-time settings that differ from the store header's."
                       {:error :datahike.store/header-settings-mismatch
@@ -698,6 +686,18 @@
                                          (throw (sh/legacy-store-error store-config))))
                            raw-store (sh/mark-opened raw-store header)
                            _         (vreset! opened* raw-store)
+                         ;; The header's create-time settings, BEFORE anything is
+                         ;; built from the config (the storage handlers read
+                         ;; :index and :index-config): a setting the caller
+                         ;; omits is the header's, one it gives differently is
+                         ;; refused, with or without :allow-unsafe-config.
+                         ;; Every head this connection publishes carries them.
+                           config    (if header
+                                       (do (when (not= (:index config) (get-in header [:settings :index]))
+                                             (log/warn :datahike/index-mismatch
+                                                       {:stored-index (get-in header [:settings :index])}))
+                                           (sh/adopt-settings config header))
+                                       config)
                          ;; Reserve this connection's node cache BEFORE building
                          ;; storage, and hand it to storage explicitly. The
                          ;; reservation is what lets a sibling branch connecting
@@ -789,10 +789,6 @@
                            _ (warn-incomplete-counts! config stored-db)
                            _ (when-not (:allow-unsafe-config config)
                                (ensure-stored-config-consistency config (:config stored-db)))
-                         ;; The header is the authority for the create-time
-                         ;; settings: `:allow-unsafe-config` skips the check above,
-                         ;; it does not let the caller's values replace them.
-                           config    (merge config (:settings header))
                            conn      (conn-from-db (dsi/stored->db (assoc stored-db :config config) store))]
                        (let [writer (w/create-writer (:writer config) conn)
                              _ (swap! (:wrapped-atom conn) assoc :writer writer)

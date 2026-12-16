@@ -3,6 +3,7 @@
    checked before any branch head is fetched or decoded, by connect, the local
    writer and the GC entry points."
   (:require [clojure.test :refer [deftest testing is]]
+            [clojure.java.io :as io]
             [clojure.core.async :as async]
             [datahike.api :as d]
             [datahike.api.impl :as api-impl]
@@ -88,9 +89,21 @@
           (is (= 0 (:epoch h)))
           (is (string? (get-in h [:created-by :datahike/version])))
           (is (= {:keep-history? true :schema-flexibility :write :attribute-refs? false
-                  :index :datahike.index/persistent-set :crypto-hash? false
-                  :max-string-length 0}
-                 (:settings h)))))
+                  :index :datahike.index/persistent-set
+                  :index-config {:branching-factor 512 :diff-buf-size 0}
+                  :crypto-hash? false :commit-graph? true :fuse-index-roots? false
+                  :max-string-length 0 :max-bytes-length 0 :max-float-array-length 0
+                  :max-double-array-length 0 :max-tuple-string-length 0}
+                 (:settings h))
+              "every create-time setting, the defaults made explicit")
+          (is (= (:settings h) (select-keys (sh/settings {}) sh/settings-keys))
+              "an absent setting and its default are one")))
+      (testing "the first head carries exactly the header's settings"
+        (let [s (raw-store cfg)]
+          (try
+            (is (= (:settings (raw-header cfg))
+                   (select-keys (:config (k/get s :db nil {:sync? true})) sh/settings-keys)))
+            (finally (release-raw cfg s)))))
       (testing "a second create neither succeeds nor writes a second header"
         (let [before (raw-header cfg)]
           (is (= :db-already-exists (:type (thrown-data #(d/create-database cfg)))))
@@ -156,6 +169,25 @@
       (is (= :datahike.store/malformed-header (:error (thrown-data #(d/connect cfg)))))
       (rewrite-header! cfg (constantly "not a map"))
       (is (= :datahike.store/malformed-header (:error (thrown-data #(d/connect cfg)))))
+      (finally (teardown cfg)))))
+
+(deftest settings-without-a-key-are-refused
+  (let [cfg (file-cfg "hdr-settings-key-")]
+    (try
+      (d/create-database cfg)
+      (rewrite-header! cfg #(update % :settings dissoc :commit-graph?))
+      (is (= :datahike.store/malformed-header (:error (thrown-data #(d/connect cfg))))
+          "a header names every create-time setting; none is left to a default")
+      (finally (teardown cfg)))))
+
+(deftest a-header-without-the-dev-format-is-refused
+  (let [cfg (file-cfg "hdr-dev-format-")]
+    (try
+      (d/create-database cfg)
+      (rewrite-header! cfg #(update % :required-capabilities disj sh/dev-format-capability))
+      (let [err (thrown-data #(d/connect cfg))]
+        (is (= :datahike.store/missing-required-capability (:error err)))
+        (is (= #{sh/dev-format-capability} (:missing err))))
       (finally (teardown cfg)))))
 
 (deftest unknown-optional-fields-ignored-and-preserved
@@ -575,9 +607,10 @@
     (try
       (d/create-database cfg)
       (testing ":allow-unsafe-config does not let a connect change a header-fixed setting"
-        (let [conn (d/connect (assoc cfg :keep-history? false :allow-unsafe-config true))]
-          (is (true? (get-in @conn [:config :keep-history?])))
-          (d/release conn)))
+        (let [err (thrown-data #(d/connect (assoc cfg :keep-history? false :allow-unsafe-config true)))]
+          (is (= :config-does-not-match-stored-db (:type err)))
+          (is (= :datahike.store/header-settings-mismatch (:error err)))
+          (is (= {:keep-history? {:header true :config false}} (:conflicts err)))))
       (let [conn (d/connect cfg)]
         (try
           (d/transact conn schema)
@@ -680,3 +713,170 @@
         (is (= :db-does-not-exist (:type (thrown-data #(d/connect cfg)))))
         (is (= 1 @releases) "connect to an empty store"))
       (finally (release-raw cfg s) (ks/delete-store (:store cfg) {:sync? true})))))
+
+;; =============================================================================
+;; Create-time settings: one representation, adopted before anything is built
+;; =============================================================================
+
+(defn- header-of [conn]
+  (:header (sh/opened (:store @(:wrapped-atom conn)))))
+
+(defn- stored-settings [conn branch]
+  (select-keys (:config (k/get (:store @(:wrapped-atom conn)) branch nil {:sync? true}))
+               sh/settings-keys))
+
+(def ^:private long-string (apply str (repeat 5000 "x")))
+
+(deftest a-connect-cannot-add-a-create-time-setting
+  ;; created without value-size caps: unbounded, recorded as 0
+  (let [cfg (dissoc (mem-cfg) :max-string-length)]
+    (try
+      (d/create-database cfg)
+      (testing "a cap the database was created without is a config mismatch, not a new setting"
+        (let [err (thrown-data #(d/connect (assoc cfg :max-string-length 4096)))]
+          (is (= :config-does-not-match-stored-db (:type err)))
+          (is (= {:max-string-length {:header 0 :config 4096}} (:conflicts err)))))
+      (testing "so a transaction under the caller's cap never reaches a head, and the next open succeeds"
+        (let [conn (d/connect cfg)]
+          (try
+            (d/transact conn schema)
+            (d/transact conn [{:name long-string}])
+            (is (= 0 (get-in @conn [:config :max-string-length])))
+            (is (= (:settings (header-of conn)) (stored-settings conn :db)))
+            (finally (d/release conn))))
+        (let [conn (d/connect cfg)]
+          (is (= 1 (count (d/q '[:find ?e :where [?e :name]] @conn))))
+          (d/release conn)))
+      (testing "giving the header's value is no conflict"
+        (d/release (d/connect (assoc cfg :max-string-length 0))))
+      (finally (teardown cfg)))))
+
+(deftest an-omitted-setting-is-the-headers
+  (let [cfg (-> (mem-cfg) (dissoc :max-string-length)
+                (assoc :value-caps :default :index-config {:branching-factor 64}))
+        plain (dissoc cfg :value-caps :index-config)]
+    (try
+      (d/create-database cfg)
+      (let [conn (d/connect plain)]
+        (try
+          (is (= 4096 (get-in @conn [:config :max-string-length])))
+          (is (= {:branching-factor 64 :diff-buf-size 0} (get-in @conn [:config :index-config])))
+          (is (= 64 (:datahike/branching-factor (:store @(:wrapped-atom conn))))
+              "the storage handlers are built from the header's settings")
+          (d/transact conn schema)
+          (is (= :transact/max-length
+                 (:error (thrown-data #(d/transact conn [{:name long-string}]))))
+              "the header's cap is enforced")
+          (testing "a reused connection is handed out under the same rule"
+            (let [again (d/connect plain)]
+              (is (identical? conn again))
+              (d/release again))
+            (is (= :datahike.store/header-settings-mismatch
+                   (:error (thrown-data #(d/connect (assoc plain :max-string-length 100)))))))
+          (finally (d/release conn))))
+      (finally (teardown cfg)))))
+
+(deftest unsafe-config-does-not-add-an-absent-setting
+  ;; created without :commit-graph?, :fuse-index-roots? or :index-config
+  (let [cfg (mem-cfg)]
+    (try
+      (d/create-database cfg)
+      (doseq [[k v] [[:commit-graph? false]
+                     [:fuse-index-roots? true]
+                     [:index-config {:branching-factor 64}]
+                     [:index-config {:diff-buf-size 8}]]]
+        (testing (pr-str k v)
+          (let [err (thrown-data #(d/connect (assoc cfg k v :allow-unsafe-config true)))]
+            (is (= :config-does-not-match-stored-db (:type err)))
+            (is (= :datahike.store/header-settings-mismatch (:error err)))
+            (is (= [k] (keys (:conflicts err)))))))
+      (testing "omitted under :allow-unsafe-config, they are the header's, in every head"
+        (let [conn (d/connect (assoc cfg :allow-unsafe-config true))]
+          (try
+            (is (= (:settings (header-of conn))
+                   (select-keys (:config @conn) sh/settings-keys)))
+            (d/transact conn schema)
+            (d/transact conn [{:name "a"}])
+            (is (= (:settings (header-of conn)) (stored-settings conn :db)))
+            (finally (d/release conn))))
+        ;; (0.8 also persists :allow-unsafe-config itself, so the next open
+        ;; needs it again.)
+        (let [conn (d/connect (assoc cfg :allow-unsafe-config true))]
+          (is (= (:settings (header-of conn)) (stored-settings conn :db)))
+          (d/release conn)))
+      (finally (teardown cfg)))))
+
+(deftest force-branch-publishes-only-the-headers-settings
+  (let [cfg (mem-cfg)]
+    (try
+      (d/create-database cfg)
+      (let [conn (d/connect cfg)]
+        (try
+          (d/transact conn schema)
+          (let [store (:store @(:wrapped-atom conn))
+                stored-keys #(set (map :key (k/keys store {:sync? true})))
+                before (stored-keys)]
+            (testing "a db value with other create-time settings is refused before anything is written"
+              (doseq [db [(assoc-in @conn [:config :keep-history?] false)
+                          (assoc-in @conn [:config :index-config :branching-factor] 64)
+                          (assoc-in @conn [:config :commit-graph?] false)]]
+                (is (= :datahike.store/header-settings-mismatch
+                       (:error (thrown-data #(d/force-branch! db :forced #{:db}))))))
+              (is (= before (stored-keys)))
+              (is (= #{:db} (d/branches conn))))
+            (testing "a db value lacking a setting publishes the header's"
+              (d/force-branch! (update @conn :config dissoc :commit-graph? :max-string-length :index-config)
+                               :forced #{:db})
+              (is (= (:settings (header-of conn)) (stored-settings conn :forced)))))
+          (finally (d/release conn))))
+      (finally (teardown cfg)))))
+
+(defn- copy-store-files!
+  "Replace the files of the store at `to` with those of the store at `from`:
+   another process replacing the database under the same store."
+  [from to]
+  (doseq [f (.listFiles (io/file to)) :when (.isFile ^java.io.File f)]
+    (io/delete-file f))
+  (doseq [f (.listFiles (io/file from)) :when (.isFile ^java.io.File f)]
+    (io/copy f (io/file to (.getName ^java.io.File f)))))
+
+(deftest gc-refuses-a-database-replaced-under-the-same-store
+  (let [cfg (file-cfg "hdr-gc-replaced-")
+        replacement (-> (file-cfg "hdr-gc-replacement-")
+                        (assoc-in [:store :id] (get-in cfg [:store :id]))
+                        (assoc :keep-history? false))]
+    (try
+      (d/create-database cfg)
+      (d/create-database replacement)
+      (let [conn (d/connect cfg)]
+        (try
+          (d/transact conn schema)
+          (dotimes [i 3] (d/transact conn [{:name (str "n" i)}]))
+          ;; the view the background collector works from: no deref
+          (let [db @(:wrapped-atom conn)]
+            (testing "a db value whose settings differ from the header is not collected under"
+              (is (= :datahike.store/header-settings-mismatch
+                     (:error (ex-data (async/<!! (gc/gc-storage! (assoc-in db [:config :keep-history?] false))))))))
+            (testing "a head of another lineage under the same header is refused"
+              (k/update (:store db) :db #(assoc-in % [:meta :datahike/id] (random-uuid)) {:sync? true})
+              (is (= :datahike.store/lineage-changed
+                     (:error (ex-data (async/<!! (gc/gc-storage! db))))))
+              (k/update (:store db) :db #(assoc-in % [:meta :datahike/id] (get-in db [:meta :datahike/id]))
+                        {:sync? true})
+              (is (set? (async/<!! (gc/gc-storage! db))) "the same database collects again"))
+            (testing "a replacement with other :keep-history? is refused by the old connection's collectors"
+              (copy-store-files! (get-in replacement [:store :path]) (get-in cfg [:store :path]))
+              (is (= :datahike.store/header-replaced
+                     (:error (ex-data (async/<!! (gc/gc-storage! db))))))
+              (let [cycles (atom 0)
+                    gc-storage! gc/gc-storage!]
+                (with-redefs [gc/gc-storage! (fn [& args] (swap! cycles inc) (apply gc-storage! args))]
+                  (let [stop (gc/start-background-gc! conn {:interval-ms 10})]
+                    (Thread/sleep 300)
+                    (let [after-first @cycles]
+                      (Thread/sleep 300)
+                      (is (pos? after-first))
+                      (is (= after-first @cycles) "the background collector stopped"))
+                    (stop))))))
+          (finally (d/release conn))))
+      (finally (teardown replacement) (teardown cfg)))))

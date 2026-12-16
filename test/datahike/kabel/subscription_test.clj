@@ -230,3 +230,30 @@
              (let [op (take! started)]
                (head! op {:commit :fresh}) (drain! op)
                (is (= :ready (:status (take! retry))))))))))))
+
+(deftest an-unanswered-header-fetch-releases-the-gate-on-timeout
+  (fixture
+   (fn [{:keys [controller started]}]
+     (let [answers (atom [(a/chan) (a/go true)]) ; the first never answers
+           calls (atom [])
+           controller (assoc controller :check-header!
+                             (fn [timeout-ms]
+                               (swap! calls conj timeout-ms)
+                               (let [answer (first @answers)] (swap! answers rest) answer)))]
+       (is (= :kabel-handshake-timeout
+              (:type (ex-data (take! (sub/subscribe! controller {:epoch 1 :handshake-timeout-ms 200}))))))
+       (sub/subscribe! controller {:epoch 2 :handshake-timeout-ms 1000})
+       (is (some? (take! started)) "a later epoch subscribes: the gate was released")
+       (is (= [200 1000] @calls) "the fetch is bounded by the operation's timeout")))))
+
+(deftest close-during-the-header-fetch-proceeds
+  (fixture
+   (fn [{:keys [controller started]}]
+     (let [fetching (a/promise-chan)
+           controller (assoc controller :check-header!
+                             (fn [_] (a/put! fetching true) (a/chan)))
+           result (sub/subscribe! controller {:epoch 1 :handshake-timeout-ms 60000})]
+       (take! fetching)
+       (is (true? (take! (sub/close! controller))) "close! does not wait for the server's header")
+       (is (= :datahike.kabel/sync-cancelled (:type (ex-data (take! result)))))
+       (is (nil? (a/poll! started)) "nothing was subscribed")))))

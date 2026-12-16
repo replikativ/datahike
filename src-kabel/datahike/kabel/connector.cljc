@@ -96,11 +96,13 @@
 (defn fetch-remote-header
   "The server's store header, fetched and checked BEFORE anything of the store
    is synchronized or decoded: a replica of a format or capability this
-   process does not understand is refused up front."
-  [local-peer peer-id store-id]
+   process does not understand is refused up front. Bounded by `timeout-ms`,
+   for reaching the server and for its reply: kabel waits without limit
+   otherwise."
+  [local-peer peer-id store-id timeout-ms]
   (go-try-
    (let [header (<?- (remote/invoke local-peer peer-id 'datahike.kabel/store-header
-                                    {:store-id store-id}))]
+                                    {:store-id store-id} {:timeout-ms timeout-ms}))]
      (when (instance? #?(:clj Throwable :cljs js/Error) header)
        (throw header))
      (when-not header
@@ -129,7 +131,7 @@
       (:error @guard) false
 
       (= key sh/header-key)
-      (let [h (sh/check-epoch! (:header @guard) (sh/check-header! value))]
+      (let [h (sh/check-unchanged! (:header @guard) (sh/check-header! value))]
         (swap! guard assoc :header h)
         false)
 
@@ -193,6 +195,7 @@
          ;; Extract store UUID for kabel topic from store config
              store-id (:id store-config)
              {:keys [peer-id local-peer]} (:writer config)
+             handshake-timeout-ms (or (:handshake-timeout-ms opts) 120000)
              is-tiered? (= :tiered (:backend store-config))
              _ (log/trace "Connecting via KabelWriter" {:store-id store-id
                                                         :peer-id peer-id
@@ -204,10 +207,15 @@
                  (log/raise "KabelWriter requires :local-peer in writer config"
                             {:type :kabel-missing-local-peer
                              :config (:writer config)}))
+             _ (when-not peer-id
+                 (log/raise "KabelWriter requires :peer-id in writer config"
+                            {:type :kabel-missing-peer-id
+                             :config (:writer config)}))
              _ (when-not store-id
                  (log/raise "KabelWriter requires :id in store config"
                             {:type :kabel-missing-store-id
                              :store-config store-config}))
+             _ (sh/check-branch-name! branch)
 
           ;; `:populate-on-connect? false` is REFUSED rather than ignored, and
           ;; before the store is created or opened, so a refused connect leaves
@@ -230,9 +238,10 @@
           ;; 0. The server's store header, checked before anything of the store
           ;; is opened, synchronized or decoded. Its create-time settings are
           ;; the authority for this replica's config, as for a local connect.
-             remote-header (<?- (fetch-remote-header local-peer peer-id store-id))
+             remote-header (<?- (fetch-remote-header local-peer peer-id store-id
+                                                     handshake-timeout-ms))
              guard (header-guard remote-header)
-             config (merge config (:settings remote-header))
+             config (sh/adopt-settings config remote-header)
 
           ;; 1. Create or connect to store with Datahike handlers
           ;; For initial connection, store may not exist yet (create-store)
@@ -392,7 +401,6 @@
          ;; Bounded: a handshake the server retired (kabel logs
          ;; :pubsub/subscription-retired-before-ready) never completes, and a
          ;; connect must fail then, not wait forever.
-             handshake-timeout-ms (or (:handshake-timeout-ms opts) 120000)
              [_ port] (alts! [handshake-complete-ch (timeout handshake-timeout-ms)])
              _ (when (not= port handshake-complete-ch)
                  (log/raise "KabelWriter store handshake did not complete in time"
@@ -462,11 +470,12 @@
                            (vec (remove #{branch} (<?- ((branch-walk-fn branch) store opts))))))
                ;; A resubscription fetches and checks the server's header again
                ;; first; it must not have raised its epoch.
-               :check-header! (fn []
+               :check-header! (fn [timeout-ms]
                                 (go-try-
                                  (assert-guard! guard)
-                                 (let [h (<?- (fetch-remote-header local-peer peer-id store-id))]
-                                   (try (sh/check-epoch! (:header @guard) h)
+                                 (let [h (<?- (fetch-remote-header local-peer peer-id store-id
+                                                                   timeout-ms))]
+                                   (try (sh/check-unchanged! (:header @guard) h)
                                         (catch #?(:clj Exception :cljs :default) e
                                           (refuse! guard e)
                                           (throw e)))

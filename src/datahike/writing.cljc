@@ -1219,7 +1219,12 @@
                      "and it is fenceable from then on.")
                 {:type :datahike/fencing-unavailable
                  :branch (:branch (:config db))}))
-   (let [new-head-revision (atom nil)]
+   (let [;; Every head published into a store with a header carries exactly
+         ;; the header's create-time settings: a db whose config disagrees is
+         ;; refused before anything is prepared or written, and one that lacks
+         ;; a setting gets the header's.
+         db (sh/with-header-settings (:store db) (sh/check-head! (:store db) db))
+         new-head-revision (atom nil)]
      (async+sync sync? *default-sync-translation*
                  (go-try-
                 ;; Contain fatal ERRORS (AssertionError, OOM, ...): go-try- catches
@@ -1648,6 +1653,9 @@
                              "default caps (or set :max-string-length etc. explicitly) to bound "
                              "them, or :max-string-length 0 to stay unbounded and silence this.")))
           config (dc/apply-default-value-caps loaded-config)
+         ;; Every create-time setting made explicit, as the header records
+         ;; it: the first head carries exactly the header's settings.
+          config (merge config (sh/settings config))
          ;; Every database created by this code has a store header, and online
          ;; GC is disabled on such stores (this replaces 0.8's narrower
          ;; `online-gc/assert-safe-config!` here).

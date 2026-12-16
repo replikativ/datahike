@@ -27,6 +27,8 @@
    into it."
   (:require [clojure.set :as set]
             [clojure.string :as str]
+            [datahike.config :as dc]
+            [datahike.index.interface :as di]
             [konserve.core :as k]
             [konserve.utils :refer [#?(:clj async+sync) *default-sync-translation*]
              #?@(:cljs [:refer-macros [async+sync]])]
@@ -58,7 +60,11 @@
 
 (def datahike-capabilities
   "Required capabilities defined by Datahike itself: this code understands
-   them, and writes them into every header it creates."
+   them, writes them into every header it creates, and refuses a header that
+   does not require every one of them (`check-header!`). While this holds
+   `dev-format-capability`, a store written without it -- by a release, or by
+   code that dropped it -- is refused, and a store written with it is refused
+   by any release that does not know it."
   #{dev-format-capability})
 
 (def ^:private known-fields
@@ -66,31 +72,45 @@
 
 (def settings-keys
   "The config keys whose values are fixed when a database is created and are
-   persisted in the header. 0.8 keeps the same values in the `:config` of every
-   branch head and commit; the header is the authority, and a head that
-   disagrees with it is refused (`check-head-settings!`)."
+   persisted in the header, EVERY one of them, with its default made explicit
+   (`settings`). 0.8 keeps the same values in the `:config` of every branch
+   head and commit; the header is the authority: a connect takes them from it
+   (`adopt-settings`), and a head that disagrees with it is refused
+   (`check-head-settings!`).
+
+   The value-size caps are among them: 0.8 treats them as creation-time
+   values (a stored cap wins over the caller's at connect), and excludes them
+   from its stored-config comparison only because a connect config may omit
+   them. An absent cap is unbounded, which the header records as `0` (the
+   value that disables a cap)."
   [:keep-history? :schema-flexibility :attribute-refs? :index :index-config
    :crypto-hash? :commit-graph? :fuse-index-roots?
    :max-string-length :max-bytes-length :max-float-array-length
    :max-double-array-length :max-tuple-string-length])
 
-(defn- normalize-settings
-  "The settings `config` carries, in the form they are compared in: absent and
-   nil are one, and so are an empty `:index-config` and none."
-  [config]
-  (into {}
-        (keep (fn [k]
-                (let [v (get config k)]
-                  (when-not (or (nil? v)
-                                (and (= :index-config k) (map? v) (empty? v)))
-                    [k v]))))
-        settings-keys))
+(defn- setting [config k default]
+  (let [v (get config k)]
+    (if (nil? v) default v)))
 
 (defn settings
-  "The create-time-fixed settings of a database config, as the header keeps
-   them."
+  "Every create-time-fixed setting of `config`, with the default applied for
+   each one it does not set: the one representation the header keeps and every
+   comparison uses. An absent key and its default are the same setting."
   [config]
-  (normalize-settings config))
+  (let [index (setting config :index dc/*default-index*)]
+    {:keep-history?           (setting config :keep-history? dc/*default-keep-history?*)
+     :schema-flexibility      (setting config :schema-flexibility dc/*default-schema-flexibility*)
+     :attribute-refs?         (setting config :attribute-refs? dc/*default-attribute-refs?*)
+     :index                   index
+     :index-config            (di/fixed-index-config index (setting config :index-config {}))
+     :crypto-hash?            (setting config :crypto-hash? dc/*default-crypto-hash?*)
+     :commit-graph?           (setting config :commit-graph? true)
+     :fuse-index-roots?       (setting config :fuse-index-roots? false)
+     :max-string-length       (setting config :max-string-length 0)
+     :max-bytes-length        (setting config :max-bytes-length 0)
+     :max-float-array-length  (setting config :max-float-array-length 0)
+     :max-double-array-length (setting config :max-double-array-length 0)
+     :max-tuple-string-length (setting config :max-tuple-string-length 0)}))
 
 (defn make-header
   "The header a database created with `config` starts with. `datahike-version`
@@ -192,8 +212,16 @@
       (throw (malformed header ":required-capabilities is not a set.")))
     (when-not (and (integer? epoch) (not (neg? epoch)))
       (throw (malformed header ":epoch is not a non-negative integer.")))
-    (when-not (map? (:settings header))
-      (throw (malformed header ":settings is not a map.")))
+    (when-not (and (map? (:settings header))
+                   (every? #(contains? (:settings header) %) settings-keys))
+      (throw (malformed header ":settings does not hold every create-time setting.")))
+    (when-let [missing (seq (set/difference datahike-capabilities required-capabilities))]
+      (throw (ex-info (str "This store's header does not require " (pr-str (set missing))
+                           ", which every store this version of Datahike opens requires. It was "
+                           "written by a different (development or released) version.")
+                      {:error :datahike.store/missing-required-capability
+                       :missing (set missing)
+                       :required required-capabilities})))
     (when-let [unknown (seq (set/difference required-capabilities (understood-capabilities)))]
       (throw (ex-info (str "This store requires capabilities this process does not understand: "
                            (pr-str (set unknown))
@@ -222,13 +250,32 @@
                      :epoch (:epoch current)})))
   current)
 
+(defn check-unchanged!
+  "Refuse `current`, the header a process reads again, unless it is still the
+   header of the database `observed` was checked for: the same create-time
+   settings (a database replaced under the same store may carry others, and
+   collecting or replicating it under the old ones loses data), and no raised
+   epoch (`check-epoch!`). Returns `current`."
+  [observed current]
+  (when (not= (:settings observed) (:settings current))
+    (throw (ex-info (str "The store header's create-time settings changed since this process "
+                         "opened the store: the database was replaced under the same store. "
+                         "Reconnect.")
+                    {:error :datahike.store/header-replaced
+                     :opened (:settings observed)
+                     :current (:settings current)})))
+  (check-epoch! observed current))
+
 (defn check-head-settings!
-  "Refuse a branch head whose stored `:config` disagrees with the header's
-   create-time settings. Heads still carry the settings in 0.9 step 1; the
-   header is the authority."
+  "Refuse a branch head (or a db's config) whose stored `:config` disagrees
+   with the header's create-time settings. Heads still carry the settings in
+   0.9 step 1; the header is the authority. A key the head does not carry is
+   not compared; one it carries is compared in the header's representation
+   (`settings`), so `:index-config {}` means the index's defaults."
   [header head-config]
   (let [expected (:settings header)
-        actual (normalize-settings head-config)
+        actual (select-keys (settings head-config)
+                            (filter #(some? (get head-config %)) settings-keys))
         conflicts (into {}
                         (keep (fn [k]
                                 (when (and (contains? actual k)
@@ -243,6 +290,54 @@
                       {:error :datahike.store/header-settings-mismatch
                        :conflicts conflicts})))
     expected))
+
+(defn settings-conflicts
+  "The create-time settings `config` gives with a value other than the
+   header's, as `{key {:header v :config v}}`. A setting `config` does not give
+   is no conflict. Two exceptions keep 0.8's behaviour: `:index` is never a
+   conflict (it is adopted from the store, with a warning), and
+   `:index-config` is compared only for the sub-keys `config` gives, and only
+   when `config` names the header's index."
+  [config header]
+  (let [fixed (:settings header)
+        same-index? (= (setting config :index dc/*default-index*) (:index fixed))]
+    (into {}
+          (keep (fn [k]
+                  (let [given (get config k)]
+                    (cond
+                      (or (nil? given) (= :index k)) nil
+
+                      (= :index-config k)
+                      (when same-index?
+                        (let [differ (into {}
+                                           (remove (fn [[sk v]] (= v (get-in fixed [k sk]))))
+                                           given)]
+                          (when (seq differ)
+                            [k {:header (select-keys (get fixed k) (keys differ))
+                                :config differ}])))
+
+                      (not= given (get fixed k))
+                      [k {:header (get fixed k) :config given}]))))
+          settings-keys)))
+
+(defn adopt-settings
+  "`config` with the header's create-time settings: the rule every connection
+   (local, reused, Kabel replica) applies before anything is built from the
+   config. A setting the caller does not give is taken from the header; one it
+   gives with another value (`settings-conflicts`) is refused with the
+   config-mismatch error, whatever `:allow-unsafe-config` says."
+  [config header]
+  (let [fixed (:settings header)
+        conflicts (settings-conflicts config header)]
+    (when (seq conflicts)
+      (throw (ex-info (str "Configuration does not match the store header's create-time settings "
+                           (pr-str (vec (keys conflicts)))
+                           ". They are fixed when the database is created; omit them or give the "
+                           "stored values (:allow-unsafe-config does not change them).")
+                      {:type :config-does-not-match-stored-db
+                       :error :datahike.store/header-settings-mismatch
+                       :conflicts conflicts})))
+    (merge config fixed)))
 
 ;; =============================================================================
 ;; Legacy (0.8) stores
@@ -473,8 +568,9 @@
    that may run long after connect: GC, the raw-store versioning accessors, a
    collection through the writer.
 
-   What it detects: a header whose epoch rose since the store was opened
-   (`check-epoch!`), an unknown format version or a required capability this
+   What it detects: a header whose epoch rose since the store was opened, or
+   whose create-time settings differ from the ones the store was opened with
+   (a database replaced under the same store, `check-unchanged!`), an unknown format version or a required capability this
    process does not (or no longer) understands, a header that vanished, and a
    header that appeared in a store opened as 0.8 (which also needs
    `*open-legacy-stores*` bound now).
@@ -501,7 +597,7 @@
                                    {:error :datahike.store/header-appeared}))
 
                    :else
-                   (check-epoch! observed (check-header! current)))))))
+                   (check-unchanged! observed (check-header! current)))))))
 
 (defn checked-store!
   "The one way into a store for an operation that reads heads or commits

@@ -424,6 +424,32 @@
 (defn- end-cutoff! [store-id]
   (swap! cutoff-runs update-in [store-id :active] dec))
 
+(defn- check-collecting-db!
+  "Refuse to collect under `db` unless it is the store's database, after the
+   header check: its create-time settings must be the header's (they decide
+   which trees are marked: the temporal indexes, attribute-ref edges), and its
+   lineage (`:datahike/id`) must be that of the branch head now in the store.
+   A store id survives delete/recreate; `:datahike/id` does not, so a database
+   replaced under the same store is refused here rather than collected with
+   the previous database's view of it. A branch with no head names no
+   lineage to compare."
+  [{:keys [config store] :as db}]
+  (go-try S
+          (sh/check-head! store db)
+          (when-let [head (<? S (k/get store (:branch config) nil {:sync? false}))]
+            (sh/check-head! store head)
+            (let [collecting (get-in db [:meta :datahike/id])
+                  current (get-in head [:meta :datahike/id])]
+              (when (not= collecting current)
+                (throw (ex-info (str "The database being collected is not the one in the store: it "
+                                     "was replaced under the same store. Reconnect.")
+                                {:error :datahike.store/lineage-changed
+                                 :type :database-lineage-changed
+                                 :branch (:branch config)
+                                 :collecting-db collecting
+                                 :stored-db current})))))
+          true))
+
 (defn gc-storage!
   "Invokes garbage collection on the database by whitelisting currently known branches.
   All db snapshots on these branches before remove-before date will also be
@@ -503,6 +529,7 @@
                ;; not know a required capability could miss an edge and delete
                ;; live data (format note, section 11).
                (<? S (sh/recheck! store {:sync? false}))
+               (<? S (check-collecting-db! db))
                (let [min-age-ms (or min-age-ms (default-min-age-ms config))
                  ;; Cutoff from konserve's monotonic write clock — the SAME
                  ;; source that stamps :last-write. Strictly increasing, so a

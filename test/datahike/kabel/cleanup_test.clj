@@ -159,7 +159,7 @@
 (deftest failed-constructor-releases-its-registration-after-pre-subscribe-failure
   (let [config (fixture-config) id (get-in config [:store :id]) object (Object.) releases (atom 0)]
     (with-redefs [;; the store-header steps, which these fixtures do not exercise
-                  connector/fetch-remote-header (fn [& _] (ready {:settings {}}))
+                  connector/fetch-remote-header (fn [& _] (ready {:settings (sh/settings {})}))
                   sh/read-header (fn [& _] (ready nil))
                   sh/mark-opened (fn [s _] s)
                   store/store-exists? (fn [& _] (ready false))
@@ -182,7 +182,7 @@
   (let [config (fixture-config) id (get-in config [:store :id]) object (Object.)
         strategy (Object.) drained (atom [])]
     (with-redefs [;; the store-header steps, which these fixtures do not exercise
-                  connector/fetch-remote-header (fn [& _] (ready {:settings {}}))
+                  connector/fetch-remote-header (fn [& _] (ready {:settings (sh/settings {})}))
                   sh/read-header (fn [& _] (ready nil))
                   sh/mark-opened (fn [s _] s)
                   store/store-exists? (fn [& _] (ready false))
@@ -237,7 +237,7 @@
   (let [config (fixture-config) raw-store (Object.) released (atom [])
         cause (ex-info "Handler wrapping failed" {:type ::wrapper-failed})]
     (with-redefs [;; the store-header steps, which these fixtures do not exercise
-                  connector/fetch-remote-header (fn [& _] (ready {:settings {}}))
+                  connector/fetch-remote-header (fn [& _] (ready {:settings (sh/settings {})}))
                   sh/read-header (fn [& _] (ready nil))
                   sh/mark-opened (fn [s _] s)
                   store/store-exists? (fn [& _] (ready false))
@@ -255,7 +255,7 @@
         cause (ex-info "Handler wrapping failed" {:type ::wrapper-failed})
         release-error (ex-info "Native release unavailable" {})]
     (with-redefs [;; the store-header steps, which these fixtures do not exercise
-                  connector/fetch-remote-header (fn [& _] (ready {:settings {}}))
+                  connector/fetch-remote-header (fn [& _] (ready {:settings (sh/settings {})}))
                   sh/read-header (fn [& _] (ready nil))
                   sh/mark-opened (fn [s _] s)
                   store/store-exists? (fn [& _] (ready false))
