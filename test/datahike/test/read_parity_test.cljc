@@ -79,6 +79,31 @@
            (is (= expected (:value result)) (pr-str [query reference? result]))
            (is (= indexes (set (map first @reads))) (pr-str [query reference? @reads])))))))
 
+(deftest-async forward-closure
+  (let [fixture #(d/db-with (graph)
+                            (into [{:db/id 6 :friend [6]}
+                                   {:db/id 7 :friend (vec (range 10 76))}
+                                   {:db/id 75 :friend [76]}
+                                   {:db/id 76 :friend [77]}]
+                                  (for [i (range 100 171)] {:db/id i :friend [(inc i)]})))
+        cases [['[:find ?e :in $ % :where (reach 1 ?e)] #{[1] [2] [3]} reach-rules]
+               ['[:find ?e :in $ % :where (reach 3 ?e)] #{} reach-rules]
+               ['[:find ?e :in $ % :where (reach 6 ?e)] #{[6]} reach-rules]
+               ['[:find ?e :in $ % :where (reach 7 ?e)] (set (map vector (range 10 78))) reach-rules]
+               ['[:find ?e :in $ % :where (reach 100 ?e)] (set (map vector (range 101 172))) reach-rules]
+               ['[:find ?e :in $ % :where (reach 100 ?e)] #{[101] [102]}
+                '[[(reach ?a ?b) [?a :friend ?b]]
+                  [(reach ?a ?b) [?a :friend ?c] [(< ?c 102)] (reach ?c ?b)]]]]]
+    (is (true? (<! (check-reads (fixture) cases))))
+    #?(:cljs
+       (let [snapshot (cold/snapshot-db! (fixture))]
+         (doseq [[[query expected rules] indexes] (map vector cases [#{:eavt} #{:eavt} #{:eavt}
+                                                                     #{:eavt :aevt} #{:eavt :aevt} #{:aevt :avet}])]
+           (let [{:keys [db reads]} (cold/restore-db snapshot)
+                 result (<! (cold/run (d/q {:query query :args [db rules] :sync? false})))]
+             (is (= expected (:value result)) (pr-str [query result]))
+             (is (= indexes (set (map first @reads))) (pr-str [query indexes rules]))))))))
+
 (deftest-async dependent-scans
   (is (true? (<! (check-reads (graph)
                               [['[:find ?e ?n :where [?e :name _] [(get-else $ ?e :part 999) ?p] [?p :name ?n]]

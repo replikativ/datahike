@@ -162,20 +162,26 @@ For example, consider the following query.
 ```
 
 With an indexed unique code, the first scan can look up the code in AVET.
-If it produces a single numeric entity ID, the next scan can read that
-entity's name in EAVT. The variable `?e` remains in the relation. A
-many-valued attribute still returns every matching value. The planned
-driver and the relational resolver use the same check. A cardinality
-estimate of one is insufficient. Multiple bound rows can still require
-an attribute scan, and pushed value ranges keep their original bounds.
+Given one or a few numeric entity IDs, the following scan can seek names
+in EAVT. The variable `?e` stays in the relation, so a many-valued
+attribute still returns every matching value. The decision uses actual
+bindings. It considers at most 64 input rows and favors nearby IDs.
+Scattered keys, mixed lookup references and pushed value ranges can
+keep the original scan. These cost thresholds can change.
 
-When a plan has fixed scans, the executor materializes them once per
-rule call and runs the shared fixpoint evaluator. A bound endpoint can
-still require reading an entire edge relation. For more complex bindings
-the query uses the existing relational resolver. Its rule stack and
-demand tables can pause at index reads. The engine chooses the path
-before running the plan. A failed read propagates to the caller without
-restarting the query.
+For example, a recursive rule may follow a reference from one entity
+to all reachable entities. When the planner proves that each step follows
+exactly the same reference, the executor can seek edges for just the
+newly reached entities. If the frontier grows wide or the traversal
+exhausts its seek budget, it reads the full edge relation once and
+continues with the same visited set. A cycle can reach the start entity.
+The zero-length path alone cannot.
+
+Other planned rules with fixed scans, including calls with intermediate
+slot limits, load those inputs once per call for the shared fixpoint
+evaluator. For more complex bindings the query uses the existing
+relational resolver. Its rule stack and demand tables can pause at
+index reads. A failed read propagates without restarting the query.
 
 Unsupported forms reject with `:query/unsupported-async`. These include
 query statistics, arbitrary symbol resolvers, and direct calls to the

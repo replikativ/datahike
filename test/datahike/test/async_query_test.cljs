@@ -642,6 +642,23 @@
     (is (true? (-> (<! (run interrupted)) :error ex-data :datahike/canceled)))
     (is (= 1 (count (drop-while #(not (eavt-leaf? snapshot %)) @(:reads interrupted)))))))
 
+(deftest-async forward-closure-boundaries
+  (let [snapshot (cold/snapshot-db!
+                  (d/db-with (graph)
+                             (mapv (fn [i] {:db/id i :friend [(inc i)]}) (range 10 55))))
+        query '[:find ?e :in $ % :where (reach 10 ?e)]
+        run #(cold/run (d/q {:query query :args [(:db %) reach-rules] :sync? false}))
+        limited (binding [resource/*max-intermediate-slots* 12] (run (cold/restore-db snapshot)))
+        leaves (atom 0)
+        failed (cold/restore-db snapshot
+                                (fn [request node]
+                                  (a/go (if (and (eavt-leaf? snapshot request) (= 2 (swap! leaves inc)))
+                                          (ex-info "late frontier" {:error ::late}) node))))]
+    (is (= :rule-inputs (-> (<! limited) :error ex-data :operator)))
+    (is (= ::late (-> (<! (run failed)) :error ex-data :error)))
+    (is (= 2 @leaves))
+    (is (= #{:eavt} (set (map first @(:reads failed)))))))
+
 (deftest-async suspended-valid-time-reads
   (let [snapshot (cold/snapshot-db! (first (parity/validity)))
         cancel (atom false)

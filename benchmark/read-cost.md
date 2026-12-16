@@ -57,4 +57,6 @@ explicit expected answers.
   pull frames and decoded tree pages are outside these accounts.
 - `reach` and `wide` use normal planning. `tabled` and `wide-tabled`
   disable planning for the same two requests, exercising the shared
-  demand tables. The harness checks that both paths actually ran.
+  demand tables. The harness checks that both paths actually ran. Slot
+  profiling enables a resource limit, so the planned recursive profiles
+  use guarded, complete inputs. Timed runs can seek from a frontier.

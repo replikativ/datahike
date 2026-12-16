@@ -5628,25 +5628,38 @@
                        checks)) tuples)
     tuples))
 
+(defn- ground-closure-position [op pass-rels]
+  (let [domain (get-in op [:scc-rule-plans (:rule-name op) :closure-domain])
+        args (:call-args op)]
+    (when (and domain (nil? pass-rels) (nil? resource/*max-intermediate-slots*)
+               (= 1 (count (filter analyze/free-var? args))))
+      (let [pos (if (analyze/free-var? (first args)) 1 0)]
+        (when (or (= :value domain) (integer? (nth args pos))) pos)))))
+
 (defn- execute-ground-closure
   "Evaluate E+ from one endpoint. Each round uses the planned edge relation to
    extend the previous round's new endpoints. Only nonempty paths produce answers."
-  [db ctx plan head-vars call-args ground-pos]
+  [db ctx plan head-vars call-args ground-pos #?@(:cljs [load-edges])]
   (let [output-pos (- 1 ground-pos)
         input (nth head-vars ground-pos)
         output (nth head-vars output-pos)
         body-ctx (assoc ctx :rels [] :consts {})
         cancel (:cancel ctx)
         seen #?(:clj (java.util.HashSet.) :cljs (volatile! #{}))]
-    (loop [frontier (values-rel input [(nth call-args ground-pos)])
-           answers []]
-      (check-cancel! cancel)
-      (let [edges (execute-branch-plans db [plan] (assoc body-ctx :rels [frontier]) head-vars)
-            fresh (:tuples (rel-dedup-into! edges [output] seen))]
-        (if (seq fresh)
-          (recur (rel-from-tuples [input] fresh) (into answers fresh))
-          (update ctx :rels rel/collapse-rels
-                  (rel-from-tuples [(nth call-args output-pos)] answers)))))))
+    (async+sync #?(:clj true :cljs (nil? load-edges))
+                (loop [frontier (values-rel input [(nth call-args ground-pos)])
+                       answers []]
+                  (check-cancel! cancel)
+                  (let [edge-ctx (assoc body-ctx :rels [frontier])
+                        edges #?(:clj (execute-branch-plans db [plan] edge-ctx head-vars)
+                                 :cljs (if load-edges
+                                         (pa/await (load-edges edge-ctx))
+                                         (execute-branch-plans db [plan] edge-ctx head-vars)))
+                        fresh (:tuples (rel-dedup-into! edges [output] seen))]
+                    (if (seq fresh)
+                      (recur (rel-from-tuples [input] fresh) (into answers fresh))
+                      (update ctx :rels rel/collapse-rels
+                              (rel-from-tuples [(nth call-args output-pos)] answers))))))))
 
 (defn- execute-recursive-rule
   "Execute a recursive rule via semi-naive fixpoint with clause versions.
@@ -5718,9 +5731,7 @@
                                               (:ops plan)))
                                       (:rec-clause-versions (get scc-rule-plans rn))))
                               scc-rule-names))
-        closure-domain (get-in scc-rule-plans [rule-name :closure-domain])
-        ground-pos (when (and closure-domain (= 1 (count (filter analyze/free-var? call-args))))
-                     (if (analyze/free-var? (first call-args)) 1 0))
+        ground-pos (ground-closure-position op pass-rels)
         demand-head-vars (:demand-head-vars demand-lookup)
         demand-driven? (boolean (seq demand-head-vars))
         ;; A self-call that transforms an input var with NOTHING bounding it has
@@ -5736,11 +5747,8 @@
                                            (:rec-clause-versions (get scc-rule-plans rn))))
                                    scc-rule-names)))]
     (cond
-      (and (some? ground-pos)
-           (or (= :value closure-domain) (integer? (nth call-args ground-pos)))
-           (nil? pass-rels)
-           (nil? resource/*max-intermediate-slots*))
-      (execute-ground-closure db ctx (first (:base-plans op)) head-vars call-args ground-pos)
+      (some? ground-pos)
+      (execute-ground-closure db ctx (first (:base-plans op)) head-vars call-args ground-pos #?@(:cljs [nil]))
 
       (or (nil? scc-rule-plans) (= :unresolvable pass-rels) demand-unbounded?)
       ;; A suspendable request cannot fall back to synchronous storage.
@@ -6728,18 +6736,48 @@
           (await (join-rows ctx db slots rows within)))))))
 
 #?(:cljs
+   (defn- frontier-reader [db op within]
+     ;; Lowering proves both that the recursive step is exactly E+ and
+     ;; that E is a single forward reference. prepare-rule excludes caller
+     ;; inputs and pass-throughs. Neither proof in isolation is sufficient.
+     (when (and (:base-scan-attr op)
+                (= :entity (get-in op [:scc-rule-plans (:rule-name op) :closure-domain]))
+                (= 0 (ground-closure-position op nil)))
+       (let [plan (first (:base-plans op))
+             key (::key (first (:ops plan)))
+             scan (get (::inputs op) key)
+             remaining (volatile! max-probe-rows)
+             full (volatile! nil)]
+         (fn [ctx]
+           (async
+            (let [ids (when (and (nil? @full) (pos? @remaining))
+                        (within scan-probes db scan (:rels ctx) nil))
+                  probes (when (<= (count ids) @remaining) ids)
+                  rows (or @full (await (within cljs-pattern-scan db scan (:cancel ctx) probes nil false)))]
+              ;; On a wide frontier or a long path, retain the complete
+              ;; input once and continue with the same frontier and seen set.
+              (if probes
+                (vswap! remaining - (count probes))
+                (vreset! full rows))
+              (within execute-branch-plans db [plan] (assoc ctx ::rule-inputs {key rows}) (:head-vars op)))))))))
+
+#?(:cljs
    (defn- run-rule [op ctx db within]
-     (let [account (resource/account :rule-inputs)]
+     (let [account (resource/account :rule-inputs)
+           load-edges (frontier-reader db op within)
+           seed (assoc ctx :rels [] ::lookup-vars #{})
+           slots (rel/input-slots ((:datahike.query/rule-slots ctx) db (:clause op)) (::lookup-vars ctx))]
        (async
-        (loop [xs (seq (::inputs op)) inputs {}]
-          (if-let [[key scan] (first xs)]
-            (let [r (await (within cljs-pattern-scan db (assoc scan ::rule-account account) (:cancel ctx) nil nil false))]
-              (recur (next xs) (assoc inputs key r)))
-            (let [seed (assoc ctx :rels [] ::rule-inputs inputs ::lookup-vars #{})
-                  result (within execute-recursive-rule db op seed)
-                  slots (rel/input-slots ((:datahike.query/rule-slots ctx) db (:clause op))
-                                         (::lookup-vars ctx))]
-              (await (join-rows ctx db slots (first (:rels result)) within)))))))))
+        (let [result (if load-edges
+                       (await (within execute-ground-closure db seed (first (:base-plans op))
+                                      (:head-vars op) (:call-args op) 0 load-edges))
+                       (loop [xs (seq (::inputs op)) inputs {}]
+                         (if-let [[key scan] (first xs)]
+                           (let [r (await (within cljs-pattern-scan db (assoc scan ::rule-account account)
+                                                  (:cancel ctx) nil nil false))]
+                             (recur (next xs) (assoc inputs key r)))
+                           (within execute-recursive-rule db op (assoc seed ::rule-inputs inputs)))))]
+          (await (join-rows ctx db slots (first (:rels result)) within)))))))
 
 #?(:cljs
    (defn- async-steps
