@@ -2207,7 +2207,6 @@
                          (pos? (get-in old [:store :datahike/diff-buf-size] 0))) :diff-buffer
                      (or (seq (:secondary-indices old)) (seq (:secondary-index-keys old))
                          (seq (get-in old [:rschema :db.secondary/index]))) :secondary-index
-                     (seq (dbi/-attrs-by old :db.type/tuple)) :tuple
                      (contains? args :datahike.writer/prepare-tx-data) :prepare-tx-data)]
           (throw (ex-info "Operation needs a resident transaction evaluator"
                           {:error :transact/unsupported-async :operation unsupported}))))

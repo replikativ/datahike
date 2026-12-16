@@ -177,9 +177,8 @@
              [(assoc src :secondary-index-keys {:missing {}}) req :secondary-index]
              [src (assoc req :datahike.writer/prepare-tx-data (fn [_] (reset! attempted true))) :prepare-tx-data]
              [src (request [[:db/purge 17 :score 17]]) :db/purge]
-             [src (request [[:db/add 17 :db/tupleType :db.type/long]]) :tuple]
              [src (request [[:db.ensure/attrs 17 :constraint [:score]]]) :db.ensure/attrs]
-             [src (request [[:db/add 17 :db/valueType :db.type/tuple]]) :tuple]]]
+             [src (request [[:db/add 17 :db.secondary/attrs [:score]]]) :secondary-index]]]
       (let [result (<! (cold/run (w/transact-async db args)))]
         (is (= :transact/unsupported-async (:error (ex-data (:error result)))))
         (is (= expected (:operation (ex-data (:error result)))))))
@@ -312,3 +311,34 @@
                [:transact/invalid-valid-times (update (request []) :tx-meta assoc :db.valid/from to :db.valid/to from)]]]
         (testing (str refs? " " (:tx-data args))
           (<! (compare-transaction src snapshot args expected-error)))))))
+
+(defn- tuple-fixture [refs?]
+  (-> (db/empty-db nil {:attribute-refs? refs? :keep-history? true
+                        :schema-flexibility :write :search-cache-size 0})
+      (d/db-with [(attribute :code {:db/unique :db.unique/identity})
+                  (attribute :owner {:db/valueType :db.type/ref})
+                  (attribute :amount)
+                  (attribute :point {:db/valueType :db.type/tuple
+                                     :db/tupleTypes [:db.type/long :db.type/keyword]})
+                  (attribute :pair {:db/valueType :db.type/tuple
+                                    :db/tupleAttrs [:owner :amount]
+                                    :db/unique :db.unique/identity})])
+      (d/db-with [{:db/id 10001 :code 1}
+                  {:db/id 10002 :owner 10001 :amount 10}
+                  {:db/id 10003 :owner 10001 :amount 20}])))
+
+(deftest-async cold-tuples
+  (doseq [refs? [false true]]
+    (let [src (tuple-fixture refs?)
+          snapshot (cold/snapshot-db! src)]
+      (is (= [10001 10] (:v (first (dbi/datoms src :eavt [10002 :pair])))))
+      (doseq [[expected-error ops]
+              [[nil [{:owner [:code 1] :amount 10 :point [4 :east]}]]
+               [nil [[:db/add 10002 :amount 11]]]
+               [nil [[:db/retract 10002 :amount 10] [:db/retract 10002 :owner 10001]]]
+               [nil [[:db/add 10002 :point [10 :west]]]]
+               [:transact/upsert [{:db/id 10003 :owner [:code 1] :amount 10}]]
+               [:transact/unique [[:db/add 10003 :amount 10]]]
+               [:transact/syntax [[:db/add 10002 :point [1 2]]]]]]
+        (testing (pr-str [refs? ops])
+          (<! (compare-transaction src snapshot (request ops) expected-error)))))))

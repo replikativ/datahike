@@ -763,22 +763,33 @@
       history? (update-in [:temporal-avet] #(di/-remove % history-datom :avet op-count))
       (or current? history?) (update :op-count inc))))
 
-(defn- queue-tuple [queue tuple idx db e v]
-  (let [tuple-value  (or (get queue tuple)
-                         (:v (first (dbi/datoms db :eavt [e tuple])))
-                         (vec (repeat (-> db (dbi/-schema) (get tuple) :db/tupleAttrs count) nil)))
-        tuple-value' (assoc tuple-value idx v)]
-    (assoc queue tuple tuple-value')))
+(defn- reduce-tuple-map
+  "Keep key order and complete each lookup before advancing the queue."
+  [step init entries #?@(:cljs [opts])]
+  #?(:clj (reduce-kv step init entries)
+     :cljs (if opts
+             (async
+              (loop [acc init remaining (seq entries)]
+                (if-let [[k v] (first remaining)]
+                  (recur (pa/await (step acc k v)) (next remaining))
+                  acc)))
+             (reduce-kv step init entries))))
 
-(defn- queue-tuples
-  "Assuming the attribute we are concerned with is :a and its associated value is 'a',
-   returns {:a+b+c [a nil nil], :a+d [a, nil]}"
-  [queue tuples db e v]
-  (reduce-kv
+(defn- tuple-value [db e tuple #?@(:cljs [opts])]
+  (async+sync
+   #?(:clj true :cljs (nil? opts))
+   (:v (first (pa/await (dbi/datoms db :eavt [e tuple] #?@(:cljs [opts])))))))
+
+(defn- queue-tuples [queue tuples db e v #?@(:cljs [opts])]
+  (reduce-tuple-map
    (fn [queue tuple idx]
-     (queue-tuple queue tuple idx db e v))
-   queue
-   tuples))
+     (async+sync
+      #?(:clj true :cljs (nil? opts))
+      (let [current (or (get queue tuple)
+                        (pa/await (tuple-value db e tuple #?@(:cljs [opts])))
+                        (vec (repeat (count (get-in (dbi/-schema db) [tuple :db/tupleAttrs])) nil)))]
+        (assoc queue tuple (assoc current idx v)))))
+   queue tuples #?@(:cljs [opts])))
 
 (defn validate-datom-upsert #?(:cljs ([db datom] (validate-datom-upsert db datom nil)))
   ([db ^Datom datom #?@(:cljs [opts])]
@@ -1185,7 +1196,7 @@
             (let [e     (:e datom)
                   v     (if (datom-added datom) (:v datom) nil)
                   queue (or (-> report' ::queued-tuples (get e)) {})]
-              (update report' ::queued-tuples assoc e (queue-tuples queue tuples db e v)))
+              (update report' ::queued-tuples assoc e (pa/await (queue-tuples queue tuples db e v #?@(:cljs [opts])))))
             report')))))))
 
 (defn- check-upsert-conflict [entity acc]
@@ -1202,75 +1213,59 @@
                   :entity entity
                   :assertion acc}))))
 
+(defn- merge-upsert [entity acc e a v]
+  (cond
+    (nil? acc) [e a v]
+    (= (first acc) e) acc
+    :else
+    (log/raise "Conflicting upserts: " (subvec acc 1) " resolves to " (first acc)
+               ", but " [a v] " resolves to " e
+               {:error :transact/upsert :entity entity
+                :assertion [e a v] :conflict acc})))
+
+(defn- composite-identity [db entity tuple #?@(:cljs [opts])]
+  (async+sync
+   #?(:clj true :cljs (nil? opts))
+   (let [attrs (get-in (dbi/-schema db) [tuple :db/tupleAttrs])]
+     ;; Resolve references only for a complete identity without tempids.
+     (when (and (seq attrs)
+                (every? #(contains? entity %) attrs)
+                (not-any? #(and (dbu/ref? db %) (tempid? (get entity %))) attrs))
+       (loop [remaining (seq attrs) values []]
+         (if-let [a (first remaining)]
+           (let [v (get entity a)]
+             (validate-val v [nil nil a v nil] db)
+             (recur (next remaining)
+                    (conj values (if (dbu/ref? db a)
+                                   (pa/await (dbu/entid-strict db v #?@(:cljs [nil opts])))
+                                   v))))
+           values))))))
+
 (defn- upsert-eid [db entity tempids #?@(:cljs [opts])]
   (async+sync
    #?(:clj true :cljs (nil? opts))
    (when-let [unique-idents (not-empty (dbi/-attrs-by db :db.unique/identity))]
-     (let [unique-tuple-idents (clojure.set/intersection
-                                (dbi/-attrs-by db :db.type/tuple)
-                                unique-idents)
-            ;; Look up identities in the evolving DB. A previous operation in
-            ;; the same transaction may have established this identity.
-           found-eav
-           (loop [entries (seq entity) acc nil]
-             (if-let [[ident raw] (first entries)]
-               (if-not (contains? unique-idents ident)
-                 (recur (next entries) acc)
-                 (let [a (dbu/attr-ref-or-ident db ident)
-                       v (if (and (dbu/ref? db ident) (tempid? raw)) (tempids raw) raw)
-                       e (when v
-                           (validate-val v [nil nil a v nil] db)
-                           (:e (first (pa/await (dbi/datoms db :avet [a v] #?@(:cljs [opts]))))))]
-                   (when (and e acc (not= (first acc) e))
-                     (log/raise "Conflicting upserts: " (subvec acc 1) " resolves to " (first acc)
-                                ", but " [a v] " resolves to " e
-                                {:error :transact/upsert :entity entity
-                                 :assertion [e a v] :conflict acc}))
-                   (recur (next entries) (or acc (when e [e a v])))))
-               acc))
-            ;; The suspendable writer rejects tuple schemas before entry.
-           found-eav-including-composite-tuples
-           (reduce
-            (fn [acc a-tuple]
-              (let [tuple-attrs             (get-in (dbi/-schema db) [a-tuple :db/tupleAttrs])
-                    contains-tuple-attrs?   (clojure.set/subset?
-                                             (set tuple-attrs)
-                                             (set (keys entity)))
-                    tuple-contains-tempids? (and contains-tuple-attrs?
-                                                 (some (fn [a] (and (dbu/ref? db a)
-                                                                    (tempid? (get entity a))))
-                                                       tuple-attrs))
-                    v-tuple                 (and contains-tuple-attrs?
-                                                 (not tuple-contains-tempids?)
-                                                 (mapv (fn [a]
-                                                         (let [v (get entity a)]
-                                                           (validate-val v [nil nil a v nil] db)
-                                                           (if (dbu/ref? db a)
-                                                             (dbu/entid-strict db v)
-                                                             v)))
-                                                       tuple-attrs))]
-                (if-let [e (and contains-tuple-attrs?
-                                (not tuple-contains-tempids?)
-                                (:e (first (dbi/datoms db :avet [a-tuple v-tuple]))))]
-                  (cond
-                    (nil? acc) [e a-tuple v-tuple]        ;; first upsert
-                    (= (get acc 0) e) acc                 ;; second+ upsert, but does not conflict
-                    :else
-                    (let [[_e _a _v] acc]
-                      (log/raise "Conflicting upserts: " [_a _v] " resolves to " _e
-                                 ", but " [a-tuple v-tuple] " resolves to " e
-                                 {:error :transact/upsert
-                                  :entity entity
-                                  :assertion [e a-tuple v-tuple]
-                                  :conflict [_e _a _v]})))
-                  acc)))                                   ;; upsert attr, but resolves to nothing                                      ;; non-upsert attr
-            found-eav
-            unique-tuple-idents)]
-       (->> found-eav-including-composite-tuples
-            (check-upsert-conflict entity)
-            first)))))                                         ;; getting eid from acc
+     (let [unique-tuples (clojure.set/intersection (dbi/-attrs-by db :db.type/tuple) unique-idents)
+           ;; Look up identities in the evolving DB, including earlier writes.
+           found (loop [entries (seq entity) acc nil]
+                   (if-let [[ident raw] (first entries)]
+                     (if-not (contains? unique-idents ident)
+                       (recur (next entries) acc)
+                       (let [a (dbu/attr-ref-or-ident db ident)
+                             v (if (and (dbu/ref? db ident) (tempid? raw)) (tempids raw) raw)
+                             e (when v
+                                 (validate-val v [nil nil a v nil] db)
+                                 (:e (first (pa/await (dbi/datoms db :avet [a v] #?@(:cljs [opts]))))))]
+                         (recur (next entries) (if e (merge-upsert entity acc e a v) acc))))
+                     acc))
+           resolved (loop [tuples (seq unique-tuples) acc found]
+                      (if-let [tuple (first tuples)]
+                        (let [v (pa/await (composite-identity db entity tuple #?@(:cljs [opts])))
+                              e (when v (:e (first (pa/await (dbi/datoms db :avet [tuple v] #?@(:cljs [opts]))))))]
+                          (recur (next tuples) (if e (merge-upsert entity acc e tuple v) acc)))
+                        acc))]
+       (first (check-upsert-conflict entity resolved))))))
 
-;; multivals/reverse can be specified as coll or as a single value, trying to guess
 (defn- maybe-wrap-multival [db a-ident vs]
   (cond
     ;; not a multival context
@@ -1431,9 +1426,6 @@
           a-ident (if attribute-refs? (dbi/ident-for db a :error-on-missing) a)
           _ (enforce-attr-constraints db a-ident v ent)
           v (if (dbu/ref? db a-ident) (pa/await (dbu/entid-strict db v #?@(:cljs [nil opts]))) v)
-          #?@(:cljs [_ (when (and opts (= a-ident :db/valueType)
-                                  (= :db.type/tuple (if (number? v) (get (:ref-ident-map db) v) v)))
-                         (unsupported! :tuple))])
           new-datom (datom e a v tx)
           upsert? (not (dbu/multival? db a))
         ;; Cross-tx vf<vt guard: when a :db.valid/from or :db.valid/to
@@ -1770,25 +1762,25 @@
     :db.history.purge/before})
 
 (defn flush-tuples
-  "Generates all the add or retract operations needed for updating the states of composite tuples.
-  E.g., if '::queued-tuples' contains {100 {:a+b+c [123 nil nil]}}, this function creates this vector [:db/add 100 :a+b+c [123 nil nil]]"
-  [report]
-  (let [db (:db-after report)]
-    (reduce-kv
-     (fn [entities eid tuples+values]
-       (reduce-kv
-        (fn [entities tuple value]
-          (let [value   (if (every? nil? value) nil value)
-                current (:v (first (dbi/datoms db :eavt [eid tuple])))]
-            (cond
-              (= value current) entities
-                ;; adds ::internal to meta-data to mean that these datoms were generated internally.
-              (nil? value)      (conj entities ^::internal [:db/retract eid tuple current])
-              :else             (conj entities ^::internal [:db/add eid tuple value]))))
-        entities
-        tuples+values))
-     []
-     (::queued-tuples report))))
+  "Emit only changed composite values. Generated operations carry ::internal
+   so ordinary input still cannot write a derived attribute directly."
+  #?(:cljs ([report] (flush-tuples report nil)))
+  ([report #?@(:cljs [opts])]
+   (let [db (:db-after report)]
+     (reduce-tuple-map
+      (fn [entities eid values]
+        (reduce-tuple-map
+         (fn [entities tuple value]
+           (async+sync
+            #?(:clj true :cljs (nil? opts))
+            (let [value (when-not (every? nil? value) value)
+                  current (pa/await (tuple-value db eid tuple #?@(:cljs [opts])))]
+              (cond
+                (= value current) entities
+                (nil? value) (conj entities ^::internal [:db/retract eid tuple current])
+                :else (conj entities ^::internal [:db/add eid tuple value])))))
+         entities values #?@(:cljs [opts])))
+      [] (::queued-tuples report) #?@(:cljs [opts])))))
 
 (defn flush-tx-meta
   "Generates add-operations for transaction meta data."
@@ -1944,8 +1936,7 @@
      (let [ident (dbu/attr-ident db a)]
        (cond
          (ds/entity-spec-attr? ident) (unsupported! :entity-spec)
-         (or (= :db.secondary/only ident) (ds/secondary-index-attr? ident)) (unsupported! :secondary-index)
-         (#{:db/tupleAttrs :db/tupleType :db/tupleTypes} ident) (unsupported! :tuple)))))
+         (or (= :db.secondary/only ident) (ds/secondary-index-attr? ident)) (unsupported! :secondary-index)))))
 
 (defn- retraction-datoms
   "Freeze the matching rows before the first mutation. Outgoing facts
@@ -2899,7 +2890,7 @@
      ;; Gate expanded operations too. A map can introduce nested operations.
      (cond
        ;; Map fields are checked after expansion to physical operations.
-       (map? entity) nil
+       (or (map? entity) (= ::flush-tuples entity)) nil
 
        (sequential? entity)
        (let [[op _ a] entity]
@@ -3027,7 +3018,7 @@
             (if (contains? report ::queued-tuples)
               (recur
                (dissoc report ::queued-tuples)
-               (concat (flush-tuples report) entities))
+               (concat (pa/await (flush-tuples report #?@(:cljs [opts]))) entities))
               (recur report entities))
 
             (map? entity)
