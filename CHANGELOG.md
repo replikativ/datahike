@@ -9,7 +9,7 @@ When something is added, it's typically marked *Experimental*. When the API cont
 - **Temporal queries** — Date-based `as-of` and `since` queries now respect
   backdated transactions, including joins and `get-else`. Queries combining
   a filtered source with another database honor the filter on both hosts.
-  (0.8.NNNN, [#TODO])
+  (0.8.NNNN, [#1285])
 
 - **Suspendable ClojureScript reads** — *Experimental.* Embedded callers can
   pass `:sync? false` on the request map for `q`, `pull` and `pull-many` to
@@ -20,19 +20,19 @@ When something is added, it's typically marked *Experimental*. When the API cont
   Applying `as-of` outside `valid-at` is rejected even after composing
   filters or clearing markers.
   See [supported reads and current limits](doc/cljs-support.md#suspendable-reads-experimental).
-  (0.8.NNNN, [#TODO])
+  (0.8.NNNN, [#1285])
 
 - **Recursive rule calls** — Multi-source rule queries now handle lookup
   inputs without passing unresolved vectors to entity scans. Intermediate
   results respect constant arguments. A recursive call constrained to an
   unreachable endpoint could previously return unrelated paths.
-  (0.8.NNNN, [#TODO])
+  (0.8.NNNN, [#1285])
 
 - **Indexed predicate correctness** — Preserve `false` as an index bound
   and check conflicting equality and range predicates on the same value.
   When the projection drops the attribute, count distinct rows before
   applying the query limit.
-  (0.8.NNNN, [#TODO])
+  (0.8.NNNN, [#1285])
 
 - **Resumable streaming import** — *Experimental.* `import-db`,
   `import-source` and `import-from-datomic!` take `:resume? true`: each batch
