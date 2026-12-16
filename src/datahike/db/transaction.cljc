@@ -1930,7 +1930,7 @@
    (defn- check-suspendable-attr! [db a]
      (let [ident (dbu/attr-ident db a)]
        (cond
-         (ds/entity-spec-attr? ident) (unsupported! :entity-spec)
+         (and (ds/entity-spec-attr? ident) (not= :db.entity/attrs ident)) (unsupported! :entity-spec)
          (or (= :db.secondary/only ident) (ds/secondary-index-attr? ident)) (unsupported! :secondary-index)))))
 
 (defn- removal-datoms
@@ -2148,22 +2148,23 @@
          (log/raise "Can't find entity with ID " eid " to be purged"
                     {:error :transact/purge :operation op :tx-data op-vec}))))))
 
+(defn- ensure-attrs [report [op e a v :as op-vec] #?@(:cljs [opts])]
+  ;; Read the final entity, including values inherited from the old basis.
+  (async+sync
+   #?(:clj true :cljs (nil? opts))
+   (let [db (:db-after report)
+         rows (pa/await (dbi/datoms db :eavt [e] #?@(:cljs [opts])))
+         present (into #{} (map (fn [^Datom d] (dbu/attr-ident db (.-a d)))) rows)
+         missing (clojure.set/difference (set v) present)]
+     (if (empty? missing)
+       [report []]
+       (log/raise "Entity " e " missing attributes " missing " of spec " a
+                  {:error :transact/ensure :operation op :tx-data op-vec
+                   :asserting-datoms rows})))))
+
 (defn- apply-other-op [db report op-vec]
   (let [[op e a v] op-vec]
     (case op
-      ;; The ENTITY must have every attribute after the transaction, as in
-      ;; Datomic — not this transaction's datoms, which miss values the entity
-      ;; already has and count retractions as present.
-      :db.ensure/attrs (let [{:keys [db-after]} report
-                             asserting-datoms (dbi/datoms db-after :eavt [e])
-                             asserting-attributes (map (fn [^Datom d] (dbu/attr-ident db-after (.-a d))) asserting-datoms)
-                             diff (clojure.set/difference (set v) (set asserting-attributes))]
-                         (if (empty? diff)
-                           [report []]
-                           (log/raise "Entity " e " missing attributes " diff " of spec " a
-                                      {:error :transact/ensure :operation op :tx-data op-vec
-                                       :asserting-datoms asserting-datoms})))
-
       :db.ensure/preds (let [{:keys [db-after]} report
                              preds (assert-preds db-after op-vec)]
                          (if-not (empty? preds)
@@ -2218,6 +2219,7 @@
        (:db/retractEntity :db.fn/retractEntity) (retract-entity db report op-vec #?@(:cljs [opts]))
        (:db/purge :db.purge/attribute :db.purge/entity :db.history.purge/before)
        (purge db report op-vec #?@(:cljs [opts]))
+       :db.ensure/attrs (ensure-attrs report op-vec #?@(:cljs [opts]))
        (apply-other-op db report op-vec)))))
 
 (defn- validate-cross-tx-vt-windows!
@@ -2919,9 +2921,10 @@
          (case op
            (:db/add :db.fn/cas :db/cas :db/retract :db.fn/retractAttribute :db/purge :db.purge/attribute)
            (check-suspendable-attr! db a)
-           (:db.fn/retractEntity :db/retractEntity :db.purge/entity :db.history.purge/before) nil
+           (:db.fn/retractEntity :db/retractEntity :db.purge/entity :db.history.purge/before :db.ensure/attrs) nil
            (unsupported! op)))
 
+       (datom? entity) (check-suspendable-attr! db (:a entity))
        :else (unsupported! :entity))))
 
 (defn ^:no-doc transact-tx-data-internal
@@ -3107,8 +3110,8 @@
             (datom? entity)
             (let [[e a v tx added] entity]
               (if added
-                (recur (transact-add report [:db/add e a v tx]) entities)
-                (recur (transact-retract-datom report entity true #?@(:cljs [nil])) entities)))
+                (recur (pa/await (transact-add report [:db/add e a v tx] #?@(:cljs [opts]))) entities)
+                (recur (pa/await (transact-retract-datom report entity true #?@(:cljs [opts]))) entities)))
 
             :else
             (log/raise "Bad entity type at " entity ", expected map or vector"

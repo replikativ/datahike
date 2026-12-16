@@ -3,6 +3,8 @@
             [clojure.core.async :as a :refer [<!]]
             [datahike.api :as d]
             [datahike.db :as db]
+            [datahike.db.transaction :as dbtx]
+            [datahike.datom :as dd]
             [datahike.db.interface :as dbi]
             [datahike.test.async :refer-macros [deftest-async]]
             [datahike.test.cold-index :as cold]
@@ -175,11 +177,19 @@
             [[(assoc-in src [:config :online-gc :enabled?] true) req :online-gc]
              [(assoc src :secondary-index-keys {:missing {}}) req :secondary-index]
              [src (assoc req :datahike.writer/prepare-tx-data (fn [_] (reset! attempted true))) :prepare-tx-data]
-             [src (request [[:db.ensure/attrs 17 :constraint [:score]]]) :db.ensure/attrs]
+             [src (request [[:db.fn/call-with-tempids (fn [& _] (reset! attempted true))]]) :db.fn/call-with-tempids]
+             [src (request [[:app/installed 17]]) :app/installed]
+             [src (request [(dd/datom 17 :db.entity/preds 'example/check (inc (:max-tx src)) true)]) :entity-spec]
+             [src (request [[:db.ensure/preds 17 :constraint ['example/check]]]) :db.ensure/preds]
+             [src (request [{:db/ident :guard :db.entity/preds ['example/check]}]) :entity-spec]
              [src (request [[:db/add 17 :db.secondary/attrs [:score]]]) :secondary-index]]]
       (let [result (<! (cold/run (w/transact-async db args)))]
         (is (= :transact/unsupported-async (:error (ex-data (:error result)))))
         (is (= expected (:operation (ex-data (:error result)))))))
+    (let [run (binding [dbtx/next-tx-instant (fn [_] (reset! attempted true))]
+                (cold/run (w/transact-async src req)))]
+      (is (= {:error :transact/unsupported-async :operation :custom-clock}
+             (ex-data (:error (<! run))))))
     (is (false? @attempted))))
 
 (defn- attribute [ident & [extra]]
@@ -400,3 +410,26 @@
           (is (nil? value))
           (is (= :transact/unsupported-async (:error (ex-data error))))
           (is (= :partial-tuple-purge (:operation (ex-data error)))))))))
+
+(deftest-async cold-required-attributes
+  (doseq [refs? [false true]]
+    (let [base (schema-fixture refs? true)
+          spec {:db/ident :required :db.entity/attrs [:amount :past]}
+          ;; Each snapshot owns its nodes. Storing one stamps addresses in place.
+          src (d/db-with (schema-fixture refs? true) [spec])
+          verify {:db/id 10002 :db/ensure :required}
+          snapshot (cold/snapshot-db! src)]
+      (<! (compare-transaction base (cold/snapshot-db! base) (request [spec]) nil))
+      (doseq [[error ops] [[:transact/ensure [verify]]
+                           [nil [verify [:db/add 10002 :past 17]]]
+                           [:transact/ensure [verify [:db/add 10002 :past 17] [:db/retract 10002 :past 17]]]
+                           [:transact/ensure [verify [:db/add 10002 :past 17] [:db/retractEntity 10002]]]]]
+        (<! (compare-transaction src snapshot (request ops) error))))))
+
+(deftest-async cold-datom-input
+  (let [src (fixture true)
+        snapshot (cold/snapshot-db! src)
+        tx (inc (:max-tx src))]
+    (doseq [added? [false true]]
+      (<! (compare-transaction src snapshot
+                               (request [(dd/datom 17 :tag (if added? 99 17) tx added?)]) nil)))))

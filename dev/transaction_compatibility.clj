@@ -54,8 +54,9 @@
            (write! c 6 [[:db/add 10003 :child 10004] [:db/add 10005 :link 10004]])
            (write! c 7 [[:db/retractEntity 10003] [:db.fn/retractAttribute 10002 :tag]])
            (write! c 8 (mapv #(vector :db/retract (+ 10000 %) :tag %) (range 8 48)))
-           (write! c 9 [[:db.fn/cas 10001 score 701 702]])
-           (write! c 10 [[:db/add 10002 :rank 200]])
+           (write! c 9 [[:db.fn/cas 10001 score 701 702]
+                        {:db/ident :ranked :db.entity/attrs [:u :rank]}])
+           (write! c 10 [{:db/id 10002 :db/ensure :ranked} [:db/add 10002 :rank 200]])
            (write! c 11 [[:db/add :rank :db/index true]])
            (write! c 12 [[:db/retract :rank :db/index true]])
            (write! c 13 [[:db/add :rank :db/unique :db.unique/value]])
@@ -78,8 +79,11 @@
                   (write! c 22 [[:db.history.purge/before (java.util.Date. 2000000000006)]])))
         head (get-in @c [:meta :datahike/commit-id])
         before (snapshot @c)
+        missing (try (write! c 29 [{:db/id 10002 :db/ensure :ranked} [:db.fn/retractAttribute 10002 :rank]]) nil
+                     (catch Exception e (:error (ex-data e))))
         denied (try (write! c 30 [[:db/add 10002 :score 777] [:db.fn/cas 10001 score 0 703]]) nil
                     (catch Exception e (:error (ex-data e))))]
+    (check! (= missing :transact/ensure) {:missing missing})
     (check! (= denied :transact/cas) {:rejected denied})
     (check! (= head (get-in @c [:meta :datahike/commit-id])) {:phase :rejected-head})
     (check! (= before (snapshot @c)) {:phase :denied})
