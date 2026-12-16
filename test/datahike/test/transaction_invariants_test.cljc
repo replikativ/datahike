@@ -107,11 +107,13 @@
     (doseq [op [[:db/add 10001 :pair [99 "wrong"]]
                 [:db.fn/cas 10001 :pair ["ok" 1] [99 "wrong"]]
                 [:db/cas 10001 :pair ["ok" 1] ["ok" "wrong"]]
-                (dd/datom 10001 :pair [99 "wrong"] (inc (:max-tx src)) true)
-                (dd/datom 10001 :xy [99 99] (inc (:max-tx src)) true)]]
+                (dd/datom 10001 :pair [99 "wrong"] (inc (:max-tx src)) true)]]
       (is (= :transact/syntax
              (try (d/db-with src [op]) nil
                   (catch #?(:clj clojure.lang.ExceptionInfo :cljs js/Error) e (:error (ex-data e)))))))
+    ;; A recorded composite is derived from its sources, never stored as given.
+    (is (= [[1 2]] (mapv :v (d/datoms (d/db-with src [(dd/datom 10001 :xy [99 99] (inc (:max-tx src)) true)])
+                                      :eavt 10001 :xy))))
     (is (= [["new" 2]] (mapv :v (d/datoms (d/db-with src [[:db/cas 10002 :pair nil ["new" 2]]])
                                           :eavt 10002 :pair))))))
 

@@ -696,3 +696,22 @@
       (is (= [10001] (mapv :e (d/datoms after :avet :xy [1 2]))))
       (let [changed (d/db-with src (conj ops [:db/add [:xy [1 2]] :y 3]))]
         (is (= [[1 3]] (mapv :v (d/datoms changed :eavt 10001 :xy))))))))
+
+(deftest recorded-composite-datoms-replay
+  (doseq [refs? [false true]]
+    (let [empty (d/db-with (db/empty-db nil {:schema-flexibility :write :attribute-refs? refs? :keep-history? true})
+                           [{:db/ident :x :db/valueType :db.type/long :db/cardinality :db.cardinality/one}
+                            {:db/ident :y :db/valueType :db.type/long :db/cardinality :db.cardinality/one}
+                            {:db/ident :xy :db/valueType :db.type/tuple :db/tupleAttrs [:x :y]
+                             :db/unique :db.unique/identity :db/cardinality :db.cardinality/one}])
+          user (fn [db] (filterv #(<= 10001 (:e %) 10002) (d/datoms db :eavt)))
+          eav (fn [db] (mapv (juxt :e :a :v) (user db)))
+          src (d/db-with empty [{:db/id 10001 :x 1 :y 2} {:db/id 10002 :x 3}])
+          copy (d/db-with empty (user src))
+          change (d/with src [[:db/add 10001 :y 5] [:db/retract 10002 :x 3]])
+          replayed (d/db-with copy (filterv #(<= 10001 (:e %) 10002) (:tx-data change)))]
+      (is (= (eav src) (eav copy)))
+      (is (= (eav (:db-after change)) (eav replayed)))
+      (is (= [10001] (mapv :e (d/datoms replayed :avet :xy [1 5]))))
+      (is (thrown-with-msg? ExceptionInfo #"Can’t modify tuple attrs directly"
+                            (d/db-with copy [[:db/add 10001 :xy [9 9]]]))))))

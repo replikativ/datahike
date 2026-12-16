@@ -3134,10 +3134,18 @@
                   (recur new-report (concat new-entities entities)))))
 
             (datom? entity)
-            (let [[e a v tx added] entity]
-              (when (dbu/tuple? db a)
+            (let [[e a v tx added] entity
+                  tuple? (dbu/tuple? db a)
+                  ;; A recorded datom may carry a derived composite, e.g. when
+                  ;; replaying :tx-data or copying datoms. Its sources in the
+                  ;; same input derive it again, so it is never written as given
+                  ;; and a stale value cannot enter.
+                  derived? (and tuple? (some? (:db/tupleAttrs (dbu/attr-schema db a))))]
+              (when (and tuple? (not derived?))
                 (check-tuple db [(if added :db/add :db/retract) e a v]))
               (cond
+                derived?
+                (recur report entities)
                 (not added)
                 (recur (pa/await (transact-retract-datom report entity true #?@(:cljs [opts]))) entities)
                 ;; Installing a composite through a raw schema datom needs
