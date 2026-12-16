@@ -1624,9 +1624,9 @@
                             "default caps (or set :max-string-length etc. explicitly) to bound "
                             "them, or :max-string-length 0 to stay unbounded and silence this.")))
          {:keys [keep-history?] :as config} (dc/apply-default-value-caps loaded-config)
-         _ (online-gc/assert-safe-config! config)
          ;; Every database created by this code has a store header, and online
-         ;; GC is disabled on such stores.
+         ;; GC is disabled on such stores (this replaces 0.8's narrower
+         ;; `online-gc/assert-safe-config!` here).
          _ (online-gc/refuse-on-headered-store! config)
          required (sh/check-required-capabilities!
                    (or (:required-capabilities create-opts) #{}))

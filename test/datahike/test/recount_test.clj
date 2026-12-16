@@ -216,47 +216,6 @@
           (is (empty? @warnings)))))
     (d/delete-database cfg)))
 
-(deftest recount-leaves-nothing-for-online-gc-to-recycle
-  ;; Rewriting a branch reports the replaced node as freed. Were the recount's
-  ;; commit to lose a head race, the winning head would still name those nodes, so
-  ;; the recount takes its hints back and leaves the nodes to offline GC.
-  (let [cfg (cfg {:online-gc {:enabled? true :grace-period-ms 0}
-                  ;; online GC is refused where commit records keep old trees
-                  :commit-graph? false})]
-    (d/create-database cfg)
-    (let [conn (d/connect cfg)
-          pss (pss? conn)]
-      (fill! conn)
-      (age! conn false)
-      (d/release conn)
-      (when pss
-        (let [conn (d/connect cfg)
-              storage (get-in @conn [:store :storage])
-              addresses (fn []
-                          (let [db @conn acc (atom #{})]
-                            (doseq [ik index-keys :let [p (get db ik)] :when p]
-                              (psset/walk-addresses p (fn [a] (swap! acc conj a) true)))
-                            @acc))
-              before (addresses)
-              datoms (vec (d/datoms @conn :eavt))
-              _ (is (pos? (unknown (recount/recount! conn))))
-              replaced (reduce disj before (addresses))]
-          (is (seq replaced) "precondition: the recount replaced nodes")
-          ;; the recount's own commit ran online GC, with no grace period
-          (is (empty? (filter replaced @(:freelist storage)))
-              "none of them was handed to the freelist")
-          (is (empty? (filter replaced @(:freed-set storage))) "and no hint is left behind")
-          (testing "and transactions that run online GC afterwards recycle none of them"
-            (dotimes [i 5]
-              (d/transact conn (vec (for [j (range 100)] {:k (+ 9000 (* i 100) j) :v "z"}))))
-            (d/release conn))
-          (let [conn (d/connect cfg)]
-            (is (every? (set (d/datoms @conn :eavt)) datoms) "every datom from before is there")
-            (is (= (+ 2000 500) (d/q '[:find (count ?e) . :where [?e :k]] @conn)))
-            (is (zero? (unknown (recount/census conn))))
-            (d/release conn)))))
-    (d/delete-database cfg)))
-
 (deftest an-interrupted-recount-changes-nothing-and-is-run-again
   ;; The commit writes the rewritten nodes and then publishes the head. Fail it
   ;; between the two, as a crash would: the head is the old one, and a rerun
