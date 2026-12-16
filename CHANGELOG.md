@@ -70,14 +70,14 @@ When something is added, it's typically marked *Experimental*. When the API cont
   Transaction functions, full database predicates, secondary indexes,
   deprecated online GC and partial tuple purges can now fail even on
   resident data. Review the [writer compatibility guide](doc/cljs-writer-compatibility.md)
-  before upgrading. (0.8.NNNN, [#TODO])
+  before upgrading. (0.8.NNNN, [#1289])
 
 - **Transaction correctness** — A shared writer now rejects or retries all
   dependent commit groups after a head conflict. A history cutoff preserves
   live children moved between parents. Transactions validate explicit
   current-transaction time windows and tuple replacements, derive the first
   composite in its declaring transaction and resolve false-valued identities.
-  (0.8.NNNN, [#TODO])
+  (0.8.NNNN, [#1289])
 
 - **Resumable streaming import** — *Experimental.* `import-db`,
   `import-source` and `import-from-datomic!` take `:resume? true`: each batch
@@ -1668,6 +1668,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 - generalize interface to indices
 - integration factui/reactive?
 
+[#1289]: https://github.com/replikativ/datahike/pull/1289
 [#1272]: https://github.com/replikativ/datahike/pull/1272
 [#1270]: https://github.com/replikativ/datahike/pull/1270
 [#1268]: https://github.com/replikativ/datahike/pull/1268
