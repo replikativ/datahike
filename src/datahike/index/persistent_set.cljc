@@ -377,9 +377,15 @@
               (di/-remove ^not-native pset datom index-type n sync-opts)))
     ([pset datom index-type _op-count #?@(:cljs [opts])]
      (remove-datom pset datom index-type #?@(:cljs [opts]))))
-  (-flush [^PersistentSortedSet pset _]
-    (psset/store pset)
-    pset)
+  (-flush
+    ([^PersistentSortedSet pset _]
+     (psset/store pset)
+     pset)
+    #?(:cljs
+       ([pset _ opts]
+        (async+sync (not (false? (:sync? opts)))
+                    (do (pa/await (psset/store pset opts))
+                        pset)))))
   (-transient [^PersistentSortedSet pset]
     (transient pset))
   (-persistent! [^PersistentSortedSet pset]

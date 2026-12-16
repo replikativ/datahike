@@ -14,8 +14,8 @@ and completion. Callers should never need to select an evaluator.
 - Embedded CLJS still uses the resident evaluator by default. Tests inject
   the suspendable candidate through the existing operation map. There is
   no new writer configuration, public return type or store format.
-- CLJS connection, head refresh and commit can await schema and parent
-  reads. These changes also affect the ordinary writer. A rejected
+- CLJS connection, head refresh and commit can await schema, parent
+  and buffered index reads. These changes also affect the ordinary writer. A rejected
   `:initial-tx` now reaches the creator. Database creation can already be
   durable when initialization fails. Reopen and inspect before retrying.
 - Pure `with` and `db-with` remain synchronous. Remote writers, bulk
@@ -35,7 +35,7 @@ and completion. Callers should never need to select an evaluator.
 | Purge | Fact, attribute, entity and history cutoff operations can read cold indexes. Partial purges of tuple sources are refused. | Decide how to remove values from derived identities and their history. Measure memory on large histories. |
 | Entity specifications | The candidate refuses entity specifications and checks. | Cover entity checks against final state, including retries. |
 | Extension code | Transaction functions, preparation hooks, custom clocks and predicates requiring database handles cannot assume resident data. The candidate accepts explicitly marked synchronous delta predicates. | Preserve all mandatory checks. Define how callbacks obtain data, propagate errors and behave during conflict retries. A closure can capture a DB independently of its arguments. |
-| Storage | Plain persistent sorted indexes with offline GC are the test target. Buffered deltas, secondary indexes and online GC remain excluded. | Exercise split, merge, flush, rejection, recovery and reclamation with retained historical roots. Test each supported backend and storage configuration. |
+| Storage | Persistent sorted indexes support plain and buffered commits. Secondary indexes are still refused. Online GC is deprecated and outside the port. | Exercise split, merge, flush, rejection, recovery and reclamation with retained historical roots. Test each supported backend and storage configuration. |
 | Publication | The normal writer awaits evaluation in queue order. Successful evaluation still has to pass predicates and durable publication. | Inject failures around every write and the head update. Reopen from a fresh process, verify ownership and fencing, and check the result delivered to each caller and listener. |
 
 The candidate returns `:transact/unsupported-async` with an operation for
@@ -86,6 +86,39 @@ test evicts a temporal root, stages a purge and then rejects an invalid
 window. It reopens the file backend directly before and after a successful
 retry, checking history, the valid-time edit and a changed composite key.
 
+## Buffered CLJS commits
+
+A `:diff-buf-size` above zero lets a branch carry changes relative to a
+stored child. A merge can put the combined changes over budget. Persisting
+the branch may then require reading an unchanged child, applying its
+changes and writing a replacement. This can happen after the transaction
+has passed validation.
+
+The local CLJS writer awaits that read inside the ordinary commit guard.
+The flush stages nodes in a private buffer and adds them to the commit
+only after all primary indexes have finished. Root fusion, hashing,
+fencing and head publication use the same path as other commits. The
+stored format and the JVM writer are unchanged.
+
+Persistent Sorted Set updates branch addresses in place during a flush.
+For buffered durable stores, the CLJS writer waits for each commit before
+evaluating another transaction. This applies to shared and exclusive
+ownership and to both CLJS evaluators. It limits throughput on queued
+workloads. Other stores retain their existing batching policy. A commit
+failure shuts down the writer. Reopen and inspect the durable head
+before retrying.
+
+The recovery test parks a child read during a merge, queues another
+write, then fails the read. It checks both callers, the pending writes
+and reclamation hints, the reopened contents and the result of retrying
+on a fresh connection. A second test checks all six fused roots on the
+file backend of a tiered store.
+
+The candidate explicitly rejects `:online-gc {:enabled? true}`. This
+deprecated mode is outside the compatibility target. The original writer
+still runs its legacy tests. Offline reachability collection and the
+commit guard remain part of the safety checks.
+
 ## Release gates
 
 1. **Protect existing JVM databases first.** Compare a pinned previous
@@ -123,15 +156,15 @@ classes compiled and the baseline commit `2f105b26` available. It requires
 Bash, Git, tar, cp and the Clojure CLI. The harness uses a temporary
 directory and four JVMs. It archives the baseline sources, reuses the same
 Java classes and dependencies, and compares both versions on copies of a
-closed database. It exercises all eight combinations of history, numeric
-attribute references and root fusion. Each pair also enables and removes
-an index on populated data, adds uniqueness, toggles history retention
-and updates a composite identity via lookup. History configurations also
-edit an existing valid-time window and purge by value and by cutoff.
-Install the tuple schema separately here so that the intentional first
-composite fix is tested independently.
-The rejected CAS in each run is intentional. Each phase should finish with
-eight successful configurations.
+closed database. It exercises all sixteen combinations of history,
+numeric attribute references, root fusion and buffered writes. Each pair
+also enables and removes an index on populated data, adds uniqueness,
+toggles history retention and updates a composite identity via lookup.
+History configurations also edit an existing valid-time window and purge
+by value and by cutoff. The harness installs the tuple schema separately
+to keep the first-composite fix independent of the differential check.
+The rejected CAS in each run is intentional. Each phase should finish
+with sixteen successful configurations.
 
 This is a deterministic regression test. It covers a single writer and
 ordinary file storage. It does not simulate crashes or establish

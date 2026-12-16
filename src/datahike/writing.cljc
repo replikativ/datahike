@@ -316,7 +316,7 @@
 (defn- db->stored*
   "Maps memory db to storage layout. Durable secondary key-maps must already
    have been prepared; serialization never invokes an adapter."
-  [db flush? prepared-secondary-index-keys]
+  [db flush? prepared-secondary-index-keys #?@(:cljs [primary-flushed?])]
   (when-not (dbu/db? db)
     (log/raise "Argument is not a database."
                {:type     :argument-is-not-a-db
@@ -332,7 +332,7 @@
         schema-meta-key (uuid schema-meta)
         backend                                           (di/konserve-backend (:index config) store)
         not-in-memory?                                    (not= :memory (-> config :store :backend))
-        flush! (and flush? not-in-memory?)
+        flush! (and flush? not-in-memory? #?@(:cljs [(not primary-flushed?)]))
         ;; Prepare schema meta KV pair for writing, but don't write it here —
         ;; and do NOT record it as written here either. This function is called
         ;; on paths that never write at all (`datahike.cbor` projects a db onto
@@ -469,7 +469,7 @@
           ;; verifies the inlined root (walk-pss-node!) before recursing into
           ;; its separately-stored children. PSS-only (the protocol methods
           ;; are implemented for the persistent-set index).
-          fuse? (and flush!
+          fuse? (and #?(:clj flush! :cljs (and flush? not-in-memory?))
                      (:fuse-index-roots? config)
                      (= (:index config) :datahike.index/persistent-set))
           fused-roots (when fuse?
@@ -506,9 +506,9 @@
 
 (defn db->stored
   "Maps memory db to storage layout. Index flushes add [k v] pairs to pending-writes."
-  ([db flush?] (db->stored* db flush? nil))
+  ([db flush?] (db->stored* db flush? nil #?@(:cljs [false])))
   ([db flush? prepared-secondary-index-keys]
-   (db->stored* db flush? prepared-secondary-index-keys)))
+   (db->stored* db flush? prepared-secondary-index-keys #?@(:cljs [false]))))
 
 (def ^:dynamic *on-secondary-restore-failure*
   "What to do when a secondary index that EXISTS in storage cannot be restored.
@@ -1251,6 +1251,47 @@
   [db]
   (boolean (get-in db [:config :writer :require-fencing])))
 
+#?(:cljs
+   (defn- bind-primary-storage [db storage]
+     (reduce (fn [db k]
+               (if-let [tree (get db k)]
+                 (assoc db k (di/with-storage :datahike.index/persistent-set tree storage))
+                 db))
+             db primary-index-keys)))
+
+#?(:cljs
+   (defn- attempt-storage [storage]
+     (assoc storage :pending-writes (atom []) :freed-addresses (atom [])
+            :freed-set (atom #{}))))
+
+#?(:cljs
+   (defn ^:no-doc buffered-flush? [db]
+     ;; A branch merge can exceed the buffer budget and restore an
+     ;; unchanged child during store. This setting is fixed at creation.
+     (let [{:keys [config store]} db]
+       (and (= :datahike.index/persistent-set (:index config))
+            (not= :memory (get-in config [:store :backend]))
+            (not (get-in config [:online-gc :enabled?]))
+            (or (pos? (get-in config [:index-config :diff-buf-size] 0))
+                (pos? (:datahike/diff-buf-size store 0)))))))
+
+#?(:cljs
+   (defn- flush-buffered [db]
+     ;; Do not expose partial flushes to the connection's pending queue.
+     ;; Rebind the addressed roots before returning them to the writer.
+     (pa/async
+      (let [store (:store db)
+            storage (:storage store)
+            attempt (attempt-storage storage)
+            backend (di/konserve-backend (:index (:config db)) store)
+            staged (bind-primary-storage db attempt)]
+        (loop [ks (seq primary-index-keys)]
+          (when-let [k (first ks)]
+            (when-let [index (get staged k)]
+              (pa/await (di/-flush index backend {:sync? false})))
+            (recur (next ks))))
+        [(bind-primary-storage staged storage) @(:pending-writes attempt)]))))
+
 (defn commit!
   ([db parents]
    (commit! db parents true))
@@ -1353,8 +1394,13 @@
                             db            (assoc-in db [:meta :datahike/parents] parents)
                       ;; Flush first → cid sees post-flush storage
                       ;; addresses (true merkle leaves under crypto-hash?).
+                            #?@(:cljs [buffered? (and (not sync?) (buffered-flush? db))
+                                       [db staged-kvs] (if buffered?
+                                                         (<?- (dt/pcps->chan (flush-buffered db) :commit/flush))
+                                                         [db nil])])
                             [schema-meta-kv-to-write db-to-store-pre]
-                            (db->stored db true key-maps)
+                            #?(:clj (db->stored db true key-maps)
+                               :cljs (db->stored* db true key-maps buffered?))
                             cid           (create-commit-id db db-to-store-pre)
                             _             (reset! primary-commit-id* cid)
                             _             (reset! secondary-index-keys* key-maps)
@@ -1367,7 +1413,9 @@
                       ;; Root fusion: roots are inlined in db-to-store, so drop
                       ;; them from the separate-object writes.
                             fused-addrs   (fused-root-addresses config db-to-store)
-                            pending-kvs   (cond->> (get-and-clear-pending-kvs! store)
+                            pending-kvs   (cond->> #?(:clj (get-and-clear-pending-kvs! store)
+                                                      :cljs (cond-> (get-and-clear-pending-kvs! store)
+                                                              buffered? (into staged-kvs)))
                                             (seq fused-addrs)
                                             (remove (fn [[k _]] (contains? fused-addrs k))))
                         ;; Commit graph (opt-out): the immutable cid record is
@@ -2182,14 +2230,6 @@
            :writer writer-config})))))
 
 #?(:cljs
-   (defn- bind-primary-storage [db storage]
-     (reduce (fn [db k]
-               (if-let [tree (get db k)]
-                 (assoc db k (di/with-storage :datahike.index/persistent-set tree storage))
-                 db))
-             db primary-index-keys)))
-
-#?(:cljs
    (defn ^:no-doc transact-async
      "Evaluate one local writer attempt. Only the commit loop may publish it.
       Superseded nodes are speculative until publication. On this path leave
@@ -2197,23 +2237,17 @@
      [old {:keys [tx-meta tx-options] :as args}]
      (pa/async
       (let [config (:config old)]
-        ;; A buffered flush can restore an unchanged child while shrinking
-        ;; its delta. Refuse before evaluation, even if that child is warm.
         (when-let [unsupported
                    (cond
                      (not= :datahike.index/persistent-set (:index config)) :index
                      (get-in config [:online-gc :enabled?]) :online-gc
-                     (or (pos? (get-in config [:index-config :diff-buf-size] 0))
-                         (pos? (get-in old [:store :datahike/diff-buf-size] 0))) :diff-buffer
                      (or (seq (:secondary-indices old)) (seq (:secondary-index-keys old))
                          (seq (get-in old [:rschema :db.secondary/index]))) :secondary-index
                      (contains? args :datahike.writer/prepare-tx-data) :prepare-tx-data)]
           (throw (ex-info "Operation needs a resident transaction evaluator"
                           {:error :transact/unsupported-async :operation unsupported}))))
       (let [storage (get-in old [:store :storage])
-            attempt (when storage
-                      (assoc storage :pending-writes (atom []) :freed-addresses (atom [])
-                             :freed-set (atom #{})))
+            attempt (when storage (attempt-storage storage))
             initial (cond-> (core/initial-report old tx-meta)
                       attempt (update :db-after bind-primary-storage attempt))
             report (pa/await (dbtx/transact-tx-data-internal

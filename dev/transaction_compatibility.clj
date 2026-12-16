@@ -11,7 +11,8 @@
 (defn cfg [path i]
   {:store {:backend :file :id (java.util.UUID/nameUUIDFromBytes (.getBytes (str "test-" i)))
            :path (str directory "/" path "-" i)}
-   :index-config {:branching-factor 8} :store-cache-size 1 :schema-flexibility :write
+   :index-config (cond-> {:branching-factor 8} (bit-test i 3) (assoc :diff-buf-size 4))
+   :store-cache-size 1 :schema-flexibility :write
    :allow-index-backfill? true
    :attribute-refs? (bit-test i 1) :keep-history? (odd? i) :fuse-index-roots? (bit-test i 2)})
 
@@ -133,6 +134,6 @@
 
 (try
   (check! (seq directory) {:phase :missing-directory})
-  (doseq [i (range 8)] (execute! (first *command-line-args*) i))
+  (doseq [i (range 16)] (execute! (first *command-line-args*) i))
   (System/exit 0)
   (catch Throwable e (.printStackTrace e) (System/exit 1)))

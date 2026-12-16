@@ -285,6 +285,10 @@
         ;; commit, which is what makes the head cid we hand the commit loop
         ;; (below) exactly the head that transaction was applied to.
         commit-done                 (chan)
+        ;; PSS settles buffered child addresses in place. If that work
+        ;; suspends, the next evaluator must not touch the same branches.
+        #?@(:cljs [buffered? (w/buffered-flush? @(:wrapped-atom connection))
+                   wait-for-commit? (or shared? buffered?)])
         ;; Invocations handed BACK by the commit loop after a head conflict, for
         ;; the transaction loop to re-apply against a freshly read head. A
         ;; dedicated channel rather than re-queueing onto transaction-queue:
@@ -354,9 +358,9 @@
                   ;; Only this loop takes from transaction-queue, so a count seen
                   ;; here cannot shrink under us — an open batch is closed early
                   ;; at worst, never left open wrongly.
-                  (if (and shared?
+                  (if (and #?(:clj shared? :cljs wait-for-commit?)
                            (pos? pending)
-                           (or (>= pending max-batch)
+                           (or #?(:cljs buffered?) (>= pending max-batch)
                                (zero? (count transaction-queue-buffer))))
                     (do
                       ;; One signal per COMMITTED TRANSACTION, so this balances
@@ -688,7 +692,7 @@
                                                        {:type :writer-shut-down}))
                                         (recur old needs-reload? pending))
 
-                                    (not shared?)
+                                    (not #?(:clj shared? :cljs wait-for-commit?))
                                     (recur (:db-after res) false 0)
 
                                     ;; Chain onto this transaction's db-after
@@ -986,7 +990,7 @@
                         ;; growing pile of pending puts if we over-signal. Puts
                         ;; are capped at 1024 and THROW past it; MAX_SHARED_WRITER_BATCH
                         ;; keeps the count far below that.
-                        (when shared?
+                        (when #?(:clj shared? :cljs wait-for-commit?)
                           (dotimes [_ (count txs)]
                             (put! commit-done true)))
                         (<! (timeout commit-wait-time))

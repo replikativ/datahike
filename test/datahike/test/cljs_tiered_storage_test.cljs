@@ -13,10 +13,13 @@
             [datahike.test.async :refer-macros [deftest-async]]
             [datahike.tx-preds :as txp]
             [datahike.writer :as writer]
+            [datahike.writing :as w]
+            [is.simm.partial-cps.async :as pa :include-macros true]
+            [konserve.protocols :as kp]
             [konserve.core :as k]
             [konserve.node-filestore] ;; register :file backend for Node.js
             [cljs.nodejs :as nodejs]
-            [clojure.core.async :refer [go <!] :include-macros true]))
+            [clojure.core.async :as a :refer [go <!] :include-macros true]))
 
 (def ^js os (nodejs/require "os"))
 (def ^js path (nodejs/require "path"))
@@ -118,19 +121,20 @@
       (finally (<! (d/delete-database cfg))))))
 
 (deftest-async durable-schema-backfill
-  (let [id (random-uuid)
-        file {:backend :file :path (tmp-dir) :id id}
-        cfg {:store {:backend :tiered :id id
-                     :frontend-config {:backend :memory :id id}
-                     :backend-config file}
-             :writer {:backend :self :write-fn-map {'transact! writer/suspendable-transact}}
-             :store-cache-size 1 :index-config {:branching-factor 8}
-             :fuse-index-roots? false :schema-flexibility :write :keep-history? true}
-        opts {:sync? false}
-        schema [{:db/ident :amount :db/valueType :db.type/long
-                 :db/cardinality :db.cardinality/one}]
-        unique {:tx-data [{:db/ident :amount :db/unique :db.unique/value}]
-                :tx-options {:allow-index-backfill? true}}]
+  (doseq [buffered? [false true]
+          :let [id (random-uuid)
+                file {:backend :file :path (tmp-dir) :id id}
+                cfg {:store {:backend :tiered :id id
+                             :frontend-config {:backend :memory :id id}
+                             :backend-config file}
+                     :writer {:backend :self :write-fn-map {'transact! writer/suspendable-transact}}
+                     :store-cache-size 1 :index-config {:branching-factor 8 :diff-buf-size (if buffered? 4 0)}
+                     :fuse-index-roots? buffered? :schema-flexibility :write :keep-history? true}
+                opts {:sync? false}
+                schema [{:db/ident :amount :db/valueType :db.type/long
+                         :db/cardinality :db.cardinality/one}]
+                unique {:tx-data [{:db/ident :amount :db/unique :db.unique/value}]
+                        :tx-options {:allow-index-backfill? true}}]]
     (try
       (is (map? (<! (d/create-database (assoc cfg :initial-tx schema)))))
       (let [conn (<! (d/connect cfg opts))]
@@ -150,7 +154,8 @@
                              [:pending-writes :freed-addresses :freed-set])
                 before (state)]
             (is (some? address))
-            (<! (k/dissoc (:frontend-store store) address opts))
+            ;; A fused root already lives inside the branch record.
+            (when-not buffered? (<! (k/dissoc (:frontend-store store) address opts)))
             (let [failure (<! (d/transact! conn unique))]
               (is (= :transact/schema (:error (ex-data failure))))
               (is (= 0 (:value (ex-data failure)))))
@@ -163,6 +168,12 @@
       ;; Bypass the frontend and the candidate for verification.
       (let [conn (<! (d/connect (-> cfg (assoc :store file) (dissoc :writer)) opts))]
         (try
+          (when buffered?
+            (let [db @conn
+                  head (<! (k/get (:store db) (get-in db [:config :branch]) nil opts))]
+              (is (every? #(some? (get head %))
+                          [:eavt-root :aevt-root :avet-root
+                           :temporal-eavt-root :temporal-aevt-root :temporal-avet-root]))))
           (is (= :db.unique/value (get-in @conn [:schema :amount :db/unique])))
           (is (= (vec (range 33)) (mapv :v (d/datoms @conn :avet :amount))))
           (is (= #{100 132} (set (map :e (d/datoms (d/history @conn) :avet :amount 0)))))
@@ -227,4 +238,92 @@
             (is (= [[7 30]] (mapv :v (d/datoms @conn :eavt 10001 :pair))))
             (is (empty? (d/datoms @conn :avet :pair [7 20])))
             (finally (d/release conn true)))))
+      (finally (<! (d/delete-database cfg))))))
+
+(defn- buffered-delete [round]
+  [[:db/retractEntity (+ 10001 (mod (* 31 round) 80))]])
+
+(defn- intercept-flush [started gate calls]
+  ;; Replace only the node reader on the evaluated report. Evaluation
+  ;; and branch-head IO still use the file store. The flush must await
+  ;; the missing child, even if other indexes have already been stored.
+  (with-meta
+    (fn [db args]
+      (swap! calls inc)
+      (pa/async
+       (let [report (pa/await (w/transact-async db args))
+             reader (reify
+                      kp/PLockFreeStore
+                      (-lock-free? [_] true)
+                      kp/PEDNKeyValueStore
+                      (-get-in [_ [address] _ opts]
+                        (when (:sync? opts)
+                          (throw (ex-info "Cold child" {})))
+                        (a/put! started address)
+                        gate))]
+         (assoc-in report [:db-after :store :storage :store] reader))))
+    (meta writer/suspendable-transact)))
+
+(deftest-async buffered-flush-recovery
+  (let [cfg {:store {:backend :file :path (tmp-dir) :id (random-uuid)}
+             :writer {:backend :self :writer-ownership :exclusive
+                      :write-fn-map {'transact! writer/suspendable-transact}}
+             :store-cache-size 1 :index-config {:branching-factor 8 :diff-buf-size 4}
+             :fuse-index-roots? false :schema-flexibility :write :keep-history? false}
+        seed (into [{:db/ident :n :db/valueType :db.type/long :db/cardinality :db.cardinality/one}]
+                   (map #(hash-map :db/id (+ 10001 %) :n %) (range 80)))
+        rows #(into {} (map (juxt :e :v)) (d/datoms % :aevt :n))
+        expected (fn [n]
+                   (apply dissoc (into {} (map (juxt :db/id :n) (rest seed)))
+                          (map #(second (first (buffered-delete %))) (range 1 (inc n)))))]
+    (try
+      (is (map? (<! (d/create-database cfg))))
+      ;; These merges leave two partly filled branches. After cold
+      ;; restoration, deletion 39 merges their slots over the budget.
+      (doseq [ops (cons seed (map buffered-delete (range 1 39)))]
+        (let [conn (d/connect cfg)]
+          (try (is (some? (:db-after (<! (d/transact! conn ops)))))
+               (finally (d/release conn true)))))
+      (let [started (a/promise-chan)
+            gate (a/promise-chan)
+            calls (atom 0)
+            conn (d/connect (assoc-in cfg [:writer :write-fn-map 'transact!]
+                                      (intercept-flush started gate calls)))
+            db @(:wrapped-atom conn)
+            storage (get-in db [:store :storage])
+            state #(mapv (fn [k] (deref (get storage k))) [:pending-writes :freed-addresses :freed-set])
+            before (state)]
+        (try
+          (let [first-write (d/transact! conn (buffered-delete 39))
+                [address port] (a/alts! [started (a/timeout 5000)])]
+            (is (= started port))
+            (is (uuid? address))
+            (let [queued (d/transact! conn [[:db/add 11000 :n 99]])]
+              (<! (a/timeout 10))
+              (is (= 1 @calls))
+              (is (= before (state)))
+              (a/put! gate (ex-info "Injected buffered restore failure" {:error ::flush}))
+              (is (= ::flush (:error (ex-data (<! first-write)))))
+              (is (= :writer-shut-down (:type (ex-data (<! queued)))))
+              (is (= before (state)))
+              (is (= (:max-tx db) (:max-tx @(:wrapped-atom conn))))))
+          (finally (a/close! gate) (d/release conn true))))
+      (let [conn (d/connect cfg)]
+        (try
+          (is (= (expected 38) (rows @conn)))
+          (finally (d/release conn true))))
+      ;; Retry from a fresh reader. Queue another deletion behind the
+      ;; suspended flush and verify both against the durable backend.
+      (let [conn (d/connect cfg)]
+        (try
+          (let [a (d/transact! conn (buffered-delete 39))
+                b (d/transact! conn (buffered-delete 40))]
+            (is (some? (:db-after (<! a))))
+            (is (some? (:db-after (<! b)))))
+          (finally (d/release conn true))))
+      (let [conn (d/connect (dissoc cfg :writer))]
+        (try
+          (is (= (expected 40) (rows @conn)))
+          (is (empty? (d/datoms @conn :eavt 11000)))
+          (finally (d/release conn true))))
       (finally (<! (d/delete-database cfg))))))

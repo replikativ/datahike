@@ -172,8 +172,7 @@
         attempted (atom false)
         req (request [[:db/add 17 :score 42]])]
     (doseq [[db args expected]
-            [[(assoc-in src [:config :index-config :diff-buf-size] 1) req :diff-buffer]
-             [(assoc-in src [:config :online-gc :enabled?] true) req :online-gc]
+            [[(assoc-in src [:config :online-gc :enabled?] true) req :online-gc]
              [(assoc src :secondary-index-keys {:missing {}}) req :secondary-index]
              [src (assoc req :datahike.writer/prepare-tx-data (fn [_] (reset! attempted true))) :prepare-tx-data]
              [src (request [[:db.ensure/attrs 17 :constraint [:score]]]) :db.ensure/attrs]
