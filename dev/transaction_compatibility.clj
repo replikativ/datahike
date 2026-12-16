@@ -45,7 +45,8 @@
     [(facts (:tx-data r)) (:tempids r) (dissoc (:tx-meta r) :db/commitId)]))
 
 (defn mutate! [c]
-  (let [score (if (get-in @c [:config :attribute-refs?]) (get-in @c [:ident-ref-map :score]) :score)
+  (let [attr (fn [a] (if (get-in @c [:config :attribute-refs?]) (get-in @c [:ident-ref-map a]) a))
+        score (attr :score)
         r [(write! c 3 [{:u "k1" :score 700} [:db/add 10002 :tag 99]])
            (write! c 4 [[:db/add 10002 :score 999] [:db/add 10002 :score 2]])
            (write! c 5 [[:db/add -1 :score 701] [:db/add -1 :u "k1"]])
@@ -58,15 +59,40 @@
            (write! c 12 [[:db/retract :rank :db/index true]])
            (write! c 13 [[:db/add :rank :db/unique :db.unique/value]])
            (write! c 14 [[:db/add :rank :db/noHistory true]])
-           (write! c 15 [[:db/retract :rank :db/noHistory true]])]
+           (write! c 15 [[:db/retract :rank :db/noHistory true]])
+           ;; Install separately so the reference revision has tuple boundaries.
+           (write! c 16 [{:db/ident :p :db/valueType :db.type/long :db/cardinality :db.cardinality/one}
+                         {:db/ident :q :db/valueType :db.type/long :db/cardinality :db.cardinality/one}
+                         {:db/ident :pq :db/valueType :db.type/tuple :db/tupleAttrs [:p :q]
+                          :db/cardinality :db.cardinality/one :db/unique :db.unique/identity}])
+           (write! c 17 [{:db/id 11001 :p 7 :q 8} {:db/id 11002 :p 10 :q 11}])
+           (write! c 18 [[:db/add [:pq [7 8]] :q 12]])]
+        r (cond-> r
+            (get-in @c [:config :keep-history?])
+            (conj (write! c 19 [[:db/add :db/current-tx :db.valid/from (java.util.Date. 1000)]
+                                [:db/add 11003 :rank 500]])
+                  (write! c 20 [[:db/add (:max-tx @c) :db.valid/to (java.util.Date. 2000)]
+                                [:db/add 11003 :rank 501]])
+                  (write! c 21 [[:db/purge 11003 :rank 500]])
+                  (write! c 22 [[:db.history.purge/before (java.util.Date. 2000000000006)]])))
         head (get-in @c [:meta :datahike/commit-id])
         before (snapshot @c)
-        denied (try (write! c 16 [[:db/add 10002 :score 777] [:db.fn/cas 10001 score 0 703]]) nil
+        denied (try (write! c 30 [[:db/add 10002 :score 777] [:db.fn/cas 10001 score 0 703]]) nil
                     (catch Exception e (:error (ex-data e))))]
     (check! (= denied :transact/cas) {:rejected denied})
     (check! (= head (get-in @c [:meta :datahike/commit-id])) {:phase :rejected-head})
     (check! (= before (snapshot @c)) {:phase :denied})
     (check! (= 702 (:v (first (d/datoms @c :eavt 10001 score)))) {:phase :score})
+    (check! (= [[7 12]] (mapv :v (d/datoms @c :eavt 11001 (attr :pq)))) {:phase :tuple})
+    (when (get-in @c [:config :keep-history?])
+      (let [tx (- (:max-tx @c) 3)]
+        (check! (= [(java.util.Date. 1000)] (mapv :v (d/datoms @c :eavt tx (attr :db.valid/from))))
+                {:phase :valid-from})
+        (check! (= [(java.util.Date. 2000)] (mapv :v (d/datoms @c :eavt tx (attr :db.valid/to))))
+                {:phase :valid-to}))
+      (check! (= #{501} (set (map :v (d/datoms (d/history @c) :eavt 11003 (attr :rank)))))
+              {:phase :purge})
+      (check! (empty? (d/datoms (d/history @c) :eavt 10001 score 700)) {:phase :cutoff}))
     [r denied before]))
 
 (defn compare! [i phase actual]
@@ -95,7 +121,7 @@
               (use-db! i "trial" #(compare! i "report" (mutate! %)))
               (use-db! i "trial" #(compare! i "durable" (snapshot @%))))
     "rollback" (do (use-db! i "trial" #(do (compare! i "durable" (snapshot @%))
-                                           (write! % 17 [[:db/add 10001 :score 703]])))
+                                           (write! % 31 [[:db/add 10001 :score 703]])))
                    (use-db! i "trial" #(compare! i "after-rollback" (snapshot @%))))
     "forward" (use-db! i "trial"
                        (fn [c]

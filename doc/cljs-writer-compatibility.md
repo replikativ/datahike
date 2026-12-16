@@ -30,9 +30,12 @@ and completion. Callers should never need to select an evaluator.
 | Basic updates | Adds, overwrites, lookup refs, map upserts, tempid retries, CAS, netting and history have cold-page fixtures. | Compare reports and all current and temporal indexes across generated transaction sequences. Exercise conflicts and invalid values as well as successful writes. |
 | Retraction | Fact, attribute and entity retraction can read outgoing facts and indexed incoming references, including component cascades. An unindexed reverse lookup is refused. | Verify duplicate edges, cycles, large fan-out, nested maps and cancellation during traversal. |
 | Schema | Initial schema, ordinary edits, renames, cardinality checks, index backfill and removal, uniqueness and history settings have cold-page tests. The existing backfill permission still applies. | Exercise generated migration sequences, interrupted publication and large attributes on a browser store. |
-| Other constraints | Tuple definitions, entity specifications and valid-time metadata remain restricted. | Cover derived tuple values, entity checks, cross-transaction windows and historical reads before lifting each guard. |
+| Tuples | Cold tests exercise derived identities, reference lookup, upsert, uniqueness and changes to source fields. | Exercise generated changes to composite keys and rollback after a late conflict. |
+| Valid time | Validate the final window even when changing an earlier transaction. Both endpoints can require storage reads. | Test conflicts between writers editing the same window. |
+| Purge | Fact, attribute, entity and history cutoff operations can read cold indexes. Partial purges of tuple sources are refused. | Decide how to remove values from derived identities and their history. Measure memory on large histories. |
+| Entity specifications | The candidate refuses entity specifications and checks. | Cover entity checks against final state, including retries. |
 | Extension code | Transaction functions, preparation hooks, custom clocks and predicates requiring database handles cannot assume resident data. The candidate accepts explicitly marked synchronous delta predicates. | Preserve all mandatory checks. Define how callbacks obtain data, propagate errors and behave during conflict retries. A closure can capture a DB independently of its arguments. |
-| Storage | Plain persistent sorted indexes with offline GC are the test target. Buffered deltas, secondary indexes, online GC and purge remain excluded. | Exercise split, merge, flush, rejection, recovery and reclamation with retained historical roots. Test each supported backend and storage configuration. |
+| Storage | Plain persistent sorted indexes with offline GC are the test target. Buffered deltas, secondary indexes and online GC remain excluded. | Exercise split, merge, flush, rejection, recovery and reclamation with retained historical roots. Test each supported backend and storage configuration. |
 | Publication | The normal writer awaits evaluation in queue order. Successful evaluation still has to pass predicates and durable publication. | Inject failures around every write and the head update. Reopen from a fresh process, verify ownership and fencing, and check the result delivered to each caller and listener. |
 
 The candidate returns `:transact/unsupported-async` with an operation for
@@ -58,6 +61,30 @@ test evicts an AEVT root, rejects duplicate values, corrects the data,
 retries and reopens the durable backend without its frontend. These tests
 exercise evaluation and successful publication. Interruption during a
 head update remains a separate recovery case.
+
+## Tuple and history boundaries
+
+When the first composite is declared and populated in one transaction,
+both evaluators now flush its derived value before the next operation.
+A lookup reference later in that transaction can use the new identity.
+The baseline could finish with an unflushed tuple. The regression asserts
+the expected value independently of the baseline.
+
+Purge bypasses ordinary retractions. In the resident evaluator, purging
+one source can leave that value in a surviving composite, including a
+unique key. The same issue occurs when purging the target of a reference
+used in another entity’s composite. The CLJS candidate rejects those
+cases with `:transact/unsupported-async` and operation
+`:partial-tuple-purge`. It can purge a complete entity with its own
+tuples if no incoming reference is a tuple source. The resident behavior
+remains an open issue.
+
+A cutoff purge compares the full temporal and current indexes in memory.
+It preserves reasserted values and current component links. Awaiting reads
+does not bound memory or physically erase retained snapshots. A tiered
+test evicts a temporal root, stages a purge and then rejects an invalid
+window. It reopens the file backend directly before and after a successful
+retry, checking history, the valid-time edit and a changed composite key.
 
 ## Release gates
 
@@ -98,7 +125,11 @@ directory and four JVMs. It archives the baseline sources, reuses the same
 Java classes and dependencies, and compares both versions on copies of a
 closed database. It exercises all eight combinations of history, numeric
 attribute references and root fusion. Each pair also enables and removes
-an index on populated data, adds uniqueness and toggles history retention.
+an index on populated data, adds uniqueness, toggles history retention
+and updates a composite identity via lookup. History configurations also
+edit an existing valid-time window and purge by value and by cutoff.
+Install the tuple schema separately here so that the intentional first
+composite fix is tested independently.
 The rejected CAS in each run is intentional. Each phase should finish with
 eight successful configurations.
 
