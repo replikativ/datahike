@@ -320,6 +320,14 @@
                                     (contains? internal-opt-namespaces (namespace k)))))
         opts))
 
+(defn header-settings
+  "The create-time settings a header fixes: exactly `settings-keys`. Anything
+   else under a header's `:settings` is not a setting and is never adopted
+   into a config (a stray `:allow-unsafe-config` there must not switch off a
+   consistency check)."
+  [header]
+  (select-keys (:settings header) settings-keys))
+
 (defn settings-conflicts
   "The settings in `supplied` (`supplied-settings`) with a value other than
    the header's, as `{key {:header v :config v}}`. A setting the caller did
@@ -329,7 +337,7 @@
    compared only for the sub-keys the caller gives, and only when the caller
    names the header's index or none."
   [supplied header]
-  (let [fixed (:settings header)
+  (let [fixed (header-settings header)
         config supplied
         same-index? (= (get config :index (:index fixed)) (:index fixed))]
     (into {}
@@ -360,7 +368,7 @@
    supplied with another value (`settings-conflicts`) is refused with the
    config-mismatch error, whatever `:allow-unsafe-config` says."
   [config supplied header]
-  (let [fixed (:settings header)
+  (let [fixed (header-settings header)
         conflicts (settings-conflicts supplied header)]
     (when (seq conflicts)
       (throw (ex-info (str "Configuration does not match the store header's create-time settings "
@@ -679,5 +687,5 @@
    so this only fills in what a head does not carry."
   [store stored-db]
   (if-let [header (and stored-db (:header (opened store)))]
-    (update stored-db :config merge (:settings header))
+    (update stored-db :config merge (header-settings header))
     stored-db))

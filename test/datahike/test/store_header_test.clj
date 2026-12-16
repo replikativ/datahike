@@ -1063,6 +1063,27 @@
           (finally (d/release conn))))
       (finally (teardown cfg)))))
 
+(deftest reopen-does-not-inherit-a-live-connections-unsafe-flag
+  ;; a process opened the database with :allow-unsafe-config true (no stored
+  ;; config check); a reopen that does not set the flag itself gets what an
+  ;; ordinary connect without it gets
+  (let [cfg (mem-cfg)]
+    (try
+      (d/create-database cfg)
+      (let [conn (d/connect (assoc cfg :allow-unsafe-config true))]
+        (try
+          (is (= :config-does-not-match-existing-connections
+                 (:type (thrown-data #(d/connect cfg)))))
+          (is (= :config-does-not-match-existing-connections
+                 (:type (thrown-data #(dc/reopen (reopen-config cfg))))))
+          (finally (d/release conn))))
+      (finally (teardown cfg)))))
+
+(deftest only-create-time-settings-are-adopted-from-a-header
+  (let [header {:settings (assoc (sh/settings {}) :allow-unsafe-config true)}]
+    (is (= (set sh/settings-keys) (set (keys (sh/header-settings header)))))
+    (is (not (contains? (sh/adopt-settings {} {} header) :allow-unsafe-config)))))
+
 (deftest a-stored-unsafe-flag-does-not-skip-the-consistency-check
   (let [cfg (assoc (file-cfg "unsafe-head") :allow-unsafe-config true)
         reopen (reopen-config (do (d/create-database cfg) cfg))]

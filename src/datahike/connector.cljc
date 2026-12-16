@@ -480,11 +480,16 @@
                      ;; as on a fresh connect, before the configs are compared;
                      ;; a supplied :index the connection does not have is still
                      ;; refused below, as in 0.8
-                     (merge config (apply dissoc (:settings header) (keys supplied))))
+                     (merge config (apply dissoc (sh/header-settings header) (keys supplied))))
                  config)
         conn-config (:config @(:wrapped-atom conn))
+        ;; an open connection's :allow-unsafe-config true is never taken
+        ;; over: a reopen that does not set it itself is refused below, as an
+        ;; ordinary connect is. A stored explicit false is adopted.
         config (if adopt-stored?
-                 (merge (stored-config-to-adopt conn-config) config)
+                 (merge (cond-> (stored-config-to-adopt conn-config)
+                          (:allow-unsafe-config conn-config) (dissoc :allow-unsafe-config))
+                        config)
                  config)
   ;; replace store config with its identity
         cfg (normalize-config config)

@@ -217,7 +217,7 @@
                 _ (when-not header
                     (throw (ex-info "No store header; not a database this server can reopen."
                                     {:error :datahike.store/no-header :store-id store-id})))
-                db-config (-> (:settings (sh/check-header! header))
+                db-config (-> (sh/header-settings (sh/check-header! header))
                               (assoc :store store-config :writer {:backend :self}))
                 ;; the rest of the database's configuration (e.g.
                 ;; :allow-index-backfill?) from its branch head, read after the
