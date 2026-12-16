@@ -17,7 +17,7 @@
 (defn- jsdoc [doc]
   (when doc
     (str "/**\n"
-         (str/join "\n" (map #(str " * " %) (str/split-lines (str/replace doc "*/" "*\\/"))))
+         (str/join "\n" (map #(str/trimr (str " * " %)) (str/split-lines (str/replace doc "*/" "*\\/"))))
          "\n */")))
 
 (defn- function-source [fn-name]
