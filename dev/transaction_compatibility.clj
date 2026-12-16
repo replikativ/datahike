@@ -12,11 +12,13 @@
   {:store {:backend :file :id (java.util.UUID/nameUUIDFromBytes (.getBytes (str "test-" i)))
            :path (str directory "/" path "-" i)}
    :index-config {:branching-factor 8} :store-cache-size 1 :schema-flexibility :write
+   :allow-index-backfill? true
    :attribute-refs? (bit-test i 1) :keep-history? (odd? i) :fuse-index-roots? (bit-test i 2)})
 
 (def schema
   (mapv #(merge {:db/cardinality :db.cardinality/one} %)
         [{:db/ident :u :db/valueType :db.type/string :db/unique :db.unique/identity}
+         {:db/ident :rank :db/valueType :db.type/long}
          {:db/ident :score :db/valueType :db.type/long :db/index true}
          {:db/ident :tag :db/valueType :db.type/long :db/index true :db/cardinality :db.cardinality/many}
          {:db/ident :link :db/valueType :db.type/ref}
@@ -50,10 +52,16 @@
            (write! c 6 [[:db/add 10003 :child 10004] [:db/add 10005 :link 10004]])
            (write! c 7 [[:db/retractEntity 10003] [:db.fn/retractAttribute 10002 :tag]])
            (write! c 8 (mapv #(vector :db/retract (+ 10000 %) :tag %) (range 8 48)))
-           (write! c 9 [[:db.fn/cas 10001 score 701 702]])]
+           (write! c 9 [[:db.fn/cas 10001 score 701 702]])
+           (write! c 10 [[:db/add 10002 :rank 200]])
+           (write! c 11 [[:db/add :rank :db/index true]])
+           (write! c 12 [[:db/retract :rank :db/index true]])
+           (write! c 13 [[:db/add :rank :db/unique :db.unique/value]])
+           (write! c 14 [[:db/add :rank :db/noHistory true]])
+           (write! c 15 [[:db/retract :rank :db/noHistory true]])]
         head (get-in @c [:meta :datahike/commit-id])
         before (snapshot @c)
-        denied (try (write! c 10 [[:db/add 10002 :score 777] [:db.fn/cas 10001 score 0 703]]) nil
+        denied (try (write! c 16 [[:db/add 10002 :score 777] [:db.fn/cas 10001 score 0 703]]) nil
                     (catch Exception e (:error (ex-data e))))]
     (check! (= denied :transact/cas) {:rejected denied})
     (check! (= head (get-in @c [:meta :datahike/commit-id])) {:phase :rejected-head})
@@ -78,7 +86,7 @@
              (d/create-database (cfg "base" i))
              (use-db! i "base" (fn [c]
                                  (write! c 1 schema)
-                                 (write! c 2 (mapv #(hash-map :db/id (+ 10000 %) :u (str "k" %) :score % :tag [%]) (range 1 65)))))
+                                 (write! c 2 (mapv #(hash-map :db/id (+ 10000 %) :u (str "k" %) :score % :rank % :tag [%]) (range 1 65)))))
              (check! (zero? (:exit (sh/sh "cp" "-a" (get-in (cfg "base" i) [:store :path])
                                           (get-in (cfg "trial" i) [:store :path])))) {:phase :copy})
              (use-db! i "base" #(compare! i "report" (mutate! %)))
@@ -87,7 +95,7 @@
               (use-db! i "trial" #(compare! i "report" (mutate! %)))
               (use-db! i "trial" #(compare! i "durable" (snapshot @%))))
     "rollback" (do (use-db! i "trial" #(do (compare! i "durable" (snapshot @%))
-                                           (write! % 11 [[:db/add 10001 :score 703]])))
+                                           (write! % 17 [[:db/add 10001 :score 703]])))
                    (use-db! i "trial" #(compare! i "after-rollback" (snapshot @%))))
     "forward" (use-db! i "trial"
                        (fn [c]

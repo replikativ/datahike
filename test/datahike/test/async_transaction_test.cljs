@@ -30,6 +30,17 @@
 (defn- request [ops]
   {:tx-data ops :tx-meta {:db/txInstant (js/Date. 2000000000000)}})
 
+(defn- compare-indexes [expected value history?]
+  (a/go
+    (try
+      (doseq [order [:eavt :aevt :avet]
+              view (if history? [identity d/history] [identity])]
+        (let [want (dbi/datoms (view expected) order [])
+              actual (<! (cold/run (dbi/datoms (view value) order [] {:sync? false})))]
+          (is (nil? (:error actual)) (str order " " (:error actual)))
+          (is (= (cold/facts want) (cold/facts (:value actual))))))
+      (catch :default e (is false (str "Index comparison failed " e))))))
+
 (deftest-async cold-transaction-parity
   (doseq [history? [false true]]
     (let [src (fixture history?)
@@ -61,12 +72,7 @@
             (when value
               (is (identical? db (:db-before value)))
               (is (= (header expected) (header value)))
-              (doseq [order [:eavt :aevt :avet]
-                      view (if history? [identity d/history] [identity])]
-                (let [want (dbi/datoms (view (:db-after expected)) order [])
-                      actual (<! (cold/run (dbi/datoms (view (:db-after value)) order [] {:sync? false})))]
-                  (is (nil? (:error actual)))
-                  (is (= (cold/facts want) (cold/facts (:value actual))))))
+              (<! (compare-indexes (:db-after expected) (:db-after value) history?))
               (is (= 17 (:value (<! (cold/run (d/q {:query '[:find ?s . :where [17 :score ?s]]
                                                     :args [db] :sync? false})))))))))))))
 
@@ -171,11 +177,110 @@
              [(assoc src :secondary-index-keys {:missing {}}) req :secondary-index]
              [src (assoc req :datahike.writer/prepare-tx-data (fn [_] (reset! attempted true))) :prepare-tx-data]
              [src (request [[:db/purge 17 :score 17]]) :db/purge]
-             [src (request [[:db/add 17 :db/index true]]) :schema-or-valid-time]
-             [src (request [[:db/add 17 :db.valid/from (js/Date.)]]) :schema-or-valid-time]
+             [src (request [[:db/add 17 :db/tupleType :db.type/long]]) :tuple]
+             [src (request [[:db/add 17 :db.valid/from (js/Date.)]]) :valid-time]
              [src (request [[:db.ensure/attrs 17 :constraint [:score]]]) :db.ensure/attrs]
-             [src (request [{:db/ident :unknown :db/valueType :db.type/string}]) :schema]]]
+             [src (request [[:db/add 17 :db/valueType :db.type/tuple]]) :tuple]]]
       (let [result (<! (cold/run (w/transact-async db args)))]
         (is (= :transact/unsupported-async (:error (ex-data (:error result)))))
         (is (= expected (:operation (ex-data (:error result)))))))
     (is (false? @attempted))))
+
+(defn- attribute [ident & [extra]]
+  (merge {:db/ident ident :db/valueType :db.type/long
+          :db/cardinality :db.cardinality/one} extra))
+
+(defn- schema-fixture [refs? history?]
+  (-> (db/empty-db nil {:attribute-refs? refs? :keep-history? history?
+                        :schema-flexibility :write :search-cache-size 0}
+                   {:datahike/branching-factor 8})
+      (d/db-with [(attribute :amount)
+                  (attribute :indexed {:db/index true})
+                  (attribute :tag {:db/cardinality :db.cardinality/many})
+                  (attribute :duplicate)
+                  (attribute :past)])
+      (d/db-with (mapv (fn [n]
+                         {:db/id (+ 10000 n) :amount n :indexed n :duplicate (mod n 23)
+                          :tag (if (= 23 n) [n 99] [n])})
+                       (range 1 25)))
+      (d/db-with [[:db/add 10001 :amount 31] [:db/add 10002 :past 41]])
+      (d/db-with [[:db/retract 10002 :past 41]])))
+
+(defn- schema-cases [id enable refs? history?]
+  [[nil [(attribute :fresh {:db/unique :db.unique/identity})
+         {:db/id 10099 :fresh 50}]]
+   [nil [(attribute :late) {:db/id 10099 :late 1}
+         [:db/add :late :db/index true]]]
+   [nil [enable]]
+   [nil [[:db/retract (id :indexed) :db/index true]]]
+   [nil [[:db/add (id :amount) :db/unique :db.unique/value]]]
+   [nil [[:db/add (id :indexed) :db/noHistory true]]]
+   [nil [[:db/retract 10023 :tag 99]
+         [:db/add (id :tag) :db/cardinality :db.cardinality/one]]]
+   [:transact/schema [[:db/add (id :tag) :db/cardinality :db.cardinality/one]]]
+   [:transact/schema [[:db/add (id :duplicate) :db/unique :db.unique/value]]]
+   [(when-not refs? :transact/schema) [[:db/add (id :amount) :db/ident :renamed]]]
+   [(when history? :transact/schema) [[:db/retractEntity (id :past)]]]
+   [:transact/schema [[:db/retractEntity (id :amount)]]]])
+
+(deftest-async cold-schema-transitions
+  (doseq [refs? [false true] history? [false true]]
+    (let [src (schema-fixture refs? history?)
+          snapshot (cold/snapshot-db! src)
+          id #(get (:ident-ref-map src) %)
+          enable [:db/add (id :amount) :db/index true]]
+      (<! (compare-indexes src (:db (cold/restore-db snapshot)) history?))
+      (doseq [[expected-error ops] (schema-cases id enable refs? history?)]
+        (testing (pr-str [refs? history? ops])
+          (let [args (assoc (request ops) :tx-options {:allow-index-backfill? true})
+                expected (try (w/transact! src args) (catch :default e e))
+                {:keys [db reads]} (cold/restore-db snapshot)
+                {:keys [value error]} (<! (cold/run (w/transact-async db args)))]
+            (is (seq @reads))
+            (is (= expected-error (:error (ex-data expected))) (str (ex-data expected)))
+            (if expected-error
+              (do
+                (is (nil? value))
+                (is (= expected-error (:error (ex-data error))) (str error))
+                (is (= (select-keys (ex-data expected) [:attribute :entity-id :value])
+                       (select-keys (ex-data error) [:attribute :entity-id :value]))))
+              (do
+                (is (nil? error) (str error))
+                (is (some? value))
+                (is (map? expected))
+                (when (and value (map? expected))
+                  (is (= (header expected) (header value)))
+                  (doseq [k [:schema :rschema :ident-ref-map :ref-ident-map]]
+                    (is (= (get (:db-after expected) k) (get (:db-after value) k)) (name k)))
+                  (<! (compare-indexes (:db-after expected) (:db-after value) history?))))))))
+      (let [{:keys [db]} (cold/restore-db snapshot)
+            result (<! (cold/run (w/transact-async db (request [enable]))))]
+        (is (= :transact/schema (:error (ex-data (:error result)))))))))
+
+(deftest-async schema-backfill-read-failure
+  (let [src (schema-fixture false true)
+        snapshot (cold/snapshot-db! src)
+        args (assoc (request [[:db/add :amount :db/index true]])
+                    :tx-options {:allow-index-backfill? true})
+        control (cold/restore-db snapshot)
+        result (<! (cold/run (w/transact-async (:db control) args)))
+        ;; The final history page is needed after current rows were indexed.
+        target (last (filter #(= :temporal-aevt (first %)) @(:reads control)))
+        failed? (atom false)
+        {:keys [db]} (cold/restore-db snapshot
+                                      (fn [request node]
+                                        (a/go
+                                          (if (and (= target request) (compare-and-set! failed? false true))
+                                            (ex-info "Injected history page failure" {:error ::history-page})
+                                            node))))
+        failure (<! (cold/run (w/transact-async db args)))]
+    (is (some? (:value result)))
+    (is (some? target))
+    (is @failed?)
+    (is (= ::history-page (:error (ex-data (:error failure)))))
+    (is (nil? (:value failure)))
+    (<! (compare-indexes src db true))
+    (let [retry (<! (cold/run (w/transact-async db args)))]
+      (is (nil? (:error retry)) (str (:error retry)))
+      (is (= (header (:value result)) (header (:value retry))))
+      (<! (compare-indexes (:db-after (w/transact! src args)) (:db-after (:value retry)) true)))))

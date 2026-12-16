@@ -116,3 +116,55 @@
           (is (= #{17 117} (set (d/q '[:find [?v ...] :where [17 :age ?v]] (d/history @conn)))))
           (finally (d/release conn true))))
       (finally (<! (d/delete-database cfg))))))
+
+(deftest-async durable-schema-backfill
+  (let [id (random-uuid)
+        file {:backend :file :path (tmp-dir) :id id}
+        cfg {:store {:backend :tiered :id id
+                     :frontend-config {:backend :memory :id id}
+                     :backend-config file}
+             :writer {:backend :self :write-fn-map {'transact! writer/suspendable-transact}}
+             :store-cache-size 1 :index-config {:branching-factor 8}
+             :fuse-index-roots? false :schema-flexibility :write :keep-history? true}
+        opts {:sync? false}
+        schema [{:db/ident :amount :db/valueType :db.type/long
+                 :db/cardinality :db.cardinality/one}]
+        unique {:tx-data [{:db/ident :amount :db/unique :db.unique/value}]
+                :tx-options {:allow-index-backfill? true}}]
+    (try
+      (is (map? (<! (d/create-database (assoc cfg :initial-tx schema)))))
+      (let [conn (<! (d/connect cfg opts))]
+        (try
+          (is (some? (:db-after (<! (d/transact! conn (mapv #(hash-map :db/id (+ 100 %) :amount (mod % 32))
+                                                            (range 33)))))))
+          (finally (d/release conn true))))
+      (let [conn (<! (d/connect cfg opts))]
+        (try
+          ;; Make the backfill read a missing page and reject on a duplicate
+          ;; after populating the candidate AVET. The next attempt must use
+          ;; the original head and see only current values for uniqueness.
+          (let [db @(:wrapped-atom conn)
+                store (:store db)
+                address (.-address (:aevt db))
+                state #(mapv (fn [k] (deref (get (:storage store) k)))
+                             [:pending-writes :freed-addresses :freed-set])
+                before (state)]
+            (is (some? address))
+            (<! (k/dissoc (:frontend-store store) address opts))
+            (let [failure (<! (d/transact! conn unique))]
+              (is (= :transact/schema (:error (ex-data failure))))
+              (is (= 0 (:value (ex-data failure)))))
+            (is (= before (state)))
+            (is (= (:max-tx db) (:max-tx @(:wrapped-atom conn))))
+            (is (nil? (get-in @(:wrapped-atom conn) [:schema :amount :db/unique])))
+            (is (some? (:db-after (<! (d/transact! conn [[:db/add 132 :amount 32]])))))
+            (is (some? (:db-after (<! (d/transact! conn unique))))))
+          (finally (d/release conn true))))
+      ;; Bypass the frontend and the candidate for verification.
+      (let [conn (<! (d/connect (-> cfg (assoc :store file) (dissoc :writer)) opts))]
+        (try
+          (is (= :db.unique/value (get-in @conn [:schema :amount :db/unique])))
+          (is (= (vec (range 33)) (mapv :v (d/datoms @conn :avet :amount))))
+          (is (= #{100 132} (set (map :e (d/datoms (d/history @conn) :avet :amount 0)))))
+          (finally (d/release conn true))))
+      (finally (<! (d/delete-database cfg))))))
