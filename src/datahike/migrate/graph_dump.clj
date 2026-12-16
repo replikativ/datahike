@@ -31,7 +31,7 @@
             [konserve.core :as k]
             [replikativ.logging :as log])
   (:import [datahike.datom Datom]
-           [java.util Arrays HashMap HashSet LinkedHashMap List Map$Entry UUID]
+           [java.util Arrays HashMap LinkedHashMap UUID]
            [java.nio ByteBuffer]
            [org.replikativ.persistent_sorted_set ANode Branch IStorage Leaf PersistentSortedSet]))
 
@@ -71,6 +71,7 @@
   (^boolean missing [^long i])
   (^long maxTx [^long i])
   (^ints parentsOf [^long i])
+  (^void trim [])
   (^long bytes []))
 
 (defn- mix ^long [^long msb ^long lsb]
@@ -143,6 +144,16 @@
   (missing [_ i] (== 1 (aget flags i)))
   (maxTx [_ i] (aget maxtxs i))
   (parentsOf [_ i] (Arrays/copyOfRange plist (aget poff i) (aget poff (inc i))))
+  (trim [_]
+    ;; after the order is known: exact lengths, and no lookup table or
+    ;; max-tx (`lookup` and `maxTx` are not available afterwards)
+    (set! msbs (Arrays/copyOf msbs (int n)))
+    (set! lsbs (Arrays/copyOf lsbs (int n)))
+    (set! poff (Arrays/copyOf poff (int (inc n))))
+    (set! plist (Arrays/copyOf plist (int np)))
+    (set! flags (Arrays/copyOf flags (int n)))
+    (set! maxtxs (long-array 0))
+    (set! table (int-array 0)))
   (bytes [_]
     ;; what the index holds, at its current capacity
     (+ (* 8 (alength msbs)) (* 8 (alength lsbs)) (* 8 (alength maxtxs))
@@ -199,12 +210,14 @@
       (> (.size ^LinkedHashMap this) (long capacity)))))
 
 (defn- subtree-digest
-  "The accumulator of the subtree at `node`, memoized by address in `cache`.
-   `address` is nil when the node's content is not named by an address alone:
-   a child its parent holds a buffered diff for (diff-buf), which is read
-   through the parent's projection and not memoized."
-  [^IStorage storage ^ANode node address ^LinkedHashMap cache]
-  (or (when address (.get cache address))
+  "The accumulator of the subtree at `node`, memoized in `cache` under `k`:
+   the node's address, or the node itself when the tree was never stored (a
+   `:memory` store does not flush its indexes, and an unstored node is
+   immutable and shared by identity). `k` is nil when the content is not
+   named by the node alone: a child its parent holds a buffered diff for
+   (diff-buf), read through the parent's projection and not memoized."
+  [^IStorage storage ^ANode node k ^LinkedHashMap cache]
+  (or (when k (.get cache k))
       (let [acc (if (instance? Leaf node)
                   (reduce add-datom (dig/accumulator) (.keys ^Leaf node))
                   (let [^Branch b node
@@ -216,13 +229,14 @@
                       (if (< i len)
                         (let [caddr (when addrs (aget addrs i))
                               clean? (or (nil? slots) (nil? (aget slots i)))
-                              hit (when (and clean? caddr) (.get cache caddr))]
-                          (recur (inc i)
-                                 (dig/combine acc (or hit
-                                                      (subtree-digest storage (.child b storage (int i))
-                                                                      (when clean? caddr) cache)))))
+                              hit (when (and clean? caddr) (.get cache caddr))
+                              sub (or hit
+                                      (let [child (.child b storage (int i))]
+                                        (subtree-digest storage child
+                                                        (when clean? (or caddr child)) cache)))]
+                          (recur (inc i) (dig/combine acc sub)))
                         acc))))]
-        (when address (.put cache address acc))
+        (when k (.put cache k acc))
         acc)))
 
 (defn ^:dynamic node-digest
@@ -233,7 +247,8 @@
    it, and the export holds roots on everything it reads."
   [^PersistentSortedSet set ^LinkedHashMap cache]
   (when set
-    (subtree-digest (.-_storage set) (.root set) (.-_address set) cache)))
+    (let [root (.root set)]
+      (subtree-digest (.-_storage set) root (or (.-_address set) root) cache))))
 
 (defn ^:dynamic diff-sets
   "Datoms added to and removed from `a` to give `b`, two stored versions of
@@ -843,9 +858,11 @@
                   pins (vec (for [p pins :when (not (.missing idx (.lookup idx (:commit p))))]
                               (dissoc p :record)))
                   {:keys [^ints order ^ints children]} (topo-order idx)
-                  index-bytes (+ (.bytes idx) (* 4 (alength order)) (* 4 (alength children)))
+                  walk-bytes (+ (.bytes idx) (* 4 (alength order)) (* 4 (alength children)))
                   check-idx (into #{} (map #(.lookup idx %)) (concat (map (comp first val) heads)
                                                                      (map :commit pins)))
+                  _ (.trim idx)
+                  index-bytes (+ (.bytes idx) (* 4 (alength order)) (* 4 (alength children)))
                   every (:verify-every opts)
                   report (volatile! {:secondary-only-unexported []})
                   states (HashMap.)
@@ -923,6 +940,7 @@
                 (fs/restrict-perms! (fs/join dir "manifest.edn") false)
                 (progress {:phase :done :commits n})
                 (vary-meta manifest assoc ::stats {:index-bytes index-bytes
+                                                   :walk-bytes walk-bytes
                                                    :bytes-per-commit (when (pos? n) (double (/ index-bytes n)))
                                                    :max-open @max-open
                                                    :node-cache (.size cache)})))
@@ -1018,7 +1036,6 @@
                        :tips-seen #{}})
         mismatch! (fn [m] (when-not (:mismatch @st) (vswap! st assoc :mismatch m)))
         cur (volatile! nil)
-        acc-of (fn [d] (when d d))
         start! (fn [{:keys [id base parents full? schema children] :as h}]
                  (when @cur (mismatch! {:entry id :reason :entry-not-closed :previous (:id (:header @cur))}))
                  (let [bstate (when base (.get open base))]
