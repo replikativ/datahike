@@ -67,6 +67,8 @@
          ["inside not-join"
           '[:find ?n :where [?e :name ?n] (not-join [?e] [?e :age ?a] [[odd? ?a]])] [db]
           '[odd? ?a]]
+         ["nested call inside a source-qualified vector"
+          '[:find ?n :where [?e :name ?n] [$ or [[= ?n "Ivan"]] [(= ?n "Oleg")]]] [db] '[= ?n "Ivan"]]
          ["or branch"
           '[:find ?n :where [?e :name ?n] (or [[= ?n "Ivan"]] [[= ?n "Oleg"]])] [db]
           '[= ?n "Ivan"]]

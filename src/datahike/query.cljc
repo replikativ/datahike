@@ -303,6 +303,13 @@
        (not= '_ head)
        (not= \$ (first (name head)))))
 
+(defn- source-clause-body
+  "Strip a source prefix. The head determines the body syntax, regardless
+   of whether the caller used a list or vector for the qualified clause."
+  [clause]
+  (let [body (rest clause)]
+    (if (named-clause-head? (first body)) (seq body) (vec body))))
+
 (def ^:private logical-clause-heads
   '#{not not-join or or-join and})
 
@@ -856,12 +863,7 @@
    a data pattern starts with a variable, `_`, a source or a constant, and a
    lookup ref with an attribute."
   [x]
-  (and (vector? x)
-       (let [h (first x)]
-         (and (symbol? h)
-              (not (analyze/free-var? h))
-              (not= '_ h)
-              (not= \$ (first (name h)))))))
+  (and (vector? x) (named-clause-head? (first x))))
 
 (defn- vector-call-error [form clause]
   (ex-info (str "A function call, predicate, rule call or not/or/and clause must be "
@@ -878,13 +880,16 @@
    recursively the bodies of not, not-join, and, or and or-join."
   [clause]
   (cond
+    (source-prefixed-clause? clause)
+    (check-clause-spelling! (source-clause-body clause))
+
     (vector? clause)
     (cond
       (vector-spelled-call? clause) (throw (vector-call-error clause clause))
       (vector-spelled-call? (first clause)) (throw (vector-call-error (first clause) clause)))
 
     (seq? clause)
-    (let [[h & more] (if (source-prefixed-clause? clause) (rest clause) clause)]
+    (let [[h & more] clause]
       (case h
         (not and or) (run! check-clause-spelling! more)
         (not-join or-join) (run! check-clause-spelling! (rest more))
@@ -4729,10 +4734,7 @@
                       (= \$ (first s))))
                (let [src-sym (first clause)
                      src-db (if sources (get sources src-sym resolve-db) resolve-db)
-                     ;; Lists and vectors are both valid surface forms. Walk
-                     ;; named operators and rules as calls, data patterns as vectors.
-                     body (rest clause)
-                     inner (if (named-clause-head? (first body)) (seq body) (vec body))]
+                     inner (source-clause-body clause)]
                  (cons src-sym (resolve-clause src-db inner)))
 
               ;; Data pattern: [e a v ...]
@@ -7308,12 +7310,12 @@
      (async
       (loop [remaining (seq clauses) out []]
         (if-let [clause (first remaining)]
-          (let [src (when (and (vector? clause) (source-prefixed-clause? clause)) (first clause))
+          (let [src (when (source-prefixed-clause? clause) (first clause))
                 db (get sources (or src implicit))
-                clause (if src (subvec clause 1) clause)
+                clause (if src (source-clause-body clause) clause)
                 prefix (scope-prefix clause)
                 clause (if prefix
-                         (let [body (await (resolve-scan-ids sources implicit (drop prefix clause) read-opts))]
+                         (let [body (await (resolve-scan-ids sources (or src implicit) (drop prefix clause) read-opts))]
                            (apply list (concat (take prefix clause) body)))
                          clause)
                 pattern? (analyze/data-pattern? clause)
@@ -7330,7 +7332,7 @@
                          (assoc clause 2 (await (dbu/entid-strict db v nil read-opts))) clause)
                 clause (if (and pattern? (tx-lookup? tx))
                          (assoc clause 3 (await (dbu/entid-strict db tx nil read-opts))) clause)]
-            (recur (next remaining) (conj out (if src (into [src] clause) clause))))
+            (recur (next remaining) (conj out (if src (if (seq? clause) (cons src clause) (into [src] clause)) clause))))
           out)))))
 
 #?(:cljs
@@ -7417,7 +7419,7 @@
       a parked clause, restoring the caller's source before the next one."
      [ctx clause]
      (let [src (when (source? (first clause)) (first clause))
-           form (if src (if (vector? clause) (subvec clause 1) (rest clause)) clause)
+           form (if src (source-clause-body clause) clause)
            local (if src (assoc ctx ::implicit src) ctx)
            db (get (:sources ctx) (::implicit local))
            within (::within ctx)]
@@ -7534,10 +7536,10 @@
                             (and (seq body) (every? #(supported? implicit %) body)))
                           (let [src (when (source-prefixed-clause? c) (first c))
                                 source (or src implicit '$)
-                                body (cond (nil? src) c (vector? c) (subvec c 1) :else (rest c))]
+                                body (if src (source-clause-body c) c)]
                             (when (and implicit src) (vreset! reference? true))
                             (cond
-                              (and (vector? c) (not (analyze/data-pattern? c)))
+                              (and (nil? src) (vector? c) (not (analyze/data-pattern? c)))
                               (let [[f & args] (first c)]
                                 (when (nested-read f) (vreset! reference? true))
                                 (or (async-call? sources c)
@@ -7547,7 +7549,7 @@
                               (and src (scope-prefix body))
                               (do (vreset! reference? true)
                                   (supported? source body))
-                              (and (seq? c) (rule? context c))
+                              (and (seq? body) (rule? context body))
                               (let [rule (first body) key [source rule]]
                                 (when (some #(or (keyword? %) (coll? %)) (rest body))
                                   (vreset! reference? true))
