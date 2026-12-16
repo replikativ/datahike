@@ -816,7 +816,8 @@ name.
 
 (m/export-graph-dump conn "/backups/graph")          ; takes the CONNECTION
 (m/verify-graph-dump conn "/backups/graph" {:verify-every 100})
-;; => {:ok? true :entries 20004 :checked 202 :unavailable 0 ...}
+;; => {:ok? true :source-comparison :complete :entries 20014 :compared 20014
+;;     :checked 202 :unavailable 0 :heads {:missing [] :differs []} ...}
 ```
 
 ### What the dump holds
@@ -832,10 +833,11 @@ is a header item, data items, and an end item:
 
 | item | fields |
 |---|---|
-| `:commit` | `:id` (source commit id), `:base` (difference base), `:base-rule`, `:parents` (the other parents), `:branch` (the branch the record names), `:max-tx`, `:max-eid`, `:meta` (the commit's metadata), `:children` (how many exported commits name it as a parent), `:full?`, and `:schema`, the complete stored schema map, when it differs from the base's |
+| `:commit` | `:id` (source commit id), `:base` (difference base), `:base-rule`, `:parents` (the other parents), `:branch` (the branch the record names), `:max-tx`, `:max-eid`, `:meta` (the commit's metadata), `:children` (how many exported commits name it as a parent), `:full?`, and, when the schema differs from the base's, `:schema` (the complete stored schema map) and `:ident-ref-map` (under `:attribute-refs?`) |
 | `:datoms` | `:index` (`:eavt` or `:temporal-eavt`), `:op` (`:add` or `:remove`), `:datoms`: up to `:part-size` stored five-tuples `[e a v tx added]`, the attribute as stored (an id under `:attribute-refs?`) |
-| `:secondary-only` | `:values`: `[hash value]` pairs, the current values of `:db.secondary/only` attributes the commit made current, read from its own secondary generation |
-| `:end` | `:counts`, and `:digest`, the state digest: the additive digests of the current and the temporal EAVT, the schema hash, `max-tx`, `max-eid` |
+| `:secondary-only` | `:values`: up to `:secondary-part-size` `[hash value]` pairs (or about 4 MB), the values of the `:db.secondary/only` datoms the entry adds to the current EAVT, read from the commit's own secondary generation |
+| `:secondary-only-lost` | `:items`: `[e attribute hash reason]` for each such value that could not be recovered, and, for a full state with history, each historical value the secondary no longer holds (`:superseded`) |
+| `:end` | `:counts` (datoms per index and op), and `:digest`, the state digest: the additive digests of the current and the temporal EAVT, the schema hash, `max-tx`, `max-eid` |
 
 A commit without an exported parent (the first commit, a commit whose parents
 are gone, every head of a `:commit-graph? false` store) carries its full
@@ -849,54 +851,96 @@ replacements and explicit transaction ids need no special case. The entry is
 an aggregate difference, not a list of transactions.
 
 **The difference base** is chosen by a fixed rule, recorded in the entry:
-1. the one parent whose record names the branch the commit's own record names
-   (the previous head of the branch it was written on);
+1. the one parent whose record names the same branch as the commit's own
+   record;
 2. otherwise the parent with the smallest difference (datoms added and removed
-   in both indexes), among the parents on that branch if there are several;
+   in both indexes), among the parents on that branch if there are several,
+   else among all;
 3. ties by commit id order.
 
-Any parent gives an exact difference; the base decides whose id map the 0.9
-importer continues.
+The branch a record names is a hint, not a proof of lineage: `branch!` writes
+no commit record, so the first commit on a new branch has a parent whose
+record names the branch it was forked from, and after a branch is deleted and
+recreated an unrelated older commit can name it too. Rule 1 therefore does
+not always pick the previous head of the branch. It does not have to: any
+exported parent gives an exact difference, and the base only decides whose id
+map the 0.9 importer continues and how large the entry is.
 
 **What is exported.** Every commit reachable from the branch heads and from
 the durable pins and refs (`datahike.gc-roots`) that name a commit (`:pins?
 false` leaves the latter out). A keyword parent (`force-branch!` stores what
 it is given), a missing parent and a parent of a `:commit-graph? false` store
-are cut and listed under `:report :cut-edges`; a cycle fails the export.
-Several branch names on one commit give one entry.
+are cut; the manifest counts them under `:report :cut-edge-count` and lists
+the first 1 000 under `:report :cut-edges`. A cycle fails the export. Several
+branch names on one commit give one entry.
 
 ### Checks
 
-* **Two digests per commit.** The running digest (the base's, plus what was
-  added, minus what was removed) is compared with a digest computed from the
-  commit's own trees: per node, memoized by node address in a bounded LRU, so
-  the cost follows the nodes the commit wrote. A mismatch fails the export.
+* **Two digests per commit, before the entry is written.** The running digest
+  (the base's, plus what was added, minus what was removed) is compared with a
+  digest computed from the commit's own trees: per node, memoized by node
+  address in a bounded LRU, so the cost follows the nodes the commit wrote.
   This catches a missed addition whose missed removal a later commit would
-  cancel, which a check at the heads alone cannot see.
+  cancel, which a check at the heads alone cannot see. When a `psset/diff`
+  difference does not match, the commit is retried with the canonical scan
+  (counted under `:report :canonical-retries`); when that does not match
+  either, the export fails.
+* **Every node is in the store.** Each node the digest has not seen before is
+  checked with `konserve/exists?` against the store itself: the storage's own
+  node cache can still serve a node a collection has deleted.
 * **A full scan at every head and pin**, and at every Nth commit with
   `:verify-every`.
-* **`verify-graph-dump`** checks a dump against the store it came from without
-  the exporter's difference path: it streams the dump once, checks each
-  chunk's hash and count, folds every entry onto its base's digest (keeping a
-  digest only for commits whose children are still to come) and compares it
-  with the digest the entry states; and it opens every Nth source commit by id
-  (`:verify-every`, default 1000), and every head, pin and root, and compares a
-  full scan of its current and temporal EAVT with the entry.
+* **One setting for the whole store.** Every commit record's history,
+  attribute-refs and index settings must match the connection's (a record with
+  temporal trees under a no-history connection would lose them); otherwise the
+  export fails with `:export/graph-mixed-config`, naming the commit.
+* **`verify-graph-dump`** checks a dump without the exporter's difference
+  path. It streams the dump once and checks
+  - each chunk's hash and count, the manifest's counts, and the entry grammar
+    (known ops and indexes, entry counts, no duplicate entries or parents, a
+    full state has no base);
+  - every entry folded onto its base's digest (a digest is kept only for
+    commits whose children are still to come) against the digest it states;
+  - every `:db.secondary/only` value against its hash, and that every value
+    the entry's datoms require is there or reported lost.
+
+  With a source (a connection, a database or a konserve store) it also reads
+  the source's branch registry and reports source heads the dump lacks and
+  dump heads whose commit differs (`:heads`); compares every entry's identity,
+  parents, recorded branch, metadata and counters with the source record; and
+  opens every Nth source commit (`:verify-every`, default 1000), and every
+  head, pin and root, and compares a full scan of its current and temporal
+  EAVT with the entry. `:source-comparison` is `:complete` when every entry
+  was compared, `:incomplete` when some source record was unavailable, and
+  `:none` without a source. `:ok?` is false for an incomplete comparison
+  unless `:allow-unavailable? true`, false for a head that differs (including
+  one that moved after the export) unless `:allow-head-changes? true`, and
+  never true when no entry could be compared.
 
 ### Consistency while it runs
 
-The export takes durable `:ref` roots on the captured heads and pins and
-releases them at the end, after their renewal loops have stopped. It fails,
-and writes no manifest, when a branch head moves or a branch appears or
-disappears, when a commit record or index node it needs is missing, when a
-root is lost, or when a collection with a cutoff (`gc-storage!` with
-`remove-before`) starts **in this process** meanwhile.
+The export holds a renewed durable `:ref` root on every captured head and pin
+before it reads anything; when a root cannot be registered or its renewal
+cannot start, the export fails (and a registered root is released). Right
+before the manifest is published, it stops the renewals, waits for them to
+end, and checks with `gc-roots/assert-live!` that every root is still
+registered; a renewal that does not end within five seconds fails the
+publication and its root is left to expire by its lease rather than released
+under it. The roots are released at the end.
 
-What that does not cover: a cutoff collection in **another process** is only
-seen if it deletes something the export still has to read (it then fails as
-missing). A parent a cutoff removed before the walk reached it is
-indistinguishable from one collected earlier, and is reported as a cut edge.
-Run no collection with a cutoff while exporting.
+It fails, and writes no manifest, when a branch head moves or a branch appears
+or disappears, when a commit record or index node it needs is missing, when a
+root is lost, or when a collection with a cutoff (`gc-storage!` with
+`remove-before`) is running in this process when it starts or starts in this
+process while it runs.
+
+**Collections in other processes are not seen.** The cutoff tracking is a
+counter in this JVM. A collection with a cutoff in another process can delete
+a parent the walk has not reached yet; the export then records it as a cut
+edge, exactly like a parent collected before the export, and still succeeds.
+It fails only when such a collection deletes something the export has
+already decided to read. Run no collection with a cutoff, in any process,
+while exporting.
 
 ### Limits
 
@@ -906,24 +950,32 @@ Run no collection with a cutoff while exporting.
   indexes.
 * A commit unrelated to its parent (a `force-branch!` of foreign content)
   costs its full size: its trees share no node, so both are walked.
-* Trees written by a different persistent-sorted-set version than their
-  base's are compared by a scan of both sides, holding one side in memory.
-* One commit's difference is held in memory; a commit that rewrote millions of
-  datoms holds them all. A root's full state is streamed.
+* `psset/diff` is used only when both records name the same
+  persistent-sorted-set version (`:persistent.set/version` in their
+  metadata). Otherwise, and when either record has no version marker, the
+  difference is a scan of both sides, holding one side in memory: a store
+  written before the marker existed exports at the cost of two full scans per
+  commit.
 * A `:db.secondary/only` value that was superseded before any exported commit
   held it (inside one commit, or before the first exported commit) has only
-  its hash left; it is listed under `:report :secondary-only-unexported`, not
-  exported.
+  its hash left; it is reported, not exported. So is a value the secondary
+  index cannot return or returns with a different hash. Any other failure to
+  read one fails the export.
 * The dump copies what the store retains, including data a purge removed only
   from later commits. To have it gone, collect with a cutoff *before*
   exporting, as in [Erasing before you export](#erasing-before-you-export).
 
 ### Cost and memory
 
-Memory holds the compact commit index (ids and parents in primitive arrays),
-one digest per commit whose children are still to come, the node digest
-cache (`:node-cache-size`, default 200 000 entries) and one commit's
-difference. Nothing grows with the database size.
+Memory is bounded by **the largest single commit's difference** —
+`psset/diff` returns it realised, and a merge whose base is chosen by size
+holds the best candidate's difference and the one being computed — plus the
+frontier of open commits (one digest per commit whose children are still to
+come), the node digest cache (`:node-cache-size`, default 200 000 entries)
+and the compact commit index (ids and parents in primitive arrays). A commit
+that rewrote millions of datoms holds them all; a full state is streamed.
+Secondary-only values are read and written one batch at a time, and the
+report keeps counts and at most 1 000 examples of each kind.
 
 Measured on one machine (JVM, `:file` store, 2026-12-15), a database of
 200 023 current and 220 008 temporal datoms (60 000 entities bulk-loaded,
@@ -931,19 +983,21 @@ then 20 000 one-datom commits; 20 014 commits in all):
 
 | | |
 |---|---|
-| export | 98.6 s, about 5 ms per commit |
-| one full scan of the current and temporal EAVT (warm) | 0.38 s, so the export costs about 260 scans |
+| export | 101.3 s, about 5 ms per commit |
+| one full scan of the current and temporal EAVT (warm) | 0.38 s, so the export costs about 265 scans |
 | dump | 4.5 MB gzip (35 MB raw), 100 076 items |
-| `verify-graph-dump`, default sampling (22 source scans) | 18.9 s |
+| `verify-graph-dump`, default sampling (every record compared, 22 source scans) | 20.8 s |
 | commit index | 33 B per commit while emitting; 75 B per commit at its peak during the walk (arrays at doubling capacity) |
-| heap | 216 MB before, 272 MB at the highest sample during the export, most of it the node digest cache at 150 000 entries |
+| heap | 102 MB before, 159 MB at the highest sample during the export, most of it the node digest cache at 150 000 entries |
 
 Most of the time goes to the per-node digest: a commit that changes one
 datom rewrites a leaf, and every datom of a new leaf is hashed again.
 
 On a 20 000-commit linear history the heap after collection measured
 145.2 MB at commit 2 000 and 147.0 MB at commit 19 000, with one open commit
-throughout (`datahike.test.migrate-graph-dump-test`).
+throughout. The test that checks this shape
+(`datahike.test.migrate-graph-dump-test`, `^:slow`, run with
+`bb test migrate-slow`) uses 3 000 commits, a store of about 45 MB.
 
 A `:memory` store never stores its index nodes, so they have no addresses and
 `psset/diff` cannot prune: every difference walks both trees. The graph dump

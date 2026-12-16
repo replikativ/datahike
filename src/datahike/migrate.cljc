@@ -5105,33 +5105,42 @@
    export. With `:commit-graph? false` each head is exported as a root.
 
    **Difference base**, a fixed rule: (1) the one parent whose record names
-   the branch the commit's own record names (the previous head of the branch
-   it was written on); otherwise (2) the parent with the smallest difference,
-   counting datoms added and removed in both indexes, among the parents on that
-   branch if there are several, else among all; (3) ties by commit id order.
-   The entry records the base, the rule that chose it and the other parents.
+   the same branch as the commit's own record; otherwise (2) the parent with
+   the smallest difference, counting datoms added and removed in both
+   indexes, among the parents on that branch if there are several, else among
+   all; (3) ties by commit id order. A record's branch is a hint (`branch!`
+   writes no commit record), not proof of the previous head; any exported
+   parent gives an exact difference. The entry records the base, the rule
+   that chose it and the other parents.
 
-   **Checks.** Two digests per commit, compared before its entry ends: the
-   running digest (the base's plus what was added, minus what was removed) and
-   one computed from the commit's own trees, per node and memoized by node
-   address, so its cost follows the nodes the commit wrote. A mismatch fails
-   the export. Heads and pins are also scanned in full.
+   **Checks.** Two digests per commit, compared before its entry is written:
+   the running digest (the base's plus what was added, minus what was
+   removed) and one computed from the commit's own trees, per node and
+   memoized by node address, so its cost follows the nodes the commit wrote;
+   each node not seen before is confirmed in the store. A `psset/diff`
+   mismatch is retried with the canonical scan; a second mismatch fails the
+   export. Heads and pins are also scanned in full. Every record must have the
+   connection's history, attribute-refs and index settings.
 
-   **Consistency.** Durable roots hold the captured heads and pins while it
-   runs. It fails, and writes no manifest, when a head moves, a commit record
-   or node it needs is missing, the roots are lost, or a collection with a
-   cutoff starts in this process meanwhile.
+   **Consistency.** Renewed durable roots hold the captured heads and pins
+   from before the walk; one that cannot be taken fails the export, and they
+   are checked live right before the manifest is published. It fails, and
+   writes no manifest, when a head moves, a commit record or node it needs is
+   missing, a root is lost, or a collection with a cutoff is running or
+   starts in this process. Collections in other processes are not seen.
 
-   Opts:
-     :pins?            true    also export the commits pins and refs name
-     :verify-every     nil     also scan every Nth commit in full
-     :part-size        10000   datoms per item
-     :chunk-bytes      32 MiB  raw bytes per chunk file
-     :node-cache-size  200000  node digests kept (LRU)
-     :progress-fn      nil     called per commit with a map
+   Opts (validated before anything is read):
+     :pins?                true    also export the commits pins and refs name
+     :verify-every         nil     also scan every Nth commit in full
+     :part-size            10000   datoms per item
+     :secondary-part-size  100     secondary-only values per item
+     :chunk-bytes          32 MiB  raw bytes per chunk file
+     :node-cache-size      200000  node digests kept (LRU)
+     :progress-fn          nil     called per commit with a map
 
-   Returns the manifest. Its `:report` lists the edges cut (`:cut-edges`), the
-   pins skipped, and the `:db.secondary/only` values that could not be read."
+   Returns the manifest. Its `:report` counts the edges cut and the
+   `:db.secondary/only` values not exported, with the first 1000 of each, and
+   lists the pins skipped."
   ([conn target] (export-graph-dump conn target {}))
   ([conn target opts]
    (refuse-graph-dump-on-cljs! "export-graph-dump")
@@ -5143,15 +5152,25 @@
    from (`conn-or-store`: a connection, a database or a konserve store),
    independently of the exporter's differences. **Experimental.** JVM only.
 
-   Streams the dump once. Every chunk's SHA-256 and count are checked; every
-   entry's difference is applied to its base's digest and must give the digest
-   it states, with a digest kept only for commits whose children are still to
-   come. Every Nth entry (`:verify-every`, default 1000; 1 checks all), and
-   every head, pin and root, is also compared with a full scan of the source
-   commit's current and temporal EAVT, opened by id.
+   Streams the dump once. Every chunk's SHA-256 and count, the manifest's
+   counts and the entry grammar are checked; every entry's difference is
+   applied to its base's digest and must give the digest it states, with a
+   digest kept only for commits whose children are still to come; every
+   `:db.secondary/only` value must match its hash, and every one the entry's
+   datoms require must be there or reported lost.
 
-   Returns `{:ok? :entries :checked :unavailable :max-open :first-mismatch}`;
-   `:unavailable` counts sampled commits the source no longer holds."
+   With a source (nil for none) it also compares the source's branch heads
+   with the dump's, every entry's parents, branch, metadata and counters with
+   the source record, and, every Nth entry (`:verify-every`, default 1000; 1
+   checks all) and every head, pin and root, a full scan of the source
+   commit's current and temporal EAVT.
+
+   Returns `{:ok? :source-comparison :entries :compared :checked :unavailable
+   :heads :max-open :first-mismatch}`. `:source-comparison` is `:complete`,
+   `:incomplete` (some entry's source record unavailable) or `:none`. `:ok?`
+   is false for an incomplete comparison unless `:allow-unavailable? true`,
+   for a head that differs (`:heads`; also one that moved after the export)
+   unless `:allow-head-changes? true`, and whenever nothing was compared."
   ([conn-or-store source-dump] (verify-graph-dump conn-or-store source-dump {}))
   ([conn-or-store source-dump opts]
    (refuse-graph-dump-on-cljs! "verify-graph-dump")
