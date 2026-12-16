@@ -12,15 +12,16 @@ node benchmark/read-cost.cjs > target/chrome-cost.log
 for host in node chrome
 do
   sed -n 's/^.*READCOST \({.*}\).*$/\1/p' "target/$host-cost.log" > "target/$host-cost.jsonl"
-  test "$(wc -l < "target/$host-cost.jsonl")" -eq 744 || exit 1
+  test "$(wc -l < "target/$host-cost.jsonl")" -eq 1488 || exit 1
 done
 ```
 
-Each host produces 720 timed reads and 24 separate structural profiles.
+Each host produces 1,440 timed reads and 48 separate structural profiles.
 Repeat in fresh processes and alternate host order. Compare individual
 workloads. The fixture has 512 or 4,096 people, eight transactions that
 update the first 64 names, an eight-person cycle and a 64-way fan-out to
-scattered self-loops. Other nodes refer to themselves. The default index
+scattered self-loops. Other nodes refer to themselves. Collection inputs
+bind 2, 4, 8, 16, 32 or 64 adjacent or evenly scattered entity IDs. The default index
 branching factor applies. Each size has one warmup round followed by five
 measured rounds in rotating order. The result cache is disabled. Each
 answer must agree with the direct implementation, allowing any valid row

@@ -4,7 +4,8 @@
    anti-merge NOT, and direct-to-HashSet output."
   (:require
    [clojure.set :as set]
-   #?(:cljs [is.simm.partial-cps.async :refer [await] :refer-macros [async]])
+   [is.simm.partial-cps.async :as pa #?@(:cljs [:refer [await] :refer-macros [async async+sync]]
+                                         :clj [:refer [async+sync]])]
    [datahike.constants :refer [e0 tx0 emax txmax]]
    [datahike.array :as da]
    [datahike.datom :as datom :refer [datom]]
@@ -863,10 +864,88 @@
                  (when account (resource/reserve! account 6))
                  (scan-datom-tuple d))))))
 
-(defn- execute-pattern-scan [db {:keys [clause index pushdown-preds estimated-card] :as op} cancel rels]
-  (let [datoms (scan-datoms db clause index pushdown-preds rels estimated-card #?@(:cljs [{:sync? true}]))
-        var-map (rel/var-mapping clause (range))]
-    (rel/->Relation var-map (into [] (scan-xf op var-map cancel) datoms))))
+#?(:cljs
+   (def ^:private max-probe-rows 64))
+
+#?(:cljs
+   (defn- entity-probes
+     "Seek only actual numeric bindings. Preserve logical columns for the
+      join. Never spend an index read estimating whether to do an index read.
+
+      The cold read benchmark favors up to 64 adjacent IDs. Scattered IDs
+      can each cost a leaf, so allow one per 512 allocated IDs, capped at
+      eight. The high water mark is a cost hint only, not an extent."
+     [db rels clause]
+     (let [e (first clause)
+           valid? #(and (integer? %) (<= 1 % emax))]
+       (cond
+         (valid? e) [e]
+         (analyze/free-var? e)
+         (some (fn [{:keys [attrs tuples]}]
+                 (when-let [i (get attrs e)]
+                   (let [n (bounded-count (inc max-probe-rows) tuples)]
+                     (cond
+                       (= 1 n) (let [id (rel/tget (first tuples) i)]
+                                 (when (valid? id) [id]))
+                       (and (<= 2 n max-probe-rows)
+                            (<= n (or resource/*max-intermediate-slots* max-probe-rows)))
+                       (let [ids (mapv #(rel/tget % i) tuples)]
+                         ;; A lookup ref alongside an integer may supply a
+                         ;; second match. Decline the whole probe in that case.
+                         (when (every? valid? ids)
+                           (let [ks (vec (dedupe (sort ids)))]
+                             (when (or (< (- (peek ks) (first ks)) max-probe-rows)
+                                       (<= (count ks) (min 8 (quot (dbi/-max-eid db) 512))))
+                               ks))))))))
+               rels)))))
+
+#?(:cljs
+   (defn- scan-probes [db op rels demand]
+     ;; Never restart a take or bypass pushed value bounds. For a single
+     ;; entity, scan-xf checks the ground value even when switching off AVET.
+     (when (and (nil? demand) (empty? (:pushdown-preds op)))
+       (let [ids (entity-probes db rels (:clause op))]
+         (when (or (not= :avet (:index op)) (= 1 (count ids))) ids)))))
+
+#?(:cljs
+   (defn- cljs-pattern-scan [db {:keys [clause pushdown-preds estimated-card] :as op} cancel probes demand sync?]
+     (let [index (if probes :eavt (:index op))
+           attrs (rel/var-mapping clause (range))
+           xf (cond-> (scan-xf (assoc op :index index) attrs (when sync? cancel))
+                demand (comp (take demand)))
+           account (when (and (not sync?) resource/*max-intermediate-slots*
+                              (dbi/context-temporal? (dbi/-search-context db)))
+                     (resource/account :temporal-scan))
+           opts (if sync?
+                  {:sync? true}
+                  (cond-> {:sync? false :xf xf}
+                    account (assoc :retain! #(resource/reserve! account 1))
+                    cancel (assoc :check! #(check-cancel! cancel))))]
+       ;; Share one scan account across the batch, including after suspension.
+       ;; Sorted distinct IDs preserve AEVT order for a fixed attribute.
+       (async+sync sync?
+                   (loop [ids (seq probes) acc nil]
+                     (check-cancel! cancel)
+                     (let [seek (if ids (assoc (vec clause) 0 (first ids)) clause)
+                           datoms (await (scan-datoms db seek index pushdown-preds nil estimated-card opts))
+                           tuples (if sync? (into [] xf datoms) datoms)
+                           rows (if acc (into acc tuples) tuples)]
+                       (check-cancel! cancel)
+                       (if (next ids)
+                         (recur (next ids) rows)
+                         (rel/->Relation attrs rows))))))))
+
+(defn- execute-pattern-scan [db op cancel rels]
+  #?(:clj
+     (let [{:keys [clause index pushdown-preds estimated-card]} op
+           datoms (scan-datoms db clause index pushdown-preds rels estimated-card)
+           var-map (rel/var-mapping clause (range))]
+       (rel/->Relation var-map (into [] (scan-xf op var-map cancel) datoms)))
+     :cljs (cljs-pattern-scan db op cancel (scan-probes db op rels nil) nil true)))
+
+#?(:cljs
+   (defn- bound-scan [ctx db op demand]
+     (cljs-pattern-scan db op (:cancel ctx) (scan-probes db op (:rels ctx) demand) demand false)))
 
 ;; ---------------------------------------------------------------------------
 ;; Fused scan+merge execution (single entity group, direct to output)
@@ -6562,22 +6641,6 @@
     (update ctx :rels rel/collapse-rels relation)))
 
 #?(:cljs
-   (defn- async-scan [db {:keys [clause index pushdown-preds estimated-card] :as op} cancel demand]
-     (let [attrs (rel/var-mapping clause (range))
-           xf (cond-> (scan-xf op attrs nil)
-                demand (comp (take demand)))
-           account (when (and resource/*max-intermediate-slots*
-                              (dbi/context-temporal? (dbi/-search-context db)))
-                     (resource/account :temporal-scan))
-           opts (cond-> {:sync? false :xf xf}
-                  account (assoc :retain! #(resource/reserve! account 1))
-                  cancel (assoc :check! #(check-cancel! cancel)))]
-       (async
-        (let [tuples (await (scan-datoms db (or (::seek op) clause) index pushdown-preds nil estimated-card opts))]
-          (check-cancel! cancel)
-          (rel/->Relation attrs tuples))))))
-
-#?(:cljs
    (defn portable-call?
      "Direct expressions with no database access. Never invoke a registered
       callback during plan admission."
@@ -6650,34 +6713,17 @@
          (dbi/scan db :aevt from to (comp (filter #(= eid (:v %))) (take 1)) opts)))))
 
 #?(:cljs
-   (defn- entity-seek
-     "Narrow the physical slice only. The original variable still participates
-      in projection and the ordinary join. Never infer a singleton from cost."
-     [ctx clause]
-     (let [e (first clause)
-           eid (if (analyze/free-var? e)
-                 (some (fn [{:keys [attrs tuples]}]
-                         (when-let [i (get attrs e)]
-                           (when (= 1 (count tuples))
-                             (rel/tget (first tuples) i))))
-                       (:rels ctx))
-                 e)]
-       (when (and (integer? eid) (<= 1 eid emax))
-         (assoc (vec clause) 0 eid)))))
-
-#?(:cljs
    (defn read-pattern
      "One scan and join for the relational resolver. Its clause order and
       bindings are already fixed, so it needs only physical index selection."
      [ctx db pattern slots stable within]
-     (let [[_ a v] pattern
-           seek (or (entity-seek ctx pattern) pattern)
-           index (plan/select-index {:e (first seek) :a a :v v}
+     (let [[e a v] pattern
+           index (plan/select-index {:e e :a a :v v}
                                     {:indexed? (and (not (symbol? a)) (dbu/indexing? db a))}
                                     true false)
-           op {:clause pattern :index index ::seek seek}]
+           op {:clause pattern :index index}]
        (async
-        (let [rows (await (within async-scan db op (:cancel ctx) nil))
+        (let [rows (await (within bound-scan ctx db op nil))
               rows (if stable (within update rows :tuples #(mapv stable %)) rows)]
           (await (join-rows ctx db slots rows within)))))))
 
@@ -6687,7 +6733,7 @@
        (async
         (loop [xs (seq (::inputs op)) inputs {}]
           (if-let [[key scan] (first xs)]
-            (let [r (await (within async-scan db (assoc scan ::rule-account account) (:cancel ctx) nil))]
+            (let [r (await (within cljs-pattern-scan db (assoc scan ::rule-account account) (:cancel ctx) nil nil false))]
               (recur (next xs) (assoc inputs key r)))
             (let [seed (assoc ctx :rels [] ::rule-inputs inputs ::lookup-vars #{})
                   result (within execute-recursive-rule db op seed)
@@ -6756,12 +6802,7 @@
                   (await (within bind-by-fn-strict ctx (conj (:clause op) '_)))
 
                   (= :pattern-scan (:op op))
-                  ;; AVET bounds can enforce value predicates. Only replace a
-                  ;; plain attribute scan, keeping the original join columns.
-                  (let [seek (when (and (= :aevt (:index op)) (empty? (:pushdown-preds op)))
-                               (entity-seek ctx (:clause op)))
-                        physical (if seek (assoc op :index :eavt ::seek seek) op)
-                        rows (await (within async-scan source physical (:cancel ctx) demand))
+                  (let [rows (await (within bound-scan ctx source op demand))
                         slots (join-slots ctx source op)]
                     (await (join-rows ctx source slots rows within)))
                   :else (within execute-plan {:ops [op]} ctx db))]

@@ -52,7 +52,7 @@
     (is (true? (<! (check-reads db [request]))))))
 
 #?(:cljs
-   (deftest-async singleton-entity-seeks
+   (deftest-async bound-entity-seeks
      (let [snapshot (cold/snapshot-db! (graph))]
        ;; Check the physical index, including when using the relational resolver.
        ;; A single entity can have several matching datoms.
@@ -63,8 +63,16 @@
                 ['[:find ?e ?t :where [?e :code "A"] [?e :tags ?t]] []
                  #{[1 "a"] [1 "b"] [1 "c"]} #{:avet :eavt}]
                 ['[:find ?n :in $ ?e :where [?e :name ?n]] [2] #{["Beth"]} #{:eavt}]
+                ['[:find ?e :in $ [?e ...] :where [?e :friend 2]] [[1]] #{[1]} #{:eavt}]
+                ['[:find ?e :in $ [?e ...] :where [?e :friend 1]] [[1]] #{} #{:eavt}]
                 ['[:find ?e ?n :in $ [?e ...] :where [?e :name ?n]] [[1 2]]
-                 #{[1 "Ada"] [2 "Beth"]} #{:aevt}]]]
+                 #{[1 "Ada"] [2 "Beth"]} #{:eavt}]
+                ['[:find ?e ?n :in $ [?e ...] :where [?e :name ?n]] [[2 1 2 99]]
+                 #{[1 "Ada"] [2 "Beth"]} #{:aevt}]
+                ['[:find ?e ?t :in $ [?e ...] :where [?e :tags ?t]] [[2 1 1]]
+                 #{[1 "a"] [1 "b"] [1 "c"]} #{:eavt}]
+                ['[:find ?n :in $ [?e ...] :where [?e :name ?n]] [[1 [:code "B"]]]
+                 #{["Ada"] ["Beth"]} #{:aevt :avet}]]]
          (let [{:keys [db reads]} (cold/restore-db snapshot)
                result (<! (binding [q/*disable-planner* reference?]
                             (cold/run (d/q {:query query :args (into [db] inputs) :sync? false}))))]

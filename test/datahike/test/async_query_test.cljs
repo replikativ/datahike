@@ -619,6 +619,29 @@
 (defn- eavt-leaf? [snapshot [idx address]]
   (and (= :eavt idx) (nil? (get-in snapshot [:roots idx :nodes address :addresses]))))
 
+(deftest-async batch-read-boundaries
+  (let [snapshot (cold/snapshot-db! (fixture))
+        leaves (atom 0)
+        cancel (atom false)
+        run (fn [reader]
+              (cold/run (d/q {:query '[:find ?n :in $ [?e ...] :where [?e :name ?n]]
+                              :args [(:db reader) [1 30 60]] :cancel cancel :sync? false})))
+        limited (binding [resource/*max-intermediate-slots* 12]
+                  (run (cold/restore-db snapshot)))
+        failed (cold/restore-db snapshot
+                                (fn [request node]
+                                  (a/go (if (and (eavt-leaf? snapshot request) (= 2 (swap! leaves inc)))
+                                          (ex-info "late probe" {:error ::late}) node))))
+        interrupted (cold/restore-db snapshot
+                                     (fn [request node]
+                                       (a/go (when (eavt-leaf? snapshot request) (reset! cancel true)) node)))]
+    (is (= {:error :query/intermediate-limit :operator :pattern-scan-output :retained 12}
+           (select-keys (ex-data (:error (<! limited))) [:error :operator :retained])))
+    (is (= ::late (-> (<! (run failed)) :error ex-data :error)))
+    (is (= 2 @leaves))
+    (is (true? (-> (<! (run interrupted)) :error ex-data :datahike/canceled)))
+    (is (= 1 (count (drop-while #(not (eavt-leaf? snapshot %)) @(:reads interrupted)))))))
+
 (deftest-async suspended-valid-time-reads
   (let [snapshot (cold/snapshot-db! (first (parity/validity)))
         cancel (atom false)

@@ -61,18 +61,24 @@
         walk (query '[:find ?e :in $ % :where (reach 1 ?e)] parity/reach-rules)
         wide (query '[:find ?e :in $ % :where (reach 9 ?e)] parity/reach-rules)
         ids (mapv #(inc (mod (* % 61) n)) (range 64))]
-    [[:point (query '[:find ?v :where [1 :name ?v]]) 1]
-     [:lookup (query '[:find ?v :where [[:code "C1"] :name ?v]]) 1]
-     [:first (fn [db sync?] (d/q {:query scan :args [db] :limit 1 :sync? sync?})) 1]
-     [:scan (query scan) n]
-     [:selective (query '[:find ?n :where [?e :code "C1"] [?e :name ?n]]) 1]
-     [:join (query '[:find ?e ?n :where [?e :friend ?x] [?x :name ?n]]) (+ 63 n)]
-     [:pull64 (fn [db sync?] (d/pull-many db {:selector [:name] :eids ids :sync? sync?})) 64]
-     [:history (fn [db sync?] ((query '[:find ?v :where [1 :name ?v]]) (d/as-of db cutoff) sync?)) 1]
-     [:reach walk 8]
-     [:tabled (tabled walk) 8]
-     [:wide wide 64]
-     [:wide-tabled (tabled wide) 64]]))
+    (into [[:point (query '[:find ?v :where [1 :name ?v]]) 1]
+           [:lookup (query '[:find ?v :where [[:code "C1"] :name ?v]]) 1]
+           [:first (fn [db sync?] (d/q {:query scan :args [db] :limit 1 :sync? sync?})) 1]
+           [:scan (query scan) n]
+           [:selective (query '[:find ?n :where [?e :code "C1"] [?e :name ?n]]) 1]
+           [:join (query '[:find ?e ?n :where [?e :friend ?x] [?x :name ?n]]) (+ 63 n)]
+           [:pull64 (fn [db sync?] (d/pull-many db {:selector [:name] :eids ids :sync? sync?})) 64]
+           [:history (fn [db sync?] ((query '[:find ?v :where [1 :name ?v]]) (d/as-of db cutoff) sync?)) 1]
+           [:reach walk 8]
+           [:tabled (tabled walk) 8]
+           [:wide wide 64]
+           [:wide-tabled (tabled wide) 64]]
+          (for [width [2 4 8 16 32 64]
+                spread? [false true]
+                :let [keys (mapv #(inc (if spread? (quot (* % n) width) %)) (range width))]]
+            [(keyword (str (if spread? "spread" "cluster") width))
+             (query '[:find ?e ?name :in $ [?e ...] :where [?e :name ?name]] keys)
+             width]))))
 
 (defn- matches? [n k expected value]
   (if (= :first k)
