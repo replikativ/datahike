@@ -709,8 +709,8 @@
                                        store     (ds/add-cache-and-handlers raw-store config)
                                        _ (<?- (ds/ready-store (assoc store-config :opts opts) store))
                                        stored-db (with-header-settings
-                                                  (<?- (k/get store (:branch config) nil opts))
-                                                  header)]
+                                                   (<?- (k/get store (:branch config) nil opts))
+                                                   header)]
                                    [config store stored-db]))
                                [config store stored-db]))
                          ;; Adopt create-time-fixed index settings (:index-config
@@ -736,16 +736,16 @@
                                (= fixed config)
                                (let [store     (ds/add-cache-and-handlers raw-store config')
                                      stored-db (with-header-settings
-                                                (<?- (k/get store (:branch config') nil opts))
-                                                header)]
+                                                 (<?- (k/get store (:branch config') nil opts))
+                                                 header)]
                                  [config' store stored-db])
 
                                :else
                                (let [store     (ds/add-cache-and-handlers raw-store config')
                                      _ (<?- (ds/ready-store (assoc store-config :opts opts) store))
                                      stored-db (with-header-settings
-                                                (<?- (k/get store (:branch config') nil opts))
-                                                header)]
+                                                 (<?- (k/get store (:branch config') nil opts))
+                                                 header)]
                                  [config' store stored-db])))
                          ;; The runtime db is built from the connect-time config (below),
                          ;; but value-size caps live only in the *stored* config (written
