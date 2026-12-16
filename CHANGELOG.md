@@ -6,12 +6,25 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **Query statistics** — `query-stats` now returns only the public fields
+  `:query`, `:ret`, `:stats`, `:consts`, `:rules` and, when present,
+  `:count-fns?` and `:fn-counts`. Code that inspects additional execution
+  context keys should stop relying on them. (0.8.NNNN, [#1285])
+
+- **TypeScript pull options** — `PullOptions.eid` now accepts a single
+  `EntityId`. For multiple entities, change the options type to
+  `PullManyOptions` and pass `pullMany(db, { selector, eids: ids })`.
+  The positional form `pullMany(db, selector, ids)` is unchanged.
+  (0.8.NNNN, [#1285])
+
 - **Named query sources** — Source-qualified logical clauses now enforce
   repeated variables in both list and vector form. For example,
   `[$old not [?e :friend ?e]]` excludes only self-links. (0.8.NNNN, [#1285])
 
 - **Temporal queries** — Date-based `as-of` and `since` queries now respect
-  backdated transactions, including joins and `get-else`. Queries combining
+  backdated transactions, including joins and `get-else`. When matching
+  transactions do not form a contiguous prefix or the timestamp log has
+  gaps, some joins can take longer. Queries combining
   a filtered source with another database honor the filter on both hosts.
   (0.8.NNNN, [#1285])
 

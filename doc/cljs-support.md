@@ -42,12 +42,28 @@ A synchronous Node file backend can still block during that first probe.
  prn #(js/console.error %))
 ```
 
+To suspend `q`, pass `:sync? false` alongside `:query`. A map with `:find` and
+`:where` describes the query itself. Putting `:sync? false` there has no
+effect on execution. The following calls use the same query in embedded CLJS.
+
+```clojure
+(def names-query '{:find [?e ?name] :where [[?e :name ?name]]})
+
+;; Returns the result directly.
+(d/q (assoc names-query :sync? false) db)
+
+;; Returns an expression that can wait for missing pages.
+(d/q {:query names-query :args [db] :sync? false})
+```
+
+On the JVM, `q`, `pull` and `pull-many` ignore `:sync? false` and always
+return direct results. In embedded CLJS, omit `:sync?` for a direct result.
+A direct read that needs an unavailable page can raise
+`:storage/sync-read-unavailable`. Positional query inputs, including maps
+that contain `:sync?`, remain data.
+
 Use `:eid` for one entity and `:eids` for a sequence. An empty sequence
-is valid. Omit the option `:sync?` for the usual direct result. Positional query inputs,
-including maps that contain `:sync?`, remain data. A direct read that needs
-an unavailable page can raise `:storage/sync-read-unavailable`. The JVM
-continues to use synchronous query and pull. The embedded JavaScript API
-keeps its Promise interface.
+is valid. The embedded JavaScript API keeps its Promise interface.
 
 ```javascript
 const rows = await d.q({query: '[:find ?e ?n :where [?e :name ?n]]',
@@ -267,9 +283,10 @@ with a persistent IndexedDB backend:
                          :id #uuid "550e8400-e29b-41d4-a716-446655440000"}}}
 ```
 
-Writes go to both stores (write-through). Reads come from memory. On
-reconnection, TieredStore syncs cached data from IndexedDB into memory before
-the sync handshake, so only keys newer than cached timestamps are transferred.
+Writes go to both stores (write-through). On connection, TieredStore
+populates memory from IndexedDB before the sync handshake. CLJS requires
+this step even with suspendable reads and rejects `:populate-on-connect? false`.
+The read option lets a query or pull fetch a missing page after connection.
 
 ## Distributed Setup with KabelWriter
 
