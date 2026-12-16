@@ -9,8 +9,10 @@
             [datahike.gc :as gc]
             [datahike.migrate.fs :as mfs]
             [datahike.online-gc :as online-gc]
+            [datahike.schema-cache]
             [datahike.store-header :as sh]
             [datahike.writer :as w]
+            [datahike.writing :as dw]
             [konserve.core :as k]
             [konserve.store :as ks]))
 
@@ -272,12 +274,12 @@
                (:error (thrown-data #(sh/declare-understood! :datahike/anything))))))
       (testing "a database cannot require a capability this process does not understand"
         (is (= :datahike.store/unknown-required-capability
-               (:error (thrown-data #(deref (datahike.writing/create-database-requiring
+               (:error (thrown-data #(deref (dw/create-database-requiring
                                              cfg #{:test-app/constraints}))))))
         (is (false? (ks/store-exists? (:store cfg) {:sync? true}))))
       (sh/declare-understood! :test-app/constraints)
       (try
-        (is (map? @(datahike.writing/create-database-requiring cfg #{:test-app/constraints})))
+        (is (map? @(dw/create-database-requiring cfg #{:test-app/constraints})))
         (is (= #{:test-app/constraints} (:required-capabilities (raw-header cfg))))
         (let [conn (d/connect cfg)]
           (d/transact conn schema)
