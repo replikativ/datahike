@@ -342,3 +342,14 @@
                [:transact/syntax [[:db/add 10002 :point [1 2]]]]]]
         (testing (pr-str [refs? ops])
           (<! (compare-transaction src snapshot (request ops) expected-error)))))))
+
+(deftest-async cold-first-composite
+  (doseq [refs? [false true]]
+    (let [src (schema-fixture refs? true)
+          snapshot (cold/snapshot-db! src)
+          args (request [(attribute :pair {:db/valueType :db.type/tuple
+                                           :db/tupleAttrs [:amount :indexed]
+                                           :db/unique :db.unique/identity})
+                         {:db/id 10100 :amount 33 :indexed 33}
+                         [:db/add [:pair [33 33]] :amount 34]])]
+      (<! (compare-transaction src snapshot args nil)))))

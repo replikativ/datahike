@@ -2999,6 +2999,7 @@
                 ;; :db-after is still transient.
                   (cond-> transitions (as-> r (pa/await (backfill-enabled-indices r prepared transitions #?@(:cljs [opts])))))
                   (dissoc ::new-unique-checks)
+                  (cond-> transitions (dissoc ::tuple-boundaries))
                 ;; The inverse transition is equally atomic: remove the full
                 ;; current AVET slice before this database value is published.
                   (cond-> transitions (as-> r (pa/await (remove-disabled-indices r transitions #?@(:cljs [opts])))))
@@ -3028,10 +3029,19 @@
                 (recur new-report (concat new-entities entities))))
 
             (sequential? entity)
-            (let [[op e a v] entity]
-              (when (dbu/tuple? db a)
+            (let [[op e a v] entity
+                  tuple? (dbu/tuple? db a)]
+              (when tuple?
                 (check-tuple db entity))
               (cond
+                ;; The first composite can be installed in this very transaction.
+                ;; Schedule boundaries once for the remaining operations before
+                ;; expanding the next map, so later lookups see its entire tuple.
+                (and tuple? (not has-tuples?) (= op :db/add)
+                     (= :db/tupleAttrs (dbu/attr-ident db a))
+                     (not (::tuple-boundaries report)))
+                (recur (assoc report ::tuple-boundaries true)
+                       (cons entity (interleave entities (repeat ::flush-tuples))))
 
                 (tx-id? e)
                 (recur (allocate-eid report e (current-tx report)) (cons [op (current-tx report) a v] entities))
