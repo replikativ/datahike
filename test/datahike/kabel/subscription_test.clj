@@ -1,5 +1,5 @@
 (ns datahike.kabel.subscription-test
-  (:require [clojure.test :refer [deftest is]]
+  (:require [clojure.test :refer [deftest is testing]]
             [clojure.core.async :as a]
             [datahike.kabel.subscription :as sub]
             [kabel.pubsub :as pubsub]
@@ -234,26 +234,36 @@
 (deftest an-unanswered-header-fetch-releases-the-gate-on-timeout
   (fixture
    (fn [{:keys [controller started]}]
-     (let [answers (atom [(a/chan) (a/go true)]) ; the first never answers
-           calls (atom [])
-           controller (assoc controller :check-header!
-                             (fn [timeout-ms]
-                               (swap! calls conj timeout-ms)
-                               (let [answer (first @answers)] (swap! answers rest) answer)))]
+     (let [late (a/promise-chan)
+           answers (atom [late (a/go {:header :current})]) ; the first answers late
+           calls (atom []) applied (atom [])
+           controller (assoc controller
+                             :fetch-header (fn [timeout-ms]
+                                             (swap! calls conj timeout-ms)
+                                             (let [answer (first @answers)] (swap! answers rest) answer))
+                             :apply-header! #(swap! applied conj %))]
        (is (= :kabel-handshake-timeout
               (:type (ex-data (take! (sub/subscribe! controller {:epoch 1 :handshake-timeout-ms 200}))))))
        (sub/subscribe! controller {:epoch 2 :handshake-timeout-ms 1000})
        (is (some? (take! started)) "a later epoch subscribes: the gate was released")
-       (is (= [200 1000] @calls) "the fetch is bounded by the operation's timeout")))))
+       (is (= [200 1000] @calls) "the fetch is bounded by the operation's timeout")
+       (testing "a late answer to the abandoned fetch is not applied"
+         (a/put! late {:error (ex-info "Refused late" {})})
+         (Thread/sleep 100)
+         (is (= [{:header :current}] @applied)))))))
 
 (deftest close-during-the-header-fetch-proceeds
   (fixture
    (fn [{:keys [controller started]}]
-     (let [fetching (a/promise-chan)
-           controller (assoc controller :check-header!
-                             (fn [_] (a/put! fetching true) (a/chan)))
+     (let [fetching (a/promise-chan) answer (a/promise-chan) applied (atom [])
+           controller (assoc controller
+                             :fetch-header (fn [_] (a/put! fetching true) answer)
+                             :apply-header! #(swap! applied conj %))
            result (sub/subscribe! controller {:epoch 1 :handshake-timeout-ms 60000})]
        (take! fetching)
        (is (true? (take! (sub/close! controller))) "close! does not wait for the server's header")
        (is (= :datahike.kabel/sync-cancelled (:type (ex-data (take! result)))))
+       (a/put! answer {:header :late})
+       (Thread/sleep 100)
+       (is (empty? @applied) "the answer arriving after close! is dropped")
        (is (nil? (a/poll! started)) "nothing was subscribed")))))

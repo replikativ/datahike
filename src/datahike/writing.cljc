@@ -1652,6 +1652,18 @@
                              "index and hit backend limits. Pass :value-caps :default for the "
                              "default caps (or set :max-string-length etc. explicitly) to bound "
                              "them, or :max-string-length 0 to stay unbounded and silence this.")))
+          ;; A database is created with its first head under the default
+          ;; branch; other branches are made from it (`branch!`). A creation
+          ;; config naming another branch would store that branch in the head's
+          ;; config but publish `:db`, and could not connect.
+          _ (when-not (= dc/*default-db-branch* (:branch loaded-config))
+              (throw (ex-info (str "A database is created on the " (pr-str dc/*default-db-branch*)
+                                   " branch; the config names " (pr-str (:branch loaded-config))
+                                   ". Create it without :branch, then use branch! to make "
+                                   (pr-str (:branch loaded-config)) ".")
+                              {:error :datahike.store/create-on-non-default-branch
+                               :type :invalid-create-branch
+                               :branch (:branch loaded-config)})))
           config (dc/apply-default-value-caps loaded-config)
          ;; Every create-time setting made explicit, as the header records
          ;; it: the first head carries exactly the header's settings.

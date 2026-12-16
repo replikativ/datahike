@@ -432,7 +432,12 @@
    A store id survives delete/recreate; `:datahike/id` does not, so a database
    replaced under the same store is refused here rather than collected with
    the previous database's view of it. A branch with no head names no
-   lineage to compare."
+   lineage to compare.
+
+   Returns the config to collect with: `db`'s, with the header's create-time
+   settings over it. The check above only compares the settings `db` carries;
+   one it lacks must not fall back to a default during the mark (an absent
+   `:keep-history?` would skip the temporal trees and sweep live nodes)."
   [{:keys [config store] :as db}]
   (go-try S
           (sh/check-head! store db)
@@ -448,7 +453,7 @@
                                  :branch (:branch config)
                                  :collecting-db collecting
                                  :stored-db current})))))
-          true))
+          (:config (sh/with-header-settings store db))))
 
 (defn gc-storage!
   "Invokes garbage collection on the database by whitelisting currently known branches.
@@ -529,8 +534,9 @@
                ;; not know a required capability could miss an edge and delete
                ;; live data (format note, section 11).
                (<? S (sh/recheck! store {:sync? false}))
-               (<? S (check-collecting-db! db))
-               (let [min-age-ms (or min-age-ms (default-min-age-ms config))
+               (let [;; from here on, the header's settings decide what is marked
+                     config (<? S (check-collecting-db! db))
+                     min-age-ms (or min-age-ms (default-min-age-ms config))
                  ;; Cutoff from konserve's monotonic write clock — the SAME
                  ;; source that stamps :last-write. Strictly increasing, so a
                  ;; cutoff acquired after a write is strictly greater than the
@@ -730,9 +736,11 @@
    (async+sync
     (:sync? opts) *default-sync-translation*
     (go-try-
-     (let [{:keys [config store]} db
+     (let [{:keys [store]} db
            ;; the same header check as `gc-storage!`, before any head is read
            _ (<?- (sh/recheck! store opts))
+           ;; and the same settings: the header's, whatever `db` carries
+           config (:config (sh/with-header-settings store (sh/check-head! store db)))
            branches (require-branches (<?- (k/get store :branches nil opts)))
            ;; A blob named only by a rooted commit is live too: the sweep spares
            ;; it, so the set the application sweeps its own storage against must

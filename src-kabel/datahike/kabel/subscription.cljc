@@ -18,11 +18,15 @@
    already used to open the replica. A serialized physical operation gate avoids
    an older pending subscribe stealing a newer epoch's topic.
 
-   Optional store-header hooks: `:check-header!` (fn [timeout-ms] -> channel)
-   runs before every subscribe and fails it when the server's header is
-   refused or does not arrive within `timeout-ms`;
-   `:check-key!` (fn [key value] -> boolean) sees every synchronized key and
-   admits the branch head only while the header allows it."
+   Optional store-header hooks, run before every subscribe:
+   `:fetch-header` (fn [timeout-ms] -> channel) fetches the server's header
+   WITHOUT touching shared state, yielding `{:header h}` or `{:error e}`; it
+   is abandoned when the operation times out or is cancelled, and may still
+   answer later. `:apply-header!` (fn [fetched]) is called with that answer
+   only while the operation still owns the current generation, under the
+   controller lock, and throws to fail the subscribe. `:check-key!`
+   (fn [key value] -> boolean) sees every synchronized key and admits the
+   branch head only while the header allows it."
   [{:keys [peer topic strategy] :as opts}]
   (when-not (and strategy (identical? strategy (:strategy (pubsub/subscription peer topic))))
     (throw (ex-info "Initial replica subscription is no longer owned"
@@ -68,7 +72,7 @@
    epoch may retry. Only a newly observed head after full handshake drain is
    published. Last known DB remains readable on error, never called current."
   [{:keys [state gate peer topic store branch walk-fn publish! retire-initial!
-           check-header! check-key!] :as controller}
+           fetch-header apply-header! check-key!] :as controller}
    {:keys [epoch handshake-timeout-ms] :or {handshake-timeout-ms 120000} :as opts}]
   (locked
    controller
@@ -115,9 +119,15 @@
                 ;; on the topic, so it is abandoned -- and the gate released --
                 ;; as soon as this operation times out or is cancelled
                 ;; (superseded or closed), instead of holding the gate until the
-                ;; server answers.
-                (when check-header!
-                  (<?- (bounded! (check-header! handshake-timeout-ms) handshake-timeout-ms result)))
+                ;; server answers. The fetch changes nothing itself: its answer
+                ;; is applied only while this operation is still the current
+                ;; one, so a late answer to an abandoned fetch is dropped.
+                (when fetch-header
+                  (let [fetched (<?- (bounded! (fetch-header handshake-timeout-ms)
+                                               handshake-timeout-ms result))]
+                    (locked controller
+                            #(do (assert-current! controller generation)
+                                 (apply-header! fetched)))))
                 (assert-current! controller generation)
                 (<?- (release-owned! controller handshake-timeout-ms))
                 (assert-current! controller generation)

@@ -291,16 +291,41 @@
                        :conflicts conflicts})))
     expected))
 
+(defn- given-settings
+  "The create-time settings `config` names itself (non-nil)."
+  [config]
+  (into {} (filter (fn [[_ v]] (some? v))) (select-keys config settings-keys)))
+
+(defn supplied-settings
+  "The create-time settings the CALLER supplied in `config`: those recorded by
+   `remember-supplied` when the config was loaded, or, for a config that was
+   never loaded, those it names. Defaults that config loading synthesized are
+   not among them, so they never conflict with a header."
+  [config]
+  (if-let [supplied (::supplied (meta config))]
+    supplied
+    (given-settings config)))
+
+(defn remember-supplied
+  "`loaded`, the config `raw` became through config loading (which fills in
+   defaults), remembering which create-time settings `raw` supplied
+   (`supplied-settings`)."
+  [loaded raw]
+  (vary-meta loaded assoc ::supplied (supplied-settings raw)))
+
 (defn settings-conflicts
-  "The create-time settings `config` gives with a value other than the
-   header's, as `{key {:header v :config v}}`. A setting `config` does not give
-   is no conflict. Two exceptions keep 0.8's behaviour: `:index` is never a
-   conflict (it is adopted from the store, with a warning), and
-   `:index-config` is compared only for the sub-keys `config` gives, and only
-   when `config` names the header's index."
+  "The create-time settings the caller supplied in `config`
+   (`supplied-settings`) with a value other than the header's, as
+   `{key {:header v :config v}}`. A setting the caller did not supply is no
+   conflict, even when config loading filled in a default for it. Two
+   exceptions keep 0.8's behaviour: `:index` is never a conflict (it is
+   adopted from the store, with a warning), and `:index-config` is compared
+   only for the sub-keys the caller gives, and only when the caller names the
+   header's index or none."
   [config header]
   (let [fixed (:settings header)
-        same-index? (= (setting config :index dc/*default-index*) (:index fixed))]
+        config (supplied-settings config)
+        same-index? (= (get config :index (:index fixed)) (:index fixed))]
     (into {}
           (keep (fn [k]
                   (let [given (get config k)]
@@ -323,9 +348,10 @@
 (defn adopt-settings
   "`config` with the header's create-time settings: the rule every connection
    (local, reused, Kabel replica) applies before anything is built from the
-   config. A setting the caller does not give is taken from the header; one it
-   gives with another value (`settings-conflicts`) is refused with the
-   config-mismatch error, whatever `:allow-unsafe-config` says."
+   config. A setting the caller did not supply is taken from the header,
+   whatever default config loading put in its place; one it supplied with
+   another value (`settings-conflicts`) is refused with the config-mismatch
+   error, whatever `:allow-unsafe-config` says."
   [config header]
   (let [fixed (:settings header)
         conflicts (settings-conflicts config header)]

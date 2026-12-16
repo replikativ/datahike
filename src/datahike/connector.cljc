@@ -460,13 +460,20 @@
   ;; The header was checked when the connection was built; the capabilities
   ;; this process understands may have changed since, and a 0.8 store is handed
   ;; out only to a caller that holds the legacy opt-in itself.
-  (let [store (:store @(:wrapped-atom conn))]
-    (sh/assert-opened! store "Reusing a connection")
-    (when-let [header (:header (sh/opened store))]
-      (sh/check-header! header)
-      (online-gc/refuse-on-headered-store! config)
-      (check-header-fixed-settings! config header)))
-  (let [conn-config (:config @(:wrapped-atom conn))
+  (let [store (:store @(:wrapped-atom conn))
+        _ (sh/assert-opened! store "Reusing a connection")
+        config (if-let [header (:header (sh/opened store))]
+                 (do (sh/check-header! header)
+                     (online-gc/refuse-on-headered-store! config)
+                     (check-header-fixed-settings! config header)
+                     ;; the settings the caller did not supply are the header's,
+                     ;; as on a fresh connect, before the configs are compared;
+                     ;; a supplied :index the connection does not have is still
+                     ;; refused below, as in 0.8
+                     (merge config (apply dissoc (:settings header)
+                                          (keys (sh/supplied-settings config)))))
+                 config)
+        conn-config (:config @(:wrapped-atom conn))
   ;; replace store config with its identity
         cfg (normalize-config config)
         conn-cfg (normalize-config conn-config)]
@@ -693,10 +700,11 @@
                          ;; refused, with or without :allow-unsafe-config.
                          ;; Every head this connection publishes carries them.
                            config    (if header
-                                       (do (when (not= (:index config) (get-in header [:settings :index]))
-                                             (log/warn :datahike/index-mismatch
-                                                       {:stored-index (get-in header [:settings :index])}))
-                                           (sh/adopt-settings config header))
+                                       (let [index (:index (sh/supplied-settings config))]
+                                         (when (and index (not= index (get-in header [:settings :index])))
+                                           (log/warn :datahike/index-mismatch
+                                                     {:stored-index (get-in header [:settings :index])}))
+                                         (sh/adopt-settings config header))
                                        config)
                          ;; Reserve this connection's node cache BEFORE building
                          ;; storage, and hand it to storage explicitly. The
@@ -855,7 +863,12 @@
                       (string? config) (dc/uri->config config)
                       (map? config) config
                       :else config)
-         loaded (dissoc (dc/load-config normalized) :initial-tx :remote-peer :name)]
+         ;; Which create-time settings the caller supplied is remembered
+         ;; before loading fills in defaults: only those can conflict with the
+         ;; store header (`sh/adopt-settings`).
+         loaded (sh/remember-supplied
+                 (dissoc (dc/load-config normalized) :initial-tx :remote-peer :name)
+                 normalized)]
      (-connect* loaded opts))))
 
 (defn- release* [connection release-all? strict?]

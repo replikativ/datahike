@@ -194,11 +194,13 @@
                   store-config (request-store opts :create config)
                   store-id (:id store-config)
                   _ (log/info "Global create-database request" {:store-id store-id})
-                  server-config {:store store-config
-                                 :writer {:backend :self}
-                           ;; Preserve logical config from client
-                                 :schema-flexibility (or (:schema-flexibility config) :write)
-                                 :keep-history? (get config :keep-history? false)}
+                  ;; The client's create-time settings, and only those it
+                  ;; supplied: a setting it omits gets the same default as a
+                  ;; local create (`create-database` loads the config and
+                  ;; materializes every setting in the header).
+                  server-config (merge (select-keys config (conj sh/settings-keys :value-caps))
+                                       {:store store-config
+                                        :writer {:backend :self}})
                   _ (try
                       (<? S (w/create-database server-config))
                       (catch #?(:clj Exception :cljs :default) e

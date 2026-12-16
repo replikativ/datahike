@@ -23,8 +23,8 @@
             [konserve.core :as k]
             [konserve.store :as ks]
             [konserve.tiered :as kt]
-            #?(:clj [clojure.core.async :refer [promise-chan put! alts! timeout]]
-               :cljs [clojure.core.async :refer [promise-chan put! alts! timeout] :include-macros true])
+            #?(:clj [clojure.core.async :refer [go promise-chan put! alts! timeout]]
+               :cljs [clojure.core.async :refer [go promise-chan put! alts! timeout] :include-macros true])
             #?(:clj [superv.async :refer [go-try- <?-]]
                :cljs [superv.async :refer [go-try- <?-] :include-macros true])
             #?(:clj [replikativ.logging :as log]
@@ -96,13 +96,22 @@
 (defn fetch-remote-header
   "The server's store header, fetched and checked BEFORE anything of the store
    is synchronized or decoded: a replica of a format or capability this
-   process does not understand is refused up front. Bounded by `timeout-ms`,
-   for reaching the server and for its reply: kabel waits without limit
-   otherwise."
+   process does not understand is refused up front. Bounded by `timeout-ms`:
+   kabel bounds reaching a remote server and its reply only when asked, and
+   not at all when `peer-id` is the local peer (it then runs the handler
+   directly), so the whole operation is bounded too, a moment later, to let
+   kabel's own timeout report first where it applies. Changes no shared
+   state."
   [local-peer peer-id store-id timeout-ms]
   (go-try-
-   (let [header (<?- (remote/invoke local-peer peer-id 'datahike.kabel/store-header
-                                    {:store-id store-id} {:timeout-ms timeout-ms}))]
+   (let [call (remote/invoke local-peer peer-id 'datahike.kabel/store-header
+                             {:store-id store-id} {:timeout-ms timeout-ms})
+         [header port] (alts! [call (timeout (+ timeout-ms 1000))])]
+     (when-not (= port call)
+       (throw (ex-info "The server's store header did not arrive in time."
+                       {:type :kabel-handshake-timeout
+                        :error :datahike.kabel/header-timeout
+                        :store-id store-id :timeout-ms timeout-ms})))
      (when (instance? #?(:clj Throwable :cljs js/Error) header)
        (throw header))
      (when-not header
@@ -241,7 +250,9 @@
              remote-header (<?- (fetch-remote-header local-peer peer-id store-id
                                                      handshake-timeout-ms))
              guard (header-guard remote-header)
-             config (sh/adopt-settings config remote-header)
+             ;; only the settings the caller supplied can conflict; the
+             ;; defaults config loading filled in are replaced by the header's
+             config (sh/adopt-settings (sh/remember-supplied config raw-config) remote-header)
 
           ;; 1. Create or connect to store with Datahike handlers
           ;; For initial connection, store may not exist yet (create-store)
@@ -470,17 +481,23 @@
                            (vec (remove #{branch} (<?- ((branch-walk-fn branch) store opts))))))
                ;; A resubscription fetches and checks the server's header again
                ;; first; it must not have raised its epoch.
-               :check-header! (fn [timeout-ms]
-                                (go-try-
-                                 (assert-guard! guard)
-                                 (let [h (<?- (fetch-remote-header local-peer peer-id store-id
-                                                                   timeout-ms))]
-                                   (try (sh/check-unchanged! (:header @guard) h)
-                                        (catch #?(:clj Exception :cljs :default) e
-                                          (refuse! guard e)
-                                          (throw e)))
-                                   (swap! guard assoc :header h)
-                                   true)))
+               ;; The fetch is pure; the guard changes only in
+               ;; `:apply-header!`, which the controller calls while the
+               ;; resubscription is still current.
+               :fetch-header (fn [timeout-ms]
+                               (go
+                                 (try {:header (<?- (fetch-remote-header local-peer peer-id store-id
+                                                                         timeout-ms))}
+                                      (catch #?(:clj Throwable :cljs :default) e
+                                        {:error e}))))
+               :apply-header! (fn [{:keys [header error]}]
+                                (assert-guard! guard)
+                                (when error (throw error))
+                                (try (sh/check-unchanged! (:header @guard) header)
+                                     (catch #?(:clj Exception :cljs :default) e
+                                       (refuse! guard e)
+                                       (throw e)))
+                                (swap! guard assoc :header header))
                :check-key! (fn [key value] (guard-admits? guard key value branch))
                :publish! (fn [head]
                            (assert-guard! guard)

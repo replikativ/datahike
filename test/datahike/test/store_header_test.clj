@@ -880,3 +880,63 @@
                     (stop))))))
           (finally (d/release conn))))
       (finally (teardown replacement) (teardown cfg)))))
+
+(deftest an-omitted-non-default-setting-is-the-headers
+  ;; created with settings that are NOT what config loading fills in
+  (let [cfg (assoc (mem-cfg) :keep-history? false :commit-graph? false)
+        bare {:store (:store cfg)}]
+    (try
+      (d/create-database cfg)
+      (let [conn (d/connect bare)]
+        (try
+          (is (false? (get-in @conn [:config :keep-history?]))
+              "the default config loading put in its place is not a conflict")
+          (is (false? (get-in @conn [:config :commit-graph?])))
+          (testing "a reuse that omits it is handed the connection"
+            (let [again (d/connect bare)]
+              (is (identical? conn again))
+              (d/release again)))
+          (testing "naming another value is refused, fresh or reused"
+            (is (= {:keep-history? {:header false :config true}}
+                   (:conflicts (thrown-data #(d/connect (assoc bare :keep-history? true)))))))
+          (finally (d/release conn))))
+      (is (= :config-does-not-match-stored-db
+             (:type (thrown-data #(d/connect (assoc bare :keep-history? true))))))
+      (finally (teardown cfg)))))
+
+(deftest gc-marks-with-the-headers-settings
+  (let [cfg (file-cfg "hdr-gc-settings-")
+        history-count (fn [conn]
+                        (count (d/q '[:find ?v ?t ?op :where [100 :name ?v ?t ?op]]
+                                    (d/history @conn))))]
+    (try
+      (d/create-database cfg)
+      (let [conn (d/connect cfg)
+            before (try
+                     (d/transact conn schema)
+                     (dotimes [i 5]
+                       (d/transact conn [{:db/id 100 :name (str "v" i)}]))
+                     (let [before (history-count conn)]
+                       (is (= 9 before))
+                       ;; an incomplete db value: the settings check passes
+                       ;; (nothing to compare); the mark must still walk the
+                       ;; temporal trees
+                       (is (set? (async/<!! (gc/gc-storage!
+                                             (update @conn :config dissoc :keep-history? :attribute-refs?)
+                                             (java.util.Date.) {:min-age-ms 0}))))
+                       (is (set? (async/<!! (gc/reachable-store-refs
+                                             (update @conn :config dissoc :keep-history?)))))
+                       before)
+                     (finally (d/release conn)))
+            conn (d/connect cfg)]
+        (try
+          (is (= before (history-count conn)) "the temporal nodes survived the sweep")
+          (finally (d/release conn))))
+      (finally (teardown cfg)))))
+
+(deftest creation-on-another-branch-is-refused
+  (let [cfg (assoc (mem-cfg) :branch :experiment)]
+    (let [err (thrown-data #(d/create-database cfg))]
+      (is (= :datahike.store/create-on-non-default-branch (:error err)))
+      (is (= :experiment (:branch err))))
+    (is (false? (d/database-exists? (dissoc cfg :branch))) "nothing was created")))
