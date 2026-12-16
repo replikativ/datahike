@@ -168,3 +168,63 @@
           (is (= #{100 132} (set (map :e (d/datoms (d/history @conn) :avet :amount 0)))))
           (finally (d/release conn true))))
       (finally (<! (d/delete-database cfg))))))
+
+(deftest-async durable-purge-and-valid-time
+  (let [id (random-uuid)
+        file {:backend :file :path (tmp-dir) :id id}
+        cfg {:store {:backend :tiered :id id
+                     :frontend-config {:backend :memory :id id}
+                     :backend-config file}
+             :writer {:backend :self :write-fn-map {'transact! writer/suspendable-transact}}
+             :store-cache-size 1 :index-config {:branching-factor 8}
+             :fuse-index-roots? false :schema-flexibility :write :keep-history? true}
+        plain (-> cfg (assoc :store file) (dissoc :writer))
+        opts {:sync? false}
+        schema (mapv #(merge {:db/cardinality :db.cardinality/one :db/valueType :db.type/long} %)
+                     [{:db/ident :amount} {:db/ident :owner} {:db/ident :scratch}
+                      {:db/ident :pair :db/valueType :db.type/tuple :db/tupleAttrs [:owner :amount]
+                       :db/unique :db.unique/identity}])
+        from (js/Date. 1000)
+        to (js/Date. 2000)
+        purge [:db/purge 10001 :scratch 1]
+        scratch-values #(set (map :v (d/datoms (d/history %) :eavt 10001 :scratch)))]
+    (try
+      (is (map? (<! (d/create-database (assoc cfg :initial-tx schema)))))
+      (let [conn (<! (d/connect cfg opts))
+            tx (try
+                 (let [r (<! (d/transact! conn {:tx-data [{:db/id 10001 :amount 20 :owner 7 :scratch 1}]
+                                                :tx-meta {:db.valid/from from}}))]
+                   (is (some? (:db-after r)))
+                   (is (some? (:db-after (<! (d/transact! conn [[:db/add 10001 :scratch 2]])))))
+                   (:max-tx (:db-after r)))
+                 (finally (d/release conn true)))]
+        (let [conn (<! (d/connect cfg opts))]
+          (try
+            (let [db @(:wrapped-atom conn)
+                  address (.-address (:temporal-eavt db))]
+              (is (some? address))
+              (<! (k/dissoc (:frontend-store (:store db)) address opts))
+              (let [failure (<! (d/transact! conn [purge [:db/add tx :db.valid/to from]]))]
+                (is (= :transact/invalid-valid-times-cross-tx (:error (ex-data failure)))))
+              (is (= (:max-tx db) (:max-tx @(:wrapped-atom conn)))))
+            (finally (d/release conn true))))
+        ;; A later validation failure must leave the durable history intact.
+        (let [conn (<! (d/connect plain opts))]
+          (try
+            (is (= #{1 2} (scratch-values @conn)))
+            (is (empty? (d/datoms @conn :eavt tx :db.valid/to)))
+            (finally (d/release conn true))))
+        (let [conn (<! (d/connect cfg opts))]
+          (try
+            (is (some? (:db-after (<! (d/transact! conn [purge [:db/add tx :db.valid/to to]
+                                                         [:db/add [:pair [7 20]] :amount 30]])))))
+            (finally (d/release conn true))))
+        (let [conn (<! (d/connect plain opts))]
+          (try
+            (is (= #{2} (scratch-values @conn)))
+            (is (= [2] (mapv :v (d/datoms @conn :eavt 10001 :scratch))))
+            (is (= [to] (mapv :v (d/datoms @conn :eavt tx :db.valid/to))))
+            (is (= [[7 30]] (mapv :v (d/datoms @conn :eavt 10001 :pair))))
+            (is (empty? (d/datoms @conn :avet :pair [7 20])))
+            (finally (d/release conn true)))))
+      (finally (<! (d/delete-database cfg))))))

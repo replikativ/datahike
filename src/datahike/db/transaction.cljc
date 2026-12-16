@@ -728,41 +728,6 @@
             true (update :op-count + (if (or keep-history? indexing?) 2 1)))
           db))))))
 
-(defn- with-temporal-datom
-  "Purge `datom` from history and, when `purge-current?`, the current datom
-   with its `[e a v]`."
-  [db ^Datom datom purge-current?]
-  (let [{a-ident :ident} (dbu/attr-info db (.-a datom) :error-on-missing)
-        indexing? (dbu/indexing? db a-ident)
-        schema? (or (ds/schema-attr? a-ident) (ds/entity-spec-attr? a-ident))
-        current-datom ^Datom (when purge-current?
-                               (first (dbi/search db [(.-e datom) (.-a datom) (.-v datom)])))
-        history-datom ^Datom (first (dbs/search-temporal-indices db [(.-e datom) (.-a datom) (.-v datom) (.-tx datom)]))
-        current? (not (nil? current-datom))
-        history? (not (nil? history-datom))
-        op-count (:op-count db)
-        has-secondary? (seq (get-in db [:rschema :db.secondary/index a-ident]))]
-    (cond-> db
-      (or current? history?) (tracking/changed a-ident (or schema?
-                                                           (ds/secondary-index-attr? a-ident)))
-      current? (update-in [:eavt] #(di/-remove % current-datom :eavt op-count))
-      (and current? (effects/enabled? db)) (effects/emit a-ident :current :remove current-datom nil)
-      current? (update-in [:aevt] #(di/-remove % current-datom :aevt op-count))
-      (and current? indexing?) (update-in [:avet] #(di/-remove % current-datom :avet op-count))
-      current? (update :hash - (hash current-datom))
-      ;; Secondary indices represent current state only; emit a retraction
-      ;; event so they drop the purged datom. Skip when the datom was only
-      ;; in history (already retracted earlier — never reached the secondary).
-      (and current? has-secondary?) (update-secondary-indices a-ident current-datom false)
-      (and current? schema?) (apply-schema-datom datom remove-schema)
-      history? (update-in [:temporal-eavt] #(di/-remove % history-datom :eavt op-count))
-      (and history? (effects/enabled? db)) (effects/emit a-ident :temporal :remove history-datom nil)
-      history? (update-in [:temporal-aevt] #(di/-remove % history-datom :aevt op-count))
-      ;; Disabling an index retains its historical AVET slice. Purge must also
-      ;; remove those old entries, even though new writes are no longer indexed.
-      history? (update-in [:temporal-avet] #(di/-remove % history-datom :avet op-count))
-      (or current? history?) (update :op-count inc))))
-
 (defn- reduce-tuple-map
   "Keep key order and complete each lookup before advancing the queue."
   [step init entries #?@(:cljs [opts])]
@@ -1502,23 +1467,6 @@
     (transact-report report (datom (.-e d) (.-a d) (.-v d) txid false)
                      false ::not-looked-up #?@(:cljs [opts]))))
 
-(defn- transact-purge-datom
-  "A purge rewrites history itself, so a transaction that purges is left as
-   written: see `net-transaction`."
-  [report ^Datom d]
-  (-> report
-      (assoc ::as-written true)
-      (update-in [:db-after] with-temporal-datom d true)))
-
-(defn- transact-purge-history-datom
-  "`:db.history.purge/before` selects only datoms that are not current, so it
-   purges history alone. A value retracted and asserted again has a current
-   datom with the same `[e a v]`, which must stay."
-  [report ^Datom d]
-  (-> report
-      (assoc ::as-written true)
-      (update-in [:db-after] with-temporal-datom d false)))
-
 (defn- temporal-entry
   "The entry the history index holds for exactly this `[e a v tx added]`, or nil."
   [db ^Datom d added? #?@(:cljs [opts])]
@@ -1527,6 +1475,53 @@
    (let [probe (dd/datom (.-e d) (.-a d) (.-v d) (datom-tx d) (boolean added?))]
      (some (fn [^Datom x] (when (zero? (dd/cmp-temporal-datoms-eavt-quick probe x)) x))
            (pa/await (exact-slice (:temporal-eavt db) d d #?@(:cljs [opts])))))))
+
+(defn- purge-current-row [db ^Datom d #?@(:cljs [opts])]
+  (cond
+    #?@(:cljs [opts (current-datom db (.-e d) (.-a d) (.-v d) opts)])
+    :else (first (dbi/search db [(.-e d) (.-a d) (.-v d)]))))
+
+(defn- purge-history-row [db ^Datom d #?@(:cljs [opts])]
+  (cond
+    #?@(:cljs [opts (temporal-entry db d (datom-added d) opts)])
+    :else (first (dbs/search-temporal-indices db [(.-e d) (.-a d) (.-v d) (.-tx d)]))))
+
+(defn- with-temporal-datom
+  "Purge `datom` from history and, when `purge-current?`, the current datom
+   with its `[e a v]`."
+  [db ^Datom datom purge-current? #?@(:cljs [opts])]
+  (async+sync
+   #?(:clj true :cljs (nil? opts))
+   (let [{a-ident :ident} (dbu/attr-info db (.-a datom) :error-on-missing)
+         indexing? (dbu/indexing? db a-ident)
+         schema? (or (ds/schema-attr? a-ident) (ds/entity-spec-attr? a-ident))
+         current-datom ^Datom (when purge-current?
+                                (pa/await (purge-current-row db datom #?@(:cljs [opts]))))
+         history-datom ^Datom (pa/await (purge-history-row db datom #?@(:cljs [opts])))
+         current? (not (nil? current-datom))
+         history? (not (nil? history-datom))
+         op-count (:op-count db)
+         has-secondary? (seq (get-in db [:rschema :db.secondary/index a-ident]))]
+     (cond-> db
+       (or current? history?) (tracking/changed a-ident (or schema?
+                                                            (ds/secondary-index-attr? a-ident)))
+       current? (write-index :eavt di/-remove opts current-datom :eavt op-count)
+       (and current? (effects/enabled? db)) (effects/emit a-ident :current :remove current-datom nil)
+       current? (write-index :aevt di/-remove opts current-datom :aevt op-count)
+       (and current? indexing?) (write-index :avet di/-remove opts current-datom :avet op-count)
+       current? (update :hash - (hash current-datom))
+      ;; Secondary indices represent current state only; emit a retraction
+      ;; event so they drop the purged datom. Skip when the datom was only
+      ;; in history (already retracted earlier — never reached the secondary).
+       (and current? has-secondary?) (update-secondary-indices a-ident current-datom false)
+       (and current? schema?) (apply-schema-datom datom remove-schema)
+       history? (write-index :temporal-eavt di/-remove opts history-datom :eavt op-count)
+       (and history? (effects/enabled? db)) (effects/emit a-ident :temporal :remove history-datom nil)
+       history? (write-index :temporal-aevt di/-remove opts history-datom :aevt op-count)
+      ;; Disabling an index retains its historical AVET slice. Purge must also
+      ;; remove those old entries, even though new writes are no longer indexed.
+       history? (write-index :temporal-avet di/-remove opts history-datom :avet op-count)
+       (or current? history?) (update :op-count inc)))))
 
 (defn- set-temporal-entry
   "Make the three history indexes hold `d` or not. An entry the database held
@@ -1938,19 +1933,30 @@
          (ds/entity-spec-attr? ident) (unsupported! :entity-spec)
          (or (= :db.secondary/only ident) (ds/secondary-index-attr? ident)) (unsupported! :secondary-index)))))
 
-(defn- retraction-datoms
+(defn- removal-datoms
   "Freeze the matching rows before the first mutation. Outgoing facts
    are an EAVT prefix, incoming references an AVET prefix."
   [db pattern #?@(:cljs [opts])]
-  #?(:clj (vec (resident-retraction-datoms db pattern))
-     :cljs
-     (if opts
-       (let [[e a v] pattern]
-         (cond
-           e (dbi/datoms db :eavt pattern opts)
-           (dbu/indexing? db a) (dbi/datoms db :avet [a v] opts)
-           :else (unsupported! :unindexed-reverse-ref)))
-       (vec (resident-retraction-datoms db pattern)))))
+  (cond
+    #?@(:cljs [opts (let [[e a v] pattern]
+                      (dbs/validate-pattern db pattern false)
+                      (cond
+                        e (dbi/datoms db :eavt pattern opts)
+                        (dbu/indexing? db a) (dbi/datoms db :avet [a v] opts)
+                        :else (unsupported! :unindexed-reverse-ref)))])
+    :else (vec (if (instance? HistoricalDB db)
+                 (dbi/search db pattern)
+                 (resident-retraction-datoms db pattern)))))
+
+(defn- incoming-refs [db e #?@(:cljs [opts])]
+  (async+sync
+   #?(:clj true :cljs (nil? opts))
+   (loop [attrs (seq (dbi/-attrs-by db :db.type/ref)) rows []]
+     (if-let [attr (first attrs)]
+       (let [a (dbu/attr-ref-or-ident db attr)
+             more (pa/await (removal-datoms db [nil a e] #?@(:cljs [opts])))]
+         (recur (next attrs) (into rows more)))
+       rows))))
 
 (defn- retract-rows [db report rows #?@(:cljs [opts])]
   (async+sync
@@ -1970,13 +1976,8 @@
    (async+sync
     #?(:clj true :cljs (nil? opts))
     (if-let [e (pa/await (dbu/entid db eid #?@(:cljs [nil opts])))]
-      (let [outgoing (pa/await (retraction-datoms db [e] #?@(:cljs [opts])))
-            incoming (loop [attrs (seq (dbi/-attrs-by db :db.type/ref)) rows []]
-                       (if-let [attr (first attrs)]
-                         (let [a (dbu/attr-ref-or-ident db attr)
-                               more (pa/await (retraction-datoms db [nil a e] #?@(:cljs [opts])))]
-                           (recur (next attrs) (into rows more)))
-                         rows))]
+      (let [outgoing (pa/await (removal-datoms db [e] #?@(:cljs [opts])))
+            incoming (pa/await (incoming-refs db e #?@(:cljs [opts])))]
         [(pa/await (retract-rows db report (concat outgoing incoming) #?@(:cljs [opts])))
          (retract-components db outgoing)])
       [report []]))))
@@ -1994,7 +1995,7 @@
                                value)]
                        (validate-val v op-vec db)
                        [e a (if (dbu/secondary-only? db a) (secondary-only-hash v) v)]))
-           rows (pa/await (retraction-datoms db pattern #?@(:cljs [opts])))]
+           rows (pa/await (removal-datoms db pattern #?@(:cljs [opts])))]
        [(pa/await (retract-rows db report rows #?@(:cljs [opts])))
         (if cascade? (retract-components db rows) [])])
      [report []])))
@@ -2063,74 +2064,93 @@
                            {:error :transact/max-length :attribute a :length (count slot)
                             :limit limit :unit :chars :context op-vec})))))))))
 
-(defn- filter-before [datoms before-date db]
-  (let [before-pred (fn [^Datom d]
-                      (bp/date-before? (.-v d) before-date))
-        filtered-tx-ids (dbu/filter-txInstant datoms before-pred db)]
-    (filter
-     (fn [^Datom d]
-       (contains? filtered-tx-ids (datom-tx d)))
-     datoms)))
+(defn- purge-rows
+  "Purging rewrites history, so leave the transaction as written. A cutoff
+   purge must preserve a later live assertion of the same EAV."
+  [report rows purge-current? #?@(:cljs [opts])]
+  (async+sync
+   #?(:clj true :cljs (nil? opts))
+   (loop [r report remaining (seq rows)]
+     (if-let [d (first remaining)]
+       (let [db (:db-after r)
+             #?@(:cljs [_ (when opts (check-suspendable-attr! db (:a d)))])
+             after (pa/await (with-temporal-datom db d purge-current? #?@(:cljs [opts])))]
+         (recur (assoc r ::as-written true :db-after after) (next remaining)))
+       r))))
+
+(defn- purge-index [db temporal? #?@(:cljs [opts])]
+  (let [empty-index (sorted-set-by dd/cmp-datoms-eavt-quick)]
+    (cond
+      #?@(:cljs [opts (async
+                       (let [tree (if temporal? (:temporal-eavt db) (:eavt db))
+                             rows (pa/await (di/-slice tree (datom e0 nil nil tx0)
+                                                       (datom emax nil nil txmax) :eavt opts))]
+                         (pa/await (ps/into empty-index rows))))])
+      :else (into empty-index (if temporal?
+                                (dbs/search-temporal-indices db nil)
+                                (dbs/search-current-indices db nil))))))
+
+(defn- purge-before [db report before-date #?@(:cljs [opts])]
+  (async+sync
+   #?(:clj true :cljs (nil? opts))
+   (let [past (pa/await (purge-index db true #?@(:cljs [opts])))
+         live (pa/await (purge-index db false #?@(:cljs [opts])))
+         candidates (clojure.set/difference past live)
+         before? (fn [^Datom d] (bp/date-before? (.-v d) before-date))
+         txs (cond
+               #?@(:cljs [opts (pa/await (db/matching-txs db candidates before? opts))])
+               :else (dbu/filter-txInstant candidates before? db))
+         rows (into [] (filter #(contains? txs (datom-tx %))) candidates)
+         ;; A component link asserted again is current, and so is its child.
+         children (loop [links (seq (filter #(dbu/component? db (:a %)) rows)) result #{}]
+                    (if-let [d (first links)]
+                      (recur (next links)
+                             (if (pa/await (purge-current-row db d #?@(:cljs [opts])))
+                               result
+                               (conj result [:db.purge/entity (:v d)])))
+                      result))]
+     [(pa/await (purge-rows report rows false #?@(:cljs [opts]))) children])))
+
+(defn- purge [db report [op eid attr value :as op-vec] #?@(:cljs [opts])]
+  (async+sync
+   #?(:clj true :cljs (nil? opts))
+   (when-not (dbi/-keep-history? db)
+     (log/raise (case op
+                  :db/purge "Purge is only available in temporal databases."
+                  :db.purge/attribute "Purge attribute is only available in temporal databases."
+                  "Purge entity is only available in temporal databases.")
+                {:error :transact/purge :operation op :tx-data op-vec}))
+   (let [history (HistoricalDB. db (volatile! nil))]
+     (if (= :db.history.purge/before op)
+       (pa/await (purge-before db report eid #?@(:cljs [opts])))
+       (if-some [e (pa/await (dbu/entid history eid #?@(:cljs [nil opts])))]
+         (let [entity? (= :db.purge/entity op)
+               single? (= :db/purge op)
+               a (when-not entity? (dbu/normalize-and-validate-attr attr op-vec db))
+               pattern (cond
+                         entity? [e]
+                         single? [e a (if (dbu/ref? history a)
+                                        (pa/await (dbu/entid-strict history value #?@(:cljs [nil opts])))
+                                        value)]
+                         :else [e a])
+               outgoing (pa/await (removal-datoms history pattern #?@(:cljs [opts])))
+               incoming (when entity? (pa/await (incoming-refs history e #?@(:cljs [opts]))))]
+           ;; Purge bypasses the normal tuple queue. A whole entity loses
+           ;; its derived values too, but a surviving entity could retain
+           ;; the erased value in a composite identity or in its history.
+           #?(:cljs
+              (when (and opts (some #(dbu/tuple-source? db (:a %))
+                                    (if entity? incoming outgoing)))
+                (throw (ex-info "Cannot partially purge a composite tuple source"
+                                {:error :transact/unsupported-async :operation :partial-tuple-purge}))))
+           [(pa/await (purge-rows report (concat outgoing incoming) true #?@(:cljs [opts])))
+            (if single? [] (purge-components history outgoing))])
+         (log/raise "Can't find entity with ID " eid " to be purged"
+                    {:error :transact/purge :operation op :tx-data op-vec}))))))
 
 (defn- apply-other-op [db report op-vec]
   (let [[op e a v] op-vec]
     (case op
-
-      :db/purge (if (dbi/-keep-history? db)
-                  (let [history (HistoricalDB. db (volatile! nil))]
-                    (if-some [e (dbu/entid history e)]
-                      (let [a (dbu/normalize-and-validate-attr a op-vec db)
-                            v (if (dbu/ref? history a) (dbu/entid-strict history v) v)
-                            old-datoms (dbi/search history [e a v])]
-                        [(reduce transact-purge-datom report old-datoms) []])
-                      (log/raise "Can't find entity with ID " e " to be purged"
-                                 {:error :transact/purge, :operation op, :tx-data op-vec})))
-                  (log/raise "Purge is only available in temporal databases."
-                             {:error :transact/purge :operation op :tx-data op-vec}))
-
-      :db.purge/attribute (if (dbi/-keep-history? db)
-                            (let [history (HistoricalDB. db (volatile! nil))]
-                              (if-let [e (dbu/entid history e)]
-                                (let [a (dbu/normalize-and-validate-attr a op-vec db)
-                                      datoms (vec (dbi/search history [e a]))]
-                                  [(reduce transact-purge-datom report datoms)
-                                   (purge-components history datoms)])
-                                (log/raise "Can't find entity with ID " e " to be purged"
-                                           {:error :transact/purge, :operation op, :tx-data op-vec})))
-                            (log/raise "Purge attribute is only available in temporal databases."
-                                       {:error :transact/purge :operation op :tx-data op-vec}))
-
-      :db.purge/entity (if (dbi/-keep-history? db)
-                         (let [history (HistoricalDB. db (volatile! nil))]
-                           (if-let [e (dbu/entid history e)]
-                             (let [e-datoms (vec (dbi/search history [e]))
-                                   v-datoms (vec (mapcat (fn [a]
-                                                           (dbi/search history
-                                                                       [nil (dbu/attr-ref-or-ident db a) e]))
-                                                         (dbi/-attrs-by history :db.type/ref)))]
-                               [(reduce transact-purge-datom report (concat e-datoms v-datoms))
-                                (purge-components history e-datoms)])
-                             (log/raise "Can't find entity with ID " e " to be purged"
-                                        {:error :transact/purge, :operation op, :tx-data op-vec})))
-                         (log/raise "Purge entity is only available in temporal databases."
-                                    {:error :transact/purge :operation op :tx-data op-vec}))
-
-      :db.history.purge/before (if (dbi/-keep-history? db)
-                                 (let [history (HistoricalDB. db (volatile! nil))
-                                       into-sorted-set #(apply sorted-set-by dd/cmp-datoms-eavt-quick %)
-                                       e-datoms (-> (clojure.set/difference
-                                                     (into-sorted-set (dbs/search-temporal-indices db nil))
-                                                     (into-sorted-set (dbs/search-current-indices db nil)))
-                                                    (filter-before e db)
-                                                    vec)
-                                       ;; a component link asserted again is current, and so is its child
-                                       old-links (remove (fn [^Datom d] (seq (dbi/search db [(.-e d) (.-a d) (.-v d)])))
-                                                         e-datoms)]
-                                   [(reduce transact-purge-history-datom report e-datoms)
-                                    (purge-components history old-links)])
-                                 (log/raise "Purge entity is only available in temporal databases."
-                                            {:error :transact/purge :operation op :tx-data op-vec}))
-
       ;; The ENTITY must have every attribute after the transaction, as in
       ;; Datomic — not this transaction's datoms, which miss values the entity
       ;; already has and count retractions as present.
@@ -2196,6 +2216,8 @@
        (:db.fn/cas :db/cas) (compare-and-swap db report op-vec #?@(:cljs [opts]))
        (:db/retract :db.fn/retractAttribute) (retract-attribute db report op-vec #?@(:cljs [opts]))
        (:db/retractEntity :db.fn/retractEntity) (retract-entity db report op-vec #?@(:cljs [opts]))
+       (:db/purge :db.purge/attribute :db.purge/entity :db.history.purge/before)
+       (purge db report op-vec #?@(:cljs [opts]))
        (apply-other-op db report op-vec)))))
 
 (defn- validate-cross-tx-vt-windows!
@@ -2895,9 +2917,9 @@
        (sequential? entity)
        (let [[op _ a] entity]
          (case op
-           (:db/add :db.fn/cas :db/cas :db/retract :db.fn/retractAttribute)
+           (:db/add :db.fn/cas :db/cas :db/retract :db.fn/retractAttribute :db/purge :db.purge/attribute)
            (check-suspendable-attr! db a)
-           (:db.fn/retractEntity :db/retractEntity) nil
+           (:db.fn/retractEntity :db/retractEntity :db.purge/entity :db.history.purge/before) nil
            (unsupported! op)))
 
        :else (unsupported! :entity))))

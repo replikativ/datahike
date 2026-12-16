@@ -176,7 +176,6 @@
              [(assoc-in src [:config :online-gc :enabled?] true) req :online-gc]
              [(assoc src :secondary-index-keys {:missing {}}) req :secondary-index]
              [src (assoc req :datahike.writer/prepare-tx-data (fn [_] (reset! attempted true))) :prepare-tx-data]
-             [src (request [[:db/purge 17 :score 17]]) :db/purge]
              [src (request [[:db.ensure/attrs 17 :constraint [:score]]]) :db.ensure/attrs]
              [src (request [[:db/add 17 :db.secondary/attrs [:score]]]) :secondary-index]]]
       (let [result (<! (cold/run (w/transact-async db args)))]
@@ -353,3 +352,52 @@
                          {:db/id 10100 :amount 33 :indexed 33}
                          [:db/add [:pair [33 33]] :amount 34]])]
       (<! (compare-transaction src snapshot args nil)))))
+
+(defn- purge-fixture [refs?]
+  (-> (db/empty-db nil {:attribute-refs? refs? :keep-history? true
+                        :schema-flexibility :write :search-cache-size 0}
+                   {:datahike/branching-factor 8})
+      (d/db-with [(attribute :key {:db/unique :db.unique/identity})
+                  (attribute :amount {:db/index true})
+                  (attribute :parent {:db/valueType :db.type/ref})
+                  (attribute :child {:db/valueType :db.type/ref :db/isComponent true})])
+      (d/db-with [{:db/id 10001 :key 1 :amount 10 :child 10002}
+                  {:db/id 10002 :key 2 :amount 20}
+                  {:db/id 10003 :key 3 :parent 10002}
+                  {:db/id 10004 :key 4 :parent 10002}])
+      (d/db-with [[:db/add 10001 :amount 11] [:db/add 10003 :parent 10001]
+                  [:db/retract 10001 :child 10002]])
+      (d/db-with [[:db/add 10001 :amount 10] [:db/add 10001 :child 10002]])))
+
+(deftest-async cold-purge
+  (doseq [refs? [false true]]
+    (let [src (purge-fixture refs?)
+          snapshot (cold/snapshot-db! src)]
+      (doseq [[expected-error op]
+              [[nil [:db/purge [:key 1] :amount 11]]
+               [nil [:db/purge 10001 :amount 10]]
+               [nil [:db/purge 10003 :parent [:key 2]]]
+               [nil [:db.purge/attribute 10001 :amount]]
+               [nil [:db.purge/attribute 10001 :child]]
+               [nil [:db.purge/entity 10002]]
+               [nil [:db.purge/entity 10001]]
+               [nil [:db.history.purge/before (js/Date. 0)]]
+               [nil [:db.history.purge/before (js/Date. 1999999999999)]]
+               [:transact/purge [:db.purge/entity [:key 99]]]]]
+        (testing (pr-str [refs? op])
+          (<! (compare-transaction src snapshot (request [op]) expected-error)))))))
+
+(deftest-async cold-purge-tuple-sources
+  (doseq [refs? [false true]]
+    (let [src (tuple-fixture refs?)
+          snapshot (cold/snapshot-db! src)]
+      (<! (compare-transaction src snapshot (request [[:db.purge/entity 10002]]) nil))
+      (doseq [op [[:db/purge 10002 :amount 10]
+                  [:db.purge/attribute 10002 :owner]
+                  ;; Incoming reference is a source on a surviving entity.
+                  [:db.purge/entity 10001]]]
+        (let [{:keys [db]} (cold/restore-db snapshot)
+              {:keys [value error]} (<! (cold/run (w/transact-async db (request [op]))))]
+          (is (nil? value))
+          (is (= :transact/unsupported-async (:error (ex-data error))))
+          (is (= :partial-tuple-purge (:operation (ex-data error)))))))))
