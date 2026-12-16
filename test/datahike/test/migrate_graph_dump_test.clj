@@ -1,0 +1,757 @@
+(ns datahike.test.migrate-graph-dump-test
+  "The commit-graph dump (`export-graph-dump`, `verify-graph-dump`).
+
+   Every history below is checked by a REFERENCE FOLD that shares nothing with
+   the exporter's difference path: it applies the dump to in-memory sets of
+   five-tuples, one per commit, and compares each commit with a full scan of
+   the source commit. The histories are the cases that broke the replay design
+   of #1281."
+  (:require [clojure.java.io :as io]
+            [clojure.test :refer [deftest is testing]]
+            [datahike.api :as d]
+            [datahike.constants :as c]
+            [datahike.db]
+            [datahike.gc :as gc]
+            [datahike.gc-roots :as roots]
+            [datahike.index.secondary.scriptum]
+            [datahike.migrate :as m]
+            [datahike.migrate.cbor :as mcbor]
+            [datahike.migrate.compress :as mz]
+            [datahike.migrate.digest :as dig]
+            [datahike.migrate.fs :as mfs]
+            [datahike.migrate.graph-dump :as gd]
+            [datahike.versioning :as dv]
+            [konserve.core :as k]
+            [superv.async :refer [<?? S]]))
+
+(def ^:private base-ms (.getTime #inst "2020-01-01T00:00:00.000-00:00"))
+(defn- t [n] (java.util.Date. (long (+ base-ms (* n 60000)))))
+(defn- tx! [conn n data] (d/transact conn {:tx-data data :tx-meta {:db/txInstant (t n)}}))
+(defn- cid [conn] (dv/commit-id @conn))
+
+(defn- mem-cfg [] {:store {:backend :memory :id (random-uuid)} :keep-history? true
+                   :schema-flexibility :write})
+
+(defn- temp-dir []
+  (str (java.nio.file.Files/createTempDirectory "dh-graph-dump-" (make-array java.nio.file.attribute.FileAttribute 0))
+       "/dump"))
+
+(defn- schema! [conn]
+  (tx! conn 1 [{:db/ident :k :db/valueType :db.type/string :db/cardinality :db.cardinality/one
+                :db/unique :db.unique/identity}
+               {:db/ident :v :db/valueType :db.type/long :db/cardinality :db.cardinality/one}
+               {:db/ident :x :db/valueType :db.type/long :db/cardinality :db.cardinality/one}
+               {:db/ident :tags :db/valueType :db.type/string :db/cardinality :db.cardinality/many}
+               {:db/ident :nh :db/valueType :db.type/long :db/cardinality :db.cardinality/one
+                :db/noHistory true}]))
+
+;; ---------------------------------------------------------------------------
+;; the reference fold
+
+(defn- tuples [s] (into #{} (map gd/datom-tuple) s))
+
+(defn- source-state
+  "The source commit `id` as sets of five-tuples, read by a full scan, or nil
+   when the store no longer holds it."
+  [conn manifest id]
+  (let [store (:store @conn)
+        db (or (dv/commit-as-db store id)
+               (some (fn [[b h]] (when (= h id)
+                                   (let [db (dv/branch-as-db store b)]
+                                     (when (= id (dv/commit-id db)) db))))
+                     (:heads manifest)))]
+    (when db
+      {:eavt (tuples (:eavt db))
+       :temporal-eavt (when (:history? manifest) (tuples (:temporal-eavt db)))
+       :max-tx (:max-tx db) :max-eid (:max-eid db)})))
+
+(defn reference-fold
+  "Apply the dump at `dir` to in-memory sets per commit and compare every
+   commit with a full scan of its source. `{:commits n :mismatches [..]}`."
+  [conn dir]
+  (let [manifest (gd/read-manifest dir)
+        open (atom {})
+        cur (atom nil)
+        out (atom {:commits 0 :mismatches []})
+        apply-part (fn [state {:keys [index op datoms]}]
+                     (update state index (fnil (if (= op :remove)
+                                                 #(apply disj %1 %2)
+                                                 into)
+                                               #{})
+                             datoms))]
+    (gd/reduce-items
+     dir manifest
+     (fn [_ {:keys [t] :as item}]
+       (case t
+         :commit (let [{:keys [base full?]} item
+                       b (when base (get @open base))]
+                   (when (and base (nil? b))
+                     (swap! out update :mismatches conj {:id (:id item) :reason :base-not-open}))
+                   (reset! cur {:header item
+                                :state (if full? {:eavt #{} :temporal-eavt #{}}
+                                           (select-keys b [:eavt :temporal-eavt]))}))
+         :datoms (swap! cur update :state apply-part item)
+         :secondary-only nil
+         :end (let [{:keys [header state]} @cur
+                    id (:id header)
+                    src (source-state conn manifest id)]
+                (swap! out update :commits inc)
+                (when-not (and src
+                               (= (:eavt src) (:eavt state))
+                               (or (not (:history? manifest))
+                                   (= (:temporal-eavt src) (:temporal-eavt state)))
+                               (= (:max-tx src) (:max-tx header))
+                               (= (:max-eid src) (:max-eid header)))
+                  (swap! out update :mismatches conj
+                         {:id id
+                          :missing (when src (take 5 (remove (:eavt state) (:eavt src))))
+                          :extra (when src (take 5 (remove (:eavt src) (:eavt state))))
+                          :t-missing (when src (take 5 (remove (:temporal-eavt state) (:temporal-eavt src))))
+                          :t-extra (when src (take 5 (remove (:temporal-eavt src) (:temporal-eavt state))))}))
+                (doseq [p (cons (:base header) (:parents header)) :when p]
+                  (when-let [s (get @open p)]
+                    (if (> (:left s) 1)
+                      (swap! open update-in [p :left] dec)
+                      (swap! open dissoc p))))
+                (when (pos? (:children header))
+                  (swap! open assoc id (assoc state :left (:children header))))))
+       nil)
+     nil)
+    @out))
+
+(defn round-trip
+  "Build a source with `build!` (conn, cfg -> map of named commit ids),
+   export it and check it: the reference fold and the verifier, every entry."
+  ([build!] (round-trip build! {}))
+  ([build! {:keys [config export-opts]}]
+   (let [cfg (merge (mem-cfg) config)
+         _ (d/create-database cfg)
+         conn (d/connect cfg)
+         ids (build! conn cfg)
+         dir (temp-dir)
+         man (try (m/export-graph-dump conn dir (or export-opts {}))
+                  (catch Exception e e))]
+     {:ids ids :conn conn :cfg cfg :dir dir
+      :man (when-not (instance? Exception man) man)
+      :error (when (instance? Exception man) man)
+      :fold (when-not (instance? Exception man) (reference-fold conn dir))
+      :verify (when-not (instance? Exception man) (m/verify-graph-dump conn dir {:verify-every 1}))
+      :cleanup #(do (d/release conn) (d/delete-database cfg))})))
+
+(defmacro ^:private with-round-trip [[sym & args] & body]
+  `(let [~sym (round-trip ~@args)]
+     (try ~@body (finally ((:cleanup ~sym))))))
+
+(defn- exact?
+  "The common assertions: the export succeeded, every commit folds to its
+   source, the verifier agrees."
+  [{:keys [error fold verify]}]
+  (is (nil? error) (some-> error ex-message))
+  (is (pos? (:commits fold 0)))
+  (is (= [] (:mismatches fold)))
+  (is (:ok? verify) (pr-str (:first-mismatch verify)))
+  (is (= (:commits fold) (:entries verify) (:checked verify))))
+
+(defn- entries
+  "The commit headers of a dump, in order."
+  [dir]
+  (let [man (gd/read-manifest dir)]
+    (gd/reduce-items dir man (fn [acc item] (if (= :commit (:t item)) (conj acc item) acc)) [])))
+
+(defn- entry-of [dir id] (some #(when (= id (:id %)) %) (entries dir)))
+
+(defn- all-datoms [dir]
+  (let [man (gd/read-manifest dir)]
+    (gd/reduce-items dir man (fn [acc item] (if (= :datoms (:t item)) (into acc (:datoms item)) acc)) [])))
+
+;; ---------------------------------------------------------------------------
+;; a plain graph
+
+(defn- small-graph! [conn cfg]
+  (schema! conn)
+  (tx! conn 2 [{:k "a" :v 1}])
+  (dv/branch! conn :db :side)
+  (let [side (d/connect (assoc cfg :branch :side))]
+    (tx! side 3 [{:k "s" :v 3}])
+    (tx! conn 4 [{:k "a" :v 2}])
+    (let [db-head (cid conn) side-head (cid side)]
+      (dv/merge! conn #{side-head} [{:k "s" :v 3}] {:db/txInstant (t 5)})
+      (d/release side)
+      {:db-head db-head :side-head side-head :merge (cid conn)})))
+
+(deftest a-small-graph
+  (with-round-trip [rt small-graph!]
+    (exact? rt)
+    (let [{:keys [man dir ids]} rt
+          merge (entry-of dir (:merge ids))]
+      (is (= 3 (:datahike.migrate/format-version man)))
+      (is (= #{:db :side} (set (keys (:heads man)))))
+      (testing "the merge's base is the previous head of the branch it was written on"
+        (is (= (:db-head ids) (:base merge)))
+        (is (= :branch (:base-rule merge)))
+        (is (= [(:side-head ids)] (:parents merge))))
+      (testing "one root, written in full"
+        (is (= 1 (count (:roots man))))
+        (is (:full? (first (entries dir)))))
+      (testing "0.8's import refuses it by name"
+        (let [e (try (m/import-db (:conn rt) (:dir rt)) nil (catch Exception e e))]
+          (is (= :import/unsupported-format-version (:error (ex-data e))))
+          (is (re-find #"commit-graph dump" (ex-message e))))))))
+
+;; ---------------------------------------------------------------------------
+;; the cases that broke #1281
+
+(deftest purge-then-re-assert
+  (with-round-trip [rt (fn [conn _]
+                         (schema! conn)
+                         (tx! conn 2 [{:k "a" :v 1 :tags ["x" "y"]}])
+                         (dv/branch! conn :db :side)
+                         (tx! conn 3 [[:db/purge [:k "a"] :v 1] [:db/purge [:k "a"] :tags "x"]])
+                         (tx! conn 4 [{:k "a" :v 1 :tags ["x"]}])
+                         (tx! conn 5 [{:k "b"}])
+                         {})]
+    (exact? rt)))
+
+(deftest history-purge-before
+  (with-round-trip [rt (fn [conn _]
+                         (schema! conn)
+                         (tx! conn 2 [{:k "a" :v 1}])
+                         (dv/branch! conn :db :side)
+                         (tx! conn 3 [{:k "a" :v 2}])
+                         (tx! conn 4 [{:k "b"}])
+                         (tx! conn 5 [[:db.history.purge/before (t 3)]])
+                         (tx! conn 6 [{:k "c"}])
+                         {})]
+    (exact? rt)))
+
+(deftest bootstrap-datom-purged-under-attribute-refs
+  (with-round-trip [rt (fn [conn _]
+                         (d/transact conn [{:db/ident :label :db/valueType :db.type/string
+                                            :db/cardinality :db.cardinality/one}])
+                         (dv/branch! conn :db :side)
+                         (d/transact conn [[:db.purge/attribute c/tx0 :db/txInstant]])
+                         (d/transact conn [{:label "other"}])
+                         {})
+                    {:config {:attribute-refs? true}}]
+    (exact? rt)
+    (testing "the attribute is the stored id"
+      (is (every? #(number? (second %)) (all-datoms (:dir rt)))))))
+
+(deftest attribute-becomes-no-history
+  (with-round-trip [rt (fn [conn _]
+                         (schema! conn)
+                         (tx! conn 2 [{:k "a" :x 1}])
+                         (tx! conn 3 [{:k "a" :x 2}])
+                         (dv/branch! conn :db :side)
+                         (tx! conn 4 [{:db/id :x :db/noHistory true}])
+                         (tx! conn 5 [{:k "a" :x 3}])
+                         (tx! conn 6 [[:db/purge [:k "a"] :x 1]])
+                         (tx! conn 7 [{:k "a" :nh 1}])
+                         (tx! conn 8 [{:k "a" :nh 2}])
+                         {})]
+    (exact? rt)))
+
+(deftest cardinality-changes
+  (testing "many -> one, with the overwrite after the change"
+    (with-round-trip [rt (fn [conn _]
+                           (schema! conn)
+                           (tx! conn 2 [{:k "a" :tags ["x" "y"]}])
+                           (dv/branch! conn :db :side)
+                           (tx! conn 3 [[:db/retract [:k "a"] :tags "y"]])
+                           (tx! conn 4 [{:db/id :tags :db/cardinality :db.cardinality/one}])
+                           (tx! conn 5 [{:k "a" :tags "z"}])
+                           {})]
+      (exact? rt)))
+  (testing "one -> many"
+    (with-round-trip [rt (fn [conn _]
+                           (schema! conn)
+                           (tx! conn 2 [{:k "a" :v 1}])
+                           (tx! conn 3 [{:db/id :v :db/cardinality :db.cardinality/many}])
+                           (tx! conn 4 [{:k "a" :v 2}])
+                           (tx! conn 5 [[:db/retract [:k "a"] :v 1]])
+                           {})]
+      (exact? rt))))
+
+(deftest force-branch-replacements
+  (testing "a hand-edited value: a datom and the schema changed with no transaction"
+    (with-round-trip [rt (fn [conn _]
+                           (schema! conn)
+                           (tx! conn 2 [{:k "a" :v 1}])
+                           (let [p (cid conn)
+                                 edited (-> (d/db-with @conn [{:k "b" :v 9}])
+                                            (assoc-in [:schema :v :db/doc] "edited"))]
+                             (dv/force-branch! edited :db #{p})
+                             {:forced (cid conn)}))]
+      (exact? rt)
+      (is (:schema (entry-of (:dir rt) (get-in rt [:ids :forced])))
+          "the entry carries the changed schema")))
+  (testing "unrelated content: trees built from an empty database, sharing no node"
+    (with-round-trip [rt (fn [conn _]
+                           (schema! conn)
+                           (tx! conn 2 [{:k "a" :v 1}])
+                           (let [fresh (-> (datahike.db/empty-db nil (:config @conn) (:store @conn))
+                                           (assoc :store (:store @conn) :meta (:meta @conn))
+                                           (d/db-with [{:db/ident :k :db/valueType :db.type/string
+                                                        :db/cardinality :db.cardinality/one
+                                                        :db/unique :db.unique/identity}])
+                                           (d/db-with (for [i (range 50)] {:k (str "o" i)})))]
+                             (dv/force-branch! fresh :db #{(cid conn)})
+                             {:forced (cid conn)}))]
+      (exact? rt)
+      (is (= 1 (count (:roots (:man rt))))))))
+
+(deftest explicit-transaction-ids
+  (with-round-trip [rt (fn [conn _]
+                         (schema! conn)
+                         (tx! conn 2 [{:k "a" :tags ["x"]}])
+                         (dv/branch! conn :db :side)
+                         (let [e (:db/id (d/entity @conn [:k "a"]))
+                               t2 (:max-tx @conn)]
+                           (tx! conn 3 [[:db/retract e :tags "x"]])
+                           (tx! conn 4 [[:db/add e :tags "x" t2]])
+                           ;; dated ahead: the id of a later transaction
+                           (tx! conn 5 [[:db/add e :v 7 (+ 3 (long (:max-tx @conn)))]])
+                           (tx! conn 6 [{:k "b"}])
+                           {}))]
+    (exact? rt)))
+
+(deftest user-datom-at-tx0-on-a-system-entity
+  (with-round-trip [rt (fn [conn _]
+                         (d/transact conn [{:db/ident :label :db/valueType :db.type/string
+                                            :db/cardinality :db.cardinality/one}])
+                         (dv/branch! conn :db :side)
+                         (d/transact conn [[:db/add 10 :label "custom" c/tx0]])
+                         (d/transact conn [{:label "other"}])
+                         {})
+                    {:config {:attribute-refs? true}}]
+    (exact? rt)))
+
+(deftest empty-commits
+  (with-round-trip [rt (fn [conn _]
+                         (schema! conn)
+                         (tx! conn 2 [{:k "a"}])
+                         (let [p (cid conn)]
+                           ;; the same value committed again: a commit that adds nothing
+                           (dv/force-branch! @conn :db #{p})
+                           {:p p :empty (cid conn)}))]
+    (exact? rt)
+    (let [{:keys [dir ids]} rt
+          e (entry-of dir (:empty ids))]
+      (is (= (:p ids) (:base e)))
+      (is (not (:full? e)))
+      (is (nil? (:schema e)) "no schema when it did not change"))))
+
+(deftest merge-content-from-the-non-base-parent
+  (with-round-trip [rt (fn [conn cfg]
+                         (schema! conn)
+                         (tx! conn 2 [{:k "a" :v 1}])
+                         (dv/branch! conn :db :side)
+                         (let [side (d/connect (assoc cfg :branch :side))]
+                           (dotimes [i 4] (tx! side (+ 3 i) [{:k (str "s" i) :v i}]))
+                           (let [db-head (cid conn) side-head (cid side)]
+                             ;; the merge commit on :db holds :side's value
+                             (dv/force-branch! @side :db #{db-head side-head})
+                             (d/release side)
+                             {:db-head db-head :side-head side-head})))]
+    (exact? rt)
+    (let [m (some #(when (= 2 (count (cons (:base %) (:parents %)))) %) (entries (:dir rt)))]
+      (is (= (get-in rt [:ids :db-head]) (:base m)) "the base is :db's previous head, by the branch rule")
+      (is (= :branch (:base-rule m))))))
+
+(deftest repeated-merges-between-two-branches
+  (with-round-trip [rt (fn [conn cfg]
+                         (schema! conn)
+                         (tx! conn 2 [{:k "a" :v 1}])
+                         (dv/branch! conn :db :side)
+                         (let [side (d/connect (assoc cfg :branch :side))]
+                           (dotimes [i 3]
+                             (tx! side (+ 10 (* 4 i)) [{:k (str "s" i) :v i}])
+                             (dv/merge! conn #{(cid side)} [{:k (str "s" i) :v i}] {:db/txInstant (t (+ 11 (* 4 i)))})
+                             (tx! conn (+ 12 (* 4 i)) [{:k "a" :v (+ 100 i)}])
+                             (dv/merge! side #{(cid conn)} [{:k "a" :v (+ 100 i)}] {:db/txInstant (t (+ 13 (* 4 i)))}))
+                           (d/release side)
+                           {}))]
+    (exact? rt)))
+
+(deftest deleted-and-recreated-branch
+  (with-round-trip [rt (fn [conn cfg]
+                         (schema! conn)
+                         (tx! conn 2 [{:k "a"}])
+                         (dv/branch! conn :db :tmp)
+                         (let [tmp (d/connect (assoc cfg :branch :tmp))]
+                           (tx! tmp 3 [{:k "old"}])
+                           (d/release tmp))
+                         (dv/delete-branch! conn :tmp)
+                         (tx! conn 4 [{:k "b"}])
+                         (dv/branch! conn :db :tmp)
+                         (let [tmp (d/connect (assoc cfg :branch :tmp))]
+                           (tx! tmp 5 [{:k "new"}])
+                           (d/release tmp))
+                         {})]
+    (exact? rt)
+    (is (= #{:db :tmp} (set (keys (:heads (:man rt))))))))
+
+(deftest several-names-on-one-commit
+  (with-round-trip [rt (fn [conn _]
+                         (schema! conn)
+                         (tx! conn 2 [{:k "a"}])
+                         (dv/branch! conn :db :alias)
+                         {})]
+    (exact? rt)
+    (let [{:keys [man]} rt]
+      (is (= (get-in man [:heads :db]) (get-in man [:heads :alias])))
+      (is (= 1 (count (filter #(= (get-in man [:heads :db]) (:id %)) (entries (:dir rt)))))
+          "one entry for the commit both names point at"))))
+
+(deftest no-commit-graph
+  (with-round-trip [rt (fn [conn _]
+                         (schema! conn)
+                         (tx! conn 2 [{:k "a" :v 1}])
+                         (dv/branch! conn :db :side)
+                         (tx! conn 3 [{:k "a" :v 2}])
+                         {})
+                    {:config {:commit-graph? false}}]
+    (exact? rt)
+    (let [{:keys [man]} rt]
+      (is (false? (:commit-graph? man)))
+      (is (= 2 (count (:roots man))) "each head a root")
+      (is (every? #(= :no-commit-graph (:reason %)) (get-in man [:report :cut-edges])))
+      (is (every? :full? (entries (:dir rt)))))))
+
+(deftest no-history
+  (with-round-trip [rt (fn [conn _]
+                         (schema! conn)
+                         (tx! conn 2 [{:k "a" :v 1}])
+                         (dv/branch! conn :db :side)
+                         (tx! conn 3 [{:k "a" :v 2}])
+                         (tx! conn 4 [[:db/retractEntity [:k "a"]]])
+                         {})
+                    {:config {:keep-history? false}}]
+    (exact? rt)
+    (is (false? (:history? (:man rt))))
+    (is (not-any? #(= :temporal-eavt (:index %))
+                  (gd/reduce-items (:dir rt) (gd/read-manifest (:dir rt)) conj [])))))
+
+(deftest attribute-refs
+  (with-round-trip [rt (fn [conn cfg]
+                         (schema! conn)
+                         (tx! conn 2 [{:k "a" :v 1 :tags ["x"]}])
+                         (dv/branch! conn :db :side)
+                         (let [side (d/connect (assoc cfg :branch :side))]
+                           (tx! side 3 [{:db/ident :renamed-v :db/id :v}])
+                           (tx! side 4 [{:k "a" :renamed-v 5}])
+                           (tx! conn 5 [{:k "a" :v 3}])
+                           (dv/merge! conn #{(cid side)} [] {:db/txInstant (t 6)})
+                           (d/release side))
+                         {})
+                    {:config {:attribute-refs? true}}]
+    (exact? rt)))
+
+(deftest a-branch-name-edn-cannot-carry
+  (doseq [b [(keyword "feature,") (keyword (str "feature" (char 0xD800)))]]
+    (testing (pr-str b)
+      (let [{:keys [error dir cleanup]} (round-trip (fn [conn _]
+                                                      (schema! conn)
+                                                      (tx! conn 2 [{:k "a"}])
+                                                      (dv/branch! conn :db b)
+                                                      {}))]
+        (try
+          (is (= :export/graph-unprintable-branch (:error (ex-data error))))
+          (is (= [b] (:branches (ex-data error))))
+          (is (not (.exists (io/file dir "manifest.edn"))))
+          (finally (cleanup)))))))
+
+;; ---------------------------------------------------------------------------
+;; graph bookkeeping: pins, keyword, missing and cyclic parents
+
+(defn- write-commit!
+  "Store a copy of commit `from`'s record under a new id with `parents`, and
+   point `branch` at it."
+  [store from parents branch]
+  (let [rec (k/get store from nil {:sync? true})
+        id (random-uuid)
+        rec (-> rec
+                (assoc-in [:meta :datahike/commit-id] id)
+                (assoc-in [:meta :datahike/parents] parents)
+                (assoc-in [:config :branch] branch))]
+    (k/assoc store id rec {:sync? true})
+    (when branch
+      (k/assoc store branch rec {:sync? true})
+      (k/update store :branches #(conj % branch) {:sync? true}))
+    id))
+
+(deftest pins-keyword-and-missing-parents
+  (with-round-trip [rt (fn [conn _]
+                         (schema! conn)
+                         (tx! conn 2 [{:k "a"}])
+                         (let [pinned (cid conn)
+                               pin (<?? S (roots/pin! @conn))]
+                           (tx! conn 3 [{:k "b"}])
+                           ;; force-branch! stores the parents it is given
+                           (dv/force-branch! @conn :db #{:side (cid conn)})
+                           (let [store (:store @conn)
+                                 ghost (random-uuid)
+                                 orphan (write-commit! store (cid conn) #{(cid conn) ghost} :orphan)]
+                             {:pinned pinned :pin pin :ghost ghost :orphan orphan})))]
+    (exact? rt)
+    (let [{:keys [man ids]} rt
+          cut (get-in man [:report :cut-edges])]
+      (is (= [(:pinned ids)] (map :commit (:pins man))))
+      (is (some #(and (= :keyword (:reason %)) (= :side (:parent %))) cut))
+      (is (some #(and (= :missing (:reason %)) (= (:ghost ids) (:parent %))) cut))
+      (is (= 2 (:cut-edge-count (:report man)))))))
+
+(deftest a-cycle-fails-the-export
+  (let [cfg (mem-cfg)
+        _ (d/create-database cfg)
+        conn (d/connect cfg)]
+    (try
+      (schema! conn)
+      (tx! conn 2 [{:k "a"}])
+      (let [store (:store @conn)
+            a (random-uuid) b (random-uuid)
+            rec (k/get store (cid conn) nil {:sync? true})]
+        (k/assoc store a (-> rec (assoc-in [:meta :datahike/commit-id] a)
+                             (assoc-in [:meta :datahike/parents] #{b})) {:sync? true})
+        (k/assoc store b (-> rec (assoc-in [:meta :datahike/commit-id] b)
+                             (assoc-in [:meta :datahike/parents] #{a})) {:sync? true})
+        (k/assoc store :loop (-> rec (assoc-in [:meta :datahike/commit-id] a)
+                                 (assoc-in [:meta :datahike/parents] #{b})) {:sync? true})
+        (k/update store :branches #(conj % :loop) {:sync? true})
+        (let [dir (temp-dir)
+              e (try (m/export-graph-dump conn dir) nil (catch Exception e e))]
+          (is (= :export/graph-cycle (:error (ex-data e))))
+          (is (= #{a b} (set (:commits (ex-data e)))))
+          (is (not (.exists (io/file dir "manifest.edn"))))))
+      (finally (d/release conn) (d/delete-database cfg)))))
+
+(deftest a-moved-head-fails-the-export
+  (let [cfg (mem-cfg)
+        _ (d/create-database cfg)
+        conn (d/connect cfg)]
+    (try
+      (schema! conn)
+      (tx! conn 2 [{:k "a"}])
+      (let [dir (temp-dir)
+            moved? (atom false)
+            e (try (m/export-graph-dump conn dir
+                                        {:progress-fn (fn [{:keys [phase]}]
+                                                        (when (and (= :commit phase) (not @moved?))
+                                                          (reset! moved? true)
+                                                          (tx! conn 3 [{:k "b"}])))})
+                   nil
+                   (catch Exception e e))]
+        (is (= :export/graph-head-moved (:error (ex-data e))))
+        (is (not (.exists (io/file dir "manifest.edn")))))
+      (finally (d/release conn) (d/delete-database cfg)))))
+
+(deftest a-cutoff-collection-fails-the-export
+  (let [cfg (mem-cfg)
+        _ (d/create-database cfg)
+        conn (d/connect cfg)]
+    (try
+      (schema! conn)
+      (tx! conn 2 [{:k "a"}])
+      (let [dir (temp-dir)
+            ran? (atom false)
+            e (try (m/export-graph-dump conn dir
+                                        {:progress-fn (fn [{:keys [phase]}]
+                                                        (when (and (= :commit phase) (not @ran?))
+                                                          (reset! ran? true)
+                                                          (try (<?? S (gc/gc-storage! @conn (java.util.Date. 1000)))
+                                                               ;; a memory store refuses the mark;
+                                                               ;; the collection has started all the same
+                                                               (catch Exception _ nil))))})
+                   nil
+                   (catch Exception e e))]
+        (is (= :export/graph-cutoff-collection (:error (ex-data e))) (pr-str (ex-data e)))
+        (is (not (.exists (io/file dir "manifest.edn")))))
+      (finally (d/release conn) (d/delete-database cfg)))))
+
+(deftest the-roots-are-released
+  (with-round-trip [rt small-graph!]
+    (exact? rt)
+    (is (empty? (filter #(= "export-graph-dump: the captured graph" (:note (val %)))
+                        (roots/roots (:store @(:conn rt)) {:sync? true}))))))
+
+;; ---------------------------------------------------------------------------
+;; the checks have teeth
+
+(defn- rewrite-chunk!
+  "Replace the items of the dump's only chunk by `(f items)` and re-sign the
+   manifest, so the chunk hash no longer protects it."
+  [dir f]
+  (let [man (gd/read-manifest dir)
+        [{:keys [file]}] (:chunks man)
+        items (f (gd/reduce-items dir man conj []))
+        encs (mapv mcbor/encode-record items)
+        raw (mcbor/concat-records encs)
+        p (str dir "/" file)]
+    (with-open [o (io/output-stream p)] (.write o ^bytes (mz/compress-bytes (:compression man) raw)))
+    (spit (str dir "/manifest.edn")
+          (pr-str (assoc man :chunks [(assoc (first (:chunks man)) :count (count items)
+                                             :sha256 (dig/sha256-hex raw))])))))
+
+(defn- commit-spans
+  "The items of each entry, in order."
+  [items]
+  (->> items
+       (reduce (fn [acc it] (if (= :commit (:t it)) (conj acc [it]) (conj (pop acc) (conj (peek acc) it))))
+               [])))
+
+(defn- parse-acc [{:keys [xor sum count]}]
+  {:xor (.longValue (BigInteger. ^String xor 16)) :sum (.longValue (BigInteger. ^String sum 16)) :count count})
+
+(defn- restate-flipped
+  "Change one string value in the last entry's additions and restate that
+   entry's digest to match: a forgery the fold cannot see."
+  [items]
+  (let [spans (commit-spans items)
+        span (peek spans)
+        pi (first (keep-indexed (fn [i it] (when (and (= :datoms (:t it)) (= :add (:op it))
+                                                       (some #(string? (nth % 2)) (:datoms it)))
+                                              i))
+                                span))
+        part (nth span pi)
+        di (first (keep-indexed (fn [i d] (when (string? (nth d 2)) i)) (:datoms part)))
+        good (get-in part [:datoms di])
+        bad (update good 2 str "!")
+        end (peek span)
+        index (:index part)
+        acc (-> (parse-acc (get-in end [:digest index]))
+                (dig/subtract (gd/add-tuple (dig/accumulator) good))
+                (dig/combine (gd/add-tuple (dig/accumulator) bad)))
+        span' (-> span
+                  (assoc-in [pi :datoms di] bad)
+                  (assoc-in [(dec (count span)) :digest index] (dig/finalize acc)))]
+    (vec (apply concat (conj (pop spans) span')))))
+
+(deftest tampering-is-caught
+  (testing "a changed byte without a re-signed manifest: the chunk hash"
+    (with-round-trip [rt small-graph!]
+      (let [{:keys [dir conn]} rt
+            man (gd/read-manifest dir)
+            f (io/file dir (:file (first (:chunks man))))
+            raw (mz/decompress-bytes :gzip (java.nio.file.Files/readAllBytes (.toPath f)))]
+        (aset-byte raw 100 (unchecked-byte (inc (aget raw 100))))
+        (with-open [o (io/output-stream f)] (.write o ^bytes (mz/compress-bytes :gzip raw)))
+        (is (= :chunk (get-in (m/verify-graph-dump conn dir {:verify-every 1}) [:first-mismatch :reason]))))))
+  (testing "one datom flipped, the manifest re-signed: the fold"
+    (with-round-trip [rt small-graph!]
+      (let [{:keys [dir conn]} rt
+            flipped (atom false)]
+        (rewrite-chunk! dir (fn [items]
+                              (mapv (fn [it]
+                                      (if-let [i (and (= :datoms (:t it)) (not @flipped)
+                                                      (first (keep-indexed #(when (string? (nth %2 2)) %1) (:datoms it))))]
+                                        (do (reset! flipped true)
+                                            (update-in it [:datoms i 2] str "!"))
+                                        it))
+                                    items)))
+        (let [r (m/verify-graph-dump conn dir {:verify-every 1})]
+          (is (not (:ok? r)))
+          (is (= :fold (get-in r [:first-mismatch :reason]))))
+        (is (seq (:mismatches (reference-fold conn dir))) "the reference fold sees it too"))))
+  (testing "one datom flipped and its entry's digest restated: the source scan"
+    (with-round-trip [rt small-graph!]
+      (let [{:keys [dir conn]} rt]
+        (rewrite-chunk! dir restate-flipped)
+        (let [r (m/verify-graph-dump conn dir {:verify-every 1})]
+          (is (not (:ok? r)))
+          (is (= :source (get-in r [:first-mismatch :reason])) (pr-str (:first-mismatch r)))))))
+  (testing "one entry dropped"
+    (with-round-trip [rt small-graph!]
+      (let [{:keys [dir conn]} rt]
+        (rewrite-chunk! dir (fn [items]
+                              (let [spans (commit-spans items)]
+                                (vec (apply concat (concat (subvec spans 0 2) (subvec spans 3)))))))
+        (let [r (m/verify-graph-dump conn dir {:verify-every 1})]
+          (is (not (:ok? r)))
+          (is (#{:base-not-open :parent-not-open} (get-in r [:first-mismatch :reason])))))))
+  (testing "two entries swapped"
+    (with-round-trip [rt small-graph!]
+      (let [{:keys [dir conn]} rt]
+        (rewrite-chunk! dir (fn [items]
+                              (let [spans (commit-spans items)]
+                                (vec (apply concat (-> spans (assoc 1 (spans 2)) (assoc 2 (spans 1))))))))
+        (let [r (m/verify-graph-dump conn dir {:verify-every 1})]
+          (is (not (:ok? r)))
+          (is (#{:base-not-open :parent-not-open} (get-in r [:first-mismatch :reason]))))))))
+
+(deftest a-missed-pair-is-caught-by-the-node-digest
+  (testing "a missed addition in one commit and its missed removal in the
+            next cancel in the running digest; the per-commit digest of the
+            commit's own nodes catches the first"
+    (let [cfg (mem-cfg)
+          _ (d/create-database cfg)
+          conn (d/connect cfg)]
+      (try
+        (schema! conn)
+        (tx! conn 2 [{:k "a"}])
+        (tx! conn 3 [{:k "a" :x 42}])
+        (let [added-at (cid conn)]
+          (tx! conn 4 [[:db/retract [:k "a"] :x 42]])
+          (let [x42? (fn [d] (= 42 (:v d)))
+                real gd/diff-sets
+                lossy (fn [a b] (-> (real a b)
+                                    (update :added #(vec (remove x42? %)))
+                                    (update :removed #(vec (remove x42? %)))))
+                run (fn [] (try (m/export-graph-dump conn (temp-dir)) nil (catch Exception e e)))]
+            (binding [gd/diff-sets lossy]
+              (let [e (run)]
+                (is (= :export/graph-digest-mismatch (:error (ex-data e))))
+                (is (= added-at (:commit (ex-data e))) "caught at the commit that added it")))
+            (testing "the head's own state is right, so a scan at the head alone passes"
+              (binding [gd/diff-sets lossy]
+                (is (= (gd/scan-digest (:eavt @conn))
+                       (gd/node-digest (:eavt @conn) (#'gd/node-cache 100))))))))
+        (finally (d/release conn) (d/delete-database cfg))))))
+
+;; ---------------------------------------------------------------------------
+;; :db.secondary/only values (review item 1)
+
+(defn- secondary-only-store! [commit-graph?]
+  (let [cfg {:store {:backend :file :path (str (mfs/temp-dir! "dh-gd-sec-store-") "/db") :id (random-uuid)}
+             :keep-history? true :schema-flexibility :write :commit-graph? commit-graph?}
+        _ (d/create-database cfg)
+        conn (d/connect cfg)]
+    (d/transact conn [{:db/ident :doc/title :db/valueType :db.type/string :db/cardinality :db.cardinality/one
+                       :db/unique :db.unique/identity}
+                      {:db/ident :doc/body :db/valueType :db.type/string :db/cardinality :db.cardinality/one
+                       :db.secondary/only true}])
+    (d/transact conn [{:db/ident :idx/ft :db.secondary/type :scriptum :db.secondary/attrs [:doc/body]
+                       :db.secondary/config {:path (mfs/temp-dir! "dh-gd-sec-")}}])
+    (Thread/sleep 400)
+    (d/transact conn [{:doc/title "a" :doc/body "first body"}])
+    (d/transact conn [{:doc/title "a" :doc/body "second body"}])
+    (d/transact conn [{:doc/title "b" :doc/body "other body"}])
+    (Thread/sleep 400)
+    [conn cfg]))
+
+(defn- secondary-values [dir]
+  (gd/reduce-items dir (gd/read-manifest dir)
+                   (fn [acc i] (if (= :secondary-only (:t i)) (into acc (map second) (:values i)) acc))
+                   #{}))
+
+(deftest secondary-only-values
+  (testing "each commit carries the values it made current, read from its own generation"
+    (let [[conn cfg] (secondary-only-store! true)
+          dir (temp-dir)]
+      (try
+        (let [man (m/export-graph-dump conn dir)]
+          (is (= #{"first body" "second body" "other body"} (secondary-values dir)))
+          (is (= 0 (get-in man [:report :secondary-only-unexported-count])))
+          (is (= [] (:mismatches (reference-fold conn dir))))
+          (is (:ok? (m/verify-graph-dump conn dir {:verify-every 1}))))
+        (finally (d/release conn) (d/delete-database cfg)))))
+  (testing "a value superseded before the only exported commit is reported, not exported"
+    (let [[conn cfg] (secondary-only-store! false)
+          dir (temp-dir)]
+      (try
+        (let [man (m/export-graph-dump conn dir)
+              un (get-in man [:report :secondary-only-unexported])]
+          (is (= #{"second body" "other body"} (secondary-values dir)))
+          (is (= 1 (get-in man [:report :secondary-only-unexported-count])))
+          (is (= [:superseded] (map :reason un)))
+          (is (= :doc/body (:attribute (first un)))))
+        (finally (d/release conn) (d/delete-database cfg))))))
