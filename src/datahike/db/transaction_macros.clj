@@ -8,4 +8,5 @@
     `(let [db# ~db]
        (assoc db# ~index
               (is.simm.partial-cps.async/await (~op (~index db#) ~@args ~opts))))
-    `(update-in ~db [~index] #(~op % ~@args))))
+    `(let [db# ~db]
+       (assoc db# ~index (~op (~index db#) ~@args)))))
