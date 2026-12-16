@@ -292,6 +292,7 @@ with a persistent IndexedDB backend:
          :frontend-config {:backend :memory
                           :id #uuid "550e8400-e29b-41d4-a716-446655440000"}
          :backend-config {:backend :indexeddb
+                         :name "example"
                          :id #uuid "550e8400-e29b-41d4-a716-446655440000"}}}
 ```
 
@@ -299,6 +300,10 @@ Writes go to both stores (write-through). On connection, TieredStore
 populates memory from IndexedDB before the sync handshake. CLJS requires
 this step even with suspendable reads and rejects `:populate-on-connect? false`.
 The read option lets a query or pull fetch a missing page after connection.
+Konserve 0.9.418 leaves native IndexedDB handles open when a store is
+released. Deletion can block until those handles close. See the
+[writer test instructions](cljs-writer-compatibility.md#running-the-cljs-comparisons)
+for testing with a corrected dependency.
 
 ## Distributed Setup with KabelWriter
 

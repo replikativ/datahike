@@ -27,13 +27,13 @@ and completion. Callers should never need to select an evaluator.
 
 | Area | Current boundary | Evidence needed before switching |
 | --- | --- | --- |
-| Basic updates | Adds, overwrites, lookup refs, map upserts, tempid retries, CAS, netting and history have cold-page fixtures. | Compare reports and all current and temporal indexes across generated transaction sequences. Exercise conflicts and invalid values as well as successful writes. |
+| Basic updates | Raw datom additions and retractions, adds, overwrites, lookup refs, map upserts, tempid retries, CAS, netting and history have cold-page fixtures. | Compare reports and all current and temporal indexes across generated transaction sequences. Exercise conflicts and invalid values as well as successful writes. |
 | Retraction | Fact, attribute and entity retraction can read outgoing facts and indexed incoming references, including component cascades. An unindexed reverse lookup is refused. | Verify duplicate edges, cycles, large fan-out, nested maps and cancellation during traversal. |
 | Schema | Initial schema, ordinary edits, renames, cardinality checks, index backfill and removal, uniqueness and history settings have cold-page tests. The existing backfill permission still applies. | Exercise generated migration sequences, interrupted publication and large attributes on a browser store. |
 | Tuples | Cold tests exercise derived identities, reference lookup, upsert, uniqueness and changes to source fields. | Exercise generated changes to composite keys and rollback after a late conflict. |
 | Valid time | Validate the final window even when changing an earlier transaction. Both endpoints can require storage reads. | Test conflicts between writers editing the same window. |
 | Purge | Fact, attribute, entity and history cutoff operations can read cold indexes. Partial purges of tuple sources are refused. | Decide how to remove values from derived identities and their history. Measure memory on large histories. |
-| Entity specifications | The candidate refuses entity specifications and checks. | Cover entity checks against final state, including retries. |
+| Entity specifications | Required attributes are checked against the final entity, including inherited values and later retractions. Entity predicates are refused. | Exercise checks across conflict retries. Define a callback contract before enabling predicates. |
 | Extension code | Transaction functions, preparation hooks, custom clocks and predicates requiring database handles cannot assume resident data. The candidate accepts explicitly marked synchronous delta predicates. | Preserve all mandatory checks. Define how callbacks obtain data, propagate errors and behave during conflict retries. A closure can capture a DB independently of its arguments. |
 | Storage | Persistent sorted indexes support plain and buffered commits. Secondary indexes are still refused. Online GC is deprecated and outside the port. | Exercise split, merge, flush, rejection, recovery and reclamation with retained historical roots. Test each supported backend and storage configuration. |
 | Publication | The normal writer awaits evaluation in queue order. Successful evaluation still has to pass predicates and durable publication. | Inject failures around every write and the head update. Reopen from a fresh process, verify ownership and fencing, and check the result delivered to each caller and listener. |
@@ -119,6 +119,48 @@ deprecated mode is outside the compatibility target. The original writer
 still runs its legacy tests. Offline reachability collection and the
 commit guard remain part of the safety checks.
 
+## Running the CLJS comparisons
+
+Use fresh Node processes for the two evaluators. From a prepared checkout,
+run the following for both `compile` and `release` builds.
+
+```sh
+npx shadow-cljs release node-test
+node target/out/node-test.js
+node target/out/node-test.js --async-transactor
+```
+
+The flag belongs to the test runner. It replaces the default local
+`transact!` operation before the suite starts. Explicit operation maps
+still apply. In particular the deprecated online GC test always uses
+the original evaluator. A separate test checks that the candidate refuses
+online GC before modifying a database. Check the test count in both runs.
+
+The browser writer test needs a Konserve checkout that closes IndexedDB
+handles on `release-store`. Version 0.9.418 leaves them open, blocking
+database deletion. Run `clojure -T:build javac` in that checkout, then
+`bash dev/indexeddb_writer.sh ../konserve` from Datahike, adjusting the
+path as needed. Set `CHROME_BIN` if Karma cannot find Chrome. The test
+evicts a page, rejects a speculative change, verifies the next queued
+CAS, clears the memory tier and reopens to read both current and historical
+values. A timeout on database deletion fails the test. Include the namespace
+in the normal browser build once the fixed dependency is pinned.
+
+## JVM scheduling
+
+The JVM and CLJS share the transaction rules. On the JVM, `transact!`
+enqueues work and returns a handle. The local writer evaluates an attempt
+directly inside a core.async go block. A blocking read or user callback
+can therefore occupy a dispatcher thread even when the caller runs on a
+virtual thread.
+
+One possible JVM change is to run the entire evaluation on a virtual
+thread and park the writer until it finishes. Keep index operations direct,
+preserve dynamic bindings and exception delivery, and retain one ordered
+evaluation per writer. Before adopting this, test queue termination, writer
+ownership changes, journal capture, background index builds and both warm
+throughput and cold latency. The current JVM writer does not change.
+
 ## Release gates
 
 1. **Protect existing JVM databases first.** Compare a pinned previous
@@ -163,7 +205,9 @@ toggles history retention and updates a composite identity via lookup.
 History configurations also edit an existing valid-time window and purge
 by value and by cutoff. The harness installs the tuple schema separately
 to keep the first-composite fix independent of the differential check.
-The rejected CAS in each run is intentional. Each phase should finish
+Each run also checks a required attribute against the final entity, rejects
+a subsequent retraction of that attribute and rejects a stale CAS. Neither
+rejection may advance the head or alter an index. Each phase should finish
 with sixteen successful configurations.
 
 This is a deterministic regression test. It covers a single writer and
