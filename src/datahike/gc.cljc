@@ -398,10 +398,11 @@
 ;; prevent (a `:ref` root keeps its ancestry under the same `remove-before`
 ;; gating as a branch). A long reader of old commits — the graph export —
 ;; refuses to start while one is active and fails if the generation moved by
-;; its end. A collection registers before it reads anything and deregisters in
-;; a `finally`. In-process only, like the guard: a collector in another
-;; process is not seen. One small entry per distinct store collected with a
-;; cutoff, so the map is bounded by the stores this process has opened.
+;; the time it publishes. `gc-storage!` registers before it reads anything and
+;; deregisters in the `finally` of its own body. In-process only, like the
+;; guard: a collector in another process is not seen. Entries are kept after
+;; their collection ends (the generation must outlive it), so the map is
+;; bounded by the distinct stores this process has collected with a cutoff.
 (defonce ^:private cutoff-runs (atom {}))
 
 (defn cutoff-collections
@@ -421,8 +422,6 @@
 
 (defn- end-cutoff! [store-id]
   (swap! cutoff-runs update-in [store-id :active] dec))
-
-(declare ^:private collect-storage!)
 
 (defn gc-storage!
   "Invokes garbage collection on the database by whitelisting currently known branches.
@@ -490,28 +489,16 @@
   deferral unnecessary."
   ([db] (gc-storage! db (#?(:clj Date. :cljs js/Date.) 0) nil))
   ([db remove-before] (gc-storage! db remove-before nil))
-  ([db remove-before opts]
-   (if-not (cutoff? remove-before)
-     (collect-storage! db remove-before opts)
-     ;; registered before the collection reads anything, released when its
-     ;; channel delivers, whatever it delivers
-     (let [store-id (ds/canonical-store-id (:store db) (get-in db [:config :store]))
-           _ (begin-cutoff! store-id)
-           ch (try (collect-storage! db remove-before opts)
-                   (catch #?(:clj Throwable :cljs :default) e
-                     (end-cutoff! store-id)
-                     (throw e)))]
-       (async/go
-         (try (async/<! ch)
-              (finally (end-cutoff! store-id))))))))
-
-(defn- collect-storage!
-  "The body of `gc-storage!`."
   ([db remove-before {:keys [min-age-ms]}]
    (go-try S
            (let [{:keys [config store]} db
                  store-id (ds/canonical-store-id store (:store config))
-                 min-age-ms (or min-age-ms (default-min-age-ms config))
+                 ;; registered before anything is read; deregistered in the
+                 ;; `finally` below, whatever the collection delivers
+                 cutoff-run? (cutoff? remove-before)
+                 _ (when cutoff-run? (begin-cutoff! store-id))]
+             (try
+               (let [min-age-ms (or min-age-ms (default-min-age-ms config))
                  ;; Cutoff from konserve's monotonic write clock — the SAME
                  ;; source that stamps :last-write. Strictly increasing, so a
                  ;; cutoff acquired after a write is strictly greater than the
@@ -658,7 +645,8 @@
                  (log/debug :datahike/gc-deferred-secondary-build
                             {:reason :secondary-index-backfill-in-progress})
                  #{})
-               (<? S (sweep! store reachable cutoff)))))))
+               (<? S (sweep! store reachable cutoff))))
+               (finally (when cutoff-run? (end-cutoff! store-id))))))))
 
 (defn reachable-store-refs
   "The set of `:db.type/store-ref` values the database still names — its live blob

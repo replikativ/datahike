@@ -252,13 +252,16 @@
    address, so the cost is proportional to the nodes not seen before. An
    address names immutable content for as long as a retained commit names
    it, and the export holds roots on everything it reads. `stored!` (see
-   `subtree-digest`) checks each address not seen before against the store."
-  ([set cache] (node-digest set cache (fn [_] nil)))
-  ([^PersistentSortedSet set ^LinkedHashMap cache stored!]
+   `subtree-digest`) checks each address not seen before against the store,
+   except the root's when the record embeds it (`embedded-root?`)."
+  ([set cache] (node-digest set cache (fn [_] nil) false))
+  ([^PersistentSortedSet set ^LinkedHashMap cache stored! embedded-root?]
    (when set
      (let [root (.root set)
            addr (.-_address set)]
-       (when (and addr (nil? (.get cache addr))) (stored! addr))
+       ;; an embedded root (`:fuse-index-roots?`) lives in the commit record
+       ;; and has no key of its own; its children are checked as usual
+       (when (and addr (not embedded-root?) (nil? (.get cache addr))) (stored! addr))
        (subtree-digest (.-_storage set) root (or addr root) cache stored!)))))
 
 (defn- stored-check
@@ -295,9 +298,12 @@
     {:added added :removed (vec (.values ma))}))
 
 (defn schema-hash
-  "The hash of a stored schema map, as the state digest carries it."
-  [schema]
-  (str (hasch/uuid schema)))
+  "The hash of a commit's effective schema metadata (`record-schema-meta`),
+   as the state digest carries it: the stored schema map and, under
+   attribute refs, the ident-ref-map, which says which stored attribute ids
+   the schema's idents are."
+  [{:keys [schema ident-ref-map]}]
+  (str (hasch/uuid {:schema schema :ident-ref-map (not-empty ident-ref-map)})))
 
 (defn state-digest
   "The state digest of an entry: finalized accumulators plus the schema
@@ -325,24 +331,27 @@
     {:eavt (attach (:eavt-key rec) (:eavt-root rec))
      :temporal-eavt (attach (:temporal-eavt-key rec) (:temporal-eavt-root rec))}))
 
-(defn stored-schema
-  "The schema map a record stores: under its `:schema-meta-key`, or inline
-   in a record that predates that."
+(defn record-schema-meta
+  "A record's effective schema metadata, `{:schema :ident-ref-map}`, read as
+   `datahike.writing/stored->db` reads it: from its `:schema-meta-key`, each
+   part falling back to the record's inline value (a record that predates
+   the out-of-lining). Fails when the record names a key the store does not
+   hold. The exporter and the verifier both read it here."
   [store rec]
-  (if-let [sk (:schema-meta-key rec)]
-    (let [sm (k/get store sk nil {:sync? true})]
-      (when-not sm
-        (fail! (str "the schema of commit " (get-in rec [:meta :datahike/commit-id])
-                    " is missing from the store (a collection with a cutoff?).")
-               {:error :export/graph-record-missing :key sk}))
-      (:schema sm))
-    (:schema rec)))
+  (let [sm (when-let [sk (:schema-meta-key rec)]
+             (or (k/get store sk nil {:sync? true})
+                 (fail! (str "the schema of commit " (get-in rec [:meta :datahike/commit-id])
+                             " is missing from the store (a collection with a cutoff?).")
+                        {:error :export/graph-record-missing :key sk})))]
+    {:schema (or (:schema sm) (:schema rec))
+     :ident-ref-map (or (:ident-ref-map sm) (:ident-ref-map rec))}))
 
 (defn- schema-key
-  "What identifies a record's schema: its content-addressed key, or the
-   inline schema itself."
+  "What identifies a record's effective schema metadata: its
+   content-addressed key, or the inline schema, with any inline
+   ident-ref-map."
   [rec]
-  (or (:schema-meta-key rec) [:inline (:schema rec)]))
+  [(:schema-meta-key rec) (when-not (:schema-meta-key rec) (:schema rec)) (:ident-ref-map rec)])
 
 (defn- read-record
   "The stored record of commit `cid`: its commit record, or one of the
@@ -640,10 +649,14 @@
                     (cond-> [k] (get ident-ref-map k) (conj (get ident-ref-map k))))))
         schema))
 
-;; What a read that cannot recover a value throws: the value is reported as
-;; not exported. Any other exception fails the export.
-(def ^:private secondary-loss-errors
-  #{:export/secondary-only-unresolvable :export/secondary-only-unreadable})
+(def loss-reasons
+  "Why a `:db.secondary/only` value is not in a dump: the secondary does not
+   hold it (`:not-held`), cannot say which of an entity's values it is
+   (`:not-addressable`), returns another value (`:hash-mismatch`), is not
+   available for the attribute (`:unreadable`, only with
+   `:on-unreadable-secondary :report`), or the value is a historical one a
+   full state cannot carry (`:superseded`)."
+  #{:not-held :not-addressable :hash-mismatch :unreadable :superseded})
 
 (def ^:private secondary-batch-bytes
   "A `:secondary-only` item closes once its values reach about this size."
@@ -658,21 +671,39 @@
   (boolean (seq (di/-slice eavt (dd/datom (.-e d) (.-a d) (.-v d) c/tx0)
                            (dd/datom (.-e d) (.-a d) (.-v d) c/txmax) :eavt))))
 
+(defn- attribute-reader
+  "`{:read f}` for `:db.secondary/only` attribute `ident` of `db`, found for
+   that attribute alone, so one unavailable adapter does not hide another's
+   values; `{:unavailable ex}` when no secondary that can serve it is loaded.
+   `(f a e hash)` reads by the attribute AS STORED (an id under attribute
+   refs, which is how the secondary keys it) and answers the value, or
+   `::not-held` / `::not-addressable`, as `manifest/secondary-only-reader`
+   decides them."
+  [db ident]
+  (let [idx-idents (get-in db [:rschema :db.secondary/index ident])
+        idx (some (fn [i] (get (:secondary-indices db) i)) idx-idents)]
+    (if (and idx (satisfies? sec/ISecondaryScannable idx))
+      {:read (fn [a e h]
+               (let [v (sec/-sec-value idx a e)]
+                 (cond
+                   (and (some? v) (= h (sec/secondary-only-hash v))) v
+                   (sec/hash-addressable? idx) (or (sec/-sec-value-by-hash idx a e h) ::not-held)
+                   :else ::not-addressable)))}
+      {:unavailable (ex-info (str "no loaded secondary index that can list its values serves " ident)
+                             {:error :export/secondary-only-unreadable :attribute ident
+                              :index-idents (vec idx-idents)})})))
+
 (defn- write-secondary-only!
   "Stream the `:db.secondary/only` values of the current datoms `datoms` as
    `:secondary-only` items of at most `secondary-part-size` values (or about
    `secondary-batch-bytes`), read one at a time from the commit's own
-   secondary generation through `manifest/secondary-only-reader` and checked
-   against the hash the datom holds. A value that cannot be recovered is a
-   `:secondary-only-lost` item and a report entry, never a value."
-  [{:keys [write! report secondary-part-size]} db-delay cid datoms]
-  (let [reader (try {:read (mman/secondary-only-reader @db-delay)}
-                    (catch Throwable e
-                      (if (secondary-loss-errors (:error (ex-data e)))
-                        {:lost (:error (ex-data e))}
-                        (fail! (str "the secondary indexes of commit " cid " cannot be read: "
-                                    (.getMessage e))
-                               {:error :export/graph-secondary-read-failed :commit cid}))))
+   secondary generation and checked against the hash the datom holds. A value
+   that cannot be recovered is a `:secondary-only-lost` item `[e a hash
+   reason]` (`a` as stored) and a report entry, never a value. An attribute
+   whose secondary is not available fails the export, or with
+   `:on-unreadable-secondary :report` makes its values lost."
+  [{:keys [write! report secondary-part-size on-unreadable-secondary]} db-delay cid datoms]
+  (let [readers (volatile! {})
         values (volatile! [])
         vbytes (volatile! 0)
         lost (volatile! [])
@@ -685,31 +716,52 @@
                       (when (seq @lost)
                         (write! {:t :secondary-only-lost :id cid :items @lost})
                         (vreset! lost [])))
-        lose! (fn [e a h reason]
+        lose! (fn [e a ident h reason]
                 (note! report :secondary-only-unexported
-                       {:commit cid :attribute a :entity e :hash h :reason reason})
+                       {:commit cid :attribute ident :entity e :hash h :reason reason})
                 (vswap! lost conj [e a h reason])
-                (when (>= (count @lost) (long secondary-part-size)) (flush-lost!)))]
+                (when (>= (count @lost) (long secondary-part-size)) (flush-lost!)))
+        db-of (fn []
+                (try @db-delay
+                     (catch Throwable e
+                       (fail! (str "commit " cid " cannot be opened to read its secondary indexes: "
+                                   (.getMessage e))
+                              {:error :export/graph-secondary-read-failed :commit cid}))))]
     (doseq [^Datom d datoms]
-      (let [a (mman/a-ident @db-delay (.-a d))
+      (let [db (db-of)
+            a (.-a d)
+            ident (mman/a-ident db a)
             e (.-e d)
             h (.-v d)
+            reader (or (get @readers ident)
+                       (let [r (attribute-reader db ident)]
+                         (when (and (:unavailable r) (not= :report on-unreadable-secondary))
+                           (fail! (str "no secondary index that holds the values of " ident
+                                       " is available in commit " cid ": "
+                                       (.getMessage ^Throwable (:unavailable r))
+                                       ". Restore it, or export with :on-unreadable-secondary "
+                                       ":report to record its values as lost.")
+                                  {:error :export/graph-secondary-unavailable :commit cid
+                                   :attribute ident}))
+                         (vswap! readers assoc ident r)
+                         r))
             r (if-let [rd (:read reader)]
-                (try {:value (rd a e h)}
-                     (catch Throwable ex
-                       (let [ed (ex-data ex)]
-                         (if (secondary-loss-errors (:error ed))
-                           {:lost (or (:reason ed) (:error ed))}
-                           (fail! (str "the value of " a " for entity " e " in commit " cid
-                                       " cannot be read: " (.getMessage ex))
-                                  {:error :export/graph-secondary-read-failed :commit cid
-                                   :attribute a :entity e})))))
-                {:lost (:lost reader)})
+                (let [v (try (rd a e h)
+                             (catch Throwable ex
+                               (fail! (str "the value of " ident " for entity " e " in commit " cid
+                                           " cannot be read: " (.getMessage ex))
+                                      {:error :export/graph-secondary-read-failed :commit cid
+                                       :attribute ident :entity e})))]
+                  (case v
+                    ::not-held {:lost :not-held}
+                    ::not-addressable {:lost :not-addressable}
+                    {:value v}))
+                {:lost :unreadable})
             v (:value r)]
         (cond
-          (:lost r) (lose! e a h (:lost r))
-          (nil? v) (lose! e a h :not-held)
-          (not= h (sec/secondary-only-hash v)) (lose! e a h :hash-mismatch)
+          (:lost r) (lose! e a ident h (:lost r))
+          (nil? v) (lose! e a ident h :not-held)
+          (not= h (sec/secondary-only-hash v)) (lose! e a ident h :hash-mismatch)
           :else (do (vswap! values conj [h v])
                     (vswap! vbytes + (value-bytes v))
                     (when (or (>= (count @values) (long secondary-part-size))
@@ -721,16 +773,16 @@
 (defn- write-superseded!
   "Report the historical assertions `datoms` of `:db.secondary/only`
    attributes that are not current in `eavt`: a full state cannot carry their
-   values (the secondary keeps current values only)."
-  [{:keys [write! report secondary-part-size]} db-delay cid eavt datoms]
+   values (the secondary keeps current values only). `ident-of` names a
+   stored attribute for the report."
+  [{:keys [write! report secondary-part-size]} ident-of cid eavt datoms]
   (doseq [part (partition-all secondary-part-size (remove #(current? eavt %) datoms))]
     (write! {:t :secondary-only-lost :id cid
              :items (mapv (fn [^Datom d]
-                            (let [a (mman/a-ident @db-delay (.-a d))]
-                              (note! report :secondary-only-unexported
-                                     {:commit cid :attribute a :entity (.-e d)
-                                      :hash (.-v d) :reason :superseded})
-                              [(.-e d) a (.-v d) :superseded]))
+                            (note! report :secondary-only-unexported
+                                   {:commit cid :attribute (ident-of (.-a d)) :entity (.-e d)
+                                    :hash (.-v d) :reason :superseded})
+                            [(.-e d) (.-a d) (.-v d) :superseded])
                           part)})))
 
 (defn- close-secondaries!
@@ -752,9 +804,11 @@
      (count (:added temporal-eavt)) (count (:removed temporal-eavt))))
 
 (defn- comparable-trees?
-  "Positive evidence that `psset/diff` may compare the two records' nodes:
-   both name the persistent-sorted-set version that wrote them, and it is the
-   same. Anything else takes the canonical scan (design 3.3a review item 7)."
+  "Evidence that `psset/diff` may compare the two records' nodes: both name
+   the persistent-sorted-set version that wrote them, and it is the same.
+   Anything else takes the canonical scan (design 3.3a review item 7). The
+   marker is inherited by later commits, so it is evidence, not proof: the
+   node digest checks every difference, and a mismatch retries canonically."
   [base-rec rec]
   (let [va (get-in base-rec [:meta :persistent.set/version])
         vb (get-in rec [:meta :persistent.set/version])]
@@ -769,6 +823,21 @@
      :eavt (f (:eavt base-sets) (:eavt sets))
      :temporal-eavt (when history? (f (:temporal-eavt base-sets) (:temporal-eavt sets)))}))
 
+(defn- fast-failed
+  "A fast difference that threw: the commit is retried canonically."
+  [^Throwable e]
+  (ex-info (str "export-graph-dump: a tree difference failed: " (.getMessage e))
+           {::fast-failed true} e))
+
+(defn- guarded-diff
+  "`commit-diff`, with a throwing fast difference marked for the canonical
+   retry."
+  [base-sets sets history? canonical?]
+  (if canonical?
+    (commit-diff base-sets sets history? true)
+    (try (commit-diff base-sets sets history? false)
+         (catch Throwable e (throw (fast-failed e))))))
+
 (defn- choose-base
   "The difference base of a commit with exported parents `ps` (ints):
    1. the one parent whose record names the branch the commit's record names;
@@ -777,8 +846,8 @@
    3. ties by commit id order.
    Returns `{:base i :rule kw :diff d}` with the difference to the base when
    rule 2 computed it. Rule 2 holds only the best difference so far and the
-   one being computed."
-  [{:keys [^CommitIndex idx store fallbacks history?]} rec sets ps]
+   one being computed; `canonical?` scores every candidate canonically."
+  [{:keys [^CommitIndex idx store fallbacks history?]} rec sets ps canonical?]
   (if (= 1 (alength ^ints ps))
     {:base (aget ^ints ps 0) :rule :only}
     (let [branch (get-in rec [:config :branch])
@@ -793,8 +862,8 @@
                                    (neg? (id-order (.uuid idx (:base a)) (.uuid idx (:base b))))))))
               best (reduce (fn [best p]
                              (let [prec (get recs p)
-                                   d (commit-diff (record-sets prec store) sets history?
-                                                  (not (comparable-trees? prec rec)))
+                                   d (guarded-diff (record-sets prec store) sets history?
+                                                   (or canonical? (not (comparable-trees? prec rec))))
                                    cand {:base p :diff d :size (diff-size d)}]
                                (if (or (nil? best) (better? cand best)) cand best)))
                            nil
@@ -844,44 +913,78 @@
     (fail! (str what " of commit " cid " cannot be read: " (.getMessage e))
            {:error :export/graph-node-missing :commit cid})))
 
-(defn- the-difference
-  "Commit `cid`'s difference to its base (or its full state) and its running
-   digests, checked against `nodes`, the digests of its own trees. A
-   `psset/diff` whose digests do not match is retried by the canonical scan
-   before the commit fails (design 3.3a review item 7)."
-  [{:keys [^CommitIndex idx store history? report]} cid rec sets base base-rec base-state diff nodes]
-  (let [compute (fn [canonical?]
-                  (try (commit-diff (record-sets base-rec store) sets history? canonical?)
-                       (catch Throwable e (unreadable! cid "the difference" e))))
+(defn- attempt
+  "Commit `cid`'s difference to `choice`'s base (or its full state) and its
+   running digests: `{:d :run :match?}`, `:match?` when they equal `nodes`,
+   the digests of the commit's own trees. A fast difference that throws is a
+   mismatch, so that it is retried canonically."
+  [{:keys [store history? ^HashMap states ^CommitIndex idx fallbacks]} cid rec sets
+   {:keys [base diff]} nodes canonical?]
+  (let [base-state (when base (.get states (int base)))
+        base-rec (when base (read-record store fallbacks (.uuid idx base)))
+        _ (when (and base (or (nil? base-state) (nil? base-rec)))
+            (fail! (str "the base " (.uuid idx base) " of commit " cid " is gone.")
+                   {:error :export/graph-commit-vanished :commit (.uuid idx base)}))
         d (cond (nil? base) {:eavt {:added (:eavt sets) :removed []}
                              :temporal-eavt (when history? {:added (:temporal-eavt sets) :removed []})}
                 diff diff
-                :else (compute (not (comparable-trees? base-rec rec))))
-        run (running-digests base-state d history?)]
-    (if (digests= run nodes history?)
-      [d run]
-      (let [d2 (when (and base (not (:canonical? d)))
-                 (vswap! report update :canonical-retries (fnil inc 0))
-                 (compute true))
-            run2 (when d2 (running-digests base-state d2 history?))
-            shown (or run2 run)]
-        (if (and d2 (digests= run2 nodes history?))
-          [d2 run2]
-          (fail! (str "commit " cid ": the digest the differences give does not match the "
-                      "digest of the commit's own trees"
-                      (when d2 ", also by the canonical scan") ". Nothing was written as a dump.")
-                 {:error :export/graph-digest-mismatch :commit cid
-                  :base (when base (.uuid idx base))
-                  :running {:eavt (dig/finalize (:eavt shown))
-                            :temporal-eavt (some-> (:temporal-eavt shown) dig/finalize)}
-                  :nodes {:eavt (dig/finalize (:eavt nodes))
-                          :temporal-eavt (some-> (:temporal-eavt nodes) dig/finalize)}}))))))
+                :else (try (guarded-diff (record-sets base-rec store) sets history?
+                                         (or canonical? (not (comparable-trees? base-rec rec))))
+                           (catch Throwable e
+                             (if (::fast-failed (ex-data e))
+                               ::threw
+                               (unreadable! cid "the difference" e)))))]
+    (if (= ::threw d)
+      {:match? false :canonical? false}
+      (let [run (running-digests base-state d history?)]
+        {:d d :run run :canonical? (boolean (:canonical? d))
+         :match? (digests= run nodes history?)}))))
+
+(defn- the-difference
+  "Commit `cid`'s base, difference and running digests, checked against
+   `nodes` before anything of it is written. A fast difference that does not
+   match, or throws, is retried canonically (design 3.3a review item 7); when
+   rule 2 chose the base, the choice itself is made again with canonical
+   differences, so the recorded base is the one the rule names. With
+   `:on-canonical-retry :fail` a retry fails the export instead."
+  [{:keys [^CommitIndex idx report on-canonical-retry] :as ctx} cid rec sets ps nodes]
+  (let [choose (fn [canonical?]
+                 (when (pos? (alength ^ints ps))
+                   (try (choose-base ctx rec sets ps canonical?)
+                        (catch Throwable e
+                          (if (::fast-failed (ex-data e)) ::threw (unreadable! cid "a parent" e))))))
+        mismatch! (fn [choice r]
+                    (fail! (str "commit " cid ": the digest the differences give does not match the "
+                                "digest of the commit's own trees"
+                                (when (:canonical? r) " (by the canonical scan)")
+                                ". Nothing was written as a dump.")
+                           {:error :export/graph-digest-mismatch :commit cid
+                            :base (some->> (:base choice) (.uuid idx))
+                            :running (when-let [run (:run r)]
+                                       {:eavt (dig/finalize (:eavt run))
+                                        :temporal-eavt (some-> (:temporal-eavt run) dig/finalize)})
+                            :nodes {:eavt (dig/finalize (:eavt nodes))
+                                    :temporal-eavt (some-> (:temporal-eavt nodes) dig/finalize)}}))
+        c1 (choose false)
+        r1 (if (= ::threw c1) {:match? false} (attempt ctx cid rec sets c1 nodes false))]
+    (cond
+      (:match? r1) [c1 r1]
+      (or (nil? c1) (:canonical? r1)) (mismatch! c1 r1)
+      :else
+      (do (vswap! report update :canonical-retries (fnil inc 0))
+          (when (= :fail on-canonical-retry)
+            (fail! (str "commit " cid ": the tree difference needed the canonical retry, and "
+                        ":on-canonical-retry is :fail.")
+                   {:error :export/graph-canonical-retry :commit cid}))
+          (let [c2 (if (or (= ::threw c1) (= :size (:rule c1))) (choose true) (dissoc c1 :diff))
+                r2 (attempt ctx cid rec sets c2 nodes true)]
+            (if (:match? r2) [c2 r2] (mismatch! c2 r2)))))))
 
 (defn- emit-commit!
   "Write commit `i`'s entry and return its state for its children. Every
    check runs before the entry's first item is written."
   [{:keys [^CommitIndex idx store fallbacks history? write! part-size ^HashMap states
-           ^LinkedHashMap cache children verify-at report] :as ctx} i]
+           ^LinkedHashMap cache children verify-at report check-node-existence?] :as ctx} i]
   (let [cid (.uuid idx i)
         rec (or (read-record store fallbacks cid)
                 (fail! (str "commit " cid " vanished while the export ran "
@@ -890,19 +993,16 @@
         sets (try (record-sets rec store)
                   (catch Throwable e (unreadable! cid "the trees" e)))
         ps (exported-parents idx i)
-        {:keys [base rule diff]} (when (pos? (alength ps)) (choose-base ctx rec sets ps))
-        base-state (when base (.get states (int base)))
-        base-rec (when base (read-record store fallbacks (.uuid idx base)))
-        _ (when (and base (or (nil? base-state) (nil? base-rec)))
-            (fail! (str "the base " (.uuid idx base) " of commit " cid " is gone.")
-                   {:error :export/graph-commit-vanished :commit (.uuid idx base)}))
         ;; review item 5: the independent digest from the commit's own nodes,
         ;; each node not seen before confirmed in the store itself
-        stored! (stored-check store cid)
-        nodes (try {:eavt (node-digest (:eavt sets) cache stored!)
-                    :temporal-eavt (when history? (node-digest (:temporal-eavt sets) cache stored!))}
+        stored! (if check-node-existence? (stored-check store cid) (fn [_] nil))
+        nodes (try {:eavt (node-digest (:eavt sets) cache stored! (some? (:eavt-root rec)))
+                    :temporal-eavt (when history?
+                                     (node-digest (:temporal-eavt sets) cache stored!
+                                                  (some? (:temporal-eavt-root rec))))}
                    (catch Throwable e (unreadable! cid "a node" e)))
-        [d run] (the-difference ctx cid rec sets base base-rec base-state diff nodes)
+        [{:keys [base rule]} {:keys [d run]}] (the-difference ctx cid rec sets ps nodes)
+        base-state (when base (.get states (int base)))
         _ (when (:canonical? d) (vswap! report update :canonical-diffs (fnil inc 0)))
         _ (when-not base (vswap! report update :full-states (fnil inc 0)))
         ;; step 4 of 3.3a: a full scan at every head and pin (and every Nth)
@@ -915,14 +1015,13 @@
                      {:error :export/graph-digest-mismatch :commit cid :check :scan})))
         skey (schema-key rec)
         schema-changed? (or (nil? base) (not= skey (:schema-key base-state)))
-        schema (when schema-changed? (stored-schema store rec))
-        ident-ref-map (when schema-changed?
-                        (when-let [sk (:schema-meta-key rec)]
-                          (:ident-ref-map (k/get store sk nil {:sync? true}))))
-        sh (if schema-changed? (schema-hash schema) (:schema-hash base-state))
+        smeta (if schema-changed? (record-schema-meta store rec) (:schema-meta base-state))
+        sh (if schema-changed? (schema-hash smeta) (:schema-hash base-state))
         sec-attrs (if schema-changed?
-                    (secondary-only-attrs schema ident-ref-map)
+                    (secondary-only-attrs (:schema smeta) (:ident-ref-map smeta))
                     (:sec-attrs base-state))
+        ident-of (let [rev (into {} (map (fn [[k v]] [v k])) (:ident-ref-map smeta))]
+                   (fn [a] (get rev a a)))
         nchildren (aget ^ints children i)
         db-delay (delay (dwriting/stored->db-read-only rec store))]
     (try
@@ -935,8 +1034,8 @@
                        :meta (:meta rec)
                        :children nchildren
                        :full? (nil? base)}
-                schema-changed? (assoc :schema schema)
-                (seq ident-ref-map) (assoc :ident-ref-map ident-ref-map)))
+                schema-changed? (assoc :schema (:schema smeta))
+                (and schema-changed? (seq (:ident-ref-map smeta))) (assoc :ident-ref-map (:ident-ref-map smeta))))
       (let [w (fn [index op k] (write-datoms! write! cid index op (get-in d [index k]) part-size))
             counts {:eavt+ (w :eavt :add :added) :eavt- (w :eavt :remove :removed)
                     :temporal-eavt+ (if history? (w :temporal-eavt :add :added) 0)
@@ -946,13 +1045,13 @@
         (when (seq sec-attrs)
           (write-secondary-only! ctx db-delay cid (sec-of (get-in d [:eavt :added])))
           (when history?
-            (write-superseded! ctx db-delay cid (:eavt sets)
+            (write-superseded! ctx ident-of cid (:eavt sets)
                                (filter #(dd/datom-added %) (sec-of (get-in d [:temporal-eavt :added]))))))
         (write! {:t :end :id cid :counts counts
                  :digest (state-digest (:eavt run) (:temporal-eavt run) sh (:max-tx rec) (:max-eid rec))}))
       (finally (close-secondaries! db-delay)))
     {:eavt (:eavt run) :temporal-eavt (:temporal-eavt run) :schema-key skey :schema-hash sh
-     :sec-attrs sec-attrs
+     :schema-meta smeta :sec-attrs sec-attrs
      :left nchildren}))
 
 (defn- release-parents!
@@ -1009,7 +1108,8 @@
 
 (def ^:private default-opts
   {:pins? true :part-size 10000 :secondary-part-size 100 :chunk-bytes (* 32 1024 1024)
-   :node-cache-size 200000 :verify-every nil :progress-fn nil})
+   :node-cache-size 200000 :verify-every nil :progress-fn nil
+   :on-unreadable-secondary :fail :on-canonical-retry :report :check-node-existence? true})
 
 (defn- check-opts!
   "Refuse options that cannot work, before anything is acquired."
@@ -1023,7 +1123,15 @@
     (when-not (or (nil? (:verify-every opts)) (pos-int? (:verify-every opts)))
       (bad :verify-every "must be nil or a positive integer"))
     (when-not (or (nil? (:progress-fn opts)) (ifn? (:progress-fn opts)))
-      (bad :progress-fn "must be nil or a function"))))
+      (bad :progress-fn "must be nil or a function"))
+    (doseq [[k allowed] {:on-unreadable-secondary #{:fail :report}
+                         :on-canonical-retry #{:fail :report}}
+            :when (contains? opts k)]
+      (when-not (allowed (get opts k)) (bad k (str "must be one of " (pr-str (sort allowed))))))
+    (doseq [k [:pins? :check-node-existence? :allow-head-changes? :allow-pin-changes?
+               :allow-unavailable?]
+            :when (contains? opts k)]
+      (when-not (boolean? (get opts k)) (bad k "must be true or false")))))
 
 (defn- cutoff-guard!
   "Fail when a collection with a cutoff is running on the store, or one
@@ -1039,23 +1147,30 @@
              {:error :export/graph-cutoff-collection :before before :now now}))
     now))
 
-(defn- publish-check!
-  "Every root the export holds: its renewal has ended, it was not lost while
-   renewed, and the registry still holds it now. Run right before the
-   manifest is published."
+(defn- lost-root! [id why & [cause]]
+  (throw (ex-info (str "export-graph-dump: the GC root " id " protecting the export " why
+                       "; its data may have been swept. Export again.")
+                  {:type :gc/root-lost :error :export/graph-root-lost :id id} cause)))
+
+(defn- roots-check!
+  "Every root the export holds is still a live root: renewal stopped and
+   joined for all of them first, then each one not lost while renewed,
+   registered, not expired, and renewed within its own lease."
   [db protections]
-  (doseq [p protections]
-    (when-not (stop-renewal! p)
+  (let [stopped (mapv stop-renewal! protections)]
+    (doseq [[p ok?] (map vector protections stopped) :when (not ok?)]
       (fail! (str "the renewal of GC root " (:id p) " did not end within "
                   renewal-stop-wait-ms " ms. Nothing was published.")
-             {:error :export/graph-root-renewal-running :id (:id p)}))
-    (when-let [e (some-> (:lost p) deref)]
-      (throw (ex-info "export-graph-dump: the GC root protecting the export was lost while it ran; its data may have been swept. Export again."
-                      {:type :gc/root-lost :error :export/graph-root-lost :id (:id p)} e)))
-    (try (roots/assert-live! db (:id p) nil {:sync? true})
-         (catch Throwable e
-           (throw (ex-info "export-graph-dump: the GC root protecting the export is gone; its data may have been swept. Export again."
-                           {:type :gc/root-lost :error :export/graph-root-lost :id (:id p)} e))))))
+             {:error :export/graph-root-renewal-running :id (:id p)})))
+  (let [registry (roots/roots (:store db) {:sync? true})]
+    (doseq [{:keys [id lost]} protections]
+      (when-let [e (some-> lost deref)] (lost-root! id "was lost while it ran" e))
+      (let [entry (get registry id)]
+        (cond
+          (nil? entry) (lost-root! id "is gone")
+          (roots/expired? entry) (lost-root! id "has expired")
+          :else (try (roots/assert-live! db id (or (:ttl-ms entry) roots/DEFAULT_TTL_MS) {:sync? true})
+                     (catch Throwable e (lost-root! id "was not renewed within its lease" e))))))))
 
 (defn export
   "See `datahike.migrate/export-graph-dump`."
@@ -1096,6 +1211,8 @@
           protections (atom [])
           report (volatile! {})
           w (chunk-writer dir mz/default-codec (:chunk-bytes opts))
+          tmp (fs/join dir "manifest.edn.tmp")
+          final (fs/join dir "manifest.edn")
           res
           (try
             ;; 3.3a step 1: hold roots on the captured heads and pins, all of
@@ -1123,11 +1240,12 @@
                   every (:verify-every opts)
                   states (HashMap.)
                   cache (node-cache (:node-cache-size opts))
-                  ctx {:idx idx :store store :fallbacks fallbacks :history? history?
-                       :write! (:write! w) :part-size (:part-size opts)
-                       :secondary-part-size (:secondary-part-size opts) :states states
-                       :cache cache :children children :report report
-                       :verify-at (constantly false)}
+                  ctx (merge (select-keys opts [:part-size :secondary-part-size :on-unreadable-secondary
+                                                :on-canonical-retry :check-node-existence?])
+                             {:idx idx :store store :fallbacks fallbacks :history? history?
+                              :write! (:write! w) :states states
+                              :cache cache :children children :report report
+                              :verify-at (constantly false)})
                   n (alength order)
                   max-open (volatile! 0)
                   roots-out (volatile! [])]
@@ -1143,20 +1261,18 @@
                   (vswap! max-open max (.size states))
                   (progress {:phase :commit :done (inc k) :total n :open (.size states)
                              :node-cache (.size cache) :index-bytes index-bytes})))
-              ;; every captured commit is still there, the heads have not
-              ;; moved, and no collection with a cutoff ran (review item 6)
+              ;; every captured commit is still there (review item 6)
               (dotimes [k n]
                 (let [cid (.uuid idx (aget order k))]
                   (when-not (or (k/exists? store cid {:sync? true}) (contains? fallbacks cid))
                     (fail! (str "commit " cid " vanished while the export ran (a collection "
                                 "with a cutoff?). Export again.")
                            {:error :export/graph-commit-vanished :commit cid}))))
-              (let [now (capture-heads store)]
-                (when-not (= (update-vals heads first) (update-vals now first))
-                  (fail! "a branch moved while the export ran. Export again."
-                         {:error :export/graph-head-moved
-                          :captured (update-vals heads first) :found (update-vals now first)})))
-              (cutoff-guard! store-id cutoffs-before)
+              ;; publication, in this order: the last chunk finished; the
+              ;; manifest built, printed, read back and written to its temp
+              ;; file; every renewal stopped and joined, every root live; the
+              ;; heads and the cutoff collections checked; then the rename,
+              ;; with nothing slow between the last checks and it
               (let [chunks ((:finish! w))
                     r @report
                     manifest (array-map
@@ -1167,6 +1283,7 @@
                               :source-store-id (get-in cfg [:store :id])
                               :history? history?
                               :commit-graph? (boolean follow?)
+                              :pins? (boolean (:pins? opts))
                               :heads (into (sorted-map) (update-vals heads first))
                               :pins pins
                               :roots (vec (sort-by str @roots-out))
@@ -1182,16 +1299,16 @@
                                        :secondary-only-unexported-count (get-in r [:secondary-only-unexported :count] 0)
                                        :canonical-diffs (get r :canonical-diffs 0)
                                        :canonical-retries (get r :canonical-retries 0)
-                                       :full-scans (get r :full-scans 0)})
-                    text (manifest-text manifest)
-                    tmp (fs/join dir "manifest.edn.tmp")
-                    final (fs/join dir "manifest.edn")]
-                ;; review item 6: the roots held until here, checked right
-                ;; before the manifest makes the dump visible
-                (publish-check! db @protections)
-                (fs/spit-text! tmp text)
+                                       :full-scans (get r :full-scans 0)})]
+                (fs/spit-text! tmp (manifest-text manifest))
+                (roots-check! db @protections)
+                (let [now (capture-heads store)]
+                  (when-not (= (update-vals heads first) (update-vals now first))
+                    (fail! "a branch moved while the export ran. Export again."
+                           {:error :export/graph-head-moved
+                            :captured (update-vals heads first) :found (update-vals now first)})))
+                (cutoff-guard! store-id cutoffs-before)
                 (when-not (fs/rename! tmp final)
-                  (fs/delete! tmp)
                   (fail! (str "could not move the manifest into place: " tmp)
                          {:error :export/rename-failed :from tmp :to final}))
                 (fs/restrict-perms! final false)
@@ -1203,6 +1320,7 @@
                                                    :node-cache (.size cache)})))
             (catch Throwable e
               ((:abort! w))
+              (try (fs/delete! tmp) (catch Throwable _ nil))
               e))]
       (doseq [p @protections] (release-root! db p (stop-renewal! p)))
       (if (instance? Throwable res) (throw res) res))))
@@ -1264,54 +1382,110 @@
     (and (map? x) (contains? x :store) (contains? x :config)) (:store x)
     :else x))
 
+(defn- dump-config
+  "The settings a dump declares that decide how it is read."
+  [manifest]
+  {:history? (boolean (:history? manifest))
+   :commit-graph? (boolean (get manifest :commit-graph? true))
+   :attribute-refs? (boolean (get-in manifest [:source-config :attribute-refs?]))
+   :index (get-in manifest [:source-config :index])})
+
+(defn- record-config [rec]
+  (let [c (:config rec)]
+    {:history? (boolean (:keep-history? c))
+     :commit-graph? (boolean (get c :commit-graph? true))
+     :attribute-refs? (boolean (:attribute-refs? c))
+     :index (:index c)}))
+
 (defn- source-view
-  "What the verifier reads from the source once: its branch heads, and the
-   head and pin records that stand in for commit records the store does not
-   keep."
-  [store manifest]
+  "What the verifier reads from the source itself, once: its branch heads,
+   the settings their records carry, its live pins, and the head and pin
+   records that stand in for commit records the store does not keep."
+  [store]
   (let [heads (into (sorted-map)
                     (for [b (read-branches store "verify-graph-dump" :verify/source-branches-unreadable)]
                       [b (k/get store b nil {:sync? true})]))
-        pin-recs (keep (fn [{:keys [id commit]}]
-                         (let [r (k/get store (roots/record-key id) nil {:sync? true})]
-                           (when (= commit (get-in r [:meta :datahike/commit-id])) r)))
-                       (:pins manifest))]
+        pins (capture-pins store)
+        configs (into #{} (map record-config) (vals heads))]
     {:heads (update-vals heads #(get-in % [:meta :datahike/commit-id]))
+     :config (when (= 1 (count configs)) (first configs))
+     :configs configs
+     :pins (into (sorted-map-by #(compare (str %1) (str %2))) (map (juxt :id :commit)) pins)
      :fallbacks (into {} (keep (fn [r] (when-let [c (get-in r [:meta :datahike/commit-id])] [c r])))
-                      (concat pin-recs (vals heads)))}))
+                      (concat (keep :record pins) (vals heads)))}))
 
-(defn- source-record [store {:keys [fallbacks]} cid]
+(defn- source-lookup
+  "`[:ok record]`, `[:absent]` when the store holds no key for `cid` (and no
+   head or pin record names it), or `[:malformed found]` when the key holds
+   something that is not that commit's record."
+  [store {:keys [fallbacks]} cid]
   (let [r (k/get store cid nil {:sync? true})]
-    (if (= cid (get-in r [:meta :datahike/commit-id])) r (get fallbacks cid))))
+    (cond
+      (and (map? r) (= cid (get-in r [:meta :datahike/commit-id]))) [:ok r]
+      (some? r) [:malformed (if (map? r) (get-in r [:meta :datahike/commit-id]) (type r))]
+      (contains? fallbacks cid) [:ok (get fallbacks cid)]
+      :else [:absent])))
 
-(defn- head-differences
-  "Source heads the dump lacks, and dump heads whose commit differs from the
-   source's."
-  [dump-heads source-heads]
-  {:missing (vec (for [[b c] source-heads :when (not (contains? dump-heads b))]
-                   {:branch b :source c}))
-   :differs (vec (for [[b c] dump-heads :when (not= c (get source-heads b))]
-                   {:branch b :dump c :source (get source-heads b)}))})
+(defn- map-differences
+  "Keys of `source` the dump lacks, and keys of `dump` whose value differs
+   from the source's."
+  [k dump source]
+  {:missing (vec (for [[x c] source :when (not (contains? dump x))] {k x :source c}))
+   :differs (vec (for [[x c] dump :when (not= c (get source x))] {k x :dump c :source (get source x)}))})
+
+(defn- raw-parents [header]
+  (let [raw (get-in header [:meta :datahike/parents])]
+    (if (coll? raw) raw (when (some? raw) [raw]))))
+
+(defn- cuts-of
+  "The edges the exporter cut for entry `header`, as its walk counts them:
+   every parent in a store without a commit graph, else every keyword or
+   invalid parent and every commit parent not exported."
+  [header commit-graph?]
+  (let [raw (raw-parents header)
+        exported (set (remove nil? (cons (:base header) (:parents header))))]
+    (if-not commit-graph?
+      (mapv (fn [p] [p :no-commit-graph]) raw)
+      (into (vec (keep (fn [p] (cond (keyword? p) [p :keyword]
+                                     (uuid? p) nil
+                                     :else [p :invalid]))
+                       raw))
+            (comp (filter uuid?) (distinct) (remove exported) (map (fn [p] [p :missing])))
+            raw))))
 
 (defn- field-differences
   "The fields of entry `header` that differ from the source record `rec`:
-   identity, parents (base and others, as a set; a parent the source no
-   longer holds may be absent), branch, metadata and counters."
-  [store view header rec commit-graph?]
+   identity, parents (base and others, as a set), branch, metadata, counters
+   and the effective schema metadata (by its hash). A source parent the dump
+   lacks must be absent from the source; one present there is a finding."
+  [store view header rec schema-h source-schema-hash commit-graph?]
   (let [dump-ps (set (remove nil? (cons (:base header) (:parents header))))
         raw (get-in rec [:meta :datahike/parents])
         src-ps (if commit-graph? (set (filter uuid? (if (coll? raw) raw (when raw [raw])))) #{})
-        required (into #{} (filter #(or (contains? dump-ps %) (source-record store view %))) src-ps)]
+        lacked (remove dump-ps src-ps)]
     (cond-> []
       (not= (:id header) (get-in rec [:meta :datahike/commit-id])) (conj :id)
-      (not (and (every? src-ps dump-ps) (every? dump-ps required))) (conj :parents)
+      (not (every? src-ps dump-ps)) (conj :parents)
+      (some #(not= :absent (first (source-lookup store view %))) lacked) (conj :cut-present)
       (not= (:branch header) (get-in rec [:config :branch])) (conj :branch)
       (not= (:meta header) (:meta rec)) (conj :meta)
       (not= (:max-tx header) (:max-tx rec)) (conj :max-tx)
-      (not= (:max-eid header) (:max-eid rec)) (conj :max-eid))))
+      (not= (:max-eid header) (:max-eid rec)) (conj :max-eid)
+      (not= schema-h (source-schema-hash rec)) (conj :schema))))
 
 (def ^:private known-index #{:eavt :temporal-eavt})
 (def ^:private known-op {:add :added :remove :removed})
+
+(defn- tuple-ok? [index t]
+  (and (vector? t) (= 5 (count t))
+       (let [[e a v tx added] t]
+         (and (int? e) (or (keyword? a) (int? a)) (some? v) (int? tx) (boolean? added)
+              (or (= :temporal-eavt index) (true? added))))))
+
+(defn- loss-ok? [item]
+  (and (vector? item) (= 4 (count item))
+       (let [[e a h reason] item]
+         (and (int? e) (or (keyword? a) (int? a)) (string? h) (contains? loss-reasons reason)))))
 
 (defn verify
   "See `datahike.migrate/verify-graph-dump`."
@@ -1320,22 +1494,45 @@
   (let [store (extract-store conn-or-store)
         every (long (or (:verify-every opts) 1000))
         manifest (read-manifest dir)
-        history? (boolean (:history? manifest))
-        commit-graph? (get manifest :commit-graph? true)
-        view (when store (source-view store manifest))
-        heads-diff (when view (head-differences (:heads manifest) (:heads view)))
+        view (when store (source-view store))
+        ;; with a source, the source's own settings decide how the dump is
+        ;; read; a dump that declares others is a finding
+        declared (dump-config manifest)
+        settings (or (:config view) declared)
+        config-diff (when view
+                      (when-not (= declared (:config view))
+                        {:dump declared :source (or (:config view) (:configs view))}))
+        history? (:history? settings)
+        commit-graph? (:commit-graph? settings)
+        heads-diff (when view (map-differences :branch (:heads manifest) (:heads view)))
+        pins? (get manifest :pins? true)
+        dump-pins (into {} (map (juxt :id :commit))
+                        (concat (:pins manifest) (get-in manifest [:report :skipped-pins])))
+        pins-diff (when (and view pins?) (map-differences :pin dump-pins (:pins view)))
+        rep (:report manifest)
+        cut-sample (group-by :commit (:cut-edges rep))
+        cut-confirmed (volatile! 0)
         tips (into #{} (concat (vals (:heads manifest)) (map :commit (:pins manifest))
                                (:roots manifest)))
+        schema-hashes (volatile! {})
+        source-schema-hash (fn [rec]
+                             (let [k (schema-key rec)]
+                               (or (get @schema-hashes k)
+                                   (let [h (schema-hash (record-schema-meta store rec))]
+                                     (vswap! schema-hashes assoc k h)
+                                     h))))
         open (HashMap.)
         seen (commit-index)
         st (volatile! {:entries 0 :compared 0 :checked 0 :unavailable 0 :mismatch nil
-                       :open-max 0 :items 0 :full 0 :tips-seen #{}})
+                       :open-max 0 :items 0 :full #{} :tips-seen #{} :cuts 0 :losses 0})
         mismatch! (fn [m] (when-not (:mismatch @st) (vswap! st assoc :mismatch m)))
         cur (volatile! nil)
         start! (fn [{:keys [id base parents full? schema children] :as h}]
                  (when @cur (mismatch! {:entry id :reason :entry-not-closed :previous (:id (:header @cur))}))
                  (let [bstate (when base (.get open base))
-                       ps (vec parents)]
+                       ps (vec parents)
+                       exported (set (remove nil? (cons base ps)))
+                       raw-ids (set (filter uuid? (raw-parents h)))]
                    (cond
                      (not (uuid? id))
                      (mismatch! {:entry id :reason :invalid-id})
@@ -1347,6 +1544,10 @@
                      (mismatch! {:entry id :reason :no-base})
                      (or (not= (count ps) (count (distinct ps))) (some #{base} ps))
                      (mismatch! {:entry id :reason :duplicate-parent})
+                     (not (every? raw-ids exported))
+                     (mismatch! {:entry id :reason :parent-not-in-meta})
+                     (and (not commit-graph?) (seq exported))
+                     (mismatch! {:entry id :reason :parents-without-commit-graph})
                      (and base (nil? bstate))
                      (mismatch! {:entry id :reason :base-not-open :base base})
                      (some #(nil? (.get open %)) ps)
@@ -1355,50 +1556,95 @@
                      (not (and (int? children) (>= (long children) 0)))
                      (mismatch! {:entry id :reason :invalid-children}))
                    (when (uuid? id) (.intern seen id))
-                   (vreset! cur {:header h
-                                 :eavt (if full? (dig/accumulator) (or (:eavt bstate) (dig/accumulator)))
-                                 :temporal-eavt (when history?
-                                                  (if full? (dig/accumulator)
-                                                      (or (:temporal-eavt bstate) (dig/accumulator))))
-                                 :schema-hash (if schema (schema-hash schema) (:schema-hash bstate))
-                                 :sec-attrs (if schema
-                                              (secondary-only-attrs schema (:ident-ref-map h))
-                                              (:sec-attrs bstate))
-                                 :counts {:eavt+ 0 :eavt- 0 :temporal-eavt+ 0 :temporal-eavt- 0}
-                                 :required #{} :provided #{} :lost #{}})))
+                   (let [cuts (cuts-of h commit-graph?)
+                         sampled (get cut-sample id)]
+                     (vswap! st update :cuts + (count cuts))
+                     (doseq [{:keys [parent reason] :as s} sampled]
+                       (if (some #{[parent reason]} cuts)
+                         (vswap! cut-confirmed inc)
+                         (mismatch! {:entry id :reason :cut-edge-not-in-entry :cut s}))))
+                   (let [smeta (when schema {:schema schema :ident-ref-map (:ident-ref-map h)})]
+                     (vreset! cur {:header h
+                                   :eavt (if full? (dig/accumulator) (or (:eavt bstate) (dig/accumulator)))
+                                   :temporal-eavt (when history?
+                                                    (if full? (dig/accumulator)
+                                                        (or (:temporal-eavt bstate) (dig/accumulator))))
+                                   :schema-hash (if smeta (schema-hash smeta) (:schema-hash bstate))
+                                   :sec-attrs (if smeta
+                                                (secondary-only-attrs schema (:ident-ref-map h))
+                                                (:sec-attrs bstate))
+                                   :counts {:eavt+ 0 :eavt- 0 :temporal-eavt+ 0 :temporal-eavt- 0}
+                                   :seen {}
+                                   :required #{} :historical #{} :provided #{} :lost #{}}))))
         in-entry? (fn [id what]
                     (or (= id (get-in @cur [:header :id]))
                         (do (mismatch! {:entry id :reason :part-outside-its-entry :item what}) false)))
         part! (fn [{:keys [id index op datoms]}]
                 (when (in-entry? id :datoms)
-                  (cond
-                    (not (and (known-index index) (or history? (= :eavt index))))
-                    (mismatch! {:entry id :reason :unknown-index :index index})
-                    (not (known-op op))
-                    (mismatch! {:entry id :reason :unknown-op :op op})
-                    (and (= :remove op) (get-in @cur [:header :full?]))
-                    (mismatch! {:entry id :reason :removal-in-full-state})
-                    :else
-                    (let [sec-attrs (:sec-attrs @cur)
-                          ck (keyword (str (name index) (if (= :add op) "+" "-")))]
-                      (vswap! cur (fn [c]
-                                    (-> c
-                                        (update index (fn [acc] (reduce (if (= op :remove) subtract-tuple add-tuple)
-                                                                        (or acc (dig/accumulator)) datoms)))
-                                        (update-in [:counts ck] + (count datoms))
-                                        (cond-> (and (= :eavt index) (= :add op) (seq sec-attrs))
-                                          (update :required into
-                                                  (keep (fn [[_ a v]] (when (contains? sec-attrs a) v)))
-                                                  datoms)))))))))
+                  (let [full? (get-in @cur [:header :full?])]
+                    (cond
+                      (not (and (known-index index) (or history? (= :eavt index))))
+                      (mismatch! {:entry id :reason :unknown-index :index index})
+                      (not (known-op op))
+                      (mismatch! {:entry id :reason :unknown-op :op op})
+                      (and (= :remove op) full?)
+                      (mismatch! {:entry id :reason :removal-in-full-state})
+                      (not (sequential? datoms))
+                      (mismatch! {:entry id :reason :invalid-datoms})
+                      (some #(not (tuple-ok? index %)) datoms)
+                      (mismatch! {:entry id :reason :invalid-tuple
+                                  :tuple (first (remove #(tuple-ok? index %) datoms))})
+                      :else
+                      (let [sec-attrs (:sec-attrs @cur)
+                            ck (keyword (str (name index) (if (= :add op) "+" "-")))
+                            other (if (= :add op) :remove :add)
+                            ;; a non-full entry's difference: no tuple both
+                            ;; added to and removed from one index
+                            clash (when-not full?
+                                    (let [^java.util.Set o (get-in @cur [:seen [index other]])]
+                                      (when o (first (filter #(.contains o %) datoms)))))
+                            sec (fn [pred] (keep (fn [[e a v _ added]]
+                                                   (when (and (contains? sec-attrs a) (pred added)) [e a v]))
+                                                 datoms))]
+                        (when clash
+                          (mismatch! {:entry id :reason :added-and-removed :index index :tuple clash}))
+                        (vswap! cur (fn [c]
+                                      (cond-> (-> c
+                                                  (update index (fn [acc] (reduce (if (= op :remove) subtract-tuple add-tuple)
+                                                                                  (or acc (dig/accumulator)) datoms)))
+                                                  (update-in [:counts ck] + (count datoms)))
+                                        (not full?)
+                                        (update-in [:seen [index op]]
+                                                   (fn [^java.util.Set s]
+                                                     (let [s (or s (java.util.HashSet.))]
+                                                       (.addAll ^java.util.Set s ^java.util.Collection datoms)
+                                                       s)))
+                                        (and (= :eavt index) (= :add op) (seq sec-attrs))
+                                        (update :required into (sec (constantly true)))
+                                        (and full? (= :temporal-eavt index) (= :add op) (seq sec-attrs))
+                                        (update :historical into (sec true?))))))))))
         values! (fn [{:keys [id values]}]
                   (when (in-entry? id :secondary-only)
                     (doseq [[h v] values]
-                      (when-not (= h (sec/secondary-only-hash v))
+                      (when-not (and (string? h) (= h (sec/secondary-only-hash v)))
                         (mismatch! {:entry id :reason :secondary-only-hash :hash h})))
                     (vswap! cur update :provided into (map first) values)))
         lost! (fn [{:keys [id items]}]
                 (when (in-entry? id :secondary-only-lost)
-                  (vswap! cur update :lost into (map #(nth % 2)) items)))
+                  (doseq [item items]
+                    (if-not (loss-ok? item)
+                      (mismatch! {:entry id :reason :invalid-loss :item item})
+                      (let [[e a h reason] item
+                            eah [e a h]
+                            {:keys [required historical]} @cur]
+                        (if (= :superseded reason)
+                          (when-not (and (contains? historical eah) (not (contains? required eah)))
+                            (mismatch! {:entry id :reason :secondary-only-loss-unmatched :item item}))
+                          (when-not (contains? required eah)
+                            (mismatch! {:entry id :reason :secondary-only-loss-unmatched :item item})))
+                        (vswap! st update :losses inc)
+                        (when-not (= :superseded reason)
+                          (vswap! cur update :lost conj eah)))))))
         finish! (fn [{:keys [id digest counts]}]
                   (let [{:keys [header required provided lost] :as c} @cur
                         k (long (:entries @st))]
@@ -1408,35 +1654,41 @@
                       (mismatch! {:entry id :reason :end-without-entry})
                       (let [folded (state-digest (:eavt c) (when history? (:temporal-eavt c))
                                                  (:schema-hash c) (:max-tx header) (:max-eid header))]
-                        (when (:full? header) (vswap! st update :full inc))
+                        (when (:full? header) (vswap! st update :full conj id))
                         (when-not (= folded digest)
                           (mismatch! {:entry id :reason :fold :stated digest :folded folded}))
                         (when-not (= counts (:counts c))
                           (mismatch! {:entry id :reason :entry-counts :stated counts :found (:counts c)}))
-                        (when-let [absent (seq (remove #(or (contains? provided %) (contains? lost %)) required))]
+                        (when-let [absent (seq (remove (fn [[_ _ h :as eah]]
+                                                         (or (contains? provided h) (contains? lost eah)))
+                                                       required))]
                           (mismatch! {:entry id :reason :secondary-only-missing
-                                      :hashes (vec (take 10 absent))}))
-                        (when-let [extra (seq (remove required provided))]
+                                      :datoms (vec (take 10 absent))}))
+                        (when-let [extra (seq (remove (into #{} (map peek) required) provided))]
                           (mismatch! {:entry id :reason :secondary-only-unrequired
                                       :hashes (vec (take 10 extra))}))
                         (when (contains? tips id) (vswap! st update :tips-seen conj id))
                         ;; the independent checks: the source commit's own record and trees
                         (when store
-                          (if-let [rec (source-record store view id)]
-                            (do
-                              (vswap! st update :compared inc)
-                              (when-let [fields (seq (field-differences store view header rec commit-graph?))]
-                                (mismatch! {:entry id :reason :source-fields :fields (vec fields)}))
-                              (when (or (zero? (mod k every)) (contains? tips id))
-                                (let [sets (record-sets rec store)
-                                      scanned (state-digest (scan-digest (:eavt sets))
-                                                            (when history? (scan-digest (:temporal-eavt sets)))
-                                                            (schema-hash (stored-schema store rec))
-                                                            (:max-tx rec) (:max-eid rec))]
-                                  (vswap! st update :checked inc)
-                                  (when-not (= scanned digest)
-                                    (mismatch! {:entry id :reason :source :stated digest :source scanned})))))
-                            (vswap! st update :unavailable inc)))
+                          (let [[status rec] (source-lookup store view id)]
+                            (case status
+                              :absent (vswap! st update :unavailable inc)
+                              :malformed (mismatch! {:entry id :reason :source-record-malformed :found rec})
+                              :ok
+                              (do
+                                (vswap! st update :compared inc)
+                                (when-let [fields (seq (field-differences store view header rec (:schema-hash c)
+                                                                          source-schema-hash commit-graph?))]
+                                  (mismatch! {:entry id :reason :source-fields :fields (vec fields)}))
+                                (when (or (zero? (mod k every)) (contains? tips id))
+                                  (let [sets (record-sets rec store)
+                                        scanned (state-digest (scan-digest (:eavt sets))
+                                                              (when history? (scan-digest (:temporal-eavt sets)))
+                                                              (source-schema-hash rec)
+                                                              (:max-tx rec) (:max-eid rec))]
+                                    (vswap! st update :checked inc)
+                                    (when-not (= scanned digest)
+                                      (mismatch! {:entry id :reason :source :stated digest :source scanned}))))))))
                         (doseq [p (cons (:base header) (:parents header)) :when p]
                           (when-let [s (.get open p)]
                             (let [left (dec (long (:left s)))]
@@ -1460,36 +1712,55 @@
                       nil)
                     nil)
       (when @cur (mismatch! {:entry (get-in @cur [:header :id]) :reason :entry-not-closed}))
-      (let [{:keys [entries items full]} @st
-            stated (:counts manifest)]
-        (when-not (= {:commits entries :items items :full-states full}
+      (let [{:keys [entries items full cuts losses]} @st
+            stated (:counts manifest)
+            capped (fn [n] (min (long n) (long report-cap)))]
+        (when-not (= {:commits entries :items items :full-states (count full)}
                      (select-keys stated [:commits :items :full-states]))
           (mismatch! {:reason :manifest-counts :stated stated
-                      :found {:commits entries :items items :full-states full}})))
+                      :found {:commits entries :items items :full-states (count full)}}))
+        (when-not (= full (set (:roots manifest)))
+          (mismatch! {:reason :roots :stated (:roots manifest) :found (vec (sort-by str full))}))
+        (when-not (and (= cuts (:cut-edge-count rep))
+                       (= (count (:cut-edges rep)) (capped cuts) @cut-confirmed))
+          (mismatch! {:reason :cut-edge-count :stated (:cut-edge-count rep) :found cuts
+                      :sampled (count (:cut-edges rep)) :confirmed @cut-confirmed}))
+        (when-not (and (= losses (:secondary-only-unexported-count rep))
+                       (= (count (:secondary-only-unexported rep)) (capped losses)))
+          (mismatch! {:reason :secondary-only-loss-count :stated (:secondary-only-unexported-count rep)
+                      :found losses})))
       (when-let [absent (seq (remove (:tips-seen @st) tips))]
         (mismatch! {:reason :missing-entries :commits (vec (sort-by str absent))}))
       (when (pos? (.size open))
         (mismatch! {:reason :children-not-written :commits (vec (sort-by str (keys open)))}))
+      (when store
+        (doseq [{:keys [id commit] :as p} (get-in manifest [:report :skipped-pins])]
+          (when-not (= :absent (first (source-lookup store view commit)))
+            (mismatch! {:reason :skipped-pin-present :pin id :commit commit :skipped p}))))
       (catch clojure.lang.ExceptionInfo e
         (if (= :verify/corrupt-chunk (:error (ex-data e)))
           (mismatch! (assoc (ex-data e) :reason :chunk :message (.getMessage e)))
           (throw e))))
     (let [{:keys [entries compared checked unavailable mismatch open-max]} @st
-          heads-same? (and (empty? (:missing heads-diff)) (empty? (:differs heads-diff)))
+          same? (fn [d] (and (empty? (:missing d)) (empty? (:differs d))))
           comparison (cond (nil? store) :none
                            (and (pos? (long compared)) (zero? (long unavailable))) :complete
                            :else :incomplete)]
       {:ok? (boolean
              (and (nil? mismatch)
                   (or (nil? store)
-                      (and (pos? (long compared))
+                      (and (nil? config-diff)
+                           (pos? (long compared))
                            (or (= :complete comparison) (:allow-unavailable? opts))
-                           (or heads-same? (:allow-head-changes? opts))))))
+                           (or (same? heads-diff) (:allow-head-changes? opts))
+                           (or (nil? pins-diff) (same? pins-diff) (:allow-pin-changes? opts))))))
        :source-comparison comparison
        :entries entries
        :compared compared
        :checked checked
        :unavailable unavailable
+       :config config-diff
        :heads heads-diff
+       :pins (if pins? pins-diff :not-exported)
        :max-open open-max
        :first-mismatch mismatch})))
