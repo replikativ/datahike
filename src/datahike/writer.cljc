@@ -8,6 +8,7 @@
             [datahike.store :as ds]
             [datahike.writing :as w]
             [datahike.tx-preds :as txp]
+            #?(:cljs [is.simm.partial-cps.async :as pa :include-macros true])
             #?(:clj [datahike.backfill.capture :as capture])
             #?(:clj [datahike.backfill.journal :as journal])
             #?(:clj [datahike.backfill.runtime :as avet-runtime])
@@ -257,6 +258,12 @@
                    (enqueue-avet-cancel! runtime queue id))))
              (catch Throwable cleanup-error
                (log/error :datahike/avet-commit-hook-cleanup-failed {:error cleanup-error}))))))))
+
+#?(:cljs
+   (defn- checked-attempt [op-fn db args]
+     (pa/async
+      (let [report (dt/delivered! (pa/await (apply op-fn db args)) {:op :transact/evaluation})]
+        (pa/await (txp/check-report report true))))))
 
 (defn create-thread
   "Creates new transaction thread.
@@ -566,10 +573,8 @@
                                              :cljs (if (::suspendable (meta op-fn))
                                                      ;; Keep this turn until evaluation settles. An
                                                      ;; ordinary channel result starts a background task.
-                                                     (let [expr (apply op-fn old args)
-                                                           report (<?- (dt/pcps->chan expr :transact/evaluation))]
-                                                       (dt/call-reporting-foreign-throws
-                                                        #(txp/check-report report true) {:op op}))
+                                                     (<?- (dt/pcps->chan (checked-attempt op-fn old args)
+                                                                         :transact/evaluation))
                                                      (apply op-fn old args)))))
                               ;; Catch all Throwables to handle AssertionError and other Errors
                               ;; These should crash the writer, but we deliver to callback first to prevent hangs

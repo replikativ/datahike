@@ -29,17 +29,67 @@ an empty database. Inspect the durable head before retrying.
 | Retraction | Facts, attributes, entities and component cascades. Incoming references require an indexed reverse lookup. |
 | Schema | Renames, cardinality, indexing and backfill, uniqueness, history and derived tuples. Existing backfill permission still applies. |
 | Valid time | Check the final window on every affected transaction entity, including explicit edits of the current transaction. |
-| Purge | Fact, attribute, entity and history cutoff. See the tuple restriction below. |
-| Entity specifications | Check required attributes against the final entity, including inherited data and later retractions. Entity predicates require resident evaluation. |
-| Extensions | Transaction functions, installed operations, preparation hooks, custom clocks and full database predicates are refused. A synchronous predicate declared with `datahike.tx-preds/delta-predicate` receives only transaction data, metadata, tempids and operation kinds. It must throw to reject. |
-| Storage | Plain and buffered persistent sorted indexes. Secondary indexes and deprecated online GC are refused. |
+| Purge | Fact, attribute, entity and history cutoff, including partial composite sources and incoming references. |
+| Entity specifications | Check required attributes against the final entity, including inherited data and later retractions. JVM entity predicates remain unavailable in CLJS. |
+| Extensions | Local transaction functions, installed operations, full-report predicates, preparation hooks and custom clocks. See below for reads that may suspend. |
+| Storage | Plain and buffered persistent sorted indexes. Secondary schema declarations and immutable local adapters work. Durable generations, transient adapters, background index builds, secondary-only values and deprecated online GC require a different writer or configuration. |
 
-These restrictions apply **even on a warm cache**. Unsupported operations
-return an error with `:error :transact/unsupported-async` and `:operation`.
-The writer never silently skips a mandatory predicate. A callback that
-captures its own DB handle is responsible for avoiding synchronous reads.
-For existing applications, check extension use before upgrading. Keep a
-transaction on a JVM writer if it needs resident-only extensions.
+Unsupported operations fail with `:error :transact/unsupported-async` and
+`:operation` even when all pages are resident. CLJS does not instantiate
+or restore JVM index adapters. A declaration alone does not build an index.
+
+## Local functions and predicates
+
+An existing synchronous function still returns ordinary transaction data.
+A synchronous read needs resident pages or a synchronous store. If that
+read fails, the writer rejects the attempt and propagates the error.
+It never restarts a callback just to load a page.
+
+For a read that may miss, define one function in a CLJC file. The macro
+binds `sync?` in its body. JVM execution and synchronous CLJS `with` and
+`db-with` use direct reads. The local CLJS writer awaits missing pages.
+
+```clojure
+(ns example.score
+  (:require [datahike.api :as d #?@(:cljs [:include-macros true])]
+            [is.simm.partial-cps.async :as pa #?@(:cljs [:include-macros true])]))
+
+(d/def-tx-fn increment-by [db eid n]
+  (let [m (pa/await (d/pull db {:selector [:score] :eid eid :sync? sync?}))]
+    [[:db/add eid :score (+ (:score m) n)]]))
+
+(defn increment! [conn eid]
+  (d/transact! conn [[:db.fn/call increment-by eid 1]]))
+```
+
+For a query use the request map `(pa/await (d/q {:query q :args [db] :sync? sync?}))`.
+The function sees earlier operations in this attempt. Its database handle
+is valid only during the call. Do not retain it, mutate it or use it for
+a nested `with`. Return additional transaction data, including nested calls.
+`:db.fn/call-with-tempids` supplies the current tempid map immediately after
+the database argument. An installed keyword operation resolves `:db/fn` on
+the same basis. This requires a store that can retain that function value.
+There is no new serialization or remote execution of closures.
+
+For CLJS-only callbacks, `(d/async-tx-fn f)` expects `f` to return a
+partial-cps expression such as `(pa/async ...)`. A direct call fails with
+`:transact/async-callback`. Use `(d/async-tx-fn direct f)` to provide a
+synchronous implementation too. A Promise or core.async channel is not a
+partial-cps expression. An unmarked deferred result fails the transaction.
+
+Store-level predicates registered via `datahike.tx-preds/register-tx-pred!`
+receive the complete resolved report, including `:db-before`, `:db-after`
+and `:datahike/tx-ops`. Throw to veto. Returning false is a successful
+return under the existing contract. The local writer waits for each
+predicate before publishing. Use the same macro or wrapper to await reads.
+`datahike.tx-preds/delta-predicate` limits a synchronous predicate's input
+to transaction data, metadata, tempids and operation kinds. The internal
+exclusive-writer preparation hook receives the immutable pre-transaction
+database instead of an open transaction.
+
+Keep all callbacks free of external effects. Upsert resolution or a
+confirmed head conflict can repeat an attempt on a different basis.
+A callback that never settles blocks the writer queue.
 
 ## Publication and recovery
 
@@ -83,14 +133,13 @@ A lookup reference later in that transaction can use the new identity.
 The baseline could finish with an unflushed tuple. The regression asserts
 the expected value independently of the baseline.
 
-Purge bypasses ordinary retractions. In the resident evaluator, purging
-one source can leave that value in a surviving composite, including a
-unique key. The same issue occurs when purging the target of a reference
-used in another entity’s composite. The local CLJS writer rejects those
-cases with `:transact/unsupported-async` and operation
-`:partial-tuple-purge`. It can purge a complete entity with its own
-tuples if no incoming reference is a tuple source. The resident behavior
-remains an open issue.
+A source purge removes every matching occurrence in composite history.
+Purging a referenced entity also checks former owners, even when the
+source attribute no longer has history. This may scan the history of
+each composite containing a reference. After component cascades finish,
+surviving owners derive their new keys from the remaining source facts.
+A uniqueness conflict rejects the whole attempt. Purge updates the
+database hash once per removed assertion, including superseded values.
 
 A cutoff purge compares the full temporal and current indexes in memory.
 It preserves reasserted values and never follows a historical edge to delete a live child. Awaiting reads

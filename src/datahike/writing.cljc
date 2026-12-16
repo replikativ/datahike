@@ -19,6 +19,7 @@
             [datahike.index.secondary :as sec]
             [datahike.store :as ds]
             [datahike.tools :as dt]
+            #?(:cljs [datahike.tx-fn :as txf])
             [datahike.core :as core]
             [datahike.query :as dq]
             [datahike.config :as dc]
@@ -2264,17 +2265,27 @@
                    (cond
                      (not= :datahike.index/persistent-set (:index config)) :index
                      (get-in config [:online-gc :enabled?]) :online-gc
-                     (or (seq (:secondary-indices old)) (seq (:secondary-index-keys old))
-                         (seq (get-in old [:rschema :db.secondary/index]))) :secondary-index
-                     (contains? args :datahike.writer/prepare-tx-data) :prepare-tx-data)]
+                     ;; Immutable local adapters can participate in a speculative db.
+                     ;; A transient adapter or durable generation needs an owner
+                     ;; that can roll back after suspension and predicate rejection.
+                     (or (seq (:secondary-index-keys old))
+                         (some (fn [ids]
+                                 (some #(= :building (get-in old [:schema % :db.secondary/status])) ids))
+                               (vals (get-in old [:rschema :db.secondary/index])))
+                         (some #(or (sec/durable-secondary? %)
+                                    (satisfies? sec/ITransientSecondaryIndex %))
+                               (vals (:secondary-indices old)))) :secondary-index)]
           (throw (ex-info "Operation needs a resident transaction evaluator"
                           {:error :transact/unsupported-async :operation unsupported}))))
       (let [storage (get-in old [:store :storage])
             attempt (when storage (attempt-storage storage))
+            tx-data (if-let [prepare (:datahike.writer/prepare-tx-data args)]
+                      (pa/await (txf/invoke prepare [old] true))
+                      (:tx-data args))
             initial (cond-> (core/initial-report old tx-meta)
                       attempt (update :db-after bind-primary-storage attempt))
             report (pa/await (dbtx/transact-tx-data-internal
-                              initial (:tx-data args) tx-options nil {:sync? false}))]
+                              initial tx-data tx-options nil {:sync? false}))]
         (when (and attempt (seq @(:pending-writes attempt)))
           (throw (ex-info "Unexpected index flush during evaluation"
                           {:error :transact/premature-flush})))

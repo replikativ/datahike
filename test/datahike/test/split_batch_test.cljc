@@ -25,10 +25,14 @@
                    (pa/invoke-continuation resolve true)
                    (pa/invoke-continuation reject (ex-info "A was never drained" {})))))))
 
-(defn- observed-transact [followers attempts drained evaluating deadline]
+(defn- observed-transact [followers attempts calls drained evaluating deadline]
   (with-meta
     (fn [db args]
-      (let [n (last (first (:tx-data args)))]
+      (let [n (last (first (:tx-data args)))
+            record (fn [basis]
+                     (swap! calls conj [n (values basis)])
+                     (:tx-data args))
+            args (assoc args :tx-data [[:db.fn/call record]])]
         (swap! attempts conj [n (values db)])
         ;; Enqueue B and C synchronously inside A. With max-batch 2, B
         ;; descends from A and C must open an independent batch.
@@ -71,9 +75,10 @@
 (defn- compete [cfg retries drained resume deadline]
   (a/go
     (let [attempts (atom [])
+          calls (atom [])
           followers (atom nil)
           evaluating (a/promise-chan)
-          observe (observed-transact followers attempts drained evaluating deadline)
+          observe (observed-transact followers attempts calls drained evaluating deadline)
           conn (with-redefs [writer/default-write-fn-map (assoc writer/default-write-fn-map 'transact! observe)]
                  (d/connect cfg))
           registry (atom {})
@@ -114,6 +119,7 @@
                              (apply concat (repeat retries [[1 [0]] [2 [0 1]]]))
                              [[3 (if replay? [0 1 2] [0])]])
                      @attempts))
+              (is (= @attempts @calls) "the function ran once per attempt on the replay basis")
               ;; A third connection reads storage, independent of either
               ;; writer's published in-memory database.
               (binding [connections/*connections* (atom {})]

@@ -19,6 +19,7 @@
    [datahike.dependency-tracking :as tracking]
    [datahike.bitemporal.platform :as bp]
    [datahike.constants :refer [tx0 e0 emax txmax]]
+   #?(:cljs [datahike.tx-fn :as txf])
    [datahike.tools :refer [get-date date->epoch-ms]]
    [replikativ.logging :as log]
    [datahike.schema :as ds]
@@ -262,8 +263,9 @@
    (defn- tx-instant [db opts]
      (if opts
        (async
-        (when-not (identical? default-clock next-tx-instant) (unsupported! :custom-clock))
-        (allocate-instant (date->epoch-ms (get-date)) (pa/await (last-tx-instant db opts))))
+        (if (identical? default-clock next-tx-instant)
+          (allocate-instant (date->epoch-ms (get-date)) (pa/await (last-tx-instant db opts)))
+          (pa/await (txf/invoke next-tx-instant [db] opts))))
        (next-tx-instant db))))
 
 #?(:clj
@@ -740,10 +742,10 @@
                   acc)))
              (reduce-kv step init entries))))
 
-(defn- tuple-value [db e tuple #?@(:cljs [opts])]
+(defn- first-attribute-value [db e attr #?@(:cljs [opts])]
   (async+sync
    #?(:clj true :cljs (nil? opts))
-   (:v (first (pa/await (dbi/datoms db :eavt [e tuple] #?@(:cljs [opts])))))))
+   (:v (first (pa/await (dbi/datoms db :eavt [e attr] #?@(:cljs [opts])))))))
 
 (defn- queue-tuples [queue tuples db e v #?@(:cljs [opts])]
   (reduce-map-entries
@@ -751,7 +753,7 @@
      (async+sync
       #?(:clj true :cljs (nil? opts))
       (let [current (or (get queue tuple)
-                        (pa/await (tuple-value db e tuple #?@(:cljs [opts])))
+                        (pa/await (first-attribute-value db e tuple #?@(:cljs [opts])))
                         (vec (repeat (count (get-in (dbi/-schema db) [tuple :db/tupleAttrs])) nil)))]
         (assoc queue tuple (assoc current idx v)))))
    queue tuples #?@(:cljs [opts])))
@@ -1382,11 +1384,14 @@
                      {:error :transact/attr-pred-unresolved :attribute a-ident :pred p :context ctx}))))))
 
 #?(:cljs
-   (defn- check-suspendable-attr! [db a]
+   (defn- check-suspendable-attr! [db a v]
      (let [ident (dbu/attr-ident db a)]
        (cond
          (and (ds/entity-spec-attr? ident) (not= :db.entity/attrs ident)) (unsupported! :entity-spec)
-         (or (= :db.secondary/only ident) (ds/secondary-index-attr? ident)) (unsupported! :secondary-index)))))
+         (or (= :db.secondary/only ident)
+             (= :db.secondary/building-since-tx ident)
+             (and (= :db.secondary/status ident) (= :building v))
+             (dbu/secondary-only? db ident)) (unsupported! :secondary-index)))))
 
 (defn- transact-add #?(:cljs ([report ent] (transact-add report ent nil)))
   ([{:keys [db-after] :as report} [_ e a v tx :as ent] #?@(:cljs [opts])]
@@ -1399,7 +1404,7 @@
           db db-after
           e (pa/await (dbu/entid-strict db e #?@(:cljs [nil opts])))
           a-ident (if attribute-refs? (dbi/ident-for db a :error-on-missing) a)
-          #?@(:cljs [_ (when opts (check-suspendable-attr! db a))])
+          #?@(:cljs [_ (when opts (check-suspendable-attr! db a v))])
           _ (enforce-attr-constraints db a-ident v ent)
           v (if (dbu/ref? db a-ident) (pa/await (dbu/entid-strict db v #?@(:cljs [nil opts]))) v)
           new-datom (datom e a v tx)
@@ -1465,7 +1470,7 @@
           :else (pa/await (transact-report report new-datom upsert? old #?@(:cljs [opts])))))))))
 
 (defn- transact-retract-datom [report ^Datom d keep-tx-id #?@(:cljs [opts])]
-  #?(:cljs (when opts (check-suspendable-attr! (:db-after report) (:a d))))
+  #?(:cljs (when opts (check-suspendable-attr! (:db-after report) (:a d) (:v d))))
   (let [txid (or (and keep-tx-id (datom-tx d)) (current-tx report))]
     (transact-report report (datom (.-e d) (.-a d) (.-v d) txid false)
                      false ::not-looked-up #?@(:cljs [opts]))))
@@ -1479,29 +1484,19 @@
      (some (fn [^Datom x] (when (zero? (dd/cmp-temporal-datoms-eavt-quick probe x)) x))
            (pa/await (exact-slice (:temporal-eavt db) d d #?@(:cljs [opts])))))))
 
-(defn- purge-current-row [db ^Datom d #?@(:cljs [opts])]
-  (cond
-    #?@(:cljs [opts (current-datom db (.-e d) (.-a d) (.-v d) opts)])
-    :else (first (dbi/search db [(.-e d) (.-a d) (.-v d)]))))
-
-(defn- purge-history-row [db ^Datom d #?@(:cljs [opts])]
-  (cond
-    #?@(:cljs [opts (temporal-entry db d (datom-added d) opts)])
-    :else (first (dbs/search-temporal-indices db [(.-e d) (.-a d) (.-v d) (.-tx d)]))))
-
 (defn- with-temporal-datom
   "Purge `datom` from history and, when `purge-current?`, the current datom
-   with its `[e a v]`."
+   for that exact assertion."
   [db ^Datom datom purge-current? #?@(:cljs [opts])]
   (async+sync
    #?(:clj true :cljs (nil? opts))
    (let [{a-ident :ident} (dbu/attr-info db (.-a datom) :error-on-missing)
          indexing? (dbu/indexing? db a-ident)
          schema? (or (ds/schema-attr? a-ident) (ds/entity-spec-attr? a-ident))
-         current-datom ^Datom (when purge-current?
-                                (pa/await (purge-current-row db datom #?@(:cljs [opts]))))
-         history-datom ^Datom (pa/await (purge-history-row db datom #?@(:cljs [opts])))
-         current? (not (nil? current-datom))
+         current-datom ^Datom (when (and purge-current? (datom-added datom))
+                                (pa/await (current-datom db (.-e datom) (.-a datom) (.-v datom) #?@(:cljs [opts]))))
+         history-datom ^Datom (pa/await (temporal-entry db datom (datom-added datom) #?@(:cljs [opts])))
+         current? (and current-datom (= (datom-tx current-datom) (datom-tx datom)))
          history? (not (nil? history-datom))
          op-count (:op-count db)
          has-secondary? (seq (get-in db [:rschema :db.secondary/index a-ident]))]
@@ -1512,7 +1507,10 @@
        (and current? (effects/enabled? db)) (effects/emit a-ident :current :remove current-datom nil)
        current? (write-index :aevt di/-remove opts current-datom :aevt op-count)
        (and current? indexing?) (write-index :avet di/-remove opts current-datom :avet op-count)
-       current? (update :hash - (hash current-datom))
+       ;; The database hash counts each assertion in current ∪ history
+       ;; once, including a superseded value, never a retraction.
+       (or current? (and history? (datom-added history-datom)))
+       (update :hash - (hash datom))
       ;; Secondary indices represent current state only; emit a retraction
       ;; event so they drop the purged datom. Skip when the datom was only
       ;; in history (already retracted earlier — never reached the secondary).
@@ -1759,6 +1757,18 @@
     :db.purge/attribute
     :db.history.purge/before})
 
+(defn- rebuild-tuple [db owner tuple #?@(:cljs [opts])]
+  ;; Wait for the entire component cascade. An owner or another source
+  ;; of the same tuple may itself be purged before the flush.
+  (async+sync
+   #?(:clj true :cljs (nil? opts))
+   (loop [attrs (seq (get-in (dbi/-schema db) [tuple :db/tupleAttrs])) values []]
+     (if-let [attr (first attrs)]
+       (let [value (pa/await (first-attribute-value db owner (dbu/attr-ref-or-ident db attr)
+                                                    #?@(:cljs [opts])))]
+         (recur (next attrs) (conj values value)))
+       values))))
+
 (defn flush-tuples
   "Emit only changed composite values. Generated operations carry ::internal
    so ordinary input still cannot write a derived attribute directly."
@@ -1771,8 +1781,11 @@
          (fn [entities tuple value]
            (async+sync
             #?(:clj true :cljs (nil? opts))
-            (let [value (when-not (every? nil? value) value)
-                  current (pa/await (tuple-value db eid tuple #?@(:cljs [opts])))]
+            (let [value (if (= ::rebuild value)
+                          (pa/await (rebuild-tuple db eid tuple #?@(:cljs [opts])))
+                          value)
+                  value (when-not (every? nil? value) value)
+                  current (pa/await (first-attribute-value db eid tuple #?@(:cljs [opts])))]
               (cond
                 (= value current) entities
                 (nil? value) (conj entities ^::internal [:db/retract eid tuple current])
@@ -2066,7 +2079,10 @@
    (loop [r report remaining (seq rows)]
      (if-let [d (first remaining)]
        (let [db (:db-after r)
-             #?@(:cljs [_ (when opts (check-suspendable-attr! db (:a d)))])
+             #?@(:cljs [_ (when opts
+                            (check-suspendable-attr! db (:a d) (:v d))
+                            (when (ds/secondary-index-attr? (dbu/attr-ident db (:a d)))
+                              (unsupported! :secondary-index)))])
              after (pa/await (with-temporal-datom db d purge-current? #?@(:cljs [opts])))]
          (recur (assoc r ::as-written true :db-after after) (next remaining)))
        r))))
@@ -2097,6 +2113,40 @@
      ;; A historical link confers no ownership of the child today.
      [(pa/await (purge-rows report rows false #?@(:cljs [opts]))) []])))
 
+(defn- purge-composites
+  "Erase every derived occurrence of a purged value, then let the ordinary
+   tuple flush rebuild surviving owners. Source history may already be gone
+   (e.g. :db/noHistory), so an entity purge must inspect the ref-bearing
+   composites themselves, including references from former owners."
+  [report [e a v] #?@(:cljs [opts])]
+  (let [db (:db-after report)
+        entity? (nil? a)
+        attrs (if entity? (dbi/-attrs-by db :db.type/ref) [a])
+        slots (reduce (fn [m attr]
+                        (reduce-kv (fn [m tuple i] (update m tuple (fnil conj []) i))
+                                   m (dbu/attr-props db attr :db/attrTuples))) {} attrs)
+        target (if entity? e v)]
+    (reduce-map-entries
+     (fn [r tuple positions]
+       (async+sync
+        #?(:clj true :cljs (nil? opts))
+        (let [current (:db-after r)
+              history (HistoricalDB. current (volatile! nil))
+              key (dbu/attr-ref-or-ident current tuple)
+              rows (pa/await (dbi/datoms history (if entity? :aevt :eavt)
+                                         (if entity? [key] [e key]) #?@(:cljs [opts])))
+              matches (filterv (fn [d]
+                                 (some (fn [i]
+                                         (let [slot (nth (:v d) i)]
+                                           (and (some? slot) (or (nil? target) (zero? (dd/compare-value target slot))))))
+                                       positions)) rows)
+              cleaned (pa/await (purge-rows r matches true #?@(:cljs [opts])))]
+          ;; Datom equality ignores time and polarity. Coalesce owners in
+          ;; the queue only after erasing every matching historical row.
+          (reduce (fn [acc d] (assoc-in acc [::queued-tuples (:e d) tuple] ::rebuild))
+                  cleaned matches))))
+     report slots #?@(:cljs [opts]))))
+
 (defn- purge [db report [op eid attr value :as op-vec] #?@(:cljs [opts])]
   (async+sync
    #?(:clj true :cljs (nil? opts))
@@ -2121,16 +2171,11 @@
                          :else [e a])
                outgoing (pa/await (removal-datoms history pattern #?@(:cljs [opts])))
                incoming (when entity? (pa/await (incoming-refs history e #?@(:cljs [opts]))))]
-           ;; Purge bypasses the normal tuple queue. A whole entity loses
-           ;; its derived values too, but a surviving entity could retain
-           ;; the erased value in a composite identity or in its history.
-           #?(:cljs
-              (when (and opts (some #(dbu/tuple-source? db (:a %))
-                                    (if entity? incoming outgoing)))
-                (throw (ex-info "Cannot partially purge a composite tuple source"
-                                {:error :transact/unsupported-async :operation :partial-tuple-purge}))))
-           [(pa/await (purge-rows report (concat outgoing incoming) true #?@(:cljs [opts])))
-            (if single? [] (purge-components history outgoing))])
+           (let [r (pa/await (purge-rows report (concat outgoing incoming) true #?@(:cljs [opts])))]
+             [(if (seq (dbi/-attrs-by db :db/attrTuples))
+                (pa/await (purge-composites r pattern #?@(:cljs [opts])))
+                r)
+              (if single? [] (purge-components history outgoing))]))
          (log/raise "Can't find entity with ID " eid " to be purged"
                     {:error :transact/purge :operation op :tx-data op-vec}))))))
 
@@ -2149,41 +2194,45 @@
                   {:error :transact/ensure :operation op :tx-data op-vec
                    :asserting-datoms rows})))))
 
-(defn- apply-other-op [db report op-vec]
-  (let [[op e a v] op-vec]
-    (case op
-      :db.ensure/preds (let [{:keys [db-after]} report
-                             preds (assert-preds db-after op-vec)]
-                         (if-not (empty? preds)
-                           (log/raise "Entity " e " failed predicates " preds " of spec " a
-                                      {:error :transact/ensure :operation op :tx-data op-vec})
-                           [report []]))
-
-      :db.fn/call (let [[_ f & args] op-vec]
-                    [report (apply f db args)])
-
-      ;; Like :db.fn/call, with this execution's allocated tempid bindings.
-      ;; Pass the immutable map so the callback can validate values on the
-      ;; writer basis before returning the operations that use those IDs.
-      :db.fn/call-with-tempids
-      (let [[_ f & args] op-vec]
-        [report (apply f db (:tempids report) args)])
-
-      (if (and (keyword? op)
-               (not (builtin-op? op)))
-        (if-some [ident (dbu/entid db op)]
-          (let [fun (-> (dbi/search db [ident :db/fn]) first :v)
-                args (next op-vec)]
-            (if (fn? fun)
-              [report (apply fun db args)]
-              (log/raise "Entity " op " expected to have :db/fn attribute with fn? value"
-                         {:error :transact/syntax, :operation :db.fn/call, :tx-data op-vec})))
-          (log/raise "Can’t find entity for transaction fn " op
-                     {:error :transact/syntax, :operation :db.fn/call, :tx-data op-vec}))
-        (log/raise (str "Unknown operation at " op-vec ", expected " (str/join "," builtin-op?)
-                        " or an ident corresponding to an installed transaction function"
-                        " (e.g. {:db/ident <keyword> :db/fn <Ifn>}, usage of :db/ident requires {:db/unique :db.unique/identity} in schema)")
-                   {:error :transact/syntax, :operation op, :tx-data op-vec})))))
+(defn- apply-other-op [db report [op e a :as op-vec] #?@(:cljs [opts])]
+  (async+sync
+   #?(:clj true :cljs (nil? opts))
+   (if (= op :db.ensure/preds)
+     (do
+       #?(:cljs (when opts (unsupported! :db.ensure/preds)))
+       (let [preds (assert-preds (:db-after report) op-vec)]
+         (when (seq preds)
+           (log/raise "Entity " e " failed predicates " preds " of spec " a
+                      {:error :transact/ensure :operation op :tx-data op-vec}))
+         [report []]))
+     (let [[f args]
+           (case op
+             :db.fn/call [e (nnext op-vec)]
+             :db.fn/call-with-tempids [e (cons (:tempids report) (nnext op-vec))]
+             (if (and (keyword? op) (not (builtin-op? op)))
+               (if-some [ident (pa/await (dbu/entid db op #?@(:cljs [nil opts])))]
+                 (let [f (pa/await (first-attribute-value db ident (dbu/attr-ref-or-ident db :db/fn) #?@(:cljs [opts])))]
+                   (when-not (fn? f)
+                     (log/raise "Entity " op " expected to have :db/fn attribute with fn? value"
+                                {:error :transact/syntax :operation :db.fn/call :tx-data op-vec}))
+                   [f (next op-vec)])
+                 (log/raise "Can’t find entity for transaction fn " op
+                            {:error :transact/syntax :operation :db.fn/call :tx-data op-vec}))
+               (log/raise "Unknown operation at " op-vec ", expected " (str/join "," builtin-op?)
+                          " or an ident corresponding to an installed transaction function"
+                          {:error :transact/syntax :operation op :tx-data op-vec})))
+           tx-data #?(:clj (apply f db args)
+                      :cljs (pa/await (txf/invoke f (cons db args) opts)))]
+       [report (if (and (seq tx-data) (seq (dbi/-attrs-by db :db.type/tuple)))
+                 ;; Preserve the existing single tuple flush for grouped
+                 ;; callback edits. Only purges bypass ordinary tuple writes
+                 ;; and require a boundary around their component cascade.
+                 (mapcat (fn [item]
+                           (if (and (sequential? item)
+                                    (#{:db/purge :db.purge/entity :db.purge/attribute} (first item)))
+                             [::flush-tuples item ::flush-tuples]
+                             [item])) tx-data)
+                 tx-data)]))))
 
 (defn apply-db-op
   #?(:cljs ([db report op-vec] (apply-db-op db report op-vec nil)))
@@ -2207,9 +2256,7 @@
        (:db/purge :db.purge/attribute :db.purge/entity :db.history.purge/before)
        (purge db report op-vec #?@(:cljs [opts]))
        :db.ensure/attrs (ensure-attrs report op-vec #?@(:cljs [opts]))
-       ;; Arbitrary user code may perform synchronous reads. Reject it before invocation.
-       #?(:clj (apply-other-op db report op-vec)
-          :cljs (if opts (unsupported! op) (apply-other-op db report op-vec)))))))
+       (apply-other-op db report op-vec #?@(:cljs [opts]))))))
 
 (defn- validate-cross-tx-vt-windows!
   "Cross-tx vf<vt guard. For each tx-entity that received a
@@ -3023,7 +3070,14 @@
                 (recur new-report (concat new-entities entities))))
 
             (sequential? entity)
-            (let [[op e a v] entity
+            (let [op (first entity)
+                  ;; Function arguments are opaque. Neither a string argument
+                  ;; nor a tuple attribute in this position is an EAV input.
+                  [_ e a v] (when (or (= :db/add op)
+                                      (and (builtin-op? op)
+                                           (not= :db.fn/call op)
+                                           (not= :db.fn/call-with-tempids op)))
+                              entity)
                   tuple? (dbu/tuple? db a)
                   ;; The first composite may be installed in this transaction.
                   ;; Schedule boundaries once before expanding the next map.

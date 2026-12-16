@@ -67,16 +67,19 @@ When something is added, it's typically marked *Experimental*. When the API cont
   The local writer now waits for cold index pages during evaluation and
   publication. The channel and Promise APIs are unchanged. Failed initial
   transactions and missing storage acknowledgements now reach callers.
-  Transaction functions, full database predicates, secondary indexes,
-  deprecated online GC and partial tuple purges can now fail even on
-  resident data. Review the [writer compatibility guide](doc/cljs-writer-compatibility.md)
-  before upgrading. (0.8.NNNN, [#1289])
+  Local functions and full-report predicates can use `d/def-tx-fn` or
+  `d/async-tx-fn` to await reads. Ordinary synchronous callbacks still need
+  resident data or synchronous storage. Review the [writer compatibility guide](doc/cljs-writer-compatibility.md)
+  for secondary index and deprecated online GC restrictions. (0.8.NNNN, [#1289])
 
 - **Transaction correctness** — A shared writer now rejects or retries all
   dependent commit groups after a head conflict. A history cutoff preserves
   live children moved between parents. Transactions validate explicit
   current-transaction time windows and tuple replacements, derive the first
   composite in its declaring transaction and resolve false-valued identities.
+  Partial purges remove derived tuple history, rebuild surviving identities
+  and adjust the database hash for removed historical assertions. Installed
+  transaction functions receive their arguments without tempid rewriting.
   (0.8.NNNN, [#1289])
 
 - **Resumable streaming import** — *Experimental.* `import-db`,

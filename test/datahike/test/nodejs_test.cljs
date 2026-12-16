@@ -70,6 +70,8 @@
             [datahike.test.async-query-test]
             [datahike.test.async-transaction-test]
             [datahike.test.model-test]
+            [datahike.test.tx-fn-test]
+            [datahike.test.tx-callback-test]
             [datahike.test.writer-release-test]
             [datahike.test.split-batch-test]
             [datahike.test.transaction-invariants-test]
@@ -1024,6 +1026,8 @@
                'datahike.test.async-query-test
                'datahike.test.async-transaction-test
                'datahike.test.model-test
+               'datahike.test.tx-fn-test
+               'datahike.test.tx-callback-test
                'datahike.test.writer-release-test
                'datahike.test.split-batch-test
                'datahike.test.transaction-invariants-test

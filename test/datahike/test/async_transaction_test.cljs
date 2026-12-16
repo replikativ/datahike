@@ -3,6 +3,7 @@
             [clojure.core.async :as a :refer [<!]]
             [datahike.api :as d]
             [datahike.db :as db]
+            [datahike.index.secondary :as sec]
             [datahike.db.transaction :as dbtx]
             [datahike.datom :as dd]
             [datahike.db.interface :as dbi]
@@ -119,10 +120,6 @@
     (<! (d/create-database cfg))
     (let [conn (<! (d/connect cfg {:sync? false}))]
       (try
-        (let [called (atom false)]
-          (txp/register-tx-pred! id (fn [_] (reset! called true)))
-          (is (= :tx-predicate (-> (<! (d/transact! conn [[:db/add 1 :score 999]])) ex-data :operation)))
-          (is (false? @called)))
         (txp/register-tx-pred!
          id (txp/delta-predicate
              (fn [report]
@@ -131,10 +128,6 @@
                (swap! calls conj (:datahike/tx-ops report))
                (when (some #(= 999 (:v %)) (:tx-data report))
                  (throw (ex-info "denied" {:error ::denied}))))))
-        (let [called (atom false)
-              denied (<! (d/transact! conn [[:db.fn/call (fn [_] (reset! called true) [])]]))]
-          (is (= :transact/unsupported-async (:error (ex-data denied))))
-          (is (false? @called)))
         (let [first-write (d/transact! conn [[:db/add 1 :score 3]])
               denied (d/transact! conn [[:db/add 1 :score 999]])
               next-write (d/transact! conn [[:db.fn/cas 1 :score 3 4]])
@@ -171,26 +164,21 @@
 
 (deftest-async resident-only-operations-are-refused-even-when-warm
   (let [src (fixture true)
-        attempted (atom false)
         req (request [[:db/add 17 :score 42]])]
     (doseq [[db args expected]
             [[(assoc-in src [:config :online-gc :enabled?] true) req :online-gc]
              [(assoc src :secondary-index-keys {:missing {}}) req :secondary-index]
-             [src (assoc req :datahike.writer/prepare-tx-data (fn [_] (reset! attempted true))) :prepare-tx-data]
-             [src (request [[:db.fn/call-with-tempids (fn [& _] (reset! attempted true))]]) :db.fn/call-with-tempids]
-             [src (request [[:app/installed 17]]) :app/installed]
              [src (request [(dd/datom 17 :db.entity/preds 'example/check (inc (:max-tx src)) true)]) :entity-spec]
              [src (request [[:db.ensure/preds 17 :constraint ['example/check]]]) :db.ensure/preds]
              [src (request [{:db/ident :guard :db.entity/preds ['example/check]}]) :entity-spec]
-             [src (request [[:db/add 17 :db.secondary/attrs [:score]]]) :secondary-index]]]
+             [src (request [[:db/add 17 :db.secondary/only true]]) :secondary-index]]]
       (let [result (<! (cold/run (w/transact-async db args)))]
         (is (= :transact/unsupported-async (:error (ex-data (:error result)))))
         (is (= expected (:operation (ex-data (:error result)))))))
-    (let [run (binding [dbtx/next-tx-instant (fn [_] (reset! attempted true))]
-                (cold/run (w/transact-async src req)))]
-      (is (= {:error :transact/unsupported-async :operation :custom-clock}
-             (ex-data (:error (<! run))))))
-    (is (false? @attempted))))
+    (let [stamp (js/Date. 2000000000000)
+          run (binding [dbtx/next-tx-instant (constantly stamp)]
+                (cold/run (w/transact-async src (dissoc req :tx-meta))))]
+      (is (= stamp (get-in (<! run) [:value :tx-meta :db/txInstant]))))))
 
 (defn- attribute [ident & [extra]]
   (merge {:db/ident ident :db/valueType :db.type/long
@@ -405,11 +393,7 @@
                   [:db.purge/attribute 10002 :owner]
                   ;; Incoming reference is a source on a surviving entity.
                   [:db.purge/entity 10001]]]
-        (let [{:keys [db]} (cold/restore-db snapshot)
-              {:keys [value error]} (<! (cold/run (w/transact-async db (request [op]))))]
-          (is (nil? value))
-          (is (= :transact/unsupported-async (:error (ex-data error))))
-          (is (= :partial-tuple-purge (:operation (ex-data error)))))))))
+        (<! (compare-transaction src snapshot (request [op]) nil))))))
 
 (deftest-async cold-required-attributes
   (doseq [refs? [false true]]
@@ -451,3 +435,35 @@
         (let [args (request ops)]
           (is (some #(and (= 10001 (:e %)) (= 77 (:v %))) (:tx-data (w/transact! src args))))
           (<! (compare-transaction src snapshot args nil)))))))
+
+(defrecord LocalIndex [events]
+  sec/ISecondaryIndex
+  (-search [_ _ _] nil)
+  (-estimate [_ _] 0)
+  (-can-order? [_ _ _] false)
+  (-slice-ordered [_ _ _ _ _ _] nil)
+  (-indexed-attrs [_] #{:amount})
+  (-transact [this report]
+    (update this :events conj [(:added? report) (get-in report [:datom :v])])))
+
+(deftest-async local-secondary-index
+  (let [src (schema-fixture false true)
+        decl {:db/ident :idx/local :db.secondary/type ::local :db.secondary/attrs [:amount]
+              :db.secondary/config {} :db.secondary/status :ready}
+        snapshot (cold/snapshot-db! src)
+        {:keys [db]} (cold/restore-db snapshot)
+        {:keys [error value]} (<! (cold/run (w/transact-async db (request [decl]))))]
+    (is (some? value) (str error))
+    (when value
+      (doseq [[basis ops] [[db [(assoc decl :db.secondary/status :building)]]
+                           [(assoc-in (:db-after value) [:schema :idx/local :db.secondary/status] :building)
+                            [[:db/add 10081 :amount 3]]]]]
+        (let [{:keys [error]} (<! (cold/run (w/transact-async basis (request ops))))]
+          (is (= :secondary-index (:operation (ex-data error))) (str error))))
+      (let [path [:secondary-indices :idx/local]
+            before (assoc-in (:db-after value) path (->LocalIndex []))
+            args (request [[:db/add 10081 :amount 3] [:db/retract 10081 :amount 3]])
+            {:keys [value error]} (<! (cold/run (w/transact-async before args)))]
+        (is (nil? error) (str error))
+        (is (= [[true 3] [false 3]] (:events (get-in (:db-after value) path))))
+        (is (empty? (:events (get-in before path))))))))

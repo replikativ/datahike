@@ -104,8 +104,20 @@
             (<! (k/dissoc (:frontend-store store) address opts))
             ;; Reject after the index operations have had a chance to mark
             ;; superseded nodes. A retry must still see the committed basis.
-            (txp/register-tx-pred! id (txp/delta-predicate (fn [_] (throw (ex-info "deny" {:error ::denied})))))
-            (is (= ::denied (:error (ex-data (<! (d/transact! conn [[:db/add 17 :age 999]]))))))
+            (txp/register-tx-pred!
+             id (d/async-tx-fn
+                 (fn [{:keys [db-after]}]
+                   (pa/async
+                    (let [person (pa/await (d/pull db-after {:selector [:age] :eid 17 :sync? false}))]
+                      (when (= 999 (:age person))
+                        (throw (ex-info "deny" {:error ::denied}))))))))
+            (let [change (d/async-tx-fn
+                          (fn [db]
+                            (pa/async
+                             (let [age (pa/await (d/q {:query '[:find ?age . :where [17 :age ?age]]
+                                                       :args [db] :sync? false}))]
+                               [[:db/cas 17 :age age 999]]))))]
+              (is (= ::denied (:error (ex-data (<! (d/transact! conn [[:db.fn/call change]])))))))
             (is (= before (state)))
             (is (= (:max-tx src) (:max-tx @(:wrapped-atom conn))))
             (txp/unregister-tx-pred! id)

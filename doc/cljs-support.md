@@ -237,8 +237,9 @@ creation and initialization are separate commits.
 
 Local `transact!` waits for missing index pages automatically. No
 `:sync?` option is needed. Pure `with` and `db-with` remain synchronous.
-Before upgrading, check the [local writer restrictions](cljs-writer-compatibility.md)
-on transaction functions, predicates, secondary indexes and online GC.
+Use [local transaction functions and predicates](cljs-writer-compatibility.md#local-functions-and-predicates)
+for reads that may suspend. Check the same guide for restrictions on
+secondary indexes and deprecated online GC.
 After an ambiguous publication error, reconnect and inspect the durable
 state before retrying.
 
