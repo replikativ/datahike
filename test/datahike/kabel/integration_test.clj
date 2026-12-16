@@ -259,6 +259,10 @@
       (is (instance? datahike.kabel.writer.KabelWriter
                      (:writer @(:wrapped-atom client-conn)))
           "Writer should be KabelWriter")
+      (is (= (k/get (:store @server-conn) [:header] nil {:sync? true})
+             (k/get (:store @(:wrapped-atom client-conn)) [:header] nil {:sync? true}))
+          "the store header is replicated with the nodes")
+      (is (some? (k/get (:store @server-conn) [:header] nil {:sync? true})))
 
       ;; =====================================================================
       ;; TRANSACTION VIA OFFICIAL API

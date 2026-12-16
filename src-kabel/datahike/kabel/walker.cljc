@@ -20,6 +20,7 @@
    - Server: pass `datahike-walk-fn` to `konserve-sync`'s `register-store!` `:walk-fn`.
    - Client: pass it (or `make-tiered-walk-fn`) to `perform-walk-sync`."
   (:require [datahike.gc :as gc]
+            [datahike.store-header :as sh]
             [konserve.core :as k]
             [org.replikativ.persistent-sorted-set.arrays :as arrays]
             #?@(:clj [[superv.async :refer [go-try- <?-]]]
@@ -199,6 +200,8 @@
    store whose keys don't fit the guess).
 
    The returned vector always includes:
+   - the store header `[:header]`, when the store has one, ahead of the pointer
+     cells;
    - `:branches` (the set of branch names) — so a subscriber knows every branch
      EXISTS via `(d/branches conn)` even when it didn't sync that branch's nodes.
    And for each IN-SCOPE branch:
@@ -246,6 +249,10 @@
              (let [addrs (<?- (walk-stored-db-async store stored-db))]
                (swap! nodes into addrs)))
            (recur (next bs)))))
+     ;; The store header travels with the nodes, ahead of every head, so a
+     ;; replica is a store a plain `connect` can check (0.9 format).
+     (when (<?- (k/exists? store sh/header-key))
+       (swap! nodes conj sh/header-key))
      ;; Reachable index nodes FIRST, mutable pointer cells LAST: `:branches` (the
      ;; branch-name set, so a subscriber learns every branch EXISTS even when it
      ;; didn't sync that branch's nodes) and then each in-scope branch HEAD. A head
