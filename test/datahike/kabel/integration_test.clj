@@ -22,6 +22,7 @@
             [datahike.connector :refer [release]]
             [hasch.core :as hasch]
             [datahike.kabel.handlers :as handlers]
+            [datahike.store-header :as sh]
             [datahike.kabel.cbor-handlers :as ch]
             [kabel.peer :as peer]
             [kabel.http-kit :refer [create-http-kit-handler!]]
@@ -177,6 +178,74 @@
                                              #(<!! (connector/resubscribe! conn {:epoch (random-uuid)})))))))))
         (finally
           (when-let [view @overlay] (optimistic/close! view))
+          (when-let [conn @client]
+            (release-replica! conn))
+          (doseq [p (reverse @peers)] (<?? S (peer/stop p)))
+          (release server)
+          (d/delete-database config)
+          (delete-dir-recursive server-path)
+          (delete-dir-recursive client-path))))))
+
+(deftest replica-checks-the-store-header-first
+  (let [port (get-free-port) url (str "ws://localhost:" port)
+        store-id (random-uuid)
+        server-path (create-temp-dir "header-server")
+        client-path (create-temp-dir "header-client")
+        config {:store {:backend :file :path server-path :id store-id}
+                :schema-flexibility :write :keep-history? false}
+        client-config (fn [peer]
+                        {:store {:backend :file :path client-path :id store-id}
+                         :schema-flexibility :write :keep-history? true
+                         :writer {:backend :kabel :peer-id server-id :local-peer peer}})
+        client (atom nil) peers (atom [])]
+    (d/create-database config)
+    (let [server (d/connect config)
+          server-store (:store @(:wrapped-atom server))
+          header (k/get server-store sh/header-key nil {:sync? true})]
+      (try
+        (d/transact server test-schema)
+        (let [handler (create-http-kit-handler! S url server-id)
+              server-peer (peer/server-peer S handler server-id
+                                            (comp (sync/server-middleware) remote/middleware)
+                                            datahike-serialization-middleware)]
+          (swap! peers conj server-peer)
+          (<?? S (peer/start server-peer))
+          (remote/serve server-peer)
+          (handlers/register-global-handlers! server-peer)
+          (handlers/register-store-for-remote-access! store-id server server-peer)
+          (let [client-peer (peer/client-peer S (random-uuid)
+                                              (comp (sync/client-middleware) remote/middleware)
+                                              datahike-serialization-middleware)]
+            (swap! peers conj client-peer)
+            (remote/serve client-peer)
+            (<?? S (remote/connect S client-peer url))
+            (testing "a required capability this process does not understand is refused before any head"
+              (k/assoc server-store sh/header-key
+                       (update header :required-capabilities conj :other-library/edges) {:sync? true})
+              (let [result (within 15000 "Refused replica connect"
+                                   #(<!! (d/connect (client-config client-peer) {:sync? false})))]
+                (is (instance? Throwable result))
+                (is (= :datahike.store/unknown-required-capability (:error (ex-data result)))))
+              (k/assoc server-store sh/header-key header {:sync? true}))
+            (let [conn (within 15000 "Initial replica sync"
+                               #(<!! (d/connect (client-config client-peer) {:sync? false})))
+                  _ (when (instance? Throwable conn) (throw conn))
+                  _ (reset! client conn)]
+              (testing "the header's create-time settings win over the replica's config"
+                (is (false? (get-in @conn [:config :keep-history?]))))
+              (testing "a raised epoch stops publication and fails a resubscription"
+                (k/assoc server-store sh/header-key (assoc header :epoch 1) {:sync? true})
+                (Thread/sleep 500)
+                (d/transact server [{:person/name "After the upgrade" :person/age 1}])
+                (Thread/sleep 500)
+                (is (nil? (d/q '[:find ?age . :where [?e :person/name "After the upgrade"]
+                                 [?e :person/age ?age]] @conn))
+                    "a head under a header the replica refused is not published")
+                (let [result (within 15000 "Refused resubscription"
+                                     #(<!! (connector/resubscribe! conn {:epoch (random-uuid)})))]
+                  (is (instance? Throwable result))
+                  (is (= :datahike.store/epoch-advanced (:error (ex-data result)))))))))
+        (finally
           (when-let [conn @client]
             (release-replica! conn))
           (doseq [p (reverse @peers)] (<?? S (peer/stop p)))

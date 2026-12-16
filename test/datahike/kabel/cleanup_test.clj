@@ -6,6 +6,7 @@
             [datahike.kabel.connector :as connector]
             [datahike.cbor :as cbor]
             [datahike.store :as datahike-store]
+            [datahike.store-header :as sh]
             [datahike.store-registry :as registry]
             [org.replikativ.persistent-sorted-set.impl.nodes :as nodes]
             [datahike.connections :as connections]
@@ -157,7 +158,11 @@
 
 (deftest failed-constructor-releases-its-registration-after-pre-subscribe-failure
   (let [config (fixture-config) id (get-in config [:store :id]) object (Object.) releases (atom 0)]
-    (with-redefs [store/store-exists? (fn [& _] (ready false))
+    (with-redefs [;; the store-header steps, which these fixtures do not exercise
+                  connector/fetch-remote-header (fn [& _] (ready {:settings {}}))
+                  sh/read-header (fn [& _] (ready nil))
+                  sh/mark-opened (fn [s _] s)
+                  store/store-exists? (fn [& _] (ready false))
                   store/create-store (fn [& _] (ready object))
                   datahike-store/add-cache-and-handlers (fn [& _] object)
                   datahike-store/ready-store (fn [& _] (ready true))
@@ -176,7 +181,11 @@
 (deftest refused-initial-subscription-drains-only-its-captured-strategy
   (let [config (fixture-config) id (get-in config [:store :id]) object (Object.)
         strategy (Object.) drained (atom [])]
-    (with-redefs [store/store-exists? (fn [& _] (ready false))
+    (with-redefs [;; the store-header steps, which these fixtures do not exercise
+                  connector/fetch-remote-header (fn [& _] (ready {:settings {}}))
+                  sh/read-header (fn [& _] (ready nil))
+                  sh/mark-opened (fn [s _] s)
+                  store/store-exists? (fn [& _] (ready false))
                   store/create-store (fn [& _] (ready object))
                   datahike-store/add-cache-and-handlers (fn [& _] object)
                   datahike-store/ready-store (fn [& _] (ready true))
@@ -227,7 +236,11 @@
 (deftest constructor-captures-raw-resource-before-handler-wrapping
   (let [config (fixture-config) raw-store (Object.) released (atom [])
         cause (ex-info "Handler wrapping failed" {:type ::wrapper-failed})]
-    (with-redefs [store/store-exists? (fn [& _] (ready false))
+    (with-redefs [;; the store-header steps, which these fixtures do not exercise
+                  connector/fetch-remote-header (fn [& _] (ready {:settings {}}))
+                  sh/read-header (fn [& _] (ready nil))
+                  sh/mark-opened (fn [s _] s)
+                  store/store-exists? (fn [& _] (ready false))
                   store/create-store (fn [& _] (ready raw-store))
                   datahike-store/add-cache-and-handlers (fn [& _] (throw cause))
                   store/release-store (fn [_ actual _] (swap! released conj actual) (ready nil))]
@@ -241,7 +254,11 @@
   (let [config (fixture-config) raw-store (Object.) releases (atom 0)
         cause (ex-info "Handler wrapping failed" {:type ::wrapper-failed})
         release-error (ex-info "Native release unavailable" {})]
-    (with-redefs [store/store-exists? (fn [& _] (ready false))
+    (with-redefs [;; the store-header steps, which these fixtures do not exercise
+                  connector/fetch-remote-header (fn [& _] (ready {:settings {}}))
+                  sh/read-header (fn [& _] (ready nil))
+                  sh/mark-opened (fn [s _] s)
+                  store/store-exists? (fn [& _] (ready false))
                   store/create-store (fn [& _] (ready raw-store))
                   datahike-store/add-cache-and-handlers (fn [& _] (throw cause))
                   store/release-store (fn [_ actual _]

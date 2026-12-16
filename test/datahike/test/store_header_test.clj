@@ -13,6 +13,7 @@
             [datahike.schema-cache]
             [datahike.store-header :as sh]
             [datahike.writer :as w]
+            [datahike.writing]
             [konserve.core :as k]
             [konserve.store :as ks]))
 
@@ -361,6 +362,14 @@
             (is (= 0 (async/<!! (online-gc/online-gc! (:store @conn)
                                                       {:enabled? true :grace-period-ms 0
                                                        :sync? false})))))
+          (testing "the background loop stops instead of waking and warning forever"
+            (let [calls (atom 0)
+                  online-gc! online-gc/online-gc!]
+              (with-redefs [online-gc/online-gc! (fn [& args] (swap! calls inc) (apply online-gc! args))]
+                (let [stop-ch (online-gc/start-background-gc! (:store @conn) {:interval-ms 10})]
+                  (Thread/sleep 300)
+                  (is (zero? @calls))
+                  (async/close! stop-ch)))))
           (d/release conn)))
       (finally (teardown cfg)))))
 
@@ -415,7 +424,7 @@
         (try
           (d/transact conn schema)
           (is (= :datahike.store/invalid-branch-name
-                 (:error (thrown-data #(d/branch! conn :db [:header]))))
+                 (:error (thrown-data #(d/branch! conn :db #_{:clj-kondo/ignore [:type-mismatch]} [:header]))))
               "the header key is not a branch")
           (doseq [bad [[:header] :branches :datahike/gc-roots :datahike.anything/x
                        "db" (random-uuid) nil]]

@@ -427,7 +427,6 @@
                      " Use offline GC, e.g. datahike.gc/start-background-gc! with :history-window-ms."))))
   config)
 
-
 (defn- normalize-config [cfg]
   ;; :index-config and the store-fixed-record-keys are store-fixed and
   ;; adopted on a fresh connect (adopt-create-time-fixed), so an existing

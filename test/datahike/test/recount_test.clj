@@ -216,6 +216,37 @@
           (is (empty? @warnings)))))
     (d/delete-database cfg)))
 
+(deftest recount-takes-back-its-freed-hints
+  ;; Rewriting a branch reports the replaced node as freed. Were the recount's
+  ;; commit to lose a head race, the winning head would still name those nodes,
+  ;; so the recount takes its hints back and leaves the nodes to offline GC.
+  ;; (Online GC, which acted on the hints, is disabled on 0.9 stores; the hints
+  ;; are still recorded.)
+  (let [cfg (cfg {})]
+    (d/create-database cfg)
+    (let [conn (d/connect cfg)
+          pss (pss? conn)]
+      (fill! conn)
+      (age! conn false)
+      (d/release conn)
+      (when pss
+        (let [conn (d/connect cfg)
+              storage (get-in @conn [:store :storage])
+              addresses (fn []
+                          (let [db @conn acc (atom #{})]
+                            (doseq [ik index-keys :let [p (get db ik)] :when p]
+                              (psset/walk-addresses p (fn [a] (swap! acc conj a) true)))
+                            @acc))
+              before (addresses)
+              _ (is (pos? (unknown (recount/recount! conn))))
+              replaced (reduce disj before (addresses))]
+          (is (seq replaced) "precondition: the recount replaced nodes")
+          (is (empty? (filter replaced @(:freed-set storage))) "no hint is left behind")
+          (is (empty? (filter (comp replaced first) @(:freed-addresses storage)))
+              "nor queued for recycling")
+          (d/release conn))))
+    (d/delete-database cfg)))
+
 (deftest an-interrupted-recount-changes-nothing-and-is-run-again
   ;; The commit writes the rewritten nodes and then publishes the head. Fail it
   ;; between the two, as a crash would: the head is the old one, and a rerun

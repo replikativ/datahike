@@ -93,7 +93,7 @@
 ;; Store header
 ;; =============================================================================
 
-(defn- fetch-remote-header
+(defn fetch-remote-header
   "The server's store header, fetched and checked BEFORE anything of the store
    is synchronized or decoded: a replica of a format or capability this
    process does not understand is refused up front."
@@ -255,8 +255,8 @@
           ;; is walked; the server's header stays the one this replica follows.
              local-header (<?- (sh/read-header raw-store opts))
              _ (when local-header (sh/check-header! local-header))
+             ;; The handle `opened` releases stays the one konserve returned.
              raw-store (sh/mark-opened raw-store remote-header)
-             _ (swap! opened assoc :store raw-store :store-config store-config)
              store (ds/add-cache-and-handlers raw-store config)
              _ (swap! opened assoc :store store :store-config store-config)
              _ (log/trace "Store ready, adding handlers...")
