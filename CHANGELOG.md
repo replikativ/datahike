@@ -11,7 +11,7 @@ When something is added, it's typically marked *Experimental*. When the API cont
   reads a JVM BigInteger as, had no order of its own in `compare-value` and
   was ranked by a hash that changes on every call, so its AVET order and
   lookups were not stable. BigInts are now ordered by value, numbers among
-  them, and datoms holding one hash by value. (0.8.NNNN, [#TODO])
+  them, and datoms holding one hash by value. (0.8.NNNN, [#1290])
 
 - **Commit-graph dump** — *Experimental.* `export-graph-dump` writes every
   retained commit of a store — all branches, merges and pinned commits — as
@@ -1893,3 +1893,4 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1273]: https://github.com/replikativ/datahike/issues/1273
 [#1274]: https://github.com/replikativ/datahike/pull/1274
 [#1286]: https://github.com/replikativ/datahike/pull/1286
+[#1290]: https://github.com/replikativ/datahike/pull/1290
