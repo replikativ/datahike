@@ -16,7 +16,7 @@ When something is added, it's typically marked *Experimental*. When the API cont
   `:db.type/store-ref` objects are not carried: such stores are refused unless
   exported with `:store-refs :external`.
   See [The commit-graph dump](doc/migration.md#the-commit-graph-dump-for-datahike-09).
-  (0.8.NNNN, [#TODO])
+  (0.8.NNNN, [#1286])
 
 - **Resumable streaming import** — *Experimental.* `import-db`,
   `import-source` and `import-from-datomic!` take `:resume? true`: each batch
@@ -1840,3 +1840,4 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1203]: https://github.com/replikativ/datahike/pull/1203
 [#1273]: https://github.com/replikativ/datahike/issues/1273
 [#1274]: https://github.com/replikativ/datahike/pull/1274
+[#1286]: https://github.com/replikativ/datahike/pull/1286
