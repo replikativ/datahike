@@ -313,6 +313,22 @@
             expr (d/q {:query query :args [(:db reader)] :sync? false})]
         (is (= :entity-id/missing (-> (<! (cold/run expr)) :error ex-data :error)))))))
 
+(deftest-async physical-read-routes
+  (let [snapshot (cold/snapshot-db! (graph))
+        join '[:find ?n :where [?e :code "B"] [?e :name ?n]]]
+    (doseq [[query args expected route]
+            [[join [] #{["Beth"]} :planned]
+             [join [] #{["Beth"]} :planner-disabled]
+             ['[:find ?e :in $ % :where (reach 1 ?e)] [reach-rules] #{[1] [2] [3]} :planned]
+             ['[:find ?n :where [(q [:find ?x . :where [1 :name ?x]] $) ?n]] [] #{["Ada"]} :relational]]]
+      (let [routes (atom [])
+            reader (cold/restore-db snapshot)
+            run (binding [q/*on-read-route* #(swap! routes conj %)
+                          q/*disable-planner* (= :planner-disabled route)]
+                  (cold/run (d/q {:query query :args (into [(:db reader)] args) :sync? false})))]
+        (is (= {:value expected :inline? false} (<! run)) (pr-str query))
+        (is (= route (first @routes)) (pr-str [query @routes]))))))
+
 (deftest-async ordinary-plans
   (let [db (graph)
         snapshot (cold/snapshot-db! db)]

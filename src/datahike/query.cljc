@@ -7441,10 +7441,17 @@
           result)))))
 
 #?(:cljs
+   (def ^:dynamic ^:no-doc *on-read-route*
+     "Diagnostic hook captured at request start. Called once at physical dispatch."
+     nil))
+
+#?(:cljs
    (defn- async-relation
      [planned? db context query qin qfind find-elements all-vars result-arity order-spec
       offset limit qreturnmaps result-demand]
      (let [cancel (:cancel context)
+           observe *on-read-route*
+           disabled? *disable-planner*
            within (request-scope cancel)
            read-opts (read-options cancel)
            demand (when (and (instance? FindRel qfind) (not (:with query))
@@ -7480,6 +7487,11 @@
                                                                :when (and (free-var? v)
                                                                           (contains? (ident-uses source-db ctx [call] v) :entity))]
                                                            [v :entity])))))
+              _ (when observe
+                  (observe (cond steps :planned
+                                 disabled? :planner-disabled
+                                 planned? :unsupported-plan
+                                 :else :relational)))
               out (if steps
                     (await (execute/execute-plan-async steps execution db all-vars demand within))
                     (await (async-reference execution (:where query))))

@@ -257,12 +257,18 @@
                     #{["Beth"]}]])))))
 
 (deftest-async named-logical-scopes
-  (is (true? (<! (check-reads
-                  (graph)
-                  [['[:find ?e :in $old :where ($old or [?e :name "Ada"] [?e :name "Dana"])] #{[1] [4]}]
-                   ['[:find ?e :in $old :where [$old ?e :name _] ($old not [?e :friend 2])] #{[2] [3] [4] [5]}]
-                   ['[:find ?e :in $old :where [$old ?e :name _] ($old not-join [?e] [?e :friend 2])]
-                    #{[2] [3] [4] [5]}]])))))
+  ;; A source-qualified clause can use either container. Do not convert
+  ;; argument vectors or accept an unqualified vector-spelled call.
+  (let [cases [['[:find ?e :in $old :where ($old or [?e :name "Ada"] [?e :name "Dana"])] #{[1] [4]}]
+               ['[:find ?e :in $old :where ($old or-join [?e] [?e :name "Ada"] [?e :name "Dana"])] #{[1] [4]}]
+               ['[:find ?e :in $old :where [$old ?e :name _] ($old not [?e :friend 2])] #{[2] [3] [4] [5]}]
+               ['[:find ?e :in $old :where [$old ?e :name _] ($old not-join [?e] [?e :friend 2])]
+                #{[2] [3] [4] [5]}]
+               ['[:find ?e :in $old :where ($old ?e :name "Ada")] #{[1]}]]]
+    (is (true? (<! (check-reads (graph)
+                                (for [[query result] cases
+                                      spelling [vec identity]]
+                                  [(update query (dec (count query)) spelling) result])))))))
 
 (deftest-async reverse-unindexed-attribute
   (let [db (d/db-with (db/empty-db) [{:db/id 1 :name "A" :n 99}
