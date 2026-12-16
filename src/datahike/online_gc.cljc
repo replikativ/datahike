@@ -203,11 +203,11 @@
    background loop can be handed any store."
   [store sync?]
   (if sync?
-    (when (k/exists? store sh/header-key {:sync? true})
+    (when (k/exists? (sh/authoritative-store store) sh/header-key {:sync? true})
       (log/warn :datahike/ogc-skip-headered-store {:msg headered-store-message})
       0)
     (go-try-
-     (when (<?- (k/exists? store sh/header-key {:sync? false}))
+     (when (<?- (k/exists? (sh/authoritative-store store) sh/header-key {:sync? false}))
        (log/warn :datahike/ogc-skip-headered-store {:msg headered-store-message})
        0))))
 
@@ -379,6 +379,9 @@
 
    Returns: A channel that can be closed to stop the background GC
 
+   On a store with a store header (every database created by this version)
+   online GC is disabled: the loop logs that once and stops.
+
    Example:
      (def stop-ch (start-background-gc! store {:grace-period-ms 60000
                                                :interval-ms 10000
@@ -393,15 +396,18 @@
     (async/go-loop []
       (let [[_ ch] (async/alts! [stop-ch (async/timeout interval-ms)])]
         (when-not (= ch stop-ch)
-          ;; Run GC asynchronously
-          (try
-            (let [deleted (async/<! (online-gc! store {:grace-period-ms grace-period-ms
-                                                       :max-batch max-batch
-                                                       :enabled? true
-                                                       :sync? false}))]
-              (when (and deleted (pos? deleted))
-                (log/debug :datahike/background-gc-deleted {:count deleted})))
-            (catch #?(:clj Exception :cljs js/Error) e
-              (log/warn :datahike/background-gc-error {:error e})))
-          (recur))))
+          (if (true? (async/<! (k/exists? (sh/authoritative-store store) sh/header-key {:sync? false})))
+            (log/warn :datahike/ogc-background-stopped {:msg headered-store-message})
+            (do
+              ;; Run GC asynchronously
+              (try
+                (let [deleted (async/<! (online-gc! store {:grace-period-ms grace-period-ms
+                                                           :max-batch max-batch
+                                                           :enabled? true
+                                                           :sync? false}))]
+                  (when (and deleted (pos? deleted))
+                    (log/debug :datahike/background-gc-deleted {:count deleted})))
+                (catch #?(:clj Exception :cljs js/Error) e
+                  (log/warn :datahike/background-gc-error {:error e})))
+              (recur))))))
     stop-ch))

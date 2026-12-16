@@ -704,6 +704,8 @@
     (:sync? opts) *default-sync-translation*
     (go-try-
      (let [{:keys [config store]} db
+           ;; the same header check as `gc-storage!`, before any head is read
+           _ (<?- (sh/recheck! store opts))
            branches (require-branches (<?- (k/get store :branches nil opts)))
            ;; A blob named only by a rooted commit is live too: the sweep spares
            ;; it, so the set the application sweeps its own storage against must
@@ -748,6 +750,8 @@
     (:sync? opts) *default-sync-translation*
     (go-try-
      (let [{:keys [store]} db
+           ;; the same header check as `gc-storage!`, before any head is read
+           _ (<?- (sh/recheck! store opts))
            branches (<?- (k/get store :branches nil opts))
            root-keys (map roots/record-key (keys (<?- (roots/roots store opts))))
            seeds (concat branches root-keys)]
@@ -851,7 +855,13 @@
 
    Errors in a cycle are logged and the loop continues, except a refusal by
    the store header check (`datahike.store-header/recheck!`), which is logged
-   once and ends the loop. Stop it with the returned function."
+   once and ends the loop, as does a released connection. Stop it with the
+   returned function.
+
+   Each cycle collects from the connection's store and config as they are; it
+   does not deref the connection (which would re-read and decode the branch
+   head, blocking, before the header is checked): `gc-storage!` checks the
+   header first and reads every head itself."
   ([conn] (start-background-gc! conn {}))
   ([conn {:keys [interval-ms history-window-ms]
           :or {interval-ms 300000}}]
@@ -864,8 +874,14 @@
                                   (- (long (ku/monotonic-now-ms))
                                      (long history-window-ms)))
                                  (#?(:clj Date. :cljs js/Date.) 0))
-                 res (async/<! (gc-storage! @conn remove-before))]
+                 db @(:wrapped-atom conn)
+                 res (if (= :released db)
+                       ::released
+                       (async/<! (gc-storage! db remove-before)))]
              (cond
+               (= ::released res)
+               (log/info :datahike/background-gc-stopped {:reason :connection-released})
+
                ;; A store header this process cannot collect under does not
                ;; change by retrying: stop rather than warn every cycle.
                (header-refusal? res)

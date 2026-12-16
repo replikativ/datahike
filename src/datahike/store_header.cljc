@@ -26,6 +26,7 @@
    with a migration message (`refuse-legacy-store?`); a header is never written
    into it."
   (:require [clojure.set :as set]
+            [clojure.string :as str]
             [konserve.core :as k]
             [konserve.utils :refer [#?(:clj async+sync) *default-sync-translation*]
              #?@(:cljs [:refer-macros [async+sync]])]
@@ -48,10 +49,17 @@
   "Format versions this code can read."
   #{format-version})
 
+(def dev-format-capability
+  "Required by every header written while the 0.9 format is in development
+   (`dev/0.9`), so a store written by unreleased code is refused by any release
+   that does not understand it. REMOVED AT THE 0.9.0 CUT: from then on the
+   format version alone describes what this code writes."
+  :datahike/dev-format)
+
 (def datahike-capabilities
-  "Required capabilities defined by Datahike itself that this code understands.
-   None yet: the format version covers everything this step writes."
-  #{})
+  "Required capabilities defined by Datahike itself: this code understands
+   them, and writes them into every header it creates."
+  #{dev-format-capability})
 
 (def ^:private known-fields
   #{:format-version :required-capabilities :optional :settings :created-by :epoch})
@@ -102,9 +110,16 @@
 
 (defonce ^:private understood (atom #{}))
 
+(defn- reserved-namespace?
+  "Datahike reserves the whole `datahike` namespace hierarchy: `datahike` and
+   every `datahike.*`."
+  [ns]
+  (or (= "datahike" ns)
+      (str/starts-with? ns "datahike.")))
+
 (defn- check-application-capability! [cap]
   (when-not (and (qualified-keyword? cap)
-                 (not (#{"datahike" "datahike.store"} (namespace cap))))
+                 (not (reserved-namespace? (namespace cap))))
     (throw (ex-info (str "An application capability must be a namespaced keyword outside "
                          "Datahike's namespace, e.g. :my-library/feature; got " (pr-str cap) ".")
                     {:error :datahike.store/invalid-capability
@@ -122,7 +137,11 @@
   (swap! understood into caps))
 
 (defn retract-understood!
-  "Undo `declare-understood!` for `caps`; for tests and for unloading a library."
+  "Undo `declare-understood!` for `caps`; for tests and for unloading a library.
+   Affects only checks made afterwards: a connection, writer or collector that
+   is already running on a store requiring `caps` is NOT stopped. Reconnecting
+   (or the next `recheck!`, `connect` or reuse of a registered connection)
+   refuses the store."
   [& caps]
   (swap! understood #(apply disj % caps)))
 
@@ -260,28 +279,97 @@
 ;; Store access
 ;; =============================================================================
 
+(defn authoritative-store
+  "The tier of `store` that decides what is stored: for a tiered store its
+   backend (recursively), otherwise `store` itself. A frontend is a cache; a
+   stale frontend copy of the header must not hide a newer one."
+  [store]
+  (loop [s store]
+    (if-let [backend (:backend-store s)]
+      (recur backend)
+      s)))
+
 (defn read-header
-  "The header of `store`, or nil. `store` may be a raw konserve store: the
-   header needs no Datahike handlers. A tiered store that does not hold the
-   header in its frontend (a `:read-policy :frontend-only` tier before it is
-   populated) is asked through its backend."
+  "The header of `store`, or nil, read from its authoritative tier
+   (`authoritative-store`). `store` may be a raw konserve store: the header
+   needs no Datahike handlers."
   [store opts]
-  (async+sync (:sync? opts) *default-sync-translation*
-              (go-try-
-               (let [header (<?- (k/get store header-key nil opts))]
-                 (if (and (nil? header) (:backend-store store))
-                   (<?- (read-header (:backend-store store) opts))
-                   header)))))
+  (k/get (authoritative-store store) header-key nil opts))
 
 (defn legacy-store?
   "True when `store` (whose header is absent) holds a branch head or the branch
-   set under the 0.8 keys. Reads key existence only, never a value."
+   set under the 0.8 keys, in its authoritative tier. Reads key existence only,
+   never a value."
   [store branch opts]
   (async+sync (:sync? opts) *default-sync-translation*
               (go-try-
-               (or (<?- (k/exists? store :branches opts))
-                   (<?- (k/exists? store :db opts))
-                   (and (some? branch) (<?- (k/exists? store branch opts)))))))
+               (let [store (authoritative-store store)]
+                 (or (<?- (k/exists? store :branches opts))
+                     (<?- (k/exists? store :db opts))
+                     (and (keyword? branch) (<?- (k/exists? store branch opts))))))))
+
+;; =============================================================================
+;; Creation needs a fenced store
+;; =============================================================================
+
+(defn- unfenced-tier-policy
+  "The write policy of a tier on the authoritative (backend) path of
+   `store-config` that gives up conditional writes, or nil. Only
+   `:write-through` passes a conditional write to the backend; under
+   `:write-behind` the caller is answered before the backend decides, and
+   `:frontend-only` and `:write-around` do not fence either."
+  [store-config]
+  (when (= :tiered (:backend store-config))
+    (let [policy (get store-config :write-policy :write-through)]
+      (if (= :write-through policy)
+        (recur (:backend-config store-config))
+        policy))))
+
+(defn check-fenced-creation!
+  "Refuse to create a database on a store whose tiered write policy gives up
+   conditional writes: the 0.9 format makes fencing mandatory (format note,
+   section 7.6). Judged from the config, before anything is opened.
+
+   Deliberately narrow for now. A backend that has no conditional-write domain
+   at all (IndexedDB, LMDB, third-party stores) is NOT refused yet; see the
+   0.9 format work for when it will be."
+  [store-config]
+  (when-let [policy (unfenced-tier-policy store-config)]
+    (throw (ex-info (str "Cannot create a database on a tiered store with :write-policy "
+                         (pr-str policy) ": it gives up conditional writes, which this "
+                         "format requires. Use :write-policy :write-through.")
+                    {:error :datahike.store/unfenced-store
+                     :type :datahike.store/unfenced-store
+                     :write-policy policy}))))
+
+;; =============================================================================
+;; Branch names
+;; =============================================================================
+
+(def reserved-store-keys
+  "Keyword store keys Datahike uses for something other than a branch head.
+   Every non-keyword key (the header, commit and node addresses, GC-root
+   records) is excluded by the keyword rule, and every keyword in the `datahike`
+   namespace hierarchy (e.g. the GC-root registry `:datahike/gc-roots`) by the
+   namespace rule."
+  #{:branches})
+
+(defn check-branch-name!
+  "Refuse `branch` as the name of a branch head unless it is a keyword that is
+   not a store key of Datahike's own: not `:branches`, not in the `datahike`
+   namespace hierarchy. Every operation that reads or writes a head under a
+   caller-supplied name passes it here first. Returns `branch`."
+  [branch]
+  (when-not (and (keyword? branch)
+                 (not (contains? reserved-store-keys branch))
+                 (not (some-> (namespace branch) reserved-namespace?)))
+    (throw (ex-info (str "Not a valid branch name: " (pr-str branch) ". A branch name is a "
+                         "keyword, and :branches and the :datahike namespaces are reserved "
+                         "for the store's own keys.")
+                    {:error :datahike.store/invalid-branch-name
+                     :type :datahike.store/invalid-branch-name
+                     :branch branch})))
+  branch)
 
 (defn write-header!
   "Write `header` into `store` if it holds none, as one create-if-absent write
@@ -367,19 +455,34 @@
 
 (defn assert-opened!
   "Refuse to work with a store that did not pass the header check when it was
-   opened. `what` names the caller for the message."
+   opened, and with a 0.8 store unless `*open-legacy-stores*` is bound now.
+   `what` names the caller for the message. Returns `store`."
   [store what]
-  (when-not (opened store)
-    (throw (ex-info (str what " needs a store opened through connect, which checks the "
-                         "store header first.")
-                    {:error :datahike.store/header-not-checked})))
+  (let [o (opened store)]
+    (when-not o
+      (throw (ex-info (str what " needs a store opened through connect, which checks the "
+                           "store header first.")
+                      {:error :datahike.store/header-not-checked})))
+    (when (and (:legacy? o) (refuse-legacy-store?))
+      (throw (legacy-store-error nil))))
   store)
 
 (defn recheck!
-  "Re-read the header of `store` and refuse it unless it is still the store
-   this process opened: a known format, understood capabilities, and no epoch
-   raised since (`check-epoch!`). For the GC entry points, which may run long
-   after connect. A store opened as 0.8 must still have no header."
+  "Re-read the header of `store` from its authoritative tier and refuse the
+   store unless it is still the one this process opened. For the entry points
+   that may run long after connect: GC, the raw-store versioning accessors, a
+   collection through the writer.
+
+   What it detects: a header whose epoch rose since the store was opened
+   (`check-epoch!`), an unknown format version or a required capability this
+   process does not (or no longer) understands, a header that vanished, and a
+   header that appeared in a store opened as 0.8 (which also needs
+   `*open-legacy-stores*` bound now).
+
+   What it does NOT guarantee: it is a check at one instant, not upgrade
+   fencing. A header rewritten right after it returns is not seen by the work
+   that follows; making an upgrade wait for running writers and collectors is
+   the job of the upgrade barrier, which does not exist yet."
   [store opts]
   (async+sync (:sync? opts) *default-sync-translation*
               (go-try-
@@ -399,3 +502,53 @@
 
                    :else
                    (check-epoch! observed (check-header! current)))))))
+
+(defn checked-store!
+  "The one way into a store for an operation that reads heads or commits
+   without a connection's own path: `commit-as-db`, `branch-as-db`,
+   `force-branch!`, the source of a graph-dump verification. A store that came
+   through `connect` is rechecked (`recheck!`); any other store has its header
+   read and checked here. A store without a header is opened only as a 0.8
+   store under `*open-legacy-stores*`, and an empty store (no header, no head)
+   is refused. Returns `store` marked as opened, so heads read through it are
+   checked against the header (`check-head!`)."
+  [store opts]
+  (async+sync (:sync? opts) *default-sync-translation*
+              (go-try-
+               (if (opened store)
+                 (do (<?- (recheck! store opts)) store)
+                 (let [header (<?- (read-header store opts))]
+                   (cond
+                     header
+                     (mark-opened store (check-header! header))
+
+                     (not (<?- (legacy-store? store nil opts)))
+                     (throw (ex-info "Database does not exist: the store holds no header and no branch head."
+                                     {:type :db-does-not-exist
+                                      :error :datahike.store/no-database}))
+
+                     (refuse-legacy-store?)
+                     (throw (legacy-store-error nil))
+
+                     :else
+                     (mark-opened store nil)))))))
+
+(defn check-head!
+  "Refuse `stored-db`, a branch head or commit read through `store`, when its
+   stored config disagrees with the header `store` was opened with
+   (`check-head-settings!`). Every path that turns a stored head into a db
+   passes it here. Returns `stored-db`."
+  [store stored-db]
+  (when-let [header (:header (opened store))]
+    (when stored-db
+      (check-head-settings! header (:config stored-db))))
+  stored-db)
+
+(defn with-header-settings
+  "`stored-db` with the header's create-time settings over its stored config:
+   the header is the authority. `check-head!` refuses a head that disagrees,
+   so this only fills in what a head does not carry."
+  [store stored-db]
+  (if-let [header (and stored-db (:header (opened store)))]
+    (update stored-db :config merge (:settings header))
+    stored-db))

@@ -6,6 +6,7 @@
             [datahike.gc-guard :as guard]
             [datahike.schema-cache :as sc]
             [datahike.store :as ds]
+            [datahike.store-header :as sh]
             [datahike.writing :refer [stored->db-read-only db->stored stored-db?
                                       commit! create-commit-id get-and-clear-pending-kvs!
                                       write-pending-kvs!
@@ -26,9 +27,11 @@
                :cljs [clojure.core.async :refer [<!]]))
   #?(:cljs (:require-macros [clojure.core.async :refer [go]])))
 
-(defn- branch-check [branch]
-  (when-not (keyword? branch)
-    (log/raise "Branch must be a keyword." {:type :branch-must-be-keyword :branch branch})))
+(defn- branch-check
+  "A branch name must be a keyword that is not one of the store's own keys
+   (`datahike.store-header/check-branch-name!`)."
+  [branch]
+  (sh/check-branch-name! branch))
 
 (defn- db-check [db]
   (when-not (db? db)
@@ -191,7 +194,7 @@
                      (recur r visited reachable)
                      (if-let [raw-db (<? S (k/get store to-check))]
                        (let [{{:keys [datahike/parents]} :meta
-                              :as db} (stored->db-read-only raw-db store)]
+                              :as db} (stored->db-read-only (sh/check-head! store raw-db) store)]
                          (recur (concat r parents)
                                 (conj visited to-check)
                                 (conj reachable db)))
@@ -204,6 +207,8 @@
    commit; no adapter-owned branch pointer is moved."
   ([conn from new-branch] (branch! conn from new-branch {:sync? true}))
   ([conn from new-branch opts]
+   (branch-check new-branch)
+   (when (keyword? from) (branch-check from))
    (let [opts (select-keys opts [:sync?])]
      (async+sync (:sync? opts) *default-sync-translation*
                  (go-try-
@@ -219,7 +224,7 @@
                             _ (when (and existing-branches (existing-branches new-branch))
                                 (log/raise "Branch already exists." {:type :branch-already-exists
                                                                      :new-branch new-branch}))
-                            stored-db (<?- (k/get store from nil opts))]
+                            stored-db (sh/check-head! store (<?- (k/get store from nil opts)))]
                         (when-not (stored-db? stored-db)
                           (throw (ex-info (if (false? (get (:config @conn) :commit-graph? true))
                                             "From does not point to an existing branch, and this store was created with :commit-graph? false — commit records are not persisted, so branching from a commit-id is unavailable; branch from a branch keyword instead."
@@ -269,6 +274,7 @@
   accessible until the next gc. Remote readers need to release their connections."
   ([conn branch] (delete-branch! conn branch {:sync? true}))
   ([conn branch opts]
+   (branch-check branch)
    (when (= branch :db)
      (log/raise "Cannot delete main :db branch. Delete database instead."
                 {:type :cannot-delete-main-db-branch}))
@@ -308,7 +314,10 @@
                   ;; GC GUARD: same values-then-pointer sequence as commit!, but this
                   ;; runs on the CALLER's thread and needs no writer at all — which is
                   ;; exactly why the guard lives in the store rather than in the writer.
-                  (let [gc-sid   (ds/canonical-store-id
+                  (let [;; The store's header, before the guard is taken and
+                        ;; before any head is read (`checked-store!`).
+                        _        (<?- (sh/checked-store! (:store db) opts))
+                        gc-sid   (ds/canonical-store-id
                                   (:store db) (get-in db [:config :store]))
                         gc-token (guard/writing! gc-sid)
                         store (:store db)
@@ -488,8 +497,9 @@
          opts (select-keys opts [:sync?])]
      (async+sync (:sync? opts) *default-sync-translation*
                  (go-try-
-                  (when-let [raw-db (<?- (k/get store cid nil opts))]
-                    (stored->db-read-only raw-db store)))))))
+                  (let [store (<?- (sh/checked-store! store opts))]
+                    (when-let [raw-db (<?- (k/get store cid nil opts))]
+                      (stored->db-read-only (sh/check-head! store raw-db) store))))))))
 
 (defn branch-as-db
   "Loads the database stored at this branch.
@@ -501,8 +511,9 @@
          opts (select-keys opts [:sync?])]
      (async+sync (:sync? opts) *default-sync-translation*
                  (go-try-
-                  (when-let [raw-db (<?- (k/get store branch nil opts))]
-                    (stored->db-read-only raw-db store)))))))
+                  (let [store (<?- (sh/checked-store! store opts))]
+                    (when-let [raw-db (<?- (k/get store branch nil opts))]
+                      (stored->db-read-only (sh/check-head! store raw-db) store))))))))
 
 (defn merge!
   "Create a merge commit to the current branch of this connection for parent

@@ -5,6 +5,7 @@
   (:require [clojure.test :refer [deftest testing is]]
             [clojure.core.async :as async]
             [datahike.api :as d]
+            [datahike.api.impl :as api-impl]
             [datahike.connector :as dc]
             [datahike.gc :as gc]
             [datahike.migrate.fs :as mfs]
@@ -12,7 +13,6 @@
             [datahike.schema-cache]
             [datahike.store-header :as sh]
             [datahike.writer :as w]
-            [datahike.writing :as dw]
             [konserve.core :as k]
             [konserve.store :as ks]))
 
@@ -81,7 +81,8 @@
       (testing "the header is plain data a konserve store reads without Datahike's handlers"
         (let [h (raw-header cfg)]
           (is (= 1 (:format-version h)))
-          (is (= #{} (:required-capabilities h)))
+          (is (= #{:datahike/dev-format} (:required-capabilities h))
+              "every header written on the development branch requires the dev format")
           (is (= {} (:optional h)))
           (is (= 0 (:epoch h)))
           (is (string? (get-in h [:created-by :datahike/version])))
@@ -270,20 +271,32 @@
       (testing "only namespaced capabilities outside Datahike's namespace"
         (is (= :datahike.store/invalid-capability
                (:error (thrown-data #(sh/declare-understood! :unqualified)))))
-        (is (= :datahike.store/invalid-capability
-               (:error (thrown-data #(sh/declare-understood! :datahike/anything))))))
+        (doseq [cap [:datahike/anything :datahike.store/x :datahike.anything.deeper/x]]
+          (is (= :datahike.store/invalid-capability
+                 (:error (thrown-data #(sh/declare-understood! cap))))
+              (str cap " is in the reserved datahike namespace hierarchy")))
+        (is (contains? (sh/declare-understood! :datahikeish/not-reserved) :datahikeish/not-reserved))
+        (sh/retract-understood! :datahikeish/not-reserved))
+      (testing "arguments are checked before anything runs asynchronously"
+        (is (= :datahike.store/invalid-argument
+               (:error (thrown-data #(w/create-database-requiring cfg :not-a-coll)))))
+        (is (= :datahike.store/invalid-argument
+               (:error (thrown-data #(w/create-database-requiring "not a map" #{}))))))
       (testing "a database cannot require a capability this process does not understand"
         (is (= :datahike.store/unknown-required-capability
-               (:error (thrown-data #(deref (dw/create-database-requiring
-                                             cfg #{:test-app/constraints}))))))
+               (:error (thrown-data #(api-impl/create-database-requiring
+                                      cfg #{:test-app/constraints})))))
         (is (false? (ks/store-exists? (:store cfg) {:sync? true}))))
       (sh/declare-understood! :test-app/constraints)
       (try
-        (is (map? @(dw/create-database-requiring cfg #{:test-app/constraints})))
-        (is (= #{:test-app/constraints} (:required-capabilities (raw-header cfg))))
-        (let [conn (d/connect cfg)]
-          (d/transact conn schema)
-          (d/release conn))
+        (testing "it runs :initial-tx like create-database"
+          (is (map? (api-impl/create-database-requiring (assoc cfg :initial-tx schema)
+                                                        #{:test-app/constraints})))
+          (let [conn (d/connect cfg)]
+            (is (= #{[:name]} (set (d/q '[:find ?i :where [_ :db/ident ?i] [(= ?i :name)]] @conn))))
+            (d/release conn)))
+        (is (= #{:test-app/constraints :datahike/dev-format}
+               (:required-capabilities (raw-header cfg))))
         (finally (sh/retract-understood! :test-app/constraints)))
       (testing "a process that does not declare it cannot open the store"
         (let [[err reads] (with-key-reads #(d/connect cfg))]
@@ -379,3 +392,282 @@
                (:error (thrown-data #(w/create-writer {:backend :self} unchecked)))))
         (d/release conn))
       (finally (teardown cfg)))))
+
+;; =============================================================================
+;; Fix round 1
+;; =============================================================================
+
+(defn- tiered-cfg [prefix & {:as store-opts}]
+  (let [id (random-uuid)]
+    {:store (merge {:backend :tiered :id id
+                    :frontend-config {:backend :memory :id id}
+                    :backend-config {:backend :file :path (mfs/temp-store-path! prefix) :id id}}
+                   store-opts)
+     :keep-history? true
+     :schema-flexibility :write
+     :max-string-length 0}))
+
+(deftest branch-names-are-checked-at-the-storage-boundary
+  (let [cfg (mem-cfg)]
+    (try
+      (d/create-database cfg)
+      (let [conn (d/connect cfg)]
+        (try
+          (d/transact conn schema)
+          (is (= :datahike.store/invalid-branch-name
+                 (:error (thrown-data #(d/branch! conn :db [:header]))))
+              "the header key is not a branch")
+          (doseq [bad [[:header] :branches :datahike/gc-roots :datahike.anything/x
+                       "db" (random-uuid) nil]]
+            (testing (pr-str bad)
+              (is (= :datahike.store/invalid-branch-name
+                     (:error (thrown-data #(d/branch! conn :db bad))))
+                  "as the new branch")
+              (is (= :datahike.store/invalid-branch-name
+                     (:error (thrown-data #(d/force-branch! @conn bad #{:db}))))
+                  "as the forced branch")
+              (is (= :datahike.store/invalid-branch-name
+                     (:error (thrown-data #(d/delete-branch! conn bad))))
+                  "as the deleted branch")))
+          (is (= :datahike.store/invalid-branch-name
+                 (:error (thrown-data #(d/branch! conn :branches :b1))))
+              "as the source of a branch")
+          (is (= :datahike.store/invalid-branch-name
+                 (:error (thrown-data #(d/merge-db conn #{:branches} []))))
+              "as a merge parent")
+          (is (= :datahike.store/invalid-branch-name
+                 (:error (thrown-data #(d/connect (assoc cfg :branch :branches)))))
+              "as the branch a connection writes")
+          (is (= #{:db} (d/branches conn)) "nothing was written")
+          (testing "an ordinary branch still works"
+            (d/branch! conn :db :feature)
+            (is (= #{:db :feature} (d/branches conn))))
+          (finally (d/release conn))))
+      (finally (teardown cfg)))))
+
+(deftest a-headerless-store-is-never-opened-without-the-opt-in
+  (testing "an empty store ends the open before any tier is populated or head read"
+    (let [cfg (mem-cfg)
+          s (ks/create-store (:store cfg) {:sync? true})]
+      (try
+        (let [[err reads] (with-key-reads #(d/connect cfg))]
+          (is (= :db-does-not-exist (:type err)))
+          (is (not-any? #{:db} reads)))
+        (finally (release-raw cfg s) (ks/delete-store (:store cfg) {:sync? true})))))
+  (testing "a tiered store is judged by its backend, also with a warm frontend"
+    (let [cfg (tiered-cfg "hdr-tiered-")]
+      (try
+        (d/create-database cfg)
+        (d/release (d/connect cfg))
+        ;; a newer header lands in the backend; the frontend still caches the old one
+        (let [backend (get-in cfg [:store :backend-config])
+              b (ks/connect-store backend {:sync? true})]
+          (try (k/assoc b sh/header-key (assoc (k/get b sh/header-key nil {:sync? true}) :format-version 99)
+                        {:sync? true})
+               (finally (ks/release-store backend b {:sync? true}))))
+        (let [frontend (get-in cfg [:store :frontend-config])
+              f (ks/connect-store frontend {:sync? true})]
+          (is (= 1 (:format-version (k/get f sh/header-key nil {:sync? true})))
+              "precondition: the frontend holds the stale header")
+          (ks/release-store frontend f {:sync? true}))
+        (is (= :datahike.store/unknown-format-version (:error (thrown-data #(d/connect cfg)))))
+        (finally (teardown cfg))))))
+
+(deftest the-legacy-opt-in-is-needed-for-every-hand-out
+  (let [cfg (file-cfg "hdr-legacy-reuse-")]
+    (try
+      (make-legacy! cfg)
+      (let [conn (binding [sh/*open-legacy-stores* true] (d/connect cfg))
+            store (:store @(:wrapped-atom conn))]
+        (try
+          (is (= :datahike.store/legacy-format (:error (thrown-data #(d/connect cfg))))
+              "a registered legacy connection is not reused without the opt-in")
+          (is (= :datahike.store/legacy-format
+                 (:error (thrown-data #(sh/assert-opened! store "test")))))
+          (is (= :datahike.store/legacy-format
+                 (:error (ex-data (async/<!! (sh/recheck! store {:sync? false}))))))
+          (binding [sh/*open-legacy-stores* true]
+            (let [again (d/connect cfg)]
+              (is (identical? conn again))
+              (d/release again))
+            (is (nil? (async/<!! (sh/recheck! store {:sync? false})))))
+          (finally (d/release conn))))
+      (finally (teardown cfg)))))
+
+(deftest creation-needs-a-fenced-store
+  (testing "a tiered store that gives up conditional writes is refused before anything is opened"
+    (doseq [policy [:write-behind :write-around :frontend-only]]
+      (let [cfg (tiered-cfg "hdr-unfenced-" :write-policy policy)]
+        (is (= :datahike.store/unfenced-store (:error (thrown-data #(d/create-database cfg))))
+            (str policy))
+        (is (false? (ks/store-exists? (:store cfg) {:sync? true}))))))
+  (testing "write-through is fenced"
+    (let [cfg (tiered-cfg "hdr-fenced-" :write-policy :write-through)]
+      (try
+        (is (map? (d/create-database cfg)))
+        (finally (teardown cfg)))))
+  (testing "concurrent creates of one memory store id: exactly one succeeds"
+    (dotimes [_ 5]
+      (let [cfg (mem-cfg)
+            start (promise)
+            fs (doall (for [_ (range 4)]
+                        (future @start
+                                (try (d/create-database cfg) :ok
+                                     (catch Throwable e (or (:type (ex-data e)) e))))))]
+        (try
+          (deliver start true)
+          (let [rs (mapv deref fs)]
+            (is (= 1 (count (filter #{:ok} rs))) (pr-str rs))
+            (is (every? #{:ok :db-already-exists} rs) (pr-str rs)))
+          (finally (teardown cfg)))))))
+
+(deftest raw-store-accessors-check-the-header
+  (let [cfg (mem-cfg)]
+    (try
+      (d/create-database cfg)
+      (let [conn (d/connect cfg)
+            _ (d/transact conn schema)
+            cid (get-in @conn [:meta :datahike/commit-id])
+            db @conn]
+        (d/release conn)
+        (let [s (raw-store cfg)
+              header (k/get s sh/header-key nil {:sync? true})]
+          (try
+            (testing "a readable header: the raw store reads as before"
+              (is (= cid (get-in (d/commit-as-db s cid) [:meta :datahike/commit-id])))
+              (is (= cid (get-in (d/branch-as-db s :db) [:meta :datahike/commit-id]))))
+            (k/assoc s sh/header-key (assoc header :format-version 99) {:sync? true})
+            (testing "an unknown format is refused before any head or commit is read"
+              (let [[err reads] (with-key-reads #(d/commit-as-db s cid))]
+                (is (= :datahike.store/unknown-format-version (:error err)))
+                (is (not-any? #{cid} reads)))
+              (let [[err reads] (with-key-reads #(d/branch-as-db s :db))]
+                (is (= :datahike.store/unknown-format-version (:error err)))
+                (is (not-any? #{:db} reads)))
+              (is (= :datahike.store/unknown-format-version
+                     (:error (thrown-data #(d/force-branch! db :forced #{:db}))))
+                  "force-branch! with a db value rechecks its store"))
+            (k/dissoc s sh/header-key {:sync? true})
+            (testing "a headerless store is read only as 0.8, under the opt-in"
+              (is (= :datahike.store/legacy-format (:error (thrown-data #(d/branch-as-db s :db)))))
+              (binding [sh/*open-legacy-stores* true]
+                (is (= cid (get-in (d/branch-as-db s :db) [:meta :datahike/commit-id])))))
+            (finally (release-raw cfg s)))))
+      (finally (teardown cfg))))
+  (testing "an empty store holds no database"
+    (let [cfg (mem-cfg)
+          s (ks/create-store (:store cfg) {:sync? true})]
+      (try
+        (is (= :datahike.store/no-database (:error (thrown-data #(d/branch-as-db s :db)))))
+        (finally (release-raw cfg s) (ks/delete-store (:store cfg) {:sync? true}))))))
+
+(deftest the-header-is-the-authority-for-create-time-settings
+  (let [cfg (assoc (mem-cfg) :commit-graph? true)]
+    (try
+      (d/create-database cfg)
+      (testing ":allow-unsafe-config does not let a connect change a header-fixed setting"
+        (let [conn (d/connect (assoc cfg :keep-history? false :allow-unsafe-config true))]
+          (is (true? (get-in @conn [:config :keep-history?])))
+          (d/release conn)))
+      (let [conn (d/connect cfg)]
+        (try
+          (d/transact conn schema)
+          (testing "a reused connection refuses a conflicting store-fixed setting"
+            (is (= :datahike.store/header-settings-mismatch
+                   (:error (thrown-data #(d/connect (assoc cfg :commit-graph? false
+                                                           :allow-unsafe-config true)))))))
+          (testing "a head that disagrees with the header is refused on every read, not only the first"
+            (k/update (:store @(:wrapped-atom conn)) :db
+                      #(assoc-in % [:config :keep-history?] false) {:sync? true})
+            (is (= :datahike.store/header-settings-mismatch (:error (thrown-data #(deref conn))))
+                "deref")
+            (is (= :datahike.store/header-settings-mismatch
+                   (:error (thrown-data #(d/transact conn [{:name "x"}]))))
+                "the writer's re-read")
+            (is (= :datahike.store/header-settings-mismatch
+                   (:error (thrown-data #(d/branch-as-db conn :db))))
+                "branch-as-db"))
+          (finally (d/release conn))))
+      (finally (teardown cfg)))))
+
+(deftest gc-checks-before-the-head-is-refreshed
+  (let [cfg (file-cfg "hdr-gc-refresh-")]
+    (try
+      (d/create-database cfg)
+      (let [conn (d/connect cfg)]
+        (try
+          (d/transact conn schema)
+          (rewrite-header! cfg #(assoc % :format-version 99))
+          (testing "d/gc-storage through the writer refuses before the writer re-reads the head"
+            (let [reloads (atom 0)
+                  reload datahike.writing/reload-branch-head]
+              (with-redefs [datahike.writing/reload-branch-head
+                            (fn [& args] (swap! reloads inc) (apply reload args))]
+                (is (= :datahike.store/unknown-format-version
+                       (:error (thrown-data #(deref (d/gc-storage conn))))))
+                (is (zero? @reloads)))))
+          (testing "the read-only marks run the same check"
+            (let [db @(:wrapped-atom conn)]
+              (is (= :datahike.store/unknown-format-version
+                     (:error (ex-data (async/<!! (gc/reachable-store-refs db))))))
+              (is (= :datahike.store/unknown-format-version
+                     (:error (ex-data (async/<!! (gc/reachable-external-secondary-roots db))))))))
+          (finally (d/release conn))))
+      (finally (teardown cfg)))))
+
+(deftest creation-interrupted-after-the-head-before-the-branch-set
+  ;; DOCUMENTS today's behaviour; closing this window is a follow-up. A crash
+  ;; between the `:db` head and the `:branches` set leaves a database that
+  ;; opens and transacts but has no branch set, which the collector refuses.
+  (let [cfg (file-cfg "hdr-crash-branches-")]
+    (try
+      (let [assoc* k/assoc]
+        (is (= "simulated crash"
+               (try (with-redefs [k/assoc (fn [s key & more]
+                                            (if (= :branches key)
+                                              (throw (ex-info "simulated crash" {}))
+                                              (apply assoc* s key more)))]
+                      (d/create-database cfg))
+                    nil
+                    (catch Throwable e (ex-message e))))))
+      (let [s (raw-store cfg)]
+        (try
+          (is (some? (k/get s sh/header-key nil {:sync? true})))
+          (is (k/exists? s :db {:sync? true}))
+          (is (not (k/exists? s :branches {:sync? true})))
+          (finally (release-raw cfg s))))
+      (is (true? (d/database-exists? cfg)))
+      (is (= :db-already-exists (:type (thrown-data #(d/create-database cfg))))
+          "create does not finish it")
+      (let [conn (d/connect cfg)]
+        (try
+          (d/transact conn schema)
+          (is (nil? (d/branches conn)))
+          (is (some? (thrown-data #(deref (d/gc-storage conn))))
+              "the collector refuses a store without a branch set")
+          (finally (d/release conn))))
+      (finally (teardown cfg)))))
+
+(deftest refusals-release-the-store
+  (let [cfg (file-cfg "hdr-release-")
+        releases (atom 0)
+        release ks/release-store]
+    (try
+      (d/create-database cfg)
+      (rewrite-header! cfg #(assoc % :format-version 99))
+      (with-redefs [ks/release-store (fn [& args] (swap! releases inc) (apply release args))]
+        (is (some? (thrown-data #(d/connect cfg))))
+        (is (= 1 @releases) "connect")
+        (reset! releases 0)
+        (is (some? (thrown-data #(d/create-database cfg))))
+        (is (= 1 @releases) "create"))
+      (finally (teardown cfg))))
+  (let [cfg (mem-cfg)
+        s (ks/create-store (:store cfg) {:sync? true})
+        releases (atom 0)
+        release ks/release-store]
+    (try
+      (with-redefs [ks/release-store (fn [& args] (swap! releases inc) (apply release args))]
+        (is (= :db-does-not-exist (:type (thrown-data #(d/connect cfg)))))
+        (is (= 1 @releases) "connect to an empty store"))
+      (finally (release-raw cfg s) (ks/delete-store (:store cfg) {:sync? true})))))

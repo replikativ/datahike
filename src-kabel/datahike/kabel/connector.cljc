@@ -13,6 +13,8 @@
             [datahike.kabel.subscription :as subscription]
             [datahike.kabel.cleanup :as cleanup]
             [datahike.store :as ds]
+            [datahike.store-header :as sh]
+            [kabel.remote :as remote]
             [datahike.writer :as w]
             [datahike.writing :as dw]
             [kabel.pubsub :as pubsub]
@@ -86,6 +88,62 @@
                         walk-opts))]
        (log/trace "Tiered store populated from cache" {:keys-synced (count result)})
        result))))
+
+;; =============================================================================
+;; Store header
+;; =============================================================================
+
+(defn- fetch-remote-header
+  "The server's store header, fetched and checked BEFORE anything of the store
+   is synchronized or decoded: a replica of a format or capability this
+   process does not understand is refused up front."
+  [local-peer peer-id store-id]
+  (go-try-
+   (let [header (<?- (remote/invoke local-peer peer-id 'datahike.kabel/store-header
+                                    {:store-id store-id}))]
+     (when (instance? #?(:clj Throwable :cljs js/Error) header)
+       (throw header))
+     (when-not header
+       (throw (ex-info "The server sent no store header."
+                       {:error :datahike.store/no-header :store-id store-id})))
+     (sh/check-header! header))))
+
+(defn- header-guard
+  "What a replica knows about its store's header: the checked header, and the
+   first refusal, which is final for this connection (reconnect)."
+  [header]
+  (atom {:header header :error nil}))
+
+(defn- refuse! [guard e]
+  (swap! guard update :error #(or % e))
+  (log/error :datahike.kabel/replica-header-refused {:error (ex-message e)})
+  false)
+
+(defn- guard-admits?
+  "Check one synchronized `key`/`value` against `guard`. A new header must be
+   readable and not have raised its epoch; a branch head must agree with the
+   header's create-time settings. True only for a head that may be published."
+  [guard key value branch]
+  (try
+    (cond
+      (:error @guard) false
+
+      (= key sh/header-key)
+      (let [h (sh/check-epoch! (:header @guard) (sh/check-header! value))]
+        (swap! guard assoc :header h)
+        false)
+
+      (= key branch)
+      (do (sh/check-head-settings! (:header @guard) (:config value))
+          true)
+
+      :else false)
+    (catch #?(:clj Exception :cljs :default) e
+      (refuse! guard e))))
+
+(defn- assert-guard! [guard]
+  (when-let [e (:error @guard)]
+    (throw e)))
 
 ;; =============================================================================
 ;; Connection
@@ -169,6 +227,13 @@
                                       "handshake depends on. Remove the option.")
                                  {:type :store/tiered-populate-required :writer :kabel})))
 
+          ;; 0. The server's store header, checked before anything of the store
+          ;; is opened, synchronized or decoded. Its create-time settings are
+          ;; the authority for this replica's config, as for a local connect.
+             remote-header (<?- (fetch-remote-header local-peer peer-id store-id))
+             guard (header-guard remote-header)
+             config (merge config (:settings remote-header))
+
           ;; 1. Create or connect to store with Datahike handlers
           ;; For initial connection, store may not exist yet (create-store)
           ;; For reconnection after release, store exists (connect-store)
@@ -184,6 +249,13 @@
                  (log/raise "Failed to create/connect store." {:type :store-creation-failed
                                                                :backend (:backend store-config)
                                                                :id (:id store-config)}))
+             _ (swap! opened assoc :store raw-store :store-config store-config)
+          ;; A warm local cache keeps the header it last synchronized, in its
+          ;; authoritative tier. It must be readable too before any cached head
+          ;; is walked; the server's header stays the one this replica follows.
+             local-header (<?- (sh/read-header raw-store opts))
+             _ (when local-header (sh/check-header! local-header))
+             raw-store (sh/mark-opened raw-store remote-header)
              _ (swap! opened assoc :store raw-store :store-config store-config)
              store (ds/add-cache-and-handlers raw-store config)
              _ (swap! opened assoc :store store :store-config store-config)
@@ -227,7 +299,7 @@
           ;; Replace server config with client config in cached value
              cached-stored-db (when is-tiered?
                                 (when-let [cached (<?- (k/get store branch))]
-                                  (assoc cached :config config)))
+                                  (assoc (sh/check-head! store cached) :config config)))
              _ (when cached-stored-db
                  (log/trace "Found cached branch key" {:branch branch
                                                        :max-tx (:max-tx cached-stored-db)}))
@@ -258,7 +330,8 @@
                                 :on-key-update
                                 (fn [key value _op]
                                   (with-initial-lock initial-active? (fn []
-                                                                       (when (and @initial-active? (= key branch))
+                                                                       (when (and @initial-active?
+                                                                                  (guard-admits? guard key value branch))
                                ;; Replace server config with client config in synced stored-db
                                ;; The server's stored-db contains :backend :file which doesn't exist in browser
                                                                          (let [value-with-client-config (assoc value :config config)]
@@ -325,6 +398,9 @@
                  (log/raise "KabelWriter store handshake did not complete in time"
                             {:type :kabel-handshake-timeout :store-id store-id :branch branch
                              :timeout-ms handshake-timeout-ms}))
+          ;; A header or head the guard refused during the handshake ends the
+          ;; connect here, before any db is built.
+             _ (assert-guard! guard)
              stored-db (or @stored-db-atom
                            (log/raise "Handshake drained but no :db head is present"
                                       {:type :kabel-no-head :store-id store-id :branch branch}))
@@ -384,7 +460,22 @@
                :walk-fn (fn [store opts]
                           (go-try-
                            (vec (remove #{branch} (<?- ((branch-walk-fn branch) store opts))))))
-               :publish! #(kw/on-db-sync! conn (assoc % :config config))})
+               ;; A resubscription fetches and checks the server's header again
+               ;; first; it must not have raised its epoch.
+               :check-header! (fn []
+                                (go-try-
+                                 (assert-guard! guard)
+                                 (let [h (<?- (fetch-remote-header local-peer peer-id store-id))]
+                                   (try (sh/check-epoch! (:header @guard) h)
+                                        (catch #?(:clj Exception :cljs :default) e
+                                          (refuse! guard e)
+                                          (throw e)))
+                                   (swap! guard assoc :header h)
+                                   true)))
+               :check-key! (fn [key value] (guard-admits? guard key value branch))
+               :publish! (fn [head]
+                           (assert-guard! guard)
+                           (kw/on-db-sync! conn (assoc head :config config)))})
              writer (assoc (w/create-writer writer-config conn)
                            :sync-subscription sync-controller
                            :sync-close! #(subscription/close! sync-controller))

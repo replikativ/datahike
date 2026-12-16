@@ -16,7 +16,12 @@
   "Own the existing initial subscription, then subsequent authenticated epochs.
    Caller supplies the exact sync-store, branch walker and publication callback
    already used to open the replica. A serialized physical operation gate avoids
-   an older pending subscribe stealing a newer epoch's topic."
+   an older pending subscribe stealing a newer epoch's topic.
+
+   Optional store-header hooks: `:check-header!` (fn [] -> channel) runs before
+   every subscribe and fails it when the server's header is refused;
+   `:check-key!` (fn [key value] -> boolean) sees every synchronized key and
+   admits the branch head only while the header allows it."
   [{:keys [peer topic strategy] :as opts}]
   (when-not (and strategy (identical? strategy (:strategy (pubsub/subscription peer topic))))
     (throw (ex-info "Initial replica subscription is no longer owned"
@@ -61,7 +66,8 @@
   "Same epoch shares one result channel, including failures; a new explicit
    epoch may retry. Only a newly observed head after full handshake drain is
    published. Last known DB remains readable on error, never called current."
-  [{:keys [state gate peer topic store branch walk-fn publish! retire-initial!] :as controller}
+  [{:keys [state gate peer topic store branch walk-fn publish! retire-initial!
+           check-header! check-key!] :as controller}
    {:keys [epoch handshake-timeout-ms] :or {handshake-timeout-ms 120000} :as opts}]
   (locked
    controller
@@ -102,13 +108,21 @@
               (<?- gate)
               (try
                 (assert-current! controller generation)
+                ;; The store header first: nothing of the store is synchronized
+                ;; again until the server's header has been checked.
+                (when check-header! (<?- (check-header!)))
+                (assert-current! controller generation)
                 (<?- (release-owned! controller handshake-timeout-ms))
                 (assert-current! controller generation)
                 (let [strategy (sync/store-sync-strategy
                                 store {:walk-fn walk-fn
                                        :on-key-update
                                        (fn [key head _op]
-                                         (when (= branch key)
+                                         ;; `check-key!` sees every key (the
+                                         ;; header too) and admits a head only
+                                         ;; when it agrees with the header.
+                                         (when (and (if check-key! (check-key! key head) true)
+                                                    (= branch key))
                                            (locked controller
                                                    #(when (current? controller generation)
                                                       (swap! state assoc-in [:operation :head] head)

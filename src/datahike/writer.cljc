@@ -453,7 +453,13 @@
                               ;; MAX_SHARED_WRITER_BATCH for why that is sound.
                               old (if (or (not shared?) (not needs-reload?))
                                     old
-                                    (try (let [reloaded (<?- (w/reload-branch-head old false))]
+                                    (try (let [;; A collection checks the store header
+                                               ;; BEFORE the head it starts from is
+                                               ;; re-read and decoded (`gc-storage!`
+                                               ;; checks it again itself).
+                                               _ (when (= op 'gc-storage!)
+                                                   (<?- (sh/recheck! (:store old) {:sync? false})))
+                                               reloaded (<?- (w/reload-branch-head old false))]
                                            #?(:clj (if avet-runtime
                                                      (let [reconciled (avet-runtime/reconcile-db! avet-runtime reloaded)]
                                                        (when (:datahike.backfill.runtime/lost-lineage? reconciled)
@@ -1328,6 +1334,30 @@
   (let [p (throwable-promise)]
     (go
       (#?(:clj deliver :cljs put!) p (<! (apply w/create-database args))))
+    p))
+
+(defn create-database-requiring
+  "Internal: `create-database` for a local (`:self`) writer, with a store
+   header that requires the application capabilities `caps`. The arguments are
+   checked here, before anything runs asynchronously; the result is delivered
+   like `create-database`'s. Use `datahike.api.impl/create-database-requiring`,
+   which also runs `:initial-tx`."
+  [config caps]
+  (when-not (map? config)
+    (throw (ex-info "create-database-requiring needs a database config map."
+                    {:error :datahike.store/invalid-argument :config config})))
+  (when-not (and (coll? caps) (not (map? caps)))
+    (throw (ex-info "create-database-requiring needs a collection of capabilities."
+                    {:error :datahike.store/invalid-argument :capabilities caps})))
+  (when (not= :self (backend-dispatch config))
+    (throw (ex-info "create-database-requiring creates a local database only (writer backend :self)."
+                    {:error :datahike.store/invalid-argument
+                     :writer (:writer config)})))
+  (let [caps (sh/check-required-capabilities! (set caps))
+        p (throwable-promise)]
+    (go
+      (#?(:clj deliver :cljs put!) p
+                                   (<! (w/-create-database* config nil {:required-capabilities caps}))))
     p))
 
 (defmulti delete-database backend-dispatch)

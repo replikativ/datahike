@@ -927,6 +927,9 @@
                     (log/raise "Branch head vanished from the store; the database may have been deleted."
                                {:type   :branch-head-does-not-exist-in-store
                                 :branch branch}))
+                  ;; Every refreshed head, like the one connect read, must agree
+                  ;; with the store header's create-time settings.
+                  (sh/check-head! store stored)
                   ;; A store id survives delete/recreate; :datahike/id does not.
                   ;; Never use a head from another database as this connection's
                   ;; delta, or silently rebind a writer to that database.
@@ -989,7 +992,7 @@
                      (log/raise "Parent cannot be nil." {:type :parent-cannot-be-nil
                                                          :parent p}))
                    (if-not (keyword? p) p
-                           (or (get known-heads p)
+                           (or (get known-heads (sh/check-branch-name! p))
                                (let [{{:keys [datahike/commit-id]} :meta :as old-db}
                                      (k/get store p nil {:sync? true})]
                                  (when-not old-db
@@ -1603,6 +1606,27 @@
                        :mismatch mismatch
                        :config store-config})))))
 
+(declare create-in-store*)
+
+(defonce ^:private creations
+  ;; store identity -> the done-channel of the latest creation of that store
+  ;; in this process
+  (atom {}))
+
+(defn- begin-creation!
+  "Serialize the creations of one store within this process: two concurrent
+   creates of the same memory store id cannot both see an absent store and
+   both succeed. Returns `[done prev]`: put to `done` when this creation ends,
+   and wait for `prev` (when non-nil) before starting it."
+  [id]
+  (let [done (async/promise-chan)
+        [old _] (swap-vals! creations assoc id done)]
+    [done (get old id)]))
+
+(defn- end-creation! [id done]
+  (swap! creations (fn [m] (if (identical? (get m id) done) (dissoc m id) m)))
+  (put! done true))
+
 (defn -create-database*
   "Create a database. `create-opts` is internal: `:required-capabilities`, the
    application capabilities the store header requires (see
@@ -1631,30 +1655,52 @@
           required (sh/check-required-capabilities!
                     (or (:required-capabilities create-opts) #{}))
           store-config (:store config)
-         ;; An existing store is opened rather than created, for its header:
-         ;; a creation that stopped after the header was written is finished
-         ;; here. Without a header it is refused exactly as before (konserve's
-         ;; create-store refuses an existing memory or file store).
-          store-existed? (<?- (ks/store-exists? store-config opts))
-          raw-store (if store-existed?
-                      (<?- (ks/connect-store store-config opts))
-                      (<?- (ks/create-store store-config opts)))
-         ;; The header first, through the raw store: no Datahike handler is
-         ;; needed to read it, and nothing else is decoded before it is checked.
-          existing-header (<?- (sh/read-header raw-store opts))
-          _ (when existing-header (sh/check-header! existing-header))
-          _ (when (and (nil? existing-header)
-                       (<?- (sh/legacy-store? raw-store :db opts)))
-             ;; A 0.8 store: refused, and no header is written into it.
-              (<?- (ks/release-store store-config raw-store opts))
-              (throw (sh/legacy-store-error store-config)))
-          raw-store (if (and store-existed? (nil? existing-header))
-                      (do (<?- (ks/release-store store-config raw-store opts))
-                          (<?- (ks/create-store store-config opts)))
-                      raw-store)
-          config (ds/with-default-compressor config raw-store)
-          store (ds/add-cache-and-handlers raw-store config)
-          _ (when (<?- (k/exists? store :db opts))
+         ;; The 0.9 format makes fencing mandatory (format note, section 7.6):
+         ;; a store whose tier policy gives up conditional writes cannot hold
+         ;; a 0.9 database.
+          _ (sh/check-fenced-creation! store-config)
+          creation-id (ds/store-identity store-config)
+          [done prev] (begin-creation! creation-id)]
+      (try
+        (when prev (<! prev))
+        (<?- (create-in-store* config store-config required opts))
+        (finally (end-creation! creation-id done)))))))
+
+(defn- create-in-store*
+  "The part of `-create-database*` that opens the store and writes the
+   database, serialized per store in this process (`begin-creation!`). Every
+   store handle it opens is released, and the release awaited, on every path."
+  [{:keys [keep-history?] :as config} store-config required opts]
+  (go-try-
+   (let [opened* (volatile! nil)]
+     (try
+       (let [;; An existing store is opened rather than created, for its header:
+             ;; a creation that stopped after the header was written is finished
+             ;; here. Without a header it is refused exactly as before (konserve's
+             ;; create-store refuses an existing memory or file store).
+             store-existed? (<?- (ks/store-exists? store-config opts))
+             raw-store (if store-existed?
+                         (<?- (ks/connect-store store-config opts))
+                         (<?- (ks/create-store store-config opts)))
+             _ (vreset! opened* raw-store)
+             ;; The header first, through the raw store: no Datahike handler is
+             ;; needed to read it, and nothing else is decoded before it is checked.
+             existing-header (<?- (sh/read-header raw-store opts))
+             _ (when existing-header (sh/check-header! existing-header))
+             _ (when (and (nil? existing-header)
+                          (<?- (sh/legacy-store? raw-store :db opts)))
+                 ;; A 0.8 store: refused, and no header is written into it.
+                 (throw (sh/legacy-store-error store-config)))
+             raw-store (if (and store-existed? (nil? existing-header))
+                         (do (vreset! opened* nil)
+                             (<?- (ks/release-store store-config raw-store opts))
+                             (<?- (ks/create-store store-config opts)))
+                         raw-store)
+             _ (vreset! opened* raw-store)
+             config (ds/with-default-compressor config raw-store)
+             store (ds/add-cache-and-handlers raw-store config)
+             _ (vreset! opened* store)
+             _ (when (<?- (k/exists? store :db opts))
               (log/raise "Database already exists."
                          {:type :db-already-exists :config store-config}))
           {:keys [eavt aevt avet temporal-eavt temporal-aevt temporal-avet
@@ -1754,22 +1800,19 @@
        ;; :branches names :db, so it is a POINTER and must be written LAST — a
        ;; collector that reads it before the head exists marks nothing for :db.
         (<?- (k/assoc store :branches #{:db} opts))           ; mutable: branch set
-        (ks/release-store store-config store)
-        config
         (finally
-          (guard/done! gc-store-id gc-token)))))))
-
-(defn ^:no-doc create-database-requiring
-  "EXPERIMENTAL, internal. Create a local database whose store header requires
-   the application capabilities `caps` (namespaced keywords, e.g.
-   `#{:pg-datahike/constraints}`), so that processes that do not understand them
-   refuse to open, write or collect it. Every capability must have been
-   declared understood in this process (`datahike.store-header/declare-understood!`).
-   Returns what `create-database` returns."
-  [config caps]
-  (let [p (dt/throwable-promise)]
-    (go (put! p (<! (-create-database* config nil {:required-capabilities (set caps)}))))
-    p))
+          (guard/done! gc-store-id gc-token)))
+       (vreset! opened* nil)
+       (<?- (ks/release-store store-config store opts))
+       config)
+       (catch #?(:clj Throwable :cljs :default) e
+         (when-some [s @opened*]
+           (try
+             (<?- (ks/release-store store-config s opts))
+             (catch #?(:clj Throwable :cljs :default) release-error
+               (log/warn :datahike/create-store-release-failed
+                         {:error (ex-message release-error)}))))
+         (throw e))))))
 
 (defn -delete-database* [config]
   (go-try-

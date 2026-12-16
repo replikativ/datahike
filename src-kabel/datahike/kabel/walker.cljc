@@ -228,7 +228,17 @@
        opts)"
   [store opts]
   (go-try-
-   (let [;; Read the branch set, falling back to {:db} if absent so a
+   (let [;; The store header is read and checked BEFORE any head is read: a
+         ;; walker that does not know the store's format must not walk it.
+         ;; A store without one is walked only if it holds nothing yet, or as
+         ;; a 0.8 store under the internal legacy opt-in.
+         header (<?- (sh/read-header store {:sync? false}))
+         _ (if header
+             (sh/check-header! header)
+             (when (and (<?- (sh/legacy-store? store nil {:sync? false}))
+                        (not (sh/legacy-store-allowed?)))
+               (throw (sh/legacy-store-error nil))))
+         ;; Read the branch set, falling back to {:db} if absent so a
          ;; fresh store still walks trunk before `:branches` has ever
          ;; been initialized.
          all-branches (or (<?- (k/get store :branches))
@@ -251,7 +261,7 @@
            (recur (next bs)))))
      ;; The store header travels with the nodes, ahead of every head, so a
      ;; replica is a store a plain `connect` can check (0.9 format).
-     (when (<?- (k/exists? store sh/header-key))
+     (when header
        (swap! nodes conj sh/header-key))
      ;; Reachable index nodes FIRST, mutable pointer cells LAST: `:branches` (the
      ;; branch-name set, so a subscriber learns every branch EXISTS even when it
