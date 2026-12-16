@@ -400,14 +400,21 @@
 (deftest listener-reopens-its-databases-on-start
   (let [root (str (fs/temp-dir! "dh-kabel-reopen-") "/databases")
         store-id (random-uuid)
+        backfill-id (random-uuid)
         port (free-port)]
     (d/create-database {:store {:backend :file :path (str root "/" store-id) :id store-id}
                         :schema-flexibility :write :keep-history? false})
+    ;; stored configuration outside the header's settings
+    (d/create-database {:store {:backend :file :path (str root "/" backfill-id) :id backfill-id}
+                        :allow-index-backfill? true :allow-unsafe-config false})
     (let [resource (kabel/start! {:host "127.0.0.1"
                                   :kabel {:port port :jwt {:alg :HS256 :secret secret}
                                           :store {:backend :file :path root}}})]
       (try
         (is (some? (handlers/get-connection-for-store store-id :db))
             "a database from an earlier run is served again")
+        (let [conn (handlers/get-connection-for-store backfill-id :db)]
+          (is (some? conn) "so is one whose stored config has keys outside the header")
+          (is (true? (some-> conn deref :config :allow-index-backfill?))))
         (finally
           (kabel/stop! resource))))))

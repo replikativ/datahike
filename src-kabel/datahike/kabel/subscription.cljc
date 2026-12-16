@@ -135,16 +135,21 @@
                                 store {:walk-fn walk-fn
                                        :on-key-update
                                        (fn [key head _op]
-                                         ;; `check-key!` sees every key (the
-                                         ;; header too) and admits a head only
-                                         ;; when it agrees with the header.
-                                         (when (and (if check-key! (check-key! key head) true)
-                                                    (= branch key))
-                                           (locked controller
-                                                   #(when (current? controller generation)
-                                                      (swap! state assoc-in [:operation :head] head)
-                                                      (when (= :ready (get-in @state [:operation :phase]))
-                                                        (publish! head))))))})
+                                         ;; Only while this generation is the
+                                         ;; current one, under the controller
+                                         ;; lock: a superseded strategy that is
+                                         ;; still installed must not reach the
+                                         ;; shared guard. Then `check-key!` sees
+                                         ;; every key (the header too) and admits
+                                         ;; a head only when it agrees with the
+                                         ;; header.
+                                         (locked controller
+                                                 #(when (and (current? controller generation)
+                                                             (if check-key! (check-key! key head) true)
+                                                             (= branch key))
+                                                    (swap! state assoc-in [:operation :head] head)
+                                                    (when (= :ready (get-in @state [:operation :phase]))
+                                                      (publish! head)))))})
                       sub-ch (pubsub/subscribe!
                               peer #{topic} {:strategies {topic strategy}
                                              :on-handshake-complete

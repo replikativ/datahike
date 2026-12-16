@@ -940,3 +940,72 @@
       (is (= :datahike.store/create-on-non-default-branch (:error err)))
       (is (= :experiment (:branch err))))
     (is (false? (d/database-exists? (dissoc cfg :branch))) "nothing was created")))
+
+(deftest a-connections-config-handed-back-in-is-the-callers-own
+  ;; caller intent is read from the map handed to connect, every time: a
+  ;; `(:config @conn)` names every setting, with the header's values
+  (let [cfg (assoc (mem-cfg) :keep-history? false)
+        bare {:store (:store cfg)}]
+    (try
+      (d/create-database cfg)
+      (let [conn (d/connect bare)
+            conn-cfg (:config @conn)]
+        (try
+          (is (nil? (meta conn-cfg)) "nothing of the caller's intent is kept on the config")
+          (testing "warm reuse"
+            (let [again (d/connect conn-cfg)]
+              (is (identical? conn again) "unchanged, it is accepted")
+              (d/release again))
+            (is (= {:keep-history? {:header false :config true}}
+                   (:conflicts (thrown-data #(d/connect (assoc conn-cfg :keep-history? true)))))
+                "edited, it is refused")
+            (is (= :datahike.store/header-settings-mismatch
+                   (:error (thrown-data #(d/connect (update conn-cfg :index-config assoc :branching-factor 64))))))
+            (let [again (d/connect (dissoc conn-cfg :keep-history?))]
+              (is (identical? conn again) "a removed setting is the header's again")
+              (d/release again)))
+          (finally (d/release conn))))
+      (testing "fresh connect"
+        (let [conn (d/connect bare)
+              conn-cfg (:config @conn)]
+          (d/release conn)
+          (let [again (d/connect conn-cfg)]
+            (is (false? (get-in @again [:config :keep-history?])) "unchanged, it is accepted")
+            (d/release again))
+          (is (= {:keep-history? {:header false :config true}}
+                 (:conflicts (thrown-data #(d/connect (assoc conn-cfg :keep-history? true)))))
+              "edited, it is refused")))
+      (testing "the stored head's config carries no caller intent"
+        (let [conn (d/connect bare)]
+          (try
+            (d/transact conn schema)
+            (is (nil? (meta (:config (k/get (:store @(:wrapped-atom conn)) :db nil {:sync? true})))))
+            (finally (d/release conn)))))
+      (finally (teardown cfg)))))
+
+(deftest nested-nils-in-a-supplied-setting-are-not-settings
+  (let [cfg (assoc (mem-cfg) :index-config {:branching-factor nil})]
+    (try
+      (d/create-database cfg)
+      (let [conn (d/connect cfg)]
+        (try
+          (is (= 512 (get-in @conn [:config :index-config :branching-factor])))
+          (finally (d/release conn))))
+      (testing "an explicit false or 0 is still a setting"
+        (is (= {:max-string-length {:header 0 :config 4096}}
+               (:conflicts (thrown-data #(d/connect (assoc cfg :max-string-length 4096))))))
+        (let [conn (d/connect (assoc cfg :max-string-length 0 :keep-history? true))]
+          (d/release conn))
+        (is (= {:keep-history? {:header true :config false}}
+               (:conflicts (thrown-data #(d/connect (assoc cfg :keep-history? false)))))))
+      (finally (teardown cfg)))))
+
+(deftest creation-checks-the-branch-it-publishes
+  (let [cfg (mem-cfg)]
+    (try
+      (is (= :datahike.store/create-on-non-default-branch
+             (:error (thrown-data #(binding [datahike.config/*default-db-branch* :experiment]
+                                     (d/create-database cfg)))))
+          "rebinding the default branch does not change where the first head goes")
+      (is (false? (d/database-exists? cfg)))
+      (finally (ks/delete-store (:store cfg) {:sync? true})))))

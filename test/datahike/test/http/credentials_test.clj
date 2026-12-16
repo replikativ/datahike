@@ -182,6 +182,22 @@
                                (catch Exception e (:type (ex-data e))))))
           (is (= conn (#'routes/reused! nil conn))))))))
 
+(deftest a-uri-connect-through-the-route-supplies-only-the-store
+  ;; The route used to load the URI's config before handing it to the API,
+  ;; turning every default into a setting the client "supplied".
+  (let [uri (str "datahike:mem://route-uri-" (random-uuid))
+        store (:store (#'routes/client-config {} uri))
+        cfg {:store store :keep-history? false :schema-flexibility :read}]
+    (is (= [:store] (keys (#'routes/client-config {} uri))))
+    (d/create-database cfg)
+    (try
+      (let [conn (d/connect (#'routes/client-config {} uri))]
+        (try
+          (is (false? (get-in @conn [:config :keep-history?])))
+          (is (= :read (get-in @conn [:config :schema-flexibility])))
+          (finally (d/release conn))))
+      (finally (d/delete-database cfg)))))
+
 (deftest legacy-destination-checks
   (testing "a legacy catalog marker says nothing about the location"
     (let [id (random-uuid)

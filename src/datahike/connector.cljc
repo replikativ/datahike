@@ -438,12 +438,12 @@
          (cons :value-caps (keys dc/default-value-caps))))
 
 (defn- check-header-fixed-settings!
-  "Refuse a reuse whose config names a different value for a create-time
-   setting than the store header: the header is the authority, whatever
-   `:allow-unsafe-config` says. A fresh connect refuses the same conflicts
-   (`sh/adopt-settings`)."
-  [config header]
-  (let [conflicts (sh/settings-conflicts config header)]
+  "Refuse a reuse whose caller `supplied` (`sh/supplied-settings`) a
+   different value for a create-time setting than the store header: the
+   header is the authority, whatever `:allow-unsafe-config` says. A fresh
+   connect refuses the same conflicts (`sh/adopt-settings`)."
+  [supplied header]
+  (let [conflicts (sh/settings-conflicts supplied header)]
     (when (seq conflicts)
       (throw (ex-info "The config names create-time settings that differ from the store header's."
                       {:error :datahike.store/header-settings-mismatch
@@ -456,7 +456,7 @@
   "The checks a caller must pass before it is handed a connection that another
    connect built: its config must agree with that connection's, and a fencing
    demand is judged against the writer the caller actually gets."
-  [config conn]
+  [config supplied conn]
   ;; The header was checked when the connection was built; the capabilities
   ;; this process understands may have changed since, and a 0.8 store is handed
   ;; out only to a caller that holds the legacy opt-in itself.
@@ -465,13 +465,12 @@
         config (if-let [header (:header (sh/opened store))]
                  (do (sh/check-header! header)
                      (online-gc/refuse-on-headered-store! config)
-                     (check-header-fixed-settings! config header)
+                     (check-header-fixed-settings! supplied header)
                      ;; the settings the caller did not supply are the header's,
                      ;; as on a fresh connect, before the configs are compared;
                      ;; a supplied :index the connection does not have is still
                      ;; refused below, as in 0.8
-                     (merge config (apply dissoc (:settings header)
-                                          (keys (sh/supplied-settings config)))))
+                     (merge config (apply dissoc (:settings header) (keys supplied))))
                  config)
         conn-config (:config @(:wrapped-atom conn))
   ;; replace store config with its identity
@@ -525,9 +524,9 @@
   "`conn` is a registered connection on which this caller already holds one
    lease. Return it if the caller's config is compatible; otherwise give the
    lease back and rethrow, so a refused connect does not pin the connection."
-  [config conn]
+  [config supplied conn]
   (try
-    (check-reused-connection! config conn)
+    (check-reused-connection! config supplied conn)
     conn
     (catch #?(:clj Exception :cljs :default) e
       ;; Strict: only this connection is debited. The lease was taken a moment
@@ -645,7 +644,26 @@
                    (dsi/finish-secondary-index-build!
                     build-result))))))))))
 
+(declare -connect-impl**)
+
+(def adopt-stored-config-key
+  "INTERNAL `connect` option: take the database's configuration outside the
+   header's settings (for example `:allow-index-backfill?`) from its branch
+   head, after the header check, instead of from the caller. For a process
+   that reopens databases it knows only by store (the Kabel listener's
+   restart); removed before the options reach the store."
+  ::adopt-stored-config?)
+
 (defn -connect-impl* [config opts]
+  (let [;; What the caller supplied, as the public `connect` captured it from
+        ;; the map it was handed; a direct caller of this function is taken
+        ;; to supply every setting its config names.
+        supplied (get opts sh/supplied-key (sh/supplied-settings config))
+        adopt-stored? (get opts adopt-stored-config-key)
+        opts (dissoc opts sh/supplied-key adopt-stored-config-key)]
+    (-connect-impl** config supplied adopt-stored? opts)))
+
+(defn- -connect-impl** [config supplied adopt-stored? opts]
   (async+sync (:sync? opts) *default-sync-translation*
               (go-try-
                (let [_ (log/debug :datahike/connect {:config (update-in config [:store] dissoc :password)})
@@ -664,7 +682,7 @@
                      ;; until the connection takes it over.
                      opened* (volatile! nil)]
                  (if-let [conn (get-connection conn-id)]
-                   (reuse-connection! config conn)
+                   (reuse-connection! config supplied conn)
                    (try
                      (let [raw-store (<?- (ks/connect-store store-config opts))
                            _         (when-not raw-store
@@ -700,11 +718,11 @@
                          ;; refused, with or without :allow-unsafe-config.
                          ;; Every head this connection publishes carries them.
                            config    (if header
-                                       (let [index (:index (sh/supplied-settings config))]
+                                       (let [index (:index supplied)]
                                          (when (and index (not= index (get-in header [:settings :index])))
                                            (log/warn :datahike/index-mismatch
                                                      {:stored-index (get-in header [:settings :index])}))
-                                         (sh/adopt-settings config header))
+                                         (sh/adopt-settings config supplied header))
                                        config)
                          ;; Reserve this connection's node cache BEFORE building
                          ;; storage, and hand it to storage explicitly. The
@@ -795,6 +813,14 @@
                                                       (keys dc/default-value-caps)))
                            _ (version-check stored-db)
                            _ (warn-incomplete-counts! config stored-db)
+                         ;; A reopen by store alone takes the rest of the
+                         ;; database's configuration from the checked head.
+                           config (if adopt-stored?
+                                    (merge (dissoc (:config stored-db)
+                                                   :store :writer :branch :initial-tx :name
+                                                   :search-cache-size :store-cache-size :online-gc)
+                                           config)
+                                    config)
                            _ (when-not (:allow-unsafe-config config)
                                (ensure-stored-config-consistency config (:config stored-db)))
                            conn      (conn-from-db (dsi/stored->db (assoc stored-db :config config) store))]
@@ -813,7 +839,7 @@
                            ;; now holds one lease on that connection.
                            registered
                            (do (discard-unpublished! conn)
-                               (reuse-connection! config registered))
+                               (reuse-connection! config supplied registered))
 
                            :else
                            (do
@@ -863,13 +889,12 @@
                       (string? config) (dc/uri->config config)
                       (map? config) config
                       :else config)
-         ;; Which create-time settings the caller supplied is remembered
-         ;; before loading fills in defaults: only those can conflict with the
-         ;; store header (`sh/adopt-settings`).
-         loaded (sh/remember-supplied
-                 (dissoc (dc/load-config normalized) :initial-tx :remote-peer :name)
-                 normalized)]
-     (-connect* loaded opts))))
+         loaded (dissoc (dc/load-config normalized) :initial-tx :remote-peer :name)]
+     ;; Which create-time settings the caller supplied is taken from the map
+     ;; it handed in, before loading fills in defaults, and passed to
+     ;; construction explicitly: only those can conflict with the store
+     ;; header (`sh/adopt-settings`). Nothing of it is kept on the config.
+     (-connect* loaded (assoc opts sh/supplied-key (sh/supplied-settings normalized))))))
 
 (defn- release* [connection release-all? strict?]
   ;; ONE read: between two, another release can mark the connection :released,

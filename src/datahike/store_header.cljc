@@ -291,40 +291,34 @@
                        :conflicts conflicts})))
     expected))
 
-(defn- given-settings
-  "The create-time settings `config` names itself (non-nil)."
-  [config]
-  (into {} (filter (fn [[_ v]] (some? v))) (select-keys config settings-keys)))
-
 (defn supplied-settings
-  "The create-time settings the CALLER supplied in `config`: those recorded by
-   `remember-supplied` when the config was loaded, or, for a config that was
-   never loaded, those it names. Defaults that config loading synthesized are
-   not among them, so they never conflict with a header."
+  "The create-time settings the caller supplied in `config`, the map it
+   handed to `connect` (or `create-database`) BEFORE config loading filled in
+   defaults: those it names with a non-nil value, nested nils removed the way
+   config loading removes them (an explicit `false` or `0` is kept). Computed
+   from the map itself every time and passed on explicitly
+   (`supplied-key`), never remembered on a config: a `(:config @conn)` handed
+   back in names every setting, with the header's values."
   [config]
-  (if-let [supplied (::supplied (meta config))]
-    supplied
-    (given-settings config)))
+  (or (dc/remove-nils (select-keys config settings-keys)) {}))
 
-(defn remember-supplied
-  "`loaded`, the config `raw` became through config loading (which fills in
-   defaults), remembering which create-time settings `raw` supplied
-   (`supplied-settings`)."
-  [loaded raw]
-  (vary-meta loaded assoc ::supplied (supplied-settings raw)))
+(def supplied-key
+  "The `connect` option under which the public entry point hands the
+   caller's `supplied-settings` to connection construction. Internal; removed
+   before the options reach the store."
+  ::supplied)
 
 (defn settings-conflicts
-  "The create-time settings the caller supplied in `config`
-   (`supplied-settings`) with a value other than the header's, as
-   `{key {:header v :config v}}`. A setting the caller did not supply is no
-   conflict, even when config loading filled in a default for it. Two
-   exceptions keep 0.8's behaviour: `:index` is never a conflict (it is
-   adopted from the store, with a warning), and `:index-config` is compared
-   only for the sub-keys the caller gives, and only when the caller names the
-   header's index or none."
-  [config header]
+  "The settings in `supplied` (`supplied-settings`) with a value other than
+   the header's, as `{key {:header v :config v}}`. A setting the caller did
+   not supply is no conflict, even when config loading filled in a default
+   for it. Two exceptions keep 0.8's behaviour: `:index` is never a conflict
+   (it is adopted from the store, with a warning), and `:index-config` is
+   compared only for the sub-keys the caller gives, and only when the caller
+   names the header's index or none."
+  [supplied header]
   (let [fixed (:settings header)
-        config (supplied-settings config)
+        config supplied
         same-index? (= (get config :index (:index fixed)) (:index fixed))]
     (into {}
           (keep (fn [k]
@@ -348,13 +342,14 @@
 (defn adopt-settings
   "`config` with the header's create-time settings: the rule every connection
    (local, reused, Kabel replica) applies before anything is built from the
-   config. A setting the caller did not supply is taken from the header,
-   whatever default config loading put in its place; one it supplied with
-   another value (`settings-conflicts`) is refused with the config-mismatch
-   error, whatever `:allow-unsafe-config` says."
-  [config header]
+   config, the loaded `config` and what the caller `supplied`
+   (`supplied-settings`). A setting the caller did not supply is taken from
+   the header, whatever default config loading put in its place; one it
+   supplied with another value (`settings-conflicts`) is refused with the
+   config-mismatch error, whatever `:allow-unsafe-config` says."
+  [config supplied header]
   (let [fixed (:settings header)
-        conflicts (settings-conflicts config header)]
+        conflicts (settings-conflicts supplied header)]
     (when (seq conflicts)
       (throw (ex-info (str "Configuration does not match the store header's create-time settings "
                            (pr-str (vec (keys conflicts)))

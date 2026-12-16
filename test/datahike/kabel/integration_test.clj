@@ -886,6 +886,15 @@
             _ (remote/serve client-peer)
             _ (<?? S (remote/connect S client-peer url))
             writer {:backend :kabel :peer-id server-id :local-peer client-peer}]
+        (testing "a remote create on another branch is refused, and creates nothing"
+          (let [result (within 60000 "refused remote create-database"
+                               #(try (d/create-database {:store {:backend :file :path server-path :id store-id}
+                                                         :branch :experiment
+                                                         :writer writer})
+                                     (catch Throwable e e)))]
+            (is (instance? Throwable result))
+            (is (= :invalid-create-branch (:type (ex-data result))))
+            (is (nil? (handlers/get-connection-for-store store-id :db)) "nothing was registered")))
         (testing "a remote create omitting :keep-history? gets the local create's default"
           ;; one non-default setting, the rest omitted
           (is (:success (within 60000 "remote create-database"
@@ -913,6 +922,19 @@
                                                  :writer writer}
                                                 {:sync? false})))]
             (is (= :datahike.store/header-settings-mismatch (:error (ex-data result))))))
+        (testing "the replica's own config, handed back in"
+          (let [conn-cfg (:config @@client)
+                edited (within 15000 "Refused replica connect"
+                               #(<!! (d/connect (assoc conn-cfg :keep-history? false) {:sync? false})))]
+            (is (= {:keep-history? {:header true :config false}} (:conflicts (ex-data edited)))
+                "edited, it is refused")
+            (release-replica! @client)
+            (reset! client nil)
+            (let [conn (within 15000 "Replica reconnect"
+                               #(<!! (d/connect conn-cfg {:sync? false})))
+                  _ (when (instance? Throwable conn) (throw conn))
+                  _ (reset! client conn)]
+              (is (true? (get-in @conn [:config :keep-history?])) "unchanged, it is accepted"))))
         (when-let [conn @client] (release-replica! conn) (reset! client nil))
         (is (:success (within 60000 "remote delete-database"
                               #(d/delete-database {:store {:backend :file :path server-path :id store-id}

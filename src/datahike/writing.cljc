@@ -1611,6 +1611,12 @@
                        :mismatch mismatch
                        :config store-config})))))
 
+(def initial-branch
+  "The branch a new database's first head is published under, and the only
+   branch `create-database` accepts: validation and publication use this one
+   value, not the rebindable `datahike.config/*default-db-branch*`."
+  :db)
+
 (declare create-in-store*)
 
 (defonce ^:private creations
@@ -1656,8 +1662,8 @@
           ;; branch; other branches are made from it (`branch!`). A creation
           ;; config naming another branch would store that branch in the head's
           ;; config but publish `:db`, and could not connect.
-          _ (when-not (= dc/*default-db-branch* (:branch loaded-config))
-              (throw (ex-info (str "A database is created on the " (pr-str dc/*default-db-branch*)
+          _ (when-not (= initial-branch (:branch loaded-config))
+              (throw (ex-info (str "A database is created on the " (pr-str initial-branch)
                                    " branch; the config names " (pr-str (:branch loaded-config))
                                    ". Create it without :branch, then use branch! to make "
                                    (pr-str (:branch loaded-config)) ".")
@@ -1720,7 +1726,7 @@
              config (ds/with-default-compressor config raw-store)
              store (ds/add-cache-and-handlers raw-store config)
              _ (vreset! opened* store)
-             _ (when (<?- (k/exists? store :db opts))
+             _ (when (<?- (k/exists? store initial-branch opts))
                  (log/raise "Database already exists."
                             {:type :db-already-exists :config store-config}))
              {:keys [eavt aevt avet temporal-eavt temporal-aevt temporal-avet
@@ -1808,7 +1814,7 @@
        ;; on a conditional store, exactly one absent-key CAS wins. Everything the
        ;; loser wrote before this point is immutable and collectable.
            (try
-             (<?- (k/assoc store :db db-to-store
+             (<?- (k/assoc store initial-branch db-to-store
                            (cond-> opts
                              (k/conditional-write-domain store)
                              (assoc :expected-revision k/absent))))
@@ -1819,7 +1825,7 @@
                  (throw e))))
        ;; :branches names :db, so it is a POINTER and must be written LAST — a
        ;; collector that reads it before the head exists marks nothing for :db.
-           (<?- (k/assoc store :branches #{:db} opts))           ; mutable: branch set
+           (<?- (k/assoc store :branches #{initial-branch} opts))           ; mutable: branch set
            (finally
              (guard/done! gc-store-id gc-token)))
          (vreset! opened* nil)

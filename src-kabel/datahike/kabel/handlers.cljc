@@ -197,8 +197,10 @@
                   ;; The client's create-time settings, and only those it
                   ;; supplied: a setting it omits gets the same default as a
                   ;; local create (`create-database` loads the config and
-                  ;; materializes every setting in the header).
-                  server-config (merge (select-keys config (conj sh/settings-keys :value-caps))
+                  ;; materializes every setting in the header). Its `:branch`
+                  ;; too, so the common creation check refuses a branch the
+                  ;; first head would not be published under.
+                  server-config (merge (select-keys config (conj sh/settings-keys :value-caps :branch))
                                        {:store store-config
                                         :writer {:backend :self}})
                   _ (try

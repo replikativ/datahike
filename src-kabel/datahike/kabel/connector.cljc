@@ -186,9 +186,13 @@
    network sync. Caller must take from the channel to get the connection."
   [raw-config opts]
   (log/info "connect-kabel called" {:store-backend (get-in raw-config [:store :backend])
-                                    :opts opts})
+                                    :opts (dissoc opts sh/supplied-key)})
   (go-try-
-   (let [config (dissoc (dc/load-config raw-config) :initial-tx :remote-peer :name)
+   (let [;; What the caller supplied, as `datahike.connector/connect` captured
+         ;; it before loading; `raw-config` itself when called directly.
+         supplied (get opts sh/supplied-key (sh/supplied-settings raw-config))
+         opts (dissoc opts sh/supplied-key)
+         config (dissoc (dc/load-config raw-config) :initial-tx :remote-peer :name)
          conn-id [(ds/store-identity (:store config)) (or (:branch config) :db)]
          lease (reserve-connection! conn-id)
          ;; What this connect has set up so far, for a failure to undo.
@@ -252,7 +256,7 @@
              guard (header-guard remote-header)
              ;; only the settings the caller supplied can conflict; the
              ;; defaults config loading filled in are replaced by the header's
-             config (sh/adopt-settings (sh/remember-supplied config raw-config) remote-header)
+             config (sh/adopt-settings config supplied remote-header)
 
           ;; 1. Create or connect to store with Datahike handlers
           ;; For initial connection, store may not exist yet (create-store)

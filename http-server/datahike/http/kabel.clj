@@ -12,8 +12,8 @@
   (:require [clojure.core.async :as async]
             [clojure.java.io :as io]
             [clojure.string :as str]
-            [datahike.api :as d]
             [datahike.connections :refer [*connections*]]
+            [datahike.connector :as connector]
             [datahike.http.routes :as routes]
             [datahike.http.stores :as stores]
             [datahike.kabel.cbor-handlers :as cbor]
@@ -209,7 +209,7 @@
         (try
           ;; Reopen with the create-time settings of the store header -- read
           ;; and checked before anything else, no branch head is decoded
-          ;; here -- and local access. `d/connect` checks the header again.
+          ;; here -- and local access. The connect checks the header again.
           (let [store-config (dh-credentials/resolve-store resolver {:id store-id})
                 store (ks/connect-store store-config {:sync? true})
                 header (try (sh/read-header store {:sync? true})
@@ -219,7 +219,10 @@
                                     {:error :datahike.store/no-header :store-id store-id})))
                 db-config (-> (:settings (sh/check-header! header))
                               (assoc :store store-config :writer {:backend :self}))
-                conn (d/connect db-config)]
+                ;; the rest of the database's configuration (e.g.
+                ;; :allow-index-backfill?) from its branch head, read after the
+                ;; header check and through the header's handlers
+                conn (connector/connect db-config {connector/adopt-stored-config-key true})]
             (when-let [state (get config routes/report-bus-key)]
               (routes/register-report-listener! config state conn))
             (handlers/register-store-for-remote-access! store-id conn server)

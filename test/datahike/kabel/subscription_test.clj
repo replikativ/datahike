@@ -267,3 +267,21 @@
        (Thread/sleep 100)
        (is (empty? @applied) "the answer arriving after close! is dropped")
        (is (nil? (a/poll! started)) "nothing was subscribed")))))
+
+(deftest a-superseded-strategy-never-reaches-the-guard
+  (fixture
+   (fn [{:keys [controller started]}]
+     (let [checked (atom [])
+           controller (assoc controller :check-key! (fn [key value] (swap! checked conj [key value]) true))]
+       (sub/subscribe! controller {:epoch 1 :handshake-timeout-ms 1000})
+       (let [old-op (take! started)]
+         (sub/subscribe! controller {:epoch 2 :handshake-timeout-ms 1000})
+         (let [new-op (take! started)]
+           (testing "a superseded generation's strategy, still installed, delivers keys"
+             ((get-in old-op [:strategy :opts :on-key-update]) [:header] {:epoch 9} :assoc)
+             (head! old-op {:conflicting true})
+             (is (empty? @checked) "neither the header key nor the head reached the guard"))
+           (testing "the current generation's keys do"
+             ((get-in new-op [:strategy :opts :on-key-update]) [:header] {:epoch 0} :assoc)
+             (head! new-op {:max-tx 1})
+             (is (= [[[:header] {:epoch 0}] [:db {:max-tx 1}]] @checked)))))))))
