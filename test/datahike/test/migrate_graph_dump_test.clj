@@ -19,7 +19,10 @@
             [datahike.migrate.cbor :as mcbor]
             [datahike.migrate.compress :as mz]
             [datahike.migrate.digest :as dig]
+            [datahike.migrate.fs :as mfs]
             [datahike.migrate.graph-dump :as gd]
+            [datahike.migrate.manifest :as mman]
+            [datahike.store :as ds]
             [datahike.versioning :as dv]
             [konserve.core :as k]
             [superv.async :refer [<?? S]]))
@@ -58,6 +61,19 @@
     d))
 
 (defn- temp-dir [] (str (temp-root! "dh-graph-dump-") "/dump"))
+
+(defn- export-roots [conn]
+  (filter #(= "export-graph-dump: the captured graph" (:note (val %)))
+          (roots/roots (:store @conn) {:sync? true})))
+
+(defmacro ^:private with-conn [[conn cfg-sym cfg] & body]
+  `(let [~cfg-sym ~cfg
+         _# (d/create-database ~cfg-sym)
+         ~conn (d/connect ~cfg-sym)]
+     (try ~@body (finally (d/release ~conn) (d/delete-database ~cfg-sym)))))
+
+(defn- export-error [conn dir opts]
+  (try (m/export-graph-dump conn dir opts) nil (catch Exception e e)))
 
 (defn- schema! [conn]
   (tx! conn 1 [{:db/ident :k :db/valueType :db.type/string :db/cardinality :db.cardinality/one
@@ -504,19 +520,21 @@
       (k/update store :branches #(conj % branch) {:sync? true}))
     id))
 
+(defn- pins-graph! [conn _]
+  (schema! conn)
+  (tx! conn 2 [{:k "a"}])
+  (let [pinned (cid conn)
+        pin (<?? S (roots/pin! @conn))]
+    (tx! conn 3 [{:k "b"}])
+    ;; force-branch! stores the parents it is given
+    (dv/force-branch! @conn :db #{:side (cid conn)})
+    (let [store (:store @conn)
+          ghost (random-uuid)
+          orphan (write-commit! store (cid conn) #{(cid conn) ghost} :orphan)]
+      {:pinned pinned :pin pin :ghost ghost :orphan orphan})))
+
 (deftest pins-keyword-and-missing-parents
-  (with-round-trip [rt (fn [conn _]
-                         (schema! conn)
-                         (tx! conn 2 [{:k "a"}])
-                         (let [pinned (cid conn)
-                               pin (<?? S (roots/pin! @conn))]
-                           (tx! conn 3 [{:k "b"}])
-                           ;; force-branch! stores the parents it is given
-                           (dv/force-branch! @conn :db #{:side (cid conn)})
-                           (let [store (:store @conn)
-                                 ghost (random-uuid)
-                                 orphan (write-commit! store (cid conn) #{(cid conn) ghost} :orphan)]
-                             {:pinned pinned :pin pin :ghost ghost :orphan orphan})))]
+  (with-round-trip [rt pins-graph!]
     (exact? rt)
     (let [{:keys [man ids]} rt
           cut (get-in man [:report :cut-edges])]
@@ -787,6 +805,349 @@
           (is (= [:superseded] (map :reason un)))
           (is (= :doc/body (:attribute (first un)))))
         (finally (d/release conn) (d/delete-database cfg))))))
+
+(deftest secondary-only-values-are-verified
+  (testing "a value changed and its chunk re-signed: the recomputed hash"
+    (let [[conn cfg] (secondary-only-store! true)
+          dir (temp-dir)]
+      (try
+        (m/export-graph-dump conn dir)
+        (rewrite-chunk! dir (fn [items] (mapv #(if (= :secondary-only (:t %)) (update-in % [:values 0 1] str "!") %)
+                                              items)))
+        (is (= :secondary-only-hash
+               (get-in (m/verify-graph-dump conn dir {:verify-every 1}) [:first-mismatch :reason])))
+        (finally (d/release conn) (d/delete-database cfg)))))
+  (testing "a value dropped: the hashes the entry's datoms require"
+    (let [[conn cfg] (secondary-only-store! true)
+          dir (temp-dir)]
+      (try
+        (m/export-graph-dump conn dir)
+        (rewrite-chunk! dir (fn [items] (vec (remove #(= :secondary-only (:t %)) items))))
+        (is (= :secondary-only-missing
+               (get-in (m/verify-graph-dump conn dir {:verify-every 1}) [:first-mismatch :reason])))
+        (finally (d/release conn) (d/delete-database cfg)))))
+  (testing "a read that fails is a failure, never a value"
+    (let [[conn cfg] (secondary-only-store! true)
+          dir (temp-dir)]
+      (try
+        (let [e (with-redefs [mman/secondary-only-reader
+                              (fn [_] (fn [_ _ _] (throw (ex-info "read failed" {:type :io}))))]
+                  (export-error conn dir {}))]
+          (is (= :export/graph-secondary-read-failed (:error (ex-data e))))
+          (is (not (.exists (io/file dir "manifest.edn")))))
+        (finally (d/release conn) (d/delete-database cfg)))))
+  (testing "a value the index cannot recover, or one whose hash does not match,
+            is reported as lost, and the verifier accepts the report"
+    (doseq [[reader reason] [[(fn [_] (fn [a e h] (throw (ex-info "gone" {:error :export/secondary-only-unresolvable
+                                                                          :attribute a :entity e :value-hash h
+                                                                          :reason :not-held}))))
+                              :not-held]
+                             [(fn [_] (fn [_ _ _] "not the value")) :hash-mismatch]]]
+      (let [[conn cfg] (secondary-only-store! true)
+            dir (temp-dir)]
+        (try
+          (let [man (with-redefs [mman/secondary-only-reader reader]
+                      (m/export-graph-dump conn dir))]
+            (is (= 3 (get-in man [:report :secondary-only-unexported-count])))
+            (is (= #{reason} (set (map :reason (get-in man [:report :secondary-only-unexported])))))
+            (is (= #{} (secondary-values dir)))
+            (is (:ok? (m/verify-graph-dump conn dir {:verify-every 1}))))
+          (finally (d/release conn) (d/delete-database cfg)))))))
+
+(deftest secondary-only-values-stream-in-batches
+  (let [[conn cfg] (secondary-only-store! true)
+        dir (temp-dir)]
+    (try
+      (d/transact conn (vec (for [i (range 7)] {:doc/title (str "t" i) :doc/body (str "body " i)})))
+      (Thread/sleep 400)
+      (m/export-graph-dump conn dir {:secondary-part-size 2})
+      (let [items (gd/reduce-items dir (gd/read-manifest dir)
+                                   (fn [acc i] (if (= :secondary-only (:t i)) (conj acc i) acc)) [])]
+        (is (every? #(<= 1 (count (:values %)) 2) items))
+        (is (= 10 (count (mapcat :values items)))))
+      (is (:ok? (m/verify-graph-dump conn dir {:verify-every 1})))
+      (finally (d/release conn) (d/delete-database cfg)))))
+
+;; ---------------------------------------------------------------------------
+;; refusals before anything is read or written
+
+(deftest invalid-options-are-refused-first
+  (with-conn [conn _ (mem-cfg)]
+    (schema! conn)
+    (doseq [[k v] [[:part-size 0] [:secondary-part-size -1] [:chunk-bytes 0]
+                   [:node-cache-size 1.5] [:verify-every 0] [:progress-fn 7]]]
+      (testing (pr-str k v)
+        (let [dir (temp-dir)
+              e (export-error conn dir {k v})]
+          (is (= :export/graph-invalid-option (:error (ex-data e))))
+          (is (= k (:option (ex-data e))))
+          (is (not (.exists (io/file dir))) "nothing was created"))))
+    (is (= :verify/invalid-option
+           (:error (ex-data (try (m/verify-graph-dump conn (temp-dir) {:verify-every 0})
+                                 (catch Exception e e))))))
+    (is (empty? (export-roots conn)))))
+
+(deftest an-empty-branch-registry-is-refused
+  (with-conn [conn _ (mem-cfg)]
+    (schema! conn)
+    (tx! conn 2 [{:k "a"}])
+    (let [store (:store @conn)
+          good (temp-dir)
+          _ (m/export-graph-dump conn good)
+          branches (k/get store :branches nil {:sync? true})]
+      (try
+        (doseq [empty-registry [#{} nil]]
+          (if (nil? empty-registry)
+            (k/dissoc store :branches {:sync? true})
+            (k/assoc store :branches empty-registry {:sync? true}))
+          (testing (str "export, registry " (pr-str empty-registry))
+            (let [dir (temp-dir)
+                  e (export-error conn dir {})]
+              (is (= :export/graph-branches-unreadable (:error (ex-data e))))
+              (is (not (.exists (io/file dir "manifest.edn"))))))
+          (testing (str "verify, registry " (pr-str empty-registry))
+            (is (= :verify/source-branches-unreadable
+                   (:error (ex-data (try (m/verify-graph-dump conn good {}) (catch Exception e e))))))))
+        (finally (k/assoc store :branches branches {:sync? true}))))))
+
+(deftest a-running-cutoff-collection-refuses-the-export
+  (with-conn [conn cfg (mem-cfg)]
+    (schema! conn)
+    (let [sid (ds/canonical-store-id (:store @conn) (:store cfg))
+          dir (temp-dir)]
+      (#'gc/begin-cutoff! sid)
+      (try
+        (let [e (export-error conn dir {})]
+          (is (= :export/graph-cutoff-collection (:error (ex-data e))))
+          (is (re-find #"is running" (ex-message e)))
+          (is (not (.exists (io/file dir)))))
+        (finally (#'gc/end-cutoff! sid)))
+      (is (= 0 (:active (gc/cutoff-collections sid))))
+      (is (map? (m/export-graph-dump conn dir)) "exports once it has ended"))))
+
+(deftest root-acquisition-fails-closed
+  (with-conn [conn _ (mem-cfg)]
+    (schema! conn)
+    (tx! conn 2 [{:k "a"}])
+    (testing "a root that cannot be registered fails the export before the walk"
+      (let [dir (temp-dir)
+            e (with-redefs [roots/root! (fn [& _] (throw (ex-info "registry write failed" {})))]
+                (export-error conn dir {}))]
+        (is (= :export/graph-root-failed (:error (ex-data e))))
+        (is (not (.exists (io/file dir "manifest.edn"))))))
+    (testing "a root whose renewal cannot start is released, and the export fails"
+      (let [dir (temp-dir)
+            e (with-redefs [roots/start-renewal! (fn [& _] (throw (ex-info "no renewal" {})))]
+                (export-error conn dir {}))]
+        (is (= :export/graph-root-failed (:error (ex-data e))))
+        (is (empty? (export-roots conn)))
+        (is (not (.exists (io/file dir "manifest.edn"))))))))
+
+(deftest a-root-gone-before-publishing-fails-the-export
+  (testing "the registry entry disappears between renewals: assert-live! before
+            the manifest catches it, although no renewal ran to notice"
+    (with-conn [conn _ (mem-cfg)]
+      (schema! conn)
+      (tx! conn 2 [{:k "a"}])
+      (let [dir (temp-dir)
+            gone? (atom false)
+            e (export-error conn dir
+                            {:progress-fn (fn [{:keys [phase]}]
+                                            (when (and (= :commit phase) (not @gone?))
+                                              (reset! gone? true)
+                                              (doseq [[id _] (export-roots conn)]
+                                                (roots/release! @conn id {:sync? true}))))})]
+        (is @gone?)
+        (is (= :export/graph-root-lost (:error (ex-data e))) (pr-str (ex-data e)))
+        (is (not (.exists (io/file dir "manifest.edn"))))))))
+
+(deftest mixed-settings-fail-the-export
+  (testing "a record written with history under a connection without it"
+    (with-conn [conn _ (assoc (mem-cfg) :keep-history? false)]
+      (schema! conn)
+      (tx! conn 2 [{:k "a"}])
+      (let [store (:store @conn)
+            head (cid conn)
+            id (random-uuid)
+            rec (-> (k/get store head nil {:sync? true})
+                    (assoc-in [:meta :datahike/commit-id] id)
+                    (assoc-in [:meta :datahike/parents] #{head})
+                    (assoc-in [:config :branch] :hist)
+                    (assoc-in [:config :keep-history?] true))
+            _ (k/assoc store id rec {:sync? true})
+            _ (k/assoc store :hist rec {:sync? true})
+            _ (k/update store :branches #(conj % :hist) {:sync? true})
+            dir (temp-dir)
+            e (export-error conn dir {})]
+        (is (= :export/graph-mixed-config (:error (ex-data e))))
+        (is (= id (:commit (ex-data e))))
+        (is (not (.exists (io/file dir "manifest.edn"))))))))
+
+(deftest reports-are-bounded-while-counting
+  (with-redefs [gd/report-cap 1]
+    (with-round-trip [rt pins-graph!]
+      (exact? rt)
+      (is (= 2 (get-in rt [:man :report :cut-edge-count])))
+      (is (= 1 (count (get-in rt [:man :report :cut-edges])))))))
+
+;; ---------------------------------------------------------------------------
+;; publishing the manifest
+
+(deftest the-manifest-is-checked-before-publishing
+  (testing "the caller's printer limits do not truncate it"
+    (with-conn [conn cfg (mem-cfg)]
+      (small-graph! conn cfg)
+      (let [dir (temp-dir)
+            man (binding [*print-length* 1 *print-level* 2 *print-namespace-maps* true]
+                  (m/export-graph-dump conn dir))]
+        (is (= man (gd/read-manifest dir)))
+        (is (:ok? (m/verify-graph-dump conn dir {:verify-every 1}))))))
+  (testing "a pin id EDN cannot carry"
+    (with-conn [conn _ (mem-cfg)]
+      (schema! conn)
+      (tx! conn 2 [{:k "a"}])
+      (let [pin (roots/pin! @conn {:id (keyword "pin,")} {:sync? true})
+            dir (temp-dir)
+            e (export-error conn dir {})]
+        (is (= :export/graph-unprintable-pin (:error (ex-data e))))
+        (is (= [pin] (:names (ex-data e))))
+        (is (not (.exists (io/file dir "manifest.edn"))))
+        (roots/release! @conn pin {:sync? true}))))
+  (testing "a manifest that cannot be moved into place is not published"
+    (with-conn [conn _ (mem-cfg)]
+      (schema! conn)
+      (tx! conn 2 [{:k "a"}])
+      (let [dir (temp-dir)
+            rename mfs/rename!
+            e (with-redefs [mfs/rename! (fn [from to]
+                                          (if (str/ends-with? (str to) "manifest.edn") false (rename from to)))]
+                (export-error conn dir {}))]
+        (is (= :export/rename-failed (:error (ex-data e))))
+        (is (not (.exists (io/file dir "manifest.edn"))))
+        (is (not (.exists (io/file dir "manifest.edn.tmp"))))
+        (is (empty? (export-roots conn)))))))
+
+(deftest a-node-only-the-cache-holds-fails-the-export
+  (testing "a node deleted from the store while the storage cache still holds
+            it: the node digest confirms every node it has not seen"
+    (with-conn [conn _ {:store {:backend :file :path (str (temp-root! "dh-gd-node-") "/db")
+                                :id (random-uuid)}
+                        :keep-history? true :schema-flexibility :write}]
+      (schema! conn)
+      (tx! conn 2 (vec (for [i (range 3000)] {:k (str "e" i) :v i})))
+      (let [store (:store @conn)
+            ^org.replikativ.persistent_sorted_set.PersistentSortedSet eavt (:eavt @conn)
+            root (.root eavt)
+            _ (is (instance? org.replikativ.persistent_sorted_set.Branch root))
+            ^objects addrs (aget ^objects (.addressesAndSlots ^org.replikativ.persistent_sorted_set.Branch root) 0)
+            victim (aget addrs 1)]
+        (k/dissoc store victim {:sync? true})
+        (is (= (gd/scan-digest eavt) (gd/node-digest eavt (#'gd/node-cache 100)))
+            "the warm cache still serves it")
+        (let [dir (temp-dir)
+              e (export-error conn dir {})]
+          (is (= :export/graph-node-missing (:error (ex-data e))) (pr-str (ex-data e)))
+          (is (= victim (:address (ex-data e))))
+          (is (not (.exists (io/file dir "manifest.edn")))))))))
+
+;; ---------------------------------------------------------------------------
+;; the verifier compares with the source, not only with itself
+
+(defn- verify-reason [rt]
+  (get-in (m/verify-graph-dump (:conn rt) (:dir rt) {:verify-every 1}) [:first-mismatch :reason]))
+
+(deftest verify-compares-the-heads
+  (with-round-trip [rt small-graph!]
+    (exact? rt)
+    (let [{:keys [conn dir]} rt]
+      (testing "a head that moved after the export"
+        (tx! conn 9 [{:k "late"}])
+        (let [r (m/verify-graph-dump conn dir {:verify-every 1})]
+          (is (not (:ok? r)))
+          (is (nil? (:first-mismatch r)) "the dump itself is sound")
+          (is (= [:db] (map :branch (get-in r [:heads :differs]))))
+          (is (:ok? (m/verify-graph-dump conn dir {:allow-head-changes? true})))))
+      (testing "a branch the dump does not declare"
+        (spit (str dir "/manifest.edn") (pr-str (update (gd/read-manifest dir) :heads dissoc :side)))
+        (let [r (m/verify-graph-dump conn dir {})]
+          (is (not (:ok? r)))
+          (is (= [:side] (map :branch (get-in r [:heads :missing])))))))))
+
+(deftest verify-compares-entries-with-the-source
+  (testing "a merge's other parent removed and its child count lowered: the
+            dump is consistent in itself, the source record is not"
+    (with-round-trip [rt small-graph!]
+      (exact? rt)
+      (let [{:keys [dir ids]} rt
+            merge-id (:merge ids)]
+        (rewrite-chunk! dir (fn [items]
+                              (let [h (some #(when (and (= :commit (:t %)) (= merge-id (:id %))) %) items)
+                                    dropped (first (:parents h))]
+                                (assert dropped)
+                                (mapv (fn [it]
+                                        (cond (and (= :commit (:t it)) (= merge-id (:id it))) (assoc it :parents [])
+                                              (and (= :commit (:t it)) (= dropped (:id it))) (update it :children dec)
+                                              :else it))
+                                      items))))
+        (is (:ok? (m/verify-graph-dump nil dir {})) "no source: nothing to compare with")
+        (let [r (m/verify-graph-dump (:conn rt) dir {:verify-every 1})]
+          (is (not (:ok? r)))
+          (is (= {:reason :source-fields :fields [:parents]}
+                 (select-keys (:first-mismatch r) [:reason :fields])))))))
+  (testing "a recorded branch changed"
+    (with-round-trip [rt small-graph!]
+      (rewrite-chunk! (:dir rt) (fn [items]
+                                  (mapv #(if (and (= :commit (:t %)) (= (:merge (:ids rt)) (:id %)))
+                                           (assoc % :branch :elsewhere) %)
+                                        items)))
+      (is (= :source-fields (verify-reason rt))))))
+
+(deftest verify-is-never-ok-without-a-comparison
+  (with-round-trip [rt small-graph!]
+    (with-conn [other _ (mem-cfg)]
+      (let [dir (:dir rt)
+            r (m/verify-graph-dump other dir {})]
+        (is (not (:ok? r)))
+        (is (= :incomplete (:source-comparison r)))
+        (is (zero? (:compared r)))
+        (is (pos? (:unavailable r)))
+        (is (not (:ok? (m/verify-graph-dump other dir {:allow-unavailable? true
+                                                       :allow-head-changes? true})))
+            "never ok with nothing compared"))
+      (let [r (m/verify-graph-dump nil (:dir rt) {})]
+        (is (:ok? r))
+        (is (= :none (:source-comparison r)))))))
+
+(defn- header-of [items id] (some #(when (and (= :commit (:t %)) (= id (:id %))) %) items))
+
+(deftest verify-checks-the-entry-grammar
+  (doseq [[what f reason]
+          [["an unknown op" (fn [items _] (mapv #(if (= :datoms (:t %)) (assoc % :op :invalid) %) items))
+            :unknown-op]
+           ["an unknown index" (fn [items _] (mapv #(if (= :datoms (:t %)) (assoc % :index :aevt) %) items))
+            :unknown-index]
+           ["an entry's counts" (fn [items _] (mapv #(if (= :end (:t %)) (update-in % [:counts :eavt+] inc) %) items))
+            :entry-counts]
+           ["a full state with a base"
+            (fn [items {:keys [merge]}] (mapv #(if (and (= :commit (:t %)) (= merge (:id %))) (assoc % :full? true) %) items))
+            :full-with-parents]
+           ["a parent named twice"
+            (fn [items {:keys [merge]}] (mapv #(if (and (= :commit (:t %)) (= merge (:id %)))
+                                                 (update % :parents conj (:base %)) %)
+                                              items))
+            :duplicate-parent]
+           ["an entry written twice"
+            (fn [items _] (let [spans (commit-spans items)] (vec (apply concat (conj spans (first spans))))))
+            :duplicate-entry]]]
+    (testing what
+      (with-round-trip [rt small-graph!]
+        (rewrite-chunk! (:dir rt) #(f % (:ids rt)))
+        (is (= reason (verify-reason rt))))))
+  (testing "the manifest's item count"
+    (with-round-trip [rt small-graph!]
+      (let [dir (:dir rt)]
+        (spit (str dir "/manifest.edn") (pr-str (update-in (gd/read-manifest dir) [:counts :items] inc)))
+        (is (= :manifest-counts (verify-reason rt)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; memory shape
