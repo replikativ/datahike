@@ -55,6 +55,8 @@
             ;; JVM-only by nature: a legacy single-file dump can only have been
             ;; written by an old JVM datahike.
             #?(:clj [datahike.migrate.legacy :as mlegacy])
+            ;; JVM-only: the graph dump reads persistent-sorted-set nodes.
+            #?(:clj [datahike.migrate.graph-dump :as gdump])
             [datahike.migrate.schema :as msch]
             [datahike.migrate.manifest :as mman
              :refer [a-ident attribute-refs? build-manifest
@@ -5068,6 +5070,145 @@
                   :out-degree-match? (= (:out-degree dump-fp) (:out-degree live-fp))}
           :tier3 t3
           :blobs blobs})))))
+
+;; ---------------------------------------------------------------------------
+;; the commit-graph dump (doc/migration.md, "The commit-graph dump")
+
+(defn- refuse-graph-dump-on-cljs! [who]
+  #?(:clj nil
+     :cljs (throw (ex-info (str who ": the commit-graph dump is supported on the JVM only. "
+                                "Run it with JVM datahike; on ClojureScript, export-db "
+                                "exports one branch's snapshot.")
+                           {:error :migrate/graph-unsupported-platform}))))
+
+(defn export-graph-dump
+  "Write every retained commit of the store behind `conn` to the directory
+   `target` as a commit-graph dump, for Datahike 0.9 to import. **Experimental.**
+   JVM only, persistent-sorted-set indexes only (other indexes: `export-db` per
+   branch). There is no graph import in 0.8.
+
+   The dump is one entry per commit, parents before children, in chunk files
+   bound by SHA-256 and item count in `manifest.edn` (format version 3, kind
+   `:graph-dump`; older importers refuse it as newer). An entry holds the
+   commit id, its difference base and its other parents, `max-tx`, `max-eid`,
+   the commit's metadata and its number of children; the datoms added to and
+   removed from the current EAVT and, with history, the temporal EAVT, as
+   stored `[e a v tx added]` five-tuples; the complete stored schema when it
+   differs from the base's; the current `:db.secondary/only` values keyed by
+   hash; and the state digest. A commit without an exported parent carries its
+   full state instead of a difference. Nothing is inferred from transactions:
+   the differences are read from the commits' own trees.
+
+   **Commits exported.** Everything reachable from the branch heads and from
+   the durable pins and refs that name a commit, through parents that name a
+   commit. A keyword or missing parent is cut and reported; a cycle fails the
+   export. With `:commit-graph? false` each head is exported as a root.
+
+   **Difference base**, a fixed rule: (1) the one parent whose record names
+   the same branch as the commit's own record; otherwise (2) the parent with
+   the smallest difference, counting datoms added and removed in both
+   indexes, among the parents on that branch if there are several, else among
+   all; (3) ties by commit id order. A record's branch is a hint (`branch!`
+   writes no commit record), not proof of the previous head; any exported
+   parent gives an exact difference. The entry records the base, the rule
+   that chose it and the other parents.
+
+   **Checks.** Two digests per commit, compared before its entry is written:
+   the running digest (the base's plus what was added, minus what was
+   removed) and one computed from the commit's own trees, per node and
+   memoized by node address, so its cost follows the nodes the commit wrote;
+   each node not seen before is confirmed in the store (one existence call
+   per node; a root a fused record embeds has none; a tiered store may answer
+   from its frontend). A `psset/diff` difference that mismatches or throws is
+   retried with the canonical scan, and a base chosen by size is chosen again
+   with canonical differences; a second mismatch fails the export. Heads and
+   pins are also scanned in full. Every record must have the connection's
+   history, attribute-refs and index settings. Secondary-only values are read
+   per attribute; an attribute whose secondary is unavailable fails the
+   export unless `:on-unreadable-secondary :report`.
+
+   **Consistency.** Renewed durable roots hold the captured heads and pins
+   from before the walk; one that cannot be taken fails the export. To
+   publish, the manifest is written to a temp file and read back, the
+   renewals are stopped and joined, every root must be live and unexpired,
+   heads and cutoff collections are checked, then the manifest is renamed
+   into place. It fails, and
+   writes no manifest, when a head moves, a commit record or node it needs is
+   missing, a root is lost, or a collection with a cutoff is running or
+   starts in this process. Collections in other processes are not seen.
+
+   Opts (validated before anything is read):
+     :pins?                true    also export the commits pins and refs name
+     :verify-every         nil     also scan every Nth commit in full
+     :part-size            10000   datoms per item
+     :secondary-part-size  100     secondary-only values per item
+     :chunk-bytes          32 MiB  raw bytes per chunk file
+     :node-cache-size      200000  node digests kept (LRU)
+     :progress-fn          nil     called per commit with a map
+     :check-node-existence? true   confirm each new node in the store
+     :on-canonical-retry   :report  or :fail on any canonical retry
+     :on-unreadable-secondary :fail or :report its values as lost
+     :store-refs           :fail    or :external (see below)
+
+   **`:db.type/store-ref` objects are not carried**: the dump holds their
+   content ids only. With `:store-refs :fail` an exported commit whose schema
+   has such an attribute fails the export
+   (`:export/graph-store-ref-unsupported`); with `:external` the manifest
+   declares `:store-refs {:policy :external :attributes}` and the
+   objects must be moved separately (`datahike.gc/reachable-store-refs`;
+   `export-db` carries in-store ones for one branch).
+
+   Returns the manifest. Its `:report` counts the edges cut and the
+   `:db.secondary/only` values not exported, with the first 1000 of each, and
+   lists the pins skipped."
+  ([conn target] (export-graph-dump conn target {}))
+  ([conn target opts]
+   (refuse-graph-dump-on-cljs! "export-graph-dump")
+   (mman/ensure-conn conn "export-graph-dump")
+   #?(:clj (gdump/export conn target opts))))
+
+(defn verify-graph-dump
+  "Check the graph dump at `source-dump` against the store it was written
+   from (`conn-or-store`: a connection, a database or a konserve store),
+   independently of the exporter's differences. **Experimental.** JVM only.
+
+   Streams the dump once. Every chunk's SHA-256 and count, the manifest's
+   counts and the entry grammar are checked; every entry's difference is
+   applied to its base's digest and must give the digest it states, with a
+   digest kept only for commits whose children are still to come; every
+   `:db.secondary/only` value must match its hash, and every one the entry's
+   datoms require must be there or reported lost; every loss must name such
+   a datom and the losses must add up to the manifest's count. Tuples must be
+   well formed, no entry may add and remove the same tuple in one index, the
+   manifest's roots must be the full entries, and the cut edges the entries
+   imply must match the manifest's count and sample.
+
+   With a source (nil for none) it takes the history, commit-graph,
+   attribute-refs and index settings from the source's records (a dump that
+   declares others is a finding, `:config`), compares the source's branch
+   heads with the dump's and, when pins were exported, its live pins with
+   the dump's; compares every entry's parents, branch, metadata, counters and
+   schema with the source record (a parent the dump lacks must be absent from
+   the source); and, every Nth entry (`:verify-every`, default 1000; 1 checks
+   all) and every head, pin and root, a full scan of the source commit's
+   current and temporal EAVT. It catches exporter errors and accidental
+   corruption; without a source it is no signature against a consistent
+   rewrite of dump and checksums.
+
+   Returns `{:ok? :source-comparison :entries :compared :checked :unavailable
+   :config :heads :pins :store-refs :max-open :first-mismatch}`; `:store-refs`
+   is the dump's declaration of the store-ref objects it names and does not
+   carry, checked against the entries. `:source-comparison` is
+   `:complete`, `:incomplete` (some entry's source record unavailable) or
+   `:none`. `:ok?` is false for differing settings, for an incomplete
+   comparison unless `:allow-unavailable? true`, for a head that differs
+   (`:heads`; also one that moved after the export) unless
+   `:allow-head-changes? true`, for a pin that differs (`:pins`) unless
+   `:allow-pin-changes? true`, and whenever nothing was compared."
+  ([conn-or-store source-dump] (verify-graph-dump conn-or-store source-dump {}))
+  ([conn-or-store source-dump opts]
+   (refuse-graph-dump-on-cljs! "verify-graph-dump")
+   #?(:clj (gdump/verify conn-or-store source-dump opts))))
 
 ;; ---------------------------------------------------------------------------
 ;; legacy CBOR path (backward compatibility for old dumps)
