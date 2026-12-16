@@ -305,6 +305,30 @@ await d.pull(db, [':name', ':age'], entityId);
 await d.pullMany(db, ['*'], [id1, id2, id3]);
 ```
 
+### Suspendable embedded reads (experimental)
+
+The embedded API returns Promises. To allow a read to wait for missing
+index pages, set `'sync?': false` on the request object. For example, use
+the database value returned by `await d.db(conn)` with the following calls.
+
+```javascript
+const read = { 'sync?': false };
+const rows = await d.q({
+  query: '[:find ?e ?name :where [?e :name ?name]]',
+  args: [db],
+  ...read
+});
+const ids = rows.map(([id]) => id);
+const names = await d.pullMany(db, { selector: [':name'], eids: ids, ...read });
+if (ids.length) {
+  const person = await d.pull(db, { selector: [':name'], eid: ids[0], ...read });
+}
+```
+
+Keep the connection open until the reads settle. A synchronous storage
+probe can still block, including on a Node file store. The option applies
+to the embedded engine. The HTTP client uses the server's execution mode.
+
 ### Transactions
 
 Add or retract data:
