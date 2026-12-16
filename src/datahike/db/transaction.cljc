@@ -728,7 +728,7 @@
             true (update :op-count + (if (or keep-history? indexing?) 2 1)))
           db))))))
 
-(defn- reduce-tuple-map
+(defn- reduce-map-entries
   "Keep key order and complete each lookup before advancing the queue."
   [step init entries #?@(:cljs [opts])]
   #?(:clj (reduce-kv step init entries)
@@ -746,7 +746,7 @@
    (:v (first (pa/await (dbi/datoms db :eavt [e tuple] #?@(:cljs [opts])))))))
 
 (defn- queue-tuples [queue tuples db e v #?@(:cljs [opts])]
-  (reduce-tuple-map
+  (reduce-map-entries
    (fn [queue tuple idx]
      (async+sync
       #?(:clj true :cljs (nil? opts))
@@ -1212,17 +1212,20 @@
    (when-let [unique-idents (not-empty (dbi/-attrs-by db :db.unique/identity))]
      (let [unique-tuples (clojure.set/intersection (dbi/-attrs-by db :db.type/tuple) unique-idents)
            ;; Look up identities in the evolving DB, including earlier writes.
-           found (loop [entries (seq entity) acc nil]
-                   (if-let [[ident raw] (first entries)]
-                     (if-not (contains? unique-idents ident)
-                       (recur (next entries) acc)
-                       (let [a (dbu/attr-ref-or-ident db ident)
-                             v (if (and (dbu/ref? db ident) (tempid? raw)) (tempids raw) raw)
-                             e (when v
-                                 (validate-val v [nil nil a v nil] db)
-                                 (:e (first (pa/await (dbi/datoms db :avet [a v] #?@(:cljs [opts]))))))]
-                         (recur (next entries) (if e (merge-upsert entity acc e a v) acc))))
-                     acc))
+           found (pa/await
+                  (reduce-map-entries
+                   (fn [acc ident raw]
+                     (async+sync
+                      #?(:clj true :cljs (nil? opts))
+                      (if-not (contains? unique-idents ident)
+                        acc
+                        (let [a (dbu/attr-ref-or-ident db ident)
+                              v (if (and (dbu/ref? db ident) (tempid? raw)) (tempids raw) raw)
+                              e (when (some? v)
+                                  (validate-val v [nil nil a v nil] db)
+                                  (pa/await (dbu/entid db [a v] #?@(:cljs [nil opts]))))]
+                          (if e (merge-upsert entity acc e a v) acc)))))
+                   nil entity #?@(:cljs [opts])))
            resolved (loop [tuples (seq unique-tuples) acc found]
                       (if-let [tuple (first tuples)]
                         (let [v (pa/await (composite-identity db entity tuple #?@(:cljs [opts])))
@@ -1378,6 +1381,13 @@
                      " — register it with datahike.attr-preds/register-attr-pred! (or ensure the symbol is resolvable)"
                      {:error :transact/attr-pred-unresolved :attribute a-ident :pred p :context ctx}))))))
 
+#?(:cljs
+   (defn- check-suspendable-attr! [db a]
+     (let [ident (dbu/attr-ident db a)]
+       (cond
+         (and (ds/entity-spec-attr? ident) (not= :db.entity/attrs ident)) (unsupported! :entity-spec)
+         (or (= :db.secondary/only ident) (ds/secondary-index-attr? ident)) (unsupported! :secondary-index)))))
+
 (defn- transact-add #?(:cljs ([report ent] (transact-add report ent nil)))
   ([{:keys [db-after] :as report} [_ e a v tx :as ent] #?@(:cljs [opts])]
    (async+sync
@@ -1389,23 +1399,15 @@
           db db-after
           e (pa/await (dbu/entid-strict db e #?@(:cljs [nil opts])))
           a-ident (if attribute-refs? (dbi/ident-for db a :error-on-missing) a)
+          #?@(:cljs [_ (when opts (check-suspendable-attr! db a))])
           _ (enforce-attr-constraints db a-ident v ent)
           v (if (dbu/ref? db a-ident) (pa/await (dbu/entid-strict db v #?@(:cljs [nil opts]))) v)
           new-datom (datom e a v tx)
           upsert? (not (dbu/multival? db a))
-        ;; Cross-tx vf<vt guard: when a :db.valid/from or :db.valid/to
-        ;; is written onto a PRIOR tx-entity, queue that tx-eid for
-        ;; end-of-loop validation. Pattern mirrors ::queued-tuples
-        ;; (composite-tuple recomputation). Validation itself is
-        ;; deferred so that the same tx writing BOTH halves on the
-        ;; same prior tx-entity is checked against the final combined
-        ;; state, not the half-way state. Retracts can only broaden
-        ;; the window so they're skipped — a retract+add in the same
-        ;; tx is caught by the add side.
+          ;; Check the final pair, including explicit writes to :db/current-tx.
+          ;; A retract alone only broadens the window.
           report (cond-> report
-                   (and (vt-meta-attr? a-ident)
-                        (>= ^long e ^long tx0)
-                        (not= e (current-tx report)))
+                   (and (vt-meta-attr? a-ident) (>= ^long e ^long tx0))
                    (update ::pending-vt-validation (fnil conj #{}) e))]
     ;; ONE index lookup decides all three cases, as DataScript's `transact-add`
     ;; does. It used to take up to three per cardinality-one write — a
@@ -1463,6 +1465,7 @@
           :else (pa/await (transact-report report new-datom upsert? old #?@(:cljs [opts])))))))))
 
 (defn- transact-retract-datom [report ^Datom d keep-tx-id #?@(:cljs [opts])]
+  #?(:cljs (when opts (check-suspendable-attr! (:db-after report) (:a d))))
   (let [txid (or (and keep-tx-id (datom-tx d)) (current-tx report))]
     (transact-report report (datom (.-e d) (.-a d) (.-v d) txid false)
                      false ::not-looked-up #?@(:cljs [opts]))))
@@ -1762,9 +1765,9 @@
   #?(:cljs ([report] (flush-tuples report nil)))
   ([report #?@(:cljs [opts])]
    (let [db (:db-after report)]
-     (reduce-tuple-map
+     (reduce-map-entries
       (fn [entities eid values]
-        (reduce-tuple-map
+        (reduce-map-entries
          (fn [entities tuple value]
            (async+sync
             #?(:clj true :cljs (nil? opts))
@@ -1926,13 +1929,6 @@
         []))
     (dbi/search db pattern)))
 
-#?(:cljs
-   (defn- check-suspendable-attr! [db a]
-     (let [ident (dbu/attr-ident db a)]
-       (cond
-         (and (ds/entity-spec-attr? ident) (not= :db.entity/attrs ident)) (unsupported! :entity-spec)
-         (or (= :db.secondary/only ident) (ds/secondary-index-attr? ident)) (unsupported! :secondary-index)))))
-
 (defn- removal-datoms
   "Freeze the matching rows before the first mutation. Outgoing facts
    are an EAVT prefix, incoming references an AVET prefix."
@@ -1963,11 +1959,8 @@
    #?(:clj true :cljs (nil? opts))
    (loop [r report remaining (seq rows)]
      (if-let [d (first remaining)]
-       (do
-         ;; An entity retraction can discover schema facts indirectly.
-         #?(:cljs (when opts (check-suspendable-attr! db (:a d))))
-         (recur (pa/await (transact-retract-datom r d false #?@(:cljs [opts])))
-                (next remaining)))
+       (recur (pa/await (transact-retract-datom r d false #?@(:cljs [opts])))
+              (next remaining))
        r))))
 
 (defn retract-entity
@@ -2041,7 +2034,7 @@
                   (log/raise (str "Cannot store heterogeneous tuple: expecting " (count (:db/tupleTypes attr-schema)) " values, got " (count v))
                              {:error :transact/syntax, :tx-data op-vec})
 
-                  (not (apply = (map s/valid? (:db/tupleTypes attr-schema) v)))
+                  (not (every? true? (map s/valid? (:db/tupleTypes attr-schema) v)))
                   (log/raise (str "Cannot store heterogeneous tuple: there is a mismatch between values " v " and their types " (:db/tupleTypes attr-schema))
                              {:error :transact/syntax, :tx-data op-vec}))))
     (when (and (:db/tupleAttrs attr-schema)
@@ -2100,16 +2093,9 @@
          txs (cond
                #?@(:cljs [opts (pa/await (db/matching-txs db candidates before? opts))])
                :else (dbu/filter-txInstant candidates before? db))
-         rows (into [] (filter #(contains? txs (datom-tx %))) candidates)
-         ;; A component link asserted again is current, and so is its child.
-         children (loop [links (seq (filter #(dbu/component? db (:a %)) rows)) result #{}]
-                    (if-let [d (first links)]
-                      (recur (next links)
-                             (if (pa/await (purge-current-row db d #?@(:cljs [opts])))
-                               result
-                               (conj result [:db.purge/entity (:v d)])))
-                      result))]
-     [(pa/await (purge-rows report rows false #?@(:cljs [opts]))) children])))
+         rows (into [] (filter #(contains? txs (datom-tx %))) candidates)]
+     ;; A historical link confers no ownership of the child today.
+     [(pa/await (purge-rows report rows false #?@(:cljs [opts]))) []])))
 
 (defn- purge [db report [op eid attr value :as op-vec] #?@(:cljs [opts])]
   (async+sync
@@ -2153,7 +2139,8 @@
   (async+sync
    #?(:clj true :cljs (nil? opts))
    (let [db (:db-after report)
-         rows (pa/await (dbi/datoms db :eavt [e] #?@(:cljs [opts])))
+         eid (pa/await (dbu/entid-strict db e #?@(:cljs [nil opts])))
+         rows (pa/await (dbi/datoms db :eavt [eid] #?@(:cljs [opts])))
          present (into #{} (map (fn [^Datom d] (dbu/attr-ident db (.-a d)))) rows)
          missing (clojure.set/difference (set v) present)]
      (if (empty? missing)
@@ -2220,11 +2207,13 @@
        (:db/purge :db.purge/attribute :db.purge/entity :db.history.purge/before)
        (purge db report op-vec #?@(:cljs [opts]))
        :db.ensure/attrs (ensure-attrs report op-vec #?@(:cljs [opts]))
-       (apply-other-op db report op-vec)))))
+       ;; Arbitrary user code may perform synchronous reads. Reject it before invocation.
+       #?(:clj (apply-other-op db report op-vec)
+          :cljs (if opts (unsupported! op) (apply-other-op db report op-vec)))))))
 
 (defn- validate-cross-tx-vt-windows!
-  "Cross-tx vf<vt guard. For each prior tx-entity that received a
-   retroactive :db.valid/from or :db.valid/to write in this tx (see
+  "Cross-tx vf<vt guard. For each tx-entity that received a
+   :db.valid/from or :db.valid/to write in this tx (see
    `transact-add` ::pending-vt-validation queue), look up the
    resulting (vf, vt) pair on db-after and raise if vf >= vt.
 
@@ -2233,8 +2222,7 @@
    ::pending-vt-validation set is absent).
 
    Mirrors the pre-loop guard at the top of `transact-tx-data` which
-   checks the *current* tx's :tx-meta; this one covers the closure
-   formed by editing a *prior* tx-entity's vt-meta.
+   checks the *current* tx's :tx-meta; this check also covers explicit edits.
 
    Throws `:transact/invalid-valid-times-cross-tx` on first violation."
   [{:keys [db-after] :as report} #?@(:cljs [opts])]
@@ -2909,24 +2897,6 @@
       (tracking/validate-options! (:track-dependencies tx-options))))
   tx-options)
 
-#?(:cljs
-   (defn- check-suspendable-op! [db entity]
-     ;; Gate expanded operations too. A map can introduce nested operations.
-     (cond
-       ;; Map fields are checked after expansion to physical operations.
-       (or (map? entity) (= ::flush-tuples entity)) nil
-
-       (sequential? entity)
-       (let [[op _ a] entity]
-         (case op
-           (:db/add :db.fn/cas :db/cas :db/retract :db.fn/retractAttribute :db/purge :db.purge/attribute)
-           (check-suspendable-attr! db a)
-           (:db.fn/retractEntity :db/retractEntity :db.purge/entity :db.history.purge/before :db.ensure/attrs) nil
-           (unsupported! op)))
-
-       (datom? entity) (check-suspendable-attr! db (:a entity))
-       :else (unsupported! :entity))))
-
 (defn ^:no-doc transact-tx-data-internal
   #?(:cljs ([report es tx-options prepared]
             (transact-tx-data-internal report es tx-options prepared nil)))
@@ -2983,7 +2953,6 @@
         (let [[entity & entities] es
               {:keys [tempids db-after]} report
               db db-after]
-          #?(:cljs (when (and opts (some? entity)) (check-suspendable-op! db entity)))
           (cond
             (and (empty? es) (or (::touched report) (::schema-entities report)
                                  (::as-written report)))
@@ -3064,7 +3033,10 @@
                   report (if start-tuples? (assoc report ::tuple-boundaries true) report)
                   entities (if start-tuples? (interleave entities (repeat ::flush-tuples)) entities)]
               (when tuple?
-                (check-tuple db entity))
+                ;; CAS asserts the replacement. Its expected value may be nil.
+                (check-tuple db (if (or (= op :db.fn/cas) (= op :db/cas))
+                                  [:db/add e a (nth entity 4 nil)]
+                                  entity)))
               (cond
                 (tx-id? e)
                 (recur (allocate-eid report e (current-tx report)) (cons [op (current-tx report) a v] entities))
@@ -3077,7 +3049,7 @@
                   (cond
                     (= op :db/add)
                     (let [upserted-eid (when (dbu/is-attr? db a :db.unique/identity)
-                                         (:e (first (pa/await (dbi/datoms db :avet [a v] #?@(:cljs [opts]))))))]
+                                         (pa/await (dbu/entid db [a v] #?@(:cljs [nil opts]))))]
                       (if (and upserted-eid allocated-eid (not= upserted-eid allocated-eid))
                         (pa/await (retry-with-tempid initial-report report initial-es e upserted-eid tx-options prepared #?@(:cljs [opts])))
                         (let [eid (or upserted-eid allocated-eid (next-eid db))]
@@ -3109,9 +3081,17 @@
 
             (datom? entity)
             (let [[e a v tx added] entity]
-              (if added
-                (recur (pa/await (transact-add report [:db/add e a v tx] #?@(:cljs [opts]))) entities)
-                (recur (pa/await (transact-retract-datom report entity true #?@(:cljs [opts]))) entities)))
+              (when (dbu/tuple? db a)
+                (check-tuple db [(if added :db/add :db/retract) e a v]))
+              (cond
+                (not added)
+                (recur (pa/await (transact-retract-datom report entity true #?@(:cljs [opts]))) entities)
+                ;; Installing a composite through a raw schema datom needs
+                ;; the same flush boundaries as an explicit schema add.
+                (= :db/tupleAttrs (dbu/attr-ident db a))
+                (recur report (cons [:db/add e a v tx] entities))
+                :else
+                (recur (pa/await (transact-add report [:db/add e a v tx] #?@(:cljs [opts]))) entities)))
 
             :else
             (log/raise "Bad entity type at " entity ", expected map or vector"
