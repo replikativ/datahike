@@ -178,7 +178,6 @@
              [src (assoc req :datahike.writer/prepare-tx-data (fn [_] (reset! attempted true))) :prepare-tx-data]
              [src (request [[:db/purge 17 :score 17]]) :db/purge]
              [src (request [[:db/add 17 :db/tupleType :db.type/long]]) :tuple]
-             [src (request [[:db/add 17 :db.valid/from (js/Date.)]]) :valid-time]
              [src (request [[:db.ensure/attrs 17 :constraint [:score]]]) :db.ensure/attrs]
              [src (request [[:db/add 17 :db/valueType :db.type/tuple]]) :tuple]]]
       (let [result (<! (cold/run (w/transact-async db args)))]
@@ -223,6 +222,32 @@
    [(when history? :transact/schema) [[:db/retractEntity (id :past)]]]
    [:transact/schema [[:db/retractEntity (id :amount)]]]])
 
+(defn- compare-transaction [src snapshot args expected-error]
+  (a/go
+    (try
+      (let [history? (dbi/-keep-history? src)
+            expected (try (w/transact! src args) (catch :default e e))
+            {:keys [db reads]} (cold/restore-db snapshot)
+            {:keys [value error]} (<! (cold/run (w/transact-async db args)))]
+        (is (seq @reads))
+        (is (= expected-error (:error (ex-data expected))) (str (ex-data expected)))
+        (if expected-error
+          (do
+            (is (nil? value))
+            (is (= expected-error (:error (ex-data error))) (str error))
+            (is (= (select-keys (ex-data expected) [:attribute :entity-id :value :tx-eid :db.valid/from :db.valid/to])
+                   (select-keys (ex-data error) [:attribute :entity-id :value :tx-eid :db.valid/from :db.valid/to]))))
+          (do
+            (is (nil? error) (str error))
+            (is (some? value))
+            (is (map? expected))
+            (when (and value (map? expected))
+              (is (= (header expected) (header value)))
+              (doseq [k [:schema :rschema :ident-ref-map :ref-ident-map]]
+                (is (= (get (:db-after expected) k) (get (:db-after value) k)) (name k)))
+              (<! (compare-indexes (:db-after expected) (:db-after value) history?))))))
+      (catch :default e (is false (str "Transaction comparison failed " e))))))
+
 (deftest-async cold-schema-transitions
   (doseq [refs? [false true] history? [false true]]
     (let [src (schema-fixture refs? history?)
@@ -232,27 +257,9 @@
       (<! (compare-indexes src (:db (cold/restore-db snapshot)) history?))
       (doseq [[expected-error ops] (schema-cases id enable refs? history?)]
         (testing (pr-str [refs? history? ops])
-          (let [args (assoc (request ops) :tx-options {:allow-index-backfill? true})
-                expected (try (w/transact! src args) (catch :default e e))
-                {:keys [db reads]} (cold/restore-db snapshot)
-                {:keys [value error]} (<! (cold/run (w/transact-async db args)))]
-            (is (seq @reads))
-            (is (= expected-error (:error (ex-data expected))) (str (ex-data expected)))
-            (if expected-error
-              (do
-                (is (nil? value))
-                (is (= expected-error (:error (ex-data error))) (str error))
-                (is (= (select-keys (ex-data expected) [:attribute :entity-id :value])
-                       (select-keys (ex-data error) [:attribute :entity-id :value]))))
-              (do
-                (is (nil? error) (str error))
-                (is (some? value))
-                (is (map? expected))
-                (when (and value (map? expected))
-                  (is (= (header expected) (header value)))
-                  (doseq [k [:schema :rschema :ident-ref-map :ref-ident-map]]
-                    (is (= (get (:db-after expected) k) (get (:db-after value) k)) (name k)))
-                  (<! (compare-indexes (:db-after expected) (:db-after value) history?))))))))
+          (<! (compare-transaction src snapshot
+                                   (assoc (request ops) :tx-options {:allow-index-backfill? true})
+                                   expected-error))))
       (let [{:keys [db]} (cold/restore-db snapshot)
             result (<! (cold/run (w/transact-async db (request [enable]))))]
         (is (= :transact/schema (:error (ex-data (:error result)))))))))
@@ -284,3 +291,24 @@
       (is (nil? (:error retry)) (str (:error retry)))
       (is (= (header (:value result)) (header (:value retry))))
       (<! (compare-indexes (:db-after (w/transact! src args)) (:db-after (:value retry)) true)))))
+
+(deftest-async cold-valid-time
+  (doseq [refs? [false true]]
+    (let [from (js/Date. 1000)
+          to (js/Date. 2000)
+          later (js/Date. 3000)
+          src (-> (db/empty-db nil {:attribute-refs? refs? :keep-history? true
+                                    :schema-flexibility :write :search-cache-size 0})
+                  (d/db-with [(attribute :amount)])
+                  (d/db-with {:tx-data [[:db/add 10001 :amount 1]] :tx-meta {:db.valid/from from :db.valid/to to}}))
+          tx (:max-tx src)
+          snapshot (cold/snapshot-db! src)]
+      (doseq [[expected-error args]
+              [[nil (assoc-in (request [[:db/add 10001 :amount 2]]) [:tx-meta :db.valid/from] to)]
+               [nil (request [[:db/add tx :db.valid/to later]])]
+               [nil (request [[:db/add tx :db.valid/from to] [:db/add tx :db.valid/to later]])]
+               [:transact/invalid-valid-times-cross-tx (request [[:db/add tx :db.valid/to from]])]
+               [:transact/invalid-valid-times-cross-tx (request [[:db/add tx :db.valid/from later]])]
+               [:transact/invalid-valid-times (update (request []) :tx-meta assoc :db.valid/from to :db.valid/to from)]]]
+        (testing (str refs? " " (:tx-data args))
+          (<! (compare-transaction src snapshot args expected-error)))))))

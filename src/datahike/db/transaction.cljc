@@ -1943,7 +1943,6 @@
    (defn- check-suspendable-attr! [db a]
      (let [ident (dbu/attr-ident db a)]
        (cond
-         (vt-meta-attr? ident) (unsupported! :valid-time)
          (ds/entity-spec-attr? ident) (unsupported! :entity-spec)
          (or (= :db.secondary/only ident) (ds/secondary-index-attr? ident)) (unsupported! :secondary-index)
          (#{:db/tupleAttrs :db/tupleType :db/tupleTypes} ident) (unsupported! :tuple)))))
@@ -2223,24 +2222,27 @@
    formed by editing a *prior* tx-entity's vt-meta.
 
    Throws `:transact/invalid-valid-times-cross-tx` on first violation."
-  [{:keys [db-after] :as report}]
-  (when-let [pending (::pending-vt-validation report)]
-    (let [attr-refs? (:attribute-refs? (dbi/-config db-after))
-          vf-a (if attr-refs? (dbi/-ref-for db-after :db.valid/from) :db.valid/from)
-          vt-a (if attr-refs? (dbi/-ref-for db-after :db.valid/to) :db.valid/to)
-          sc (dbi/-search-context db-after)]
-      (doseq [tx-eid pending]
-        (let [datoms (dbi/-datoms db-after :eavt [tx-eid] sc)
-              vf (some (fn [^Datom d] (when (= vf-a (.-a d)) (.-v d))) datoms)
-              vt (some (fn [^Datom d] (when (= vt-a (.-a d)) (.-v d))) datoms)]
-          (when (and vf vt (not (bp/date-before? vf vt)))
-            (log/raise (str "Invalid cross-tx valid-time window: tx-entity "
-                            tx-eid " would have :db.valid/from >= :db.valid/to "
-                            "(from=" vf ", to=" vt ") after this commit")
-                       {:error :transact/invalid-valid-times-cross-tx
-                        :tx-eid tx-eid
-                        :db.valid/from vf
-                        :db.valid/to vt})))))))
+  [{:keys [db-after] :as report} #?@(:cljs [opts])]
+  (async+sync
+   #?(:clj true :cljs (nil? opts))
+   (when-let [pending (::pending-vt-validation report)]
+     (let [attr-refs? (:attribute-refs? (dbi/-config db-after))
+           vf-a (if attr-refs? (dbi/-ref-for db-after :db.valid/from) :db.valid/from)
+           vt-a (if attr-refs? (dbi/-ref-for db-after :db.valid/to) :db.valid/to)
+           sc (dbi/-search-context db-after)
+           #?@(:cljs [sc (cond-> sc opts (assoc ::dbi/read-opts opts))])]
+       (doseq [tx-eid pending]
+         (let [datoms (pa/await (dbi/-datoms db-after :eavt [tx-eid] sc))
+               vf (some (fn [^Datom d] (when (= vf-a (.-a d)) (.-v d))) datoms)
+               vt (some (fn [^Datom d] (when (= vt-a (.-a d)) (.-v d))) datoms)]
+           (when (and vf vt (not (bp/date-before? vf vt)))
+             (log/raise (str "Invalid cross-tx valid-time window: tx-entity "
+                             tx-eid " would have :db.valid/from >= :db.valid/to "
+                             "(from=" vf ", to=" vt ") after this commit")
+                        {:error :transact/invalid-valid-times-cross-tx
+                         :tx-eid tx-eid
+                         :db.valid/from vf
+                         :db.valid/to vt}))))))))
 
 (defn- schema-slice
   "Scan a physical attribute in the evolving transaction without caching
@@ -2994,7 +2996,7 @@
             ;; ::pending-vt-validation bookkeeping is stripped before
             ;; the report exits, matching the ::queued-tuples cleanup
             ;; discipline.
-              (validate-cross-tx-vt-windows! report)
+              (pa/await (validate-cross-tx-vt-windows! report #?@(:cljs [opts])))
             ;; Deferred schema validation on the RESULTING state — covers
             ;; raw datom vectors, retracts and any datom order uniformly
             ;; (check-schema-update only sees the entity-map path).
