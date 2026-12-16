@@ -51,6 +51,22 @@ When something is added, it's typically marked *Experimental*. When the API cont
   applying the query limit.
   (0.8.NNNN, [#1285])
 
+- **Embedded CLJS transactions (experimental, compatibility change)** —
+  The local writer now waits for cold index pages during evaluation and
+  publication. The channel and Promise APIs are unchanged. Failed initial
+  transactions and missing storage acknowledgements now reach callers.
+  Transaction functions, full database predicates, secondary indexes,
+  deprecated online GC and partial tuple purges can now fail even on
+  resident data. Review the [writer compatibility guide](doc/cljs-writer-compatibility.md)
+  before upgrading. (0.8.NNNN, [#TODO])
+
+- **Transaction correctness** — A shared writer now rejects or retries all
+  dependent commit groups after a head conflict. A history cutoff preserves
+  live children moved between parents. Transactions validate explicit
+  current-transaction time windows and tuple replacements, derive the first
+  composite in its declaring transaction and resolve false-valued identities.
+  (0.8.NNNN, [#TODO])
+
 - **Resumable streaming import** — *Experimental.* `import-db`,
   `import-source` and `import-from-datomic!` take `:resume? true`: each batch
   commits a small cursor in the same commit as its datoms, compare-and-set

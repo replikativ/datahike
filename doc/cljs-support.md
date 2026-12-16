@@ -235,9 +235,12 @@ the corresponding Promise on failure. A failing `:initial-tx` also reports
 its error through `create-database`. The database may already exist because
 creation and initialization are separate commits.
 
-The current local writer still needs synchronous index access during
-evaluation. The suspendable evaluator is under test and has no public
-configuration switch. See [writer compatibility](cljs-writer-compatibility.md).
+Local `transact!` waits for missing index pages automatically. No
+`:sync?` option is needed. Pure `with` and `db-with` remain synchronous.
+Before upgrading, check the [local writer restrictions](cljs-writer-compatibility.md)
+on transaction functions, predicates, secondary indexes and online GC.
+After an ambiguous publication error, reconnect and inspect the durable
+state before retrying.
 
 ## Node.js
 
@@ -279,7 +282,7 @@ The browser tests store persistent sorted index nodes in Konserve's
 IndexedDB backend and reopen them with a fresh reader and cache. They
 keep the database basis and schema in memory. Datahike still rejects a
 direct `:indexeddb` connection because other operations require synchronous
-access. The read option does not enable asynchronous transactions.
+access. Use a tiered store for embedded transactions.
 
 ### TieredStore
 
