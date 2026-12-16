@@ -244,6 +244,26 @@
                    ['[:find ?n :where [(datahike.query/q [:find ?x :where [?e :name ?x]] $) [[?n]]]]
                     #{["Ada"] ["Beth"] ["Charles"] ["Dana"] ["Ellie"]}]])))))
 
+(deftest-async nested-mode-inheritance
+  (is (true? (<! (check-reads
+                  (graph)
+                  [['[:find ?x :where [(datahike.api/pull $ {:selector [:name] :eid 1 :sync? false}) ?x]]
+                    #{[{:name "Ada"}]}]
+                   ['[:find ?x :where [(datahike.api/pull-many $ {:selector [:name] :eids [2 1] :sync? false}) ?x]]
+                    #{[[{:name "Beth"} {:name "Ada"}]]}]
+                   ['[:find ?x :where [(q {:query [:find ?n . :where [1 :name ?n]] :sync? false} $) ?x]]
+                    #{["Ada"]}]
+                   ['[:find ?x :where [(datahike.api/q {:query [:find ?n . :where [2 :name ?n]] :sync? true} $) ?x]]
+                    #{["Beth"]}]])))))
+
+(deftest-async named-logical-scopes
+  (is (true? (<! (check-reads
+                  (graph)
+                  [['[:find ?e :in $old :where ($old or [?e :name "Ada"] [?e :name "Dana"])] #{[1] [4]}]
+                   ['[:find ?e :in $old :where [$old ?e :name _] ($old not [?e :friend 2])] #{[2] [3] [4] [5]}]
+                   ['[:find ?e :in $old :where [$old ?e :name _] ($old not-join [?e] [?e :friend 2])]
+                    #{[2] [3] [4] [5]}]])))))
+
 (deftest-async reverse-unindexed-attribute
   (let [db (d/db-with (db/empty-db) [{:db/id 1 :name "A" :n 99}
                                      {:db/id 2 :name "B" :n 1}])]

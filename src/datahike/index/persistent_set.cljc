@@ -637,6 +637,9 @@
     (wrapped/hit cache address)
     nil)
   (restore [_ address #?(:cljs opts)]
+    ;; A single range seek can await several pages before returning its
+    ;; first chunk. Recheck the caller's deadline between those reads.
+    #?(:cljs (when-let [check! (:check! opts)] (check!)))
     (@cost-center-fn :restore)
     (log/trace :datahike/index-read {:address address})
     (if-let [cached (wrapped/lookup cache address)]

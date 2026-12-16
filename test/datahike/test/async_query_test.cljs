@@ -132,7 +132,33 @@
     (a/close! gate)
     (is (= true (first (a/alts! [resumed (a/timeout 500)]))))
     (is (nil? (first (a/alts! [settled (a/timeout 100)]))))
-    (is (< (count @(:reads reader)) 10))))
+    (is (= 1 (count @(:reads reader))))))
+
+(deftest-async request-mode-boundaries
+  (let [reader (cold/restore-db (cold/snapshot-db! (fixture)))
+        db (:db reader)]
+    (doseq [opts [{:stats? true} {:stats? true :limit 0}]]
+      (is (= :query/unsupported-async (-> (<! (cold/run (names-expr reader opts))) :error ex-data :error))))
+    (doseq [opts [{} {:eid [1 2]} {:eids nil} {:eids 1}]]
+      (let [request (assoc opts :selector [:name])]
+        (is (thrown? js/Error (d/pull-many db request)))
+        (is (= :pull/eids (-> (<! (cold/run (d/pull-many db (assoc request :sync? false)))) :error ex-data :error)))))
+    (is (= [] (:value (<! (cold/run (d/pull-many db {:selector [:name] :eids [] :sync? false}))))))
+    (is (= :pull/database (-> (<! (cold/run (d/pull nil {:selector [:name] :eid 1 :sync? false}))) :error ex-data :error)))
+    (is (empty? @(:reads reader)))))
+
+(deftest-async direct-nested-predicate
+  (doseq [reference? [false true]]
+    (binding [q/*disable-planner* reference? q/*query-result-cache?* false]
+      (is (= #{} (d/q '[:find ?e :where [?e :name ?n]
+                        [(datahike.api/pull $ {:selector [:name] :eid 999 :sync? false})]] (graph)))))))
+
+(deftest-async input-only-reads
+  (doseq [[query args expected] [['[:find ?x . :in ?x] [42] 42]
+                                 ['[:find ?x :in [?x ...]] [[1 2 1]] #{[1] [2]}]
+                                 ['[:find ?x ?y :in [[?x ?y]]] [[[1 2] [3 4]]] #{[1 2] [3 4]}]]]
+    (is (= expected (apply d/q query args)))
+    (is (= {:value expected :inline? true} (<! (cold/run (d/q {:query query :args args :sync? false})))))))
 
 (deftest-async unsupported-inputs-never-broaden-a-scan
   (let [db (fixture)

@@ -334,21 +334,36 @@
            (pa/await (pull-pattern db (list (initial-frame pattern ids multi?)) read-opts))))
         (pull-spec db pattern eids multi?)))))
 
-(defn- pull-request [db selector eids multi? sync?]
-  {:pre [(dbu/db? db)]}
-  #?(:cljs (if (false? sync?)
-             (async (pa/await (pull-spec db (dpp/parse-pull selector) eids multi? {:sync? false})))
-             (pull-spec db (dpp/parse-pull selector) eids multi?))
-     :clj (pull-spec db (dpp/parse-pull selector) eids multi?)))
+(defn- pull-request [db selector ids multi? read-opts]
+  ;; Validate inside the expression so that a suspended call has exactly
+  ;; one error channel. Keep positional collections backward compatible.
+  (async+sync #?(:clj true :cljs (not (false? (:sync? read-opts))))
+              (when-not (dbu/db? db)
+                (throw (ex-info "Expected a database for pull" {:error :pull/database})))
+              (let [request? (map? selector)
+                    pattern (if request? (:selector selector) selector)
+                    value (if request? (get selector (if multi? :eids :eid)) ids)]
+                (when (and request? multi? (not (sequential? value)))
+                  (throw (ex-info "pull-many requires a sequence of :eids" {:error :pull/eids})))
+                (pa/await (pull-spec db (dpp/parse-pull pattern) (if multi? value [value]) multi?
+                                     #?@(:cljs [read-opts]))))))
+
+#?(:cljs
+   (defn ^:no-doc nested-pull
+     "Clause calls inherit the enclosing read options, including cancellation."
+     [multi? read-opts]
+     (fn
+       ([db request] (pull-request db request nil multi? read-opts))
+       ([db selector ids] (pull-request db selector ids multi? read-opts)))))
 
 (defn pull
-  ([db {:keys [selector eid sync?]}]
-   (pull-request db selector [eid] false sync?))
+  ([db request]
+   (pull-request db request nil false (select-keys request [:sync?])))
   ([db selector eid]
-   (pull-request db selector [eid] false true)))
+   (pull-request db selector eid false nil)))
 
 (defn pull-many
-  ([db {:keys [selector eids sync?]}]
-   (pull-request db selector eids true sync?))
+  ([db request]
+   (pull-request db request nil true (select-keys request [:sync?])))
   ([db selector eids]
-   (pull-request db selector eids true true)))
+   (pull-request db selector eids true nil)))

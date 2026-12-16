@@ -1593,12 +1593,19 @@
    '-differ? -differ?, 'get-else -get-else, 'get-some -get-some, 'missing? -missing?, 'ground identity
    'before? lesser?, 'after? greater?, 'tuple vector, 'untuple identity})
 
+#?(:cljs
+   (defn ^:no-doc direct-q
+     "A query clause consumes values. Only the outer request selects suspension."
+     [query & inputs]
+     (raw-q (normalize-q-input query inputs))))
+
 (def built-ins
-  (merge value-built-ins
-         {'rand rand, 'rand-int rand-int, 'complement complement, 'identical? identical?
-          'str str, 'pr-str pr-str, 'print-str print-str, 'println-str println-str, 'prn-str prn-str
-          're-find re-find, 're-matches re-matches, 're-seq re-seq
-          'q q, 'datahike.query/q q, #'datahike.query/q q}))
+  (let [read-q #?(:clj q :cljs direct-q)]
+    (merge value-built-ins
+           {'rand rand, 'rand-int rand-int, 'complement complement, 'identical? identical?
+            'str str, 'pr-str pr-str, 'print-str print-str, 'println-str println-str, 'prn-str prn-str
+            're-find re-find, 're-matches re-matches, 're-seq re-seq
+            'q read-q, 'datahike.query/q read-q, #'datahike.query/q read-q})))
 
 (def clj-core-built-ins
   "The functions a query may name without the caller binding
@@ -2493,13 +2500,6 @@
        nil)))
 
 #?(:cljs
-   (defn- nested-pull [many? opts]
-     (fn [db selector & ids]
-       (let [pattern (if (seq ids) selector (:selector selector))
-             value (if (seq ids) (first ids) (get selector (if many? :eids :eid)))]
-         (dpa/pull-spec db (dpp/parse-pull pattern) (if many? value [value]) many? opts)))))
-
-#?(:cljs
    (defn- nested-query [within]
      ;; Normalize once per tuple. Start the inner expression inside the
      ;; caller's deadline, resolver and resource policy, even after a wait.
@@ -2517,7 +2517,7 @@
         fun (or #?@(:cljs [(when within
                              (case nested
                                :query (nested-query within)
-                               (:pull :pull-many) (nested-pull (= :pull-many nested) (::read-opts context))
+                               (:pull :pull-many) (dpa/nested-pull (= :pull-many nested) (::read-opts context))
                                (async-db-fn f (::read-opts context))))])
                 (get built-ins f)
                 (qr/*symbol-resolver* f)
@@ -7210,11 +7210,9 @@
         ;; The relations stay in the context below, so the patterns
         ;; keep their variables: the fused scan seeks and prices a
         ;; bound pattern through its variable (see bind-plan-consts).
-        ;; ClojureScript has no probe-driven scan, so there a
-        ;; substituted literal is still the only way to a point seek —
-        ;; tried first, and where that cannot be done soundly the
-        ;; variable-keeping rebinding, which always can, takes over.
-        ;; There is no third case: an unbound plan is a wrong answer.
+        ;; CLJS still substitutes literals when sound, including values
+        ;; that drive AVET. When substitution would lose a variable, the
+        ;; ordinary scan can seek bound numeric entities from the relations.
         #?(:clj (bind plan rel-consts {:patterns? false})
            :cljs (or (bind plan rel-consts nil)
                      (bind plan rel-consts {:patterns? false}))))
@@ -7515,7 +7513,7 @@
       bindings or reading storage."
      [{:keys [where in]} context]
      (let [sources (if in (set (filter source? in)) #{'$})
-           reference? (volatile! false)
+           reference? (volatile! (empty? where))
            lookup-inputs (delay (entity-input-vars context #{}))
            visited (volatile! #{})
            supported? (fn supported? [implicit c]
@@ -7534,6 +7532,9 @@
                                     (and (fn? (get (:consts context) f))
                                          (not-any? source? args))))
                               (not (contains? sources source)) false
+                              (and src (scope-prefix body))
+                              (do (vreset! reference? true)
+                                  (supported? source body))
                               (and (seq? c) (rule? context c))
                               (let [rule (first body) key [source rule]]
                                 (when (some #(or (keyword? %) (coll? %)) (rest body))
@@ -7554,7 +7555,6 @@
                                      (or (= 1 (count body)) (keyword? a) (symbol? a)
                                          (and (entid? a) (vreset! reference? true)))))))))]
        (when-not (and (= (count sources) (count (filter source? (or in ['$]))))
-                      (seq where)
                       (every? #(supported? nil %) where))
          (throw (ex-info "Unsupported asynchronous input or clause"
                          {:error :query/unsupported-async})))
@@ -7643,18 +7643,17 @@
       #?@(:cljs
           [(::async? query-map)
            (cond
+             (or stats? (not-every? #(or (read-basis %) (sequential? %) (set? %)) (vals (:sources context-in))))
+             (throw (ex-info "Unsupported asynchronous query" {:error :query/unsupported-async}))
              (and limit (zero? limit))
              (async
               ;; LIMIT 0 skips execution, but scalar lookup validation is
               ;; part of input admission on both engines.
               (await (validate-lookup-inputs (:sources context-in) @strict-inputs (read-options cancel)))
               #{})
-             (and (not stats?)
-                  (every? #(or (read-basis %) (sequential? %) (set? %)) (vals (:sources context-in))))
+             :else
              (async-relation use-planner? primary-db (assoc context-in ::async? true ::strict-inputs @strict-inputs) query qin qfind find-elements all-vars
-                             result-arity order-spec offset limit qreturnmaps result-demand)
-             :else (throw (ex-info "Unsupported asynchronous query"
-                                   {:error :query/unsupported-async})))])
+                             result-arity order-spec offset limit qreturnmaps result-demand))])
 
       (and limit (zero? limit)) #{}
 

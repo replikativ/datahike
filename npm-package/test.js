@@ -286,6 +286,8 @@ async function testPullAPI() {
   assert.deepEqual(await d.pull(db, { selector: [':name'], eid, ...read }), { name: 'Alice' });
   assert.deepEqual(await d.pullMany(db, { selector: [':name'], eids: [eid, eid], ...read }),
                    [{ name: 'Alice' }, { name: 'Alice' }]);
+  assert.deepEqual(await d.pullMany(db, { selector: [':name'], eids: [], ...read }), []);
+  await assert.rejects(d.pullMany(db, { selector: [':name'], eid: [eid], ...read }), /eids/);
   assert.equal(await d.pull(db, { selector: [':name'], eid: 1234567, ...read }), null);
   await assert.rejects(d.pull(db, { selector: [':name'], eid: [':name', 'Alice'], ...read }));
   
