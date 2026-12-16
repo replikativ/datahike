@@ -246,7 +246,12 @@ numeric attribute references, root fusion and buffered writes. Each pair
 also enables and removes an index on populated data, adds uniqueness,
 toggles history retention and updates a composite identity via lookup.
 History configurations also edit an existing valid-time window and purge
-by value and by cutoff. The harness installs the tuple schema separately
+by value and by cutoff. The baseline kept purged historical assertions
+in its database hash. The comparison derives the expected hash change
+from the asserted facts before and after those two purges. It checks
+the candidate hash both live and after reopening, and compares all
+physical indexes, transaction reports and other basis fields directly.
+The harness installs the tuple schema separately
 to keep the first-composite fix independent of the differential check.
 Each run also checks a required attribute against the final entity, rejects
 a subsequent retraction of that attribute and rejects a stale CAS. Neither

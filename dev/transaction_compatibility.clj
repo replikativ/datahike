@@ -45,6 +45,24 @@
               {:phase :commit :tx n :parent parent :head id}))
     [(facts (:tx-data r)) (:tempids r) (dissoc (:tx-meta r) :db/commitId)]))
 
+(defn asserted-hash [db]
+  (transduce (comp (filter :added) (map hash)) + 0 (d/datoms (d/history db) :eavt)))
+
+(defn purge! [c reports]
+  (let [before @c
+        r (conj reports
+                (write! c 21 [[:db/purge 11003 :rank 500]])
+                (write! c 22 [[:db.history.purge/before (java.util.Date. 2000000000006)]]))
+        after @c
+        ;; The baseline retained the hash of purged historical assertions.
+        ;; Recompute just the two purge transactions' delta from the facts,
+        ;; including their new transaction metadata. Check the candidate's
+        ;; actual hash on the live DB and again after reopening.
+        expected (+ (:hash before) (- (asserted-hash after) (asserted-hash before)))]
+    (when-not (= "base" (first *command-line-args*))
+      (check! (= expected (:hash after)) {:phase :purge-hash :expected expected :actual (:hash after)}))
+    [r expected]))
+
 (defn mutate! [c]
   (let [attr (fn [a] (if (get-in @c [:config :attribute-refs?]) (get-in @c [:ident-ref-map a]) a))
         score (attr :score)
@@ -69,14 +87,14 @@
                           :db/cardinality :db.cardinality/one :db/unique :db.unique/identity}])
            (write! c 17 [{:db/id 11001 :p 7 :q 8} {:db/id 11002 :p 10 :q 11}])
            (write! c 18 [[:db/add [:pq [7 8]] :q 12]])]
-        r (cond-> r
-            (get-in @c [:config :keep-history?])
-            (conj (write! c 19 [[:db/add :db/current-tx :db.valid/from (java.util.Date. 1000)]
-                                [:db/add 11003 :rank 500]])
-                  (write! c 20 [[:db/add (:max-tx @c) :db.valid/to (java.util.Date. 2000)]
-                                [:db/add 11003 :rank 501]])
-                  (write! c 21 [[:db/purge 11003 :rank 500]])
-                  (write! c 22 [[:db.history.purge/before (java.util.Date. 2000000000006)]])))
+        [r expected-hash]
+        (if (get-in @c [:config :keep-history?])
+          (purge! c
+                  (conj r (write! c 19 [[:db/add :db/current-tx :db.valid/from (java.util.Date. 1000)]
+                                        [:db/add 11003 :rank 500]])
+                        (write! c 20 [[:db/add (:max-tx @c) :db.valid/to (java.util.Date. 2000)]
+                                      [:db/add 11003 :rank 501]])))
+          [r (:hash @c)])
         head (get-in @c [:meta :datahike/commit-id])
         before (snapshot @c)
         missing (try (write! c 29 [{:db/id 10002 :db/ensure :ranked} [:db.fn/retractAttribute 10002 :rank]]) nil
@@ -98,7 +116,7 @@
       (check! (= #{501} (set (map :v (d/datoms (d/history @c) :eavt 11003 (attr :rank)))))
               {:phase :purge})
       (check! (empty? (d/datoms (d/history @c) :eavt 10001 score 700)) {:phase :cutoff}))
-    [r denied before]))
+    [r denied (assoc-in before [:basis :hash] expected-hash)]))
 
 (defn compare! [i phase actual]
   (let [f (io/file directory (str i "-" phase ".edn"))]
@@ -120,8 +138,10 @@
                                  (write! c 2 (mapv #(hash-map :db/id (+ 10000 %) :u (str "k" %) :score % :rank % :tag [%]) (range 1 65)))))
              (check! (zero? (:exit (sh/sh "cp" "-a" (get-in (cfg "base" i) [:store :path])
                                           (get-in (cfg "trial" i) [:store :path])))) {:phase :copy})
-             (use-db! i "base" #(compare! i "report" (mutate! %)))
-             (use-db! i "base" #(compare! i "durable" (snapshot @%))))
+             (let [[report live] (use-db! i "base" #(vector (mutate! %) (snapshot @%)))]
+               (use-db! i "base" #(check! (= live (snapshot @%)) {:phase :base-reopen :config i}))
+               (compare! i "report" report)
+               (compare! i "durable" (last report))))
     "trial" (do
               (use-db! i "trial" #(compare! i "report" (mutate! %)))
               (use-db! i "trial" #(compare! i "durable" (snapshot @%))))
