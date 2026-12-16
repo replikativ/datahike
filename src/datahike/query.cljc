@@ -2765,14 +2765,16 @@
 (defn- tx-lookup? [tx]
   (or (keyword? tx) (lookup-ref? tx)))
 
-(defn resolve-pattern-lookup-entity-id [source e error-code]
-  (cond
-    (dbu/numeric-entid? e) e
-    (or (lookup-ref? e) (attr? e)) (dbu/entid-strict source e error-code)
-                                        ;(entid? e) e
-    (keyword? e) e
-    (symbol? e) e
-    :else (or error-code (log/raise "Invalid entid" {:error :entity-id/syntax :entity-id e}))))
+(defn resolve-pattern-lookup-entity-id
+  #?(:cljs ([source e error-code] (resolve-pattern-lookup-entity-id source e error-code nil)))
+  ([source e error-code #?@(:cljs [opts])]
+   (async+sync #?(:clj true :cljs (nil? opts))
+               (cond
+                 (dbu/numeric-entid? e) e
+                 (or (lookup-ref? e) (attr? e))
+                 (pa/await (dbu/entid-strict source e error-code #?@(:cljs [opts])))
+                 (symbol? e) e
+                 :else (or error-code (log/raise "Invalid entid" {:error :entity-id/syntax :entity-id e}))))))
 
 (defn- resolve-attribute-slot [source a error-code]
   (let [attr (rel/attribute-slot-value source a nil)]
@@ -2783,24 +2785,43 @@
 
 (def ^:private lookup-miss #?(:clj (Object.) :cljs (js-obj)))
 
+#?(:cljs
+   (defn- read-attribute-slot [db a missing opts]
+     ;; A numeric attribute on a keyword-backed index needs a page read.
+     ;; Resolve it before the shared value-slot test inspects the schema.
+     (async+sync (nil? opts)
+                 (let [a (if (and opts (lookup-ref? a))
+                           (or (when (dbu/is-attr? db (first a) :db/unique)
+                                 (pa/await (dbu/lookup-entid db a nil opts))) missing)
+                           a)]
+                   (if (and opts (number? a) (not (:attribute-refs? (dbi/-config db))))
+                     (or (when (and (integer? a) (<= 1 a const/emax))
+                           (:v (first (pa/await (dbi/datoms db :eavt [a :db/ident] (assoc opts :limit 1))))))
+                         missing)
+                     (resolve-attribute-slot db a missing))))))
+
 (defn resolve-pattern-lookup-refs
-  "Translate pattern entries before using pattern for database search"
+  "Translate only entity-bearing slots, preserving pattern length and wildcards."
   ([source pattern] (resolve-pattern-lookup-refs source pattern nil))
-  ([source pattern error-code]
-   (if (dbu/db? source)
-     (let [attr (when (< 1 (count pattern))
-                  (resolve-attribute-slot source (second pattern) (or error-code lookup-miss)))]
-       (dt/with-destructured-vector pattern
-         e (resolve-pattern-lookup-entity-id source e error-code)
-         a attr
-         v (if (value-lookup? source attr v)
-             (dbu/entid-strict source v error-code)
-             v)
-         tx (if (tx-lookup? tx)
-              (dbu/entid-strict source tx error-code)
-              tx)
-         added added))
-     pattern)))
+  #?(:cljs ([source pattern error-code] (resolve-pattern-lookup-refs source pattern error-code nil)))
+  ([source pattern error-code #?@(:cljs [opts])]
+   (async+sync #?(:clj true :cljs (nil? opts))
+               (if (dbu/db? source)
+                 (let [attr (when (< 1 (count pattern))
+                              (let [a (second pattern) missing (or error-code lookup-miss)]
+                                #?(:clj (resolve-attribute-slot source a missing)
+                                   :cljs (pa/await (read-attribute-slot source a missing opts)))))]
+                   (dt/with-destructured-vector pattern
+                     e (pa/await (resolve-pattern-lookup-entity-id source e error-code #?@(:cljs [opts])))
+                     a attr
+                     v (if (value-lookup? source attr v)
+                         (pa/await (dbu/entid-strict source v error-code #?@(:cljs [opts])))
+                         v)
+                     tx (if (tx-lookup? tx)
+                          (pa/await (dbu/entid-strict source tx error-code #?@(:cljs [opts])))
+                          tx)
+                     added added))
+                 pattern))))
 
 (defn good-lookup-refs? [pattern]
   (if (coll? pattern)
@@ -7300,20 +7321,9 @@
                          (let [body (await (resolve-scan-ids sources (or src implicit) (drop prefix clause) read-opts))]
                            (apply list (concat (take prefix clause) body)))
                          clause)
-                pattern? (analyze/data-pattern? clause)
-                [e a v tx] clause
-                clause (if (and pattern? (keyword? a) (:attribute-refs? (dbi/-config db)))
-                         (assoc clause 1 (resolve-attribute-slot db a lookup-miss))
-                         clause)
-                clause (cond
-                         (or (not pattern?) (symbol? e) (dbu/numeric-entid? e)) clause
-                         (or (attr? e) (lookup-ref? e))
-                         (assoc clause 0 (await (dbu/entid-strict db e nil read-opts)))
-                         :else (assoc clause 0 (resolve-pattern-lookup-entity-id db e nil)))
-                clause (if (and pattern? (value-lookup? db a v))
-                         (assoc clause 2 (await (dbu/entid-strict db v nil read-opts))) clause)
-                clause (if (and pattern? (tx-lookup? tx))
-                         (assoc clause 3 (await (dbu/entid-strict db tx nil read-opts))) clause)]
+                clause (if (analyze/data-pattern? clause)
+                         (await (resolve-pattern-lookup-refs db clause nil read-opts))
+                         clause)]
             (recur (next remaining) (conj out (if src (if (seq? clause) (cons src clause) (into [src] clause)) clause))))
           out)))))
 
@@ -7373,24 +7383,14 @@
 
 #?(:cljs
    (defn read-async-pattern [ctx clause]
-     (let [source (::implicit ctx)
-           ;; The rule table may supply a memoized collection of stable rows.
-           db rel/*implicit-source*
+     ;; The rule table may supply a memoized collection of stable rows.
+     (let [db rel/*implicit-source*
            within (:within (::scope ctx))
            opts (:read-opts (::scope ctx))
            pattern (replace (:consts ctx) (vec clause))]
        (if (dbu/db? db)
          (async
-          (let [attr (second pattern)
-                attr (if (lookup-ref? attr)
-                       (or (when (dbu/is-attr? db (first attr) :db/unique)
-                             (await (dbu/lookup-entid db attr nil opts))) lookup-miss)
-                       attr)
-                attr (if (and (number? attr) (not (:attribute-refs? (dbi/-config db))))
-                       (or (:v (first (await (dbi/datoms db :eavt [attr :db/ident] (assoc opts :limit 1))))) lookup-miss)
-                       attr)
-                pattern (if (< 1 (count pattern)) (assoc pattern 1 attr) pattern)
-                [pattern] (await (resolve-scan-ids (:sources ctx) source [pattern] opts))
+          (let [pattern (await (resolve-pattern-lookup-refs db pattern nil opts))
                 slots (if (fast-lookup-type db pattern)
                         (point-comparison-slots ctx db pattern)
                         (pattern-slots db pattern :entity))]
