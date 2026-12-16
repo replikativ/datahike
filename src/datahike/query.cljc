@@ -2496,15 +2496,6 @@
                              (finish-binding context production binding rels)))))))
 
 #?(:cljs
-   (defn- nested-read [f]
-     (case f
-       (q datahike.query/q) :query
-       datahike.api/q (when (identical? qr/*symbol-resolver* qr/safe-symbol-resolver) :query)
-       datahike.api/pull (when (identical? qr/*symbol-resolver* qr/safe-symbol-resolver) :pull)
-       datahike.api/pull-many (when (identical? qr/*symbol-resolver* qr/safe-symbol-resolver) :pull-many)
-       nil)))
-
-#?(:cljs
    (defn- nested-query [within]
      ;; Normalize once per tuple. Start the inner expression inside the
      ;; caller's deadline, resolver and resource policy, even after a wait.
@@ -2517,12 +2508,12 @@
   (let [[[f & args] out] clause
         _ (analyze/check-fn-args clause args)
         binding (dpi/parse-binding out)
-        #?@(:cljs [nested (nested-read f)
-                   within (when (or nested (contains? '#{get-else get-some missing?} f)) (::within context))])
+        #?@(:cljs [kind (when (::within context) (execute/call-kind f))
+                   within (when (and kind (not= :local kind)) (::within context))])
         fun (or #?@(:cljs [(when within
-                             (case nested
+                             (case kind
                                :query (nested-query within)
-                               (:pull :pull-many) (dpa/nested-pull (= :pull-many nested) (::read-opts context))
+                               (:pull :pull-many) (dpa/nested-pull (= :pull-many kind) (::read-opts context))
                                (async-db-fn f (::read-opts context))))])
                 (get built-ins f)
                 (qr/*symbol-resolver* f)
@@ -2560,7 +2551,7 @@
       ;; metadata. Gated on :count-fns? so normal queries pay nothing.
       (let [context (cond-> context
                       #?(:clj (:count-fns? context)
-                         :cljs (and (:count-fns? context) (not (and within (= f 'missing?)))))
+                         :cljs (and (:count-fns? context) (not= :db-predicate kind)))
                       (update :fn-counts (fn [m] (update (or m {}) f (fnil + 0)
                                                          (count (:tuples production))))))]
         (if fun
@@ -3773,8 +3764,8 @@
      (let [vars (filter free-var? (first clause))]
        (when (all-bound? context vars)
          #?(:clj (filter-by-pred context clause)
-            :cljs (if (and (::within context) (= 'missing? (ffirst clause)))
-                    (bind-by-fn context (conj (vec clause) '_))
+            :cljs (if (and (::within context) (= :db-predicate (execute/call-kind (ffirst clause))))
+                    (bind-by-fn context (execute/predicate-binding clause))
                     (filter-by-pred context clause)))))
 
      [[symbol? '*] '_] ;; function [(fn ?a ?b) ?res]
@@ -7502,24 +7493,21 @@
           (if (some #(instance? Pull %) find-elements) (with-fn-counts out (await result)) result))))))
 
 #?(:cljs
-   (defn- async-call? [sources clause]
+   (defn- async-call? [sources clause kind]
      (let [[f source _ & attrs] (first clause)
+           binding? (= 2 (count clause))
            forward? #(or (free-var? %) (forward-attribute? %))]
-       (or (and (= 2 (count clause))
-                (case (nested-read f)
-                  :query (some? source)
-                  (:pull :pull-many) (and (contains? sources source) (<= 3 (count (first clause)) 4))
-                  false))
-           (and (<= 1 (count clause) 2)
-                (not-any? source? (rest (first clause)))
-                (execute/portable-call? f))
-           (and (contains? sources source)
-                (case f
-                  get-else (and (= 2 (count clause)) (= 2 (count attrs)) (forward? (first attrs)))
-                  get-some (and (= 2 (count clause)) (seq attrs) (every? forward? attrs))
-                  missing? (and (= 1 (count clause)) (= 1 (count attrs))
-                                (or (keyword? (first attrs)) (free-var? (first attrs))))
-                  false))))))
+       (case kind
+         :query (and binding? (some? source))
+         (:pull :pull-many) (and binding? (contains? sources source) (<= 3 (count (first clause)) 4))
+         :local (and (<= 1 (count clause) 2) (not-any? source? (rest (first clause))))
+         :db-function (and binding? (contains? sources source)
+                           (case f
+                             get-else (and (= 2 (count attrs)) (forward? (first attrs)))
+                             get-some (and (seq attrs) (every? forward? attrs))))
+         :db-predicate (and (= 1 (count clause)) (contains? sources source) (= 1 (count attrs))
+                            (or (keyword? (first attrs)) (free-var? (first attrs))))
+         false))))
 
 #?(:cljs
    (defn- validate-async-query!
@@ -7540,9 +7528,10 @@
                             (when (and implicit src) (vreset! reference? true))
                             (cond
                               (and (nil? src) (vector? c) (not (analyze/data-pattern? c)))
-                              (let [[f & args] (first c)]
-                                (when (nested-read f) (vreset! reference? true))
-                                (or (async-call? sources c)
+                              (let [[f & args] (first c)
+                                    kind (execute/call-kind f)]
+                                (when (#{:query :pull :pull-many} kind) (vreset! reference? true))
+                                (or (async-call? sources c kind)
                                     (and (fn? (get (:consts context) f))
                                          (not-any? source? args))))
                               (not (contains? sources source)) false

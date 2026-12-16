@@ -6618,17 +6618,30 @@
     (update ctx :rels rel/collapse-rels relation)))
 
 #?(:cljs
-   (defn portable-call?
-     "Direct expressions with no database access. Never invoke a registered
-      callback during plan admission."
+   (defn call-kind
+     "Classify a CLJS call without invoking it. Only the standard resolver
+      gives qualified API names their embedded read semantics."
      [f]
-     (and (symbol? f)
-          (not (contains? '#{get-else get-some missing? q datahike.query/q} f))
-          (or (contains? @registered-built-ins f)
-              (and (identical? qr/*symbol-resolver* qr/safe-symbol-resolver)
-                   (or (contains? qr/safe-fns f)
-                       (when-let [registered (get (qr/registered) f)]
-                         (identical? registered (qr/safe-symbol-resolver f)))))))))
+     (when (symbol? f)
+       (let [safe? (identical? qr/*symbol-resolver* qr/safe-symbol-resolver)]
+         (case f
+           (get-else get-some) :db-function
+           missing? :db-predicate
+           (q datahike.query/q) :query
+           datahike.api/q (when safe? :query)
+           datahike.api/pull (when safe? :pull)
+           datahike.api/pull-many (when safe? :pull-many)
+           (when (or (contains? @registered-built-ins f)
+                     (and safe?
+                          (or (contains? qr/safe-fns f)
+                              (when-let [registered (get (qr/registered) f)]
+                                (identical? registered (qr/safe-symbol-resolver f))))))
+             :local))))))
+
+#?(:cljs
+   (defn predicate-binding [clause]
+     ;; A database predicate binds true or drops the row on nil.
+     (conj (vec clause) '_)))
 
 #?(:cljs
    (defn- scan-steps [plan]
@@ -6648,7 +6661,7 @@
                   (when (or (:source s) (:optional? s) (:anti? s) (:demand-unbounded? s)) (reject!))
                   (case (:op s)
                     :rule-lookup s
-                    (:predicate :function) (if (portable-call? (:fn-sym s)) s (reject!))
+                    (:predicate :function) (if (= :local (call-kind (:fn-sym s))) s (reject!))
                     :pattern-scan
                     (let [key (select-keys s [:index :clause :pushdown-preds])]
                       (vswap! inputs assoc key s)
@@ -6765,8 +6778,11 @@
                  :pattern-scan op
                  :recursive-rule (prepare-rule op reject!)
                  (:function :predicate)
-                 (if (or (portable-call? (:fn-sym op))
-                         (contains? '#{get-else get-some missing?} (:fn-sym op))) op (reject!))
+                 (case (call-kind (:fn-sym op))
+                   :local op
+                   :db-function (assoc op :op ::read-binding)
+                   :db-predicate (assoc op :op ::read-binding :clause (predicate-binding (:clause op)))
+                   (reject!))
                  (:or :or-join) (update op :branches #(mapv (fn [p] (async-steps p sources)) %))
                  (:not :not-join) (update op :sub-plan async-steps sources)
                  (reject!)))
@@ -6781,11 +6797,11 @@
                 _ (when (seq (:required-rule-vars op))
                     (within rel/check-all-bound ctx (:required-rule-vars op) (:clause op)))
                 next-ctx
-                (cond
-                  (= :recursive-rule (:op op))
+                (case (:op op)
+                  :recursive-rule
                   (await (within run-rule op ctx source within))
 
-                  (#{:or :or-join} (:op op))
+                  (:or :or-join)
                   (let [vars (if (= :or-join (:op op)) (:join-vars op) (:vars op))
                         seed (within rel/limit-context ctx vars)
                         outcomes (loop [xs (seq (:branches op)) acc []]
@@ -6795,26 +6811,22 @@
                                      acc))]
                     (within combine-or-branches ctx op outcomes))
 
-                  (#{:not :not-join} (:op op))
+                  (:not :not-join)
                   (let [[outer seed] (within negation-input ctx op)
                         result (await (run-steps (:sub-plan op) seed source nil within))]
                     (within finish-negation ctx op outer result))
 
-                  (= :function (:op op))
-                  (if (contains? '#{get-else get-some} (:fn-sym op))
-                    (await (within bind-by-fn-strict ctx (:clause op)))
-                    (within bind-by-fn-strict ctx (:clause op)))
+                  :function (within bind-by-fn-strict ctx (:clause op))
+                  ::read-binding (await (within bind-by-fn-strict ctx (:clause op)))
+                  :predicate (within (rel/get-legacy-fn :filter-by-pred) ctx (:clause op))
 
-                  (= 'missing? (:fn-sym op))
-                  (await (within bind-by-fn-strict ctx (conj (:clause op) '_)))
-
-                  (= :pattern-scan (:op op))
+                  :pattern-scan
                   (let [rows (await (within bound-scan ctx source op demand))
                         slots (join-slots ctx source op)]
-                    (await (join-rows ctx source slots rows within)))
-                  :else (within execute-plan {:ops [op]} ctx db))]
+                    (await (join-rows ctx source slots rows within))))]
             (recur (cond-> next-ctx
-                     (= :function (:op op)) (update ::lookup-vars into (analyze/extract-vars (:binding op))))
+                     (and (:binding op) (#{:function ::read-binding} (:op op)))
+                     (update ::lookup-vars into (analyze/extract-vars (:binding op))))
                    (next remaining)))
           ctx)))))
 
