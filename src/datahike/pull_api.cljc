@@ -1,6 +1,8 @@
 (ns ^:no-doc datahike.pull-api
   (:require
    [datahike.db.utils :as dbu]
+   [is.simm.partial-cps.async :as pa #?@(:cljs [:refer-macros [async+sync async]]
+                                         :clj [:refer [async+sync]])]
    [datahike.db.interface :as dbi]
    [datalog.parser.pull :as dpp #?@(:cljs [:refer [PullSpec]])])
   #?(:clj
@@ -180,28 +182,27 @@
              (update :kvps assoc! attr-key (:default opts)))
            (conj frames)))))
 
+(defn- read-datoms [db index cs limit read-opts]
+  (dbi/datoms db index cs #?@(:cljs [(when read-opts (assoc read-opts :limit limit))])))
+
 (defn pull-attr
   "Retrieve datoms for given entity id and specification from database"
-  [db spec eid frames]
-  (let [[attr-key opts] spec]
-    (if (= :db/id attr-key)
-      (if (not-empty (dbi/datoms db :eavt [eid]))
-        (conj (rest frames)
-              (update (first frames) :kvps assoc! :db/id eid))
-        frames)
-      (let [attr     (:attr opts)
-            forward? (= attr-key attr)
-            a (if (and (:attribute-refs? (dbi/-config db))
-                       (not (number? attr)))
-                (dbi/-ref-for db attr)
-                attr)
-            results  (if (nil? a)
-                       []
-                       (if forward?
-                         (dbi/datoms db :eavt [eid a])
-                         (dbi/datoms db :avet [a eid])))]
-        (pull-attr-datoms db attr-key attr eid forward?
-                          results opts frames)))))
+  ([db spec eid frames] (pull-attr db spec eid frames nil))
+  ([db [attr-key opts] eid frames read-opts]
+   (async+sync #?(:clj true :cljs (not (false? (:sync? read-opts))))
+               (if (= :db/id attr-key)
+                 (if (seq (pa/await (read-datoms db :eavt [eid] 1 read-opts)))
+                   (conj (rest frames) (update (first frames) :kvps assoc! :db/id eid))
+                   frames)
+                 (let [attr (:attr opts)
+                       forward? (= attr-key attr)
+                       a (dbu/attr-ref-or-ident db attr)
+                       limit (get opts :limit +default-limit+)
+                       results (if (nil? a)
+                                 []
+                                 (pa/await (read-datoms db (if forward? :eavt :avet)
+                                                        (if forward? [eid a] [a eid]) limit read-opts)))]
+                   (pull-attr-datoms db attr-key attr eid forward? results opts frames))))))
 
 (def ^:private filter-reverse-attrs
   (filter (fn [[k v]] (not= k (:attr v)))))
@@ -251,75 +252,118 @@
       (expand-result frames (:kvps frame)))))
 
 (defn pull-wildcard-expand
-  [db frame frames eid pattern]
-  (let [datoms (group-by (fn [d] (if (:attribute-refs? (dbi/-config db))
-                                   (dbi/ident-for db (.-a ^Datom d) :error-on-missing)
-                                   (.-a ^Datom d)))
-                         (dbi/datoms db :eavt [eid]))
-        {:keys [attr recursion]} frame
-        rec (cond-> recursion
-              (some? attr) (push-recursion attr eid))]
-    (->> {:state :expand :kvps (transient {:db/id eid})
-          :eid eid :pattern pattern :datoms (seq datoms)
-          :recursion rec}
-         (conj frames frame)
-         (pull-expand-frame db))))
+  ([db frame frames eid pattern] (pull-wildcard-expand db frame frames eid pattern nil))
+  ([db frame frames eid pattern read-opts]
+   (async+sync #?(:clj true :cljs (not (false? (:sync? read-opts))))
+               (let [datoms (group-by (fn [d] (if (:attribute-refs? (dbi/-config db))
+                                                (dbi/ident-for db (.-a ^Datom d) :error-on-missing)
+                                                (.-a ^Datom d)))
+                                      (pa/await (read-datoms db :eavt [eid] nil read-opts)))
+                     {:keys [attr recursion]} frame
+                     rec (cond-> recursion
+                           (some? attr) (push-recursion attr eid))]
+                 (->> {:state :expand :kvps (transient {:db/id eid})
+                       :eid eid :pattern pattern :datoms (seq datoms)
+                       :recursion rec}
+                      (conj frames frame)
+                      (pull-expand-frame db))))))
 
 (defn pull-wildcard
-  [db frame frames]
-  (let [{:keys [eid pattern]} frame]
-    (or (pull-seen-eid frame frames eid)
-        (pull-wildcard-expand db frame frames eid pattern))))
+  ([db frame frames] (pull-wildcard db frame frames nil))
+  ([db frame frames read-opts]
+   (let [{:keys [eid pattern]} frame]
+     (or (pull-seen-eid frame frames eid)
+         (pull-wildcard-expand db frame frames eid pattern read-opts)))))
 
 (defn pull-pattern-frame
-  [db [frame & frames]]
-  (if-let [eids (seq (:eids frame))]
-    (if (:wildcard? frame)
-      (pull-wildcard db
-                     (assoc frame
-                            :specs []
-                            :eid (first eids)
-                            :wildcard? false)
-                     frames)
-      (if-let [specs (seq (:specs frame))]
-        (let [spec       (first specs)
-              new-frames (conj frames (assoc frame :specs (rest specs)))]
-          (pull-attr db spec (first eids) new-frames))
-        (->> frame :kvps persistent! not-empty
-             (reset-frame frame (rest eids))
-             (conj frames)
-             (recur db))))
-    (conj frames (assoc frame :state :done))))
+  ([db frames] (pull-pattern-frame db frames nil))
+  ([db [frame & frames] read-opts]
+   (if-let [eids (seq (:eids frame))]
+     (if (:wildcard? frame)
+       (pull-wildcard db
+                      (assoc frame
+                             :specs []
+                             :eid (first eids)
+                             :wildcard? false)
+                      frames read-opts)
+       (if-let [specs (seq (:specs frame))]
+         (let [spec       (first specs)
+               new-frames (conj frames (assoc frame :specs (rest specs)))]
+           (pull-attr db spec (first eids) new-frames read-opts))
+         (let [next-frame (reset-frame frame (rest eids) (not-empty (persistent! (:kvps frame))))]
+           (recur db (conj frames next-frame) read-opts))))
+     (conj frames (assoc frame :state :done)))))
 
 (defn pull-pattern
-  [db frames]
-  (case (:state (first frames))
-    :expand     (recur db (pull-expand-frame db frames))
-    :expand-rev (recur db (pull-expand-reverse-frame db frames))
-    :pattern    (recur db (pull-pattern-frame db frames))
-    :recursion  (recur db (pull-recursion-frame db frames))
-    :done       (let [[f & remaining] frames
-                      result (cond-> (persistent! (:results f))
-                               (not (:multi? f)) first)]
-                  (if (seq remaining)
-                    (->> (cond-> (first remaining)
-                           result (update :kvps assoc! (:attr f) result))
-                         (conj (rest remaining))
-                         (recur db))
-                    result))))
+  ([db frames] (pull-pattern db frames nil))
+  ([db frames read-opts]
+   (async+sync #?(:clj true :cljs (not (false? (:sync? read-opts))))
+               (loop [frames frames]
+                 (case (:state (first frames))
+                   :expand     (recur (pull-expand-frame db frames))
+                   :expand-rev (recur (pull-expand-reverse-frame db frames))
+                   :pattern    (let [step (pull-pattern-frame db frames read-opts)]
+                                 (recur #?(:clj step
+                                           :cljs (if (and read-opts (pa/async-expr? step))
+                                                   (pa/await step)
+                                                   step))))
+                   :recursion  (recur (pull-recursion-frame db frames))
+                   :done       (let [[f & remaining] frames
+                                     result (cond-> (persistent! (:results f))
+                                              (not (:multi? f)) first)]
+                                 (if (seq remaining)
+                                   (->> (cond-> (first remaining)
+                                          result (update :kvps assoc! (:attr f) result))
+                                        (conj (rest remaining))
+                                        (recur))
+                                   result)))))))
 
 (defn pull-spec
-  [db pattern eids multi?]
-  (let [eids (into [] (map #(dbu/entid-strict db %)) eids)]
-    (pull-pattern db (list (initial-frame pattern eids multi?)))))
+  ([db pattern eids multi?]
+   (let [eids (into [] (map #(dbu/entid-strict db %)) eids)]
+     (pull-pattern db (list (initial-frame pattern eids multi?)))))
+
+  #?(:cljs
+     ([db pattern eids multi? read-opts]
+      (if (false? (:sync? read-opts))
+        (async
+         (let [ids (loop [xs (seq eids) ids []]
+                     (if xs
+                       (recur (next xs) (conj ids (pa/await (dbu/entid-strict db (first xs) nil read-opts))))
+                       ids))]
+           (pa/await (pull-pattern db (list (initial-frame pattern ids multi?)) read-opts))))
+        (pull-spec db pattern eids multi?)))))
+
+(defn- pull-request [db selector ids multi? read-opts]
+  ;; Validate inside the expression so that a suspended call has exactly
+  ;; one error channel. Keep positional collections backward compatible.
+  (async+sync #?(:clj true :cljs (not (false? (:sync? read-opts))))
+              (when-not (dbu/db? db)
+                (throw (ex-info "Expected a database for pull" {:error :pull/database})))
+              (let [request? (map? selector)
+                    pattern (if request? (:selector selector) selector)
+                    value (if request? (get selector (if multi? :eids :eid)) ids)]
+                (when (and request? multi? (not (sequential? value)))
+                  (throw (ex-info "pull-many requires a sequence of :eids" {:error :pull/eids})))
+                (pa/await (pull-spec db (dpp/parse-pull pattern) (if multi? value [value]) multi?
+                                     #?@(:cljs [read-opts]))))))
+
+#?(:cljs
+   (defn ^:no-doc nested-pull
+     "Clause calls inherit the enclosing read options, including cancellation."
+     [multi? read-opts]
+     (fn
+       ([db request] (pull-request db request nil multi? read-opts))
+       ([db selector ids] (pull-request db selector ids multi? read-opts)))))
 
 (defn pull
-  ([db {:keys [selector eid]}]
-   (pull db selector eid))
+  ([db request]
+   (pull-request db request nil false (select-keys request [:sync?])))
   ([db selector eid]
-   {:pre [(dbu/db? db)]}
-   (pull-spec db (dpp/parse-pull selector) [eid] false)))
+   (pull-request db selector eid false nil)))
 
-(defn pull-many [db selector eids]
-  {:pre [(dbu/db? db)]}
-  (pull-spec db (dpp/parse-pull selector) eids true))
+(defn pull-many
+  ([db request]
+   (pull-request db request nil true (select-keys request [:sync?])))
+  ([db selector eids]
+   (pull-request db selector eids true nil)))

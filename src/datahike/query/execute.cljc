@@ -4,6 +4,8 @@
    anti-merge NOT, and direct-to-HashSet output."
   (:require
    [clojure.set :as set]
+   [is.simm.partial-cps.async :as pa #?@(:cljs [:refer [await] :refer-macros [async async+sync]]
+                                         :clj [:refer [async+sync]])]
    [datahike.constants :refer [e0 tx0 emax txmax]]
    [datahike.array :as da]
    [datahike.datom :as datom :refer [datom]]
@@ -16,11 +18,11 @@
    [datahike.query.relation :as rel]
    [datahike.query.resource :as resource]
    [datahike.query.resolve :as qr]
+   [datahike.tools :refer [date->epoch-ms]]
    #?(:clj [datahike.index.secondary :as sec])
    #?(:clj [datahike.index.entity-set :as es])
    #?(:clj [datahike.query :as legacy])
-   #?(:cljs [org.replikativ.persistent-sorted-set :as psset])
-   #?(:cljs [org.replikativ.persistent-sorted-set.btset :as btset :refer [BTSet]])
+   #?(:cljs [org.replikativ.persistent-sorted-set.btset :refer [BTSet]])
    [datahike.db :as db #?@(:cljs [:refer [AsOfDB SinceDB HistoricalDB FilteredDB]])]
    [replikativ.logging :as log])
   #?(:cljs (:require-macros [datahike.query.execute :refer [scan-filter scan-filter-temporal emit-tuple check-cancel!]]))
@@ -91,7 +93,7 @@
   "Cross-platform lookupGE: first element >= key."
   [pss key]
   #?(:clj  (.lookupGE ^PersistentSortedSet pss key)
-     :cljs (btset/lookup-ge pss key nil {:sync? true})))
+     :cljs (di/-lookup-ge pss key)))
 
 (defn- make-result-list
   "Create a mutable list for collecting results."
@@ -580,7 +582,7 @@
   [strict-preds datom-field-idx]
   (when (seq strict-preds)
     (fn [^Datom d]
-      (let [dv (case (int datom-field-idx) 0 (.-e d) 1 (.-a d) 2 (.-v d) 3 (.-tx d))]
+      (let [dv (case (int datom-field-idx) 0 (.-e d) 1 (.-a d) 2 (.-v d) 3 (datom/datom-tx d))]
         (every? (fn [{:keys [op const-val] :as pred}]
                   (if (nil? const-val)
                     ;; Preserve the ordinary predicate's nil behavior. Numeric
@@ -630,10 +632,10 @@
     :aevt [(datom e0 resolved-a nil tx0)
            (datom emax resolved-a nil txmax)]
     :avet (let [v (get clause 2)
-                from-v (or (:from-v pushdown-bounds)
-                           (when (and (some? v) (not (symbol? v))) v))
-                to-v (or (:to-v pushdown-bounds)
-                         (when (and (some? v) (not (symbol? v))) v))]
+                literal (when-not (symbol? v) v)
+                ;; A pushed (= ?v false) has two real endpoints.
+                from-v (if-some [x (:from-v pushdown-bounds)] x literal)
+                to-v (if-some [x (:to-v pushdown-bounds)] x literal)]
             [(datom e0 resolved-a from-v tx0)
              (datom emax resolved-a to-v txmax)])))
 
@@ -780,26 +782,26 @@
    entity/value set, which the downstream join enforces anyway — so this never
    changes results, only how many datoms (and downstream merge lookups) are
    touched."
-  [db clause index pushdown-preds rels scan-n]
+  [db clause index pushdown-preds rels scan-n #?@(:cljs [read-opts])]
   (let [[e a v] clause
         resolved-a (when (and (some? a) (not (symbol? a))) (resolve-attr db a))
         resolved-e (when (and (some? e) (not (symbol? e)) (number? e)) #?(:clj (long e) :cljs e))
         pushdown-bounds (when (seq pushdown-preds) (plan/pushdown-to-bounds pushdown-preds))
         [from to] (compute-slice-bounds clause index pushdown-bounds resolved-a resolved-e)
-        db-index (get db index)
-        scan-n (long (or scan-n (di/estimated-count (:index (dbi/-config db)) db-index)))
-        full (fn [] (di/-slice db-index from to index))
+        #?@(:clj [db-index (get db index)
+                  scan-n (long (or scan-n (di/estimated-count (:index (dbi/-config db)) db-index)))
+                  full (fn [] (di/-slice db-index from to index))
         ;; seeks bypass the slice bounds `from`/`to`; see `build-pushdown-filter`
         ;; ... and what the PLANNED index would have enforced by position: a
         ;; ground value under AVET, a ground entity under EAVT. A seek goes through
         ;; whichever index its bound key needs, so `build-ground-filter` is asked
         ;; for no index at all and checks both.
-        bounded (fn [datoms]
-                  (let [pf (build-pushdown-filter clause pushdown-preds)
-                        gf (build-ground-filter clause nil)]
-                    (cond->> datoms
-                      gf (filter gf)
-                      pf (filter pf))))]
+                  bounded (fn [datoms]
+                            (let [pf (build-pushdown-filter clause pushdown-preds)
+                                  gf (build-ground-filter clause nil)]
+                              (cond->> datoms
+                                gf (filter gf)
+                                pf (filter pf))))])]
     #?(:clj
        (if-let [groups (when (and (:avet db)
                                   (nil? resolved-a)
@@ -831,7 +833,9 @@
                            (probe-set-contains? ps (if (== field 0) (.-e d) (.-v d))))
                          (full)))))
            (full)))
-       :cljs (full))))
+       :cljs (if (:sync? read-opts)
+               (di/-slice (get db index) from to index read-opts)
+               (dbi/scan db index from to (:xf read-opts) (dissoc read-opts :xf))))))
 
 (defn- scan-datom-tuple
   "Copy one physical datom after its owning scan has admitted the six slots."
@@ -841,37 +845,108 @@
              (aset t 0 (.-e d))
              (aset t 1 (.-a d))
              (aset t 2 (.-v d))
-             (aset t 3 (.-tx d))
+             (aset t 3 (datom/datom-tx d))
              (aset t 4 (datom/datom-added d))
              t)))
 
+(defn- scan-xf [{:keys [clause index pushdown-preds] :as op} var-map cancel]
+  (let [bounds (when (seq pushdown-preds) (plan/pushdown-to-bounds pushdown-preds))
+        ground (build-ground-filter clause index)
+        strict (when-let [preds (:strict-preds bounds)]
+                 (when-let [v (first (keep :var pushdown-preds))]
+                   (build-strict-filter preds (get var-map v))))
+        account (or #?(:cljs (::rule-account op)) (resource/account :pattern-scan-output))]
+    (comp (if ground (filter ground) identity)
+          (if strict (filter strict) identity)
+          (map (fn [^Datom d]
+                 (check-cancel! cancel)
+                 ;; Five physical cells and the retained row, before allocation.
+                 (when account (resource/reserve! account 6))
+                 (scan-datom-tuple d))))))
+
+#?(:cljs
+   (def ^:private max-probe-rows 64))
+
+#?(:cljs
+   (defn- entity-probes
+     "Seek only actual numeric bindings. Preserve logical columns for the
+      join. Never spend an index read estimating whether to do an index read.
+
+      The cold read benchmark favors up to 64 adjacent IDs. Scattered IDs
+      can each cost a leaf, so allow one per 512 allocated IDs, capped at
+      eight. The high water mark is a cost hint only, not an extent."
+     [db rels clause]
+     (let [e (first clause)
+           valid? #(and (integer? %) (<= 1 % emax))]
+       (cond
+         (valid? e) [e]
+         (analyze/free-var? e)
+         (some (fn [{:keys [attrs tuples]}]
+                 (when-let [i (get attrs e)]
+                   (let [n (bounded-count (inc max-probe-rows) tuples)]
+                     (cond
+                       (= 1 n) (let [id (rel/tget (first tuples) i)]
+                                 (when (valid? id) [id]))
+                       (and (<= 2 n max-probe-rows)
+                            (<= n (or resource/*max-intermediate-slots* max-probe-rows)))
+                       (let [ids (mapv #(rel/tget % i) tuples)]
+                         ;; A lookup ref alongside an integer may supply a
+                         ;; second match. Decline the whole probe in that case.
+                         (when (every? valid? ids)
+                           (let [ks (vec (dedupe (sort ids)))]
+                             (when (or (< (- (peek ks) (first ks)) max-probe-rows)
+                                       (<= (count ks) (min 8 (quot (dbi/-max-eid db) 512))))
+                               ks))))))))
+               rels)))))
+
+#?(:cljs
+   (defn- scan-probes [db op rels demand]
+     ;; Never restart a take or bypass pushed value bounds. For a single
+     ;; entity, scan-xf checks the ground value even when switching off AVET.
+     (when (and (nil? demand) (empty? (:pushdown-preds op)))
+       (let [ids (entity-probes db rels (:clause op))]
+         (when (or (not= :avet (:index op)) (= 1 (count ids))) ids)))))
+
+#?(:cljs
+   (defn- cljs-pattern-scan [db {:keys [clause pushdown-preds estimated-card] :as op} cancel probes demand read-opts]
+     (let [sync? (nil? read-opts)
+           index (if probes :eavt (:index op))
+           attrs (rel/var-mapping clause (range))
+           xf (cond-> (scan-xf (assoc op :index index) attrs (when sync? cancel))
+                demand (comp (take demand)))
+           account (when (and (not sync?) resource/*max-intermediate-slots*
+                              (dbi/context-temporal? (dbi/-search-context db)))
+                     (resource/account :temporal-scan))
+           opts (if sync?
+                  {:sync? true}
+                  (cond-> (assoc read-opts :xf xf)
+                    account (assoc :retain! #(resource/reserve! account 1))))]
+       ;; Share one scan account across the batch, including after suspension.
+       ;; Sorted distinct IDs preserve AEVT order for a fixed attribute.
+       (async+sync sync?
+                   (loop [ids (seq probes) acc nil]
+                     (check-cancel! cancel)
+                     (let [seek (if ids (assoc (vec clause) 0 (first ids)) clause)
+                           datoms (await (scan-datoms db seek index pushdown-preds nil estimated-card opts))
+                           tuples (if sync? (into [] xf datoms) datoms)
+                           rows (if acc (into acc tuples) tuples)]
+                       (check-cancel! cancel)
+                       (if (next ids)
+                         (recur (next ids) rows)
+                         (rel/->Relation attrs rows))))))))
+
 (defn- execute-pattern-scan [db op cancel rels]
-  (let [{:keys [clause index pushdown-preds]} op
-        pushdown-bounds (when (seq pushdown-preds) (plan/pushdown-to-bounds pushdown-preds))
-        datoms (scan-datoms db clause index pushdown-preds rels (:estimated-card op))
-        var-map (rel/var-mapping clause (range))
-        ground-filter (build-ground-filter clause index)
-        scan-var-map (rel/var-mapping clause (range))
-        strict-filter (when-let [strict (:strict-preds pushdown-bounds)]
-                        (let [pushdown-var (first (keep :var pushdown-preds))]
-                          (when pushdown-var
-                            (build-strict-filter strict (get scan-var-map pushdown-var)))))
-        account (resource/account :pattern-scan-output)
-        tuples (into []
-                     (comp (if ground-filter (filter ground-filter) identity)
-                           (if strict-filter (filter strict-filter) identity)
-                           (map (fn [^Datom d]
-                                  (check-cancel! cancel)
-                                  ;; Five physical datom cells plus their retained
-                                  ;; output entry, before the vector/array constructor.
-                                  (when account (resource/reserve! account 6))
-                                  ;; 5th component is the datom's actual added flag, NOT a
-                                  ;; hardcoded true — history/temporal scans emit retraction
-                                  ;; datoms whose op-var (e.g. [?e :age ?a ?t ?op]) must bind
-                                  ;; false. Mirrors the fused path's find-src-scan-added slot.
-                                  (scan-datom-tuple d))))
-                     datoms)]
-    (rel/->Relation var-map tuples)))
+  #?(:clj
+     (let [{:keys [clause index pushdown-preds estimated-card]} op
+           datoms (scan-datoms db clause index pushdown-preds rels estimated-card)
+           var-map (rel/var-mapping clause (range))]
+       (rel/->Relation var-map (into [] (scan-xf op var-map cancel) datoms)))
+     :cljs (cljs-pattern-scan db op cancel (scan-probes db op rels nil) nil nil)))
+
+#?(:cljs
+   (defn- bound-scan [ctx db op demand]
+     (cljs-pattern-scan db op (:cancel ctx) (scan-probes db op (:rels ctx) demand) demand
+                        (:read-opts (:datahike.query/scope ctx)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Fused scan+merge execution (single entity group, direct to output)
@@ -969,51 +1044,43 @@
 ;; ---------------------------------------------------------------------------
 ;; Temporal query support helpers
 
-(def ^:private date-tx-id-cache
-  "Memoizes Date→tx-id resolution. `temporal-info` is recomputed per plan-op, so a
-   single date-based `(d/as-of db <Date>)` query would otherwise re-scan the whole
-   `:db/txInstant` log once per op (~Nx). Keyed on the origin-db's store id +
-   branch + `:max-tx` (which together identify an immutable db state, so the cached
-   tx-id can never be stale) plus the Date. Bounded; dropped wholesale when large."
-  (atom {}))
+(def ^:private date-cutoffs (atom {}))
 
-(defn- date-tx-id-cache-key [origin-db date]
-  (let [cfg (dbi/-config origin-db)
-        sid (get-in cfg [:store :id])
-        mt  (:max-tx origin-db)]
-    (when (and sid mt) [sid (:branch cfg) mt date])))
+(defn- date-prefix
+  "AEVT orders txInstants by transaction id. A date can use the numeric
+   fast path exactly when the matching transactions form a prefix. Return
+   false for holes, imported out-of-order matches or revised timestamps."
+  [origin cutoff]
+  (let [attr (dbu/attr-ref-or-ident origin :db/txInstant)
+        rows (seq (dbi/-datoms origin :aevt [attr] dbu/temporal-context))
+        ;; Attribute-ref databases include the system schema transaction
+        ;; at tx0. Other databases start their txInstant log at tx0 + 1.
+        start (if (= tx0 (:e (first rows))) (dec tx0) tx0)]
+    (loop [xs rows last-id (long start) bound (long start)]
+      (if-let [^Datom d (first xs)]
+        (let [id (long (.-e d))
+              included? (<= (date->epoch-ms (.-v d)) cutoff)]
+          (if (or (not= id (inc last-id)) (not= id (datom/datom-tx d))
+                  (and included? (not= bound last-id)))
+            false
+            (recur (next xs) id (if included? id bound))))
+        (if (= last-id (:max-tx origin)) bound false)))))
 
-(defn- resolve-date-to-tx-id*
-  [origin-db date]
-  (let [txInstant-attr (if (:attribute-refs? (dbi/-config origin-db))
-                         (dbi/ref-for origin-db :db/txInstant :error-on-missing)
-                         :db/txInstant)
-        all-instants (dbi/-datoms origin-db :aevt [txInstant-attr] dbu/temporal-context)
-        matching (filter (fn [^Datom d]
-                           #?(:clj  (<= (compare (.-v d) date) 0)
-                              :cljs (<= (.getTime (.-v d)) (.getTime date))))
-                         all-instants)]
-    (if (seq matching)
-      (long (.-e ^Datom (last matching)))
-      (long tx0))))
-
-(defn- resolve-date-to-tx-id
-  "Resolve a Date time-point to the max numeric tx-id where :db/txInstant <= date.
-   Scans AEVT for :db/txInstant datoms on the origin DB. Returns tx0 if none.
-   Memoized per (origin-db :commit-id, date) — see `date-tx-id-cache`."
-  [origin-db date]
-  (let [k   (date-tx-id-cache-key origin-db date)
-        hit (when k (get @date-tx-id-cache k))]
-    (if (some? hit)
-      hit
-      (let [v (resolve-date-to-tx-id* origin-db date)]
-        (when k
-          (swap! date-tx-id-cache (fn [m] (assoc (if (> (count m) 2048) {} m) k v))))
-        v))))
+(defn- date-cutoff [origin cutoff]
+  ;; Forks can share store, branch and max-tx while assigning different
+  ;; timestamps. Only finished snapshots have a stable cache identity.
+  (if-let [snapshot (db/snapshot-id origin)]
+    (let [k [snapshot cutoff]]
+      (if-some [hit (get @date-cutoffs k)]
+        hit
+        (let [result (date-prefix origin cutoff)]
+          (swap! date-cutoffs #(assoc (if (>= (count %) 2048) {} %) k result))
+          result)))
+    (date-prefix origin cutoff)))
 
 (defn- temporal-info
   "Extract temporal metadata from a DB wrapper.
-   Date-based time-points are resolved to numeric tx-ids via AVET lookup on the origin DB.
+   A date selects a set of transactions, not necessarily a prefix of tx ids.
    Returns nil for regular DBs.
 
    Recurses through `FilteredDB` so a composition like
@@ -1029,30 +1096,25 @@
     (instance? HistoricalDB db)
     {:type :historical :origin-db (dbi/-origin db)}
 
-    (instance? AsOfDB db)
-    (let [tp (dbi/-time-point db)
-          origin-db (dbi/-origin db)
-          numeric-tp (if (number? tp) (long tp) (resolve-date-to-tx-id origin-db tp))]
-      {:type :as-of :origin-db origin-db :time-point numeric-tp})
-
-    (instance? SinceDB db)
-    (let [tp (dbi/-time-point db)
-          origin-db (dbi/-origin db)
-          numeric-tp (if (number? tp) (long tp) (resolve-date-to-tx-id origin-db tp))]
-      {:type :since :origin-db origin-db :time-point numeric-tp})
+    (or (instance? AsOfDB db) (instance? SinceDB db))
+    (let [origin (dbi/-origin db)
+          tp (dbi/-time-point db)]
+      {:type (if (instance? AsOfDB db) :as-of :since)
+       :origin-db origin
+       :time-point (if (number? tp) tp (date-cutoff origin (date->epoch-ms tp)))})
 
     :else nil))
 
 (defn- build-temporal-tx-filter
-  "Build a tx filter function for as-of/since temporal queries.
-   Returns nil for non-temporal or historical queries."
-  [temporal]
-  (when temporal
-    (let [tp (long (or (:time-point temporal) 0))]
-      (case (:type temporal)
+  "Only numeric cutoffs permit direct current-index probes. Explicit
+   txInstants can be backdated, so non-prefix views need the assembled slice
+   even for a cardinality-one merge or an optional get-else."
+  [{:keys [type time-point]}]
+  (when (number? time-point)
+    (let [tp (long time-point)]
+      (case type
         :since (fn [^Datom d] (> (datom/datom-tx d) tp))
-        :as-of (fn [^Datom d] (<= (datom/datom-tx d) tp))
-        nil))))
+        :as-of (fn [^Datom d] (<= (datom/datom-tx d) tp))))))
 
 #?(:clj
    (defn- fast-merge-scan
@@ -1217,8 +1279,7 @@
     (maybe-post-process (di/-slice db-index from-datom to-datom index) db origin-db)
     (let [temporal-type (:type temporal)
           as-of-at-max-tx? (and (= temporal-type :as-of)
-                                (= (long (:time-point temporal))
-                                   (long (:max-tx origin-db))))
+                                (= (:time-point temporal) (:max-tx origin-db)))
           temporal-index-key (keyword (str "temporal-" (name index)))]
       (case temporal-type
         :historical
@@ -2266,7 +2327,7 @@
                                                           (eq-ok? eq-tx (datom/datom-tx dd) dd scan-d merge-datoms))
                                                  (aset merge-datoms mi dd)
                                                  (process-merges (inc mi))))))))
-                                   ;; Historical: full temporal-merge-slice (needs all versions)
+                                   ;; History and date cutoffs need the full temporal slice.
                                      (let [from-d (datom eid ra (when vg? vgv) tx0)
                                            to-d (datom eid ra (when vg? vgv) txmax)
                                            mslice (temporal-merge-slice origin-db from-d to-d temporal-type temporal-tx-filter db)
@@ -2389,12 +2450,9 @@
                                      (when (temporal-merge-datom-match? d eid ra vg? vgv eq-v eq-tx scan-d temporal-tx-filter added-filter merge-datoms)
                                        (aset merge-datoms mi d)
                                        (process-merges (inc mi)))))))
-                             (if (= temporal-type :historical)
-                               ;; The JVM arm has a dedicated `:historical` branch here; this one had
-                               ;; none, so it answered from the CURRENT eavt — every `history` query
-                               ;; whose merge is card-one (which `get-else` always is) got the current
-                               ;; value back. `history` needs the merged slice, and an optional merge
-                               ;; reads ONE version from it: the first, the one `get-else` returns.
+                             (if (nil? temporal-tx-filter)
+                               ;; Same as the JVM full-slice branch. An optional merge
+                               ;; reads the first visible version, as get-else does.
                                (let [optional? (and merge-optional (aget merge-optional mi))
                                      eq-v (aget merge-eq-v mi)
                                      eq-tx (aget merge-eq-tx mi)
@@ -2971,7 +3029,7 @@
   "Can `sub-plan` execute in its PLANNED ORDER with no outer relations?
 
    A negation's sub-plan is planned believing the outer join vars are bound —
-   true on the Relation path, where `execute-not-join` seeds it with them — so
+   true on the Relation path, where `negation-input` seeds it with them — so
    a cheap op reading one may be ordered first. The fused path runs the same
    ops unseeded, and there that op finds its input unbound: `(not-join [?e]
    (r ?e ?f) [(identity ?e) ?f])` raised \"Cannot resolve any more clauses\"
@@ -3201,12 +3259,7 @@
                                    #?(:clj (catch ClassCastException _ false))
                                    #?(:clj (catch IllegalArgumentException _ false)
                                       :cljs (catch :default e
-                                              (let [d (ex-data e)]
-                                                (if (or (resource/limit-exceeded? e)
-                                                        (:datahike/canceled d)
-                                                        (= :datahike/query-timeout (:type d)))
-                                                  (throw e)
-                                                  false)))))
+                                              (rel/predicate-failure (:fn-sym (nth pred-ops pi)) e))))
                             (recur (inc pi))
                             false))))]
           (if pass?
@@ -3303,15 +3356,6 @@
                 (when (< write-i n)
                   (result-list-trim result-list write-i))))))))))
 
-(defn- binding-vars
-  "Extract the binding variable(s) from a binding form as a flat vector.
-   Handles scalar (?x), tuple ([?x ?y]), and nested forms."
-  [binding-form]
-  (cond
-    (symbol? binding-form) [binding-form]
-    (vector? binding-form) (vec (flatten binding-form))
-    :else []))
-
 (defn- post-apply-fns
   "Extend tuples in result-list by evaluating function ops.
    For new vars: adds columns to each tuple.
@@ -3330,21 +3374,17 @@
     (reduce
      (fn [vi [fn-op f]]
        (let [call (rel/tuple-call context vi f (:args fn-op))
-             bind-form (:binding fn-op)
-             bvars (binding-vars bind-form)
-             ;; Separate already-bound vars from new vars
-             already-bound (filterv #(and (symbol? %) (analyze/free-var? %) (contains? vi %)) bvars)
-             ;; …and the ones bound by a scalar :in, which have no column
-             const-bound (filterv #(and (symbol? %) (analyze/free-var? %)
-                                        consts (contains? consts %))
-                                  bvars)
-             ;; New vars get appended to tuple
-             new-vi (reduce (fn [m bv]
-                              (if (and (symbol? bv) (analyze/free-var? bv)
-                                       (not (contains? m bv)))
-                                (assoc m bv (count m))
-                                m))
-                            vi bvars)
+             ;; post-op-direct-eligible? admits only scalar function outputs.
+             ;; Resolve the column and any :in obligation once per operation.
+             out (:binding fn-op)
+             variable? (analyze/free-var? out)
+             existing (when variable? (get vi out))
+             constrained? (and variable? (contains? consts out))
+             expected (when constrained? (get consts out))
+             append? (and variable? (nil? existing))
+             column (count vi)
+             new-vi (if append? (assoc vi out column) vi)
+             new-len (count new-vi)
              n (result-list-size result-list)]
          (loop [read-i (int 0)
                 write-i (int 0)]
@@ -3352,24 +3392,10 @@
              (let [^objects tuple (result-list-get result-list read-i)
                    val (call tuple)]
                (if (some? val)
-                 ;; Check already-bound vars: function result must match existing value
-                 ;; `val-eq?`, not `=`: the same value equality the merge kernels
-                 ;; make, so a function output that IS an array unifies with an
-                 ;; equal-content one rather than being dropped.
-                 ;;
-                 ;; The `const-bound` arm is a GUARD, not a fix for an observed
-                 ;; bug: with the stock planner a scalar output var that is also
-                 ;; an :in constant is substituted into the binding position and
-                 ;; raises before execution, and prepared mode declines the
-                 ;; shape — so nothing reaches it today. It is here so the
-                 ;; obligation is enforced if either of those changes.
-                 (if (and (every? (fn [bv]
-                                    (val-eq? val (aget tuple (int (get vi bv)))))
-                                  already-bound)
-                          (every? (fn [bv] (val-eq? val (get consts bv))) const-bound))
-                   (let [;; Extend tuple with new value(s) for unbound vars
-                         old-len (alength tuple)
-                         new-len (count new-vi)
+                 ;; Match with the same array-aware equality as a merge.
+                 (if (and (or (nil? existing) (val-eq? val (aget tuple (int existing))))
+                          (or (not constrained?) (val-eq? val expected)))
+                   (let [old-len (alength tuple)
                          ^objects new-tuple
                          (if (> new-len old-len)
                            (let [t #?(:clj (object-array new-len) :cljs (make-array new-len))]
@@ -3377,11 +3403,7 @@
                                 :cljs (dotimes [j old-len] (aset t j (aget tuple j))))
                              t)
                            tuple)]
-                     ;; Set only NEW bound var values (already-bound vars keep their value)
-                     (doseq [bv bvars
-                             :when (and (symbol? bv) (analyze/free-var? bv)
-                                        (not (contains? vi bv)))]
-                       (aset new-tuple (int (get new-vi bv)) val))
+                     (when append? (aset new-tuple column val))
                      (result-list-set result-list write-i new-tuple)
                      (recur (unchecked-inc-int read-i) (unchecked-inc-int write-i)))
                    ;; Already-bound var mismatch — filter out tuple
@@ -3770,6 +3792,10 @@
     ;; collapse that entity's several driving rows.
     (or (some #(not (get-in % [:schema-info :card-one?] true)) merge-ops)
         (not (some #{e-var} find-vars))
+        ;; Two attributes of one entity can carry the same value, even
+        ;; when that value is ground or projected.
+        (and (or (nil? a-slot) (symbol? a-slot))
+             (not (some #{a-slot} find-vars)))
         ;; ... unless the value is a literal (one row per entity) or is
         ;; projected. `_`, `_x` and a missing value slot collapse rows exactly
         ;; like an unprojected ?var; testing for a ?var alone let
@@ -4846,7 +4872,8 @@
             ;; scan datom, so restricting the scan to the bound entities/values
             ;; is what keeps an :in-bound join O(bound) rather than O(attribute).
             filtered-datoms (cond->> (scan-datoms db clause index pushdown-preds
-                                                  (:rels context) (:estimated-card scan-op))
+                                                  (:rels context) (:estimated-card scan-op)
+                                                  #?@(:cljs [{:sync? true}]))
                               ground-filter (filter ground-filter)
                               strict-filter (filter strict-filter))
 
@@ -5049,7 +5076,7 @@
   ::branch-false)
 
 (defn- or-branch-rel
-  "Run one or/or-join branch and reduce it to a relation over `vars`, or to
+  "Reduce one completed or/or-join branch to a relation over `vars`, or to
    branch-true / branch-false when it has no column among them.
 
    The boolean cases are the ones the const fold creates: `(or-join [?E] [?E
@@ -5057,8 +5084,8 @@
    `[101 :tag :green]`, whose relation has no columns. rel/limit-rel maps
    BOTH outcomes to nil, and nil read as \"no such branch\" — so an
    unsatisfied branch silently made the disjunction TRUE."
-  [db sub-plan branch-ctx vars]
-  (let [rels (:rels (execute-plan sub-plan branch-ctx db))]
+  [branch-ctx vars]
+  (let [rels (:rels branch-ctx)]
     (if (empty? rels)
       ;; Nothing bound and nothing failed — vacuously satisfied. (Also keeps
       ;; `reduce rel/hash-join` off an empty seq, which throws on arity 0.)
@@ -5101,7 +5128,7 @@
   ;; Project to OR's visible vars — critical for rules where branches
   ;; introduce auto-generated temp vars.
   ;;
-  ;; `limit-context` for the same reason `execute-or-join` does it. Without it
+  ;; Use `limit-context` for both or and or-join. Without it
   ;; every branch was handed the FULL relation set, including relations sharing
   ;; no variable with the branch — and `hash-join` on an empty common-attribute
   ;; set degenerates to a Cartesian product (`tuple-key-fn` over zero getters
@@ -5110,40 +5137,23 @@
   ;; duplicate copies survive into the enclosing scope and the next nested OR
   ;; multiplies them again. Three nested OR levels therefore cost |in|^3.
   ;; The previous `(assoc ctx :rels (:rels ctx))` was a no-op.
-  (let [limited-ctx (rel/limit-context ctx (:vars op))]
+  (let [vars (if (= :or-join (:op op)) (:join-vars op) (:vars op))
+        limited-ctx (rel/limit-context ctx vars)]
     (combine-or-branches
      ctx op
-     (mapv #(or-branch-rel db % limited-ctx (:vars op))
-           (:branches op)))))
+     (mapv #(or-branch-rel (execute-plan % limited-ctx db) vars) (:branches op)))))
 
-(defn- execute-or-join [db op ctx]
-  (let [join-vars (:join-vars op)
-        limited-ctx (rel/limit-context ctx join-vars)]
-    (combine-or-branches
-     ctx op
-     (mapv #(or-branch-rel db % limited-ctx join-vars) (:branches op)))))
+(defn- negation-input [ctx op]
+  ;; Even an all-constant query starts with one empty row to constrain.
+  (let [outer (if (seq (:rels ctx)) (reduce rel/hash-join (:rels ctx)) (rel/unit-rel))
+        seed (assoc ctx :rels [outer])]
+    [outer (if (= :not-join (:op op)) (rel/limit-context seed (:join-vars op)) seed)]))
 
-(defn- execute-not [db op ctx]
-  ;; No relations bound yet — every var the query mentions came from :in as a
-  ;; scalar — does NOT mean "nothing to constrain": the negation is still a gate
-  ;; over the single (empty) row the query has so far. Bailing out here dropped
-  ;; the clause and returned rows it should have excluded. The unit relation is
-  ;; hash-join's identity, so seeding it leaves the normal path untouched.
-  (let [ctx (cond-> ctx (empty? (:rels ctx)) (assoc :rels [(rel/unit-rel)]))]
-    (let [join-rel (reduce rel/hash-join (:rels ctx))
-          neg-ctx (execute-plan (:sub-plan op) (assoc ctx :rels [join-rel]) db)
-          neg-join (when (and neg-ctx (seq (:rels neg-ctx)))
-                     (reduce rel/hash-join (:rels neg-ctx)))
-          result (if neg-join (rel/subtract-rel join-rel neg-join) join-rel)]
-      (assoc ctx :rels [result]))))
-
-(defn- execute-not-join [db op ctx]
-  ;; See execute-not: an all-const context is one empty row, not "no rows".
-  (let [ctx (cond-> ctx (empty? (:rels ctx)) (assoc :rels [(rel/unit-rel)]))]
+(defn- finish-negation [ctx op join-rel neg-ctx]
+  (if (= :not (:op op))
+    (let [matches (when (seq (:rels neg-ctx)) (reduce rel/hash-join (:rels neg-ctx)))]
+      (assoc ctx :rels [(if matches (rel/subtract-rel join-rel matches) join-rel)]))
     (let [join-vars (:join-vars op)
-          join-rel (reduce rel/hash-join (:rels ctx))
-          limited-ctx (rel/limit-context (assoc ctx :rels [join-rel]) join-vars)
-          neg-ctx (execute-plan (:sub-plan op) limited-ctx db)
           neg-rels (:rels neg-ctx)
           ;; Satisfiability is decided on the FULL negation, before projecting
           ;; to the join vars: `limit-context` drops every relation with no
@@ -5172,6 +5182,10 @@
         (assoc ctx :rels [(rel/->Relation (:attrs join-rel) [])])
 
         :else (assoc ctx :rels [join-rel])))))
+
+(defn- execute-not [db op ctx]
+  (let [[outer seed] (negation-input ctx op)]
+    (finish-negation ctx op outer (execute-plan (:sub-plan op) seed db))))
 
 ;; ---------------------------------------------------------------------------
 ;; Recursive rule execution (semi-naive fixpoint with clause versions)
@@ -5223,6 +5237,15 @@
                   (map (fn [t] (mapv (fn [i] (tuple-nth t i)) idxs)))
                   (:tuples joined))))))))
 
+#?(:cljs
+   (defn- new-rule-row? [seen row]
+     ;; Printed keys depend on print-length and collapse distinct values.
+     ;; Use the same typed equality as a relational join.
+     (let [key (mapv da/value-key row)]
+       (when-not (contains? @seen key)
+         (vswap! seen conj key)
+         true))))
+
 (defn- rel-dedup-into!
   "Add tuples from rel (projected to head-vars) into seen-set.
    Returns a new Relation containing only the NEW tuples (not already in seen).
@@ -5256,8 +5279,7 @@
             wrapper #?(:clj (ArrayWrapper. projected (java.util.Arrays/hashCode projected))
                        :cljs projected)]
         (when #?(:clj (.add seen-set wrapper)
-                 :cljs (not (.has seen-set (str (vec projected)))))
-          #?(:cljs (.add seen-set (str (vec projected))))
+                 :cljs (new-rule-row? seen-set projected))
           #?(:clj (.add delta projected)
              :cljs (.push delta projected)))))
     (let [new-attrs (zipmap head-vars (range))
@@ -5567,25 +5589,47 @@
         (when (.add demand-set v)
           (.add new-batch v))))))
 
+(defn- rule-call-tuples
+  "Match literals before renaming or dropping accumulator columns."
+  [tuples checks]
+  (if (seq checks)
+    (filterv (fn [row]
+               (every? (fn [[i value]] (= (rel/tget row i) value))
+                       checks)) tuples)
+    tuples))
+
+(defn- ground-closure-position [op pass-rels]
+  (let [domain (get-in op [:scc-rule-plans (:rule-name op) :closure-domain])
+        args (:call-args op)]
+    (when (and domain (nil? pass-rels) (nil? resource/*max-intermediate-slots*)
+               (= 1 (count (filter analyze/free-var? args))))
+      (let [pos (if (analyze/free-var? (first args)) 1 0)]
+        (when (or (= :value domain) (integer? (nth args pos))) pos)))))
+
 (defn- execute-ground-closure
   "Evaluate E+ from one endpoint. Each round uses the planned edge relation to
    extend the previous round's new endpoints. Only nonempty paths produce answers."
-  [db ctx plan head-vars call-args ground-pos]
+  [db ctx plan head-vars call-args ground-pos #?@(:cljs [load-edges])]
   (let [output-pos (- 1 ground-pos)
         input (nth head-vars ground-pos)
         output (nth head-vars output-pos)
         body-ctx (assoc ctx :rels [] :consts {})
         cancel (:cancel ctx)
-        seen #?(:clj (java.util.HashSet.) :cljs (js/Set.))]
-    (loop [frontier (values-rel input [(nth call-args ground-pos)])
-           answers []]
-      (check-cancel! cancel)
-      (let [edges (execute-branch-plans db [plan] (assoc body-ctx :rels [frontier]) head-vars)
-            fresh (:tuples (rel-dedup-into! edges [output] seen))]
-        (if (seq fresh)
-          (recur (rel-from-tuples [input] fresh) (into answers fresh))
-          (update ctx :rels rel/collapse-rels
-                  (rel-from-tuples [(nth call-args output-pos)] answers)))))))
+        seen #?(:clj (java.util.HashSet.) :cljs (volatile! #{}))]
+    (async+sync #?(:clj true :cljs (nil? load-edges))
+                (loop [frontier (values-rel input [(nth call-args ground-pos)])
+                       answers []]
+                  (check-cancel! cancel)
+                  (let [edge-ctx (assoc body-ctx :rels [frontier])
+                        edges #?(:clj (execute-branch-plans db [plan] edge-ctx head-vars)
+                                 :cljs (if load-edges
+                                         (pa/await (load-edges edge-ctx))
+                                         (execute-branch-plans db [plan] edge-ctx head-vars)))
+                        fresh (:tuples (rel-dedup-into! edges [output] seen))]
+                    (if (seq fresh)
+                      (recur (rel-from-tuples [input] fresh) (into answers fresh))
+                      (update ctx :rels rel/collapse-rels
+                              (rel-from-tuples [(nth call-args output-pos)] answers))))))))
 
 (defn- execute-recursive-rule
   "Execute a recursive rule via semi-naive fixpoint with clause versions.
@@ -5657,9 +5701,7 @@
                                               (:ops plan)))
                                       (:rec-clause-versions (get scc-rule-plans rn))))
                               scc-rule-names))
-        closure-domain (get-in scc-rule-plans [rule-name :closure-domain])
-        ground-pos (when (and closure-domain (= 1 (count (filter analyze/free-var? call-args))))
-                     (if (analyze/free-var? (first call-args)) 1 0))
+        ground-pos (ground-closure-position op pass-rels)
         demand-head-vars (:demand-head-vars demand-lookup)
         demand-driven? (boolean (seq demand-head-vars))
         ;; A self-call that transforms an input var with NOTHING bounding it has
@@ -5675,15 +5717,14 @@
                                            (:rec-clause-versions (get scc-rule-plans rn))))
                                    scc-rule-names)))]
     (cond
-      (and (some? ground-pos)
-           (or (= :value closure-domain) (integer? (nth call-args ground-pos)))
-           (nil? pass-rels)
-           (nil? resource/*max-intermediate-slots*))
-      (execute-ground-closure db ctx (first (:base-plans op)) head-vars call-args ground-pos)
+      (some? ground-pos)
+      (execute-ground-closure db ctx (first (:base-plans op)) head-vars call-args ground-pos #?@(:cljs [nil]))
 
       (or (nil? scc-rule-plans) (= :unresolvable pass-rels) demand-unbounded?)
-      ;; No pre-built plans — fall back to legacy
+      ;; A suspendable request cannot fall back to synchronous storage.
       (let [clause (:clause op)]
+        #?(:cljs (when (::rule-inputs ctx)
+                   (throw (ex-info "Unsupported recursive fallback" {:error :query/unsupported-async}))))
         (binding [rel/*implicit-source* db]
           (or (#?(:clj legacy/solve-rule :cljs (rel/get-legacy-fn :solve-rule)) ctx clause)
               (throw (ex-info "Cannot resolve any more clauses — insufficient rule bindings"
@@ -5741,7 +5782,7 @@
             ;; Create per-rule seen-sets for deduplication across iterations
             seen-sets (into {} (map (fn [rn]
                                       [rn #?(:clj (java.util.HashSet. 256)
-                                             :cljs (js/Set.))]))
+                                             :cljs (volatile! #{}))]))
                             scc-rule-names)
             ;; The demand delta produced while seeding, consumed by iteration 1
             init-batch (when magic-demand
@@ -5819,9 +5860,7 @@
                   ;; Propagate magic demand from base results
                            (when (and magic-demand (= rn rule-name))
                              (extract-demand-values delta-rel magic-prop-pos magic-demand init-batch))
-                           [rn {:head-vars head-vars
-                                :main-rel delta-rel
-                                :delta-rel delta-rel}])))
+                           [rn {:main delta-rel :delta delta-rel}])))
                   scc-rule-names)
             ;; The demand as a one-column relation, grown incrementally: a
             ;; single-element tuple per demanded value, mirroring the demand
@@ -5857,7 +5896,7 @@
                                      (when (seq new)
                                        (vswap! demand-seen into new)
                                        new)))
-                    any-delta? (some (fn [[_ s]] (seq (:tuples (:delta-rel s)))) states)
+                    any-delta? (some (fn [[_ s]] (seq (:tuples (:delta s)))) states)
                     ;; Base facts for the newly demanded input tuples. Without
                     ;; these the next round's lookup has nothing to match.
                     states (if (seq fresh-demand)
@@ -5871,29 +5910,21 @@
                                                 d (rel-dedup-into! seeded head-vars (get seen-sets rn))]
                                             [rn (if (seq (:tuples d))
                                                   (-> st
-                                                      (update :main-rel rel/sum-rel d)
-                                                      (update :delta-rel rel/sum-rel d))
+                                                      (update :main rel/sum-rel d)
+                                                      (update :delta rel/sum-rel d))
                                                   st)])))
                                    states)
                              states)
                     any-delta? (or any-delta?
-                                   (some (fn [[_ s]] (seq (:tuples (:delta-rel s)))) states))]
+                                   (some (fn [[_ s]] (seq (:tuples (:delta s)))) states))]
                 (if (not any-delta?)
                   states
                   (let [;; The demand delta produced this round, consumed next round
                         next-batch (when magic-demand
                                      #?(:clj (java.util.ArrayList. 16) :cljs nil))
-                        ;; Build accumulators for ALL SCC rules
-                        acc-map
-                        (into {}
-                              (map (fn [[rn s]]
-                                     (let [hv (:head-vars s)]
-                                       [rn {:main (:main-rel s)
-                                            :delta (:delta-rel s)
-                                            :output-vars hv}])))
-                              states)
+                        ;; Every branch reads the same immutable previous round.
                         base-aug-ctx (-> body-ctx
-                                         (assoc :rule-accumulators acc-map)
+                                         (assoc :rule-accumulators states)
                                          (demand-ctx (when demand-seen @demand-seen)))
                         ;; Push the accumulated demand into the recursive scan so
                         ;; the ground var is pruned BEFORE expansion (not filtered
@@ -5930,7 +5961,7 @@
                                   ;; Instead of full index scan + hash-join, iterate delta tuples
                                   ;; and do reverse AVET lookups — O(delta) instead of O(all-edges)
                                            delta-state (get states rn)
-                                           delta-size (count (:tuples (:delta-rel delta-state)))
+                                           delta-size (count (:tuples (:delta delta-state)))
                                   ;; Use delta-driven when delta is small enough that
                                   ;; point lookups beat full scan + hash-join.
                                   ;; Heuristic: delta-driven wins when delta is very small.
@@ -6009,7 +6040,7 @@
                                            rec-rel (if use-delta-driven?
                                             ;; Delta-driven: for each delta(?t,?y), AVET lookup ?x
                                                      (or (delta-driven-expand db head-vars base-scan-attr
-                                                                              (:delta-rel delta-state)
+                                                                              (:delta delta-state)
                                                                               0 1)
                                                          (rel/->Relation (zipmap head-vars (range)) []))
                                             ;; Normal: full branch plan execution
@@ -6033,13 +6064,11 @@
                                            _ (when (and magic-demand (= rn rule-name))
                                                (extract-demand-values delta-rel magic-prop-pos magic-demand next-batch))
                                   ;; Accumulate main by summing with delta
-                                           old-main (:main-rel (get states rn))
+                                           old-main (:main (get states rn))
                                            new-main (if (seq (:tuples delta-rel))
                                                       (rel/sum-rel old-main delta-rel)
                                                       old-main)]
-                                       [rn {:head-vars head-vars
-                                            :main-rel new-main
-                                            :delta-rel delta-rel}])))
+                                       [rn {:main new-main :delta delta-rel}])))
                               scc-rule-names)]
                     (recur new-states next-batch
                            (if magic-demand
@@ -6049,27 +6078,8 @@
                              demand-tuples))))))
             ;; Extract result for the called rule
             called-state (get final-states rule-name)
-            main-rel (:main-rel called-state)
-            ;; Post-filter: restrict to tuples matching constant call-args
-            filtered-tuples
-            (if (every? analyze/free-var? call-args)
-              (:tuples main-rel)
-              (let [const-filters (keep-indexed
-                                   (fn [i arg]
-                                     (when-not (analyze/free-var? arg)
-                                       [i arg]))
-                                   call-args)]
-                (filterv (fn [tuple]
-                           (every? (fn [[i expected]]
-                                     (= #?(:clj (if (instance? object-array-class tuple)
-                                                  (aget ^objects tuple (int i))
-                                                  (nth tuple i))
-                                           :cljs (if (array? tuple)
-                                                   (aget tuple i)
-                                                   (nth tuple i)))
-                                        expected))
-                                   const-filters))
-                         (:tuples main-rel))))
+            main-rel (:main called-state)
+            filtered-tuples (rule-call-tuples (:tuples main-rel) (plan/rule-call-checks call-args))
             ;; Project to only the output vars (free vars from call-args)
             output-vars (vec (filter analyze/free-var? call-args))
             output-indices #?(:clj (int-array (mapv (fn [ov]
@@ -6080,7 +6090,7 @@
                                           output-vars))
             ;; Project and dedup final output
             output-seen #?(:clj (java.util.HashSet. (count filtered-tuples))
-                           :cljs (js/Set.))
+                           :cljs (volatile! #{}))
             projected-tuples
             (let [n-out #?(:clj (alength output-indices) :cljs (count output-indices))
                   result #?(:clj (java.util.ArrayList.) :cljs #js [])]
@@ -6108,10 +6118,9 @@
                                          (aset a j (if arr? (aget tuple idx) (nth tuple idx)))))
                                      a))
                       wrapper #?(:clj (ArrayWrapper. arr (java.util.Arrays/hashCode arr))
-                                 :cljs (str (vec arr)))]
+                                 :cljs arr)]
                   (when #?(:clj (.add output-seen wrapper)
-                           :cljs (not (.has output-seen wrapper)))
-                    #?(:cljs (.add output-seen wrapper))
+                           :cljs (new-rule-row? output-seen wrapper))
                     #?(:clj (.add result arr)
                        :cljs (.push result arr)))))
               #?(:clj (vec result) :cljs (vec result)))
@@ -6591,6 +6600,235 @@
                                 (filterv #(not (identical? % f)) rest-ops))]
                 (assoc plan :ops (into (subvec ops 0 idx) rest'))))))))))
 
+(defn- attach-scan [ctx db slots relation #?@(:cljs [ids])]
+  (binding [rel/*implicit-source* db
+            #?@(:cljs [rel/*join-ids* ids])
+            rel/*pattern-slots* slots]
+    (update ctx :rels rel/collapse-rels relation)))
+
+#?(:cljs
+   (defn call-kind
+     "Classify a CLJS call without invoking it. Only the standard resolver
+      gives qualified API names their embedded read semantics."
+     [f]
+     (when (symbol? f)
+       (let [safe? (identical? qr/*symbol-resolver* qr/safe-symbol-resolver)]
+         (case f
+           (get-else get-some) :db-function
+           missing? :db-predicate
+           (q datahike.query/q) :query
+           datahike.api/q (when safe? :query)
+           datahike.api/pull (when safe? :pull)
+           datahike.api/pull-many (when safe? :pull-many)
+           (when (or (contains? @registered-built-ins f)
+                     (and safe?
+                          (or (contains? qr/safe-fns f)
+                              (when-let [registered (get (qr/registered) f)]
+                                (identical? registered (qr/safe-symbol-resolver f))))))
+             :local))))))
+
+#?(:cljs
+   (defn predicate-binding [clause]
+     ;; A database predicate binds true or drops the row on nil.
+     (conj (vec clause) '_)))
+
+#?(:cljs
+   (defn- prepare-rule [op reject!]
+     ;; A recursive round can reuse immutable scan results. Compile each
+     ;; static scan to an input of the ordinary fixpoint executor. Reject
+     ;; branches that could perform more reads inside a round.
+     (let [inputs (volatile! {})
+           step (fn [s]
+                  (when (or (:source s) (:optional? s) (:anti? s) (:demand-unbounded? s)) (reject!))
+                  (case (:op s)
+                    :rule-lookup s
+                    (:predicate :function) (if (= :local (call-kind (:fn-sym s))) s (reject!))
+                    :pattern-scan
+                    (let [key (select-keys s [:index :clause :pushdown-preds])]
+                      (vswap! inputs assoc key s)
+                      (assoc s :op ::rule-input ::key key))
+                    (reject!)))
+           branch (fn [plan]
+                    (when (or (:has-passthrough? plan) (seq (:pass-through-vars plan)) (seq (:caller-inputs plan))) (reject!))
+                    (assoc plan :ops (mapv step (plan/relation-ops (:ops plan) false))))
+           prepare #(mapv branch %)
+           plans (into {} (map (fn [[k p]]
+                                 [k (-> p
+                                        (update :base-plans prepare)
+                                        (update :rec-clause-versions prepare))]))
+                       (:scc-rule-plans op))
+           root (get plans (:rule-name op))]
+       (when-not root (reject!))
+       (assoc op :scc-rule-plans plans :base-plans (:base-plans root)
+              :rec-clause-versions (:rec-clause-versions root) ::inputs @inputs))))
+
+#?(:cljs
+   (defn- join-slots [ctx db op]
+     (rel/input-slots (entity-slots-for-clauses db (:clause op) nil) (::lookup-vars ctx))))
+
+#?(:cljs
+   (defn- join-rows [ctx db slots rows]
+     (async
+      (let [{:keys [within read-opts]} (:datahike.query/scope ctx)
+            ids (await (within rel/prepare-join-ids db (:rels ctx) slots read-opts))]
+        (within attach-scan ctx db slots rows ids)))))
+
+#?(:cljs
+   (defn reverse-match
+     "Match the direct entity lookup for missing?. An unindexed attribute
+      needs a value filter before demand, even if the first row is visible."
+     [db attr eid opts]
+     (if (dbu/indexing? db attr)
+       (dbi/datoms db :avet [attr eid] (assoc opts :limit 1))
+       (let [[from to] (compute-slice-bounds nil :aevt nil attr nil)]
+         (dbi/scan db :aevt from to (comp (filter #(= eid (:v %))) (take 1)) opts)))))
+
+#?(:cljs
+   (defn read-pattern
+     "One scan and join for the relational resolver. Its clause order and
+      bindings are already fixed, so it needs only physical index selection."
+     [ctx db pattern slots stable]
+     (let [within (:within (:datahike.query/scope ctx))
+           [e a v] pattern
+           index (plan/select-index {:e e :a a :v v}
+                                    {:indexed? (and (not (symbol? a)) (dbu/indexing? db a))}
+                                    true false)
+           op {:clause pattern :index index}]
+       (async
+        (let [rows (await (within bound-scan ctx db op nil))
+              rows (if stable (within update rows :tuples #(mapv stable %)) rows)]
+          (await (join-rows ctx db slots rows)))))))
+
+#?(:cljs
+   (defn- frontier-reader [db op within]
+     ;; Lowering proves both that the recursive step is exactly E+ and
+     ;; that E is a single forward reference. prepare-rule excludes caller
+     ;; inputs and pass-throughs. Neither proof in isolation is sufficient.
+     (when (and (:base-scan-attr op)
+                (= :entity (get-in op [:scc-rule-plans (:rule-name op) :closure-domain]))
+                (= 0 (ground-closure-position op nil)))
+       (let [plan (first (:base-plans op))
+             key (::key (first (:ops plan)))
+             scan (get (::inputs op) key)
+             remaining (volatile! max-probe-rows)
+             full (volatile! nil)]
+         (fn [ctx]
+           (async
+            (let [ids (when (and (nil? @full) (pos? @remaining))
+                        (within scan-probes db scan (:rels ctx) nil))
+                  probes (when (<= (count ids) @remaining) ids)
+                  rows (or @full (await (within cljs-pattern-scan db scan (:cancel ctx) probes nil (:read-opts (:datahike.query/scope ctx)))))]
+              ;; On a wide frontier or a long path, retain the complete
+              ;; input once and continue with the same frontier and seen set.
+              (if probes
+                (vswap! remaining - (count probes))
+                (vreset! full rows))
+              (within execute-branch-plans db [plan] (assoc ctx ::rule-inputs {key rows}) (:head-vars op)))))))))
+
+#?(:cljs
+   (defn- run-rule [op ctx db]
+     (let [within (:within (:datahike.query/scope ctx))
+           account (resource/account :rule-inputs)
+           load-edges (frontier-reader db op within)
+           seed (assoc ctx :rels [] ::lookup-vars #{})
+           slots (rel/input-slots ((:datahike.query/rule-slots ctx) db (:clause op)) (::lookup-vars ctx))]
+       (async
+        (let [result (if load-edges
+                       (await (within execute-ground-closure db seed (first (:base-plans op))
+                                      (:head-vars op) (:call-args op) 0 load-edges))
+                       (loop [xs (seq (::inputs op)) inputs {}]
+                         (if-let [[key scan] (first xs)]
+                           (let [r (await (within cljs-pattern-scan db (assoc scan ::rule-account account)
+                                                  (:cancel ctx) nil nil (:read-opts (:datahike.query/scope ctx))))]
+                             (recur (next xs) (assoc inputs key r)))
+                           (within execute-recursive-rule db op (assoc seed ::rule-inputs inputs)))))]
+          (await (join-rows ctx db slots (first (:rels result)))))))))
+
+#?(:cljs
+   (defn- async-steps
+     "Validate the entire tree before executing a branch. Expand fused
+      entity groups into their constituent scans in planner order."
+     [plan sources]
+     (let [ops (plan/relation-ops (:ops plan) false)
+           reject! #(throw (ex-info "Unsupported asynchronous plan"
+                                    {:error :query/unsupported-async :ops (mapv :op ops)}))]
+       (when (or (empty? ops) (:has-passthrough? plan)) (reject!))
+       (mapv (fn [op]
+               (when (or (:optional? op) (:anti? op)
+                         (and (:source op) (not (contains? sources (:source op)))))
+                 (reject!))
+               (case (:op op)
+                 :pattern-scan op
+                 :recursive-rule (prepare-rule op reject!)
+                 (:function :predicate)
+                 (case (call-kind (:fn-sym op))
+                   :local op
+                   :db-function (assoc op :op ::read-binding)
+                   :db-predicate (assoc op :op ::read-binding :clause (predicate-binding (:clause op)))
+                   (reject!))
+                 (:or :or-join) (update op :branches #(mapv (fn [p] (async-steps p sources)) %))
+                 (:not :not-join) (update op :sub-plan async-steps sources)
+                 (reject!)))
+             ops))))
+
+#?(:cljs
+   (defn- run-steps [steps context db demand]
+     (let [within (:within (:datahike.query/scope context))]
+       (async
+        (loop [ctx context remaining (seq steps)]
+          (if-let [op (first remaining)]
+            (let [source (if-let [src (:source op)] (get (:sources ctx) src) db)
+                  _ (when (seq (:required-rule-vars op))
+                      (within rel/check-all-bound ctx (:required-rule-vars op) (:clause op)))
+                  next-ctx
+                  (case (:op op)
+                    :recursive-rule
+                    (await (within run-rule op ctx source))
+
+                    (:or :or-join)
+                    (let [vars (if (= :or-join (:op op)) (:join-vars op) (:vars op))
+                          seed (within rel/limit-context ctx vars)
+                          outcomes (loop [xs (seq (:branches op)) acc []]
+                                     (if xs
+                                       (let [branch (await (run-steps (first xs) seed source nil))]
+                                         (recur (next xs) (conj acc (within or-branch-rel branch vars))))
+                                       acc))]
+                      (within combine-or-branches ctx op outcomes))
+
+                    (:not :not-join)
+                    (let [[outer seed] (within negation-input ctx op)
+                          result (await (run-steps (:sub-plan op) seed source nil))]
+                      (within finish-negation ctx op outer result))
+
+                    :function (within bind-by-fn-strict ctx (:clause op))
+                    ::read-binding (await (within bind-by-fn-strict ctx (:clause op)))
+                    :predicate (within (rel/get-legacy-fn :filter-by-pred) ctx (:clause op))
+
+                    :pattern-scan
+                    (let [rows (await (within bound-scan ctx source op demand))
+                          slots (join-slots ctx source op)]
+                      (await (join-rows ctx source slots rows))))]
+              (recur (cond-> next-ctx
+                       (and (:binding op) (#{:function ::read-binding} (:op op)))
+                       (update ::lookup-vars into (analyze/extract-vars (:binding op))))
+                     (next remaining)))
+            ctx))))))
+
+#?(:cljs
+   (defn prepare-async [plan sources]
+     (try (async-steps plan sources)
+          (catch :default e
+            (when-not (= :query/unsupported-async (:error (ex-data e))) (throw e))))))
+
+#?(:cljs
+   (defn execute-plan-async [steps context db find-vars requested]
+     (let [demand (when (and requested (= 1 (count steps)))
+                    (let [source (get (:sources context) (:source (first steps)) db)
+                          historical? (dbi/context-historical? (dbi/-search-context source))]
+                      (when-not historical?
+                        (safe-direct-demand requested steps steps find-vars nil))))]
+       (run-steps steps (assoc context ::lookup-vars (rel/context-bound-vars context)) db demand))))
+
 (defn execute-plan
   "Execute a query plan with adaptive replanning.
    After each op, compares actual cardinality to estimate. If the ratio
@@ -6619,19 +6857,8 @@
                         (binding [logical/*source-plans* (logical/planning-sources (:sources context))]
                           (plan/replan plan idx actual (logical/planning-db db))))
                       plan/replan)
-          ;; Re-promote attached-preds to standalone ops for the Relation engine.
-          ;; Each group is followed by its attached predicate ops so var deps are met.
-          plan (let [ops (:ops plan)
-                     has-attached? (some #(seq (:attached-preds %)) ops)]
-                 (if has-attached?
-                   (assoc plan :ops
-                          (into [] (mapcat (fn [op]
-                                             (if (seq (:attached-preds op))
-                                               (cons (dissoc op :attached-preds)
-                                                     (:attached-preds op))
-                                               [op])))
-                                ops))
-                   plan))]
+          ops (plan/relation-ops (:ops plan) true)
+          plan (if (identical? ops (:ops plan)) plan (assoc plan :ops ops))]
       (loop [ctx context
              plan plan
              idx 0]
@@ -6876,9 +7103,7 @@
                                         plan)]
                             (recur ctx' plan' (long (+ idx consumed))))
                           (let [new-rel (execute-pattern-scan op-db op (:cancel ctx) (:rels ctx))
-                                ctx' (binding [rel/*implicit-source* op-db
-                                               rel/*pattern-slots* (entity-slots-for-clauses op-db (:clause op) nil)]
-                                       (update ctx :rels rel/collapse-rels new-rel))
+                                ctx' (attach-scan ctx op-db (entity-slots-for-clauses op-db (:clause op) nil) new-rel #?@(:cljs [nil]))
                                 actual-card (count (:tuples new-rel))
                                 plan' (if (and (> (- (count (:ops plan)) idx) 2)
                                                (should-replan? actual-card estimated-card))
@@ -6939,10 +7164,8 @@
                       ;; run the function now; mark probed so we don't re-probe.
                         (recur (run-fn ctx op) plan (inc idx))))))
 
-                :or (recur (execute-or op-db op ctx) plan (inc idx))
-                :or-join (recur (execute-or-join op-db op ctx) plan (inc idx))
-                :not (recur (execute-not op-db op ctx) plan (inc idx))
-                :not-join (recur (execute-not-join op-db op ctx) plan (inc idx))
+                (:or :or-join) (recur (execute-or op-db op ctx) plan (inc idx))
+                (:not :not-join) (recur (execute-not op-db op ctx) plan (inc idx))
 
                 :rule-lookup
                 (let [;; Harvest the demand this lookup places on the accumulator
@@ -6953,25 +7176,21 @@
                           (when-let [dvars (:demand-vars op)]
                             (when-let [ts (ctx-demand-tuples (:rels ctx) dvars)]
                               (vswap! sink into ts))))
-                      acc-map (get-in ctx [:rule-accumulators (:rule-name op)])
-                      acc-rel (when acc-map
-                                (get acc-map (:mode op)))
-                    ;; Map accumulator output-vars to call-args vars
+                      state (get (:rule-accumulators ctx) (:rule-name op))
+                      acc-rel (get state (:mode op))
                       mapped-rel (when acc-rel
-                                   (let [acc-vars (:output-vars acc-map)
-                                         call-args (:call-args op)
-                                       ;; Build attr mapping: call-arg-var → position in acc-rel
-                                         new-attrs (into {}
-                                                         (keep (fn [[acc-var call-var]]
-                                                                 (when (analyze/free-var? call-var)
-                                                                   [call-var (get (:attrs acc-rel) acc-var)])))
-                                                         (map vector acc-vars call-args))]
-                                     (rel/->Relation new-attrs (:tuples acc-rel))))]
+                                   (rel/->Relation (:call-attrs op)
+                                                   (rule-call-tuples (:tuples acc-rel) (:checks op))))]
                   (recur (if mapped-rel
                            (update ctx :rels rel/collapse-rels mapped-rel)
                            ctx)
                          plan (inc idx)))
 
+                #?@(:cljs
+                    [::rule-input
+                     (let [r (get (::rule-inputs ctx) (::key op))]
+                       (when-not r (throw (ex-info "Missing recursive input" {:error :query/unsupported-async})))
+                       (recur (attach-scan ctx op-db (join-slots ctx op-db op) r {}) plan (inc idx)))])
                 :recursive-rule
                 (recur (execute-recursive-rule op-db op ctx) plan (inc idx))
 

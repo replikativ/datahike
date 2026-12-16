@@ -52,6 +52,8 @@ var stream = {};
 stream.Readable = function() {};
 /** @constructor */
 stream.Writable = function() {};
+// fs.WriteStream reports the final byte count used by Konserve for ftruncate.
+stream.Writable.prototype.bytesWritten;
 /** @constructor */
 stream.Duplex = function() {};
 /** @constructor */

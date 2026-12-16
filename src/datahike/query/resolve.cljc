@@ -26,9 +26,10 @@
 
    This namespace is a leaf so that the transaction path can use it without a
    cycle through `datahike.query`."
-  #?(:clj (:require [clojure.string :as str]
-                    [clojure.math]
-                    [datahike.db.interface]))
+  (:require [clojure.string :as str]
+            #?(:clj [clojure.math] :cljs [cljs.math])
+            [datahike.db.interface :as dbi])
+  #?(:cljs (:require-macros [datahike.query.resolve :refer [portable-functions]]))
   #?(:clj (:import [clojure.lang IDeref Reflector]
                    [datahike.db.interface IDB]
                    [java.lang.reflect Method])))
@@ -69,31 +70,46 @@
        identity constantly comp partial juxt fnil complement every-pred some-fn
        hash]))
 
-#?(:clj
-   (defn- engine-value?
-     "A database, a connection or any other reference: values a curated
+(defn- engine-value?
+  "A database, a connection or any other reference: values a curated
       function must not receive. On the server `$` is the live `DB` record,
       whose `:config` holds the store configuration with its credentials, so
       `(get $ :config)` would hand a read-only client the server's secrets."
-     [x]
-     (or (instance? IDB x)
-         (instance? IDeref x))))
+  [x]
+  #?(:clj (or (instance? IDB x) (instance? IDeref x))
+     :cljs (or (satisfies? dbi/IDB x) (satisfies? IDeref x))))
 
-#?(:clj
-   (defn- guard
-     "`f`, refusing a database, connection or reference among its arguments.
+(defn- guard
+  "`f`, refusing a database, connection or reference among its arguments.
       The engine substitutes variables only at the top level of a clause's
       arguments, so a check there is complete. The query built-ins, resolved
       before this, need none: printing a database shows its identity and
       counters only, and the rest either take a database by design
       (`get-else`, `q`) or cannot look inside one."
-     [sym f]
-     (fn [& args]
-       (when (some engine-value? args)
-         (throw (ex-info (str "Function " sym " may not receive a database, connection or reference"
-                              " (only Datahike's own query functions may; see datahike.query.resolve)")
-                         {:error :query/where :var sym})))
-       (apply f args))))
+  [sym f]
+  (fn [& args]
+    (when (some engine-value? args)
+      (throw (ex-info (str "Function " sym " may not receive a database, connection or reference"
+                           " (only Datahike's own query functions may; see datahike.query.resolve)")
+                      {:error :query/where :var sym})))
+    (apply f args)))
+
+#?(:clj
+   (defmacro portable-functions []
+     ;; Resolve the portable intersection at compile time. No runtime
+     ;; namespace lookup or second list of approved symbols in JS.
+     (let [publics (requiring-resolve 'cljs.analyzer.api/ns-publics)
+           portable (fn [target source names]
+                      (let [available (publics source)]
+                        (for [sym names
+                              :let [entry (get available sym)]
+                              :when (and entry (not (:macro entry)) (not (:const entry)))]
+                          [(list 'quote (symbol target (name sym))) (symbol (name source) (name sym))])))
+           core (portable nil 'cljs.core safe-core-symbols)]
+       (into {} (concat core
+                        (portable "clojure.core" 'cljs.core safe-core-symbols)
+                        (portable "clojure.string" 'clojure.string (keys (ns-publics 'clojure.string)))
+                        (portable "clojure.math" 'cljs.math (keys (dissoc (ns-publics 'clojure.math) 'random))))))))
 
 (def safe-fns
   "The functions a query may name without any opt-in, keyed by bare symbol
@@ -117,7 +133,7 @@
                     (qualified 'clojure.core core-fns)
                     (qualified 'clojure.string string-fns)
                     (qualified 'clojure.math math-fns))))
-     :cljs {}))
+     :cljs (into {} (map (fn [[sym f]] [sym (guard sym f)])) (portable-functions))))
 
 #?(:clj
    (def ^:private core-publics

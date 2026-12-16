@@ -3,6 +3,7 @@
    Extracted from datahike.query to break circular dependencies
    between datahike.query and datahike.query.execute."
   (:require
+   #?(:cljs [is.simm.partial-cps.async :refer [await] :refer-macros [async]])
    [clojure.set :as set]
    [datahike.array :as arr]
    [datahike.constants :as constants]
@@ -84,6 +85,14 @@
     (aget ^objects tuple (int idx))
     (get tuple idx)))
 
+#?(:cljs
+   (defn predicate-failure [sym e]
+     ;; Incomparable values can fail an ordinary comparison. User errors,
+     ;; storage failures and structured exceptions must reach the caller.
+     (if (and (or (contains? analyze/range-ops sym) (#{'before? 'after?} sym)) (nil? (ex-data e)))
+       false
+       (throw e))))
+
 (defn tuple-call
   "Bind static operands once for this execution. Only tuple columns vary by row.
    Arguments retained by a user function stay valid after the next row."
@@ -121,11 +130,84 @@
            (and (number? attr) (dbi/-ident-for source attr)))
        (dbu/ref? source attr)))
 
-(defn- lookup-ref-shape? [v]
-  ;; the attribute by ident (a keyword, or a string), or by id under
-  ;; :attribute-refs?
+(defn lookup-ref-shape?
+  "A lookup ref may name its unique attribute by ident or numeric attribute ID."
+  [v]
   (and (sequential? v) (= 2 (count v))
        (let [a (first v)] (or (keyword? a) (number? a) (string? a)))))
+
+#?(:cljs
+   (def ^:dynamic *join-ids*
+     "Snapshot-local keys for one synchronous hash join after a suspendable scan."
+     nil))
+
+#?(:cljs
+   (defn- join-entid [db value]
+     (if *join-ids*
+       (if (contains? *join-ids* value)
+         (get *join-ids* value)
+         (throw (ex-info "Unprepared entity join key" {:error :query/unsupported-async})))
+       (dbu/entid db value))))
+
+#?(:cljs
+   (defn prepare-join-ids
+     "Only bound columns that join an entity slot need translation. Leave
+      their tuples intact: two lookup refs can name the same entity and
+      still have distinct projected values. An unmatched key stays data."
+     [db rels slots opts]
+     (let [account (resource/account :join-lookup)
+           check! (:check! opts)
+           keys (for [{:keys [attrs tuples]} rels
+                      [v idx] attrs
+                      :let [slot (get slots v)]
+                      :when (or (#{:entity :ident :attribute} slot) (and (free-var? slot) (contains? attrs slot)))
+                      t tuples
+                      :let [_ (when check! (check!))
+                            x (tget t idx)
+                            x (if (array? x) (array-seq x) x)]
+                      :when (or (and (= slot :attribute) (number? x)
+                                     (not (:attribute-refs? (dbi/-config db)))
+                                     (integer? x) (<= 1 x constants/emax))
+                                (and (not= slot :attribute) (keyword? x))
+                                (and (not= slot :ident) (lookup-ref-shape? x)
+                                     (dbu/is-attr? db (first x) :db/unique)))]
+                  [x slot])]
+       (async
+        (loop [xs (seq keys) ids {}]
+          (if xs
+            (let [[x slot] (first xs)
+                  ids (if (contains? ids x)
+                        ids
+                        (do
+                          (when account (resource/reserve! account 2))
+                          (let [eid (try (if (number? x)
+                                           (:v (first (await (dbi/datoms db :eavt [x :db/ident] (assoc opts :limit 1)))))
+                                           (await (dbu/lookup-entid db x nil opts)))
+                                         (catch :default e
+                                           (when-not (#{"lookup-ref" "entity-id"}
+                                                      (some-> (:error (ex-data e)) namespace))
+                                             (throw e))))]
+                            (assoc ids x eid))))
+                  ;; Attribute lookup pairs require two translations on
+                  ;; keyword stores, from pair to eid, then eid to ident.
+                  eid (get ids x)
+                  more (next xs)]
+              (recur (if (and (= slot :attribute) (sequential? x) (number? eid)
+                              (not (:attribute-refs? (dbi/-config db))) (not (contains? ids eid)))
+                       (cons [eid :attribute] more)
+                       more) ids))
+            ids))))))
+
+(defn input-slots
+  "Caller bindings may denote lookup refs. Stored tuples are plain data,
+   even when their first element happens to be a unique attribute."
+  [slots lookup-vars]
+  (reduce-kv (fn [out v slot]
+               (cond
+                 (contains? lookup-vars v) out
+                 (= slot :entity) (assoc out v :ident)
+                 (free-var? slot) (dissoc out v)
+                 :else out)) slots slots))
 
 (defn entity-slot-value [db db? lookup-refs? eid]
   (cond
@@ -137,7 +219,7 @@
                                (dbu/is-attr? db (first eid) :db/unique))
                         ;; a value that is not a resolvable lookup
                         ;; ref stays what it is and matches nothing
-                        (or (try (dbu/entid db eid)
+                        (or (try #?(:clj (dbu/entid db eid) :cljs (join-entid db eid))
                                  (catch #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo) e
                                    ;; only a value that is not a resolvable
                                    ;; lookup ref; any other failure (a missing
@@ -152,7 +234,7 @@
                (entity-slot-value db db? lookup-refs? (array-seq eid))])
     ;; An ident names an entity where one is expected, as in Datomic:
     ;; `:in $ ?i` with `:an/ident` joins `[?e :ref-attr ?i]` (#75).
-    (and db? (keyword? eid)) (or (dbu/entid db eid) eid)
+    (and db? (keyword? eid)) (or #?(:clj (dbu/entid db eid) :cljs (join-entid db eid)) eid)
     :else eid))
 
 (defn attribute-slot-value
@@ -164,7 +246,9 @@
       (and refs? (number? value)) (if (dbi/-ident-for db value) value missing)
       (and (not refs?) (number? value))
       (or (when (and (integer? value) (<= 1 value constants/emax))
-            (:v (first (dbi/datoms db :eavt [value :db/ident]))))
+            #?(:clj (:v (first (dbi/datoms db :eavt [value :db/ident])))
+               :cljs (if *join-ids* (join-entid db value)
+                         (:v (first (dbi/datoms db :eavt [value :db/ident]))))))
           missing)
       (or (sequential? value) #?(:cljs (array? value) :clj false))
       (let [eid (entity-slot-value db true true value)]
@@ -511,6 +595,7 @@
   [context rels]
   (-> (select-keys context [:sources :consts :cancel :settings :rules :literal-values
                             :rule-accumulators :entity-filters
+                            #?@(:cljs [:datahike.query.execute/rule-inputs])
                             ;; The recursive fixpoint's demand sink: a
                             ;; `:rule-lookup` inside a branch SUB-PLAN is where
                             ;; demand is harvested, so dropping it here loses

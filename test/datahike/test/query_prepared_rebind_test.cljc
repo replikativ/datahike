@@ -6,13 +6,25 @@
   (:require
    #?(:cljs [cljs.test :as t :refer-macros [deftest is testing]]
       :clj  [clojure.test :as t :refer [deftest is testing]])
+   [org.replikativ.persistent-sorted-set :as pss]
    [datahike.api :as d]
    [datahike.db :as db]
    [datahike.metrics :as metrics]
    [datahike.query :as dq]
-   #?(:clj [datahike.query.plan :as plan])
+   [datahike.query.plan :as plan]
    [datahike.query.resolve :as qr]
    [datahike.writing :as writing]))
+
+(deftest relation-operation-order
+  (let [scan {:op :pattern-scan :source '$old}
+        merge-op {:op :pattern-scan :source '$old :optional? true}
+        pred {:op :predicate :fn-sym 'some?}
+        group {:op :entity-group :scan-op scan :merge-ops [merge-op]}
+        ops [(assoc group :attached-preds [pred]) scan]]
+    (is (= [group pred scan] (plan/relation-ops ops true)))
+    (is (= [scan merge-op pred scan] (plan/relation-ops ops false)))
+    (let [ready [group pred]]
+      (is (identical? ready (plan/relation-ops ready true))))))
 
 (defn- test-db []
   ;; built in memory with db-with: synchronous on both platforms
@@ -710,3 +722,23 @@
           (is (not= (db/snapshot-id empty-target) (db/snapshot-id published)))
           (is (= 25 (count (d/q query published))))
           (is (= :miss (last @events))))))))
+
+#?(:clj
+   (deftest scalar-probe-survives-snapshot-growth
+     ;; Pull forces the relation path. A cached estimate based on the empty
+     ;; snapshot made the JVM scan all serials even after the database grew.
+     (let [empty (db/empty-db {:serial {:db/unique :db.unique/value}})
+           grown (d/db-with empty (mapv (fn [i] {:db/id i :serial i :title (str "T" i)})
+                                        (range 1 4100)))
+           query '[:find (pull ?e [:title]) ?n :in $ ?key
+                   :where [?e :title ?n] [?e :serial ?key]]
+           slice pss/slice
+           seen (atom [])]
+       (binding [dq/*disable-planner* false dq/*query-result-cache?* false]
+         (is (empty? (d/q query empty 3999)))
+         (with-redefs [pss/slice (fn [index from to cmp]
+                                   (when (= :aevt (:index-type (meta index)))
+                                     (swap! seen conj (:a from)))
+                                   (slice index from to cmp))]
+           (is (= [[{:title "T3999"} "T3999"]] (d/q query grown 3999)))
+           (is (empty? @seen)))))))

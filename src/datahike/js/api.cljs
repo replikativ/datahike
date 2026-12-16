@@ -2,6 +2,7 @@
   "JavaScript API for Datahike with Promise conversion and data transformation"
   (:refer-clojure :exclude [filter uuid])
   (:require [datahike.api.impl]
+            [is.simm.partial-cps.async :as pa]
             [datahike.connector]
             [datahike.optimistic :as optimistic]
             [datahike.store] ;; Register :mem backend
@@ -80,7 +81,12 @@
 (def js->clj-recursive convert/js->clj-recursive)
 (def clj->js-recursive convert/clj->js-recursive)
 (def js->clj-api-args convert/js->clj-api-args)
-(def maybe-chan->promise convert/maybe-chan->promise)
+(defn maybe-chan->promise [result]
+  ;; Only the embedded API can return a CPS read. Keep the shared thin
+  ;; client conversion independent of the query runtime.
+  (if (pa/async-expr? result)
+    (js/Promise. (fn [resolve reject] (result resolve reject)))
+    (convert/maybe-chan->promise result)))
 
 ;; =============================================================================
 ;; Generate All API Functions

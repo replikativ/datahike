@@ -32,7 +32,7 @@
 ;; ---------------------------------------------------------------------------
 ;; Index selection
 
-(defn- select-index
+(defn select-index
   "Choose the best index for a pattern based on which components are ground
    and whether pushdown predicates constrain the value."
   [pattern-info schema-info has-avet? has-pushdown?]
@@ -51,8 +51,16 @@
 ;; ---------------------------------------------------------------------------
 ;; Pushdown bound computation
 
-(defn- update-bound [bounds bound-key aggr-fn const-val]
-  (update bounds bound-key (fn [cur] (if cur (aggr-fn cur const-val) const-val))))
+(defn- update-bound [bounds bound-key const-val]
+  ;; false is an inclusive endpoint. Use the same value order as the
+  ;; residual comparison, including for strings, booleans and dates.
+  (let [cur (get bounds bound-key)]
+    (if (or (nil? cur)
+            (if (= :from-v bound-key)
+              (pos? (compare const-val cur))
+              (neg? (compare const-val cur))))
+      (assoc bounds bound-key const-val)
+      bounds)))
 
 (defn pushdown-to-bounds
   "Convert pushdown predicates into tighter datom bounds for index slice.
@@ -69,18 +77,20 @@
        ;; all comparisons/equality fail, while not= succeeds.
        (update bounds :strict-preds (fnil conj []) pred)
        (case op
-         >  (-> (update-bound bounds :from-v max const-val)
+         >  (-> (update-bound bounds :from-v const-val)
                 (update :strict-preds (fnil conj []) pred))
-         >= (update-bound bounds :from-v max const-val)
-         <  (-> (update-bound bounds :to-v min const-val)
+         >= (update-bound bounds :from-v const-val)
+         <  (-> (update-bound bounds :to-v const-val)
                 (update :strict-preds (fnil conj []) pred))
-         <= (update-bound bounds :to-v min const-val)
-         =  (-> bounds
-                (assoc :from-v const-val)
-                (assoc :to-v const-val))
-         == (-> bounds
-                (assoc :from-v const-val)
-                (assoc :to-v const-val))
+         <= (update-bound bounds :to-v const-val)
+         (= ==)
+         ;; A second equality cannot replace the first. Nor can it erase
+         ;; an earlier range. Seek the point and check every other condition
+         ;; on its rows, including inclusive bounds in either clause order.
+         (if (next pushdown-preds)
+           (reduced {:from-v const-val :to-v const-val
+                     :strict-preds (filterv #(not (identical? pred %)) pushdown-preds)})
+           (assoc bounds :from-v const-val :to-v const-val))
          not= (update bounds :strict-preds (fnil conj []) pred)
          (throw (ex-info "Unhandled op in pushdown-to-bounds — every op in analyze/range-ops must have a case arm here"
                          {:op op :pred pred})))))
@@ -129,10 +139,14 @@
         ;; existing assemble-entity-group pass-rate semantics (pass-rate is
         ;; merge-est / total-entities, which assumes merge-est is the full
         ;; attribute count, not a bound-aware filtered count).
-        base-est (if db
-                   (or (estimate/estimate-pattern db pattern-info schema-info)
-                       (di/estimated-count (:index (dbi/-config db)) (:eavt db)))
-                   default-in-collection-card)
+        ;; For a unique projection, only the key probe costs one. Preserve a
+        ;; full-scan estimate for a scalar :in key until the binding is applied.
+        point-extent (::point-extent pattern-info)
+        base-est (cond
+                   point-extent (if v? 1 point-extent)
+                   db (or (estimate/estimate-pattern db pattern-info schema-info)
+                          (di/estimated-count (:index (dbi/-config db)) (:eavt db)))
+                   :else default-in-collection-card)
         ;; Build a partial scan-op for sampling context
         scan-ctx {:clause (:clause pattern-info) :index index}
         est (if (seq effective-preds)
@@ -156,7 +170,9 @@
         v-bound? (and (analyze/free-var? v)
                       (contains? bound-var-cards v)
                       (let [vc (get bound-var-cards v)] (number? vc)))
-        bound-aware (when (and db (seq bound-var-cards))
+        bound-aware (cond
+                      point-extent (when v-bound? 1)
+                      (and db (seq bound-var-cards))
                       (estimate/estimate-pattern-with-bindings
                        db pattern-info schema-info bound-var-cards est))
         output-est (long (or bound-aware est))
@@ -968,6 +984,21 @@
 ;; ---------------------------------------------------------------------------
 ;; Entity group partitioning
 
+(defn relation-ops
+  "Lower ordered operations for a relation driver. Grouping chooses the
+   driving scan and merge order even when the driver cannot fuse them.
+   Attached predicates run once, after all their inputs have been bound."
+  [ops keep-groups?]
+  (if (and keep-groups? (not-any? #(seq (:attached-preds %)) ops))
+    ops
+    (reduce (fn [out op]
+              (let [preds (:attached-preds op)
+                    out (if (and (not keep-groups?) (= :entity-group (:op op)))
+                          (into (conj out (:scan-op op)) (:merge-ops op))
+                          (conj out (if (seq preds) (dissoc op :attached-preds) op)))]
+                (if (seq preds) (into out preds) out)))
+            [] ops)))
+
 (defn- build-entity-groups
   "Partition pattern ops by entity variable and build entity-group nodes.
    For groups with a single op, returns the op unchanged.
@@ -1395,7 +1426,11 @@
     (:entity-group :pattern-scan)
     (let [scans (cons (:scan-op op) (:merge-ops op))
           all-clauses (filter some? (cons (:clause op) (map :clause scans)))]
-      (into #{} (filter analyze/free-var?) (mapcat seq all-clauses)))
+      ;; A standalone optional lookup consumes its entity. A group has
+      ;; a mandatory driver that really does produce the entity.
+      (if (:optional? op)
+        (into #{} (filter analyze/free-var?) (drop 2 (:clause op)))
+        (into #{} (filter analyze/free-var?) (mapcat seq all-clauses))))
 
     :function
     (into #{} (filter analyze/free-var?) (analyze/extract-vars (:binding op)))
@@ -1936,15 +1971,29 @@
               (reduce #(assoc %1 %2 entry) info group)))
           {} (rule-graph/components rules (keys rules))))
 
+(defn rule-call-checks
+  "The normalizer already rewrites blanks and repeated variables.
+   Compile literal constraints once, outside the fixpoint loop."
+  [args]
+  (into [] (keep-indexed (fn [i arg]
+                           (when-not (analyze/free-var? arg) [i arg]))) args))
+
 (defn plan-rule-lookup-op
   "Create a plan op for a rule-call inside a recursive branch.
    The :mode is :delta or :main, indicating which accumulator to read from."
   [clause-info mode]
-  (let [[rule-name & call-args] (:clause clause-info)]
+  (let [[rule-name & args] (:clause clause-info)
+        call-args (vec args)]
     {:op :rule-lookup
      :clause (:clause clause-info)
      :rule-name rule-name
-     :call-args (vec call-args)
+     :call-args call-args
+     ;; rel-dedup-into! stores every accumulator in head order. Rename
+     ;; those positions once, including gaps left by literal arguments.
+     :call-attrs (reduce-kv (fn [m i arg]
+                              (if (analyze/free-var? arg) (assoc m arg i) m))
+                            {} call-args)
+     :checks (rule-call-checks call-args)
      :mode mode
      :vars (:vars clause-info)
      :estimated-card 100}))

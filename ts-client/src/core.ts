@@ -86,7 +86,12 @@ export interface QueryArgs {
 
 export interface PullOptions {
   selector: any[];
-  eid: EntityId | EntityId[];
+  eid: EntityId;
+}
+
+export interface PullManyOptions {
+  selector: any[];
+  eids: EntityId[];
 }
 
 export type Index = ":eavt" | ":aevt" | ":avet";

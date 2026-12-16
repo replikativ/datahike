@@ -11,7 +11,11 @@
    Every expectation below is hand-computed from the fixture data, not taken
    from either engine."
   (:require
-   [clojure.test :refer [is deftest testing]]
+   #?(:clj [clojure.test :refer [is testing]]
+      :cljs [cljs.test :refer-macros [is testing]])
+   [clojure.core.async :refer [<!]]
+   [datahike.test.async #?(:clj :refer :cljs :refer-macros) [deftest-async]]
+   [datahike.test.read-parity :refer [check-reads]]
    [datahike.api :as d]
    [datahike.db :as db]
    [datahike.query :as q]))
@@ -48,15 +52,9 @@
 ;;   ?a=4: :e {4}   ∩ :f {2} = {}                           => none
 (def ^:private expected-a #{[1 3 3] [2 1 1] [2 1 4]})
 
-(deftest test-two-merges-share-a-value-var
+(deftest-async test-two-merges-share-a-value-var
   (testing "the shared ?b must be equal in BOTH merge clauses, on every fused path"
     (let [db (db-a)]
-      (is (= expected-a
-             (planned '[:find ?a ?b ?c
-                        :where [?a :e ?b] [?a :f ?b] [?a :f ?c]]
-                      db))
-          "direct path")
-
       (is (= (into {} (map (fn [t] [t 4])) expected-a)
              (frequencies
               (planned '[:find ?a ?b ?c
@@ -78,24 +76,15 @@
                            db)))
           "pull path")
 
-      (is (= expected-a
-             (planned '[:find ?a ?b ?c
-                        :in $ [?a ...]
-                        :where [?a :e ?b] [?a :f ?b] [?a :f ?c]]
-                      db [1 2 3 4]))
-          "relation path (execute-fused-scan-rel, driven by :in-bound entities)")
-
-      (is (= expected-a
-             (planned '[:find ?a ?b ?c
-                        :where [?a :e ?b] [?a :f ?b] [?a :f ?c] (not [?a :e 99])]
-                      db))
-          "per-cursor / anti-merge path")
-
-      (is (= expected-a
-             (planned '[:find ?a ?b ?c
-                        :where [?a :e ?b] [?a :f ?b] [?a :f ?c] [(identity ?a) ?z]]
-                      db))
-          "group followed by a bind"))))
+      (let [cases [['[:find ?a ?b ?c :where [?a :e ?b] [?a :f ?b] [?a :f ?c]] expected-a]
+                   ;; Relation path driven by bound entities.
+                   ['[:find ?a ?b ?c :in $ [?a ...] :where [?a :e ?b] [?a :f ?b] [?a :f ?c]]
+                    expected-a [1 2 3 4]]
+                   ;; Per-cursor anti-merge.
+                   ['[:find ?a ?b ?c :where [?a :e ?b] [?a :f ?b] [?a :f ?c] (not [?a :e 99])] expected-a]
+                   ['[:find ?a ?b ?c :where [?a :e ?b] [?a :f ?b] [?a :f ?c] [(identity ?a) ?z]] expected-a]]]
+        (binding [q/*disable-planner* false]
+          (is (true? (<! (check-reads db cases)))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Fixture B — card-one attributes, exercising the sorted-merge path.
@@ -114,34 +103,18 @@
               {:db/id 3 :p 2 :q 2 :r 2 :s 7}
               {:db/id 4 :p 3 :q 3 :r 4 :s 8}]))
 
-(deftest test-card-one-merges-share-a-value-var
-  (let [db (db-b)]
-    (testing "two card-one MERGES share ?x (the scan is the third clause)"
-      ;; :p = :q holds for 1 (1=1), 3 (2=2), 4 (3=3); not for 2 (1≠2).
-      (is (= #{[1 1 1] [3 2 2] [4 3 4]}
-             (planned '[:find ?a ?x ?y
-                        :where [?a :p ?x] [?a :q ?x] [?a :r ?y]]
-                      db))))
-
-    (testing "three clauses share ?x"
-      ;; :p = :q = :r holds for 1 (1,1,1) and 3 (2,2,2); 4 has :r 4 ≠ :p 3.
-      (is (= #{[1 1] [3 2]}
-             (planned '[:find ?a ?x
-                        :where [?a :p ?x] [?a :q ?x] [?a :r ?x]]
-                      db))))
-
-    (testing "scan and merge share ?x — the case that already worked, still works"
-      ;; :p = :r holds for 1 (1=1), 3 (2=2); 2 has :p 1, :r 1 => also 2.
-      (is (= #{[1 1] [2 1] [3 2]}
-             (planned '[:find ?a ?x
-                        :where [?a :p ?x] [?a :r ?x]]
-                      db))))
-
-    (testing "no shared var — the plain sorted-merge shape is untouched"
-      (is (= #{[1 1 1 5] [2 1 2 6] [3 2 2 7] [4 3 3 8]}
-             (planned '[:find ?a ?x ?y ?z
-                        :where [?a :p ?x] [?a :q ?y] [?a :s ?z]]
-                      db))))))
+(deftest-async test-card-one-merges-share-a-value-var
+  (let [cases [;; Two merges share ?x. Only entity 2 has different :p and :q.
+               ['[:find ?a ?x ?y :where [?a :p ?x] [?a :q ?x] [?a :r ?y]]
+                #{[1 1 1] [3 2 2] [4 3 4]}]
+               ;; All three clauses share ?x. Entity 4 now drops out.
+               ['[:find ?a ?x :where [?a :p ?x] [?a :q ?x] [?a :r ?x]] #{[1 1] [3 2]}]
+               ['[:find ?a ?x :where [?a :p ?x] [?a :r ?x]] #{[1 1] [2 1] [3 2]}]
+               ;; No shared value column.
+               ['[:find ?a ?x ?y ?z :where [?a :p ?x] [?a :q ?y] [?a :s ?z]]
+                #{[1 1 1 5] [2 1 2 6] [3 2 2 7] [4 3 3 8]}]]]
+    (binding [q/*disable-planner* false]
+      (is (true? (<! (check-reads (db-b) cases)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Fixture C — two transactions, so tx vars actually differ.
@@ -161,35 +134,19 @@
       (d/db-with [{:db/id 1 :e [5]}
                   {:db/id 2 :f [5] :g [5]}])))
 
-(deftest test-two-merges-share-a-tx-var
-  (let [db (db-c)]
-    (testing "two MERGES share ?t (the ground :g clause drives the scan)"
-      ;; entity 1 only (:g 2 was asserted in tx1). Its :e datoms are
-      ;; (1 :e 2 tx1) and (1 :e 5 tx2); its only :f datom is (1 :f 2 tx1).
-      ;; ?t must be the SAME tx in both, so only the tx1 pair survives.
-      (is (= #{[1 2 2]}
-             (planned '[:find ?a ?b ?c
-                        :where [?a :g 2] [?a :e ?b ?t] [?a :f ?c ?t]]
-                      db))))
-
-    (testing "scan and merge share ?t — the case that already worked"
-      (is (= #{[1 2 2] [2 3 4]}
-             (planned '[:find ?a ?b ?c
-                        :where [?a :e ?b ?t] [?a :f ?c ?t]]
-                      db))))
-
-    (testing "a merge's VALUE var repeats the scan's TX var"
-      ;; [?a :f ?t] would need an :f datom whose value equals a tx id
-      ;; (536870913/…): impossible for these entity-valued refs.
-      (is (= #{}
-             (planned '[:find ?a ?b ?t
-                        :where [?a :e ?b ?t] [?a :g ?d] [?a :f ?t]]
-                      db))))))
+(deftest-async test-two-merges-share-a-tx-var
+  (let [cases [;; Only the tx1 pair survives when the ground :g drives the scan.
+               ['[:find ?a ?b ?c :where [?a :g 2] [?a :e ?b ?t] [?a :f ?c ?t]] #{[1 2 2]}]
+               ['[:find ?a ?b ?c :where [?a :e ?b ?t] [?a :f ?c ?t]] #{[1 2 2] [2 3 4]}]
+               ;; No :f value equals a transaction id.
+               ['[:find ?a ?b ?t :where [?a :e ?b ?t] [?a :g ?d] [?a :f ?t]] #{}]]]
+    (binding [q/*disable-planner* false]
+      (is (true? (<! (check-reads (db-c) cases)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Column alignment in the relation path.
 
-(deftest test-relation-path-column-alignment
+(deftest-async test-relation-path-column-alignment
   (testing "a duplicate merge var must not consume an output column"
     ;; execute-fused-scan-rel appended a tuple column for EVERY merge with a
     ;; free value var, but out-attrs only allocated one for NEW vars — so the
@@ -204,14 +161,14 @@
                          {:db/id 2 :p 1 :q 2 :r 1 :s 6 :e [1]}
                          {:db/id 3 :p 2 :q 2 :r 2 :s 7 :e [4]}
                          {:db/id 4 :p 3 :q 3 :r 4 :s 8 :e [4]}])]
-      (is (= #{[1 1 2 5] [1 1 3 5] [3 2 4 7] [4 3 4 8]}
-             (planned '[:find ?a ?x ?y ?z
-                        :in $ [?a ...]
+      (binding [q/*disable-planner* false]
+        (let [cases [['[:find ?a ?x ?y ?z :in $ [?a ...]
                         :where [?a :p ?x] [?a :q ?x] [?a :s ?z] [?a :e ?y]]
-                      db [1 2 3 4]))
-          "?y must be an :e ref (2/3/4), never a copy of ?x"))))
+                      #{[1 1 2 5] [1 1 3 5] [3 2 4 7] [4 3 4 8]} [1 2 3 4]]]]
+          (is (true? (<! (check-reads db cases)))
+              "?y must be an :e ref (2/3/4), never a copy of ?x"))))))
 
-(deftest test-repeated-attribute-in-one-entity-group
+(deftest-async test-repeated-attribute-in-one-entity-group
   ;; `execute-sorted-merge` walks a group's merges in ATTRIBUTE order, advancing
   ;; one cursor per attribute. Two clauses on the SAME attribute therefore
   ;; collapse onto one cursor and the group yields nothing — silently, and only
@@ -229,25 +186,12 @@
                        {:db/id 3 :p 4 :qq 2}
                        {:db/id 4 :p 4 :qq 4}])]   ;; 4 :p and :qq both 4
 
-    (testing "two merges on one attribute, plus a third clause"
-      ;; ?x and ?y both range over ?a's single :p value, so they are equal; the
-      ;; third clause additionally demands :qq = that value. Only entity 4
-      ;; satisfies both (:p 4, :qq 4).
-      (is (= #{[4 4 4]}
-             (set (d/q '[:find ?a ?x ?y
-                         :where [?a :p ?x] [?a :p ?y] [?a :qq ?x]] db)))))
-
-    (testing "three clauses on the same attribute"
-      ;; every variable takes ?a's single :p value
-      (is (= #{[1 1 1 1] [2 3 3 3] [3 4 4 4] [4 4 4 4]}
-             (set (d/q '[:find ?a ?x ?y ?z
-                         :where [?a :p ?x] [?a :p ?y] [?a :p ?z]] db)))))
-
-    (testing "a repeated attribute with a constant still works"
-      (is (= #{[3 4] [4 4]}
-             (set (d/q '[:find ?a ?x :where [?a :p 4] [?a :p ?x]] db))))
-      (is (= #{} (set (d/q '[:find ?a :where [?a :p 4] [?a :p 1]] db)))))
-
-    (testing "distinct attributes are untouched — they keep the sorted walk"
-      (is (= #{[1 1 2] [2 3 1] [3 4 2] [4 4 4]}
-             (set (d/q '[:find ?a ?x ?y :where [?a :p ?x] [?a :qq ?y]] db)))))))
+    (let [cases [;; Only entity 4 has the same :p and :qq.
+                 ['[:find ?a ?x ?y :where [?a :p ?x] [?a :p ?y] [?a :qq ?x]] #{[4 4 4]}]
+                 ['[:find ?a ?x ?y ?z :where [?a :p ?x] [?a :p ?y] [?a :p ?z]]
+                  #{[1 1 1 1] [2 3 3 3] [3 4 4 4] [4 4 4 4]}]
+                 ['[:find ?a ?x :where [?a :p 4] [?a :p ?x]] #{[3 4] [4 4]}]
+                 ['[:find ?a :where [?a :p 4] [?a :p 1]] #{}]
+                 ['[:find ?a ?x ?y :where [?a :p ?x] [?a :qq ?y]]
+                  #{[1 1 2] [2 3 1] [3 4 2] [4 4 4]}]]]
+      (is (true? (<! (check-reads db cases)))))))

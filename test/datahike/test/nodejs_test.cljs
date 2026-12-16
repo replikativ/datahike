@@ -49,6 +49,7 @@
             [datahike.test.query-resource-additional-test]
             [datahike.test.query-probe-value-test]
             [datahike.test.query-prepared-rebind-test]
+            [datahike.test.query-merge-eq-test]
             [datahike.test.result-cache-eligibility-test]
             [datahike.test.query-keyword-positions-test]
             [datahike.test.query-scan-resource-test]
@@ -62,6 +63,10 @@
             [datahike.test.store-registry-test]
             [datahike.kabel.cleanup-async-test]
             [datahike.test.async-storage-test]
+            [datahike.test.async-index-test]
+            [datahike.test.async-query-test]
+            [datahike.test.query-stats-test]
+            [datahike.test.read-parity-test]
             ;; konserve-sync reachability walker — follows store-ref values so a
             ;; referenced blob replicates (a browser subscriber walks the same way).
             [datahike.kabel.walker-test]
@@ -132,7 +137,7 @@
             ;;    net-effect, online-gc, prepared-execution, query-cache,
             ;;    query-cartesian, query-cyclic-join, query-ident-input,
             ;;    query-merge-slot, query-nonground-value, query-scoped-input,
-            ;;    query-stats, redundant-assertion, schema-ident-rename, schema,
+            ;;    redundant-assertion, schema-ident-rename, schema,
             ;;    store, stress, temporal-insert, tuples, versioning
             ;;    (attribute-refs.differences, attribute-refs.transact and
             ;;    tuples each hold a few storeless tests that do pass here:
@@ -181,7 +186,7 @@
 ;; 0 (via a fixed `(.exit js/process 0)` inside the last deftest's
 ;; finally-clause), which silently masked failing tests in CI.
 (defmethod t/report [::t/default :end-run-tests] [m]
-  (.exit js/process (if (t/successful? m) 0 1)))
+  (.exit js/process (if (and (pos? (:test m)) (t/successful? m)) 0 1)))
 
 (def ^js fs (nodejs/require "fs"))
 (def ^js path (nodejs/require "path"))
@@ -1041,6 +1046,7 @@
                'datahike.test.query-resource-additional-test
                'datahike.test.query-probe-value-test
                'datahike.test.query-prepared-rebind-test
+               'datahike.test.query-merge-eq-test
                'datahike.test.result-cache-eligibility-test
                'datahike.test.query-keyword-positions-test
                'datahike.test.query-scan-resource-test
@@ -1051,6 +1057,10 @@
                'datahike.test.store-registry-test
                'datahike.kabel.cleanup-async-test
                'datahike.test.async-storage-test
+               'datahike.test.async-index-test
+               'datahike.test.async-query-test
+               'datahike.test.query-stats-test
+               'datahike.test.read-parity-test
                'datahike.kabel.walker-test
                'datahike.test.experimental-diff-portable-test
                'datahike.test.experimental.graph-util-test
