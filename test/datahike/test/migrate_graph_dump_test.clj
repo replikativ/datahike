@@ -585,10 +585,10 @@
       (let [dir (temp-dir)
             moved? (atom false)
             e (try (export! conn dir
-                                        {:progress-fn (fn [{:keys [phase]}]
-                                                        (when (and (= :commit phase) (not @moved?))
-                                                          (reset! moved? true)
-                                                          (tx! conn 3 [{:k "b"}])))})
+                            {:progress-fn (fn [{:keys [phase]}]
+                                            (when (and (= :commit phase) (not @moved?))
+                                              (reset! moved? true)
+                                              (tx! conn 3 [{:k "b"}])))})
                    nil
                    (catch Exception e e))]
         (is (= :export/graph-head-moved (:error (ex-data e))))
@@ -605,13 +605,13 @@
       (let [dir (temp-dir)
             ran? (atom false)
             e (try (export! conn dir
-                                        {:progress-fn (fn [{:keys [phase]}]
-                                                        (when (and (= :commit phase) (not @ran?))
-                                                          (reset! ran? true)
-                                                          (try (<?? S (gc/gc-storage! @conn (java.util.Date. 1000)))
+                            {:progress-fn (fn [{:keys [phase]}]
+                                            (when (and (= :commit phase) (not @ran?))
+                                              (reset! ran? true)
+                                              (try (<?? S (gc/gc-storage! @conn (java.util.Date. 1000)))
                                                                ;; a memory store refuses the mark;
                                                                ;; the collection has started all the same
-                                                               (catch Exception _ nil))))})
+                                                   (catch Exception _ nil))))})
                    nil
                    (catch Exception e e))]
         (is (= :export/graph-cutoff-collection (:error (ex-data e))) (pr-str (ex-data e)))

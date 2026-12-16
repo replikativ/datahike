@@ -504,7 +504,7 @@
                  ;; cutoff acquired after a write is strictly greater than the
                  ;; write's stamp (no same-ms ties), and a wall-clock retreat
                  ;; cannot classify an in-flight commit's objects as old.
-                 now (ku/now)
+                     now (ku/now)
                  ;; Capture `now` BEFORE reading the guard: a sequence that opened
                  ;; and closed between the two reads has landed its pointer, and the
                  ;; mark (which runs after) sees it. Reading the guard first would
@@ -517,11 +517,11 @@
                  ;; it, where the safe point degenerates to `now` because this
                  ;; heap has no in-flight sequences to report, the wall clock is
                  ;; the only bound there is.
-                 floor (#?(:clj Date. :cljs js/Date.) (long (- (get-time now) min-age-ms)))
-                 cutoff (->> [(guard/safe-point store-id) now floor]
-                             (sort-by get-time)
-                             first)
-                 _ (log/debug :datahike/gc-start {:time now :cutoff cutoff :min-age-ms min-age-ms})
+                     floor (#?(:clj Date. :cljs js/Date.) (long (- (get-time now) min-age-ms)))
+                     cutoff (->> [(guard/safe-point store-id) now floor]
+                                 (sort-by get-time)
+                                 first)
+                     _ (log/debug :datahike/gc-start {:time now :cutoff cutoff :min-age-ms min-age-ms})
                  ;; Drop this store's schema-meta durability proof. The mark below
                  ;; unions every branch head's :schema-meta-key, so THIS sweep
                  ;; provably spares the blob a live proof refers to — but a
@@ -531,46 +531,46 @@
                  ;; across. Costs one idempotent write of a content-addressed blob
                  ;; per collection, and repairs the key retroactively for every
                  ;; commit naming it if anything outside datahike removed it.
-                 _ (sc/forget-schema-meta-durable! store)
-                 branches (require-branches (<? S (k/get store :branches)))
-                 _ (log/trace :datahike/gc-retain-branches {:branches branches})
+                     _ (sc/forget-schema-meta-durable! store)
+                     branches (require-branches (<? S (k/get store :branches)))
+                     _ (log/trace :datahike/gc-retain-branches {:branches branches})
                  ;; Durable roots (see `datahike.gc-roots`): reap what has expired
                  ;; FIRST so a dead holder's record is not marked in this cycle,
                  ;; then walk each surviving root's record exactly like a branch
                  ;; head — same seed shape, same walk.
-                 live-roots (<? S (roots/reap-expired! store {:sync? false}))
-                 root-keys (mapv roots/record-key (keys live-roots))
+                     live-roots (<? S (roots/reap-expired! store {:sync? false}))
+                     root-keys (mapv roots/record-key (keys live-roots))
                  ;; Snapshot each root's RECORD as well as its id: a checkpoint
                  ;; is rewritten in place as its build advances, and content the
                  ;; mark never saw must be re-walked exactly like a new root.
-                 record-snapshot (loop [ks (seq root-keys) acc {}]
-                                   (if (nil? ks)
-                                     acc
-                                     (recur (next ks)
-                                            (assoc acc (first ks)
-                                                   (<? S (k/get store (first ks)))))))
-                 _ (when (seq live-roots)
-                     (log/trace :datahike/gc-retain-roots {:root-count (count live-roots)}))
+                     record-snapshot (loop [ks (seq root-keys) acc {}]
+                                       (if (nil? ks)
+                                         acc
+                                         (recur (next ks)
+                                                (assoc acc (first ks)
+                                                       (<? S (k/get store (first ks)))))))
+                     _ (when (seq live-roots)
+                         (log/trace :datahike/gc-retain-roots {:root-count (count live-roots)}))
                  ;; shared across branches: the schema is content-addressed, so
                  ;; every commit that did not change it names the SAME object
-                 schema-cache (atom {})
+                     schema-cache (atom {})
                  ;; `{:sync? false}` explicitly: `reachable-in-branch` is
                  ;; `async+sync` now, and `gc-storage!` is an async-only `go-try`,
                  ;; so it takes the channel branch. Passing opts is not optional —
                  ;; omitting it called a 6-arg function with 5 and broke the
                  ;; collector, which is how `background-gc-test` started hanging.
-                 walked (require-complete-mark
-                         (concat branches root-keys)
-                         (->> (concat
-                               (map #(reachable-in-branch store % remove-before config
-                                                          schema-cache
-                                                          {:sync? false :require-head? true})
-                                    branches)
-                               (map #(reachable-in-branch store % remove-before config
-                                                          schema-cache {:sync? false})
-                                    root-keys))
-                              async/merge
-                              (<<? S)))
+                     walked (require-complete-mark
+                             (concat branches root-keys)
+                             (->> (concat
+                                   (map #(reachable-in-branch store % remove-before config
+                                                              schema-cache
+                                                              {:sync? false :require-head? true})
+                                        branches)
+                                   (map #(reachable-in-branch store % remove-before config
+                                                              schema-cache {:sync? false})
+                                        root-keys))
+                                  async/merge
+                                  (<<? S)))
                  ;; A root declared AFTER the registry was read above — by this
                  ;; process or another — names objects the mark has not seen,
                  ;; and if it pins an already-unreachable commit the guard cannot
@@ -579,73 +579,73 @@
                  ;; What remains exposed is a root declared during the sweep
                  ;; itself; a root of the CURRENT head is never exposed, since
                  ;; the head's objects are reachable through the branch anyway.
-                 walked (loop [walked walked
-                               snapshot record-snapshot
-                               attempt 0]
-                          (let [late (<? S (roots/live-roots store {:sync? false}))
-                                late-keys (mapv roots/record-key (keys late))
-                                current (loop [ks (seq late-keys) acc {}]
-                                          (if (nil? ks)
-                                            acc
-                                            (recur (next ks)
-                                                   (assoc acc (first ks)
-                                                          (<? S (k/get store (first ks)))))))
+                     walked (loop [walked walked
+                                   snapshot record-snapshot
+                                   attempt 0]
+                              (let [late (<? S (roots/live-roots store {:sync? false}))
+                                    late-keys (mapv roots/record-key (keys late))
+                                    current (loop [ks (seq late-keys) acc {}]
+                                              (if (nil? ks)
+                                                acc
+                                                (recur (next ks)
+                                                       (assoc acc (first ks)
+                                                              (<? S (k/get store (first ks)))))))
                                 ;; New id OR rewritten record — either way the
                                 ;; mark has not seen this content.
-                                stale-keys (into []
-                                                 (keep (fn [[k rec]]
-                                                         (when (not= rec (get snapshot k)) k)))
-                                                 current)]
-                            (cond
-                              (empty? stale-keys) walked
+                                    stale-keys (into []
+                                                     (keep (fn [[k rec]]
+                                                             (when (not= rec (get snapshot k)) k)))
+                                                     current)]
+                                (cond
+                                  (empty? stale-keys) walked
                               ;; A writer rewriting its checkpoint faster than we
                               ;; can walk it must not starve the sweep forever —
                               ;; but neither may its LAST content go unwalked.
                               ;; Walk what is known stale once more, then stop:
                               ;; anything newer still is younger than any sane
                               ;; floor.
-                              (= attempt 8)
-                              (do (log/warn :datahike/gc-roots-unstable
-                                            {:count (count stale-keys)})
-                                  (into walked
-                                        (require-complete-mark
-                                         stale-keys
-                                         (->> stale-keys
-                                              (map #(reachable-in-branch store % remove-before config
-                                                                         schema-cache {:sync? false}))
-                                              async/merge
-                                              (<<? S)))))
-                              :else
-                              (do (log/debug :datahike/gc-late-roots {:count (count stale-keys)})
-                                  (recur (into walked
-                                               (require-complete-mark
-                                                stale-keys
-                                                (->> stale-keys
-                                                     (map #(reachable-in-branch store % remove-before config
-                                                                                schema-cache {:sync? false}))
-                                                     async/merge
-                                                     (<<? S))))
-                                         current
-                                         (inc attempt))))))
+                                  (= attempt 8)
+                                  (do (log/warn :datahike/gc-roots-unstable
+                                                {:count (count stale-keys)})
+                                      (into walked
+                                            (require-complete-mark
+                                             stale-keys
+                                             (->> stale-keys
+                                                  (map #(reachable-in-branch store % remove-before config
+                                                                             schema-cache {:sync? false}))
+                                                  async/merge
+                                                  (<<? S)))))
+                                  :else
+                                  (do (log/debug :datahike/gc-late-roots {:count (count stale-keys)})
+                                      (recur (into walked
+                                                   (require-complete-mark
+                                                    stale-keys
+                                                    (->> stale-keys
+                                                         (map #(reachable-in-branch store % remove-before config
+                                                                                    schema-cache {:sync? false}))
+                                                         async/merge
+                                                         (<<? S))))
+                                             current
+                                             (inc attempt))))))
                  ;; Store-refs are unioned into the whitelist here. For an object that
                  ;; lives in THIS store that means the sweep spares it (and reclaims it
                  ;; once no datom names it). For an object that lives elsewhere it is a
                  ;; harmless no-op — whitelisting a key the store does not have does
                  ;; nothing — and `reachable-store-refs` is how the application gets at
                  ;; the same set to sweep wherever it actually put the bytes.
-                 reachable (-> (apply set/union (map :reachable walked))
-                               (set/union (apply set/union (map :store-refs walked)))
-                               (conj :branches)
-                               (conj roots/registry-key))
-                 building-secondary? (boolean (some :building-secondary? walked))]
-             (log/trace :datahike/gc-reachable {:reachable-count (count reachable)
-                                                :cutoff cutoff})
-             (if building-secondary?
-               (do
-                 (log/debug :datahike/gc-deferred-secondary-build
-                            {:reason :secondary-index-backfill-in-progress})
-                 #{})
-               (<? S (sweep! store reachable cutoff))))
+                     reachable (-> (apply set/union (map :reachable walked))
+                                   (set/union (apply set/union (map :store-refs walked)))
+                                   (conj :branches)
+                                   (conj roots/registry-key))
+                     building-secondary? (boolean (some :building-secondary? walked))]
+                 (log/trace :datahike/gc-reachable {:reachable-count (count reachable)
+                                                    :cutoff cutoff})
+                 (if building-secondary?
+                   (do
+                     (log/debug :datahike/gc-deferred-secondary-build
+                                {:reason :secondary-index-backfill-in-progress})
+                     #{})
+                   (<? S (sweep! store reachable cutoff))))
                (finally (when cutoff-run? (end-cutoff! store-id))))))))
 
 (defn reachable-store-refs
