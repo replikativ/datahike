@@ -2790,7 +2790,7 @@
      ;; A numeric attribute on a keyword-backed index needs a page read.
      ;; Resolve it before the shared value-slot test inspects the schema.
      (async+sync (nil? opts)
-                 (let [a (if (and opts (lookup-ref? a))
+                 (let [a (if (and opts (rel/lookup-ref-shape? a))
                            (or (when (dbu/is-attr? db (first a) :db/unique)
                                  (pa/await (dbu/lookup-entid db a nil opts))) missing)
                            a)]
@@ -7550,7 +7550,7 @@
                                    (<= 1 (count body) 5)
                                    (let [a (second body)]
                                      (or (= 1 (count body)) (keyword? a) (symbol? a)
-                                         (and (entid? a) (vreset! reference? true)))))))))]
+                                         (and (or (entid? a) (rel/lookup-ref-shape? a)) (vreset! reference? true)))))))))]
        (when-not (and (= (count sources) (count (filter source? (or in ['$]))))
                       (every? #(supported? nil %) where))
          (throw (ex-info "Unsupported asynchronous input or clause"

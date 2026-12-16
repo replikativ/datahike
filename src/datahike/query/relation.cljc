@@ -130,9 +130,9 @@
            (and (number? attr) (dbi/-ident-for source attr)))
        (dbu/ref? source attr)))
 
-(defn- lookup-ref-shape? [v]
-  ;; the attribute by ident (a keyword, or a string), or by id under
-  ;; :attribute-refs?
+(defn lookup-ref-shape?
+  "A lookup ref may name its unique attribute by ident or numeric attribute ID."
+  [v]
   (and (sequential? v) (= 2 (count v))
        (let [a (first v)] (or (keyword? a) (number? a) (string? a)))))
 

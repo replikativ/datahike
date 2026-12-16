@@ -473,6 +473,7 @@
                                      :db/cardinality :db.cardinality/one}])
                      (parity/tx-at parity/first-instant [{:db/id 10000 :name "Alice"}]))
           db (parity/tx-at before parity/second-instant [[:db/add 10000 :name "Beth"]])
+          ident-ref [(get-in db [:ident-ref-map :db/ident]) :name]
           past? (not= :current cutoff)
           view (case cutoff
                  :current identity
@@ -482,6 +483,8 @@
       (is (true? (<! (check-reads db view
                                   [['[:find ?e :where [?e :name "Alice"]] (if past? #{[10000]} #{})]
                                    ['[:find ?v :where [10000 :name ?v]] #{[n]}]
+                                   [[:find '?v :where [10000 ident-ref '?v]] #{[n]}]
+                                   ['[:find ?v :in $ ?a :where [10000 ?a ?v]] #{[n]} ident-ref]
                                    ['[:find ?a ?v :where [10000 ?a ?v]] #{[(get-in db [:ident-ref-map :name]) n]}]
                                    ['[:find (pull ?e [:name]) :where [?e :name _]] [[{:name n}]]]])))))))
 
