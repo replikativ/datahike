@@ -521,11 +521,14 @@
     ;; Kabel owns fence -> subscription drain -> registry lease ->
     ;; native close. Never close its store before asynchronous drain.
     nil
-    (do
-      (w/shutdown (:writer db))
-      ;; Release the underlying store to clean up resources (memory registry, etc.).
-      ;; Native store decoders are lexical and own no wire-registry lease.
-      (ks/release-store (get-in db [:config :store]) (:store db))
+    (let [drained (w/shutdown (:writer db))]
+      ;; An IndexedDB handle must outlive the writer's last pending commit.
+      #?(:clj (ks/release-store (get-in db [:config :store]) (:store db))
+         :cljs (go
+                 (when drained (<! drained))
+                 (let [result (<! (ks/release-store (get-in db [:config :store]) (:store db)))]
+                   (when (instance? js/Error result)
+                     (log/warn :datahike/store-release-failed {:error result})))))
       nil)))
 
 (defn- discard-unpublished!
@@ -707,7 +710,8 @@
                            _ (warn-incomplete-counts! config stored-db)
                            _ (when-not (:allow-unsafe-config config)
                                (ensure-stored-config-consistency config (:config stored-db)))
-                           conn      (conn-from-db (dsi/stored->db (assoc stored-db :config config) store))]
+                           conn      (conn-from-db #?(:clj (dsi/stored->db (assoc stored-db :config config) store)
+                                                      :cljs (<?- (dsi/load-stored-db (assoc stored-db :config config) store (:sync? opts)))))]
                        (let [writer (w/create-writer (:writer config) conn)
                              _ (swap! (:wrapped-atom conn) assoc :writer writer)
                              building (building-indices conn)

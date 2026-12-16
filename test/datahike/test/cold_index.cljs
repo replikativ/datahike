@@ -55,7 +55,12 @@
 (defn snapshot-db!
   "Flush every nonempty root of a fresh owned database, including history.
    Keep schema, ident maps, configuration and basis with the roots."
-  ([db] (snapshot-db! db snapshot!))
+  ([db]
+   ;; Current and history trees can share addressed children. Each tree
+   ;; must be able to fetch nodes first stored by any of its siblings.
+   (let [snapshot (snapshot-db! db snapshot!)
+         nodes (into {} (mapcat :nodes) (vals (:roots snapshot)))]
+     (update snapshot :roots update-vals #(assoc % :nodes nodes))))
   ([db save!]
    (let [indexes (filter #(some-> (get db %) di/-count pos?)
                          [:eavt :aevt :avet :temporal-eavt :temporal-aevt :temporal-avet])]
@@ -91,3 +96,8 @@
     (expr #(deliver {:value %}) #(deliver {:error %}))
     (vreset! inline? false)
     out))
+
+(defn facts
+  "Datom equality alone ignores transaction and polarity."
+  [rows]
+  (mapv (juxt :e :a :v :tx :added) rows))

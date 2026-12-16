@@ -383,7 +383,7 @@
              index-type #?@(:cljs [opts])))
 
 #?(:cljs
-   (defn- matching-txs
+   (defn ^:no-doc matching-txs
      "Read tx metadata on the physical basis, outside user filters and
       demand. Like filter-txInstant, require a txInstant even for a tx id."
      [db datoms pred opts]

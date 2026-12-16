@@ -227,6 +227,22 @@ does not abort an outstanding storage request. Async reads can still do
 substantial CPU work and materialize entire intermediate relations.
 This option does not change transaction or lazy entity access.
 
+## Transaction results
+
+In embedded CLJS, `d/transact!` returns a channel. Check its value for a
+`js/Error` before using the transaction report. The JavaScript API rejects
+the corresponding Promise on failure. A failing `:initial-tx` also reports
+its error through `create-database`. The database may already exist because
+creation and initialization are separate commits.
+
+Local `transact!` waits for missing index pages automatically. No
+`:sync?` option is needed. Pure `with` and `db-with` remain synchronous.
+Use [local transaction functions and predicates](cljs-writer-compatibility.md#local-functions-and-predicates)
+for reads that may suspend. Check the same guide for restrictions on
+secondary indexes and deprecated online GC.
+After an ambiguous publication error, reconnect and inspect the durable
+state before retrying.
+
 ## Node.js
 
 Node.js supports the file backend via
@@ -267,7 +283,7 @@ The browser tests store persistent sorted index nodes in Konserve's
 IndexedDB backend and reopen them with a fresh reader and cache. They
 keep the database basis and schema in memory. Datahike still rejects a
 direct `:indexeddb` connection because other operations require synchronous
-access. The read option does not enable asynchronous transactions.
+access. Use a tiered store for embedded transactions.
 
 ### TieredStore
 
@@ -280,6 +296,7 @@ with a persistent IndexedDB backend:
          :frontend-config {:backend :memory
                           :id #uuid "550e8400-e29b-41d4-a716-446655440000"}
          :backend-config {:backend :indexeddb
+                         :name "example"
                          :id #uuid "550e8400-e29b-41d4-a716-446655440000"}}}
 ```
 
@@ -287,6 +304,8 @@ Writes go to both stores (write-through). On connection, TieredStore
 populates memory from IndexedDB before the sync handshake. CLJS requires
 this step even with suspendable reads and rejects `:populate-on-connect? false`.
 The read option lets a query or pull fetch a missing page after connection.
+Wait for pending transactions to finish before calling `d/release` on each
+connection. An open IndexedDB handle in any tab can block database deletion.
 
 ## Distributed Setup with KabelWriter
 

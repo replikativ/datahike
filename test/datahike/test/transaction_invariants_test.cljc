@@ -1,0 +1,192 @@
+(ns datahike.test.transaction-invariants-test
+  (:require #?(:clj [clojure.test :refer [is testing deftest]]
+               :cljs [cljs.test :refer-macros [is testing deftest]])
+            [clojure.core.async :as a :refer [<!]]
+            [datahike.api :as d]
+            [datahike.db :as db]
+            [datahike.datom :as dd]
+            [datahike.db.interface :as dbi]
+            [datahike.db.utils :as dbu]
+            [datahike.test.async #?(:clj :refer :cljs :refer-macros) [deftest-async]]
+            #?(:cljs [datahike.test.cold-index :as cold])
+            [datahike.test.read-parity :refer [tx-at]]
+            [datahike.writing :as w]))
+
+;; Check each evaluator against the intended facts. A comparison between
+;; evaluators alone cannot detect a mistake in a shared transaction rule.
+(def ^:private modes #?(:clj [:direct] :cljs [:direct :cold]))
+
+(defn- basis [refs?]
+  (-> (db/empty-db nil {:attribute-refs? refs? :schema-flexibility :write
+                        :keep-history? true :search-cache-size 0}
+                   {:datahike/branching-factor 8})
+      (tx-at #inst "2027-01-01"
+             [{:db/ident :code :db/valueType :db.type/long :db/unique :db.unique/identity
+               :db/cardinality :db.cardinality/one}
+              {:db/ident :score :db/valueType :db.type/long :db/cardinality :db.cardinality/one}
+              {:db/ident :child :db/valueType :db.type/ref :db/isComponent true
+               :db/cardinality :db.cardinality/one}])))
+
+(defn- attempt [mode src args]
+  (case mode
+    :direct (a/go (try {:value (w/transact! src args)}
+                       (catch #?(:clj Exception :cljs :default) e {:error e})))
+    #?@(:cljs [:cold (let [{:keys [db]} (cold/restore-db (cold/snapshot-db! src))]
+                       (cold/run (w/transact-async db args)))])))
+
+(defn- rows [mode db index components]
+  (case mode
+    :direct (a/to-chan! [(vec (dbi/datoms db index components))])
+    #?@(:cljs [:cold (a/go
+                       (let [{:keys [value error]} (<! (cold/run (dbi/datoms db index components {:sync? false})))]
+                         (is (nil? error) (str error))
+                         (vec value)))])))
+
+(deftest-async history-cutoff-preserves-a-reparented-child
+  (doseq [refs? [false true] mode modes]
+    (testing (pr-str [refs? mode])
+      (let [src (-> (basis refs?)
+                    (tx-at #inst "2027-01-02" [{:db/id 10033 :code 33}
+                                               [:db/add 10013 :child 10033]])
+                    (tx-at #inst "2027-01-03" [[:db/retract 10013 :child 10033]])
+                    (tx-at #inst "2027-01-05" [[:db/add 10014 :child 10033]
+                                               [:db/add 10033 :score 199]]))
+            args {:tx-data [[:db.history.purge/before #inst "2027-01-04"]]}
+            {:keys [value error]} (<! (attempt mode src args))
+            child (dbu/attr-ref-or-ident src :child)]
+        (is (some? (:db-after value)) (str error))
+        (when-let [after (:db-after value)]
+          (is (empty? (<! (rows mode (d/history after) :eavt [10013 child]))))
+          (is (= [[10033 (:max-tx src) true]]
+                 (mapv (juxt :v :tx :added) (<! (rows mode (d/history after) :eavt [10014 child])))))
+          (is (= [10033] (mapv :v (<! (rows mode after :eavt [10014 child])))))
+          (is (= [10033] (mapv :e (<! (rows mode after :avet [(dbu/attr-ref-or-ident src :code) 33])))))
+          (is (= [199] (mapv :v (<! (rows mode after :eavt [10033 (dbu/attr-ref-or-ident src :score)]))))))))))
+
+(deftest-async raw-schema-installs-first-composite-before-data
+  (doseq [refs? [false true] mode modes]
+    (testing (pr-str [refs? mode])
+      (let [src (basis refs?)
+            ;; Capture the physical schema datoms in the database's encoding.
+            schema {:db/id 10010 :db/ident :pair :db/valueType :db.type/tuple
+                    :db/tupleAttrs [:score :code] :db/unique :db.unique/identity
+                    :db/cardinality :db.cardinality/one}
+            raw (filterv #(= 10010 (:e %)) (:tx-data (d/with src [schema])))
+            args {:tx-data (conj raw {:db/id 10033 :score 77 :code 33})}
+            {:keys [value error]} (<! (attempt mode src args))]
+        (is (= 5 (count raw)))
+        (is (some? (:db-after value)) (str error))
+        (is (not (contains? value :datahike.db.transaction/queued-tuples)))
+        (when-let [after (:db-after value)]
+          (let [pair (dbu/attr-ref-or-ident after :pair)]
+            (is (= [[77 33]] (mapv :v (<! (rows mode after :eavt [10033 pair])))))
+            (is (= [10033] (mapv :e (<! (rows mode after :avet [pair [77 33]])))))))))))
+
+(deftest-async explicit-current-tx-operations-must-leave-a-valid-window
+  (doseq [refs? [false true] mode modes
+          args [{:tx-data [[:db/add :db/current-tx :db.valid/from #inst "2027-01-03"]
+                           [:db/add :db/current-tx :db.valid/to #inst "2027-01-02"]]}
+                {:tx-meta {:db.valid/from #inst "2027-01-02" :db.valid/to #inst "2027-01-03"}
+                 :tx-data [[:db/add :db/current-tx :db.valid/to #inst "2027-01-02"]]}]]
+    (testing (pr-str [refs? mode args])
+      (let [{:keys [value error]} (<! (attempt mode (basis refs?) args))]
+        (is (nil? value))
+        (is (contains? #{:transact/invalid-valid-times :transact/invalid-valid-times-cross-tx}
+                       (:error (ex-data error)))
+            (str error))))))
+
+(deftest tuple-assertions-validate-every-entry-point
+  (let [src (-> (db/empty-db nil {:schema-flexibility :write})
+                (d/db-with (mapv #(merge {:db/cardinality :db.cardinality/one} %)
+                                 [{:db/ident :x :db/valueType :db.type/long}
+                                  {:db/ident :y :db/valueType :db.type/long}
+                                  {:db/ident :xy :db/valueType :db.type/tuple :db/tupleAttrs [:x :y]}
+                                  {:db/ident :pair :db/valueType :db.type/tuple
+                                   :db/tupleTypes [:db.type/string :db.type/long]}]))
+                (d/db-with [{:db/id 10001 :x 1 :y 2 :pair ["ok" 1]}]))]
+    (doseq [op [[:db/add 10001 :pair [99 "wrong"]]
+                [:db.fn/cas 10001 :pair ["ok" 1] [99 "wrong"]]
+                [:db/cas 10001 :pair ["ok" 1] ["ok" "wrong"]]
+                (dd/datom 10001 :pair [99 "wrong"] (inc (:max-tx src)) true)]]
+      (is (= :transact/syntax
+             (try (d/db-with src [op]) nil
+                  (catch #?(:clj clojure.lang.ExceptionInfo :cljs js/Error) e (:error (ex-data e)))))))
+    ;; A recorded composite is derived from its sources, never stored as given.
+    (is (= [[1 2]] (mapv :v (d/datoms (d/db-with src [(dd/datom 10001 :xy [99 99] (inc (:max-tx src)) true)])
+                                      :eavt 10001 :xy))))
+    (is (= [["new" 2]] (mapv :v (d/datoms (d/db-with src [[:db/cas 10002 :pair nil ["new" 2]]])
+                                          :eavt 10002 :pair))))))
+
+(defn- composite-db [refs?]
+  (-> (basis refs?)
+      (tx-at #inst "2027-01-02"
+             [{:db/ident :owner :db/valueType :db.type/ref :db/cardinality :db.cardinality/one}
+              {:db/ident :identity :db/valueType :db.type/tuple :db/tupleAttrs [:owner :score]
+               :db/unique :db.unique/identity :db/cardinality :db.cardinality/one}])
+      (tx-at #inst "2027-01-03" [{:db/id 10001 :code 1} {:db/id 10002 :code 2}
+                                 {:db/id 10003 :owner 10001 :score 3}
+                                 {:db/id 10004 :owner 10001 :score 4}])
+      (tx-at #inst "2027-01-04" [[:db/add 10003 :score 5] [:db/add 10004 :owner 10002]])
+      (tx-at #inst "2027-01-05" [[:db/add 10003 :score 3]])))
+
+(defn- asserted-hash [datoms]
+  (transduce (comp (filter :added) (map hash)) + 0 datoms))
+
+(deftest-async purge-removes-derived-history-and-rebuilds-current-identity
+  (doseq [[refs? mode [op expected erased?]]
+          (for [refs? [false true] mode modes
+                example [[[:db/purge 10003 :score 3] [10001 nil] #(= [10001 3] %)]
+                         [[:db/purge 10003 :score 3.0] [10001 nil] #(= [10001 3] %)]
+                         [[:db/purge 10003 :score 5] [10001 3] #(= [10001 5] %)]
+                         [[:db.purge/attribute 10003 :score] [10001 nil] #(#{[10001 3] [10001 5]} %)]
+                         [[:db.purge/entity 10001] [nil 3] #(= 10001 (first %))]]]
+            [refs? mode example])]
+    (testing (pr-str [refs? mode op])
+      (let [src (composite-db refs?)
+            tuple (dbu/attr-ref-or-ident src :identity)
+            before-hash (asserted-hash (d/datoms (d/history src) :eavt))
+            {:keys [value error]} (<! (attempt mode src {:tx-data [op]}))]
+        (is (some? (:db-after value)) (str error))
+        (when-let [after (:db-after value)]
+          (is (= (- (:hash after) (:hash src))
+                 (- (asserted-hash (<! (rows mode (d/history after) :eavt []))) before-hash)))
+          (is (= [expected] (mapv :v (<! (rows mode after :eavt [10003 tuple])))))
+          (is (= [10003] (mapv :e (<! (rows mode after :avet [tuple expected])))))
+          (is (= [[10002 4]] (mapv :v (<! (rows mode after :eavt [10004 tuple])))))
+          (doseq [index [:aevt :avet]]
+            (let [history (<! (rows mode (d/history after) index [tuple]))]
+              (is (some #(= [10002 4] (:v %)) history))
+              (is (empty? (filter #(erased? (:v %)) history))))))))))
+
+(deftest-async purge-rechecks-composite-uniqueness
+  (doseq [mode modes]
+    (let [src (d/db-with (composite-db false) [[:db/add 10005 :score 3]])
+          {:keys [value error]} (<! (attempt mode src {:tx-data [[:db.purge/entity 10001]]}))]
+      (is (nil? value))
+      (is (some? error)))))
+
+(deftest-async purge-cascade-does-not-resurrect-composite-owners
+  (doseq [mode modes]
+    (let [src (-> (basis false)
+                  (d/db-with [{:db/ident :owner :db/valueType :db.type/ref :db/cardinality :db.cardinality/one}
+                              {:db/ident :pair :db/valueType :db.type/tuple :db/tupleAttrs [:owner :child :score]
+                               :db/cardinality :db.cardinality/one}])
+                  (d/db-with [{:db/id 10001 :child 10002}
+                              {:db/id 10002 :owner 10001 :score 2}
+                              {:db/id 10003 :owner 10001 :child 10002 :score 3}]))
+          {:keys [value error]} (<! (attempt mode src {:tx-data [[:db.purge/entity 10001]]}))]
+      (is (some? value) (str error))
+      (when-let [after (:db-after value)]
+        (is (empty? (<! (rows mode (d/history after) :eavt [10002]))))
+        (is (= [[10003 [nil nil 3]]]
+               (mapv (juxt :e :v) (<! (rows mode (d/history after) :aevt [:pair])))))))))
+
+(deftest-async callback-preserves-grouped-composite-edits
+  (doseq [mode modes]
+    (let [src (d/db-with (composite-db false) [{:db/id 10005 :owner 10002 :score 3}])
+          ;; [10002 3] already exists. Only the final identity is asserted.
+          change (fn [_] [[:db/add 10003 :owner 10002] [:db/add 10003 :score 7]])
+          {:keys [value error]} (<! (attempt mode src {:tx-data [[:db.fn/call change]]}))]
+      (is (some? value) (str error))
+      (when-let [after (:db-after value)]
+        (is (= [[10002 7]] (mapv :v (<! (rows mode after :eavt [10003 :identity])))))))))
