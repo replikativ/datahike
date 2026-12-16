@@ -1131,7 +1131,11 @@
                       (if-let [op (first ops)]
                         (let [r (async/<! op)]
                           (recur (rest ops)
-                                 (or err (when (instance? #?(:clj Throwable :cljs js/Error) r) r))))
+                                 (or err (when (instance? #?(:clj Throwable :cljs js/Error) r) r)
+                                     ;; Keep draining launched writes even after a missing ack.
+                                     #?(:cljs (when (nil? r)
+                                                (ex-info "Index write closed without an acknowledgement"
+                                                         {:error :async/no-result :op :commit/node}))))))
                         err))]
          ;; an Error rethrown by hand is not caught by `go-try-`: the block
          ;; would die and its channel close empty, which reads as success
@@ -1291,6 +1295,18 @@
               (pa/await (di/-flush index backend {:sync? false})))
             (recur (next ks))))
         [(bind-primary-storage staged storage) @(:pending-writes attempt)]))))
+
+#?(:cljs
+   (defn- acknowledged-head-revision [result fenced?]
+     ;; A missing response can mean the head landed. Never retry it as a
+     ;; conflict or let the next commit inherit a pre-write revision.
+     (dt/delivered! result {:op :commit/head})
+     (when fenced?
+       ;; :with-revision? returns [[old new] revision]. A store returning
+       ;; plain [old new] would otherwise make the new DB itself the fence.
+       (dt/delivered! (when (and (vector? result) (vector? (first result)))
+                        (second result))
+                      {:op :commit/head-revision}))))
 
 (defn commit!
   ([db parents]
@@ -1473,7 +1489,9 @@
                             (when (seq writes)
                               (when-not head-revision
                                 (reset! head-write-issued? true))
-                              (<?- (k/multi-assoc store writes metas {:sync? sync?}))
+                              #?(:clj (<?- (k/multi-assoc store writes metas {:sync? sync?}))
+                                 :cljs (dt/delivered! (<?- (k/multi-assoc store writes metas {:sync? sync?}))
+                                                      {:op :commit/batch}))
                               ;; AWAITED, so the blob is durable: now the proof is
                               ;; earned. Recording it before the write is what let a
                               ;; failed commit strand every later commit on a key
@@ -1497,7 +1515,9 @@
                                                     {:sync? sync?
                                                      :expected-revision head-revision
                                                      :with-revision? true}))]
-                                (reset! new-head-revision (second r)))))
+                                (reset! new-head-revision
+                                        #?(:clj (second r)
+                                           :cljs (acknowledged-head-revision r true))))))
                     ;; Then write schema-meta, commit-log, branch
                           (let [[meta-key meta-val] schema-meta-kv-to-write
                                 schema-meta-written (when schema-meta-kv-to-write
@@ -1506,7 +1526,8 @@
 
                           ;; Make sure all pointed to values are written before the commit log and branch
                                 _ (when schema-meta-kv-to-write
-                                    (<?- schema-meta-written)
+                                    #?(:clj (<?- schema-meta-written)
+                                       :cljs (dt/delivered! (<?- schema-meta-written) {:op :commit/schema}))
                                 ;; AWAITED, so the blob is durable: now the proof
                                 ;; is earned. See the multi-key path above.
                                     (sc/mark-schema-meta-durable! store meta-key))
@@ -1522,7 +1543,8 @@
                             ;; a crash in between truncates branch-history. (Under
                             ;; :sync? true k/assoc blocks, so the order already holds.)
                                 _                  (when (and commit-log-written (not sync?))
-                                                     (<?- commit-log-written))
+                                                     #?(:clj (<?- commit-log-written)
+                                                        :cljs (dt/delivered! (<?- commit-log-written) {:op :commit/record})))
                             ;; THE FENCE. `head-revision` is the konserve revision
                             ;; the head was at when this transaction was applied to
                             ;; it; the write is rejected if anything has written
@@ -1537,7 +1559,8 @@
                                                                      :with-revision? true)))]
                             (reset! new-head-revision
                                     (let [r (if sync? branch-written (<?- branch-written))]
-                                      (when head-revision (second r))))))
+                                      #?(:clj (when head-revision (second r))
+                                         :cljs (acknowledged-head-revision r head-revision))))))
 
                       ;; Everything before this point is preparation.  Both
                       ;; storage paths return only after the mutable primary

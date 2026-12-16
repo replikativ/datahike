@@ -5,7 +5,6 @@
             [datahike.api :as d]
             [datahike.test.async :refer-macros [deftest-async]]
             [datahike.test.cold-index :as cold]
-            [datahike.writer :as writer]
             [konserve.core :as k]
             [konserve.indexeddb]))
 
@@ -15,7 +14,6 @@
         cfg {:store {:backend :tiered :id id
                      :frontend-config {:backend :memory :id id}
                      :backend-config {:backend :indexeddb :id id :name name}}
-             :writer {:backend :self :write-fn-map {'transact! writer/suspendable-transact}}
              :schema-flexibility :write :keep-history? true :fuse-index-roots? false
              :store-cache-size 1 :index-config {:branching-factor 8 :diff-buf-size 4}}
         ;; Memory tiers with an id remain registered across release and deletion.

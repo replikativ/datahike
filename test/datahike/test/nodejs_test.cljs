@@ -10,6 +10,7 @@
             [datahike.audit :as audit]
             [datahike.online-gc :as online-gc]
             [datahike.writing :as dw]
+            [datahike.tx-preds :as txp]
             [datahike.writer :as writer]
             [datahike.test.async :refer-macros [deftest-async]]
             [taoensso.trove :as trove]
@@ -68,6 +69,11 @@
             [datahike.test.async-index-test]
             [datahike.test.async-query-test]
             [datahike.test.async-transaction-test]
+            [datahike.test.model-test]
+            [datahike.test.writer-release-test]
+            [datahike.test.split-batch-test]
+            [datahike.test.transaction-invariants-test]
+            [datahike.test.commit-ack-test]
             [datahike.test.query-stats-test]
             [datahike.test.read-parity-test]
             ;; konserve-sync reachability walker — follows store-ref values so a
@@ -600,8 +606,9 @@
                    (<! (d/delete-database cfg))
                    (done))))))))
 
-;; Capture the original operation before -main selects the test evaluator.
-(def ^:private resident-transact (get writer/default-write-fn-map 'transact!))
+;; Reference adapter for the same rules used by synchronous db-with.
+(defn- resident-transact [old args]
+  (txp/check-report (dw/transact! old args)))
 
 (deftest-async legacy-online-gc
   ;; Only the resident evaluator records reclamation hints on the store.
@@ -955,10 +962,10 @@
 (defn -main []
   ;; One evaluator per Node process. Override only the test runner's default,
   ;; keeping per-writer operation overrides and the production API intact.
-  (when (some #{"--async-transactor"} (array-seq (.-argv js/process)))
-    (println "Testing the suspendable local transactor")
+  (when (some #{"--resident-transactor"} (array-seq (.-argv js/process)))
+    (println "Testing the resident local transactor")
     (set! writer/default-write-fn-map
-          (assoc writer/default-write-fn-map 'transact! writer/suspendable-transact)))
+          (assoc writer/default-write-fn-map 'transact! resident-transact)))
   ;; Most test namespaces use the Clojure API directly, so the npm wrapper's
   ;; normal logging initializer is not loaded. Trove otherwise defaults to
   ;; TRACE on ClojureScript and a single property test emits megabytes. The
@@ -1016,6 +1023,11 @@
                'datahike.test.async-index-test
                'datahike.test.async-query-test
                'datahike.test.async-transaction-test
+               'datahike.test.model-test
+               'datahike.test.writer-release-test
+               'datahike.test.split-batch-test
+               'datahike.test.transaction-invariants-test
+               'datahike.test.commit-ack-test
                'datahike.test.query-stats-test
                'datahike.test.read-parity-test
                'datahike.kabel.walker-test

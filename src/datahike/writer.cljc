@@ -173,23 +173,20 @@
    head."
   #{'transact! 'load-entities})
 
-#?(:clj
-   (defn- fail-queued-invocations!
-     "Deliver `e` to every invocation still sitting in a CLOSED `queue`.
+(defn- fail-queued-invocations!
+  "Deliver `e` to every invocation still sitting in a CLOSED `queue`.
 
       Closing a core.async channel does not discard its buffer, and nothing takes
       from the transaction queue except the loop that is about to die. Without
       this, those callers deref a promise-chan nobody ever delivers or closes — a
       permanent hang with no diagnostic, which is strictly worse than the error
       they should have got. (`-dispatch!` only covers callers who arrive AFTER
-      the closure; these were already inside.)
-
-      clj only: the Error paths that call it are themselves `#?(:clj …)`."
-     [queue e]
-     (loop []
-       (when-let [{:keys [callback]} (poll! queue)]
-         (put! callback e)
-         (recur)))))
+      the closure; these were already inside.)"
+  [queue e]
+  (loop []
+    (when-let [{:keys [callback]} (poll! queue)]
+      (put! callback e)
+      (recur))))
 
 #?(:clj
    (defn- apply-avet-write [runtime op-fn old args bindings op]
@@ -302,7 +299,11 @@
         ;; queueing while a loop remains to drain it, and there is no
         ;; non-destructive way to ask a core.async channel whether it is closed —
         ;; `poll!` would CONSUME an invocation to find out.
-        writer-down?                (atom false)]
+        writer-down?                (atom false)
+        ;; Owned solely by the commit loop. A single evaluation batch can
+        ;; be drained as several groups. Reject every descendant of a
+        ;; rejected group until the evaluator supplies a fresh basis.
+        rejected-batch              (volatile! nil)]
     [transaction-queue commit-queue
      (#?(:clj thread-try :cljs try)
       S
@@ -324,10 +325,10 @@
                 ;; instead of applying an operation to :released.
                 (when (= :released @(:wrapped-atom connection))
                   (close! transaction-queue)
-                  #?(:clj (fail-queued-invocations!
-                           transaction-queue
-                           (ex-info "Writer is shut down (its connection was released before it started); release and reconnect."
-                                    {:type :writer-shut-down}))))
+                  (fail-queued-invocations!
+                   transaction-queue
+                   (ex-info "Writer is shut down (its connection was released before it started); release and reconnect."
+                            {:type :writer-shut-down})))
                 ;; needs-reload? — has our previous batch committed, so the head
                 ;;   must be re-read before applying anything else? INVARIANT:
                 ;;   needs-reload? is true exactly when pending is 0, so a failed
@@ -361,6 +362,7 @@
                   (if (and #?(:clj shared? :cljs wait-for-commit?)
                            (pos? pending)
                            (or #?(:cljs buffered?) (>= pending max-batch)
+                               (pos? (count retry-queue-buffer))
                                (zero? (count transaction-queue-buffer))))
                     (do
                       ;; One signal per COMMITTED TRANSACTION, so this balances
@@ -454,7 +456,8 @@
                               ;; the head; the rest chain onto it, exactly as the
                               ;; streaming path chains onto :db-after. See
                               ;; MAX_SHARED_WRITER_BATCH for why that is sound.
-                              old (if (or (not shared?) (not needs-reload?))
+                              old (if (or (not shared?) (not needs-reload?)
+                                          #?(:cljs (= :released @(:wrapped-atom connection))))
                                     old
                                     (try (let [reloaded (<?- (w/reload-branch-head old false))]
                                            #?(:clj (if avet-runtime
@@ -492,16 +495,9 @@
                               ;; The head cid `old` was applied to. Handed to the
                               ;; commit loop so commit! records the right parent
                               ;; without reading the head a SECOND time.
-                              ;; It doubles as the BATCH BOUNDARY MARKER: set on
-                              ;; the first transaction of a batch, nil on every
-                              ;; chained one. nil tells the commit loop "your own
-                              ;; previous commit is my parent" — which it is, since
-                              ;; a chained transaction is only enqueued after the
-                              ;; one before it, and the tx loop reads no head in
-                              ;; between. Recording the batch's head cid on all of
-                              ;; them instead would make each commit in the batch
-                              ;; claim the SAME parent, orphaning every commit but
-                              ;; the last.
+                              ;; Stamp only the opener. Later groups inherit
+                              ;; the previous commit or its rejection. The
+                              ;; boundary flag is independent of a nil cid.
                               head-cid (when (and shared? needs-reload?)
                                          (get-in old [:meta :datahike/commit-id]))
                               ;; The konserve revision the head was read at, for the
@@ -520,6 +516,8 @@
                                       ;; also the more useful one, so the
                                       ;; unknown-op check below is skipped rather
                                       ;; than delivering a second error nobody sees.
+                                      #?(:cljs (when (= :released @(:wrapped-atom connection))
+                                                 (throw (ex-info "Connection released" {:type :writer-shut-down}))))
                                       (if reload-failed?
                                         :error
                                         (do
@@ -684,7 +682,8 @@
                                                 ;; defaults to a large number.
                                                 (when (and (pos? retries)
                                                            (contains? retryable-ops op))
-                                                  invocation)]))
+                                                  invocation)
+                                                (and shared? needs-reload?)]))
                                     (do #?(:clj (when-let [token (::avet-install-token res)]
                                                   (avet-coordinator/abort-install! avet-coordinator token true)))
                                         (put! callback
@@ -748,25 +747,11 @@
               ;; empty channel of pending transactions
                       (log/trace :datahike/batch-commit {:batch-size (count txs)})
               ;; commit latest tx to disk
-                      (let [;; FIRST, not peek: only a batch's opening
-                            ;; transaction carries a cid, and it is the parent of
-                            ;; the commit we are about to make. The chained ones
-                            ;; carry nil and mean "you committed my parent
-                            ;; yourself" — which is `last-cid`. A drained group
-                            ;; can never put a stamped transaction after a nil
-                            ;; one: the transaction loop does not enqueue a new
-                            ;; batch until the previous one is confirmed durable.
-                            last-cid (if-not shared?
-                                       last-cid
-                                       (or (nth (first txs) 2 nil) last-cid))
-                            ;; Same source as last-cid: the batch's opening
-                            ;; transaction carries the revision it was applied to.
-                            ;; A chained one carries nil, which is correct — the
-                            ;; commit that precedes it in this batch moved the head,
-                            ;; so its own revision is stale by construction and the
-                            ;; commit loop re-reads (see below).
-                            head-rev (when shared?
-                                       (or (nth (first txs) 3 nil) last-rev))
+                      (let [;; A fresh head can legitimately have no revision or
+                            ;; commit id. Mark the boundary independently of both.
+                            fresh? (nth tx 5)
+                            last-cid (if fresh? (nth tx 2) last-cid)
+                            head-rev (when shared? (if fresh? (nth tx 3) last-rev))
                             db (:db-after (first (peek txs)))
                             ;; Check for merge parents (set by merge-writer!)
                             merge-parents (get-in db [:meta :datahike/merge-parents])
@@ -776,13 +761,19 @@
                                  db)
                             build-cleanup-complete? (atom false)]
                         (try
-                          (let [_ (when @writer-down?
+                          (when fresh? (vreset! rejected-batch nil))
+                          (let [_ (when-let [failure @rejected-batch] (throw failure))
+                                _ (when (or @writer-down?
+                                            #?(:cljs (= :released @(:wrapped-atom connection))))
                                     (throw (ex-info "Writer is shut down; dependent reports cannot commit."
                                                     {:type :writer-shut-down})))
                                 _ #?(:clj (check-avet-installs! avet-coordinator txs) :cljs nil)
                                 start-ts (get-time-ms)
                                 {{:keys [datahike/commit-id]} :meta
-                                 :as commit-db} (<?- (w/commit! db merge-parents false last-cid head-rev))
+                                 :as commit-db} #?(:clj (<?- (w/commit! db merge-parents false last-cid head-rev))
+                                                   :cljs (dt/delivered!
+                                                          (<?- (w/commit! db merge-parents false last-cid head-rev))
+                                                          {:op :commit/result}))
                                 commit-time (- (get-time-ms) start-ts)
                                 ;; Finalize once, then hand these SAME report
                                 ;; values to both the durable-batch listener and
@@ -821,7 +812,11 @@
                             #?(:clj
                                (doseq [[tx-report _] txs]
                                  (capture/finish! journal-owner tx-report)))
-                            (reset! connection commit-db)
+                            ;; A final release can run during an asynchronous
+                            ;; commit. Deliver its result without reviving the handle.
+                            #?(:clj (reset! connection commit-db)
+                               :cljs (when-not (= :released @(:wrapped-atom connection))
+                                       (reset! connection commit-db)))
                             ;; This is the one exact durable-commit boundary. A
                             ;; drained group may contain many transaction reports,
                             ;; but commit! wrote one immutable commit and flipped
@@ -852,6 +847,7 @@
                               (>! callback tx-report)))
                           (catch #?(:clj Throwable :cljs js/Error) e
                             #?(:clj (reject-avet-installs! avet-runtime avet-coordinator transaction-queue txs))
+                            (when shared? (vreset! rejected-batch e))
                             (cond
                               ;; NOT FATAL, and NOT RETRIED. The connection demands
                               ;; fencing and this head has no revision to fence
@@ -882,11 +878,8 @@
                               ;; chained transaction was applied to the previous
                               ;; one's :db-after, so if the first never became
                               ;; durable the rest descend from a db that never
-                              ;; existed. Later groups of the same batch carry a
-                              ;; nil stamp and fall back to the threaded revision,
-                              ;; which is now stale, so they fail the same way —
-                              ;; which is the outcome we want, reached without a
-                              ;; special case.
+                              ;; existed. Later groups inherit this rejection
+                              ;; even if the connection has no cached revision.
                               ;;
                               ;; `connection` is deliberately NOT reset: nothing was
                               ;; committed, so the db this writer holds is still the
@@ -959,7 +952,7 @@
                             ;; never delivered. That is a silent permanent hang, so
                             ;; the queued invocations get the fatal error instead.
                                 (close! retry-queue)
-                                #?(:clj (fail-queued-invocations! retry-queue e))
+                                (fail-queued-invocations! retry-queue e)
                                 (doseq [[_ callback] txs]
                                   (put! callback e))
                                 (log/error :datahike/writer-shutdown {:error e})
@@ -1026,12 +1019,12 @@
 
 #?(:cljs
    (def ^:no-doc suspendable-transact
-     ;; Exercise the candidate through the ordinary operation map until it
-     ;; can replace the built-in transact! without changing accepted inputs.
+     ;; This operation owns its queue turn until the expression completes.
+     ;; Ordinary channel-returning operations still run in the background.
      (with-meta w/transact-async {::suspendable true})))
 
 ;; public API to internal mapping
-(def default-write-fn-map {'transact!     (with-tx-pred w/transact!)
+(def default-write-fn-map {'transact!     #?(:clj (with-tx-pred w/transact!) :cljs suspendable-transact)
                            'load-entities (with-tx-pred w/load-entities)
                            ;; import-internal; see writing/load-entities-migrating
                            'load-entities-migrating (with-tx-pred w/load-entities-migrating)

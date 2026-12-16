@@ -521,11 +521,14 @@
     ;; Kabel owns fence -> subscription drain -> registry lease ->
     ;; native close. Never close its store before asynchronous drain.
     nil
-    (do
-      (w/shutdown (:writer db))
-      ;; Release the underlying store to clean up resources (memory registry, etc.).
-      ;; Native store decoders are lexical and own no wire-registry lease.
-      (ks/release-store (get-in db [:config :store]) (:store db))
+    (let [drained (w/shutdown (:writer db))]
+      ;; An IndexedDB handle must outlive the writer's last pending commit.
+      #?(:clj (ks/release-store (get-in db [:config :store]) (:store db))
+         :cljs (go
+                 (when drained (<! drained))
+                 (let [result (<! (ks/release-store (get-in db [:config :store]) (:store db)))]
+                   (when (instance? js/Error result)
+                     (log/warn :datahike/store-release-failed {:error result})))))
       nil)))
 
 (defn- discard-unpublished!
