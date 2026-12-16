@@ -23,12 +23,13 @@
             [datahike.config :as dc]
             [datahike.schema-cache :as sc]
             [datahike.online-gc :as online-gc]
+            [datahike.store-header :as sh]
             [konserve.core :as k]
             [konserve.store :as ks]
             [replikativ.logging :as log]
             [hasch.core :refer [uuid squuid]]
             [hasch.platform]
-            [clojure.core.async :as async :refer [go put!]]
+            [clojure.core.async :as async :refer [go put! <!]]
             [superv.async #?(:clj :refer :cljs :refer-macros) [go-try- <?-]]
             [konserve.utils :refer [#?(:clj async+sync) multi-key-capable? *default-sync-translation*]
              #?@(:cljs [:refer-macros [async+sync]])]))
@@ -1567,17 +1568,47 @@
                     ;; Store exists, now check if it contains a database
                     (let [raw-store (<?- (ks/connect-store store-config {:sync? false}))
                           store (ds/add-cache-and-handlers raw-store config)
-                          stored-db (<?- (k/get store :db nil {:sync? false}))]
+                          ;; Existence only: the head is not decoded, so this
+                          ;; answers for a store of any format. A store whose
+                          ;; creation stopped after the header (created but
+                          ;; empty) holds no head and reports false, so the
+                          ;; usual exists?-then-create finishes it.
+                          head? (<?- (k/exists? store :db {:sync? false}))]
                       ;; Release store and await completion
                       (<?- (ks/release-store store-config store {:sync? false}))
-                      (some? stored-db))
+                      head?)
                     ;; Store doesn't exist, so database doesn't exist
                     false))
                 (catch #?(:clj Exception :cljs js/Error) e
                   e))))
     p))
 
-(defn -create-database* [config deprecated-config]
+(defn- check-finishing-creation!
+  "A create that finds a header but no head finishes a creation that stopped
+   after the header was written. It may do so only with the settings and the
+   required capabilities that header holds."
+  [existing intended store-config]
+  (let [mismatch (cond-> {}
+                   (not= (:settings existing) (:settings intended))
+                   (assoc :settings {:header (:settings existing) :config (:settings intended)})
+                   (not= (:required-capabilities existing) (:required-capabilities intended))
+                   (assoc :required-capabilities {:header (:required-capabilities existing)
+                                                  :requested (:required-capabilities intended)}))]
+    (when (seq mismatch)
+      (throw (ex-info (str "This store was created with different settings, and its creation "
+                           "stopped before the first branch head was written. Create it again "
+                           "with the same configuration, or delete it first.")
+                      {:error :datahike.store/header-settings-mismatch
+                       :type :db-already-exists
+                       :mismatch mismatch
+                       :config store-config})))))
+
+(defn -create-database*
+  "Create a database. `create-opts` is internal: `:required-capabilities`, the
+   application capabilities the store header requires (see
+   `create-database-requiring`)."
+  ([config deprecated-config] (-create-database* config deprecated-config nil))
+  ([config deprecated-config create-opts]
   (go-try-
    (let [opts {:sync? false}
          ;; Value-size caps are OPT-IN. Resolve the `:value-caps :default` preset
@@ -1594,12 +1625,24 @@
                             "them, or :max-string-length 0 to stay unbounded and silence this.")))
          {:keys [keep-history?] :as config} (dc/apply-default-value-caps loaded-config)
          _ (online-gc/assert-safe-config! config)
+         ;; Every database created by this code has a store header, and online
+         ;; GC is disabled on such stores.
+         _ (online-gc/refuse-on-headered-store! config)
+         required (sh/check-required-capabilities!
+                   (or (:required-capabilities create-opts) #{}))
          store-config (:store config)
          raw-store (<?- (ks/create-store store-config opts))
+         ;; The header first, through the raw store: no Datahike handler is
+         ;; needed to read it, and nothing else is decoded before it is checked.
+         existing-header (<?- (sh/read-header raw-store opts))
+         _ (when existing-header (sh/check-header! existing-header))
+         _ (when (and (nil? existing-header)
+                      (<?- (sh/legacy-store? raw-store :db opts)))
+             ;; A 0.8 store: refused, and no header is written into it.
+             (throw (sh/legacy-store-error store-config)))
          config (ds/with-default-compressor config raw-store)
          store (ds/add-cache-and-handlers raw-store config)
-         stored-db (<?- (k/get store :db nil opts))
-         _ (when stored-db
+         _ (when (<?- (k/exists? store :db opts))
              (log/raise "Database already exists."
                         {:type :db-already-exists :config store-config}))
          {:keys [eavt aevt avet temporal-eavt temporal-aevt temporal-avet
@@ -1658,6 +1701,16 @@
          ;; RE-created after delete-database can still have a background collector
          ;; running against it from a previous connection.
          gc-store-id (ds/canonical-store-id store store-config)
+         intended-header (sh/make-header config (:datahike/version meta) required)
+         ;; The store header, create-if-absent, before anything else is
+         ;; written. A header already there is from a creation that stopped
+         ;; before its first head (or a concurrent creator); it is kept, never
+         ;; written a second time, and this create finishes the database only
+         ;; with the settings it holds.
+         header (if existing-header
+                  existing-header
+                  (sh/check-header! (<?- (sh/write-header! store intended-header opts))))
+         _ (check-finishing-creation! header intended-header store-config)
          gc-token (guard/writing! gc-store-id)]
      (try
        ;; schema-meta-key = (uuid schema-meta) → content-addressed, immutable.
@@ -1692,7 +1745,19 @@
        (ks/release-store store-config store)
        config
        (finally
-         (guard/done! gc-store-id gc-token))))))
+         (guard/done! gc-store-id gc-token)))))))
+
+(defn ^:no-doc create-database-requiring
+  "EXPERIMENTAL, internal. Create a local database whose store header requires
+   the application capabilities `caps` (namespaced keywords, e.g.
+   `#{:pg-datahike/constraints}`), so that processes that do not understand them
+   refuse to open, write or collect it. Every capability must have been
+   declared understood in this process (`datahike.store-header/declare-understood!`).
+   Returns what `create-database` returns."
+  [config caps]
+  (let [p (dt/throwable-promise)]
+    (go (put! p (<! (-create-database* config nil {:required-capabilities (set caps)}))))
+    p))
 
 (defn -delete-database* [config]
   (go-try-

@@ -9,6 +9,7 @@
             [datahike.index.secondary :as sec]
             [datahike.schema :as schema]
             [datahike.store :as ds]
+            [datahike.store-header :as sh]
             [konserve.core :as k]
             [konserve.gc :refer [sweep!]]
             [replikativ.logging :as log]
@@ -498,6 +499,10 @@
                  cutoff-run? (cutoff? remove-before)
                  _ (when cutoff-run? (begin-cutoff! store-id))]
              (try
+               ;; The store header before anything else: a collector that does
+               ;; not know a required capability could miss an edge and delete
+               ;; live data (format note, section 11).
+               (<? S (sh/recheck! store {:sync? false}))
                (let [min-age-ms (or min-age-ms (default-min-age-ms config))
                  ;; Cutoff from konserve's monotonic write clock — the SAME
                  ;; source that stamps :last-write. Strictly increasing, so a
@@ -636,6 +641,7 @@
                      reachable (-> (apply set/union (map :reachable walked))
                                    (set/union (apply set/union (map :store-refs walked)))
                                    (conj :branches)
+                                   (conj sh/header-key)
                                    (conj roots/registry-key))
                      building-secondary? (boolean (some :building-secondary? walked))]
                  (log/trace :datahike/gc-reachable {:reachable-count (count reachable)
@@ -815,6 +821,10 @@
                (store-refs config schema ident-ref-map aevt taevt)
                #{})))))
 
+(defn- header-refusal? [x]
+  (and (instance? #?(:clj Throwable :cljs js/Error) x)
+       (= "datahike.store" (some-> (:error (ex-data x)) namespace))))
+
 (defn start-background-gc!
   "Runs `gc-storage!` on `conn`'s database periodically in the background and
    returns a zero-arg stop function. EXPERIMENTAL.
@@ -839,8 +849,9 @@
                           pruned from the commit graph each cycle (ranged GC);
                           default nil keeps all history.
 
-   Errors in a cycle are logged and the loop continues; stop with the
-   returned function."
+   Errors in a cycle are logged and the loop continues, except a refusal by
+   the store header check (`datahike.store-header/recheck!`), which is logged
+   once and ends the loop. Stop it with the returned function."
   ([conn] (start-background-gc! conn {}))
   ([conn {:keys [interval-ms history-window-ms]
           :or {interval-ms 300000}}]
@@ -854,8 +865,17 @@
                                      (long history-window-ms)))
                                  (#?(:clj Date. :cljs js/Date.) 0))
                  res (async/<! (gc-storage! @conn remove-before))]
-             (if (instance? #?(:clj Throwable :cljs js/Error) res)
-               (log/warn :datahike/background-gc-error {:error res})
-               (log/debug :datahike/background-gc-cycle {:swept (count res)})))
-           (recur))))
+             (cond
+               ;; A store header this process cannot collect under does not
+               ;; change by retrying: stop rather than warn every cycle.
+               (header-refusal? res)
+               (log/error :datahike/background-gc-stopped {:error res})
+
+               (instance? #?(:clj Throwable :cljs js/Error) res)
+               (do (log/warn :datahike/background-gc-error {:error res})
+                   (recur))
+
+               :else
+               (do (log/debug :datahike/background-gc-cycle {:swept (count res)})
+                   (recur)))))))
      (fn stop-background-gc! [] (async/close! stop-ch) :stopped))))

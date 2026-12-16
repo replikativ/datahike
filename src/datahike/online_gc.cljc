@@ -23,6 +23,7 @@
             [konserve.utils :as ku :refer [multi-key-capable?]]
             [datahike.gc-guard :as guard]
             [datahike.gc-roots :as roots]
+            [datahike.store-header :as sh]
             #?@(:clj  [[clojure.core.cache.wrapped :as wrapped]]
                 :cljs [[cljs.cache.wrapped :as wrapped]])
             [replikativ.logging :as log]
@@ -179,6 +180,37 @@
                     :config    config}))))
   config)
 
+(def ^:private headered-store-message
+  (str "Online GC (address recycling) is disabled on stores with a store header (the 0.9 format)."
+       " Collect with offline GC: (datahike.gc/start-background-gc! conn {:history-window-ms ...})"
+       " or d/gc-storage."))
+
+(defn refuse-on-headered-store!
+  "Refuse a `config` that enables online GC for a store with a store header.
+   Every database created by this version has one; online GC is removed before
+   0.9.0 (format note, section 8.1). No `:allow-unsafe-config` override."
+  [config]
+  (when (get-in config [:online-gc :enabled?])
+    (log/raise headered-store-message
+               {:error  :datahike.store/online-gc-disabled
+                :type   :datahike.store/online-gc-disabled
+                :remedy "Remove :online-gc from the config, or set :online-gc {:enabled? false}."}))
+  config)
+
+(defn- skip-headered
+  "0 with a warning when `store` has a store header. Reads the header's
+   existence, not the connection's memory of it: `online-gc!` and its
+   background loop can be handed any store."
+  [store sync?]
+  (if sync?
+    (when (k/exists? store sh/header-key {:sync? true})
+      (log/warn :datahike/ogc-skip-headered-store {:msg headered-store-message})
+      0)
+    (go-try-
+     (when (<?- (k/exists? store sh/header-key {:sync? false}))
+       (log/warn :datahike/ogc-skip-headered-store {:msg headered-store-message})
+       0))))
+
 (defn- skip-unsafe
   "0 with a warning when online GC would free nodes something else still names."
   [store]
@@ -227,6 +259,8 @@
     (if sync? 0 (go-try- 0))
     (if sync?
       ;; Synchronous mode
+      (if-let [skipped (skip-headered store true)]
+        skipped
       (let [branches (k/get store :branches nil {:sync? true})
             multi-branch? (> (count branches) 1)
             ;; A durable root pins a record older than the head; freed-address
@@ -285,9 +319,11 @@
                   (do
                     (log/debug :datahike/ogc-delete {:count (count to-recycle)})
                     (delete-freed-addresses! store to-recycle max-batch true))))
-              0))))
+              0)))))
       ;; Asynchronous mode
       (go-try-
+       (if-let [skipped (<?- (skip-headered store false))]
+         skipped
        (let [branches (<?- (k/get store :branches nil {:sync? false}))
              multi-branch? (> (count branches) 1)
              rooted? (seq (<?- (roots/live-roots store {:sync? false})))
@@ -329,7 +365,7 @@
                    (do
                      (log/debug :datahike/ogc-delete {:count (count to-recycle)})
                      (<?- (delete-freed-addresses! store to-recycle max-batch false)))))
-               0))))))))
+               0)))))))))
 
 (defn start-background-gc!
   "Start a background process that periodically runs online GC.
