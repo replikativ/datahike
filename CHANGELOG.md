@@ -6,6 +6,13 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **`:db.type/bigint` indexes order by value on ClojureScript** — a
+  JavaScript BigInt, which `:db.type/bigint` holds on ClojureScript and fress
+  reads a JVM BigInteger as, had no order of its own in `compare-value` and
+  was ranked by a hash that changes on every call, so its AVET order and
+  lookups were not stable. BigInts are now ordered by value, numbers among
+  them, and datoms holding one hash by value. (0.8.NNNN, [#TODO])
+
 - **Commit-graph dump** — *Experimental.* `export-graph-dump` writes every
   retained commit of a store — all branches, merges and pinned commits — as
   its difference to one exported parent, read from the commits' own trees,
