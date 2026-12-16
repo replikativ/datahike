@@ -27,10 +27,30 @@ charge of physical reads. The CLJS options arities of `IIndex` support both
 read modes. Share the logical planner, tuple operations, result shaping,
 pull frame machine and recursive traversal. Keep specialized direct
 cursor loops where suspending them would add costs to resident queries.
-A suspendable driver can expand a fused operation into scans and joins.
-When a plan cannot run this way, select the relational resolver before
-execution. A failed storage read must propagate without retrying the whole
-query through a different evaluator.
+
+### Where the two modes meet
+
+* `source-clause-body` interprets a source-qualified clause once the
+  source is known. Its head determines whether the body is a rule,
+  logical clause, pattern or binding. In CLJS, `execute/call-kind` lets
+  validation and execution agree on which calls can read a database.
+  Classification never invokes the user's function.
+* The planner chooses a driving scan and merge order for an entity
+  group. `plan/relation-ops` keeps the group for a driver that can fuse
+  it, or emits the same scan and ordered merges separately for a driver
+  that needs to suspend between reads. In either case attached predicates
+  run once, after the group binds their inputs. Both modes share the
+  translation between lookup inputs and scan slots.
+* A CLJS query context carries one execution scope. It restores the
+  resolver, planner setting, cancellation, resource limits and optional
+  route observer when work resumes. Storage receives only the read options.
+  A nested query can choose its own plan under the same policy.
+
+For example, a recursive rule that follows ordinary edges can use the
+planned fixpoint. A rule that needs a database read inside a round can
+instead require the relational resolver. Choose the route before running
+the physical operations. A failed storage read must propagate without
+retrying the whole query through a different evaluator.
 
 ## Alternatives considered
 

@@ -6,6 +6,10 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **Named query sources** — Source-qualified logical clauses now enforce
+  repeated variables in both list and vector form. For example,
+  `[$old not [?e :friend ?e]]` excludes only self-links. (0.8.NNNN, [#1285])
+
 - **Temporal queries** — Date-based `as-of` and `since` queries now respect
   backdated transactions, including joins and `get-else`. Queries combining
   a filtered source with another database honor the filter on both hosts.

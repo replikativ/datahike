@@ -61,6 +61,12 @@ collection and relation inputs, including input-only queries. A source can also 
 of rows. Each database resolves lookup refs against its own snapshot.
 Projecting the input variable keeps the caller's representation.
 
+Source-qualified clauses accept either an outer list or an outer vector.
+For example, `($old not [?e :friend ?e])` and `[$old not [?e :friend ?e]]`
+both exclude entities that are their own friend in `$old`. Keep function
+and predicate calls inside the clause in list form, as in
+`[$old (identity ?name) ?copy]`. Argument vectors keep their usual meaning.
+
 One existing ambiguity also applies to async reads. For a stored tuple
 shaped like `[:uid "u1"]` that later occupies an entity position, the
 planner normally treats the tuple as data. The reference batch matcher
