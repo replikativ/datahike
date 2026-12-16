@@ -322,13 +322,21 @@ export interface WithArgs {
 export interface QueryArgs {
   query: string | any[] | Record<string, any>;
   args?: any[];
+  'sync?'?: boolean;
   limit?: number;
   offset?: number;
 }
 
 export interface PullOptions {
   selector: any[];
-  eid: EntityId | EntityId[];
+  eid: EntityId;
+  'sync?'?: boolean;
+}
+
+export interface PullManyOptions {
+  selector: any[];
+  eids: EntityId[];
+  'sync?'?: boolean;
 }
 
 export type Index = ':eavt' | ':aevt' | ':avet';

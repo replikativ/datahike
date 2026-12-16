@@ -87,9 +87,9 @@
 ;; The read-only functions a query may call under every resolver, the
 ;; server's safe one included: a subquery, a pull, an index walk.
 (qr/install-datahike-fns!
- {'datahike.api/q           q
-  'datahike.api/pull        pull
-  'datahike.api/pull-many   pull-many
+ {'datahike.api/q           #?(:clj q :cljs dq/direct-q)
+  'datahike.api/pull        #?(:clj pull :cljs (dp/nested-pull false nil))
+  'datahike.api/pull-many   #?(:clj pull-many :cljs (dp/nested-pull true nil))
   'datahike.api/entity      entity
   'datahike.api/datoms      datoms
   'datahike.api/seek-datoms seek-datoms

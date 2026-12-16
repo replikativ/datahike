@@ -180,3 +180,65 @@
             (is (= :done (:item/status (d/entity updated id))))
             (is (= #{} (d/q missing updated marked)))
             (is (= #{[other-id]} (d/q missing updated other)))))))))
+
+(deftest indexed-boolean-pushdown-keeps-false-bounds
+  (let [db (d/db-with (db/empty-db {:flag {:db/index true}})
+                      [{:db/id 1 :flag false} {:db/id 2 :flag true}])]
+    (doseq [disabled? [true false]]
+      (binding [q/*disable-planner* disabled? q/*query-result-cache?* false]
+        (is (= #{[1]} (d/q '[:find ?e :where [?e :flag ?v] [(= ?v false)]] db)))
+        (is (= #{[2]} (d/q '[:find ?e :where [?e :flag ?v] [(= ?v true)]] db)))))))
+
+(deftest point-pushdown-preserves-other-conditions
+  (let [db (d/db-with (db/empty-db {:score {:db/index true}})
+                      [{:db/id 1 :score 2} {:db/id 2 :score 3}])]
+    (doseq [disabled? [true false]]
+      (binding [q/*disable-planner* disabled? q/*query-result-cache?* false]
+        (doseq [query ['[:find ?e ?v :where [?e :score ?v] [(= ?v 2)] [(= ?v 3)]]
+                       '[:find ?e ?v :where [?e :score ?v] [(>= ?v 3)] [(= ?v 2)]]
+                       '[:find ?e ?v :where [?e :score ?v] [(= ?v 2)] [(>= ?v 3)]]]]
+          (is (= #{} (d/q query db))))
+        (is (= #{[1 2]} (d/q '[:find ?e ?v :where [?e :score ?v] [(>= ?v 2)] [(= ?v 2)]] db)))))))
+
+(deftest projecting-away-the-attribute-can-collapse-rows
+  (let [db (d/db-with (db/empty-db)
+                      [{:db/id 1 :a "same" :b "same"}
+                       {:db/id 2 :a "next" :b "same"}
+                       {:db/id 3 :a "other" :b "same"}])]
+    (doseq [disabled? [true false]
+            [query n] [['[:find ?e ?v :where [?e _ ?v]] 5]
+                       ['[:find ?e :where [?e ?a "same"]] 3]
+                       ['[:find ?e ?a :where [?e ?a "same"]] 4]]]
+      (binding [q/*disable-planner* disabled? q/*query-result-cache?* false]
+        (is (= n (count (vec (d/q query db)))))
+        (is (= 2 (count (set (d/q {:query query :args [db] :limit 2})))))))))
+
+(deftest optional-lookup-needs-outer-entity
+  (let [db (query-db)
+        query '[:find ?e :where [?e :id _]
+                (or-join [?e] (and [(get-else $ ?e :flag true) ?f] [(= ?f false)])
+                         [?e :id "a4"])]]
+    (doseq [disabled? [true false]]
+      (binding [q/*disable-planner* disabled? q/*query-result-cache?* false]
+        (is (= #{[1] [3]} (d/q query db)))))))
+
+(deftest repeated-index-bounds
+  (let [db (d/db-with (db/empty-db {:flag {:db/index true} :name {:db/index true}})
+                      [{:db/id 1 :flag false :name "A"} {:db/id 2 :flag true :name "B"}])]
+    (doseq [disabled? [true false]
+            [attr lo hi] [[:flag false true] [:name "A" "B"]]
+            [a b] [[lo hi] [hi lo]]
+            [op expected] [['<= #{[1]}] ['>= #{[2]}]]]
+      (binding [q/*disable-planner* disabled? q/*query-result-cache?* false]
+        (is (= expected
+               (d/q [:find '?e :where ['?e attr '?v] [(list op '?v a)] [(list op '?v b)]] db)))))))
+
+(deftest predicate-errors-reach-caller-once
+  (doseq [disabled? [true false]]
+    (let [calls (atom 0)
+          check (fn [_] (swap! calls inc) (throw (ex-info "boom" {:reason ::failed})))]
+      (binding [q/*disable-planner* disabled? q/*query-result-cache?* false
+                qr/*symbol-resolver* {'app/check check}]
+        (is (= ::failed (try (d/q '[:find ?v . :where [?e :id ?v] [(app/check ?v)]] (query-db))
+                             (catch #?(:clj Exception :cljs :default) e (:reason (ex-data e))))))
+        (is (= 1 @calls))))))

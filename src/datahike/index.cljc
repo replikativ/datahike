@@ -17,6 +17,8 @@
 (def -count-slice di/-count-slice)
 (def -has-subtree-counts? di/-has-subtree-counts?)
 (def -rslice di/-rslice)
+(def -lookup-prefix di/-lookup-prefix)
+#?(:cljs (def -lookup-ge di/-lookup-ge))
 (def -flush di/-flush)
 (def -transient di/-transient)
 (def -persistent! di/-persistent!)

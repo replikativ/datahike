@@ -277,6 +277,19 @@ async function testPullAPI() {
     throw new Error('Pull many failed');
   }
   console.log(`  ✓ Pull many: ${pulledMany.length} entities`);
+
+  const assert = require('node:assert/strict');
+  const read = { 'sync?': false };
+  const request = d.q({ query: '[:find ?e . :where [?e :name "Alice"]]', args: [db], ...read });
+  assert.ok(request instanceof Promise);
+  assert.equal(await request, eid);
+  assert.deepEqual(await d.pull(db, { selector: [':name'], eid, ...read }), { name: 'Alice' });
+  assert.deepEqual(await d.pullMany(db, { selector: [':name'], eids: [eid, eid], ...read }),
+                   [{ name: 'Alice' }, { name: 'Alice' }]);
+  assert.deepEqual(await d.pullMany(db, { selector: [':name'], eids: [], ...read }), []);
+  await assert.rejects(d.pullMany(db, { selector: [':name'], eid: [eid], ...read }), /eids/);
+  assert.equal(await d.pull(db, { selector: [':name'], eid: 1234567, ...read }), null);
+  await assert.rejects(d.pull(db, { selector: [':name'], eid: [':name', 'Alice'], ...read }));
   
   d.release(conn);
   await d.deleteDatabase(config);

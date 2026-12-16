@@ -1,5 +1,6 @@
 (ns ^:no-doc datahike.tools
   (:require
+   [is.simm.partial-cps.async :as pa #?@(:cljs [:refer-macros [async+sync]] :clj [:refer [async+sync]])]
    [superv.async :refer [throw-if-exception-]]
    [clojure.core.async.impl.protocols :as async-impl]
    [clojure.string :as str]
@@ -393,27 +394,22 @@
            ~vars ~vsym]
        ~(generate [] pairs))))
 
-(defn- reduce-clauses
-  [resolver context clauses]
-  (loop [context context
-         clauses clauses
-         failed-clauses []]
-    (if (empty? clauses)
-      [context failed-clauses]
-      (let [[clause & clauses] clauses]
-        (if-let [next-context (resolver context clause)]
-          (recur next-context clauses failed-clauses)
-          (recur context clauses (conj failed-clauses clause)))))))
-
 (defn resolve-available
   "Run clauses to a fixed point. Return the context and the clauses still
-   waiting for a binding. A rule frame can resume them after its next call."
-  [resolver context clauses]
-  (loop [context context clauses clauses]
-    (let [[context pending] (reduce-clauses resolver context clauses)]
-      (if (or (empty? pending) (= (count pending) (count clauses)))
-        [context pending]
-        (recur context pending)))))
+   waiting for a binding. A rule frame can resume them after its next call.
+   A suspendable resolver returns an expression even for a deferred clause."
+  ([resolver context clauses]
+   (resolve-available resolver context clauses true))
+  ([resolver context clauses sync?]
+   (async+sync #?(:clj true :cljs sync?)
+               (loop [ctx context remaining (seq clauses) pending [] progress? false]
+                 (if remaining
+                   (if-let [result (pa/await (resolver ctx (first remaining)))]
+                     (recur result (next remaining) pending true)
+                     (recur ctx (next remaining) (conj pending (first remaining)) progress?))
+                   (if (and progress? (seq pending))
+                     (recur ctx (seq pending) [] false)
+                     [ctx pending]))))))
 
 (defn resolve-clauses [resolver context clauses]
   (let [[context pending] (resolve-available resolver context clauses)]

@@ -116,14 +116,18 @@
 (defn filter
   [db pred]
   {:pre [(dbu/db? db)]}
-  (vary-meta
-   (if (is-filtered db)
-     (let [^FilteredDB fdb db
-           orig-pred (.-pred fdb)
-           orig-db (.-unfiltered-db fdb)]
-       (FilteredDB. orig-db #(and (orig-pred %) (pred orig-db %)) (volatile! nil)))
-     (FilteredDB. db #(pred db %) (volatile! nil)))
-   assoc :datahike/secondary-filter-provenance :opaque))
+  (let [^FilteredDB fdb (when (is-filtered db) db)
+        orig-db (if fdb (.-unfiltered-db fdb) db)
+        orig-pred (when fdb (.-pred fdb))
+        combined (if orig-pred
+                   #(and (orig-pred %) (pred orig-db %))
+                   #(pred orig-db %))
+        ;; Capture the same source and short-circuit order in both modes.
+        ;; View metadata can be cleared without removing the predicate.
+        #?@(:cljs [combined (dbi/with-async-filter combined orig-pred pred orig-db)])]
+    (cond-> (vary-meta (FilteredDB. orig-db combined (volatile! nil))
+                       assoc :datahike/secondary-filter-provenance :opaque)
+      (::dbi/point-filter (meta db)) (vary-meta assoc ::dbi/point-filter true))))
 
 ; Changing DB
 

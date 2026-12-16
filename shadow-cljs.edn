@@ -15,6 +15,9 @@
            :output-to "target/out/node-test.js"
            :main datahike.test.nodejs-test/-main
            :compiler-options {:optimizations :advanced
+                              ;; This is a node-script target. Release builds otherwise
+                              ;; omit every deftest while the runner still exits green.
+                              :load-tests true
                               :infer-externs :auto
                               :elide-asserts false
                               :externs ["externs/node_fs.js"]
@@ -48,10 +51,30 @@
                               :warnings {:fn-deprecated false}
                               :closure-warnings {:useless-code :off}}}
           
+          ;; Opt-in read measurements. Kept out of the correctness suites.
+          :node-read-cost
+          {:target :node-script
+           :output-to "target/read-cost.js"
+           :main benchmark.node-read-cost/-main
+           :compiler-options {:optimizations :advanced
+                              :infer-externs :auto
+                              :externs ["externs/node_fs.js"]
+                              :warnings-as-errors true
+                              :closure-warnings {:useless-code :off}}}
+
+          :browser-read-cost
+          {:target :karma
+           :output-to "target/browser-read-cost.js"
+           :ns-regexp "^benchmark[.]browser-read-cost$"
+           :compiler-options {:optimizations :advanced
+                              :infer-externs :auto
+                              :warnings-as-errors true
+                              :closure-warnings {:useless-code :off}}}
+
           :browser-ci
           {:target :karma
            :output-to "target/browser-ci.js"
-           :ns-regexp "datahike.kabel.browser-integration-test"
+           :ns-regexp "^datahike[.](kabel[.]browser-integration-test|test[.](indexeddb-read-test|read-parity-test|query-merge-eq-test))$"
            :compiler-options {:optimizations :advanced
                               :infer-externs :auto
                               :elide-asserts false

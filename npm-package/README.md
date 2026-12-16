@@ -220,11 +220,11 @@ await d.createDatabase(config);
 const conn = await d.connect(config);
 ```
 
-The memory frontend is required: Datahike's query engine is synchronous, while
-browser S3 is asynchronous. Connection and shared-writer refreshes materialize
-the durable snapshot locally before returning it, after which `q`, `pull`, and
-the other read APIs remain synchronous over that immutable DB value. A bare
-`:s3` store is deliberately unsupported for browser Datahike.
+Keep the memory frontend. Transaction evaluation and direct reads still
+require synchronous access to index pages. Connecting populates the frontend
+from S3. [Suspendable reads](#suspendable-embedded-reads-experimental) can
+fetch a missing page after connection, but they do not make startup lazy.
+A bare `:s3` store is unsupported for browser Datahike.
 
 The bucket must provide strongly consistent object GET and LIST semantics,
 allow the browser origin through CORS, and expose the `ETag` response header.
@@ -234,11 +234,11 @@ or unusable conditional-write guarantee a connection error instead of silently
 risking lost updates. Keep the store ID stable when reopening a database. The
 regular `datahike` entry does not include S3 code.
 
-This direct-S3 mode is currently intended for small and medium databases. When
-another writer moves the head, the beta refresh path lists the durable store and
-copies only objects missing from the local tier; its remote request cost can
-therefore grow with the number of stored objects. Prefer a server-owned S3 store
-plus Kabel replication for large databases or sustained write contention.
+This direct-S3 mode is currently intended for small and medium databases.
+When another writer moves the head, persistent sorted indexes can refresh
+just the changed parts of the tree. The fallback for older indexes lists
+the durable store and copies missing objects. Prefer a server-owned S3
+store plus Kabel replication for large databases or sustained write contention.
 
 ### Configuration
 
@@ -304,6 +304,30 @@ await d.pull(db, [':name', ':age'], entityId);
 // Pull many entities
 await d.pullMany(db, ['*'], [id1, id2, id3]);
 ```
+
+### Suspendable embedded reads (experimental)
+
+The embedded API returns Promises. To allow a read to wait for missing
+index pages, set `'sync?': false` on the request object. For example, use
+the database value returned by `await d.db(conn)` with the following calls.
+
+```javascript
+const read = { 'sync?': false };
+const rows = await d.q({
+  query: '[:find ?e ?name :where [?e :name ?name]]',
+  args: [db],
+  ...read
+});
+const ids = rows.map(([id]) => id);
+const names = await d.pullMany(db, { selector: [':name'], eids: ids, ...read });
+if (ids.length) {
+  const person = await d.pull(db, { selector: [':name'], eid: ids[0], ...read });
+}
+```
+
+Keep the connection open until the reads settle. A synchronous storage
+probe can still block, including on a Node file store. The option applies
+to the embedded engine. The HTTP client uses the server's execution mode.
 
 ### Transactions
 

@@ -4,6 +4,7 @@
       :clj  [clojure.test :as t :refer        [is are deftest testing]])
    [datahike.api :as d]
    [datahike.db :as db]
+   [datahike.db.utils :as dbu]
    [datahike.query :as dq]
    [datahike.query.resolve :as qr])
   #?(:clj
@@ -483,6 +484,19 @@
       (is (= #{["none"]} (d/q '[:find ?v :where [(get-else $ [:uid "u101"] :nick "none") ?v]] db)))
       (is (= #{[[:nick "al"]]} (d/q '[:find ?v :where [(get-some $ [:uid "u100"] :nick) ?v]] db))))
 
+    (testing "get-some resolves each entity once across multiple attributes"
+      (let [lookup dbu/entid
+            calls (atom [])
+            get-some (get dq/built-ins 'get-some)]
+        (with-redefs [dbu/entid (fn
+                                  ([source eid]
+                                   (when (vector? eid) (swap! calls conj eid))
+                                   (lookup source eid nil))
+                                  ([source eid error-code] (lookup source eid error-code)))]
+          (is (= [:name "bob"] (get-some db [:uid "u101"] :nick :name :uid)))
+          (is (nil? (get-some db [:uid "unknown"] :nick :name)))
+          (is (= [[:uid "u101"] [:uid "unknown"]] @calls)))))
+
     (testing "lookup ref through :in"
       (is (= #{[[:uid "u100"] "al"]}
              (d/q '[:find ?e ?v :in $ ?e
@@ -550,11 +564,6 @@
      (is (= 42 (d/q '[:find ?x .
                       :where [(datahike.test.query-fns-test/sample-query-fn) ?x]])))))
 
-;; On cljs, <, >, <= and >= on strings and booleans throw "No protocol method
-;; CollectionOrder.-strictly-decreasing? defined for type string" (a cljs bug:
-;; src/datahike/query.cljc extends CollectionOrder to cljs `object`, which does
-;; not cover JS strings or booleans), so the :name and :married? cases are
-;; JVM-only until it is fixed.
 (deftest test-built-in-predicates-types
   (let [uuids (sort (repeatedly 3 #?(:clj #(UUID/randomUUID) :cljs random-uuid)))
         dates (map #(-> #?(:clj (Date.) :cljs (js/Date.)) .getTime (+ (* % 86400 1000))
@@ -577,14 +586,13 @@
                                   ['?e2 attr '?a2]
                                   ['(< ?a1 ?a2)]])
                            db))
-        :uuid :birthday :symbol #?(:clj :name) :age :group :collegues)
-      #?(:clj
-         (is (=  #{[1 2] [1 3] [1 4]}
-                 (d/q (into '[:find  ?e1 ?e2 :where]
-                            [['?e1 :married? '?a1]
-                             ['?e2 :married? '?a2]
-                             ['(< ?a1 ?a2)]])
-                      db))))
+        :uuid :birthday :symbol :name :age :group :collegues)
+      (is (=  #{[1 2] [1 3] [1 4]}
+              (d/q (into '[:find  ?e1 ?e2 :where]
+                         [['?e1 :married? '?a1]
+                          ['?e2 :married? '?a2]
+                          ['(< ?a1 ?a2)]])
+                   db)))
       (are [attr] (=  #{[1 2 3] [1 2 4]}
                       (d/q (into '[:find  ?e1 ?e2 ?e3 :where]
                                  [['?e1 attr '?a1]
@@ -593,16 +601,15 @@
                                   ['(< ?a1 ?a2 ?a3)]])
 
                            db))
-        :uuid :birthday :symbol #?(:clj :name) :age :group :collegues)
-      #?(:clj
-         (is (=  #{}
-                 (d/q (into '[:find  ?e1 ?e2 ?e3 :where]
-                            [['?e1 :married? '?a1]
-                             ['?e2 :married? '?a2]
-                             ['?e3 :married? '?a3]
-                             ['(< ?a1 ?a2 ?a3)]])
+        :uuid :birthday :symbol :name :age :group :collegues)
+      (is (=  #{}
+              (d/q (into '[:find  ?e1 ?e2 ?e3 :where]
+                         [['?e1 :married? '?a1]
+                          ['?e2 :married? '?a2]
+                          ['?e3 :married? '?a3]
+                          ['(< ?a1 ?a2 ?a3)]])
 
-                      db))))
+                   db)))
 
       (testing "greater"
         (are [attr] (=  #{[4 1] [3 1] [2 1] [4 2] [3 2]}
@@ -611,14 +618,13 @@
                                     ['?e2 attr '?a2]
                                     ['(> ?a1 ?a2)]])
                              db))
-          :uuid :birthday :symbol #?(:clj :name) :age :group :collegues)
-        #?(:clj
-           (is (=  #{[4 1] [3 1] [2 1]}
-                   (d/q (into '[:find  ?e1 ?e2 :where]
-                              [['?e1 :married? '?a1]
-                               ['?e2 :married? '?a2]
-                               ['(> ?a1 ?a2)]])
-                        db))))
+          :uuid :birthday :symbol :name :age :group :collegues)
+        (is (=  #{[4 1] [3 1] [2 1]}
+                (d/q (into '[:find  ?e1 ?e2 :where]
+                           [['?e1 :married? '?a1]
+                            ['?e2 :married? '?a2]
+                            ['(> ?a1 ?a2)]])
+                     db)))
         (are [attr] (=  #{[3 2 1] [4 2 1]}
                         (d/q (into '[:find  ?e1 ?e2 ?e3 :where]
                                    [['?e1 attr '?a1]
@@ -626,15 +632,14 @@
                                     ['?e3 attr '?a3]
                                     ['(> ?a1 ?a2 ?a3)]])
                              db))
-          :uuid :birthday :symbol #?(:clj :name) :age :group :collegues)
-        #?(:clj
-           (is (=  #{}
-                   (d/q (into '[:find  ?e1 ?e2 ?e3 :where]
-                              [['?e1 :married? '?a1]
-                               ['?e2 :married? '?a2]
-                               ['?e3 :married? '?a3]
-                               ['(> ?a1 ?a2 ?a3)]])
-                        db)))))
+          :uuid :birthday :symbol :name :age :group :collegues)
+        (is (=  #{}
+                (d/q (into '[:find  ?e1 ?e2 ?e3 :where]
+                           [['?e1 :married? '?a1]
+                            ['?e2 :married? '?a2]
+                            ['?e3 :married? '?a3]
+                            ['(> ?a1 ?a2 ?a3)]])
+                     db))))
 
       (testing "lesser-equal"
         (are [attr] (=  #{[1 2] [1 3] [1 4] [2 3] [2 4] [1 1] [2 2] [3 3] [3 4] [4 3] [4 4]}
@@ -643,14 +648,13 @@
                                     ['?e2 attr '?a2]
                                     ['(<= ?a1 ?a2)]])
                              db))
-          :uuid :birthday :symbol #?(:clj :name) :age :group :collegues)
-        #?(:clj
-           (is (=  #{[4 3] [2 2] [2 3] [3 3] [1 1] [3 4] [4 2] [1 4] [1 3] [2 4] [4 4] [1 2] [3 2]}
-                   (d/q (into '[:find  ?e1 ?e2 :where]
-                              [['?e1 :married? '?a1]
-                               ['?e2 :married? '?a2]
-                               ['(<= ?a1 ?a2)]])
-                        db))))
+          :uuid :birthday :symbol :name :age :group :collegues)
+        (is (=  #{[4 3] [2 2] [2 3] [3 3] [1 1] [3 4] [4 2] [1 4] [1 3] [2 4] [4 4] [1 2] [3 2]}
+                (d/q (into '[:find  ?e1 ?e2 :where]
+                           [['?e1 :married? '?a1]
+                            ['?e2 :married? '?a2]
+                            ['(<= ?a1 ?a2)]])
+                     db)))
         (are [attr] (=  #{[1 1 1] [1 1 2] [1 1 3] [1 1 4] [1 2 2] [1 2 3] [1 2 4] [1 3 3]
                           [1 3 4] [1 4 3] [1 4 4] [2 2 2] [2 2 3] [2 2 4] [2 3 3] [2 3 4]
                           [2 4 3] [2 4 4] [3 3 3] [3 3 4] [3 4 3] [3 4 4] [4 3 3] [4 3 4]
@@ -661,19 +665,18 @@
                                     ['?e3 attr '?a3]
                                     ['(<= ?a1 ?a2 ?a3)]])
                              db))
-          :uuid :birthday :symbol #?(:clj :name) :age :group :collegues)
-        #?(:clj
-           (is (=  #{[2 4 4] [3 2 4] [4 4 2] [1 4 3] [2 4 2] [2 2 4] [1 3 2] [4 3 2]
-                     [3 4 3] [4 4 3] [4 2 4] [3 4 2] [1 1 3] [1 3 4] [1 4 4] [2 3 2]
-                     [1 1 1] [2 2 2] [3 2 2] [3 3 3] [1 3 3] [3 2 3] [2 3 4] [4 3 4]
-                     [2 2 3] [4 3 3] [4 4 4] [1 2 3] [1 1 4] [2 3 3] [3 4 4] [1 1 2]
-                     [2 4 3] [3 3 4] [1 2 2] [1 2 4] [4 2 2] [4 2 3] [1 4 2] [3 3 2]}
-                   (d/q (into '[:find  ?e1 ?e2 ?e3 :where]
-                              [['?e1 :married? '?a1]
-                               ['?e2 :married? '?a2]
-                               ['?e3 :married? '?a3]
-                               ['(<= ?a1 ?a2 ?a3)]])
-                        db)))))
+          :uuid :birthday :symbol :name :age :group :collegues)
+        (is (=  #{[2 4 4] [3 2 4] [4 4 2] [1 4 3] [2 4 2] [2 2 4] [1 3 2] [4 3 2]
+                  [3 4 3] [4 4 3] [4 2 4] [3 4 2] [1 1 3] [1 3 4] [1 4 4] [2 3 2]
+                  [1 1 1] [2 2 2] [3 2 2] [3 3 3] [1 3 3] [3 2 3] [2 3 4] [4 3 4]
+                  [2 2 3] [4 3 3] [4 4 4] [1 2 3] [1 1 4] [2 3 3] [3 4 4] [1 1 2]
+                  [2 4 3] [3 3 4] [1 2 2] [1 2 4] [4 2 2] [4 2 3] [1 4 2] [3 3 2]}
+                (d/q (into '[:find  ?e1 ?e2 ?e3 :where]
+                           [['?e1 :married? '?a1]
+                            ['?e2 :married? '?a2]
+                            ['?e3 :married? '?a3]
+                            ['(<= ?a1 ?a2 ?a3)]])
+                     db))))
 
       (testing "greater-equal"
         (are [attr] (=  #{[4 1] [3 1] [2 1] [4 2] [3 2] [1 1] [2 2] [3 3] [3 4] [4 3] [4 4]}
@@ -682,14 +685,13 @@
                                     ['?e2 attr '?a2]
                                     ['(>= ?a1 ?a2)]])
                              db))
-          :uuid :birthday :symbol #?(:clj :name) :age :group :collegues)
-        #?(:clj
-           (is (=  #{[4 3] [2 2] [2 3] [3 3] [1 1] [3 4] [4 2] [4 1] [2 4] [3 1] [2 1] [4 4] [3 2]}
-                   (d/q (into '[:find  ?e1 ?e2 :where]
-                              [['?e1 :married? '?a1]
-                               ['?e2 :married? '?a2]
-                               ['(>= ?a1 ?a2)]])
-                        db))))
+          :uuid :birthday :symbol :name :age :group :collegues)
+        (is (=  #{[4 3] [2 2] [2 3] [3 3] [1 1] [3 4] [4 2] [4 1] [2 4] [3 1] [2 1] [4 4] [3 2]}
+                (d/q (into '[:find  ?e1 ?e2 :where]
+                           [['?e1 :married? '?a1]
+                            ['?e2 :married? '?a2]
+                            ['(>= ?a1 ?a2)]])
+                     db)))
         (are [attr] (=  #{[3 2 1] [4 2 1] [4 3 1] [4 3 2] [1 1 1] [2 1 1] [2 2 1] [2 2 2]
                           [3 1 1] [3 2 2] [3 3 1] [3 3 2] [3 3 3] [3 3 4] [3 4 1] [3 4 2]
                           [3 4 3] [3 4 4] [4 1 1] [4 2 2] [4 3 3] [4 3 4] [4 4 1] [4 4 2]
@@ -700,19 +702,18 @@
                                     ['?e3 attr '?a3]
                                     ['(>= ?a1 ?a2 ?a3)]])
                              db))
-          :uuid :birthday :symbol #?(:clj :name) :age :group :collegues)
-        #?(:clj
-           (is (=  #{[2 4 4] [2 3 1] [2 4 1] [3 2 4] [4 4 2] [3 4 1] [2 4 2] [2 2 4]
-                     [3 1 1] [4 3 2] [3 4 3] [4 4 3] [4 2 4] [3 4 2] [2 3 2] [4 4 1]
-                     [1 1 1] [2 2 2] [3 2 2] [3 3 3] [3 2 3] [4 2 1] [2 2 1] [4 3 1]
-                     [2 3 4] [4 3 4] [2 2 3] [3 3 1] [4 3 3] [4 4 4] [2 1 1] [4 1 1]
-                     [2 3 3] [3 4 4] [3 2 1] [2 4 3] [3 3 4] [4 2 2] [4 2 3] [3 3 2]}
-                   (d/q (into '[:find  ?e1 ?e2 ?e3 :where]
-                              [['?e1 :married? '?a1]
-                               ['?e2 :married? '?a2]
-                               ['?e3 :married? '?a3]
-                               ['(>= ?a1 ?a2 ?a3)]])
-                        db))))))))
+          :uuid :birthday :symbol :name :age :group :collegues)
+        (is (=  #{[2 4 4] [2 3 1] [2 4 1] [3 2 4] [4 4 2] [3 4 1] [2 4 2] [2 2 4]
+                  [3 1 1] [4 3 2] [3 4 3] [4 4 3] [4 2 4] [3 4 2] [2 3 2] [4 4 1]
+                  [1 1 1] [2 2 2] [3 2 2] [3 3 3] [3 2 3] [4 2 1] [2 2 1] [4 3 1]
+                  [2 3 4] [4 3 4] [2 2 3] [3 3 1] [4 3 3] [4 4 4] [2 1 1] [4 1 1]
+                  [2 3 3] [3 4 4] [3 2 1] [2 4 3] [3 3 4] [4 2 2] [4 2 3] [3 3 2]}
+                (d/q (into '[:find  ?e1 ?e2 ?e3 :where]
+                           [['?e1 :married? '?a1]
+                            ['?e2 :married? '?a2]
+                            ['?e3 :married? '?a3]
+                            ['(>= ?a1 ?a2 ?a3)]])
+                     db)))))))
 
 (deftest test-var-vs-var-predicate-not-pushed-into-index
   ;; A range/equality predicate over TWO variables is not an index bound. The

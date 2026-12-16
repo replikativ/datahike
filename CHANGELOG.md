@@ -18,6 +18,51 @@ When something is added, it's typically marked *Experimental*. When the API cont
   See [The commit-graph dump](doc/migration.md#the-commit-graph-dump-for-datahike-09).
   (0.8.NNNN, [#1286])
 
+- **Query statistics** — `query-stats` now returns only the public fields
+  `:query`, `:ret`, `:stats`, `:consts`, `:rules` and, when present,
+  `:count-fns?` and `:fn-counts`. Code that inspects additional execution
+  context keys should stop relying on them. (0.8.NNNN, [#1285])
+
+- **TypeScript pull options** — `PullOptions.eid` now accepts a single
+  `EntityId`. For multiple entities, change the options type to
+  `PullManyOptions` and pass `pullMany(db, { selector, eids: ids })`.
+  The positional form `pullMany(db, selector, ids)` is unchanged.
+  (0.8.NNNN, [#1285])
+
+- **Named query sources** — Source-qualified logical clauses now enforce
+  repeated variables in both list and vector form. For example,
+  `[$old not [?e :friend ?e]]` excludes only self-links. (0.8.NNNN, [#1285])
+
+- **Temporal queries** — Date-based `as-of` and `since` queries now respect
+  backdated transactions, including joins and `get-else`. When matching
+  transactions do not form a contiguous prefix or the timestamp log has
+  gaps, some joins can take longer. Queries combining
+  a filtered source with another database honor the filter on both hosts.
+  (0.8.NNNN, [#1285])
+
+- **Suspendable ClojureScript reads** — *Experimental.* Embedded callers can
+  pass `:sync? false` on the request map for `q`, `pull` and `pull-many` to
+  await cold index pages. This includes ordered bindings, disjunction,
+  negation, recursive rules with caller inputs and named sources, nested
+  queries and pulls, and reads through filtered, history, as-of, since
+  and valid-time views.
+  Applying `as-of` outside `valid-at` is rejected even after composing
+  filters or clearing markers.
+  See [supported reads and current limits](doc/cljs-support.md#suspendable-reads-experimental).
+  (0.8.NNNN, [#1285])
+
+- **Recursive rule calls** — Multi-source rule queries now handle lookup
+  inputs without passing unresolved vectors to entity scans. Intermediate
+  results respect constant arguments. A recursive call constrained to an
+  unreachable endpoint could previously return unrelated paths.
+  (0.8.NNNN, [#1285])
+
+- **Indexed predicate correctness** — Preserve `false` as an index bound
+  and check conflicting equality and range predicates on the same value.
+  When the projection drops the attribute, count distinct rows before
+  applying the query limit.
+  (0.8.NNNN, [#1285])
+
 - **Resumable streaming import** — *Experimental.* `import-db`,
   `import-source` and `import-from-datomic!` take `:resume? true`: each batch
   commits a small cursor in the same commit as its datoms, compare-and-set

@@ -13,7 +13,9 @@
    story and `mk-vt-pred`'s docstring for the supersession algorithm."
   (:require [datahike.db.interface :as dbi]
             [datahike.bitemporal.platform :as bp]
-            [datahike.datom]))
+            [datahike.datom :refer [datom-tx]]
+            [is.simm.partial-cps.async :as pa #?@(:cljs [:refer-macros [async+sync]]
+                                                  :clj [:refer [async+sync]])]))
 
 (defn- vt-meta-attrs
   "On an attribute-refs DB the schema attrs are stored as ref-eids;
@@ -26,54 +28,54 @@
     {:vf :db.valid/from
      :vt :db.valid/to}))
 
-(defn- tx-covers-at?
-  "Does the tx-entity `tx-id`'s vt-window contain `at`? Reads
-   `:db.valid/from` / `:db.valid/to` off the tx-entity. Missing
-   `:db.valid/from` is treated as -∞; missing `:db.valid/to` as +∞,
-   so non-vt-aware data passes through unchanged. Memoized via
-   `cover-cache` (tx-id → Boolean) — a `bp/mutable-map`."
-  [db tx-id at cover-cache]
-  (let [cached (bp/mget cover-cache tx-id)]
-    (if (some? cached)
-      cached
-      (let [{:keys [vf vt]} (vt-meta-attrs db)
-            tx-datoms (dbi/-datoms db :eavt [tx-id] (dbi/-search-context db))
-            vf-val (some (fn [^datahike.datom.Datom td]
-                           (when (= vf (.-a td)) (.-v td))) tx-datoms)
-            vt-val (some (fn [^datahike.datom.Datom td]
-                           (when (= vt (.-a td)) (.-v td))) tx-datoms)
-            ok? (and (or (nil? vf-val) (not (bp/date-after? vf-val at)))
-                     (or (nil? vt-val) (bp/date-after? vt-val at)))]
-        (bp/mput! cover-cache tx-id ok?)
-        ok?))))
+(defn- tx-matches?
+  "Cache the window decision only after the metadata read succeeds."
+  [db tx match? cache opts]
+  (async+sync #?(:clj true :cljs (nil? opts))
+              (if-some [hit (bp/mget cache tx)]
+                hit
+                (let [{:keys [vf vt]} (vt-meta-attrs db)
+                      rows (pa/await (dbi/datoms db :eavt [tx] #?@(:cljs [opts])))
+                      value (fn [a] (some (fn [^datahike.datom.Datom d]
+                                            (when (= a (.-a d)) (.-v d))) rows))
+                      ok? (match? (value vf) (value vt))]
+                  (bp/mput! cache tx ok?)
+                  ok?))))
 
-(defn- find-eav-winner
-  "Among all historical datoms about `(e, a, v)`, return the one whose
-   tx-id is the greatest AND whose tx-vt-window contains `at` — the
-   'supersession winner' for this fact at this valid-time. Returns
-   `nil` if no candidate. Implements bitemporal supersession at query time: the
-   topmost event at `(qvt, current-sys-time)` is the one whose tx-id
-   is highest among those covering `qvt`. Memoized via
-   `winner-cache` ([e a v] → Datom or ::miss)."
-  [db e a v at cover-cache winner-cache]
-  (let [k [e a v]
-        cached (bp/mget winner-cache k)]
-    (cond
-      (= cached ::miss) nil
-      (some? cached)    cached
-      :else
-      (let [datoms (dbi/-datoms db :eavt [e a v] (dbi/-search-context db))
-            winner (reduce
-                    (fn [w ^datahike.datom.Datom d]
-                      (if (tx-covers-at? db (datahike.datom/datom-tx d) at cover-cache)
-                        (if (or (nil? w)
-                                (> (datahike.datom/datom-tx d)
-                                   (datahike.datom/datom-tx ^datahike.datom.Datom w)))
-                          d w)
-                        w))
-                    nil datoms)]
-        (bp/mput! winner-cache k (or winner ::miss))
-        winner))))
+(defn- winner-tx
+  "Greatest visible transaction covering the point for this exact EAV.
+   Use the captured source so a transaction-time bound is respected."
+  [db ^datahike.datom.Datom d match? windows winners opts]
+  (async+sync #?(:clj true :cljs (nil? opts))
+              (let [key [(.-e d) (.-a d) (.-v d)]]
+                (if-some [hit (bp/mget winners key)]
+                  hit
+                  (let [rows (pa/await (dbi/datoms db :eavt key #?@(:cljs [opts])))
+                        winner (loop [xs (seq rows) best nil]
+                                 (if-let [row (first xs)]
+                                   (let [tx (datom-tx row)]
+                                     (recur (next xs)
+                                            (if (and (or (nil? best) (> tx best))
+                                                     (pa/await (tx-matches? db tx match? windows opts)))
+                                              tx best)))
+                                   best))]
+                    (bp/mput! winners key (or winner ::miss))
+                    winner)))))
+
+(defn- window-predicate [match? point?]
+  (let [windows (bp/mutable-map)
+        winners (when point? (bp/mutable-map))
+        test-row (fn [db d opts]
+                   (async+sync #?(:clj true :cljs (nil? opts))
+                               (let [tx (datom-tx d)]
+                                 (and (pa/await (tx-matches? db tx match? windows opts))
+                                      ;; A current scan already yielded the only live EAV.
+                                      ;; The outer scan decides this, including nested history.
+                                      (or (nil? winners)
+                                          #?@(:cljs [(::dbi/current-only? opts)])
+                                          (= tx (pa/await (winner-tx db d match? windows winners opts))))))))
+        pred (fn [db d] (test-row db d nil))]
+    #?(:clj pred :cljs (with-meta pred {::dbi/async-pred test-row}))))
 
 (defn mk-vt-pred
   "Build a `d/filter` predicate `(fn [db datom])` implementing
@@ -95,7 +97,7 @@
 
    Two caches:
      * `cover-cache` (tx-id → Boolean): one EAVT seek per unique tx.
-     * `winner-cache` ([e a v] → Datom): one EAVT seek per unique fact.
+     * `winner-cache` ([e a v] → tx): one EAVT seek per unique fact.
 
    The fast path for high-throughput vt queries is the
    `:datahike/valid-at` meta marker → `IValidTimeAware/-search-at-vt`
@@ -104,38 +106,20 @@
    semantically-correct fallback for paths that don't route through
    a secondary."
   [at]
-  (let [cover-cache  (bp/mutable-map)
-        winner-cache (bp/mutable-map)]
-    (fn vt-pred [db ^datahike.datom.Datom d]
-      ;; (datom-tx d) is always-positive (retractions store it negated).
-      (when (tx-covers-at? db (datahike.datom/datom-tx d) at cover-cache)
-        (when-let [^datahike.datom.Datom w
-                   (find-eav-winner db (.-e d) (.-a d) (.-v d) at
-                                    cover-cache winner-cache)]
-          (= (datahike.datom/datom-tx d)
-             (datahike.datom/datom-tx w)))))))
+  (window-predicate (fn [vf vt]
+                      (and (or (nil? vf) (not (bp/date-after? vf at)))
+                           (or (nil? vt) (bp/date-after? vt at))))
+                    true))
 
 (defn mk-vt-overlap-pred
   "Pred that admits a datom iff its tx's vt-window *overlaps*
    `[from, to)`. Open-ended `vt = nil` is treated as `+∞`; missing
    `vf` is `-∞`. The overlap condition is `(vf < to) AND (vt > from)`."
   [from to]
-  (let [cache (bp/mutable-map)]
-    (fn vt-overlap-pred [db ^datahike.datom.Datom d]
-      (let [tx-id (datahike.datom/datom-tx d)
-            cached (bp/mget cache tx-id)]
-        (if (some? cached)
-          cached
-          (let [{:keys [vf vt]} (vt-meta-attrs db)
-                tx-datoms (dbi/-datoms db :eavt [tx-id] (dbi/-search-context db))
-                vf-val (some (fn [^datahike.datom.Datom td]
-                               (when (= vf (.-a td)) (.-v td))) tx-datoms)
-                vt-val (some (fn [^datahike.datom.Datom td]
-                               (when (= vt (.-a td)) (.-v td))) tx-datoms)
-                ok? (and (or (nil? vf-val) (bp/date-before? vf-val to))
-                         (or (nil? vt-val) (bp/date-after? vt-val from)))]
-            (bp/mput! cache tx-id ok?)
-            ok?))))))
+  (window-predicate (fn [vf vt]
+                      (and (or (nil? vf) (bp/date-before? vf to))
+                           (or (nil? vt) (bp/date-after? vt from))))
+                    false))
 
 (defn mk-vt-during-pred
   "Pred that admits a datom iff its tx's vt-window is *fully
@@ -143,20 +127,8 @@
    `vt` fail (an unbounded interval can't be fully contained in a
    bounded one)."
   [from to]
-  (let [cache (bp/mutable-map)]
-    (fn vt-during-pred [db ^datahike.datom.Datom d]
-      (let [tx-id (datahike.datom/datom-tx d)
-            cached (bp/mget cache tx-id)]
-        (if (some? cached)
-          cached
-          (let [{:keys [vf vt]} (vt-meta-attrs db)
-                tx-datoms (dbi/-datoms db :eavt [tx-id] (dbi/-search-context db))
-                vf-val (some (fn [^datahike.datom.Datom td]
-                               (when (= vf (.-a td)) (.-v td))) tx-datoms)
-                vt-val (some (fn [^datahike.datom.Datom td]
-                               (when (= vt (.-a td)) (.-v td))) tx-datoms)
-                ok? (and (some? vf-val) (some? vt-val)
-                         (not (bp/date-before? vf-val from))
-                         (not (bp/date-after? vt-val to)))]
-            (bp/mput! cache tx-id ok?)
-            ok?))))))
+  (window-predicate (fn [vf vt]
+                      (and (some? vf) (some? vt)
+                           (not (bp/date-before? vf from))
+                           (not (bp/date-after? vt to))))
+                    false))

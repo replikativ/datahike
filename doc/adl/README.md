@@ -4,3 +4,5 @@ development process. Have a look [here](https://github.com/joelparkerhenderson/a
 
 See [template](./adr-XYZ-template.md) for the record.
 
+
+- [ADR-006 — Suspendable reads on embedded ClojureScript](adr-006-suspendable-reads.md)

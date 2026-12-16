@@ -11,13 +11,13 @@
 (def ^:private imported-types
   ["Connection" "ConnectOptions" "Database" "DatabaseConfig" "DatahikeUuid"
    "Datom" "EntityId" "GcOptions" "IndexLookupArgs" "IndexRangeArgs"
-   "Keyword" "Metrics" "PullOptions" "QueryArgs" "Schema" "Transaction"
+   "Keyword" "Metrics" "PullOptions" "PullManyOptions" "QueryArgs" "Schema" "Transaction"
    "TransactionReport" "UuidValue" "VersionRef" "WithArgs"])
 
 (defn- jsdoc [doc]
   (when doc
     (str "/**\n"
-         (str/join "\n" (map #(str " * " %) (str/split-lines (str/replace doc "*/" "*\\/"))))
+         (str/join "\n" (map #(str/trimr (str " * " %)) (str/split-lines (str/replace doc "*/" "*\\/"))))
          "\n */")))
 
 (defn- function-source [fn-name]

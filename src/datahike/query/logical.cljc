@@ -25,6 +25,11 @@
   "Source of unqualified scans while compiling a scoped subplan."
   '$)
 
+#?(:cljs
+   (def ^:dynamic *fuse-outer-scans?*
+     "Only fuse get-else and negation when the executor supports outer and anti merges."
+     true))
+
 (def ^:dynamic *source-plans*
   "Planning databases, resolved rules and literal arguments by source symbol."
   nil)
@@ -41,8 +46,10 @@
       (when (instance? DB origin) origin))
     :else nil))
 
-(defn planning-sources [sources]
-  (reduce-kv (fn [m source view] (assoc m source {:db (planning-db view)})) {} sources))
+(defn planning-sources
+  ([sources] (planning-sources sources planning-db))
+  ([sources basis]
+   (reduce-kv (fn [m source view] (assoc m source {:db (basis view)})) {} sources)))
 
 (defn source-db
   "An unqualified operator uses its lexical db. A qualified collection source
@@ -221,6 +228,9 @@
                   ;; Function binding → LBind (or LOptionalScan for get-else)
                   :function
                   (if (and (= 'get-else (:fn-sym ci))
+                           ;; A dynamic attribute must be evaluated per binding.
+                           (not (analyze/free-var? (nth (:args ci) 2 nil)))
+                           #?@(:cljs [*fuse-outer-scans?*])
                            (or (= '$ *implicit-source*) (= *implicit-source* (first (:args ci))))
                            ;; Preserve legacy `get-else` semantics: a nil
                            ;; default is rejected at runtime with
@@ -405,7 +415,8 @@
          foldable-nots
          (reduce
           (fn [acc not-entry]
-            (if (and (nil? (:ir-node not-entry))  ;; not already an IR node from AND flattening
+            (if (and #?@(:cljs [*fuse-outer-scans?*])
+                     (nil? (:ir-node not-entry))  ;; not already an IR node from AND flattening
                      (foldable-not? not-entry scan-groups bound-vars var->clause-idxs))
               (let [sub-ci (analyze/classify-clause (first (:sub-clauses (:ci not-entry))))
                     anti-scan (make-scan sub-ci nil)]
