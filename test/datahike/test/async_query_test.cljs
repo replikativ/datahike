@@ -314,25 +314,27 @@
         (is (= :entity-id/missing (-> (<! (cold/run expr)) :error ex-data :error)))))))
 
 (deftest-async physical-read-routes
-  (let [snapshot (cold/snapshot-db! (graph))
+  (let [db (graph)
+        snapshot (cold/snapshot-db! db)
         join '[:find ?n :where [?e :code "B"] [?e :name ?n]]]
-    (doseq [[query args expected route]
-            [[join [] #{["Beth"]} :planned]
-             [join [] #{["Beth"]} :planner-disabled]
+    (doseq [[query args expected routes]
+            [[join [] #{["Beth"]} [:planned]]
+             [join [] #{["Beth"]} [:planner-disabled]]
              ;; The recursive fixpoint cannot perform storage reads inside a round.
              ['[:find ?e :in $ % :where (reach ?e ?x)]
               ['[[(reach ?a ?b) [?a :friend ?b] [(get-else $ ?a :code false) ?v]]
                  [(reach ?a ?b) [?a :friend ?c] (reach ?c ?b)]]]
-              #{[1] [2]} :unsupported-plan]
-             ['[:find ?e :in $ % :where (reach 1 ?e)] [reach-rules] #{[1] [2] [3]} :planned]
-             ['[:find ?n :where [(q [:find ?x . :where [1 :name ?x]] $) ?n]] [] #{["Ada"]} :relational]]]
-      (let [routes (atom [])
-            reader (cold/restore-db snapshot)
-            run (binding [q/*on-read-route* #(swap! routes conj %)
-                          q/*disable-planner* (= :planner-disabled route)]
-                  (cold/run (d/q {:query query :args (into [(:db reader)] args) :sync? false})))]
-        (is (= {:value expected :inline? false} (<! run)) (pr-str query))
-        (is (= route (first @routes)) (pr-str [query @routes]))))))
+              #{[1] [2]} [:unsupported-plan]]
+             ['[:find ?e :in $ % :where (reach 1 ?e)] [reach-rules] #{[1] [2] [3]} [:planned]]
+             ['[:find ?n :where [?e :code "B"] [(q [:find ?x . :where [1 :name ?x]] $) ?n]] [] #{["Ada"]} [:relational :planned]]]
+            cold? [false true]]
+      (let [seen (atom [])
+            source (if cold? (:db (cold/restore-db snapshot)) db)
+            run (binding [q/*on-read-route* #(swap! seen conj %)
+                          q/*disable-planner* (= [:planner-disabled] routes)]
+                  (cold/run (d/q {:query query :args (into [source] args) :sync? false})))]
+        (is (= {:value expected :inline? (not cold?)} (<! run)) (pr-str query))
+        (is (= routes @seen) (pr-str [query cold? @seen]))))))
 
 (deftest-async ordinary-plans
   (let [db (graph)

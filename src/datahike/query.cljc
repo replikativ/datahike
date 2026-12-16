@@ -7328,18 +7328,26 @@
           out)))))
 
 #?(:cljs
+   (def ^:dynamic ^:no-doc *on-read-route*
+     "Diagnostic hook captured at request start. Called once at physical dispatch."
+     nil))
+
+#?(:cljs
    (defn- request-scope [cancel]
      ;; Dynamic bindings in CLJS last only until the current callback
      ;; returns. Bind each synchronous segment without leaking to its caller.
      (let [resolver qr/*symbol-resolver*
+           observe *on-read-route*
            disabled? *disable-planner*
            slots resource/*max-intermediate-slots*]
        ;; Scope lives on the query context. Only the storage options cross
        ;; into database operations, never the resolver or application policy.
-       {:read-opts (cond-> {:sync? false}
+       {:observe observe
+        :read-opts (cond-> {:sync? false}
                      cancel (assoc :check! #(check-cancel! cancel)))
         :within (fn [f & args]
                   (binding [qr/*symbol-resolver* resolver
+                            *on-read-route* observe
                             *disable-planner* disabled?
                             resource/*max-intermediate-slots* slots
                             qcancel/*cancel* cancel
@@ -7429,16 +7437,10 @@
           result)))))
 
 #?(:cljs
-   (def ^:dynamic ^:no-doc *on-read-route*
-     "Diagnostic hook captured at request start. Called once at physical dispatch."
-     nil))
-
-#?(:cljs
    (defn- async-relation
      [planned? db context query qin qfind find-elements all-vars result-arity order-spec
       offset limit qreturnmaps result-demand]
-     (let [{:keys [within read-opts]} (::scope context)
-           observe *on-read-route*
+     (let [{:keys [within read-opts observe]} (::scope context)
            disabled? *disable-planner*
            demand (when (and (instance? FindRel qfind) (not (:with query))
                              (empty? (:rels context)) (not qreturnmaps)
