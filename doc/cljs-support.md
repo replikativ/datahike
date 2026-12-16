@@ -227,41 +227,17 @@ does not abort an outstanding storage request. Async reads can still do
 substantial CPU work and materialize entire intermediate relations.
 This option does not change transaction or lazy entity access.
 
-## Experimental local writer
+## Transaction results
 
-On embedded ClojureScript, opt in when opening the local writer. This
-lets transaction evaluation wait for missing index pages. The public
-`transact!` API still returns a core.async channel. A transaction keeps
-its place in the writer queue across each wait.
+In embedded CLJS, `d/transact!` returns a channel. Check its value for a
+`js/Error` before using the transaction report. The JavaScript API rejects
+the corresponding Promise on failure. A failing `:initial-tx` also reports
+its error through `create-database`. The database may already exist because
+creation and initialization are separate commits.
 
-```clojure
-;; Inside a go block, using an existing database with a :score attribute.
-(let [cfg (assoc config :writer {:backend :self :async-transactions? true})
-      conn (<! (d/connect cfg {:sync? false}))]
-  (try
-    (let [result (<! (d/transact! conn [[:db/add 17 :score 42]]))]
-      (when (instance? js/Error result) (throw result))
-      (:tx-data result))
-    (finally (d/release conn))))
-```
-
-This first implementation supports additions, overwrites, simple entity
-maps, tempids, lookup refs in vector operations, and compare-and-swap.
-It updates current and history indexes and runs registered transaction
-predicates before commit. A failed attempt discards its own pending
-writes and page reclamation hints. Offline GC reclaims superseded pages.
-
-Use persistent sorted indexes without secondary indexes, tuple attributes
-or online GC. Schema changes, identity upserts in maps, tempid retries,
-retraction operations, purges, transaction functions and valid-time
-metadata are outside this subset. Unsupported operations return an
-error with `:error :transact/unsupported-async`. Release all connections
-to that database before changing the writer mode. The default writer,
-`d/with` and `d/db-with` still evaluate synchronously.
-
-A tiered store can serve missing pages during a write. Opening a
-connection may still populate the frontend. This option does not enable
-a direct IndexedDB connection or make application callbacks suspendable.
+The current local writer still needs synchronous index access during
+evaluation. The suspendable evaluator is under test and has no public
+configuration switch. See [writer compatibility](cljs-writer-compatibility.md).
 
 ## Node.js
 

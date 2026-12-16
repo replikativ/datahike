@@ -1,0 +1,104 @@
+(ns transaction-compatibility
+  "Run via bash dev/transaction_compatibility.sh. Each phase owns a fresh JVM."
+  (:require [clojure.edn :as edn]
+            [clojure.java.io :as io]
+            [clojure.java.shell :as sh]
+            [datahike.api :as d]))
+(def directory (System/getenv "CHECKDIR"))
+
+(defn check! [v context] (when-not v (throw (ex-info "Stored state mismatch" context))))
+
+(defn cfg [path i]
+  {:store {:backend :file :id (java.util.UUID/nameUUIDFromBytes (.getBytes (str "test-" i)))
+           :path (str directory "/" path "-" i)}
+   :index-config {:branching-factor 8} :store-cache-size 1 :schema-flexibility :write
+   :attribute-refs? (bit-test i 1) :keep-history? (odd? i) :fuse-index-roots? (bit-test i 2)})
+
+(def schema
+  (mapv #(merge {:db/cardinality :db.cardinality/one} %)
+        [{:db/ident :u :db/valueType :db.type/string :db/unique :db.unique/identity}
+         {:db/ident :score :db/valueType :db.type/long :db/index true}
+         {:db/ident :tag :db/valueType :db.type/long :db/index true :db/cardinality :db.cardinality/many}
+         {:db/ident :link :db/valueType :db.type/ref}
+         {:db/ident :child :db/valueType :db.type/ref :db/isComponent true}]))
+
+(defn facts [rows] (mapv (juxt :e :a :v :tx :added) rows))
+
+(defn snapshot [db]
+  {:basis (select-keys db [:max-eid :max-tx :op-count :hash :schema :ident-ref-map])
+   :indexes (into {} (for [k [:eavt :aevt :avet :temporal-eavt :temporal-aevt :temporal-avet]
+                           :let [tree (get db k)] :when tree] [k (facts (seq tree))]))})
+
+(defn write! [c n ops]
+  (let [parent (get-in @c [:meta :datahike/commit-id])
+        r (d/transact c {:tx-data ops :tx-meta {:db/txInstant (java.util.Date. (+ 2000000000000 n))}})]
+    ;; Default commit IDs include wall time. Check their identity within
+    ;; each run and compare every other field across independent runs.
+    (let [id (get-in r [:tx-meta :db/commitId])]
+      (check! (and (uuid? id) (not= parent id)
+                   (= id (get-in r [:db-after :meta :datahike/commit-id])
+                      (get-in @c [:meta :datahike/commit-id]))
+                   (= #{parent} (get-in r [:db-after :meta :datahike/parents])))
+              {:phase :commit :tx n :parent parent :head id}))
+    [(facts (:tx-data r)) (:tempids r) (dissoc (:tx-meta r) :db/commitId)]))
+
+(defn mutate! [c]
+  (let [score (if (get-in @c [:config :attribute-refs?]) (get-in @c [:ident-ref-map :score]) :score)
+        r [(write! c 3 [{:u "k1" :score 700} [:db/add 10002 :tag 99]])
+           (write! c 4 [[:db/add 10002 :score 999] [:db/add 10002 :score 2]])
+           (write! c 5 [[:db/add -1 :score 701] [:db/add -1 :u "k1"]])
+           (write! c 6 [[:db/add 10003 :child 10004] [:db/add 10005 :link 10004]])
+           (write! c 7 [[:db/retractEntity 10003] [:db.fn/retractAttribute 10002 :tag]])
+           (write! c 8 (mapv #(vector :db/retract (+ 10000 %) :tag %) (range 8 48)))
+           (write! c 9 [[:db.fn/cas 10001 score 701 702]])]
+        head (get-in @c [:meta :datahike/commit-id])
+        before (snapshot @c)
+        denied (try (write! c 10 [[:db/add 10002 :score 777] [:db.fn/cas 10001 score 0 703]]) nil
+                    (catch Exception e (:error (ex-data e))))]
+    (check! (= denied :transact/cas) {:rejected denied})
+    (check! (= head (get-in @c [:meta :datahike/commit-id])) {:phase :rejected-head})
+    (check! (= before (snapshot @c)) {:phase :denied})
+    (check! (= 702 (:v (first (d/datoms @c :eavt 10001 score)))) {:phase :score})
+    [r denied before]))
+
+(defn compare! [i phase actual]
+  (let [f (io/file directory (str i "-" phase ".edn"))]
+    (if (or (= "base" (first *command-line-args*))
+            (and (= "rollback" (first *command-line-args*)) (= "after-rollback" phase)))
+      (spit f (pr-str actual))
+      (check! (= actual (edn/read-string (slurp f))) {:phase phase :config i}))))
+
+(defn use-db! [i name f]
+  (let [c (d/connect (cfg name i))]
+    (try (f c) (finally (d/release c true)))))
+
+(defn execute! [phase i]
+  (case phase
+    "base" (do
+             (d/create-database (cfg "base" i))
+             (use-db! i "base" (fn [c]
+                                 (write! c 1 schema)
+                                 (write! c 2 (mapv #(hash-map :db/id (+ 10000 %) :u (str "k" %) :score % :tag [%]) (range 1 65)))))
+             (check! (zero? (:exit (sh/sh "cp" "-a" (get-in (cfg "base" i) [:store :path])
+                                          (get-in (cfg "trial" i) [:store :path])))) {:phase :copy})
+             (use-db! i "base" #(compare! i "report" (mutate! %)))
+             (use-db! i "base" #(compare! i "durable" (snapshot @%))))
+    "trial" (do
+              (use-db! i "trial" #(compare! i "report" (mutate! %)))
+              (use-db! i "trial" #(compare! i "durable" (snapshot @%))))
+    "rollback" (do (use-db! i "trial" #(do (compare! i "durable" (snapshot @%))
+                                           (write! % 11 [[:db/add 10001 :score 703]])))
+                   (use-db! i "trial" #(compare! i "after-rollback" (snapshot @%))))
+    "forward" (use-db! i "trial"
+                       (fn [c]
+                         (compare! i "after-rollback" (snapshot @c))
+                         (let [score (if (bit-test i 1) (get-in @c [:ident-ref-map :score]) :score)]
+                           (check! (= 703 (:v (first (d/datoms @c :eavt 10001 score))))
+                                   {:phase :rollback-write :config i})))))
+  (println :ok phase i) (flush))
+
+(try
+  (check! (seq directory) {:phase :missing-directory})
+  (doseq [i (range 8)] (execute! (first *command-line-args*) i))
+  (System/exit 0)
+  (catch Throwable e (.printStackTrace e) (System/exit 1)))
