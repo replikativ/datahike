@@ -321,9 +321,8 @@
                          :depends [prep]
                          :task (do
                                  (println "Compiling CLJS node tests...")
-                                 ;; `node-test` already compiles with advanced optimizations.
-                                 ;; `shadow-cljs release` DCEs cljs.test registrations for this
-                                 ;; node-script target, causing a false-green zero-test run.
+                                 ;; This task uses the development build. The release
+                                 ;; build keeps test registrations via :load-tests true.
                                  (shell "npx shadow-cljs compile node-test")
                                  (println "Running CLJS node tests...")
                                  (shell {:extra-env {"DATAHIKE_LOG_LEVEL" "off"}}
