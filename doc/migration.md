@@ -860,6 +860,12 @@ an aggregate difference, not a list of transactions.
    else among all;
 3. ties by commit id order.
 
+Rule 2 scores the candidates with the sizes of their fast (`psset/diff`)
+differences. Only when the winner's difference fails its digest are the
+candidates scored again with canonical differences. A fast difference that
+overstates a losing candidate's size is not noticed: the entry is still
+exact, but its base may not be the parent with the smallest difference.
+
 The branch a record names is a hint, not a proof of lineage: `branch!` writes
 no commit record, so the first commit on a new branch has a parent whose
 record names the branch it was forked from, and after a branch is deleted and
@@ -947,9 +953,11 @@ With a source (a connection, a database or a konserve store) it also
 - reads the source's branch registry and reports source heads the dump lacks
   and dump heads whose commit differs (`:heads`); and, when pins were exported
   (the manifest's `:pins?`), reads the source's live roots and reports pins the
-  dump lacks or that name another commit (`:pins`);
+  dump lacks or whose kind or commit differs (`:pins`);
 - compares every entry's identity, parents, recorded branch, metadata,
-  counters and schema with the source record. A source parent the dump lacks
+  counters and schema with the source record, and checks that record's
+  settings (history and temporal trees, commit graph, attribute refs, index)
+  against the store's. A source parent the dump lacks
   must be absent from the source: a key that holds something else is a
   finding, not a cut;
 - opens every Nth source commit (`:verify-every`, default 1000), and every
@@ -988,7 +996,10 @@ It fails, and writes no manifest, when a branch head moves or a branch appears
 or disappears, when a commit record or index node it needs is missing, when a
 root is lost, or when a collection with a cutoff (`gc-storage!` with
 `remove-before`) is running in this process when it starts or has started in
-this process by the time it publishes.
+this process by its last check. That last successful check before the rename
+is the boundary of the snapshot: a collection that registers, or a head that
+moves, after it is not seen, and cannot change the chunks, which are finished
+by then.
 
 **Collections in other processes are not seen.** The cutoff tracking is a
 counter in this JVM. A collection with a cutoff in another process can delete
@@ -1017,6 +1028,19 @@ while exporting.
   its hash left; it is reported, not exported. So is a value the secondary
   index cannot return or returns with a different hash. Any other failure to
   read one fails the export.
+* **`:db.type/store-ref` objects are not carried.** Such a datom holds the
+  content id of an object stored elsewhere (often under that id in the same
+  konserve store); the dump carries the id, not the object. By default
+  (`:store-refs :fail`) the export refuses a store when the schema of any
+  exported commit, not only the head's, has a store-ref attribute
+  (`:export/graph-store-ref-unsupported`, naming the attribute and a commit).
+  With `:store-refs :external` it exports, and the manifest declares
+  `:store-refs {:policy :external :attributes [..] :count n}`, `n` counting
+  the store-ref values the entries assert. The referenced objects must then be
+  moved separately: `datahike.gc/reachable-store-refs` lists the ones still
+  referenced, across branches and retained history, and `export-db` carries
+  the in-store ones of one branch in its `store-refs/` directory. The verifier
+  checks the declaration against the entries and returns it as `:store-refs`.
 * The dump copies what the store retains, including data a purge removed only
   from later commits. To have it gone, collect with a cutoff *before*
   exporting, as in [Erasing before you export](#erasing-before-you-export).

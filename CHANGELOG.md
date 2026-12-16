@@ -13,6 +13,8 @@ When something is added, it's typically marked *Experimental*. When the API cont
   `import-db` refuses such a dump by name. Each commit's running digest is
   checked against a digest of its own nodes, and `verify-graph-dump` checks
   a dump against its source store. JVM and persistent-sorted-set indexes only.
+  `:db.type/store-ref` objects are not carried: such stores are refused unless
+  exported with `:store-refs :external`.
   See [The commit-graph dump](doc/migration.md#the-commit-graph-dump-for-datahike-09).
   (0.8.NNNN, [#TODO])
 

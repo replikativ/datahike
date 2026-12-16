@@ -5148,6 +5148,15 @@
      :check-node-existence? true   confirm each new node in the store
      :on-canonical-retry   :report  or :fail on any canonical retry
      :on-unreadable-secondary :fail or :report its values as lost
+     :store-refs           :fail    or :external (see below)
+
+   **`:db.type/store-ref` objects are not carried**: the dump holds their
+   content ids only. With `:store-refs :fail` an exported commit whose schema
+   has such an attribute fails the export
+   (`:export/graph-store-ref-unsupported`); with `:external` the manifest
+   declares `:store-refs {:policy :external :attributes :count}` and the
+   objects must be moved separately (`datahike.gc/reachable-store-refs`;
+   `export-db` carries in-store ones for one branch).
 
    Returns the manifest. Its `:report` counts the edges cut and the
    `:db.secondary/only` values not exported, with the first 1000 of each, and
@@ -5187,7 +5196,9 @@
    rewrite of dump and checksums.
 
    Returns `{:ok? :source-comparison :entries :compared :checked :unavailable
-   :config :heads :pins :max-open :first-mismatch}`. `:source-comparison` is
+   :config :heads :pins :store-refs :max-open :first-mismatch}`; `:store-refs`
+   is the dump's declaration of the store-ref objects it names and does not
+   carry, checked against the entries. `:source-comparison` is
    `:complete`, `:incomplete` (some entry's source record unavailable) or
    `:none`. `:ok?` is false for differing settings, for an incomplete
    comparison unless `:allow-unavailable? true`, for a head that differs
