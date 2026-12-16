@@ -319,6 +319,11 @@
     (doseq [[query args expected route]
             [[join [] #{["Beth"]} :planned]
              [join [] #{["Beth"]} :planner-disabled]
+             ;; The recursive fixpoint cannot perform storage reads inside a round.
+             ['[:find ?e :in $ % :where (reach ?e ?x)]
+              ['[[(reach ?a ?b) [?a :friend ?b] [(get-else $ ?a :code false) ?v]]
+                 [(reach ?a ?b) [?a :friend ?c] (reach ?c ?b)]]]
+              #{[1] [2]} :unsupported-plan]
              ['[:find ?e :in $ % :where (reach 1 ?e)] [reach-rules] #{[1] [2] [3]} :planned]
              ['[:find ?n :where [(q [:find ?x . :where [1 :name ?x]] $) ?n]] [] #{["Ada"]} :relational]]]
       (let [routes (atom [])

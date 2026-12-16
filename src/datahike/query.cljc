@@ -353,7 +353,7 @@
               (constant-output-clause? clause) true
               (blank-rule-call? clause) true
               (repeated-var-rule-call? clause) true
-              (source-prefixed-clause? clause) (pattern-needs-rewrite? (vec (rest clause)))
+              (source-prefixed-clause? clause) (where-needs-normalization? [(source-clause-body clause)])
               (analyze/data-pattern? clause)  (pattern-needs-rewrite? clause)
               (and (seq? clause) (#{'not 'and 'or} (first clause)))
               (where-needs-normalization? (rest clause))
@@ -553,11 +553,11 @@
     (rewrite-rule-call clause fresh!)
 
     (source-prefixed-clause? clause)
-    (let [pattern (vec (rest clause))]
-      (if (and (analyze/data-pattern? pattern) (pattern-needs-rewrite? pattern))
-        (let [[pattern' preds] (rewrite-pattern pattern fresh!)]
-          (cons (into [(first clause)] pattern') preds))
-        [clause]))
+    ;; Keep a logical body's fresh variables inside the named scope. For a
+    ;; rewritten pattern the generated equality uses only bound values.
+    (let [[body & preds] (normalize-where-clause (source-clause-body clause) fresh!)
+          src (first clause)]
+      (cons (if (seq? body) (cons src body) (into [src] body)) preds))
 
     (analyze/data-pattern? clause)
     (if (pattern-needs-rewrite? clause)
@@ -7520,11 +7520,12 @@
                                 body (if src (source-clause-body c) c)]
                             (when (and implicit src) (vreset! reference? true))
                             (cond
-                              (and (nil? src) (vector? c) (not (analyze/data-pattern? c)))
-                              (let [[f & args] (first c)
+                              (and src (not (contains? sources src))) false
+                              (and (vector? body) (not (analyze/data-pattern? body)))
+                              (let [[f & args] (first body)
                                     kind (execute/call-kind f)]
-                                (when (#{:query :pull :pull-many} kind) (vreset! reference? true))
-                                (or (async-call? sources c kind)
+                                (when (or src (#{:query :pull :pull-many} kind)) (vreset! reference? true))
+                                (or (async-call? sources body kind)
                                     (and (fn? (get (:consts context) f))
                                          (not-any? source? args))))
                               (not (contains? sources source)) false

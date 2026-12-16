@@ -264,7 +264,12 @@
                ['[:find ?e :in $old :where [$old ?e :name _] ($old not [?e :friend 2])] #{[2] [3] [4] [5]}]
                ['[:find ?e :in $old :where [$old ?e :name _] ($old not-join [?e] [?e :friend 2])]
                 #{[2] [3] [4] [5]}]
-               ['[:find ?e :in $old :where ($old ?e :name "Ada")] #{[1]}]]]
+               ['[:find ?e :in $old :where ($old or [?e :friend ?e] [?e :name "Dana"])] #{[4]}]
+               ['[:find ?e :in $old :where [$old ?e :name _] ($old not [?e :friend ?e])] #{[1] [2] [3] [4] [5]}]
+               ['[:find ?e :in $old :where ($old ?e :name "Ada")] #{[1]}]
+               ['[:find ?e :where [$ ?e :code ?c] ($ (some? ?c))] #{[1] [2] [3]}]
+               ['[:find ?v :where [$ 2 :name ?n] ($ (identity ?n) ?v)] #{["Beth"]}]
+               ['[:find ?v :where [$ ?e :name "Dana"] ($ (get-else $ ?e :code false) ?v)] #{[false]}]]]
     (is (true? (<! (check-reads (graph)
                                 (for [[query result] cases
                                       spelling [vec identity]]
