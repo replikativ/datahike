@@ -801,6 +801,154 @@ This recipe reconstructs a database from its datoms, which is slower but can
 split via `export-transformed` (below). Use it when the target is meant to differ
 from the source, not when it is meant to match.
 
+## The commit-graph dump (for Datahike 0.9)
+
+**Experimental. JVM only.** `export-graph-dump` writes *every retained commit*
+of a store — all branches, merges, pinned commits — so that Datahike 0.9 can
+import the history with its shape. `export-db` writes one database value;
+this writes the graph. There is no graph import in 0.8: the dump is the
+boundary between the 0.8 and 0.9 storage formats (0.9 refuses to open a 0.8
+store and names this step), and 0.8's `import-db` refuses a graph dump by
+name.
+
+```clojure
+(require '[datahike.migrate :as m])
+
+(m/export-graph-dump conn "/backups/graph")          ; takes the CONNECTION
+(m/verify-graph-dump conn "/backups/graph" {:verify-every 100})
+;; => {:ok? true :entries 20004 :checked 202 :unavailable 0 ...}
+```
+
+### What the dump holds
+
+A directory: `manifest.edn` (format version 3, `:datahike.migrate/dump-kind
+:graph-dump`) and `entries-NNNNNN.cbor.gz` chunk files, each bound in the
+manifest by the SHA-256 of its raw bytes and its item count. The manifest
+holds the store's config, the branch heads, the pins, the root commits, the
+counts and the report; nothing per commit.
+
+The chunks are a stream of **entries, parents before children**. Each entry
+is a header item, data items, and an end item:
+
+| item | fields |
+|---|---|
+| `:commit` | `:id` (source commit id), `:base` (difference base), `:base-rule`, `:parents` (the other parents), `:branch` (the branch the record names), `:max-tx`, `:max-eid`, `:meta` (the commit's metadata), `:children` (how many exported commits name it as a parent), `:full?`, and `:schema`, the complete stored schema map, when it differs from the base's |
+| `:datoms` | `:index` (`:eavt` or `:temporal-eavt`), `:op` (`:add` or `:remove`), `:datoms`: up to `:part-size` stored five-tuples `[e a v tx added]`, the attribute as stored (an id under `:attribute-refs?`) |
+| `:secondary-only` | `:values`: `[hash value]` pairs, the current values of `:db.secondary/only` attributes the commit made current, read from its own secondary generation |
+| `:end` | `:counts`, and `:digest`, the state digest: the additive digests of the current and the temporal EAVT, the schema hash, `max-tx`, `max-eid` |
+
+A commit without an exported parent (the first commit, a commit whose parents
+are gone, every head of a `:commit-graph? false` store) carries its full
+state instead of a difference. Removals are meant to be read under the
+base's schema, additions under the commit's.
+
+Nothing is inferred from transactions. Each difference is read from the two
+commits' stored trees (`psset/diff`, which reads only the nodes that differ),
+so purges, noHistory overwrites, cardinality changes, `force-branch!`
+replacements and explicit transaction ids need no special case. The entry is
+an aggregate difference, not a list of transactions.
+
+**The difference base** is chosen by a fixed rule, recorded in the entry:
+1. the one parent whose record names the branch the commit's own record names
+   (the previous head of the branch it was written on);
+2. otherwise the parent with the smallest difference (datoms added and removed
+   in both indexes), among the parents on that branch if there are several;
+3. ties by commit id order.
+
+Any parent gives an exact difference; the base decides whose id map the 0.9
+importer continues.
+
+**What is exported.** Every commit reachable from the branch heads and from
+the durable pins and refs (`datahike.gc-roots`) that name a commit (`:pins?
+false` leaves the latter out). A keyword parent (`force-branch!` stores what
+it is given), a missing parent and a parent of a `:commit-graph? false` store
+are cut and listed under `:report :cut-edges`; a cycle fails the export.
+Several branch names on one commit give one entry.
+
+### Checks
+
+* **Two digests per commit.** The running digest (the base's, plus what was
+  added, minus what was removed) is compared with a digest computed from the
+  commit's own trees: per node, memoized by node address in a bounded LRU, so
+  the cost follows the nodes the commit wrote. A mismatch fails the export.
+  This catches a missed addition whose missed removal a later commit would
+  cancel, which a check at the heads alone cannot see.
+* **A full scan at every head and pin**, and at every Nth commit with
+  `:verify-every`.
+* **`verify-graph-dump`** checks a dump against the store it came from without
+  the exporter's difference path: it streams the dump once, checks each
+  chunk's hash and count, folds every entry onto its base's digest (keeping a
+  digest only for commits whose children are still to come) and compares it
+  with the digest the entry states; and it opens every Nth source commit by id
+  (`:verify-every`, default 1000), and every head, pin and root, and compares a
+  full scan of its current and temporal EAVT with the entry.
+
+### Consistency while it runs
+
+The export takes durable `:ref` roots on the captured heads and pins and
+releases them at the end, after their renewal loops have stopped. It fails,
+and writes no manifest, when a branch head moves or a branch appears or
+disappears, when a commit record or index node it needs is missing, when a
+root is lost, or when a collection with a cutoff (`gc-storage!` with
+`remove-before`) starts **in this process** meanwhile.
+
+What that does not cover: a cutoff collection in **another process** is only
+seen if it deletes something the export still has to read (it then fails as
+missing). A parent a cutoff removed before the walk reached it is
+indistinguishable from one collected earlier, and is reported as a cut edge.
+Run no collection with a cutoff while exporting.
+
+### Limits
+
+* Persistent-sorted-set indexes only (the default). Other indexes are refused;
+  export each branch with `export-db`.
+* AEVT and AVET are not written; the importer rebuilds them, and secondary
+  indexes.
+* A commit unrelated to its parent (a `force-branch!` of foreign content)
+  costs its full size: its trees share no node, so both are walked.
+* Trees written by a different persistent-sorted-set version than their
+  base's are compared by a scan of both sides, holding one side in memory.
+* One commit's difference is held in memory; a commit that rewrote millions of
+  datoms holds them all. A root's full state is streamed.
+* A `:db.secondary/only` value that was superseded before any exported commit
+  held it (inside one commit, or before the first exported commit) has only
+  its hash left; it is listed under `:report :secondary-only-unexported`, not
+  exported.
+* The dump copies what the store retains, including data a purge removed only
+  from later commits. To have it gone, collect with a cutoff *before*
+  exporting, as in [Erasing before you export](#erasing-before-you-export).
+
+### Cost and memory
+
+Memory holds the compact commit index (ids and parents in primitive arrays),
+one digest per commit whose children are still to come, the node digest
+cache (`:node-cache-size`, default 200 000 entries) and one commit's
+difference. Nothing grows with the database size.
+
+Measured on one machine (JVM, `:file` store, 2026-12-15), a database of
+200 023 current and 220 008 temporal datoms (60 000 entities bulk-loaded,
+then 20 000 one-datom commits; 20 014 commits in all):
+
+| | |
+|---|---|
+| export | 98.6 s, about 5 ms per commit |
+| one full scan of the current and temporal EAVT (warm) | 0.38 s, so the export costs about 260 scans |
+| dump | 4.5 MB gzip (35 MB raw), 100 076 items |
+| `verify-graph-dump`, default sampling (22 source scans) | 18.9 s |
+| commit index | 33 B per commit while emitting; 75 B per commit at its peak during the walk (arrays at doubling capacity) |
+| heap | 216 MB before, 272 MB at the highest sample during the export, most of it the node digest cache at 150 000 entries |
+
+Most of the time goes to the per-node digest: a commit that changes one
+datom rewrites a leaf, and every datom of a new leaf is hashed again.
+
+On a 20 000-commit linear history the heap after collection measured
+145.2 MB at commit 2 000 and 147.0 MB at commit 19 000, with one open commit
+throughout (`datahike.test.migrate-graph-dump-test`).
+
+A `:memory` store never stores its index nodes, so they have no addresses and
+`psset/diff` cannot prune: every difference walks both trees. The graph dump
+is meant for durable stores.
+
 ## Data protection (PII / right-to-erasure)
 
 **A `:history? true` export resurrects retracted data.** Retraction is not erasure
