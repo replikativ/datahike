@@ -755,3 +755,46 @@
           (is (= [:superseded] (map :reason un)))
           (is (= :doc/body (:attribute (first un)))))
         (finally (d/release conn) (d/delete-database cfg))))))
+
+;; ---------------------------------------------------------------------------
+;; memory shape
+
+(defn- heap-used
+  "Heap in use after collection, in bytes."
+  []
+  (System/gc) (System/gc)
+  (.getUsed (.getHeapMemoryUsage (java.lang.management.ManagementFactory/getMemoryMXBean))))
+
+(deftest memory-shape-of-a-long-linear-history
+  (testing "over a 20k-commit linear history the exporter holds the compact
+            index and nothing else that grows: measured, not assumed"
+    (let [cfg {:store {:backend :file :path (str (mfs/temp-dir! "dh-gd-mem-") "/db") :id (random-uuid)}
+               :keep-history? true :schema-flexibility :write}
+          _ (d/create-database cfg)
+          conn (d/connect cfg)
+          n 20000]
+      (try
+        (d/transact conn [{:db/ident :k :db/valueType :db.type/string :db/cardinality :db.cardinality/one
+                           :db/unique :db.unique/identity}
+                          {:db/ident :v :db/valueType :db.type/long :db/cardinality :db.cardinality/one}])
+        (dotimes [i n] (d/transact conn [{:k (str "e" (mod i 500)) :v i}]))
+        (let [samples (atom {:max-open 0 :max-cache 0})
+              man (m/export-graph-dump
+                   conn (temp-dir)
+                   {:node-cache-size 5000
+                    :progress-fn (fn [{:keys [phase done open node-cache]}]
+                                   (when (= :commit phase)
+                                     (swap! samples #(-> % (update :max-open max open)
+                                                         (update :max-cache max node-cache)))
+                                     (when (#{2000 (- n 1000)} done)
+                                       (swap! samples assoc done (heap-used)))))})
+              stats (::gd/stats (meta man))
+              {:keys [max-open max-cache]} @samples
+              growth (- (get @samples (- n 1000)) (get @samples 2000))]
+          (is (<= n (get-in man [:counts :commits]) (+ n 3)))
+          (is (<= max-open 1) "a linear history keeps one open commit")
+          (is (<= max-cache 5000) "the node cache is bounded")
+          (is (< (:bytes-per-commit stats) 64) (pr-str stats))
+          (is (< growth (* 32 1024 1024))
+              (str "heap grew by " growth " bytes between commit 2000 and " (- n 1000))))
+        (finally (d/release conn) (d/delete-database cfg))))))
