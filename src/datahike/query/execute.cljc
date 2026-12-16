@@ -3355,15 +3355,6 @@
                 (when (< write-i n)
                   (result-list-trim result-list write-i))))))))))
 
-(defn- binding-vars
-  "Extract the binding variable(s) from a binding form as a flat vector.
-   Handles scalar (?x), tuple ([?x ?y]), and nested forms."
-  [binding-form]
-  (cond
-    (symbol? binding-form) [binding-form]
-    (vector? binding-form) (vec (flatten binding-form))
-    :else []))
-
 (defn- post-apply-fns
   "Extend tuples in result-list by evaluating function ops.
    For new vars: adds columns to each tuple.
@@ -3382,21 +3373,17 @@
     (reduce
      (fn [vi [fn-op f]]
        (let [call (rel/tuple-call context vi f (:args fn-op))
-             bind-form (:binding fn-op)
-             bvars (binding-vars bind-form)
-             ;; Separate already-bound vars from new vars
-             already-bound (filterv #(and (symbol? %) (analyze/free-var? %) (contains? vi %)) bvars)
-             ;; …and the ones bound by a scalar :in, which have no column
-             const-bound (filterv #(and (symbol? %) (analyze/free-var? %)
-                                        consts (contains? consts %))
-                                  bvars)
-             ;; New vars get appended to tuple
-             new-vi (reduce (fn [m bv]
-                              (if (and (symbol? bv) (analyze/free-var? bv)
-                                       (not (contains? m bv)))
-                                (assoc m bv (count m))
-                                m))
-                            vi bvars)
+             ;; post-op-direct-eligible? admits only scalar function outputs.
+             ;; Resolve the column and any :in obligation once per operation.
+             out (:binding fn-op)
+             variable? (analyze/free-var? out)
+             existing (when variable? (get vi out))
+             constrained? (and variable? (contains? consts out))
+             expected (when constrained? (get consts out))
+             append? (and variable? (nil? existing))
+             column (count vi)
+             new-vi (if append? (assoc vi out column) vi)
+             new-len (count new-vi)
              n (result-list-size result-list)]
          (loop [read-i (int 0)
                 write-i (int 0)]
@@ -3404,24 +3391,10 @@
              (let [^objects tuple (result-list-get result-list read-i)
                    val (call tuple)]
                (if (some? val)
-                 ;; Check already-bound vars: function result must match existing value
-                 ;; `val-eq?`, not `=`: the same value equality the merge kernels
-                 ;; make, so a function output that IS an array unifies with an
-                 ;; equal-content one rather than being dropped.
-                 ;;
-                 ;; The `const-bound` arm is a GUARD, not a fix for an observed
-                 ;; bug: with the stock planner a scalar output var that is also
-                 ;; an :in constant is substituted into the binding position and
-                 ;; raises before execution, and prepared mode declines the
-                 ;; shape — so nothing reaches it today. It is here so the
-                 ;; obligation is enforced if either of those changes.
-                 (if (and (every? (fn [bv]
-                                    (val-eq? val (aget tuple (int (get vi bv)))))
-                                  already-bound)
-                          (every? (fn [bv] (val-eq? val (get consts bv))) const-bound))
-                   (let [;; Extend tuple with new value(s) for unbound vars
-                         old-len (alength tuple)
-                         new-len (count new-vi)
+                 ;; Match with the same array-aware equality as a merge.
+                 (if (and (or (nil? existing) (val-eq? val (aget tuple (int existing))))
+                          (or (not constrained?) (val-eq? val expected)))
+                   (let [old-len (alength tuple)
                          ^objects new-tuple
                          (if (> new-len old-len)
                            (let [t #?(:clj (object-array new-len) :cljs (make-array new-len))]
@@ -3429,11 +3402,7 @@
                                 :cljs (dotimes [j old-len] (aset t j (aget tuple j))))
                              t)
                            tuple)]
-                     ;; Set only NEW bound var values (already-bound vars keep their value)
-                     (doseq [bv bvars
-                             :when (and (symbol? bv) (analyze/free-var? bv)
-                                        (not (contains? vi bv)))]
-                       (aset new-tuple (int (get new-vi bv)) val))
+                     (when append? (aset new-tuple column val))
                      (result-list-set result-list write-i new-tuple)
                      (recur (unchecked-inc-int read-i) (unchecked-inc-int write-i)))
                    ;; Already-bound var mismatch — filter out tuple

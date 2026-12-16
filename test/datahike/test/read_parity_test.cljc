@@ -136,6 +136,12 @@
 (deftest-async portable-functions
   (is (true? (<! (check-reads (graph)
                               [['[:find ?x :where [?e :name "Beth"] [(inc ?e) ?x]] #{[3]}]
+                               ['[:find ?prev ?e ?next :where [?e :name "Beth"]
+                                  [(inc ?e) ?next] [(dec ?e) ?prev]] #{[1 2 3]}]
+                               ['[:find ?e ?next ?later :where [?e :name "Beth"]
+                                  [(inc ?e) ?next] [(inc ?next) ?later] [(- ?later 2) ?e]] #{[2 3 4]}]
+                               ['[:find ?e :where [?e :name "Beth"]
+                                  [(inc ?e) ?next] [(inc ?next) ?later] [(dec ?later) ?e]] #{}]
                                ['[:find ?x :where [?e :name ?name] [(clojure.string/upper-case ?name) ?x]
                                   [(clojure.string/starts-with? ?x "B")]] #{["BETH"]}]
                                ['[:find ?x :where [?e :code "B"] [(vector ?e 0) ?pair] [(first ?pair) ?x]] #{[2]}]
