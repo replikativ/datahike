@@ -15,6 +15,7 @@
             [datahike.db]
             [datahike.gc :as gc]
             [datahike.gc-roots :as roots]
+            [datahike.index.secondary :as sec]
             [datahike.index.secondary.scriptum]
             [datahike.migrate :as m]
             [datahike.migrate.cbor :as mcbor]
@@ -1391,10 +1392,11 @@
                                              %)
                                           items))))
       (is (= :invalid-tuple (verify-reason rt)))))
-  (testing "one tuple added and removed in one entry: the digests cancel"
+  (testing "one tuple added and removed in one entry: the digests cancel; its
+            value an array, decoded twice into two equal arrays"
     (with-round-trip [rt small-graph!]
       (let [merge-id (:merge (:ids rt))
-            t [1 :k "never there" 536870913 true]]
+            t [1 :k (byte-array [1 2 3]) 536870913 true]]
         (rewrite-chunk! (:dir rt) (fn [items]
                                     (vec (mapcat #(if (and (= :commit (:t %)) (= merge-id (:id %)))
                                                     [% {:t :datoms :id merge-id :index :eavt :op :add :datoms [t]}
@@ -1411,6 +1413,139 @@
 (deftest check-node-existence-can-be-turned-off
   (with-round-trip [rt small-graph! {:export-opts {:check-node-existence? false}}]
     (exact? rt)))
+
+;; ---------------------------------------------------------------------------
+;; fix round 3
+
+(defn- store-ref-graph!
+  "A store whose head schema has no store-ref attribute: the head is the
+   snapshot before the attribute was added, forced onto the commit that
+   wrote a value of it. Only the head's ancestors have one."
+  [conn _]
+  (schema! conn)
+  (tx! conn 2 [{:k "a"}])
+  (let [before @conn]
+    (tx! conn 3 [{:db/ident :doc/file :db/valueType :db.type/store-ref
+                  :db/cardinality :db.cardinality/one}])
+    (tx! conn 4 [{:k "f" :doc/file (random-uuid)}])
+    (let [with-ref (cid conn)]
+      (dv/force-branch! before :db #{with-ref})
+      {:with-ref with-ref :head (cid conn)})))
+
+(deftest store-refs-are-refused-or-declared
+  (testing "by default a store-ref attribute in any exported schema fails the
+            export, here one only the head's ancestors have"
+    (with-conn [conn cfg (mem-cfg)]
+      (let [{:keys [with-ref]} (store-ref-graph! conn cfg)
+            dir (temp-dir)]
+        (is (nil? (get-in @conn [:schema :doc/file])) "the head's schema has none")
+        (let [e (export-error conn dir {})]
+          (is (= :export/graph-store-ref-unsupported (:error (ex-data e))) (ex-message e))
+          (is (= :doc/file (:attribute (ex-data e))))
+          (is (= with-ref (:commit (ex-data e))))
+          (is (re-find #":store-refs :external" (ex-message e)))
+          (is (not (.exists (io/file dir "manifest.edn"))))))))
+  (testing "with :store-refs :external the dump declares the attributes and
+            counts the values, and the verifier surfaces the declaration"
+    (with-round-trip [rt store-ref-graph! {:export-opts {:store-refs :external}}]
+      (exact? rt)
+      (let [{:keys [man dir]} rt
+            declared {:policy :external :attributes [:doc/file] :count 1}]
+        (is (= declared (:store-refs man)))
+        (is (= declared (get-in rt [:verify :store-refs])))
+        (testing "and checks it against the entries"
+          (spit (str dir "/manifest.edn") (pr-str (assoc-in man [:store-refs :count] 0)))
+          (is (= :store-refs (verify-reason rt)))
+          (spit (str dir "/manifest.edn") (pr-str (dissoc man :store-refs)))
+          (is (= :store-refs (verify-reason rt)))))))
+  (testing "a store without store-ref attributes declares nothing"
+    (with-round-trip [rt small-graph! {:export-opts {:store-refs :external}}]
+      (exact? rt)
+      (is (nil? (:store-refs (:man rt))))))
+  (testing "the option is validated"
+    (with-conn [conn _ (mem-cfg)]
+      (schema! conn)
+      (is (= :export/graph-invalid-option
+             (:error (ex-data (export-error conn (temp-dir) {:store-refs :carry}))))))))
+
+(deftest a-value-superseded-inside-one-commit
+  (testing "history on, an existing parent, a secondary-only value B1 -> B2
+            inside ONE commit. The writer's batching cannot be forced
+            deterministically from a test, so the commit is shaped as the
+            other tests shape commits: the state after both transactions is
+            forced onto the commit before them, which leaves one entry with a
+            base whose difference asserts B1 and supersedes it"
+    (let [[conn cfg] (secondary-only-store! true)]
+      (try
+        (let [before (cid conn)]
+          (d/transact conn [{:doc/title "b" :doc/body "B1"}])
+          (d/transact conn [{:doc/title "b" :doc/body "B2"}])
+          (Thread/sleep 400)
+          (dv/force-branch! @conn :db #{before})
+          (let [forced (cid conn)
+                dir (temp-dir)
+                man (export! conn dir)
+                h1 (sec/secondary-only-hash "B1")
+                losses (filter #(= h1 (:hash %)) (get-in man [:report :secondary-only-unexported]))]
+            (is (= [:superseded] (map :reason losses)) "B1 is reported superseded")
+            (is (= [forced] (map :commit losses)))
+            (is (= before (:base (entry-of dir forced))) "in an entry with a base")
+            (is (contains? (secondary-values dir) "B2"))
+            (let [r (m/verify-graph-dump conn dir {:verify-every 1})]
+              (is (:ok? r) (pr-str (:first-mismatch r))))))
+        (finally (d/release conn) (d/delete-database cfg))))))
+
+(deftest stored-attributes-are-what-datahike-accepts
+  (testing "a string attribute (datahike.db.utils/ident-name?) is a valid
+            stored attribute; a persistent-set store cannot hold one beside the
+            keyword system attributes (its comparator casts), so this is
+            checked on the grammar itself"
+    (is (#'gd/tuple-ok? :eavt [42 "name" "Alice" 536870914 true]))
+    (is (#'gd/tuple-ok? :eavt [42 :name "Alice" 536870914 true]))
+    (is (#'gd/tuple-ok? :eavt [42 73 "Alice" 536870914 true]))
+    (is (not (#'gd/tuple-ok? :eavt [42 'name "Alice" 536870914 true])))
+    (is (#'gd/loss-ok? [42 "body" "h" :not-held]))))
+
+(deftest verify-checks-every-source-record
+  (testing "a source record whose settings depart from the store's"
+    (with-round-trip [rt small-graph!]
+      (exact? rt)
+      (let [{:keys [conn ids]} rt
+            store (:store @conn)
+            id (:db-head ids)]
+        (k/assoc store id (assoc-in (k/get store id nil {:sync? true}) [:config :keep-history?] false)
+                 {:sync? true})
+        (is (= :source-record-config (verify-reason rt))))))
+  (testing "a pin whose kind changed"
+    (with-round-trip [rt pins-graph!]
+      (exact? rt)
+      (let [{:keys [dir conn]} rt
+            man (gd/read-manifest dir)]
+        (spit (str dir "/manifest.edn")
+              (pr-str (update man :pins (fn [ps] (mapv #(update % :kind {:pin :ref :ref :pin}) ps)))))
+        (let [r (m/verify-graph-dump conn dir {})]
+          (is (not (:ok? r)))
+          (is (seq (get-in r [:pins :differs]))))))))
+
+(deftest a-record-under-another-id
+  (testing "the exporter refuses a record that names another commit"
+    (with-conn [conn cfg (mem-cfg)]
+      (let [{:keys [db-head side-head]} (small-graph! conn cfg)
+            store (:store @conn)]
+        (k/assoc store db-head (k/get store side-head nil {:sync? true}) {:sync? true})
+        (let [e (export-error conn (temp-dir) {})]
+          (is (= :export/graph-record-mismatch (:error (ex-data e))))
+          (is (= db-head (:commit (ex-data e))))))))
+  (testing "the verifier, without a source, checks an entry's id against its metadata"
+    (with-round-trip [rt small-graph!]
+      (let [merge-id (:merge (:ids rt))]
+        (rewrite-chunk! (:dir rt) (fn [items]
+                                    (mapv #(if (and (= :commit (:t %)) (= merge-id (:id %)))
+                                             (assoc-in % [:meta :datahike/commit-id] (random-uuid))
+                                             %)
+                                          items)))
+        (is (= :id-not-in-meta
+               (get-in (m/verify-graph-dump nil (:dir rt) {}) [:first-mismatch :reason])))))))
 
 ;; ---------------------------------------------------------------------------
 ;; memory shape

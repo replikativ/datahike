@@ -16,6 +16,7 @@
             [clojure.edn :as edn]
             [datahike.constants :as c]
             [datahike.datom :as dd]
+            [datahike.db.utils :as du]
             [datahike.gc :as gc]
             [datahike.gc-roots :as roots]
             [datahike.index.interface :as di]
@@ -346,6 +347,25 @@
     {:schema (or (:schema sm) (:schema rec))
      :ident-ref-map (or (:ident-ref-map sm) (:ident-ref-map rec))}))
 
+(defn store-ref-attrs
+  "The `:db.type/store-ref` attributes of `schema`: `{:idents #{..} :stored
+   #{..}}`, the stored attribute values including the ids under attribute
+   refs."
+  [schema ident-ref-map]
+  (let [idents (into #{}
+                     (keep (fn [[k v]]
+                             (when (and (map? v) (= :db.type/store-ref (:db/valueType v)))
+                               (let [i (or (:db/ident v) k)]
+                                 (when (du/ident-name? i) i)))))
+                     schema)]
+    {:idents idents
+     :stored (into (set idents)
+                   (concat (keep #(get ident-ref-map %) idents)
+                           (keep (fn [[k v]] (when (and (int? k) (map? v)
+                                                        (= :db.type/store-ref (:db/valueType v)))
+                                               k))
+                                 schema)))}))
+
 (defn- schema-key
   "What identifies a record's effective schema metadata: its
    content-addressed key, or the inline schema, with any inline
@@ -356,10 +376,18 @@
 (defn- read-record
   "The stored record of commit `cid`: its commit record, or one of the
    `fallbacks` (a head or a pin record that names it, for a store without
-   commit records). Nil when none."
+   commit records). Nil when none. A record under `cid` that names another
+   commit fails the export: its trees are not `cid`'s."
   [store fallbacks cid]
-  (or (k/get store cid nil {:sync? true})
-      (get fallbacks cid)))
+  (if-let [r (k/get store cid nil {:sync? true})]
+    (let [named (when (map? r) (get-in r [:meta :datahike/commit-id]))]
+      (if (= cid named)
+        r
+        (fail! (str "the store holds under commit " cid " a record that names "
+                    (if (map? r) (pr-str named) (str "no commit (" (type r) ")"))
+                    ". The store is damaged; nothing was exported.")
+               {:error :export/graph-record-mismatch :commit cid :found named})))
+    (get fallbacks cid)))
 
 (defn- read-branches
   "The store's branch registry, or a refusal: a store that holds a database
@@ -487,7 +515,7 @@
    `follow?` false (a store without commit records) takes the roots alone.
    Counts the edges it could not follow into `report`, and checks each
    record's settings against `expected`."
-  [store ^CommitIndex idx fallbacks root-cids follow? expected report]
+  [store ^CommitIndex idx fallbacks root-cids follow? expected report on-record]
   (doseq [c root-cids] (.intern idx c))
   (loop [i 0]
     (when (< i (.size idx))
@@ -496,6 +524,7 @@
         (if (nil? rec)
           (.setMissing idx i)
           (let [_ (check-record-config! cid rec expected)
+                _ (on-record cid rec)
                 raw (get-in rec [:meta :datahike/parents])
                 raw (sort-by str (if (coll? raw) raw (when raw [raw])))
                 ids (if follow? (distinct (filter uuid? raw)) [])
@@ -513,6 +542,34 @@
       (doseq [p (.parentsOf idx i)]
         (when (.missing idx p)
           (note! report :cut-edges {:commit (.uuid idx i) :parent (.uuid idx p) :reason :missing}))))))
+
+(defn- store-ref-scanner
+  "A walk hook that reads every exported commit's schema (once per distinct
+   schema) for `:db.type/store-ref` attributes. The dump carries a store-ref
+   datom's content id, never the object stored under it, so with `policy`
+   `:fail` the first such schema fails the export; with `:external` the
+   attributes are collected into `found` for the manifest to declare."
+  [store policy found]
+  (let [seen (volatile! {})]
+    (fn [cid rec]
+      (let [k (schema-key rec)
+            idents (if (contains? @seen k)
+                     (get @seen k)
+                     (let [sm (record-schema-meta store rec)
+                           i (vec (sort-by str (:idents (store-ref-attrs (:schema sm) (:ident-ref-map sm)))))]
+                       (vswap! seen assoc k i)
+                       i))]
+        (when (seq idents)
+          (when (= :fail policy)
+            (fail! (str "the schema of commit " cid " has the :db.type/store-ref attribute "
+                        (first idents) ". A graph dump carries the content ids such datoms hold, "
+                        "not the objects stored under them, so a restore would name objects that "
+                        "are not there. Export with :store-refs :external and move the objects "
+                        "separately (datahike.gc/reachable-store-refs lists them; export-db "
+                        "carries in-store objects for one branch).")
+                   {:error :export/graph-store-ref-unsupported :commit cid
+                    :attribute (first idents) :attributes (vec idents)}))
+          (vswap! found into idents))))))
 
 (defn- exported-parents
   "The parents of `i` that are exported: present in the store."
@@ -1020,6 +1077,9 @@
         sec-attrs (if schema-changed?
                     (secondary-only-attrs (:schema smeta) (:ident-ref-map smeta))
                     (:sec-attrs base-state))
+        srefs (if schema-changed?
+                (:stored (store-ref-attrs (:schema smeta) (:ident-ref-map smeta)))
+                (:srefs base-state))
         ident-of (let [rev (into {} (map (fn [[k v]] [v k])) (:ident-ref-map smeta))]
                    (fn [a] (get rev a a)))
         nchildren (aget ^ints children i)
@@ -1041,6 +1101,11 @@
                     :temporal-eavt+ (if history? (w :temporal-eavt :add :added) 0)
                     :temporal-eavt- (if history? (w :temporal-eavt :remove :removed) 0)}
             sec-of (fn [datoms] (filter #(contains? sec-attrs (.-a ^Datom %)) datoms))]
+        ;; the store-ref values the entry asserts, counted for the manifest
+        (when (seq srefs)
+          (vswap! report update :store-ref-values (fnil + 0)
+                  (count (filter #(and (dd/datom-added %) (contains? srefs (.-a ^Datom %)))
+                                 (get-in d [(if history? :temporal-eavt :eavt) :added])))))
         ;; review item 1: the current secondary-only values, keyed by hash
         (when (seq sec-attrs)
           (write-secondary-only! ctx db-delay cid (sec-of (get-in d [:eavt :added])))
@@ -1051,7 +1116,7 @@
                  :digest (state-digest (:eavt run) (:temporal-eavt run) sh (:max-tx rec) (:max-eid rec))}))
       (finally (close-secondaries! db-delay)))
     {:eavt (:eavt run) :temporal-eavt (:temporal-eavt run) :schema-key skey :schema-hash sh
-     :schema-meta smeta :sec-attrs sec-attrs
+     :schema-meta smeta :sec-attrs sec-attrs :srefs srefs
      :left nchildren}))
 
 (defn- release-parents!
@@ -1109,7 +1174,8 @@
 (def ^:private default-opts
   {:pins? true :part-size 10000 :secondary-part-size 100 :chunk-bytes (* 32 1024 1024)
    :node-cache-size 200000 :verify-every nil :progress-fn nil
-   :on-unreadable-secondary :fail :on-canonical-retry :report :check-node-existence? true})
+   :on-unreadable-secondary :fail :on-canonical-retry :report :check-node-existence? true
+   :store-refs :fail})
 
 (defn- check-opts!
   "Refuse options that cannot work, before anything is acquired."
@@ -1125,7 +1191,8 @@
     (when-not (or (nil? (:progress-fn opts)) (ifn? (:progress-fn opts)))
       (bad :progress-fn "must be nil or a function"))
     (doseq [[k allowed] {:on-unreadable-secondary #{:fail :report}
-                         :on-canonical-retry #{:fail :report}}
+                         :on-canonical-retry #{:fail :report}
+                         :store-refs #{:fail :external}}
             :when (contains? opts k)]
       (when-not (allowed (get opts k)) (bad k (str "must be one of " (pr-str (sort allowed))))))
     (doseq [k [:pins? :check-node-existence? :allow-head-changes? :allow-pin-changes?
@@ -1210,6 +1277,7 @@
                            (into {} (map (fn [[_ [cid rec]]] [cid rec])) heads))
           protections (atom [])
           report (volatile! {})
+          store-ref-idents (volatile! #{})
           w (chunk-writer dir mz/default-codec (:chunk-bytes opts))
           tmp (fs/join dir "manifest.edn.tmp")
           final (fs/join dir "manifest.edn")
@@ -1221,7 +1289,8 @@
               (when-let [rec (read-record store fallbacks c)]
                 (swap! protections conj (hold-root! db rec c))))
             (let [idx (commit-index)
-                  _ (walk! store idx fallbacks root-cids follow? expected report)
+                  _ (walk! store idx fallbacks root-cids follow? expected report
+                           (store-ref-scanner store (:store-refs opts) store-ref-idents))
                   _ (doseq [[b [cid _]] heads]
                       (when (.missing idx (.lookup idx cid))
                         (fail! (str "the head " cid " of branch " b " vanished while the export "
@@ -1287,6 +1356,11 @@
                               :heads (into (sorted-map) (update-vals heads first))
                               :pins pins
                               :roots (vec (sort-by str @roots-out))
+                              ;; declared only with :store-refs :external
+                              :store-refs (when (seq @store-ref-idents)
+                                            {:policy :external
+                                             :attributes (vec (sort-by str @store-ref-idents))
+                                             :count (get r :store-ref-values 0)})
                               :counts {:commits n
                                        :items (reduce + (map :count chunks))
                                        :full-states (get r :full-states 0)}
@@ -1397,6 +1471,21 @@
      :attribute-refs? (boolean (:attribute-refs? c))
      :index (:index c)}))
 
+(defn- record-incompatibility
+  "How source record `rec` departs from the settings the dump is read
+   with, as the exporter's `check-record-config!` judges it (a setting the
+   record does not carry is the store's): nil when it does not."
+  [rec settings]
+  (let [c (:config rec)
+        found {:history? (boolean (get c :keep-history? (:history? settings)))
+               :commit-graph? (boolean (get c :commit-graph? (:commit-graph? settings)))
+               :attribute-refs? (boolean (get c :attribute-refs? (:attribute-refs? settings)))
+               :index (get c :index (:index settings))
+               :temporal-trees? (some? (:temporal-eavt-key rec))}
+        wanted (assoc settings :temporal-trees? (boolean (:history? settings)))]
+    (when-not (= found wanted)
+      {:found found :expected wanted})))
+
 (defn- source-view
   "What the verifier reads from the source itself, once: its branch heads,
    the settings their records carry, its live pins, and the head and pin
@@ -1410,7 +1499,7 @@
     {:heads (update-vals heads #(get-in % [:meta :datahike/commit-id]))
      :config (when (= 1 (count configs)) (first configs))
      :configs configs
-     :pins (into (sorted-map-by #(compare (str %1) (str %2))) (map (juxt :id :commit)) pins)
+     :pins (into {} (map (juxt :id (juxt :kind :commit))) pins)
      :fallbacks (into {} (keep (fn [r] (when-let [c (get-in r [:meta :datahike/commit-id])] [c r])))
                       (concat (keep :record pins) (vals heads)))}))
 
@@ -1430,8 +1519,9 @@
   "Keys of `source` the dump lacks, and keys of `dump` whose value differs
    from the source's."
   [k dump source]
-  {:missing (vec (for [[x c] source :when (not (contains? dump x))] {k x :source c}))
-   :differs (vec (for [[x c] dump :when (not= c (get source x))] {k x :dump c :source (get source x)}))})
+  {:missing (vec (sort-by (comp str k) (for [[x c] source :when (not (contains? dump x))] {k x :source c})))
+   :differs (vec (sort-by (comp str k) (for [[x c] dump :when (not= c (get source x))]
+                                         {k x :dump c :source (get source x)})))})
 
 (defn- raw-parents [header]
   (let [raw (get-in header [:meta :datahike/parents])]
@@ -1476,16 +1566,23 @@
 (def ^:private known-index #{:eavt :temporal-eavt})
 (def ^:private known-op {:add :added :remove :removed})
 
+(defn- stored-attribute?
+  "What a stored datom's attribute can be: an ident Datahike accepts
+   (`datahike.db.utils/ident-name?`, a keyword or a string), or an attribute
+   id under attribute refs."
+  [a]
+  (or (du/ident-name? a) (int? a)))
+
 (defn- tuple-ok? [index t]
   (and (vector? t) (= 5 (count t))
        (let [[e a v tx added] t]
-         (and (int? e) (or (keyword? a) (int? a)) (some? v) (int? tx) (boolean? added)
+         (and (int? e) (stored-attribute? a) (some? v) (int? tx) (boolean? added)
               (or (= :temporal-eavt index) (true? added))))))
 
 (defn- loss-ok? [item]
   (and (vector? item) (= 4 (count item))
        (let [[e a h reason] item]
-         (and (int? e) (or (keyword? a) (int? a)) (string? h) (contains? loss-reasons reason)))))
+         (and (int? e) (stored-attribute? a) (string? h) (contains? loss-reasons reason)))))
 
 (defn verify
   "See `datahike.migrate/verify-graph-dump`."
@@ -1506,7 +1603,7 @@
         commit-graph? (:commit-graph? settings)
         heads-diff (when view (map-differences :branch (:heads manifest) (:heads view)))
         pins? (get manifest :pins? true)
-        dump-pins (into {} (map (juxt :id :commit))
+        dump-pins (into {} (map (juxt :id (juxt :kind :commit)))
                         (concat (:pins manifest) (get-in manifest [:report :skipped-pins])))
         pins-diff (when (and view pins?) (map-differences :pin dump-pins (:pins view)))
         rep (:report manifest)
@@ -1524,7 +1621,8 @@
         open (HashMap.)
         seen (commit-index)
         st (volatile! {:entries 0 :compared 0 :checked 0 :unavailable 0 :mismatch nil
-                       :open-max 0 :items 0 :full #{} :tips-seen #{} :cuts 0 :losses 0})
+                       :open-max 0 :items 0 :full #{} :tips-seen #{} :cuts 0 :losses 0
+                       :sref-idents #{} :sref-values 0})
         mismatch! (fn [m] (when-not (:mismatch @st) (vswap! st assoc :mismatch m)))
         cur (volatile! nil)
         start! (fn [{:keys [id base parents full? schema children] :as h}]
@@ -1536,6 +1634,9 @@
                    (cond
                      (not (uuid? id))
                      (mismatch! {:entry id :reason :invalid-id})
+                     (not= id (get-in h [:meta :datahike/commit-id]))
+                     (mismatch! {:entry id :reason :id-not-in-meta
+                                 :meta-id (get-in h [:meta :datahike/commit-id])})
                      (>= (.lookup seen id) 0)
                      (mismatch! {:entry id :reason :duplicate-entry})
                      (and full? (or base (seq ps)))
@@ -1563,8 +1664,11 @@
                        (if (some #{[parent reason]} cuts)
                          (vswap! cut-confirmed inc)
                          (mismatch! {:entry id :reason :cut-edge-not-in-entry :cut s}))))
-                   (let [smeta (when schema {:schema schema :ident-ref-map (:ident-ref-map h)})]
+                   (let [smeta (when schema {:schema schema :ident-ref-map (:ident-ref-map h)})
+                         srefs (when smeta (store-ref-attrs schema (:ident-ref-map h)))]
+                     (when srefs (vswap! st update :sref-idents into (:idents srefs)))
                      (vreset! cur {:header h
+                                   :srefs (if srefs (:stored srefs) (:srefs bstate))
                                    :eavt (if full? (dig/accumulator) (or (:eavt bstate) (dig/accumulator)))
                                    :temporal-eavt (when history?
                                                     (if full? (dig/accumulator)
@@ -1600,14 +1704,25 @@
                             other (if (= :add op) :remove :add)
                             ;; a non-full entry's difference: no tuple both
                             ;; added to and removed from one index
+                            ;; compared encoded, as `canonical-diff` compares
+                            ;; them: equal arrays decode to distinct objects
+                            encoded (when-not full?
+                                      (mapv #(java.nio.ByteBuffer/wrap (tuple-bytes %)) datoms))
                             clash (when-not full?
                                     (let [^java.util.Set o (get-in @cur [:seen [index other]])]
-                                      (when o (first (filter #(.contains o %) datoms)))))
+                                      (when o (some (fn [[t b]] (when (.contains o b) t))
+                                                    (map vector datoms encoded)))))
                             sec (fn [pred] (keep (fn [[e a v _ added]]
                                                    (when (and (contains? sec-attrs a) (pred added)) [e a v]))
                                                  datoms))]
                         (when clash
                           (mismatch! {:entry id :reason :added-and-removed :index index :tuple clash}))
+                        (when (and (= :add op) (= index (if history? :temporal-eavt :eavt))
+                                   (seq (:srefs @cur)))
+                          (let [srefs (:srefs @cur)]
+                            (vswap! st update :sref-values +
+                                    (count (filter (fn [[_ a _ _ added]] (and added (contains? srefs a)))
+                                                   datoms)))))
                         (vswap! cur (fn [c]
                                       (cond-> (-> c
                                                   (update index (fn [acc] (reduce (if (= op :remove) subtract-tuple add-tuple)
@@ -1617,11 +1732,14 @@
                                         (update-in [:seen [index op]]
                                                    (fn [^java.util.Set s]
                                                      (let [s (or s (java.util.HashSet.))]
-                                                       (.addAll ^java.util.Set s ^java.util.Collection datoms)
+                                                       (.addAll ^java.util.Set s ^java.util.Collection encoded)
                                                        s)))
                                         (and (= :eavt index) (= :add op) (seq sec-attrs))
                                         (update :required into (sec (constantly true)))
-                                        (and full? (= :temporal-eavt index) (= :add op) (seq sec-attrs))
+                                        ;; every entry's: a difference can assert
+                                        ;; a value it also supersedes (two
+                                        ;; transactions batched into one commit)
+                                        (and (= :temporal-eavt index) (= :add op) (seq sec-attrs))
                                         (update :historical into (sec true?))))))))))
         values! (fn [{:keys [id values]}]
                   (when (in-entry? id :secondary-only)
@@ -1677,6 +1795,8 @@
                               :ok
                               (do
                                 (vswap! st update :compared inc)
+                                (when-let [bad (record-incompatibility rec settings)]
+                                  (mismatch! (assoc bad :entry id :reason :source-record-config)))
                                 (when-let [fields (seq (field-differences store view header rec (:schema-hash c)
                                                                           source-schema-hash commit-graph?))]
                                   (mismatch! {:entry id :reason :source-fields :fields (vec fields)}))
@@ -1696,7 +1816,7 @@
                         (when (pos? (long (:children header)))
                           (.put open id {:eavt (:eavt c) :temporal-eavt (:temporal-eavt c)
                                          :schema-hash (:schema-hash c) :sec-attrs (:sec-attrs c)
-                                         :left (:children header)}))
+                                         :srefs (:srefs c) :left (:children header)}))
                         (vswap! st update :open-max max (.size open))))))]
     (try
       (reduce-items dir manifest
@@ -1729,6 +1849,11 @@
                        (= (count (:secondary-only-unexported rep)) (capped losses)))
           (mismatch! {:reason :secondary-only-loss-count :stated (:secondary-only-unexported-count rep)
                       :found losses})))
+      (let [{:keys [sref-idents sref-values]} @st
+            implied (when (seq sref-idents)
+                      {:policy :external :attributes (vec (sort-by str sref-idents)) :count sref-values})]
+        (when-not (= implied (:store-refs manifest))
+          (mismatch! {:reason :store-refs :stated (:store-refs manifest) :found implied})))
       (when-let [absent (seq (remove (:tips-seen @st) tips))]
         (mismatch! {:reason :missing-entries :commits (vec (sort-by str absent))}))
       (when (pos? (.size open))
@@ -1762,5 +1887,7 @@
        :config config-diff
        :heads heads-diff
        :pins (if pins? pins-diff :not-exported)
+       ;; the objects a :store-refs :external dump names and does not carry
+       :store-refs (:store-refs manifest)
        :max-open open-max
        :first-mismatch mismatch})))
