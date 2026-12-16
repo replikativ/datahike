@@ -1631,7 +1631,14 @@
          required (sh/check-required-capabilities!
                    (or (:required-capabilities create-opts) #{}))
          store-config (:store config)
-         raw-store (<?- (ks/create-store store-config opts))
+         ;; An existing store is opened rather than created, for its header:
+         ;; a creation that stopped after the header was written is finished
+         ;; here. Without a header it is refused exactly as before (konserve's
+         ;; create-store refuses an existing memory or file store).
+         store-existed? (<?- (ks/store-exists? store-config opts))
+         raw-store (if store-existed?
+                     (<?- (ks/connect-store store-config opts))
+                     (<?- (ks/create-store store-config opts)))
          ;; The header first, through the raw store: no Datahike handler is
          ;; needed to read it, and nothing else is decoded before it is checked.
          existing-header (<?- (sh/read-header raw-store opts))
@@ -1639,7 +1646,12 @@
          _ (when (and (nil? existing-header)
                       (<?- (sh/legacy-store? raw-store :db opts)))
              ;; A 0.8 store: refused, and no header is written into it.
+             (<?- (ks/release-store store-config raw-store opts))
              (throw (sh/legacy-store-error store-config)))
+         raw-store (if (and store-existed? (nil? existing-header))
+                     (do (<?- (ks/release-store store-config raw-store opts))
+                         (<?- (ks/create-store store-config opts)))
+                     raw-store)
          config (ds/with-default-compressor config raw-store)
          store (ds/add-cache-and-handlers raw-store config)
          _ (when (<?- (k/exists? store :db opts))

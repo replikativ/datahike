@@ -383,7 +383,7 @@
   [store opts]
   (async+sync (:sync? opts) *default-sync-translation*
               (go-try-
-               (let [{observed :header legacy? :legacy?} (assert-opened! store "Garbage collection")
+               (let [{observed :header legacy? :legacy?} (opened (assert-opened! store "Garbage collection"))
                      current (<?- (read-header store opts))]
                  (cond
                    (and legacy? (nil? current))
