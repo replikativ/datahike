@@ -11,9 +11,20 @@
    [datahike.db :as db]
    [datahike.metrics :as metrics]
    [datahike.query :as dq]
-   #?(:clj [datahike.query.plan :as plan])
+   [datahike.query.plan :as plan]
    [datahike.query.resolve :as qr]
    [datahike.writing :as writing]))
+
+(deftest relation-operation-order
+  (let [scan {:op :pattern-scan :source '$old}
+        merge-op {:op :pattern-scan :source '$old :optional? true}
+        pred {:op :predicate :fn-sym 'some?}
+        group {:op :entity-group :scan-op scan :merge-ops [merge-op]}
+        ops [(assoc group :attached-preds [pred]) scan]]
+    (is (= [group pred scan] (plan/relation-ops ops true)))
+    (is (= [scan merge-op pred scan] (plan/relation-ops ops false)))
+    (let [ready [group pred]]
+      (is (identical? ready (plan/relation-ops ready true))))))
 
 (defn- test-db []
   ;; built in memory with db-with: synchronous on both platforms

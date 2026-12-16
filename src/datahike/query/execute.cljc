@@ -6600,18 +6600,6 @@
                                 (filterv #(not (identical? % f)) rest-ops))]
                 (assoc plan :ops (into (subvec ops 0 idx) rest'))))))))))
 
-(defn- relation-plan
-  "Re-promote attached predicates after their group, once their variables
-   have been bound. Both relation drivers require the same ordering."
-  [plan]
-  (if (some #(seq (:attached-preds %)) (:ops plan))
-    (update plan :ops
-            #(into [] (mapcat (fn [op]
-                                (if-let [preds (seq (:attached-preds op))]
-                                  (cons (dissoc op :attached-preds) preds)
-                                  [op]))) %))
-    plan))
-
 (defn- attach-scan [ctx db slots relation #?@(:cljs [ids])]
   (binding [rel/*implicit-source* db
             #?@(:cljs [rel/*join-ids* ids])
@@ -6645,14 +6633,6 @@
      (conj (vec clause) '_)))
 
 #?(:cljs
-   (defn- scan-steps [plan]
-     (mapcat (fn [op]
-               (if (= :entity-group (:op op))
-                 (cons (:scan-op op) (:merge-ops op))
-                 [op]))
-             (:ops (relation-plan plan)))))
-
-#?(:cljs
    (defn- prepare-rule [op reject!]
      ;; A recursive round can reuse immutable scan results. Compile each
      ;; static scan to an input of the ordinary fixpoint executor. Reject
@@ -6670,7 +6650,7 @@
                     (reject!)))
            branch (fn [plan]
                     (when (or (:has-passthrough? plan) (seq (:pass-through-vars plan)) (seq (:caller-inputs plan))) (reject!))
-                    (assoc plan :ops (mapv step (scan-steps plan))))
+                    (assoc plan :ops (mapv step (plan/relation-ops (:ops plan) false))))
            prepare #(mapv branch %)
            plans (into {} (map (fn [[k p]]
                                  [k (-> p
@@ -6769,7 +6749,7 @@
      "Validate the entire tree before executing a branch. Expand fused
       entity groups into their constituent scans in planner order."
      [plan sources]
-     (let [ops (:ops (relation-plan plan))
+     (let [ops (plan/relation-ops (:ops plan) false)
            reject! #(throw (ex-info "Unsupported asynchronous plan"
                                     {:error :query/unsupported-async :ops (mapv :op ops)}))]
        (when (or (empty? ops) (:has-passthrough? plan)) (reject!))
@@ -6789,7 +6769,7 @@
                  (:or :or-join) (update op :branches #(mapv (fn [p] (async-steps p sources)) %))
                  (:not :not-join) (update op :sub-plan async-steps sources)
                  (reject!)))
-             (scan-steps plan)))))
+             ops))))
 
 #?(:cljs
    (defn- run-steps [steps context db demand]
@@ -6877,7 +6857,8 @@
                         (binding [logical/*source-plans* (logical/planning-sources (:sources context))]
                           (plan/replan plan idx actual (logical/planning-db db))))
                       plan/replan)
-          plan (relation-plan plan)]
+          ops (plan/relation-ops (:ops plan) true)
+          plan (if (identical? ops (:ops plan)) plan (assoc plan :ops ops))]
       (loop [ctx context
              plan plan
              idx 0]

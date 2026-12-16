@@ -984,6 +984,21 @@
 ;; ---------------------------------------------------------------------------
 ;; Entity group partitioning
 
+(defn relation-ops
+  "Lower ordered operations for a relation driver. Grouping chooses the
+   driving scan and merge order even when the driver cannot fuse them.
+   Attached predicates run once, after all their inputs have been bound."
+  [ops keep-groups?]
+  (if (and keep-groups? (not-any? #(seq (:attached-preds %)) ops))
+    ops
+    (reduce (fn [out op]
+              (let [preds (:attached-preds op)
+                    out (if (and (not keep-groups?) (= :entity-group (:op op)))
+                          (into (conj out (:scan-op op)) (:merge-ops op))
+                          (conj out (if (seq preds) (dissoc op :attached-preds) op)))]
+                (if (seq preds) (into out preds) out)))
+            [] ops)))
+
 (defn- build-entity-groups
   "Partition pattern ops by entity variable and build entity-group nodes.
    For groups with a single op, returns the op unchanged.
