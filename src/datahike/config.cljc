@@ -166,7 +166,7 @@
       ;; open key set (:kabel has :local-peer and friends), so only the
       ;; self-only keys are refused, not everything unknown.
       (if-let [inert (seq (filter (partial contains? writer)
-                                  [:writer-ownership :streaming? :require-fencing :async-transactions?
+                                  [:writer-ownership :streaming? :require-fencing
                                    :max-batch :head-conflict-retries
                                    :head-conflict-backoff-ms :backfill-journal]))]
         (log/raise (str "These options configure the :self writer and are inert on a remote writer backend. "
@@ -180,14 +180,6 @@
             explicit? (contains? writer :writer-ownership)
             ownership (:writer-ownership writer)
             legacy-ownership (when legacy? (if legacy :exclusive :shared))]
-        #?(:cljs
-           (when (contains? writer :async-transactions?)
-             (when-not (boolean? (:async-transactions? writer))
-               (log/raise ":async-transactions? must be a boolean"
-                          {:type :invalid-writer-config-value :key :async-transactions?}))
-             (when (and (:async-transactions? writer) (contains? (:write-fn-map writer) 'transact!))
-               (log/raise "A custom transact! would bypass suspendable evaluation"
-                          {:type :conflicting-writer-mode}))))
         (when (and legacy? (not (boolean? legacy)))
           (log/raise ":streaming? in the :self writer config must be true or false."
                      {:type :invalid-streaming-flag :streaming? legacy}))

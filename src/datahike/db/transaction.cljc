@@ -251,14 +251,20 @@
   (allocate-instant (date->epoch-ms (get-date)) (last-tx-instant db-before #?@(:cljs [nil]))))
 
 #?(:cljs
+   (defn- unsupported! [operation]
+     (throw (ex-info "Operation needs a resident transaction evaluator"
+                     {:error :transact/unsupported-async :operation operation}))))
+
+#?(:cljs
    (def ^:private default-clock next-tx-instant))
 
 #?(:cljs
    (defn- tx-instant [db opts]
-     (async+sync (nil? opts)
-                 (if (and opts (identical? default-clock next-tx-instant))
-                   (allocate-instant (date->epoch-ms (get-date)) (pa/await (last-tx-instant db opts)))
-                   (next-tx-instant db)))))
+     (if opts
+       (async
+        (when-not (identical? default-clock next-tx-instant) (unsupported! :custom-clock))
+        (allocate-instant (date->epoch-ms (get-date)) (pa/await (last-tx-instant db opts))))
+       (next-tx-instant db))))
 
 #?(:clj
    (defn- attrs-have-datoms?
@@ -1193,81 +1199,73 @@
                   :entity entity
                   :assertion acc}))))
 
-(defn- upsert-eid [db entity tempids] ;; TODO: adjust to datascript?
-  (when-let [unique-idents (not-empty (dbi/-attrs-by db :db.unique/identity))]
-    (let [unique-tuple-idents (clojure.set/intersection
-                               (dbi/-attrs-by db :db.type/tuple)
-                               unique-idents)
-          found-eav
-          (reduce-kv
-           (fn [acc a-ident v-original]                                 ;; acc = [e a v]
-             (if-not (contains? unique-idents a-ident)
-               acc
-               (let [a (if (:attribute-refs? (dbi/-config db))
-                         (dbi/-ref-for db a-ident)
-                         a-ident)
-                     tempid-val (and (dbu/ref? db a-ident) (tempid? v-original))
-                     v (if tempid-val
-                         (tempids v-original)
-                         v-original)]
-                 (if-some [e (when v
-                               (validate-val v [nil nil a v nil] db)
-                               (:e (first (dbi/datoms db :avet [a v]))))]
-                   (cond
-                     (nil? acc) [e a v]                    ;; first upsert
-                     (= (get acc 0) e) acc                 ;; second+ upsert, but does not conflict
-                     :else
-                     (let [[_e _a _v] acc]
-                       (log/raise "Conflicting upserts: " [_a _v] " resolves to " _e
-                                  ", but " [a v] " resolves to " e
-                                  {:error :transact/upsert
-                                   :entity entity
-                                   :assertion [e a v]
-                                   :conflict [_e _a _v]})))
-                   acc))))                                   ;; upsert attr, but resolves to nothing                                      ;; non-upsert attr
-           nil
-           entity)
-
-          found-eav-including-composite-tuples
-          (reduce
-           (fn [acc a-tuple]
-             (let [tuple-attrs             (get-in (dbi/-schema db) [a-tuple :db/tupleAttrs])
-                   contains-tuple-attrs?   (clojure.set/subset?
-                                            (set tuple-attrs)
-                                            (set (keys entity)))
-                   tuple-contains-tempids? (and contains-tuple-attrs?
-                                                (some (fn [a] (and (dbu/ref? db a)
-                                                                   (tempid? (get entity a))))
-                                                      tuple-attrs))
-                   v-tuple                 (and contains-tuple-attrs?
-                                                (not tuple-contains-tempids?)
-                                                (mapv (fn [a]
-                                                        (let [v (get entity a)]
-                                                          (validate-val v [nil nil a v nil] db)
-                                                          (if (dbu/ref? db a)
-                                                            (dbu/entid-strict db v)
-                                                            v)))
-                                                      tuple-attrs))]
-               (if-let [e (and contains-tuple-attrs?
-                               (not tuple-contains-tempids?)
-                               (:e (first (dbi/datoms db :avet [a-tuple v-tuple]))))]
-                 (cond
-                   (nil? acc) [e a-tuple v-tuple]        ;; first upsert
-                   (= (get acc 0) e) acc                 ;; second+ upsert, but does not conflict
-                   :else
-                   (let [[_e _a _v] acc]
-                     (log/raise "Conflicting upserts: " [_a _v] " resolves to " _e
-                                ", but " [a-tuple v-tuple] " resolves to " e
-                                {:error :transact/upsert
-                                 :entity entity
-                                 :assertion [e a-tuple v-tuple]
-                                 :conflict [_e _a _v]})))
-                 acc)))                                   ;; upsert attr, but resolves to nothing                                      ;; non-upsert attr
+(defn- upsert-eid [db entity tempids #?@(:cljs [opts])]
+  (async+sync
+   #?(:clj true :cljs (nil? opts))
+   (when-let [unique-idents (not-empty (dbi/-attrs-by db :db.unique/identity))]
+     (let [unique-tuple-idents (clojure.set/intersection
+                                (dbi/-attrs-by db :db.type/tuple)
+                                unique-idents)
+            ;; Look up identities in the evolving DB. A previous operation in
+            ;; the same transaction may have established this identity.
            found-eav
-           unique-tuple-idents)]
-      (->> found-eav-including-composite-tuples
-           (check-upsert-conflict entity)
-           first))))                                         ;; getting eid from acc
+           (loop [entries (seq entity) acc nil]
+             (if-let [[ident raw] (first entries)]
+               (if-not (contains? unique-idents ident)
+                 (recur (next entries) acc)
+                 (let [a (dbu/attr-ref-or-ident db ident)
+                       v (if (and (dbu/ref? db ident) (tempid? raw)) (tempids raw) raw)
+                       e (when v
+                           (validate-val v [nil nil a v nil] db)
+                           (:e (first (pa/await (dbi/datoms db :avet [a v] #?@(:cljs [opts]))))))]
+                   (when (and e acc (not= (first acc) e))
+                     (log/raise "Conflicting upserts: " (subvec acc 1) " resolves to " (first acc)
+                                ", but " [a v] " resolves to " e
+                                {:error :transact/upsert :entity entity
+                                 :assertion [e a v] :conflict acc}))
+                   (recur (next entries) (or acc (when e [e a v])))))
+               acc))
+            ;; The suspendable writer rejects tuple schemas before entry.
+           found-eav-including-composite-tuples
+           (reduce
+            (fn [acc a-tuple]
+              (let [tuple-attrs             (get-in (dbi/-schema db) [a-tuple :db/tupleAttrs])
+                    contains-tuple-attrs?   (clojure.set/subset?
+                                             (set tuple-attrs)
+                                             (set (keys entity)))
+                    tuple-contains-tempids? (and contains-tuple-attrs?
+                                                 (some (fn [a] (and (dbu/ref? db a)
+                                                                    (tempid? (get entity a))))
+                                                       tuple-attrs))
+                    v-tuple                 (and contains-tuple-attrs?
+                                                 (not tuple-contains-tempids?)
+                                                 (mapv (fn [a]
+                                                         (let [v (get entity a)]
+                                                           (validate-val v [nil nil a v nil] db)
+                                                           (if (dbu/ref? db a)
+                                                             (dbu/entid-strict db v)
+                                                             v)))
+                                                       tuple-attrs))]
+                (if-let [e (and contains-tuple-attrs?
+                                (not tuple-contains-tempids?)
+                                (:e (first (dbi/datoms db :avet [a-tuple v-tuple]))))]
+                  (cond
+                    (nil? acc) [e a-tuple v-tuple]        ;; first upsert
+                    (= (get acc 0) e) acc                 ;; second+ upsert, but does not conflict
+                    :else
+                    (let [[_e _a _v] acc]
+                      (log/raise "Conflicting upserts: " [_a _v] " resolves to " _e
+                                 ", but " [a-tuple v-tuple] " resolves to " e
+                                 {:error :transact/upsert
+                                  :entity entity
+                                  :assertion [e a-tuple v-tuple]
+                                  :conflict [_e _a _v]})))
+                  acc)))                                   ;; upsert attr, but resolves to nothing                                      ;; non-upsert attr
+            found-eav
+            unique-tuple-idents)]
+       (->> found-eav-including-composite-tuples
+            (check-upsert-conflict entity)
+            first)))))                                         ;; getting eid from acc
 
 ;; multivals/reverse can be specified as coll or as a single value, trying to guess
 (defn- maybe-wrap-multival [db a-ident vs]
@@ -1501,12 +1499,10 @@
 
           :else (pa/await (transact-report report new-datom upsert? old #?@(:cljs [opts])))))))))
 
-(defn- transact-retract-datom
-  ([report] report)
-  ([report ^Datom d] (transact-retract-datom report d false))
-  ([report ^Datom d keep-tx-id]
-   (let [txid (or (and keep-tx-id (datom-tx d)) (current-tx report))]
-     (transact-report report (datom (.-e d) (.-a d) (.-v d) txid false)))))
+(defn- transact-retract-datom [report ^Datom d keep-tx-id #?@(:cljs [opts])]
+  (let [txid (or (and keep-tx-id (datom-tx d)) (current-tx report))]
+    (transact-report report (datom (.-e d) (.-a d) (.-v d) txid false)
+                     false ::not-looked-up #?@(:cljs [opts]))))
 
 (defn- transact-purge-datom
   "A purge rewrites history itself, so a transaction that purges is left as
@@ -1723,7 +1719,7 @@
 
 (declare transact-tx-data-internal)
 
-(defn- retry-with-tempid [initial-report report es tempid upserted-eid tx-options prepared]
+(defn- retry-with-tempid [initial-report report es tempid upserted-eid tx-options prepared #?@(:cljs [opts])]
   (if (contains? (:tempids initial-report) tempid)
     (log/raise "Conflicting upsert: " tempid " resolves"
                " both to " upserted-eid " and " (get-in initial-report [:tempids tempid])
@@ -1734,7 +1730,7 @@
                        (assoc tempid upserted-eid))
           report' (assoc initial-report :tempids tempids')]
       (sec/abort-tracked-secondary-transients!)
-      (transact-tx-data-internal report' es tx-options prepared))))
+      (transact-tx-data-internal report' es tx-options prepared #?@(:cljs [opts])))))
 
 (defn assert-preds [db [_ e _ preds]]
   #?(:cljs (throw (ex-info "tx predicate resolution is not supported in cljs at this time" {:e e :preds preds}))
@@ -1848,33 +1844,37 @@
               (log/raise "Incomplete schema transaction attributes, expected :db/ident, :db/valueType, :db/cardinality"
                          {:error :transact/schema :entity entity}))))))))
 
-(defn entity-map->op-vec [db {:keys [tempids] :as report} entity]
-  (let [old-eid (:db/id entity)
-        tx? (tx-id? old-eid) ;; :db/current-tx / "datomic.tx"
-        resolved-eid (cond tx?                   (current-tx report)
-                           (sequential? old-eid) (dbu/entid-strict db old-eid)
-                           (keyword? old-eid)    (dbu/entid-strict db [:db/ident old-eid])
-                           :else                 old-eid)
-        updated-entity (assoc entity :db/id resolved-eid)
-        updated-report (cond-> report
-                         tx? (allocate-eid old-eid resolved-eid))
-        resolved-tempid (tempids resolved-eid)
-        upserted-eid (upsert-eid db updated-entity tempids)]
-    (if (and (some? upserted-eid)
-             resolved-tempid
-             (not= upserted-eid resolved-tempid))
-      {:retry? true :old-eid resolved-eid :upserted-eid upserted-eid}
-      (let [new-eid (cond
-                      (some? upserted-eid)   upserted-eid
-                      (nil? resolved-eid)    (next-eid db)
-                      (tempid? resolved-eid) (or resolved-tempid (next-eid db))
-                      (number? resolved-eid) resolved-eid
-                      :else (log/raise "Expected number, string, keyword or lookup ref for :db/id, got " old-eid
-                                       {:error :entity-id/syntax, :entity updated-entity}))
-            new-entity (assoc updated-entity :db/id new-eid)]
-        (check-schema-update db updated-entity new-eid)
-        {:new-report (allocate-eid updated-report resolved-eid new-eid)
-         :new-entities (explode db new-entity)}))))
+(defn entity-map->op-vec
+  #?(:cljs ([db report entity] (entity-map->op-vec db report entity nil)))
+  ([db {:keys [tempids] :as report} entity #?@(:cljs [opts])]
+   (async+sync
+    #?(:clj true :cljs (nil? opts))
+    (let [old-eid (:db/id entity)
+          tx? (tx-id? old-eid) ;; :db/current-tx / "datomic.tx"
+          resolved-eid (cond tx?                   (current-tx report)
+                             (sequential? old-eid) (pa/await (dbu/entid-strict db old-eid #?@(:cljs [nil opts])))
+                             (keyword? old-eid)    (pa/await (dbu/entid-strict db [:db/ident old-eid] #?@(:cljs [nil opts])))
+                             :else                 old-eid)
+          updated-entity (assoc entity :db/id resolved-eid)
+          updated-report (cond-> report
+                           tx? (allocate-eid old-eid resolved-eid))
+          resolved-tempid (tempids resolved-eid)
+          upserted-eid (pa/await (upsert-eid db updated-entity tempids #?@(:cljs [opts])))]
+      (if (and (some? upserted-eid)
+               resolved-tempid
+               (not= upserted-eid resolved-tempid))
+        {:retry? true :old-eid resolved-eid :upserted-eid upserted-eid}
+        (let [new-eid (cond
+                        (some? upserted-eid)   upserted-eid
+                        (nil? resolved-eid)    (next-eid db)
+                        (tempid? resolved-eid) (or resolved-tempid (next-eid db))
+                        (number? resolved-eid) resolved-eid
+                        :else (log/raise "Expected number, string, keyword or lookup ref for :db/id, got " old-eid
+                                         {:error :entity-id/syntax, :entity updated-entity}))
+              new-entity (assoc updated-entity :db/id new-eid)]
+          (check-schema-update db updated-entity new-eid)
+          {:new-report (allocate-eid updated-report resolved-eid new-eid)
+           :new-entities (explode db new-entity)}))))))
 
 (defn compare-and-swap
   #?(:cljs ([db report op-vec] (compare-and-swap db report op-vec nil)))
@@ -1921,7 +1921,7 @@
                     {:error :transact/expansion-limit})))
   (vswap! remaining dec))
 
-(defn- retraction-datoms [db pattern]
+(defn- resident-retraction-datoms [db pattern]
   (if-let [remaining *expansion-remaining*]
     (do
       (spend-expansion! remaining)
@@ -1933,24 +1933,73 @@
         []))
     (dbi/search db pattern)))
 
-(defn retract-entity [db report op-vec]
-  (let [[_ e] op-vec]
-    (if-let [e (dbu/entid db e)]
-      (let [e-datoms (vec (retraction-datoms db [e]))
-            v-datoms (into []
-                           (mapcat (fn [attr]
-                                     ;; TODO: Consider using
-                                     ;; (or (dbi/-ref-for db attr) attr)
-                                     ;; once warning has been removed from
-                                     ;; the -ref-for implementation in datahike.db.
-                                     (let [a (if (dbu/attr-has-ref? db attr)
-                                               (dbi/-ref-for db attr)
-                                               attr)]
-                                       (retraction-datoms db [nil a e]))))
-                           (dbi/-attrs-by db :db.type/ref))]
-        [(transduce cat transact-retract-datom report [e-datoms v-datoms])
-         (retract-components db e-datoms)])
-      [report []])))
+#?(:cljs
+   (defn- check-suspendable-attr! [db a]
+     (let [ident (dbu/attr-ident db a)]
+       (when (or (ds/schema-attr? ident) (ds/entity-spec-attr? ident)
+                 (ds/secondary-index-attr? ident) (vt-meta-attr? ident))
+         (unsupported! :schema-or-valid-time)))))
+
+(defn- retraction-datoms
+  "Freeze the matching rows before the first mutation. Outgoing facts
+   are an EAVT prefix, incoming references an AVET prefix."
+  [db pattern #?@(:cljs [opts])]
+  #?(:clj (vec (resident-retraction-datoms db pattern))
+     :cljs
+     (if opts
+       (let [[e a v] pattern]
+         (cond
+           e (dbi/datoms db :eavt pattern opts)
+           (dbu/indexing? db a) (dbi/datoms db :avet [a v] opts)
+           :else (unsupported! :unindexed-reverse-ref)))
+       (vec (resident-retraction-datoms db pattern)))))
+
+(defn- retract-rows [db report rows #?@(:cljs [opts])]
+  (async+sync
+   #?(:clj true :cljs (nil? opts))
+   (loop [r report remaining (seq rows)]
+     (if-let [d (first remaining)]
+       (do
+         ;; An entity retraction can discover schema facts indirectly.
+         #?(:cljs (when opts (check-suspendable-attr! db (:a d))))
+         (recur (pa/await (transact-retract-datom r d false #?@(:cljs [opts])))
+                (next remaining)))
+       r))))
+
+(defn retract-entity
+  #?(:cljs ([db report op-vec] (retract-entity db report op-vec nil)))
+  ([db report [_ eid] #?@(:cljs [opts])]
+   (async+sync
+    #?(:clj true :cljs (nil? opts))
+    (if-let [e (pa/await (dbu/entid db eid #?@(:cljs [nil opts])))]
+      (let [outgoing (pa/await (retraction-datoms db [e] #?@(:cljs [opts])))
+            incoming (loop [attrs (seq (dbi/-attrs-by db :db.type/ref)) rows []]
+                       (if-let [attr (first attrs)]
+                         (let [a (dbu/attr-ref-or-ident db attr)
+                               more (pa/await (retraction-datoms db [nil a e] #?@(:cljs [opts])))]
+                           (recur (next attrs) (into rows more)))
+                         rows))]
+        [(pa/await (retract-rows db report (concat outgoing incoming) #?@(:cljs [opts])))
+         (retract-components db outgoing)])
+      [report []]))))
+
+(defn- retract-attribute [db report [op eid attr value :as op-vec] #?@(:cljs [opts])]
+  (async+sync
+   #?(:clj true :cljs (nil? opts))
+   (if-some [e (pa/await (dbu/entid db eid #?@(:cljs [nil opts])))]
+     (let [a (dbu/normalize-and-validate-attr attr op-vec db)
+           cascade? (= op :db.fn/retractAttribute)
+           pattern (if (or cascade? (nil? value))
+                     [e a]
+                     (let [v (if (dbu/ref? db a)
+                               (pa/await (dbu/entid-strict db value #?@(:cljs [nil opts])))
+                               value)]
+                       (validate-val v op-vec db)
+                       [e a (if (dbu/secondary-only? db a) (secondary-only-hash v) v)]))
+           rows (pa/await (retraction-datoms db pattern #?@(:cljs [opts])))]
+       [(pa/await (retract-rows db report rows #?@(:cljs [opts])))
+        (if cascade? (retract-components db rows) [])])
+     [report []])))
 
 (defn check-tuple [db op-vec]
   (let [[op _ a v] op-vec
@@ -2028,30 +2077,6 @@
 (defn- apply-other-op [db report op-vec]
   (let [[op e a v] op-vec]
     (case op
-
-      :db/retract (if-some [e (dbu/entid db e)]
-                    (let [a (dbu/normalize-and-validate-attr a op-vec db)
-                          pattern (if (nil? v)
-                                    [e a]
-                                    (let [v (if (dbu/ref? db a) (dbu/entid-strict db v) v)]
-                                      (validate-val v op-vec db)
-                                      ;; :db.secondary/only stores the content hash in the
-                                      ;; primary indexes, so search by hash to find the datom.
-                                      [e a (if (dbu/secondary-only? db a) (secondary-only-hash v) v)]))
-                          datoms (vec (retraction-datoms db pattern))]
-                      [(reduce transact-retract-datom report datoms) []])
-                    [report []])
-
-      :db.fn/retractAttribute (if-let [e (dbu/entid db e)]
-                                (let [a (dbu/normalize-and-validate-attr a op-vec db)
-                                      datoms (vec (retraction-datoms db [e a]))]
-                                  [(reduce transact-retract-datom report datoms)
-                                   (retract-components db datoms)])
-                                [report []])
-
-      :db.fn/retractEntity (retract-entity db report op-vec)
-
-      :db/retractEntity (retract-entity db report op-vec)
 
       :db/purge (if (dbi/-keep-history? db)
                   (let [history (HistoricalDB. db (volatile! nil))]
@@ -2171,6 +2196,8 @@
                 #?(:clj true :cljs (nil? opts))
                 [(pa/await (transact-add report op-vec #?@(:cljs [opts]))) []])
        (:db.fn/cas :db/cas) (compare-and-swap db report op-vec #?@(:cljs [opts]))
+       (:db/retract :db.fn/retractAttribute) (retract-attribute db report op-vec #?@(:cljs [opts]))
+       (:db/retractEntity :db.fn/retractEntity) (retract-entity db report op-vec #?@(:cljs [opts]))
        (apply-other-op db report op-vec)))))
 
 (defn- validate-cross-tx-vt-windows!
@@ -2780,27 +2807,19 @@
   tx-options)
 
 #?(:cljs
-   (defn- unsupported! [operation]
-     (throw (ex-info "Operation needs a resident transaction evaluator"
-                     {:error :transact/unsupported-async :operation operation}))))
-
-#?(:cljs
    (defn- check-suspendable-op! [db entity]
      ;; Gate expanded operations too. A map can introduce nested operations.
      (cond
        (map? entity)
-       (when (or (ds/schema-entity? entity)
-                 (sequential? (:db/id entity)) (and (keyword? (:db/id entity)) (not (tx-id? (:db/id entity))))
-                 (some #(dbu/is-attr? db % :db.unique/identity) (keys (dissoc entity :db/id))))
-         (unsupported! :entity-lookup))
+       (when (ds/schema-entity? entity) (unsupported! :schema))
 
        (sequential? entity)
-       (let [[op _ a] entity
-             ident (dbu/attr-ident db a)]
-         (when-not (#{:db/add :db.fn/cas :db/cas} op) (unsupported! op))
-         (when (or (ds/schema-attr? ident) (ds/entity-spec-attr? ident)
-                   (ds/secondary-index-attr? ident) (vt-meta-attr? ident))
-           (unsupported! :schema-or-valid-time)))
+       (let [[op _ a] entity]
+         (case op
+           (:db/add :db.fn/cas :db/cas :db/retract :db.fn/retractAttribute)
+           (check-suspendable-attr! db a)
+           (:db.fn/retractEntity :db/retractEntity) nil
+           (unsupported! op)))
 
        :else (unsupported! :entity))))
 
@@ -2924,9 +2943,9 @@
               (recur report entities))
 
             (map? entity)
-            (let [{:keys [new-report new-entities retry? old-eid upserted-eid]} (entity-map->op-vec db report entity)]
+            (let [{:keys [new-report new-entities retry? old-eid upserted-eid]} (pa/await (entity-map->op-vec db report entity #?@(:cljs [opts])))]
               (if retry?
-                (retry-with-tempid initial-report report initial-es old-eid upserted-eid tx-options prepared)
+                (pa/await (retry-with-tempid initial-report report initial-es old-eid upserted-eid tx-options prepared #?@(:cljs [opts])))
                 (recur new-report (concat new-entities entities))))
 
             (sequential? entity)
@@ -2948,8 +2967,7 @@
                     (let [upserted-eid (when (dbu/is-attr? db a :db.unique/identity)
                                          (:e (first (pa/await (dbi/datoms db :avet [a v] #?@(:cljs [opts]))))))]
                       (if (and upserted-eid allocated-eid (not= upserted-eid allocated-eid))
-                        (do #?(:cljs (when opts (unsupported! :tempid-retry)))
-                            (retry-with-tempid initial-report report initial-es e upserted-eid tx-options prepared))
+                        (pa/await (retry-with-tempid initial-report report initial-es e upserted-eid tx-options prepared #?@(:cljs [opts])))
                         (let [eid (or upserted-eid allocated-eid (next-eid db))]
                           (recur (allocate-eid report e eid) (cons [op eid a v] entities)))))
 
@@ -2981,7 +2999,7 @@
             (let [[e a v tx added] entity]
               (if added
                 (recur (transact-add report [:db/add e a v tx]) entities)
-                (recur (transact-retract-datom report entity true) entities)))
+                (recur (transact-retract-datom report entity true #?@(:cljs [nil])) entities)))
 
             :else
             (log/raise "Bad entity type at " entity ", expected map or vector"

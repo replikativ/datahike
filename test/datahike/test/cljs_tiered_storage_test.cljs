@@ -12,6 +12,7 @@
             [datahike.api :as d]
             [datahike.test.async :refer-macros [deftest-async]]
             [datahike.tx-preds :as txp]
+            [datahike.writer :as writer]
             [konserve.core :as k]
             [konserve.node-filestore] ;; register :file backend for Node.js
             [cljs.nodejs :as nodejs]
@@ -77,7 +78,7 @@
         cfg {:store {:backend :tiered :id id
                      :frontend-config {:backend :memory :id id}
                      :backend-config file}
-             :writer {:backend :self :async-transactions? true}
+             :writer {:backend :self :write-fn-map {'transact! writer/suspendable-transact}}
              :store-cache-size 1 :index-config {:branching-factor 8}
              :fuse-index-roots? false :schema-flexibility :read :keep-history? true}
         opts {:sync? false}]
@@ -100,7 +101,7 @@
             (<! (k/dissoc (:frontend-store store) address opts))
             ;; Reject after the index operations have had a chance to mark
             ;; superseded nodes. A retry must still see the committed basis.
-            (txp/register-tx-pred! id (fn [_] (throw (ex-info "deny" {:error ::denied}))))
+            (txp/register-tx-pred! id (txp/delta-predicate (fn [_] (throw (ex-info "deny" {:error ::denied})))))
             (is (= ::denied (:error (ex-data (<! (d/transact! conn [[:db/add 17 :age 999]]))))))
             (is (= before (state)))
             (is (= (:max-tx src) (:max-tx @(:wrapped-atom conn))))

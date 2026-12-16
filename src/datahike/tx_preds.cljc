@@ -91,19 +91,35 @@
   [store-id]
   (get @registry store-id {}))
 
+#?(:cljs
+   (defn delta-predicate
+     "Declare a synchronous predicate over transaction data alone. It gets
+      no DB handles, so it can run on a writer with nonresident indexes."
+     [f]
+     (with-meta (fn [report]
+                  (f (select-keys report [:tx-data :tx-meta :tempids :datahike/tx-ops])))
+       {::delta-only true})))
+
 (defn check-report
   "Run the store's tx-pred (if any) on `tx-report`. Throws to reject; returns the
    public report on pass. store-id is read from the report's db-after config,
    so it applies to both local and remote (kabel) writers. The provenance set is
    bounded by the small operation vocabulary; an ungoverned store still pays
    only that collection plus a single registry lookup."
-  [tx-report]
-  (doseq [[_ f] (sort-by (comp pr-str key)
-                         (tx-preds-for
-                          (get-in tx-report [:db-after :config :store :id])))]
-    (f tx-report))
+  #?(:cljs ([tx-report] (check-report tx-report false)))
+  ([tx-report #?@(:cljs [delta-only?])]
+   (doseq [[_ f] (sort-by (comp pr-str key)
+                          (tx-preds-for
+                           (get-in tx-report [:db-after :config :store :id])))]
+     #?(:cljs
+        (when (and delta-only?
+                   (not (::delta-only (meta f))))
+         ;; Never skip a mandatory predicate or assume its reads are warm.
+          (throw (ex-info "Full database predicates require resident indexes"
+                          {:error :transact/unsupported-async :operation :tx-predicate}))))
+     (f tx-report))
   ;; Operation provenance is a writer-side governance aid, not part of the
   ;; Datomic-shaped transaction report contract. Strip it once, after the
   ;; predicate has inspected the fully resolved report and before callbacks,
   ;; listeners, remote transports, or callers can observe it.
-  (dissoc tx-report :datahike/tx-ops))
+   (dissoc tx-report :datahike/tx-ops)))

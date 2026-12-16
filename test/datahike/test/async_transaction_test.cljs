@@ -1,18 +1,21 @@
 (ns datahike.test.async-transaction-test
-  (:require [cljs.test :refer [deftest is testing] :include-macros true]
+  (:require [cljs.test :refer [is testing] :include-macros true]
             [clojure.core.async :as a :refer [<!]]
             [datahike.api :as d]
-            [datahike.config :as dc]
             [datahike.db :as db]
             [datahike.db.interface :as dbi]
             [datahike.test.async :refer-macros [deftest-async]]
             [datahike.test.cold-index :as cold]
             [datahike.tx-preds :as txp]
-            [datahike.writing :as w]))
+            [datahike.writing :as w]
+            [datahike.writer :as writer]
+            [konserve.protocols :as kp]))
 
 (defn- fixture [history?]
   (d/db-with (db/empty-db {:score {:db/index true}
                            :tag {:db/cardinality :db.cardinality/many}
+                           :child {:db/valueType :db.type/ref :db/isComponent true}
+                           :friend {:db/valueType :db.type/ref}
                            :code {:db/unique :db.unique/identity}}
                           {:keep-history? history? :search-cache-size 0}
                           {:datahike/branching-factor 8})
@@ -35,6 +38,15 @@
                    [[:db/add 17 :score 300] [:db/add 17 :score 17]]
                    [[:db/add [:code "key-17"] :score 300] [:db.fn/cas 17 :score 300 301]]
                    [[:db/add 17 :score 17] [:db/add 17 :tag 200]]
+                   [[:db/retract [:code "key-17"] :score 17]]
+                   [[:db/retract [:code "missing"] :score 17]]
+                   [[:db/retract 17 :score 17] [:db/add 17 :score 17]]
+                   [[:db/add 17 :tag 201] [:db.fn/retractAttribute 17 :tag]]
+                   [[:db/add 17 :child 18] [:db/add 19 :friend 18] [:db/retractEntity 17]]
+                   [{:db/id [:code "key-17"] :score 302}]
+                   [{:code "key-17" :score 303}]
+                   [{:code "fresh" :score 304} {:code "fresh" :score 305}]
+                   [[:db/add -1 :score 306] [:db/add -1 :code "key-17"]]
                    [{:db/id -1 :score 512} [:db/add -1 :tag 513]]
                    [[:db/add 17 :code "new-code"]]]]
         (testing (pr-str [history? ops])
@@ -90,30 +102,27 @@
            (-> (<! (cold/run (w/transact-async db (request [[:db/add 17 :code "key-18"]]))))
                :error ex-data :error)))))
 
-(deftest writer-mode-validation
-  (doseq [[cfg expected] [[{:backend :self :async-transactions? :yes} :invalid-writer-config-value]
-                          [{:backend :self :async-transactions? true :write-fn-map {'transact! identity}}
-                           :conflicting-writer-mode]
-                          [{:backend :kabel :async-transactions? true} :self-writer-options-on-remote-writer]]]
-    (is (= expected (try (dc/normalize-writer-config cfg) nil
-                         (catch :default e (:type (ex-data e))))))))
-
 (deftest-async ordered-writer-and-predicates
   (let [id (random-uuid)
         cfg {:store {:backend :memory :id id}
-             :writer {:backend :self :async-transactions? true}
+             :writer {:backend :self :write-fn-map {'transact! writer/suspendable-transact}}
              :schema-flexibility :read :keep-history? true}
         calls (atom [])]
     (<! (d/create-database cfg))
     (let [conn (<! (d/connect cfg {:sync? false}))]
       (try
-        (let [other (<! (d/connect (update cfg :writer dissoc :async-transactions?) {:sync? false}))]
-          (is (= :conflicting-writer-mode (:type (ex-data other)))))
-        (txp/register-tx-pred! id
-                               (fn [report]
-                                 (swap! calls conj (:datahike/tx-ops report))
-                                 (when (some #(= 999 (:v %)) (:tx-data report))
-                                   (throw (ex-info "denied" {:error ::denied})))))
+        (let [called (atom false)]
+          (txp/register-tx-pred! id (fn [_] (reset! called true)))
+          (is (= :tx-predicate (-> (<! (d/transact! conn [[:db/add 1 :score 999]])) ex-data :operation)))
+          (is (false? @called)))
+        (txp/register-tx-pred!
+         id (txp/delta-predicate
+             (fn [report]
+               (is (not (contains? report :db-before)))
+               (is (not (contains? report :db-after)))
+               (swap! calls conj (:datahike/tx-ops report))
+               (when (some #(= 999 (:v %)) (:tx-data report))
+                 (throw (ex-info "denied" {:error ::denied}))))))
         (let [called (atom false)
               denied (<! (d/transact! conn [[:db.fn/call (fn [_] (reset! called true) [])]]))]
           (is (= :transact/unsupported-async (:error (ex-data denied))))
@@ -133,3 +142,40 @@
           (txp/unregister-tx-pred! id)
           (d/release conn true)
           (<! (d/delete-database cfg)))))))
+
+(deftest-async asynchronous-head-dependencies
+  (let [requests (atom [])
+        key (random-uuid)
+        cid (random-uuid)
+        store (reify kp/PLockFreeStore
+                (-lock-free? [_] true)
+                kp/PEDNKeyValueStore
+                (-get-in [_ [k] missing opts]
+                  (swap! requests conj [k (:sync? opts)])
+                  (when (:sync? opts) (throw (js/Error. "sync head read")))
+                  (a/go (if (= k :foreign) {:meta {:datahike/commit-id cid}} missing))))]
+    (is (= #{cid} (<! (w/resolve-parents store [:foreign :local] {:local cid}))))
+    (is (= :parent-does-not-exist-in-store
+           (-> (<! (w/resolve-parents store [:missing] {})) ex-data :type)))
+    (is (= :schema-meta-missing
+           (-> (<! (w/load-stored-db {:schema-meta-key key} store false)) ex-data :type)))
+    (is (= [[:foreign false] [:missing false] [key false]] @requests))))
+
+(deftest-async resident-only-operations-are-refused-even-when-warm
+  (let [src (fixture true)
+        attempted (atom false)
+        req (request [[:db/add 17 :score 42]])]
+    (doseq [[db args expected]
+            [[(assoc-in src [:config :index-config :diff-buf-size] 1) req :diff-buffer]
+             [(assoc-in src [:config :online-gc :enabled?] true) req :online-gc]
+             [(assoc src :secondary-index-keys {:missing {}}) req :secondary-index]
+             [src (assoc req :datahike.writer/prepare-tx-data (fn [_] (reset! attempted true))) :prepare-tx-data]
+             [src (request [[:db/purge 17 :score 17]]) :db/purge]
+             [src (request [[:db/add 17 :db/index true]]) :schema-or-valid-time]
+             [src (request [[:db/add 17 :db.valid/from (js/Date.)]]) :schema-or-valid-time]
+             [src (request [[:db.ensure/attrs 17 :constraint [:score]]]) :db.ensure/attrs]
+             [src (request [{:db/ident :unknown :db/valueType :db.type/string}]) :schema]]]
+      (let [result (<! (cold/run (w/transact-async db args)))]
+        (is (= :transact/unsupported-async (:error (ex-data (:error result)))))
+        (is (= expected (:operation (ex-data (:error result)))))))
+    (is (false? @attempted))))

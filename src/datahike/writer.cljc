@@ -564,7 +564,7 @@
                                                      (let [expr (apply op-fn old args)
                                                            report (<?- (dt/pcps->chan expr :transact/evaluation))]
                                                        (dt/call-reporting-foreign-throws
-                                                        #(txp/check-report report) {:op op}))
+                                                        #(txp/check-report report true) {:op op}))
                                                      (apply op-fn old args)))))
                               ;; Catch all Throwables to handle AssertionError and other Errors
                               ;; These should crash the writer, but we deliver to callback first to prevent hangs
@@ -1020,6 +1020,12 @@
                (txp/check-report (apply write-fn old args)))
     {::raw-write-fn write-fn}))
 
+#?(:cljs
+   (def ^:no-doc suspendable-transact
+     ;; Exercise the candidate through the ordinary operation map until it
+     ;; can replace the built-in transact! without changing accepted inputs.
+     (with-meta w/transact-async {::suspendable true})))
+
 ;; public API to internal mapping
 (def default-write-fn-map {'transact!     (with-tx-pred w/transact!)
                            'load-entities (with-tx-pred w/load-entities)
@@ -1123,7 +1129,7 @@
    single-process assumption whose failure is silent data loss. A spec cannot do this —
    `s/keys` accepts unqualified keys it does not list."
   #{:backend :writer-ownership :transaction-queue-size :commit-queue-size
-    :commit-wait-time :write-fn-map #?@(:cljs [:async-transactions?])
+    :commit-wait-time :write-fn-map
     :max-batch :head-conflict-retries :head-conflict-backoff-ms
     :require-fencing :backfill-journal :avet-backfill})
 
@@ -1277,10 +1283,7 @@
                         :avet-runtime avet-runtime :avet-coordinator avet-coordinator}
           [transaction-queue commit-queue thread]
           (create-thread connection
-                         (merge default-write-fn-map
-                                #?(:cljs (when (:async-transactions? writer-config)
-                                           {'transact! (with-meta w/transact-async {::suspendable true})}))
-                                write-fn-map avet-ops)
+                         (merge default-write-fn-map write-fn-map avet-ops)
                          transaction-queue-size
                          commit-queue-size
                          commit-wait-time

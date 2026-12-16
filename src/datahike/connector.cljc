@@ -453,13 +453,6 @@
                   :config cfg
                   :existing-connections-config conn-cfg
                   :diff (diff cfg conn-cfg)}))
-    ;; Reusing a writer with different operation support would either
-    ;; reject valid transactions or try to read a missing page synchronously.
-    #?(:cljs
-       (when (not= (get-in config [:writer :async-transactions?] false)
-                   (get-in conn-config [:writer :async-transactions?] false))
-         (log/raise "Release the existing connection before changing :async-transactions?"
-                    {:type :conflicting-writer-mode :key :async-transactions?})))
         ;; normalize-config dissocs :writer, so a second connect
         ;; asking for DIFFERENT ownership gets the cached connection's
         ;; writer. Say so rather than let the caller believe shared
@@ -714,7 +707,8 @@
                            _ (warn-incomplete-counts! config stored-db)
                            _ (when-not (:allow-unsafe-config config)
                                (ensure-stored-config-consistency config (:config stored-db)))
-                           conn      (conn-from-db (dsi/stored->db (assoc stored-db :config config) store))]
+                           conn      (conn-from-db #?(:clj (dsi/stored->db (assoc stored-db :config config) store)
+                                                      :cljs (<?- (dsi/load-stored-db (assoc stored-db :config config) store (:sync? opts)))))]
                        (let [writer (w/create-writer (:writer config) conn)
                              _ (swap! (:wrapped-atom conn) assoc :writer writer)
                              building (building-indices conn)
