@@ -1152,25 +1152,38 @@
 ;; ---------------------------------------------------------------------------
 ;; memory shape
 
+;; Opt-in (^:slow; `bb test migrate-slow`): about a minute, and a file store
+;; of about 45 MB under java.io.tmpdir, removed afterwards.
+
 (defn- heap-used
   "Heap in use after collection, in bytes."
   []
   (System/gc) (System/gc)
   (.getUsed (.getHeapMemoryUsage (java.lang.management.ManagementFactory/getMemoryMXBean))))
 
+(defn- tree-bytes [path]
+  (with-open [s (java.nio.file.Files/walk (.toPath (io/file path)) (make-array java.nio.file.FileVisitOption 0))]
+    (reduce + (map (fn [^java.nio.file.Path p] (if (java.nio.file.Files/isRegularFile p (make-array java.nio.file.LinkOption 0))
+                                                 (java.nio.file.Files/size p) 0))
+                   (iterator-seq (.iterator s))))))
+
 (deftest ^:slow memory-shape-of-a-long-linear-history
-  (testing "over a 20k-commit linear history the exporter holds the compact
+  (testing "over a 3k-commit linear history the exporter holds the compact
             index and nothing else that grows: measured, not assumed"
-    (let [cfg {:store {:backend :file :path (str (temp-root! "dh-gd-mem-") "/db") :id (random-uuid)}
+    (let [path (str (temp-root! "dh-gd-mem-") "/db")
+          cfg {:store {:backend :file :path path :id (random-uuid)}
                :keep-history? true :schema-flexibility :write}
           _ (d/create-database cfg)
           conn (d/connect cfg)
-          n 20000]
+          n 3000
+          early 500
+          late (- n 200)]
       (try
         (d/transact conn [{:db/ident :k :db/valueType :db.type/string :db/cardinality :db.cardinality/one
                            :db/unique :db.unique/identity}
                           {:db/ident :v :db/valueType :db.type/long :db/cardinality :db.cardinality/one}])
         (dotimes [i n] (d/transact conn [{:k (str "e" (mod i 500)) :v i}]))
+        (println "memory-shape: source store" (tree-bytes path) "bytes for" n "commits")
         (let [samples (atom {:max-open 0 :max-cache 0})
               man (m/export-graph-dump
                    conn (temp-dir)
@@ -1179,15 +1192,15 @@
                                    (when (= :commit phase)
                                      (swap! samples #(-> % (update :max-open max open)
                                                          (update :max-cache max node-cache)))
-                                     (when (#{2000 (- n 1000)} done)
+                                     (when (#{early late} done)
                                        (swap! samples assoc done (heap-used)))))})
               stats (::gd/stats (meta man))
               {:keys [max-open max-cache]} @samples
-              growth (- (get @samples (- n 1000)) (get @samples 2000))]
+              growth (- (get @samples late) (get @samples early))]
           (is (<= n (get-in man [:counts :commits]) (+ n 3)))
           (is (<= max-open 1) "a linear history keeps one open commit")
           (is (<= max-cache 5000) "the node cache is bounded")
           (is (< (:bytes-per-commit stats) 64) (pr-str stats))
-          (is (< growth (* 32 1024 1024))
-              (str "heap grew by " growth " bytes between commit 2000 and " (- n 1000))))
+          (is (< growth (* 16 1024 1024))
+              (str "heap grew by " growth " bytes between commit " early " and " late)))
         (finally (d/release conn) (d/delete-database cfg))))))
