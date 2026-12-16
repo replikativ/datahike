@@ -45,7 +45,8 @@
         ;; 0.9.417 (konserve#216) provides credential wrappers and data codec safeguards.
         ;; 0.9.418 (konserve#217): `async+sync` no longer adds `:tag nil` to
         ;; forms, which made fn literals under it compile to invalid JavaScript.
-        org.replikativ/konserve                     {:mvn/version "0.9.418"
+        ;; 0.9.419 (konserve#218) closes IndexedDB handles on store release.
+        org.replikativ/konserve                     {:mvn/version "0.9.419"
                                                      :exclusions [org.msgpack/msgpack-core]}
 
         ;; 0.3.57 no longer declares the ClojureScript compiler (superv.async#34).

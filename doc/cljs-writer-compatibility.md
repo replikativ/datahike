@@ -136,15 +136,12 @@ still apply. In particular the deprecated online GC test always uses
 the original evaluator. A separate test checks that the candidate refuses
 online GC before modifying a database. Check the test count in both runs.
 
-The browser writer test needs a Konserve checkout that closes IndexedDB
-handles on `release-store`. Version 0.9.418 leaves them open, blocking
-database deletion. Run `clojure -T:build javac` in that checkout, then
-`bash dev/indexeddb_writer.sh ../konserve` from Datahike, adjusting the
-path as needed. Set `CHROME_BIN` if Karma cannot find Chrome. The test
-evicts a page, rejects a speculative change, verifies the next queued
-CAS, clears the memory tier and reopens to read both current and historical
-values. A timeout on database deletion fails the test. Include the namespace
-in the normal browser build once the fixed dependency is pinned.
+Run `bb browser-test` for the optimized browser suite. Set `CHROME_BIN`
+if Karma cannot find Chrome. The IndexedDB writer test evicts a page,
+rejects a speculative change and checks that the next queued CAS sees
+the original value. It clears the memory tier and reopens the database
+to verify the current value and history. Deletion must complete within
+five seconds so that leaked IndexedDB handles fail the test.
 
 ## JVM scheduling
 
