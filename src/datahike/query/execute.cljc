@@ -908,8 +908,9 @@
          (when (or (not= :avet (:index op)) (= 1 (count ids))) ids)))))
 
 #?(:cljs
-   (defn- cljs-pattern-scan [db {:keys [clause pushdown-preds estimated-card] :as op} cancel probes demand sync?]
-     (let [index (if probes :eavt (:index op))
+   (defn- cljs-pattern-scan [db {:keys [clause pushdown-preds estimated-card] :as op} cancel probes demand read-opts]
+     (let [sync? (nil? read-opts)
+           index (if probes :eavt (:index op))
            attrs (rel/var-mapping clause (range))
            xf (cond-> (scan-xf (assoc op :index index) attrs (when sync? cancel))
                 demand (comp (take demand)))
@@ -918,9 +919,8 @@
                      (resource/account :temporal-scan))
            opts (if sync?
                   {:sync? true}
-                  (cond-> {:sync? false :xf xf}
-                    account (assoc :retain! #(resource/reserve! account 1))
-                    cancel (assoc :check! #(check-cancel! cancel))))]
+                  (cond-> (assoc read-opts :xf xf)
+                    account (assoc :retain! #(resource/reserve! account 1))))]
        ;; Share one scan account across the batch, including after suspension.
        ;; Sorted distinct IDs preserve AEVT order for a fixed attribute.
        (async+sync sync?
@@ -941,11 +941,12 @@
            datoms (scan-datoms db clause index pushdown-preds rels estimated-card)
            var-map (rel/var-mapping clause (range))]
        (rel/->Relation var-map (into [] (scan-xf op var-map cancel) datoms)))
-     :cljs (cljs-pattern-scan db op cancel (scan-probes db op rels nil) nil true)))
+     :cljs (cljs-pattern-scan db op cancel (scan-probes db op rels nil) nil nil)))
 
 #?(:cljs
    (defn- bound-scan [ctx db op demand]
-     (cljs-pattern-scan db op (:cancel ctx) (scan-probes db op (:rels ctx) demand) demand false)))
+     (cljs-pattern-scan db op (:cancel ctx) (scan-probes db op (:rels ctx) demand) demand
+                        (:read-opts (:datahike.query/scope ctx)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Fused scan+merge execution (single entity group, direct to output)
@@ -6686,10 +6687,10 @@
      (rel/input-slots (entity-slots-for-clauses db (:clause op) nil) (::lookup-vars ctx))))
 
 #?(:cljs
-   (defn- join-rows [ctx db slots rows within]
+   (defn- join-rows [ctx db slots rows]
      (async
-      (let [ids (await (within rel/prepare-join-ids db (:rels ctx) slots
-                               (:datahike.query/read-opts ctx)))]
+      (let [{:keys [within read-opts]} (:datahike.query/scope ctx)
+            ids (await (within rel/prepare-join-ids db (:rels ctx) slots read-opts))]
         (within attach-scan ctx db slots rows ids)))))
 
 #?(:cljs
@@ -6706,8 +6707,9 @@
    (defn read-pattern
      "One scan and join for the relational resolver. Its clause order and
       bindings are already fixed, so it needs only physical index selection."
-     [ctx db pattern slots stable within]
-     (let [[e a v] pattern
+     [ctx db pattern slots stable]
+     (let [within (:within (:datahike.query/scope ctx))
+           [e a v] pattern
            index (plan/select-index {:e e :a a :v v}
                                     {:indexed? (and (not (symbol? a)) (dbu/indexing? db a))}
                                     true false)
@@ -6715,7 +6717,7 @@
        (async
         (let [rows (await (within bound-scan ctx db op nil))
               rows (if stable (within update rows :tuples #(mapv stable %)) rows)]
-          (await (join-rows ctx db slots rows within)))))))
+          (await (join-rows ctx db slots rows)))))))
 
 #?(:cljs
    (defn- frontier-reader [db op within]
@@ -6735,7 +6737,7 @@
             (let [ids (when (and (nil? @full) (pos? @remaining))
                         (within scan-probes db scan (:rels ctx) nil))
                   probes (when (<= (count ids) @remaining) ids)
-                  rows (or @full (await (within cljs-pattern-scan db scan (:cancel ctx) probes nil false)))]
+                  rows (or @full (await (within cljs-pattern-scan db scan (:cancel ctx) probes nil (:read-opts (:datahike.query/scope ctx)))))]
               ;; On a wide frontier or a long path, retain the complete
               ;; input once and continue with the same frontier and seen set.
               (if probes
@@ -6744,8 +6746,9 @@
               (within execute-branch-plans db [plan] (assoc ctx ::rule-inputs {key rows}) (:head-vars op)))))))))
 
 #?(:cljs
-   (defn- run-rule [op ctx db within]
-     (let [account (resource/account :rule-inputs)
+   (defn- run-rule [op ctx db]
+     (let [within (:within (:datahike.query/scope ctx))
+           account (resource/account :rule-inputs)
            load-edges (frontier-reader db op within)
            seed (assoc ctx :rels [] ::lookup-vars #{})
            slots (rel/input-slots ((:datahike.query/rule-slots ctx) db (:clause op)) (::lookup-vars ctx))]
@@ -6756,10 +6759,10 @@
                        (loop [xs (seq (::inputs op)) inputs {}]
                          (if-let [[key scan] (first xs)]
                            (let [r (await (within cljs-pattern-scan db (assoc scan ::rule-account account)
-                                                  (:cancel ctx) nil nil false))]
+                                                  (:cancel ctx) nil nil (:read-opts (:datahike.query/scope ctx))))]
                              (recur (next xs) (assoc inputs key r)))
                            (within execute-recursive-rule db op (assoc seed ::rule-inputs inputs)))))]
-          (await (join-rows ctx db slots (first (:rels result)) within)))))))
+          (await (join-rows ctx db slots (first (:rels result)))))))))
 
 #?(:cljs
    (defn- async-steps
@@ -6789,46 +6792,47 @@
              (scan-steps plan)))))
 
 #?(:cljs
-   (defn- run-steps [steps context db demand within]
-     (async
-      (loop [ctx context remaining (seq steps)]
-        (if-let [op (first remaining)]
-          (let [source (if-let [src (:source op)] (get (:sources ctx) src) db)
-                _ (when (seq (:required-rule-vars op))
-                    (within rel/check-all-bound ctx (:required-rule-vars op) (:clause op)))
-                next-ctx
-                (case (:op op)
-                  :recursive-rule
-                  (await (within run-rule op ctx source within))
+   (defn- run-steps [steps context db demand]
+     (let [within (:within (:datahike.query/scope context))]
+       (async
+        (loop [ctx context remaining (seq steps)]
+          (if-let [op (first remaining)]
+            (let [source (if-let [src (:source op)] (get (:sources ctx) src) db)
+                  _ (when (seq (:required-rule-vars op))
+                      (within rel/check-all-bound ctx (:required-rule-vars op) (:clause op)))
+                  next-ctx
+                  (case (:op op)
+                    :recursive-rule
+                    (await (within run-rule op ctx source))
 
-                  (:or :or-join)
-                  (let [vars (if (= :or-join (:op op)) (:join-vars op) (:vars op))
-                        seed (within rel/limit-context ctx vars)
-                        outcomes (loop [xs (seq (:branches op)) acc []]
-                                   (if xs
-                                     (let [branch (await (run-steps (first xs) seed source nil within))]
-                                       (recur (next xs) (conj acc (within or-branch-rel branch vars))))
-                                     acc))]
-                    (within combine-or-branches ctx op outcomes))
+                    (:or :or-join)
+                    (let [vars (if (= :or-join (:op op)) (:join-vars op) (:vars op))
+                          seed (within rel/limit-context ctx vars)
+                          outcomes (loop [xs (seq (:branches op)) acc []]
+                                     (if xs
+                                       (let [branch (await (run-steps (first xs) seed source nil))]
+                                         (recur (next xs) (conj acc (within or-branch-rel branch vars))))
+                                       acc))]
+                      (within combine-or-branches ctx op outcomes))
 
-                  (:not :not-join)
-                  (let [[outer seed] (within negation-input ctx op)
-                        result (await (run-steps (:sub-plan op) seed source nil within))]
-                    (within finish-negation ctx op outer result))
+                    (:not :not-join)
+                    (let [[outer seed] (within negation-input ctx op)
+                          result (await (run-steps (:sub-plan op) seed source nil))]
+                      (within finish-negation ctx op outer result))
 
-                  :function (within bind-by-fn-strict ctx (:clause op))
-                  ::read-binding (await (within bind-by-fn-strict ctx (:clause op)))
-                  :predicate (within (rel/get-legacy-fn :filter-by-pred) ctx (:clause op))
+                    :function (within bind-by-fn-strict ctx (:clause op))
+                    ::read-binding (await (within bind-by-fn-strict ctx (:clause op)))
+                    :predicate (within (rel/get-legacy-fn :filter-by-pred) ctx (:clause op))
 
-                  :pattern-scan
-                  (let [rows (await (within bound-scan ctx source op demand))
-                        slots (join-slots ctx source op)]
-                    (await (join-rows ctx source slots rows within))))]
-            (recur (cond-> next-ctx
-                     (and (:binding op) (#{:function ::read-binding} (:op op)))
-                     (update ::lookup-vars into (analyze/extract-vars (:binding op))))
-                   (next remaining)))
-          ctx)))))
+                    :pattern-scan
+                    (let [rows (await (within bound-scan ctx source op demand))
+                          slots (join-slots ctx source op)]
+                      (await (join-rows ctx source slots rows))))]
+              (recur (cond-> next-ctx
+                       (and (:binding op) (#{:function ::read-binding} (:op op)))
+                       (update ::lookup-vars into (analyze/extract-vars (:binding op))))
+                     (next remaining)))
+            ctx))))))
 
 #?(:cljs
    (defn prepare-async [plan sources]
@@ -6837,13 +6841,13 @@
             (when-not (= :query/unsupported-async (:error (ex-data e))) (throw e))))))
 
 #?(:cljs
-   (defn execute-plan-async [steps context db find-vars requested within]
+   (defn execute-plan-async [steps context db find-vars requested]
      (let [demand (when (and requested (= 1 (count steps)))
                     (let [source (get (:sources context) (:source (first steps)) db)
                           historical? (dbi/context-historical? (dbi/-search-context source))]
                       (when-not historical?
                         (safe-direct-demand requested steps steps find-vars nil))))]
-       (run-steps steps (assoc context ::lookup-vars (rel/context-bound-vars context)) db demand within))))
+       (run-steps steps (assoc context ::lookup-vars (rel/context-bound-vars context)) db demand))))
 
 (defn execute-plan
   "Execute a query plan with adaptive replanning.

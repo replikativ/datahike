@@ -2508,13 +2508,13 @@
   (let [[[f & args] out] clause
         _ (analyze/check-fn-args clause args)
         binding (dpi/parse-binding out)
-        #?@(:cljs [kind (when (::within context) (execute/call-kind f))
-                   within (when (and kind (not= :local kind)) (::within context))])
+        #?@(:cljs [kind (when (::scope context) (execute/call-kind f))
+                   within (when (and kind (not= :local kind)) (:within (::scope context)))])
         fun (or #?@(:cljs [(when within
                              (case kind
                                :query (nested-query within)
-                               (:pull :pull-many) (dpa/nested-pull (= :pull-many kind) (::read-opts context))
-                               (async-db-fn f (::read-opts context))))])
+                               (:pull :pull-many) (dpa/nested-pull (= :pull-many kind) (:read-opts (::scope context)))
+                               (async-db-fn f (:read-opts (::scope context)))))])
                 (get built-ins f)
                 (qr/*symbol-resolver* f)
                 (context-resolve-val context f)
@@ -2569,7 +2569,7 @@
 (defn- resolve-conjunction [resolver context clauses]
   (let [[bindings body] (split-literal-bindings clauses)]
     (cond
-      #?@(:cljs [(::within context)
+      #?@(:cljs [(::scope context)
                  (dt/resolve-available resolve-async-clause context (if bindings (into bindings body) body) false)])
       :else (dt/resolve-available resolver (reduce resolver context bindings) body))))
 
@@ -2661,9 +2661,9 @@
                                         (-collect prefix-context final-attrs))]
                            (sum-rel rel (rel/->Relation final-attrs-map tuples))))
         finish (fn [rel] (update context :rels collapse-rels rel))
-        #?@(:cljs [within (or (::within context) (fn [f & args] (apply f args)))])]
+        #?@(:cljs [within (or (:within (::scope context)) (fn [f & args] (apply f args)))])]
     (async+sync
-     #?(:clj true :cljs (nil? (::within context)))
+     #?(:clj true :cljs (nil? (::scope context)))
      (loop [stack (list {:prefix-clauses []
                          :prefix-context context
                          :clauses [clause]
@@ -2968,7 +2968,7 @@
       context)))
 
 (defn- resolve-body [context clauses]
-  (async+sync #?(:clj true :cljs (nil? (::within context)))
+  (async+sync #?(:clj true :cljs (nil? (::scope context)))
               (let [[context pending] (pa/await (resolve-conjunction resolve-clause context clauses))]
                 (when (empty? pending) context))))
 
@@ -3701,7 +3701,7 @@
 
 (defn- branch-context [context]
   #?(:clj (assoc context :stats [])
-     :cljs (if (::within context) context (assoc context :stats []))))
+     :cljs (if (::scope context) context (assoc context :stats []))))
 
 (defn- finish-disjunction [context join-vars results]
   ;; A deferred branch can still contribute rows once its caller supplies
@@ -3721,7 +3721,7 @@
 (defn- resolve-disjunction [context branches join-vars]
   (let [start (cond-> (branch-context context) join-vars (limit-context join-vars))]
     (cond
-      #?@(:cljs [(::within context)
+      #?@(:cljs [(::scope context)
                  (async
                   (loop [xs (seq branches) results []]
                     (if xs
@@ -3729,7 +3729,7 @@
                             form (if (analyze/branch-group? branch) (cons 'and branch) branch)
                             result (await (resolve-async-clause start form))]
                         (recur (next xs) (conj results result)))
-                      ((::within context) finish-disjunction context join-vars results))))])
+                      ((:within (::scope context)) finish-disjunction context join-vars results))))])
       :else (finish-disjunction context join-vars (mapv #(resolve-or-branch start %) branches)))))
 
 (defn- finish-negation [context vars project? outer unrelated result]
@@ -3745,10 +3745,10 @@
   (let [[related unrelated] (split-rels-by-vars (:rels context) vars)
         outer (join-rels related)
         start (cond-> (assoc (branch-context context) :rels [outer]) project? (limit-context vars))]
-    (async+sync #?(:clj true :cljs (nil? (::within context)))
+    (async+sync #?(:clj true :cljs (nil? (::scope context)))
                 (when-let [result (pa/await (resolve-body start clauses))]
                   (let [finish #(finish-negation context vars project? outer unrelated result)]
-                    #?(:clj (finish) :cljs (if-let [within (::within context)] (within finish) (finish))))))))
+                    #?(:clj (finish) :cljs (if-let [within (:within (::scope context))] (within finish) (finish))))))))
 
 (defn -resolve-clause*
   ([context clause]
@@ -3764,7 +3764,7 @@
      (let [vars (filter free-var? (first clause))]
        (when (all-bound? context vars)
          #?(:clj (filter-by-pred context clause)
-            :cljs (if (and (::within context) (= :db-predicate (execute/call-kind (ffirst clause))))
+            :cljs (if (and (::scope context) (= :db-predicate (execute/call-kind (ffirst clause))))
                     (bind-by-fn context (execute/predicate-binding clause))
                     (filter-by-pred context clause)))))
 
@@ -3809,7 +3809,7 @@
 
      '[*] ;; pattern
      (cond
-       #?@(:cljs [(::within context) (read-async-pattern context clause)])
+       #?@(:cljs [(::scope context) (read-async-pattern context clause)])
        :else
        (let [source rel/*implicit-source*
              pattern0 (replace (:consts context) clause)
@@ -3983,18 +3983,13 @@
               tuple)))))
 
 #?(:cljs
-   (defn- read-options [cancel]
-     (cond-> {:sync? false}
-       cancel (assoc :check! #(check-cancel! cancel)))))
-
-#?(:cljs
    (defn- pull-async [find-elements context resultset]
      ;; A missing pull is a nil cell. pull-many drops such cells, so never
      ;; zip its results back onto the input tuples.
      (let [columns (when (seq resultset) (vec (pull-columns find-elements context)))
            cancel (:cancel context)
            check! #(check-cancel! cancel)
-           read-opts (read-options cancel)
+           read-opts (:read-opts (::scope context))
            ;; Force lazy aggregate groups while the query resolver is bound.
            rows (vec resultset)]
        (async
@@ -4910,7 +4905,7 @@
                   (when (and (not @literal-call?) (some (complement symbol?) (rest call)))
                     (vreset! literal-call? true))
                   (cond
-                    (and (not= '$ source) #?@(:cljs [(not (::async? context))])
+                    (and (not= '$ source) #?@(:cljs [(not (::scope context))])
                          (nil? (logical/planning-db (get (:sources context) source))))
                     "rule source has no planner-eligible database"
 
@@ -5564,7 +5559,7 @@
                                (not (analyze/external-engine-meta (first head)))
                                (free-var? attr)
                                (every? #(or (free-var? %)
-                                            #?@(:cljs [(and (::async? context) (= '$ %))])
+                                            #?@(:cljs [(and (::scope context) (= '$ %))])
                                             (not (or (symbol? %) (seq? %))))
                                        (rest head)))
                           (and (= 3 (count clause)) (keyword? attr)
@@ -5589,14 +5584,14 @@
    resolution wholesale."
   [db context-in query multi-source?]
   (let [clauses (:where query)]
-    (if (and #?@(:cljs [(not (::async? context-in))])
+    (if (and #?@(:cljs [(not (::scope context-in))])
              (not multi-source?) (paired-input-scan? db context-in clauses))
       {:context (assoc context-in :input-pattern-scan? true)}
       (let [slot (planner-slot-requirement db context-in '$ clauses)
             order-sensitive? (or (= :keyword-as-entity slot)
                                  (binding-order-sensitive? db context-in clauses))
             ordered? (and order-sensitive? (ordered-binding-scope? db context-in clauses))
-            local-reason (or (when (and multi-source? #?@(:cljs [(not (::async? context-in))])
+            local-reason (or (when (and multi-source? #?@(:cljs [(not (::scope context-in))])
                                         (some #(and (dbu/db? %) (nil? (logical/planning-db %)))
                                               (vals (:sources context-in))))
                                "a secondary view requires contextual reads")
@@ -5625,7 +5620,7 @@
           ordered? {:context (assoc context-in :ordered-bindings? true)}
           ;; Retain each input's representation. Each join interprets its
           ;; own keys against the database that supplied that pattern.
-          #?@(:cljs [(::async? context-in)
+          #?@(:cljs [(::scope context-in)
                      {:context (cond-> context-in
                                  (seq (entity-input-vars context-in #{}))
                                  (assoc :input-pattern-scan? true))}])
@@ -7128,18 +7123,14 @@
         pull? (some #(instance? Pull %) find-elements)]
     (cond
       #?@(:cljs
-          [(and pull? (::async? context-in))
+          [(and pull? (::scope context-in))
            (let [rows (if (or (instance? FindScalar qfind) (instance? FindTuple qfind))
                         (take 1 rows)
                         rows)
                  expr (pull-async find-elements context-in rows)
-                 cancel (:cancel context-in)
-                 slots resource/*max-intermediate-slots*]
+                 within (:within (::scope context-in))]
              (async
-              (let [tuples (await expr)]
-                (binding [qcancel/*cancel* cancel resource/*max-intermediate-slots* slots]
-                  (check-cancel! cancel)
-                  (shape-result tuples context-out query qfind order-spec offset limit stats? qreturnmaps)))))])
+              (within shape-result (await expr) context-out query qfind order-spec offset limit stats? qreturnmaps)))])
       :else (shape-result (if pull? (pull find-elements context-in rows) rows)
                           context-out query qfind order-spec offset limit stats? qreturnmaps))))
 
@@ -7333,14 +7324,18 @@
      (let [resolver qr/*symbol-resolver*
            disabled? *disable-planner*
            slots resource/*max-intermediate-slots*]
-       (fn [f & args]
-         (binding [qr/*symbol-resolver* resolver
-                   *disable-planner* disabled?
-                   resource/*max-intermediate-slots* slots
-                   qcancel/*cancel* cancel
-                   *query-cancel* cancel]
-           (check-cancel! cancel)
-           (apply f args))))))
+       ;; Scope lives on the query context. Only the storage options cross
+       ;; into database operations, never the resolver or application policy.
+       {:read-opts (cond-> {:sync? false}
+                     cancel (assoc :check! #(check-cancel! cancel)))
+        :within (fn [f & args]
+                  (binding [qr/*symbol-resolver* resolver
+                            *disable-planner* disabled?
+                            resource/*max-intermediate-slots* slots
+                            qcancel/*cancel* cancel
+                            *query-cancel* cancel]
+                    (check-cancel! cancel)
+                    (apply f args)))})))
 
 #?(:cljs
    (defn- validate-lookup-inputs [sources inputs opts]
@@ -7381,8 +7376,8 @@
      (let [source (::implicit ctx)
            ;; The rule table may supply a memoized collection of stable rows.
            db rel/*implicit-source*
-           within (::within ctx)
-           opts (::read-opts ctx)
+           within (:within (::scope ctx))
+           opts (:read-opts (::scope ctx))
            pattern (replace (:consts ctx) (vec clause))]
        (if (dbu/db? db)
          (async
@@ -7401,7 +7396,7 @@
                         (pattern-slots db pattern :entity))]
             (if (identical? lookup-miss (second pattern))
               (within update ctx :rels collapse-rels (rel/->Relation (var-mapping pattern (range)) []))
-              (await (within execute/read-pattern ctx db pattern slots (::rule-table/datom-row ctx) within)))))
+              (await (within execute/read-pattern ctx db pattern slots (::rule-table/datom-row ctx))))))
          (lookup-batch-search db ctx (vec clause) pattern)))))
 
 #?(:cljs
@@ -7413,7 +7408,7 @@
            form (if src (source-clause-body clause) clause)
            local (if src (assoc ctx ::implicit src) ctx)
            db (get (:sources ctx) (::implicit local))
-           within (::within ctx)]
+           within (:within (::scope ctx))]
        (async
         (let [step (within (fn []
                              (binding [rel/*implicit-source* db]
@@ -7442,11 +7437,9 @@
    (defn- async-relation
      [planned? db context query qin qfind find-elements all-vars result-arity order-spec
       offset limit qreturnmaps result-demand]
-     (let [cancel (:cancel context)
+     (let [{:keys [within read-opts]} (::scope context)
            observe *on-read-route*
            disabled? *disable-planner*
-           within (request-scope cancel)
-           read-opts (read-options cancel)
            demand (when (and (instance? FindRel qfind) (not (:with query))
                              (empty? (:rels context)) (not qreturnmaps)
                              (every? #(instance? Variable %) find-elements))
@@ -7471,7 +7464,7 @@
                       (await (resolve-rule-scans ctx plans read-opts)) plans)
               steps (when planned?
                       (within execute/prepare-async (within plan! where ctx plans) (:sources ctx)))
-              execution (assoc ctx ::within within ::read-opts read-opts
+              execution (assoc ctx
                                ;; Lowering can encode a named call as a vector.
                                ;; Recover rule syntax before tracing its arguments.
                                ::rule-slots (fn [source-db clause]
@@ -7486,7 +7479,7 @@
                                  planned? :unsupported-plan
                                  :else :relational)))
               out (if steps
-                    (await (execute/execute-plan-async steps execution db all-vars demand within))
+                    (await (execute/execute-plan-async steps execution db all-vars demand))
                     (await (async-reference execution (:where query))))
               result (within finish-planned-relation ctx out query qfind find-elements all-vars
                              result-arity nil order-spec offset limit false qreturnmaps)]
@@ -7584,6 +7577,8 @@
                            [nil user-where]
                            (split-literal-bindings user-where))
         context-in (reduce -resolve-clause context-in bindings)
+        #?@(:cljs [context-in (cond-> context-in
+                                (::async? query-map) (assoc ::scope (request-scope cancel)))])
         ;; Split components start with the same raw bindings. Each component
         ;; can choose its own slot normalization and keep the original values.
         carried-inputs (when (or realized-inputs (seq bindings)) context-in)
@@ -7620,11 +7615,7 @@
                                (dbu/db? primary-db)
                                (#?(:clj planner-eligible-db? :cljs eligible-source?) primary-db))
         resolved (when planner-eligible?
-                   (resolve-planner-inputs primary-db
-                                           #?(:clj context-in
-                                              :cljs (cond-> context-in
-                                                      (::async? query-map) (assoc ::async? true)))
-                                           query multi-source?))
+                   (resolve-planner-inputs primary-db context-in query multi-source?))
         use-planner? (some? (:context resolved))
         relational-context context-in
         [context-in lookup-ref-reverse-map] (if use-planner?
@@ -7652,10 +7643,10 @@
              (async
               ;; LIMIT 0 skips execution, but scalar lookup validation is
               ;; part of input admission on both engines.
-              (await (validate-lookup-inputs (:sources context-in) @strict-inputs (read-options cancel)))
+              (await (validate-lookup-inputs (:sources context-in) @strict-inputs (:read-opts (::scope context-in))))
               #{})
              :else
-             (async-relation use-planner? primary-db (assoc context-in ::async? true ::strict-inputs @strict-inputs) query qin qfind find-elements all-vars
+             (async-relation use-planner? primary-db (assoc context-in ::strict-inputs @strict-inputs) query qin qfind find-elements all-vars
                              result-arity order-spec offset limit qreturnmaps result-demand))])
 
       (and limit (zero? limit)) #{}

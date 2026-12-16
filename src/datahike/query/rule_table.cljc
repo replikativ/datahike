@@ -188,7 +188,7 @@
                          :cljs (if (pa/async-expr? result)
                                  (async
                                   (let [ctx (pa/await result)]
-                                    ((:datahike.query/within context) accept! key params kinds remaining ctx)))
+                                    ((:within (:datahike.query/scope context)) accept! key params kinds remaining ctx)))
                                  (accept! key params kinds remaining result))))))))
             (accept! [key params kinds remaining result]
               (let [bound (vec (rel/context-bound-vars result))]
@@ -216,7 +216,7 @@
               nil (collect context inputs))
       ;; Every queued task consumes at most one pattern. Resume the same
       ;; demand table after that read, without replaying subscriptions.
-      (let [within #?(:cljs (:datahike.query/within context) :clj nil)]
+      (let [within #?(:cljs (:within (:datahike.query/scope context)) :clj nil)]
         (async+sync
          #?(:clj true :cljs (nil? within))
          (loop []
