@@ -270,11 +270,15 @@
                                   "--enable-url-protocols=http,https"
                                   "-H:IncludeResources=DATAHIKE_VERSION"
                                   "-H:IncludeResources=DATAHIKE_GIT_SHA"
-                                  ;; 5g, not 4g: konserve-s3 brings the AWS SDK, and
-                                  ;; at 4g the builder thrashes until the deadlock
-                                  ;; watchdog aborts it (exit 30), which reads like a
-                                  ;; hang rather than OOM.
-                                  "-J-Xmx5g"
+                                  ;; 6g, the same as libdatahike (bb/src/tools/build.clj).
+                                  ;; konserve-s3 brings the AWS SDK, and a heap that
+                                  ;; is too small makes the builder thrash until the
+                                  ;; deadlock watchdog aborts it (exit 30), which reads
+                                  ;; like a hang rather than OOM. That happened at 4g,
+                                  ;; and again at 5g on Apple Silicon once the
+                                  ;; suspendable query engine (#1285) grew the image:
+                                  ;; the heap filled while building the universe.
+                                  "-J-Xmx6g"
                                   "-o" "dthk"))}
 
          ni-ccompile {:doc "Compile clojure namespaces for native-image"
