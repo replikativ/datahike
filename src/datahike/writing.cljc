@@ -766,6 +766,13 @@
   [stored-db store]
   (materialize-db stored-db store (read-schema-meta store stored-db true)))
 
+(defn- read-only-snapshot [stored-db store sync?]
+  (async+sync sync? *default-sync-translation*
+              (go-try-
+               (let [schema-meta (<?- (read-schema-meta store stored-db sync?))]
+                 (binding [*on-secondary-restore-failure* :drop]
+                   (materialize-db stored-db store schema-meta))))))
+
 (defn stored->db-read-only
   "`stored->db` for a db that can never be written back — a historical commit, a
    branch loaded as a value, a reader-materialized db.
@@ -787,13 +794,9 @@
    from the reduce, so the new branch is created without its pointer — the same
    durable loss, one level removed."
   ([stored-db store]
-   (stored->db-read-only stored-db store true))
+   (read-only-snapshot stored-db store true))
   ([stored-db store sync?]
-   (async+sync sync? *default-sync-translation*
-               (go-try-
-                (let [schema-meta (<?- (read-schema-meta store stored-db sync?))]
-                  (binding [*on-secondary-restore-failure* :drop]
-                    (materialize-db stored-db store schema-meta)))))))
+   (read-only-snapshot stored-db store sync?)))
 
 (defn reload-head
   "`old` itself when `stored` is the very commit `old` already is, otherwise a

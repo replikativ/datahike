@@ -6,7 +6,14 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
-- Async `commit-as-db`, `branch-as-db` and branch history now await cold schema metadata, enabling immutable snapshot reads on async-only stores such as IndexedDB.
+- Async `commit-as-db`, `branch-as-db` and branch history now await cold schema metadata, enabling immutable snapshot reads on async-only stores such as IndexedDB. (0.8.NNNN, [#1291])
+
+- **`:db.type/bigint` indexes order by value on ClojureScript** — a
+  JavaScript BigInt, which `:db.type/bigint` holds on ClojureScript and fress
+  reads a JVM BigInteger as, had no order of its own in `compare-value` and
+  was ranked by a hash that changes on every call, so its AVET order and
+  lookups were not stable. BigInts are now ordered by value, numbers among
+  them, and datoms holding one hash by value. (0.8.NNNN, [#1290])
 
 - **Commit-graph dump** — *Experimental.* `export-graph-dump` writes every
   retained commit of a store — all branches, merges and pinned commits — as
@@ -1888,3 +1895,5 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1273]: https://github.com/replikativ/datahike/issues/1273
 [#1274]: https://github.com/replikativ/datahike/pull/1274
 [#1286]: https://github.com/replikativ/datahike/pull/1286
+[#1291]: https://github.com/replikativ/datahike/pull/1291
+[#1290]: https://github.com/replikativ/datahike/pull/1290

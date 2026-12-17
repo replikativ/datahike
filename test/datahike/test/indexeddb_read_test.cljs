@@ -10,6 +10,7 @@
             [datahike.test.async :refer-macros [deftest-async]]
             [datahike.test.cold-index :as cold]
             [datahike.test.read-parity :as parity]
+            [datahike.versioning :as versioning]
             [datahike.writing :as writing]
             [konserve.core :as k]
             [konserve.indexeddb :as idb]))
@@ -75,6 +76,11 @@
             (is (sc/cache-has? key))
             (is (= {:name "Alice"}
                    (:value (<! (cold/run (d/pull snapshot {:selector [:name] :eid 1 :sync? false}))))))))
+        (cw/evict sc/schema-meta-cache key)
+        (let [conn (atom {:store (attach raw) :config {:branch :db}})
+              history (<! (versioning/branch-history conn))]
+          (is (= [id] (mapv d/commit-id history)))
+          (is (sc/cache-has? key)))
         (is (nil? (<! (d/commit-as-db store (random-uuid)))))
         (<! (k/assoc store id (assoc stored :schema-meta-key (random-uuid)) {:sync? false}))
         (is (= :schema-meta-missing (:type (ex-data (<! (d/commit-as-db store id)))))))
