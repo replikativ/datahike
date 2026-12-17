@@ -1291,22 +1291,28 @@ When something is added, it's typically marked *Experimental*. When the API cont
   the transaction with `from >= to`, including by overriding a valid
   `:tx-meta` window. Such a transaction is now rejected with
   `:transact/invalid-valid-times-cross-tx`. (0.8.NNNN, [#TODO])
-- **Tuple values are validated on every write path** — a heterogeneous tuple
-  whose slots were all of the wrong type was accepted, `:db/cas` and
-  `:db.fn/cas` validated the expected value instead of the new one (so a
-  `nil` expected value was refused), and a typed tuple given as a datom was not
-  validated at all. (0.8.NNNN, [#TODO])
+- **Asserted tuple values are validated however they are transacted** — a
+  heterogeneous tuple whose slots were all of the wrong type was accepted,
+  `:db/cas` and `:db.fn/cas` validated the expected value instead of the new
+  one (so a `nil` expected value was refused), and a typed tuple asserted as a
+  datom was not validated at all. Replaying recorded datoms that hold such an
+  invalid tuple is now rejected with `:transact/syntax`; retracting one still
+  works. (0.8.NNNN, [#TODO])
 - **The first composite tuple applies to data in its own transaction** —
   data written after the composite was declared, in the same transaction,
   got no composite value and could not be found through it. This applied
-  whether the composite was declared by map, vector or raw schema datom.
-  (0.8.NNNN, [#TODO])
+  whether the composite was declared by map, vector, compare-and-swap or raw
+  schema datom. (0.8.NNNN, [#TODO])
 - **`:db.history.purge/before` keeps a reparented component** — a component
   that had been retracted from one parent and asserted under another was
   purged entirely, including its current datoms, because the old link fell
   before the cutoff. A historical link no longer cascades. (0.8.NNNN, [#TODO])
+- **`:db.history.purge/before` removes both halves of a same-transaction pair**
+  — a value added and retracted in one transaction that was stored as written
+  (one that also changed an attribute's ident or a secondary index) kept one
+  of its two history entries after the cutoff. (0.8.NNNN, [#TODO])
 - **Transaction function arguments are passed as given** — arguments to
-  `:db.fn/call` and to installed functions were read as an entity, attribute
+  `:db.fn/call`, `:db.fn/call-with-tempids` and installed functions were read as an entity, attribute
   and value, so a string argument was rejected as a tempid and
   `:db/current-tx` was replaced by the transaction id. (0.8.NNNN, [#TODO])
 - **A selective pattern keeps the scan against a collection input** — when a relation bound a variable of an entity group at run time, the engine re-chose the group's driving pattern by comparing the number of bound *keys* with the planned scan's estimated *rows*. A two-element collection on a low-cardinality attribute therefore displaced a constant that selected 15 rows and the query walked a third of the database: 40 ms instead of 0.7 ms on 300k entities, about 100 times slower than the relational engine. Candidates are now scored in rows, counted on the index. The cost was in executing the plan, not in making it. ([#1107], [#1165])

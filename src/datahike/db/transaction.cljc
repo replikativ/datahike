@@ -2043,10 +2043,14 @@
                                     {:error :transact/purge :operation op :tx-data op-vec}))
 
       :db.history.purge/before (if (dbi/-keep-history? db)
-                                 (let [into-sorted-set #(apply sorted-set-by dd/cmp-datoms-eavt-quick %)
-                                       e-datoms (-> (clojure.set/difference
-                                                     (into-sorted-set (dbs/search-temporal-indices db nil))
-                                                     (into-sorted-set (dbs/search-current-indices db nil)))
+                                 (let [current (apply sorted-set-by dd/cmp-datoms-eavt-quick
+                                                      (dbs/search-current-indices db nil))
+                                       ;; Every history entry that is not a current datom,
+                                       ;; BOTH signs of it: an add and a retract written
+                                       ;; under one transaction differ only in `added`, and
+                                       ;; a set ordered without it kept one of the two.
+                                       e-datoms (-> (remove #(contains? current %)
+                                                            (dbs/search-temporal-indices db nil))
                                                     (filter-before e db)
                                                     vec)]
                                    ;; Only history is purged. A historical component
@@ -2848,7 +2852,9 @@
                 ;; The first composite may be installed in this transaction.
                 ;; Schedule tuple flushes once for the remaining operations,
                 ;; so later lookups see the entire tuple of earlier data.
-                start-tuples? (and tuple? (not has-tuples?) (= op :db/add)
+                ;; A compare-and-swap installs one as well as an add does.
+                start-tuples? (and tuple? (not has-tuples?)
+                                   (or (= op :db/add) (= op :db/cas) (= op :db.fn/cas))
                                    (= :db/tupleAttrs (dbu/attr-ident db a))
                                    (not (::tuple-boundaries report)))
                 report (if start-tuples? (assoc report ::tuple-boundaries true) report)
@@ -2903,11 +2909,14 @@
 
           (datom? entity)
           (let [[e a v tx added] entity]
-            ;; Validate a typed tuple as on every other entry point. A recorded
-            ;; composite is left as before: it carries a derived value.
-            (when (and (dbu/tuple? db a)
+            ;; Validate an asserted typed tuple as on every other entry point.
+            ;; A recorded composite is left as before: it carries a derived
+            ;; value. So is a retraction, which must stay able to remove a
+            ;; value an older version accepted.
+            (when (and added
+                       (dbu/tuple? db a)
                        (nil? (:db/tupleAttrs (dbu/attr-schema db a))))
-              (check-tuple db [(if added :db/add :db/retract) e a v]))
+              (check-tuple db [:db/add e a v]))
             (cond
               (not added)
               (recur (transact-retract-datom report entity true) entities)

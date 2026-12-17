@@ -69,6 +69,38 @@
           (is (= [10033] (mapv :e (d/datoms after :avet (dbu/attr-ref-or-ident src :code) 33))))
           (is (= [199] (mapv :v (d/datoms after :eavt 10033 (dbu/attr-ref-or-ident src :score))))))))))
 
+(deftest history-cutoff-removes-both-signs-of-a-same-transaction-pair
+  (doseq [refs? [false true]]
+    (testing (pr-str refs?)
+      ;; Installing an attribute leaves the transaction as written, so the
+      ;; add and the retract of one value both reach history under one tx.
+      (let [src (-> (basis refs?)
+                    (tx-at #inst "2027-01-02" [(attribute :extra)
+                                               [:db/add 10020 :score 5]
+                                               [:db/retract 10020 :score 5]]))
+            score (dbu/attr-ref-or-ident src :score)
+            {:keys [value error]} (attempt src {:tx-data [[:db.history.purge/before #inst "2027-01-04"]]})]
+        (is (= #{true false} (set (map :added (d/datoms (d/history src) :eavt 10020 score)))))
+        (is (some? (:db-after value)) (str error))
+        (when-let [after (:db-after value)]
+          (is (empty? (d/datoms (d/history after) :eavt 10020 score))))))))
+
+(deftest compare-and-swap-installs-first-composite-before-data
+  (doseq [refs? [false true]
+          cas [:db/cas :db.fn/cas]]
+    (testing (pr-str [refs? cas])
+      (let [src (basis refs?)
+            {:keys [value error]} (attempt src {:tx-data [{:db/id 10010 :db/ident :pair
+                                                           :db/valueType :db.type/tuple
+                                                           :db/cardinality :db.cardinality/one}
+                                                          [cas 10010 (dbu/attr-ref-or-ident src :db/tupleAttrs) nil
+                                                           [:score :code]]
+                                                          {:db/id 10033 :score 77 :code 33}]})]
+        (is (some? (:db-after value)) (str error))
+        (is (not (contains? value :datahike.db.transaction/queued-tuples)))
+        (when-let [after (:db-after value)]
+          (is (= [[77 33]] (mapv :v (d/datoms after :eavt 10033 (dbu/attr-ref-or-ident after :pair))))))))))
+
 (deftest raw-schema-installs-first-composite-before-data
   (doseq [refs? [false true]]
     (testing (pr-str refs?)
@@ -96,8 +128,7 @@
     (testing (pr-str [refs? args])
       (let [{:keys [value error]} (attempt (basis refs?) args)]
         (is (nil? value))
-        (is (contains? #{:transact/invalid-valid-times :transact/invalid-valid-times-cross-tx}
-                       (:error (ex-data error)))
+        (is (= :transact/invalid-valid-times-cross-tx (:error (ex-data error)))
             (str error))))))
 
 (deftest tuple-assertions-validate-every-entry-point
