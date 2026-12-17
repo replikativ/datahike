@@ -51,8 +51,9 @@
         ;; alias resolves through konserve-redis and konserve-sync (konserve#221);
         ;; between them, conditional writes with a system-managed revision
         ;; (konserve#219, #220) and the owned IndexedDB connection closed on
-        ;; release (konserve#218).
-        org.replikativ/konserve                     {:mvn/version "0.9.423"
+        ;; release (konserve#218). 0.9.424 honors IndexedDB payload offsets in
+        ;; the shared binary reader (konserve#222).
+        org.replikativ/konserve                     {:mvn/version "0.9.424"
                                                      :exclusions [org.msgpack/msgpack-core]}
 
         ;; 0.3.57 no longer declares the ClojureScript compiler (superv.async#34).
