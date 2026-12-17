@@ -1282,6 +1282,19 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ### Notable fixes
 
+- **A failing connection watch no longer breaks the writer** — a watch added
+  to a connection with `add-watch` runs while the writer publishes a commit
+  that is already durable. When it threw, the committed transaction was
+  reported to its caller as failed and the writer shut down; an `Error` left
+  the callers of queued transactions waiting forever; and an exception typed
+  like a head conflict made a shared writer apply the transaction a second
+  time. The failure is now logged (`:datahike/connection-watch-error`) and the
+  commit stands. (0.8.NNNN, [#1295])
+- **`:max-batch` above 1024 is refused for a shared writer** — a shared
+  writer configured with a larger batch stopped answering under load, because
+  the commit loop's acknowledgements exceeded what core.async can hold. The
+  value is now rejected with `:invalid-writer-config-value` when the writer is
+  created. An exclusive writer is not affected. (0.8.NNNN, [#1295])
 - **A `false` identity resolves its entity** — an upsert through a
   `:db.unique/identity` attribute whose value is `false` did not find the
   entity holding it and failed with a uniqueness conflict instead.
@@ -1931,3 +1944,4 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1291]: https://github.com/replikativ/datahike/pull/1291
 [#1290]: https://github.com/replikativ/datahike/pull/1290
 [#1293]: https://github.com/replikativ/datahike/pull/1293
+[#1295]: https://github.com/replikativ/datahike/pull/1295
