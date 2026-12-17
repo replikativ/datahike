@@ -136,6 +136,7 @@
                                           (apply original args)))]
           (is (not= ::timeout (outcome (d/transact! conn (increment e)) 20000))
               "the caller hears back")
+          (is (false? @armed) "the injected failure fired")
           (Thread/sleep 500))
         (try (d/release conn) (catch Throwable _ nil))
         (let [conn (d/connect cfg)]

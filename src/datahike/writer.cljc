@@ -93,8 +93,9 @@
 ;; on an unbuffered channel until we take them. core.async allows exactly 1024
 ;; pending puts and THROWS on the 1025th — inside the commit loop that means
 ;; closing every queue and killing the writer. In-flight transactions can never
-;; exceed this bound, so 1024 is unreachable. (DEFAULT_QUEUE_SIZE is 120000, so
-;; an unbounded chain would reach it easily.)
+;; exceed the batch bound, and a shared batch is at most
+;; MAX_SHARED_WRITER_BATCH_LIMIT (1024), so the 1025th is unreachable.
+;; (DEFAULT_QUEUE_SIZE is 120000, so an unbounded chain would reach it easily.)
 (def ^:const MAX_SHARED_WRITER_BATCH
   "Default for `:max-batch`. See [[create-writer]] — this is a contention/latency
    lever as much as a throughput one, because the batch is also the window a
@@ -171,8 +172,11 @@
       ;; Only a failure AFTER the value was set is a watch's. If the connection
       ;; does not hold the committed db (a validator on the wrapped atom refused
       ;; it), the head was not published and that is not ours to hide.
-      (when-not (identical? commit-db @(:wrapped-atom connection))
-        (throw error))
+      ;; A connection released meanwhile did hold it: `:released` only ever
+      ;; replaces a published value.
+      (let [held @(:wrapped-atom connection)]
+        (when-not (or (identical? commit-db held) (= :released held))
+          (throw error)))
       (try
         (log/error :datahike/connection-watch-error
                    {:commit-id (get-in commit-db [:meta :datahike/commit-id])
@@ -1024,8 +1028,9 @@
                         ;; counting commits would leave the two sides out of step
                         ;; — a permanently parked writer if we under-signal, and a
                         ;; growing pile of pending puts if we over-signal. Puts
-                        ;; are capped at 1024 and THROW past it; MAX_SHARED_WRITER_BATCH
-                        ;; keeps the count far below that.
+                        ;; are capped at 1024 and THROW past it; a shared batch
+                        ;; is at most MAX_SHARED_WRITER_BATCH_LIMIT, which keeps
+                        ;; the count within that.
                         (when shared?
                           (dotimes [_ (count txs)]
                             (put! commit-done true)))
@@ -1152,7 +1157,8 @@
      rejected it.
 
    - `:max-batch` (default `MAX_SHARED_WRITER_BATCH`) — upper bound on the chain
-     described above."
+     described above. At most `MAX_SHARED_WRITER_BATCH_LIMIT` (1024) for a
+     shared writer."
   (fn [writer-config _]
     (:backend writer-config)))
 
