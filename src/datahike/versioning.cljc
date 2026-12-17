@@ -23,8 +23,7 @@
             [konserve.utils :refer [#?(:clj async+sync) multi-key-capable? *default-sync-translation*]
              #?@(:cljs [:refer-macros [async+sync]])]
             #?(:clj  [clojure.core.async :as async]
-               :cljs [clojure.core.async :refer [<!]]))
-  #?(:cljs (:require-macros [clojure.core.async :refer [go]])))
+               :cljs [clojure.core.async :refer [<! go]])))
 
 (defn- branch-check [branch]
   (when-not (keyword? branch)

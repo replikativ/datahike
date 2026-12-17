@@ -236,6 +236,33 @@
                      (catch clojure.lang.ExceptionInfo e (:error (ex-data e)))))
              "distinct values with colliding hashes are refused, not merged")))))
 
+#?(:cljs
+   (deftest a-bigint-orders-by-value
+     (testing "a JavaScript BigInt has no order in `cljs.core/compare`, and its
+            `cljs.core/hash` is a new number on every call on stock
+            ClojureScript, so `hash-order` ranked two BigInts differently each
+            time it was asked. `:db.type/bigint` holds BigInts and numbers on
+            ClojureScript; both are ordered by value."
+       (let [b js/BigInt
+             big (b "12345678901234567890")
+             values [(b 3) 2 big (b -10) 5 (b 5) -1.5]]
+         (is (= ["-10" "-1.5" "2" "3" "5" "5" "12345678901234567890"]
+                (map str (sort dd/compare-value values))))
+         (is (= [-1 1] [(dd/compare-value 5 (b 5)) (dd/compare-value (b 5) 5)])
+             "equal magnitudes are not `=` across the two types: the number first")
+         (is (zero? (dd/compare-value big (b "12345678901234567890")))
+             "two BigInts of one value are one value")
+         (testing "every pair answers the same way every time, and antisymmetrically"
+           (doseq [x values y values]
+             (is (= (dd/compare-value x y) (dd/compare-value x y)))
+             (is (= (- (dd/compare-value x y)) (dd/compare-value y x)))))
+         (is (= 7 (count (into (sorted-set-by dd/compare-value) values)))
+             "a sorted set keeps every distinct value, 5 and 5N both")))
+
+     (testing "a datom holding a BigInt hashes by its value"
+       (let [d #(dd/datom 1 :n (js/BigInt "12345678901234567890") 536870913)]
+         (is (= (hash (d)) (hash (d))))))))
+
 (deftest a-nil-inside-a-tuple-sorts-first
   (testing "not a defensive edge case: a COMPOSITE tuple is nil-padded when its
             components are missing, so nil inside a vector is ordinary. `compare`
