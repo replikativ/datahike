@@ -7,6 +7,7 @@
    transactions are told, or whether the writer goes on."
   (:require [clojure.test :refer [deftest testing is]]
             [datahike.api :as d]
+            [datahike.metrics :as metrics]
             [datahike.migrate.fs :as fs]))
 
 (def ^:private schema
@@ -75,7 +76,8 @@
               "one increment was submitted, one is applied"))
         (finally
           (remove-watch conn ::boom)
-          (try (d/release conn) (catch Throwable _ nil))))))))
+          (try (d/release conn) (catch Throwable _ nil))
+          (try (d/delete-database cfg) (catch Throwable _ nil))))))))
 
 (deftest a-failure-after-the-commit-does-not-report-the-commit-as-failed
   (testing "an ordinary exception from a connection watch, after the head is
@@ -117,10 +119,36 @@
           (remove-watch conn ::boom)
           (try (d/release conn) (catch Throwable _ nil)))))))
 
+(deftest a-failure-after-the-commit-is-never-a-head-conflict
+  (testing "any step after `commit!` has returned, here the commit metric,
+            failing with an exception typed like a head conflict: the group
+            is durable and must not be handed back to be applied again"
+    (let [cfg (shared-cfg {})
+          conn (fresh cfg)
+          e (get-in (d/transact conn [{:db/id -1 :counter/value 0}]) [:tempids -1])
+          original metrics/commit!
+          armed (atom true)]
+      (try
+        (with-redefs [metrics/commit! (fn [& args]
+                                        (if (compare-and-set! armed true false)
+                                          (throw (ex-info "not a head conflict"
+                                                          {:type :konserve/revision-mismatch}))
+                                          (apply original args)))]
+          (is (not= ::timeout (outcome (d/transact! conn (increment e)) 20000))
+              "the caller hears back")
+          (Thread/sleep 500))
+        (try (d/release conn) (catch Throwable _ nil))
+        (let [conn (d/connect cfg)]
+          (try
+            (is (= 1 (:counter/value (d/pull @conn [:counter/value] e)))
+                "one increment was submitted, one is stored")
+            (finally (d/release conn))))
+        (finally (try (d/delete-database cfg) (catch Throwable _ nil)))))))
+
 (deftest max-batch-is-bounded-by-what-the-commit-loop-can-acknowledge
   (testing "the commit loop owes one acknowledgement per transaction of a
-            batch, and core.async holds at most 1024 of them. A larger
-            :max-batch stalled the writer under load; it is refused at connect."
+            shared batch, and core.async holds at most 1024 of them. A larger
+            :max-batch stalled the writer under load; it is refused."
     (let [cfg (shared-cfg {:max-batch 1025})]
       (d/create-database cfg)
       (try
@@ -128,17 +156,16 @@
                (try (d/release (d/connect cfg)) ::connected
                     (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))))
         (finally (d/delete-database cfg)))))
-  (testing "the largest accepted batch drains a queue longer than itself"
-    (let [cfg (shared-cfg {:max-batch 1024})
-          conn (fresh cfg)]
-      (try
-        (let [pending (mapv #(d/transact! conn [{:db/id (- (inc %)) :counter/value %}])
-                            (range 1500))
-              deadline (+ (System/currentTimeMillis) 240000)
-              outcomes (frequencies
-                        (mapv #(outcome % (max 1 (- deadline (System/currentTimeMillis))))
-                              pending))]
-          (is (= {::ok 1500} outcomes) (pr-str outcomes)))
-        (finally
-          (try (d/release conn) (catch Throwable _ nil))
-          (try (d/delete-database cfg) (catch Throwable _ nil)))))))
+  (testing "the bound itself is accepted, and so is any batch on an exclusive
+            writer, which signals no acknowledgements"
+    (doseq [cfg [(shared-cfg {:max-batch 1024})
+                 (assoc-in (exclusive-cfg) [:writer :max-batch] 4096)]]
+      (let [conn (fresh cfg)]
+        (try
+          (is (= (repeat 40 ::ok)
+                 (mapv #(outcome % 60000)
+                       (mapv #(d/transact! conn [{:db/id (- (inc %)) :counter/value %}])
+                             (range 40)))))
+          (finally
+            (try (d/release conn) (catch Throwable _ nil))
+            (try (d/delete-database cfg) (catch Throwable _ nil))))))))

@@ -162,12 +162,17 @@
    errors and shut the writer down, left callers waiting forever when the
    failure was an `Error`, and — when the exception happened to be typed like
    a head conflict — applied a shared writer's transactions a second time.
-   The connection holds the new value either way; watches registered after the
-   failing one are not called for this update."
+   The connection holds the new value; watches registered after the failing
+   one are not called for this update."
   [connection commit-db]
   (try
     (reset! connection commit-db)
     (catch #?(:clj Throwable :cljs :default) error
+      ;; Only a failure AFTER the value was set is a watch's. If the connection
+      ;; does not hold the committed db (a validator on the wrapped atom refused
+      ;; it), the head was not published and that is not ours to hide.
+      (when-not (identical? commit-db @(:wrapped-atom connection))
+        (throw error))
       (try
         (log/error :datahike/connection-watch-error
                    {:commit-id (get-in commit-db [:meta :datahike/commit-id])
@@ -301,6 +306,9 @@
                    retries   MAX_HEAD_CONFLICT_RETRIES
                    backoff   DEFAULT_HEAD_CONFLICT_BACKOFF_MS}}]
   (let [journal-owner #?(:clj (or journal-owner (atom {})) :cljs nil)
+        ;; `create-writer` refuses a larger shared batch; a direct caller of
+        ;; this function gets the bound applied instead of a stalled writer.
+        max-batch (if shared? (min max-batch MAX_SHARED_WRITER_BATCH_LIMIT) max-batch)
         transaction-queue-buffer    (buffer transaction-queue-size)
         transaction-queue           (chan transaction-queue-buffer)
         commit-queue-buffer         (buffer commit-queue-size)
@@ -1253,9 +1261,10 @@
     ;; See MAX_SHARED_WRITER_BATCH: the commit loop owes one acknowledgement
     ;; per transaction of a batch, as pending puts, and core.async throws past
     ;; 1024 of them. A larger batch stalled the writer instead of failing here.
-    (when (and (integer? max-batch) (> max-batch MAX_SHARED_WRITER_BATCH_LIMIT))
+    ;; An exclusive writer signals no acknowledgements, so the bound is not its.
+    (when (and shared? (integer? max-batch) (> max-batch MAX_SHARED_WRITER_BATCH_LIMIT))
       (log/raise (str ":max-batch in the :self writer config must be at most "
-                      MAX_SHARED_WRITER_BATCH_LIMIT ".")
+                      MAX_SHARED_WRITER_BATCH_LIMIT " for a shared writer.")
                  {:type :invalid-writer-config-value :key :max-batch :value max-batch
                   :max MAX_SHARED_WRITER_BATCH_LIMIT}))
     (let [transaction-queue-size (or transaction-queue-size DEFAULT_QUEUE_SIZE)
