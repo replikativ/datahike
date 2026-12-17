@@ -279,6 +279,13 @@
                                   ;; suspendable query engine (#1285) grew the image:
                                   ;; the heap filled while building the universe.
                                   "-J-Xmx6g"
+                                  ;; The watchdog aborts after 10 minutes without a
+                                  ;; progress report. On the 7.5 GB Apple Silicon
+                                  ;; runner a stage spent mostly in GC can take
+                                  ;; longer than that and still finish; the heap
+                                  ;; cannot go higher there. The job's own timeout
+                                  ;; bounds a real hang.
+                                  "-H:DeadlockWatchdogInterval=30"
                                   "-o" "dthk"))}
 
          ni-ccompile {:doc "Compile clojure namespaces for native-image"

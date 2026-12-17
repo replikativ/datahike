@@ -207,7 +207,11 @@
               ;; progress and aborted with exit 30. Fewer workers
               ;; (--parallelism=2) barely moved the peak and cost a third more
               ;; build time; the heap is the image, not the threads.
-              ["-J-Xmx6g"]))
+              ;; And the watchdog waits 30 minutes instead of 10: since the
+              ;; suspendable query engine (#1285) the analysis reaches 5.6g of
+              ;; this heap on Apple Silicon, the 7.5 GB runner has no more to
+              ;; give, and a stage that is mostly GC is slow, not deadlocked.
+              ["-J-Xmx6g" "-H:DeadlockWatchdogInterval=30"]))
       (fs/delete-tree project-target-dir)
       (fs/create-dir project-target-dir)
       (->> (slurp "build-artifacts.json")
