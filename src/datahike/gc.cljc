@@ -26,13 +26,14 @@
             #?(:clj  [superv.async :refer [<? S go-try <<? go-try- <?-]]
                :cljs [superv.async :refer [S]
                       :refer-macros [<? go-try <<? go-try- <?-]])
-            ;; go-loop drives start-background-gc!'s scheduler; it's a MACRO, so
-            ;; cljs needs it via :require-macros (mirrors datahike.versioning).
+            ;; go-loop drives start-background-gc!'s scheduler. On cljs the
+            ;; macros come in through this one libspec: a second, :require-macros
+            ;; spec of the same namespace is refused by the ClojureScript
+            ;; compiler (only shadow-cljs accepted it).
             #?(:clj  [clojure.core.async :as async :refer [go-loop]]
-               :cljs [clojure.core.async :as async])
+               :cljs [clojure.core.async :as async :refer [go-loop go]])
             [datahike.schema-cache :as sc])
-  #?(:clj  (:import [java.util Date])
-     :cljs (:require-macros [clojure.core.async :refer [go-loop go]])))
+  #?(:clj  (:import [java.util Date])))
 
 ;; meta-data does not get passed in macros
 (defn get-time [d]

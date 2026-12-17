@@ -20,6 +20,13 @@
   #?(:clj  (clojure.lang.Util/hashCombine x y)
      :cljs (hash-combine x y)))
 
+#?(:cljs
+   (defn- bigint?
+     "A JavaScript BigInt: what `:db.type/bigint` holds on ClojureScript, and what
+      fress reads a JVM BigInteger as."
+     [x]
+     (identical? "bigint" (js* "typeof ~{}" x))))
+
 (defn- value-hash
   "`hash` of a datom's VALUE, by content for the types datahike treats as
    values.
@@ -32,9 +39,17 @@
    rebuilt array database could not be `:hash`-equal to its source.
 
    `wrap-comparable` is identity for every non-array value, so scalars hash
-   exactly as before — no existing array-free database changes by one bit."
+   exactly as before — no existing array-free database changes by one bit.
+
+   A JavaScript BigInt hashes by its digits. `cljs.core/hash` has no case for
+   one: it falls through to `goog.getUid`, which on stock ClojureScript cannot
+   store an id on a primitive and returns a NEW number on every call, and on
+   Clojurific throws."
   [v]
-  (if (da/value-array? v) (hash (da/wrap-comparable v)) (hash v)))
+  (cond
+    (da/value-array? v) (hash (da/wrap-comparable v))
+    #?@(:cljs [(bigint? v) (hash (.toString v))])
+    :else (hash v)))
 
 (defn- hash-datom [e a v]
   (-> (hash e)
@@ -516,6 +531,21 @@
 
          (and (sequential? v1) (sequential? v2))
          (compare-sequential v1 v2)
+
+         ;; A BigInt has no order in `cljs.core/compare` (it throws), and fell
+         ;; through to `hash-order`, whose hash of a BigInt is a new number on
+         ;; every call on stock ClojureScript: two BigInts could compare -1
+         ;; one way and -1 the other, an order no index survives. Order them
+         ;; by value, and against numbers too, which `:db.type/bigint` also
+         ;; holds on ClojureScript; as on the JVM, 2 sorts before 3N. Equal
+         ;; magnitudes of the two types are not `=` here (5 and 5N are on
+         ;; the JVM), so the number sorts first.
+         (or (and (bigint? v1) (or (bigint? v2) (number? v2)))
+             (and (number? v1) (bigint? v2)))
+         (cond (< v1 v2) -1
+               (> v1 v2) 1
+               (bigint? v1) (if (bigint? v2) 0 1)
+               :else -1)
 
          (and (comparable? v1) (comparable? v2)) (compare v1 v2)
 

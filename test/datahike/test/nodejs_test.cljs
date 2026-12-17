@@ -92,6 +92,9 @@
             ;; and an async enforcement test below.
             [datahike.test.attr-preds-test]
             [datahike.test.tx-preds-test]
+            ;; Shared transaction rules and installed function arguments.
+            [datahike.test.transaction-invariants-test]
+            [datahike.test.tx-fn-test]
             [datahike.test.listener-ack-test]
             ;; Dump digests. A dump written on the JVM is verified here, so the
             ;; SHA-256 and the xor64+sum64 semantic digest must come out
@@ -263,6 +266,37 @@
                        (is (= ["a" "b" "z"]
                               (mapv :v (d/datoms (d/db conn) :avet attr)))))))
                  (catch :default e (is false (str e)))
+                 (finally
+                   (d/release conn)
+                   (<! (d/delete-database cfg))
+                   (done))))))))
+
+(deftest bigint-index-orders-by-value
+  ;; A :db.type/bigint index on ClojureScript ordered two BigInts by a hash
+  ;; that changes on every call, so its AVET order and lookups depended on
+  ;; when they were asked. Values beyond 2^53 are what a JVM BigInteger reads
+  ;; back as through fress.
+  (async done
+         (go
+           (let [cfg {:store {:backend :memory :id (random-uuid)}
+                      :schema-flexibility :write :keep-history? false}
+                 values (mapv js/BigInt ["12345678901234567890" "-3" "0" "9007199254740993"
+                                         "-98765432109876543210" "42" "7" "100000000000000000000"])]
+             (<! (d/create-database cfg))
+             (let [conn (d/connect cfg)]
+               (try
+                 (<! (d/transact! conn [{:db/ident :n :db/valueType :db.type/bigint
+                                         :db/cardinality :db.cardinality/one :db/index true}]))
+                 (<! (d/transact! conn (mapv (fn [v] {:n v}) values)))
+                 (let [db (d/db conn)
+                       avet (map :v (d/datoms db :avet :n))]
+                   (is (= (map str (sort (fn [x y] (cond (< x y) -1 (> x y) 1 :else 0)) values))
+                          (map str avet))
+                       "AVET holds the BigInts in value order")
+                   (doseq [v values]
+                     (is (= 1 (count (d/datoms db :avet :n (js/BigInt (str v)))))
+                         (str "an equal BigInt finds " v))))
+                 (catch :default e (is false (str "bigint index error: " (.-message e))))
                  (finally
                    (d/release conn)
                    (<! (d/delete-database cfg))
@@ -1009,6 +1043,8 @@
                'datahike.test.lru-weighted-property-test
                'datahike.test.attr-preds-test
                'datahike.test.tx-preds-test
+               'datahike.test.transaction-invariants-test
+               'datahike.test.tx-fn-test
                'datahike.test.listener-ack-test
                'datahike.test.attribute-refs.entity-test
                'datahike.test.attribute-refs.pull-api-test

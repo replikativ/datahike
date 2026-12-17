@@ -71,9 +71,8 @@
             #?(:clj  [superv.async :refer [go-try- <?-]]
                :cljs [superv.async :refer-macros [go-try- <?-]])
             #?(:clj  [clojure.core.async :refer [go-loop <! alts! timeout chan close!]]
-               :cljs [clojure.core.async :refer [<! alts! timeout chan close!]]))
-  #?(:clj  (:import [java.util Date])
-     :cljs (:require-macros [clojure.core.async :refer [go-loop]])))
+               :cljs [clojure.core.async :refer [<! alts! timeout chan close! go-loop]]))
+  #?(:clj  (:import [java.util Date])))
 
 (def registry-key
   "The one mutable key: `{id entry}`."

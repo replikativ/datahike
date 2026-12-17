@@ -24,8 +24,7 @@
             [konserve.utils :refer [#?(:clj async+sync) multi-key-capable? *default-sync-translation*]
              #?@(:cljs [:refer-macros [async+sync]])]
             #?(:clj  [clojure.core.async :as async]
-               :cljs [clojure.core.async :refer [<!]]))
-  #?(:cljs (:require-macros [clojure.core.async :refer [go]])))
+               :cljs [clojure.core.async :refer [<! go]])))
 
 (defn- branch-check
   "A branch name must be a keyword that is not one of the store's own keys
@@ -194,7 +193,7 @@
                      (recur r visited reachable)
                      (if-let [raw-db (<? S (k/get store to-check))]
                        (let [{{:keys [datahike/parents]} :meta
-                              :as db} (stored->db-read-only (sh/check-head! store raw-db) store)]
+                              :as db} (<? S (stored->db-read-only (sh/check-head! store raw-db) store false))]
                          (recur (concat r parents)
                                 (conj visited to-check)
                                 (conj reachable db)))
@@ -492,19 +491,25 @@
   (db-check db)
   (get-in db [:meta :datahike/parents]))
 
+(defn- read-snapshot
+  "The store's header is checked before the snapshot is read
+   (`checked-store!`), and the snapshot before it is decoded (`check-head!`)."
+  [conn-or-store key {:keys [sync?]}]
+  (let [store (extract-store conn-or-store)
+        opts {:sync? sync?}]
+    (async+sync sync? *default-sync-translation*
+                (go-try-
+                 (let [store (<?- (sh/checked-store! store opts))]
+                   (when-let [raw-db (<?- (k/get store key nil opts))]
+                     (<?- (stored->db-read-only (sh/check-head! store raw-db) store sync?))))))))
+
 (defn commit-as-db
   "Loads the database stored at this commit id.
    First argument can be a connection, db value, or raw konserve store."
   ([conn-or-store cid] (commit-as-db conn-or-store cid {:sync? true}))
   ([conn-or-store cid opts]
    (commit-id-check cid)
-   (let [store (extract-store conn-or-store)
-         opts (select-keys opts [:sync?])]
-     (async+sync (:sync? opts) *default-sync-translation*
-                 (go-try-
-                  (let [store (<?- (sh/checked-store! store opts))]
-                    (when-let [raw-db (<?- (k/get store cid nil opts))]
-                      (stored->db-read-only (sh/check-head! store raw-db) store))))))))
+   (read-snapshot conn-or-store cid opts)))
 
 (defn branch-as-db
   "Loads the database stored at this branch.
@@ -512,13 +517,7 @@
   ([conn-or-store branch] (branch-as-db conn-or-store branch {:sync? true}))
   ([conn-or-store branch opts]
    (branch-check branch)
-   (let [store (extract-store conn-or-store)
-         opts (select-keys opts [:sync?])]
-     (async+sync (:sync? opts) *default-sync-translation*
-                 (go-try-
-                  (let [store (<?- (sh/checked-store! store opts))]
-                    (when-let [raw-db (<?- (k/get store branch nil opts))]
-                      (stored->db-read-only (sh/check-head! store raw-db) store))))))))
+   (read-snapshot conn-or-store branch opts)))
 
 (defn merge!
   "Create a merge commit to the current branch of this connection for parent
