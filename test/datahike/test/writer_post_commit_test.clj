@@ -61,23 +61,23 @@
 
 (deftest a-committed-transaction-is-not-applied-twice
   (doseq [[mode cfg] [[:exclusive (exclusive-cfg)] [:shared (shared-cfg {})]]]
-   (testing (str mode ": the commit lands, then publishing it to the connection throws an
+    (testing (str mode ": the commit lands, then publishing it to the connection throws an
             error that looks like a head conflict. The transaction is durable:
             it must not be handed back for another attempt.")
-    (let [conn (fresh cfg)
-          e (get-in (d/transact conn [{:db/id -1 :counter/value 0}]) [:tempids -1])]
-      (try
-        (throw-once-on-publication!
-         conn 0 #(ex-info "not a head conflict" {:type :konserve/revision-mismatch}))
-        (let [p (d/transact! conn (increment e))]
-          (is (= ::ok (outcome p 20000)) "the caller is told it committed")
-          (Thread/sleep 500)
-          (is (= 1 (:counter/value (d/pull @conn [:counter/value] e)))
-              "one increment was submitted, one is applied"))
-        (finally
-          (remove-watch conn ::boom)
-          (try (d/release conn) (catch Throwable _ nil))
-          (try (d/delete-database cfg) (catch Throwable _ nil))))))))
+      (let [conn (fresh cfg)
+            e (get-in (d/transact conn [{:db/id -1 :counter/value 0}]) [:tempids -1])]
+        (try
+          (throw-once-on-publication!
+           conn 0 #(ex-info "not a head conflict" {:type :konserve/revision-mismatch}))
+          (let [p (d/transact! conn (increment e))]
+            (is (= ::ok (outcome p 20000)) "the caller is told it committed")
+            (Thread/sleep 500)
+            (is (= 1 (:counter/value (d/pull @conn [:counter/value] e)))
+                "one increment was submitted, one is applied"))
+          (finally
+            (remove-watch conn ::boom)
+            (try (d/release conn) (catch Throwable _ nil))
+            (try (d/delete-database cfg) (catch Throwable _ nil))))))))
 
 (deftest a-failure-after-the-commit-does-not-report-the-commit-as-failed
   (testing "an ordinary exception from a connection watch, after the head is
