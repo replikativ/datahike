@@ -1,6 +1,10 @@
-(ns datahike.test.writer-loop-repro-test
-  "Reproductions for three review findings on the local writer's commit loop.
-   Each test states the behaviour we want; on an unfixed writer it fails."
+(ns datahike.test.writer-post-commit-test
+  "What the local writer's commit loop does once a commit has landed.
+
+   A watch on the connection (`add-watch`) runs while the loop publishes the
+   new head. It is caller code and it runs after the head is durable, so its
+   failure cannot be allowed to change what the callers of the committed
+   transactions are told, or whether the writer goes on."
   (:require [clojure.test :refer [deftest testing is]]
             [datahike.api :as d]
             [datahike.migrate.fs :as fs]))
@@ -65,7 +69,7 @@
         (throw-once-on-publication!
          conn 0 #(ex-info "not a head conflict" {:type :konserve/revision-mismatch}))
         (let [p (d/transact! conn (increment e))]
-          (is (not= ::timeout (outcome p 20000)) "the caller hears back")
+          (is (= ::ok (outcome p 20000)) "the caller is told it committed")
           (Thread/sleep 500)
           (is (= 1 (:counter/value (d/pull @conn [:counter/value] e)))
               "one increment was submitted, one is applied"))
@@ -91,10 +95,10 @@
           (remove-watch conn ::boom)
           (try (d/release conn) (catch Throwable _ nil)))))))
 
-(deftest a-fatal-failure-answers-every-queued-caller
-  (testing "an Error after one commit, with more transactions already handed to
-            the commit loop: each caller gets an answer, success or failure,
-            and none waits forever"
+(deftest an-error-from-a-watch-leaves-no-caller-waiting
+  (testing "an Error from a watch after one commit, with more transactions
+            already handed to the commit loop: every one of them commits and
+            its caller hears so. They used to wait forever."
     (let [cfg (exclusive-cfg)
           conn (fresh cfg)
           e (get-in (d/transact conn [{:db/id -1 :counter/value 0}]) [:tempids -1])]
@@ -107,24 +111,34 @@
                                       p))
                             (range 8))
               outcomes (mapv #(outcome % 15000) pending)]
-          (is (not-any? #{::timeout} outcomes) (pr-str outcomes)))
+          (is (= (repeat 8 ::ok) outcomes) (pr-str outcomes))
+          (is (= 8 (:counter/value (d/pull @conn [:counter/value] e)))))
         (finally
           (remove-watch conn ::boom)
           (try (d/release conn) (catch Throwable _ nil)))))))
 
-(deftest a-large-max-batch-does-not-stall-a-shared-writer
-  (testing ":max-batch accepts any positive integer. Above core.async's 1024
-            pending puts the commit loop's acknowledgements overflow."
-    (let [cfg (shared-cfg {:max-batch 4096})
+(deftest max-batch-is-bounded-by-what-the-commit-loop-can-acknowledge
+  (testing "the commit loop owes one acknowledgement per transaction of a
+            batch, and core.async holds at most 1024 of them. A larger
+            :max-batch stalled the writer under load; it is refused at connect."
+    (let [cfg (shared-cfg {:max-batch 1025})]
+      (d/create-database cfg)
+      (try
+        (is (= :invalid-writer-config-value
+               (try (d/release (d/connect cfg)) ::connected
+                    (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))))
+        (finally (d/delete-database cfg)))))
+  (testing "the largest accepted batch drains a queue longer than itself"
+    (let [cfg (shared-cfg {:max-batch 1024})
           conn (fresh cfg)]
       (try
         (let [pending (mapv #(d/transact! conn [{:db/id (- (inc %)) :counter/value %}])
-                            (range 3000))
+                            (range 1500))
               deadline (+ (System/currentTimeMillis) 240000)
               outcomes (frequencies
                         (mapv #(outcome % (max 1 (- deadline (System/currentTimeMillis))))
                               pending))]
-          (is (= {::ok 3000} outcomes) (pr-str outcomes)))
+          (is (= {::ok 1500} outcomes) (pr-str outcomes)))
         (finally
           (try (d/release conn) (catch Throwable _ nil))
           (try (d/delete-database cfg) (catch Throwable _ nil)))))))

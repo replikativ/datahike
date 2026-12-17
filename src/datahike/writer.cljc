@@ -101,6 +101,11 @@
    competing writer can slip into."
   64)
 
+(def ^:const MAX_SHARED_WRITER_BATCH_LIMIT
+  "The largest `:max-batch` accepted: core.async's bound on pending puts, which
+   the commit loop's per-transaction acknowledgements must stay within."
+  1024)
+
 (def ^:const MAX_HEAD_CONFLICT_RETRIES
   "How many times a transaction is re-applied after the branch head moved under it
    before the conflict is handed to its caller.
@@ -145,6 +150,29 @@
           ;; The synchronous user-configured diagnostic sink cannot veto the
           ;; commit either, or we would strand its acknowledgement again.
           (catch #?(:clj Throwable :cljs :default) _ nil)))))
+  nil)
+
+(defn- publish-head!
+  "Make the committed db the connection's value.
+
+   The head is already durable when this runs, so nothing here can veto it. A
+   watch on the connection (`add-watch`) runs inside the `reset!`, after the
+   value is set, and is caller code: one that throws must not make the commit
+   loop treat a landed commit as failed. That reported durable transactions as
+   errors and shut the writer down, left callers waiting forever when the
+   failure was an `Error`, and — when the exception happened to be typed like
+   a head conflict — applied a shared writer's transactions a second time.
+   The connection holds the new value either way; watches registered after the
+   failing one are not called for this update."
+  [connection commit-db]
+  (try
+    (reset! connection commit-db)
+    (catch #?(:clj Throwable :cljs :default) error
+      (try
+        (log/error :datahike/connection-watch-error
+                   {:commit-id (get-in commit-db [:meta :datahike/commit-id])
+                    :error error})
+        (catch #?(:clj Throwable :cljs :default) _ nil))))
   nil)
 
 (defn- notify-transaction-listeners!
@@ -763,7 +791,11 @@
                             db (if merge-parents
                                  (update db :meta dissoc :datahike/merge-parents)
                                  db)
-                            build-cleanup-complete? (atom false)]
+                            build-cleanup-complete? (atom false)
+                            ;; Set once `commit!` has returned. From then on the
+                            ;; group is durable, and no failure below may be
+                            ;; read as "the commit did not land".
+                            committed? (atom false)]
                         (try
                           (let [_ (when @writer-down?
                                     (throw (ex-info "Writer is shut down; dependent reports cannot commit."
@@ -772,6 +804,7 @@
                                 start-ts (get-time-ms)
                                 {{:keys [datahike/commit-id]} :meta
                                  :as commit-db} (<?- (w/commit! db merge-parents false last-cid head-rev))
+                                _ (reset! committed? true)
                                 commit-time (- (get-time-ms) start-ts)
                                 ;; Finalize once, then hand these SAME report
                                 ;; values to both the durable-batch listener and
@@ -810,7 +843,7 @@
                             #?(:clj
                                (doseq [[tx-report _] txs]
                                  (capture/finish! journal-owner tx-report)))
-                            (reset! connection commit-db)
+                            (publish-head! connection commit-db)
                             ;; This is the one exact durable-commit boundary. A
                             ;; drained group may contain many transaction reports,
                             ;; but commit! wrote one immutable commit and flipped
@@ -852,14 +885,20 @@
                               ;; :writer-shut-down instead of the error that says
                               ;; what to do. Fail this group's callers with the
                               ;; message and keep the writer alive.
-                              (= :datahike/fencing-unavailable (:type (ex-data e)))
+                              (and (not @committed?)
+                                   (= :datahike/fencing-unavailable (:type (ex-data e))))
                               (do
                                 (log/warn :datahike/commit-admission-rejected
                                           {:branch (:branch (:config db)) :error e})
                                 (doseq [[_ callback] txs]
                                   (put! callback e)))
 
-                              (= :konserve/revision-mismatch (:type (ex-data e)))
+                              ;; Only a failure of `commit!` itself is a head
+                              ;; conflict. An exception of the same type raised
+                              ;; AFTER the commit landed must not hand a durable
+                              ;; transaction back to be applied again.
+                              (and (not @committed?)
+                                   (= :konserve/revision-mismatch (:type (ex-data e))))
                               ;; NOT FATAL. Another writer moved the branch head
                               ;; between our head read and our head write, so this
                               ;; commit did not land — which is the fence doing its
@@ -1211,6 +1250,14 @@
       (when (and (some? v) (not (and (integer? v) (>= v lo))))
         (log/raise (str k " in the :self writer config must be an integer >= " lo ".")
                    {:type :invalid-writer-config-value :key k :value v})))
+    ;; See MAX_SHARED_WRITER_BATCH: the commit loop owes one acknowledgement
+    ;; per transaction of a batch, as pending puts, and core.async throws past
+    ;; 1024 of them. A larger batch stalled the writer instead of failing here.
+    (when (and (integer? max-batch) (> max-batch MAX_SHARED_WRITER_BATCH_LIMIT))
+      (log/raise (str ":max-batch in the :self writer config must be at most "
+                      MAX_SHARED_WRITER_BATCH_LIMIT ".")
+                 {:type :invalid-writer-config-value :key :max-batch :value max-batch
+                  :max MAX_SHARED_WRITER_BATCH_LIMIT}))
     (let [transaction-queue-size (or transaction-queue-size DEFAULT_QUEUE_SIZE)
           commit-queue-size (or commit-queue-size DEFAULT_QUEUE_SIZE)
           commit-wait-time (or commit-wait-time DEFAULT_COMMIT_WAIT_TIME)
