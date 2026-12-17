@@ -92,6 +92,9 @@
             ;; and an async enforcement test below.
             [datahike.test.attr-preds-test]
             [datahike.test.tx-preds-test]
+            ;; Shared transaction rules and installed function arguments.
+            [datahike.test.transaction-invariants-test]
+            [datahike.test.tx-fn-test]
             [datahike.test.listener-ack-test]
             ;; Dump digests. A dump written on the JVM is verified here, so the
             ;; SHA-256 and the xor64+sum64 semantic digest must come out
@@ -1101,6 +1104,8 @@
                'datahike.test.lru-weighted-property-test
                'datahike.test.attr-preds-test
                'datahike.test.tx-preds-test
+               'datahike.test.transaction-invariants-test
+               'datahike.test.tx-fn-test
                'datahike.test.listener-ack-test
                'datahike.test.attribute-refs.entity-test
                'datahike.test.attribute-refs.pull-api-test

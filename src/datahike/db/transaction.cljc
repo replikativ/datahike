@@ -1161,7 +1161,8 @@
                      v (if tempid-val
                          (tempids v-original)
                          v-original)]
-                 (if-some [e (when v
+                 ;; `false` is a value: it identifies an entity as well as any other.
+                 (if-some [e (when (some? v)
                                (validate-val v [nil nil a v nil] db)
                                (:e (first (dbi/datoms db :avet [a v]))))]
                    (cond
@@ -1380,19 +1381,19 @@
         v (if (dbu/ref? db a-ident) (dbu/entid-strict db v) v)
         new-datom (datom e a v tx)
         upsert? (not (dbu/multival? db a))
-        ;; Cross-tx vf<vt guard: when a :db.valid/from or :db.valid/to
-        ;; is written onto a PRIOR tx-entity, queue that tx-eid for
-        ;; end-of-loop validation. Pattern mirrors ::queued-tuples
-        ;; (composite-tuple recomputation). Validation itself is
-        ;; deferred so that the same tx writing BOTH halves on the
-        ;; same prior tx-entity is checked against the final combined
-        ;; state, not the half-way state. Retracts can only broaden
-        ;; the window so they're skipped — a retract+add in the same
-        ;; tx is caught by the add side.
+        ;; vf<vt guard: when a :db.valid/from or :db.valid/to is written
+        ;; onto a tx-entity, queue that tx-eid for end-of-loop validation.
+        ;; Pattern mirrors ::queued-tuples (composite-tuple recomputation).
+        ;; Validation itself is deferred so that the same tx writing BOTH
+        ;; halves on the same tx-entity is checked against the final
+        ;; combined state, not the half-way state. That includes explicit
+        ;; writes to :db/current-tx, which can override the :tx-meta window
+        ;; checked before the loop. Retracts can only broaden the window so
+        ;; they're skipped — a retract+add in the same tx is caught by the
+        ;; add side.
         report (cond-> report
                  (and (vt-meta-attr? a-ident)
-                      (>= ^long e ^long tx0)
-                      (not= e (current-tx report)))
+                      (>= ^long e ^long tx0))
                  (update ::pending-vt-validation (fnil conj #{}) e))]
     ;; ONE index lookup decides all three cases, as DataScript's `transact-add`
     ;; does. It used to take up to three per cardinality-one write — a
@@ -1932,7 +1933,7 @@
                   (log/raise (str "Cannot store heterogeneous tuple: expecting " (count (:db/tupleTypes attr-schema)) " values, got " (count v))
                              {:error :transact/syntax, :tx-data op-vec})
 
-                  (not (apply = (map s/valid? (:db/tupleTypes attr-schema) v)))
+                  (not (every? true? (map s/valid? (:db/tupleTypes attr-schema) v)))
                   (log/raise (str "Cannot store heterogeneous tuple: there is a mismatch between values " v " and their types " (:db/tupleTypes attr-schema))
                              {:error :transact/syntax, :tx-data op-vec}))))
     (when (and (:db/tupleAttrs attr-schema)
@@ -2042,18 +2043,21 @@
                                     {:error :transact/purge :operation op :tx-data op-vec}))
 
       :db.history.purge/before (if (dbi/-keep-history? db)
-                                 (let [history (HistoricalDB. db (volatile! nil))
-                                       into-sorted-set #(apply sorted-set-by dd/cmp-datoms-eavt-quick %)
-                                       e-datoms (-> (clojure.set/difference
-                                                     (into-sorted-set (dbs/search-temporal-indices db nil))
-                                                     (into-sorted-set (dbs/search-current-indices db nil)))
+                                 (let [current (apply sorted-set-by dd/cmp-datoms-eavt-quick
+                                                      (dbs/search-current-indices db nil))
+                                       ;; Every history entry that is not a current datom,
+                                       ;; BOTH signs of it: an add and a retract written
+                                       ;; under one transaction differ only in `added`, and
+                                       ;; a set ordered without it kept one of the two.
+                                       e-datoms (-> (remove #(contains? current %)
+                                                            (dbs/search-temporal-indices db nil))
                                                     (filter-before e db)
-                                                    vec)
-                                       ;; a component link asserted again is current, and so is its child
-                                       old-links (remove (fn [^Datom d] (seq (dbi/search db [(.-e d) (.-a d) (.-v d)])))
-                                                         e-datoms)]
-                                   [(reduce transact-purge-history-datom report e-datoms)
-                                    (purge-components history old-links)])
+                                                    vec)]
+                                   ;; Only history is purged. A historical component
+                                   ;; link confers no ownership of the child today, so
+                                   ;; there is no cascade: the child's own history is
+                                   ;; selected above like any other datom's.
+                                   [(reduce transact-purge-history-datom report e-datoms) []])
                                  (log/raise "Purge entity is only available in temporal databases."
                                             {:error :transact/purge :operation op :tx-data op-vec}))
 
@@ -2108,8 +2112,8 @@
                    {:error :transact/syntax, :operation op, :tx-data op-vec})))))
 
 (defn- validate-cross-tx-vt-windows!
-  "Cross-tx vf<vt guard. For each prior tx-entity that received a
-   retroactive :db.valid/from or :db.valid/to write in this tx (see
+  "Cross-tx vf<vt guard. For each tx-entity that received a
+   :db.valid/from or :db.valid/to write in this tx (see
    `transact-add` ::pending-vt-validation queue), look up the
    resulting (vf, vt) pair on db-after and raise if vf >= vt.
 
@@ -2119,7 +2123,8 @@
 
    Mirrors the pre-loop guard at the top of `transact-tx-data` which
    checks the *current* tx's :tx-meta; this one covers the closure
-   formed by editing a *prior* tx-entity's vt-meta.
+   formed by editing a tx-entity's vt-meta, including explicit writes
+   to :db/current-tx.
 
    Throws `:transact/invalid-valid-times-cross-tx` on first violation."
   [{:keys [db-after] :as report}]
@@ -2804,6 +2809,7 @@
                 ;; :db-after is still transient.
                 (cond-> transitions (backfill-enabled-indices prepared transitions))
                 (dissoc ::new-unique-checks)
+                (dissoc ::tuple-boundaries)
                 ;; The inverse transition is equally atomic: remove the full
                 ;; current AVET slice before this database value is published.
                 (cond-> transitions (remove-disabled-indices transitions))
@@ -2833,9 +2839,31 @@
               (recur new-report (concat new-entities entities))))
 
           (sequential? entity)
-          (let [[op e a v] entity]
-            (when (dbu/tuple? db a)
-              (check-tuple db entity))
+          (let [op (first entity)
+                ;; Function arguments are application data. Neither a string
+                ;; argument nor a :db/current-tx in these positions is an
+                ;; entity, attribute or value of this transaction.
+                [_ e a v] (when (or (= :db/add op)
+                                    (and (builtin-op? op)
+                                         (not= :db.fn/call op)
+                                         (not= :db.fn/call-with-tempids op)))
+                            entity)
+                tuple? (dbu/tuple? db a)
+                ;; The first composite may be installed in this transaction.
+                ;; Schedule tuple flushes once for the remaining operations,
+                ;; so later lookups see the entire tuple of earlier data.
+                ;; A compare-and-swap installs one as well as an add does.
+                start-tuples? (and tuple? (not has-tuples?)
+                                   (or (= op :db/add) (= op :db/cas) (= op :db.fn/cas))
+                                   (= :db/tupleAttrs (dbu/attr-ident db a))
+                                   (not (::tuple-boundaries report)))
+                report (if start-tuples? (assoc report ::tuple-boundaries true) report)
+                entities (if start-tuples? (interleave entities (repeat ::flush-tuples)) entities)]
+            (when tuple?
+              ;; CAS asserts the replacement. Its expected value may be nil.
+              (check-tuple db (if (or (= op :db.fn/cas) (= op :db/cas))
+                                [:db/add e a (nth entity 4 nil)]
+                                entity)))
             (cond
 
               (tx-id? e)
@@ -2881,9 +2909,23 @@
 
           (datom? entity)
           (let [[e a v tx added] entity]
-            (if added
-              (recur (transact-add report [:db/add e a v tx]) entities)
-              (recur (transact-retract-datom report entity true) entities)))
+            ;; Validate an asserted typed tuple as on every other entry point.
+            ;; A recorded composite is left as before: it carries a derived
+            ;; value. So is a retraction, which must stay able to remove a
+            ;; value an older version accepted.
+            (when (and added
+                       (dbu/tuple? db a)
+                       (nil? (:db/tupleAttrs (dbu/attr-schema db a))))
+              (check-tuple db [:db/add e a v]))
+            (cond
+              (not added)
+              (recur (transact-retract-datom report entity true) entities)
+              ;; Installing a composite through a raw schema datom needs
+              ;; the same tuple flushes as an explicit schema add.
+              (= :db/tupleAttrs (dbu/attr-ident db a))
+              (recur report (cons [:db/add e a v tx] entities))
+              :else
+              (recur (transact-add report [:db/add e a v tx]) entities)))
 
           :else
           (log/raise "Bad entity type at " entity ", expected map or vector"

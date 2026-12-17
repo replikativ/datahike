@@ -682,3 +682,17 @@
            (mapv :e (d/index-range db {:attrid :a+b+c :start ["A" "B" "C"] :end ["A" "b" "c"]}))))
     (is (= [8 4]
            (mapv :e (d/index-range db {:attrid :a+b+c :start ["A" "B" nil] :end ["A" "b" nil]}))))))
+
+(deftest first-composite-and-data-in-one-transaction
+  (doseq [refs? [false true]]
+    (let [src (db/empty-db nil {:schema-flexibility :write :attribute-refs? refs?})
+          ops [{:db/ident :x :db/valueType :db.type/long :db/cardinality :db.cardinality/one}
+               {:db/ident :y :db/valueType :db.type/long :db/cardinality :db.cardinality/one}
+               {:db/ident :xy :db/valueType :db.type/tuple :db/tupleAttrs [:x :y]
+                :db/unique :db.unique/identity :db/cardinality :db.cardinality/one}
+               {:db/id 10001 :x 1 :y 2}]
+          after (d/db-with src ops)]
+      (is (= [[1 2]] (mapv :v (d/datoms after :eavt 10001 :xy))))
+      (is (= [10001] (mapv :e (d/datoms after :avet :xy [1 2]))))
+      (let [changed (d/db-with src (conj ops [:db/add [:xy [1 2]] :y 3]))]
+        (is (= [[1 3]] (mapv :v (d/datoms changed :eavt 10001 :xy))))))))
