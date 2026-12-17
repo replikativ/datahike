@@ -109,8 +109,8 @@
         (is (nil? (k/get (:store @conn) (get-in @conn [:meta :datahike/commit-id]) nil {:sync? true}))
             "adopted flag governs commits")
         (d/release conn)))
-    (testing "explicitly conflicting value raises"
-      (is (thrown-with-msg? Exception #"Create-time-fixed"
+    (testing "explicitly conflicting value raises: the store header holds it"
+      (is (thrown-with-msg? Exception #"store header's create-time settings \[:commit-graph\?\]"
                             (d/connect (assoc cfg :commit-graph? true)))))
     (d/delete-database cfg)))
 

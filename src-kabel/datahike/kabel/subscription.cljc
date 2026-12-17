@@ -16,7 +16,17 @@
   "Own the existing initial subscription, then subsequent authenticated epochs.
    Caller supplies the exact sync-store, branch walker and publication callback
    already used to open the replica. A serialized physical operation gate avoids
-   an older pending subscribe stealing a newer epoch's topic."
+   an older pending subscribe stealing a newer epoch's topic.
+
+   Optional store-header hooks, run before every subscribe:
+   `:fetch-header` (fn [timeout-ms] -> channel) fetches the server's header
+   WITHOUT touching shared state, yielding `{:header h}` or `{:error e}`; it
+   is abandoned when the operation times out or is cancelled, and may still
+   answer later. `:apply-header!` (fn [fetched]) is called with that answer
+   only while the operation still owns the current generation, under the
+   controller lock, and throws to fail the subscribe. `:check-key!`
+   (fn [key value] -> boolean) sees every synchronized key and admits the
+   branch head only while the header allows it."
   [{:keys [peer topic strategy] :as opts}]
   (when-not (and strategy (identical? strategy (:strategy (pubsub/subscription peer topic))))
     (throw (ex-info "Initial replica subscription is no longer owned"
@@ -61,7 +71,8 @@
   "Same epoch shares one result channel, including failures; a new explicit
    epoch may retry. Only a newly observed head after full handshake drain is
    published. Last known DB remains readable on error, never called current."
-  [{:keys [state gate peer topic store branch walk-fn publish! retire-initial!] :as controller}
+  [{:keys [state gate peer topic store branch walk-fn publish! retire-initial!
+           fetch-header apply-header! check-key!] :as controller}
    {:keys [epoch handshake-timeout-ms] :or {handshake-timeout-ms 120000} :as opts}]
   (locked
    controller
@@ -102,18 +113,43 @@
               (<?- gate)
               (try
                 (assert-current! controller generation)
+                ;; The store header first: nothing of the store is synchronized
+                ;; again until the server's header has been checked. Unlike the
+                ;; subscribe below, the fetch is a read with no physical effect
+                ;; on the topic, so it is abandoned -- and the gate released --
+                ;; as soon as this operation times out or is cancelled
+                ;; (superseded or closed), instead of holding the gate until the
+                ;; server answers. The fetch changes nothing itself: its answer
+                ;; is applied only while this operation is still the current
+                ;; one, so a late answer to an abandoned fetch is dropped.
+                (when fetch-header
+                  (let [fetched (<?- (bounded! (fetch-header handshake-timeout-ms)
+                                               handshake-timeout-ms result))]
+                    (locked controller
+                            #(do (assert-current! controller generation)
+                                 (apply-header! fetched)))))
+                (assert-current! controller generation)
                 (<?- (release-owned! controller handshake-timeout-ms))
                 (assert-current! controller generation)
                 (let [strategy (sync/store-sync-strategy
                                 store {:walk-fn walk-fn
                                        :on-key-update
                                        (fn [key head _op]
-                                         (when (= branch key)
-                                           (locked controller
-                                                   #(when (current? controller generation)
-                                                      (swap! state assoc-in [:operation :head] head)
-                                                      (when (= :ready (get-in @state [:operation :phase]))
-                                                        (publish! head))))))})
+                                         ;; Only while this generation is the
+                                         ;; current one, under the controller
+                                         ;; lock: a superseded strategy that is
+                                         ;; still installed must not reach the
+                                         ;; shared guard. Then `check-key!` sees
+                                         ;; every key (the header too) and admits
+                                         ;; a head only when it agrees with the
+                                         ;; header.
+                                         (locked controller
+                                                 #(when (and (current? controller generation)
+                                                             (if check-key! (check-key! key head) true)
+                                                             (= branch key))
+                                                    (swap! state assoc-in [:operation :head] head)
+                                                    (when (= :ready (get-in @state [:operation :phase]))
+                                                      (publish! head)))))})
                       sub-ch (pubsub/subscribe!
                               peer #{topic} {:strategies {topic strategy}
                                              :on-handshake-complete

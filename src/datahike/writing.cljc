@@ -23,12 +23,13 @@
             [datahike.config :as dc]
             [datahike.schema-cache :as sc]
             [datahike.online-gc :as online-gc]
+            [datahike.store-header :as sh]
             [konserve.core :as k]
             [konserve.store :as ks]
             [replikativ.logging :as log]
             [hasch.core :refer [uuid squuid]]
             [hasch.platform]
-            [clojure.core.async :as async :refer [go put!]]
+            [clojure.core.async :as async :refer [go put! <!]]
             [superv.async #?(:clj :refer :cljs :refer-macros) [go-try- <?-]]
             [konserve.utils :refer [#?(:clj async+sync) multi-key-capable? *default-sync-translation*]
              #?@(:cljs [:refer-macros [async+sync]])]))
@@ -639,42 +640,30 @@
       {} schema)
      :cljs {}))
 
-(defn stored->db
-  "Constructs in-memory db instance from stored map value."
-  [stored-db store]
+(defn- read-schema-meta [store stored-db sync?]
+  ;; Inline legacy schema needs no lookup. A missing named schema is an
+  ;; error. Reading historical metadata must never mark a head durable.
+  (async+sync sync? *default-sync-translation*
+              (go-try-
+               (when-let [key (:schema-meta-key stored-db)]
+                 (or (sc/cache-lookup key)
+                     (if-let [value (<?- (k/get store key nil {:sync? sync?}))]
+                       (do (sc/cache-miss key value) value)
+                       (log/raise "Schema metadata missing from store. The commit names a schema-meta key that no value is stored under, so its schema cannot be reconstructed."
+                                  {:type :schema-meta-missing
+                                   :schema-meta-key key
+                                   :commit-id (get-in stored-db [:meta :datahike/commit-id])
+                                   :branch (get-in stored-db [:config :branch])})))))))
+
+(defn- materialize-db [stored-db store schema-meta]
   (let [{:keys [eavt-key aevt-key avet-key
                 temporal-eavt-key temporal-aevt-key temporal-avet-key
                 eavt-root aevt-root avet-root
                 temporal-eavt-root temporal-aevt-root temporal-avet-root
                 secondary-index-keys
                 schema rschema system-entities ref-ident-map ident-ref-map
-                config max-tx max-eid op-count hash meta schema-meta-key]
+                config max-tx max-eid op-count hash meta]
          :or   {op-count 0}} stored-db
-        ;; A record with NO :schema-meta-key predates the out-of-lining and
-        ;; carries :schema/:rschema inline — the `or` below is that fallback and
-        ;; must stay. A record that NAMES a key and cannot produce it is a
-        ;; different thing entirely: the schema is simply gone, and continuing
-        ;; hands back a db with :schema nil and :rschema nil that throws
-        ;; "because this.rschema is null" from somewhere unrelated, later, on a
-        ;; machine where the cause is no longer visible. Fail here, naming the
-        ;; key, so the store can be diagnosed and repaired.
-        schema-meta (when schema-meta-key
-                      (or (sc/cache-lookup schema-meta-key)
-                          (if-let [schema-meta (k/get store schema-meta-key nil {:sync? true})]
-                            (do (sc/cache-miss schema-meta-key schema-meta)
-                                ;; Deliberately does NOT record a durability
-                                ;; proof. The read is evidence the blob is there,
-                                ;; but this function reads historical commits as
-                                ;; readily as the head, and only the head's key is
-                                ;; ever asked about — so proofs from here are
-                                ;; keys nobody queries. See
-                                ;; `sc/mark-schema-meta-durable!`.
-                                schema-meta)
-                            (log/raise "Schema metadata missing from store. The commit names a schema-meta key that no value is stored under, so its schema cannot be reconstructed."
-                                       {:type            :schema-meta-missing
-                                        :schema-meta-key schema-meta-key
-                                        :commit-id       (get-in stored-db [:meta :datahike/commit-id])
-                                        :branch          (get-in stored-db [:config :branch])}))))
         effective-schema (or (:schema schema-meta) schema)
         legacy-hash? (and (:attribute-refs? config) (not (:datahike/hash-includes-system-datoms? meta)))
         hash (if legacy-hash?
@@ -773,6 +762,18 @@
         {::stored-head-identity (stored-head-identity stored-db)})
       runtime-schema-meta))))
 
+(defn stored->db
+  "Constructs in-memory db instance from stored map value."
+  [stored-db store]
+  (materialize-db stored-db store (read-schema-meta store stored-db true)))
+
+(defn- read-only-snapshot [stored-db store sync?]
+  (async+sync sync? *default-sync-translation*
+              (go-try-
+               (let [schema-meta (<?- (read-schema-meta store stored-db sync?))]
+                 (binding [*on-secondary-restore-failure* :drop]
+                   (materialize-db stored-db store schema-meta))))))
+
 (defn stored->db-read-only
   "`stored->db` for a db that can never be written back — a historical commit, a
    branch loaded as a value, a reader-materialized db.
@@ -793,9 +794,10 @@
    `:secondary-index-keys`. An index dropped from that deref is simply absent
    from the reduce, so the new branch is created without its pointer — the same
    durable loss, one level removed."
-  [stored-db store]
-  (binding [*on-secondary-restore-failure* :drop]
-    (stored->db stored-db store)))
+  ([stored-db store]
+   (read-only-snapshot stored-db store true))
+  ([stored-db store sync?]
+   (read-only-snapshot stored-db store sync?)))
 
 (defn reload-head
   "`old` itself when `stored` is the very commit `old` already is, otherwise a
@@ -926,6 +928,9 @@
                     (log/raise "Branch head vanished from the store; the database may have been deleted."
                                {:type   :branch-head-does-not-exist-in-store
                                 :branch branch}))
+                  ;; Every refreshed head, like the one connect read, must agree
+                  ;; with the store header's create-time settings.
+                  (sh/check-head! store stored)
                   ;; A store id survives delete/recreate; :datahike/id does not.
                   ;; Never use a head from another database as this connection's
                   ;; delta, or silently rebind a writer to that database.
@@ -988,7 +993,7 @@
                      (log/raise "Parent cannot be nil." {:type :parent-cannot-be-nil
                                                          :parent p}))
                    (if-not (keyword? p) p
-                           (or (get known-heads p)
+                           (or (get known-heads (sh/check-branch-name! p))
                                (let [{{:keys [datahike/commit-id]} :meta :as old-db}
                                      (k/get store p nil {:sync? true})]
                                  (when-not old-db
@@ -1215,7 +1220,12 @@
                      "and it is fenceable from then on.")
                 {:type :datahike/fencing-unavailable
                  :branch (:branch (:config db))}))
-   (let [new-head-revision (atom nil)]
+   (let [;; Every head published into a store with a header carries exactly
+         ;; the header's create-time settings: a db whose config disagrees is
+         ;; refused before anything is prepared or written, and one that lacks
+         ;; a setting gets the header's.
+         db (sh/with-header-settings (:store db) (sh/check-head! (:store db) db))
+         new-head-revision (atom nil)]
      (async+sync sync? *default-sync-translation*
                  (go-try-
                 ;; Contain fatal ERRORS (AssertionError, OOM, ...): go-try- catches
@@ -1567,132 +1577,269 @@
                     ;; Store exists, now check if it contains a database
                     (let [raw-store (<?- (ks/connect-store store-config {:sync? false}))
                           store (ds/add-cache-and-handlers raw-store config)
-                          stored-db (<?- (k/get store :db nil {:sync? false}))]
+                          ;; Existence only: the head is not decoded, so this
+                          ;; answers for a store of any format. A store whose
+                          ;; creation stopped after the header (created but
+                          ;; empty) holds no head and reports false, so the
+                          ;; usual exists?-then-create finishes it.
+                          head? (<?- (k/exists? store :db {:sync? false}))]
                       ;; Release store and await completion
                       (<?- (ks/release-store store-config store {:sync? false}))
-                      (some? stored-db))
+                      head?)
                     ;; Store doesn't exist, so database doesn't exist
                     false))
                 (catch #?(:clj Exception :cljs js/Error) e
                   e))))
     p))
 
-(defn -create-database* [config deprecated-config]
-  (go-try-
-   (let [opts {:sync? false}
+(defn- check-finishing-creation!
+  "A create that finds a header but no head finishes a creation that stopped
+   after the header was written. It may do so only with the settings and the
+   required capabilities that header holds."
+  [existing intended store-config]
+  (let [mismatch (cond-> {}
+                   (not= (:settings existing) (:settings intended))
+                   (assoc :settings {:header (:settings existing) :config (:settings intended)})
+                   (not= (:required-capabilities existing) (:required-capabilities intended))
+                   (assoc :required-capabilities {:header (:required-capabilities existing)
+                                                  :requested (:required-capabilities intended)}))]
+    (when (seq mismatch)
+      (throw (ex-info (str "This store was created with different settings, and its creation "
+                           "stopped before the first branch head was written. Create it again "
+                           "with the same configuration, or delete it first.")
+                      {:error :datahike.store/header-settings-mismatch
+                       :type :db-already-exists
+                       :mismatch mismatch
+                       :config store-config})))))
+
+(def initial-branch
+  "The branch a new database's first head is published under, and the only
+   branch `create-database` accepts: validation and publication use this one
+   value, not the rebindable `datahike.config/*default-db-branch*`."
+  :db)
+
+(declare create-in-store*)
+
+(defonce ^:private creations
+  ;; store identity -> the done-channel of the latest creation of that store
+  ;; in this process
+  (atom {}))
+
+(defn- begin-creation!
+  "Serialize the creations of one store within this process: two concurrent
+   creates of the same memory store id cannot both see an absent store and
+   both succeed. Returns `[done prev]`: put to `done` when this creation ends,
+   and wait for `prev` (when non-nil) before starting it."
+  [id]
+  (let [done (async/promise-chan)
+        [old _] (swap-vals! creations assoc id done)]
+    [done (get old id)]))
+
+(defn- end-creation! [id done]
+  (swap! creations (fn [m] (if (identical? (get m id) done) (dissoc m id) m)))
+  (put! done true))
+
+(defn -create-database*
+  "Create a database. `create-opts` is internal: `:required-capabilities`, the
+   application capabilities the store header requires (see
+   `create-database-requiring`)."
+  ([config deprecated-config] (-create-database* config deprecated-config nil))
+  ([config deprecated-config create-opts]
+   (go-try-
+    (let [opts {:sync? false}
          ;; Value-size caps are OPT-IN. Resolve the `:value-caps :default` preset
          ;; and drop the selector at create only; an unconfigured database is left
          ;; unbounded. Warn once so the choice is conscious rather than silent.
-         loaded-config (dc/load-config config deprecated-config)
-         _ (when (and (not (dc/value-caps-configured? loaded-config))
-                      (compare-and-set! value-caps-warning-emitted? false true))
-             (log/warn :datahike/value-caps-unset
-                       (str "No value-size caps set — large :db.type/string / :db.type/bytes / "
-                            ":db.type/float-array / :db.type/double-array values can bloat the "
-                            "index and hit backend limits. Pass :value-caps :default for the "
-                            "default caps (or set :max-string-length etc. explicitly) to bound "
-                            "them, or :max-string-length 0 to stay unbounded and silence this.")))
-         {:keys [keep-history?] :as config} (dc/apply-default-value-caps loaded-config)
-         _ (online-gc/assert-safe-config! config)
-         store-config (:store config)
-         raw-store (<?- (ks/create-store store-config opts))
-         config (ds/with-default-compressor config raw-store)
-         store (ds/add-cache-and-handlers raw-store config)
-         stored-db (<?- (k/get store :db nil opts))
-         _ (when stored-db
-             (log/raise "Database already exists."
-                        {:type :db-already-exists :config store-config}))
-         {:keys [eavt aevt avet temporal-eavt temporal-aevt temporal-avet
-                 schema rschema system-entities ref-ident-map ident-ref-map
-                 config max-tx max-eid op-count hash meta] :as db}
-         (db/empty-db nil config store)
-         backend (di/konserve-backend (:index config) store)
-         schema-meta {:schema schema
-                      :rschema rschema
-                      :system-entities system-entities
-                      :ident-ref-map ident-ref-map
-                      :ref-ident-map ref-ident-map}
-         schema-meta-key (uuid schema-meta)
+          loaded-config (dc/load-config config deprecated-config)
+          _ (when (and (not (dc/value-caps-configured? loaded-config))
+                       (compare-and-set! value-caps-warning-emitted? false true))
+              (log/warn :datahike/value-caps-unset
+                        (str "No value-size caps set — large :db.type/string / :db.type/bytes / "
+                             ":db.type/float-array / :db.type/double-array values can bloat the "
+                             "index and hit backend limits. Pass :value-caps :default for the "
+                             "default caps (or set :max-string-length etc. explicitly) to bound "
+                             "them, or :max-string-length 0 to stay unbounded and silence this.")))
+          ;; A database is created with its first head under the default
+          ;; branch; other branches are made from it (`branch!`). A creation
+          ;; config naming another branch would store that branch in the head's
+          ;; config but publish `:db`, and could not connect.
+          _ (when-not (= initial-branch (:branch loaded-config))
+              (throw (ex-info (str "A database is created on the " (pr-str initial-branch)
+                                   " branch; the config names " (pr-str (:branch loaded-config))
+                                   ". Create it without :branch, then use branch! to make "
+                                   (pr-str (:branch loaded-config)) ".")
+                              {:error :datahike.store/create-on-non-default-branch
+                               :type :invalid-create-branch
+                               :branch (:branch loaded-config)})))
+          config (dc/apply-default-value-caps loaded-config)
+         ;; Every create-time setting made explicit, as the header records
+         ;; it: the first head carries exactly the header's settings.
+          config (merge config (sh/settings config))
+         ;; Every database created by this code has a store header, and online
+         ;; GC is disabled on such stores (this replaces 0.8's narrower
+         ;; `online-gc/assert-safe-config!` here).
+          _ (online-gc/refuse-on-headered-store! config)
+          required (sh/check-required-capabilities!
+                    (or (:required-capabilities create-opts) #{}))
+          store-config (:store config)
+         ;; The 0.9 format makes fencing mandatory (format note, section 7.6):
+         ;; a store whose tier policy gives up conditional writes cannot hold
+         ;; a 0.9 database.
+          _ (sh/check-fenced-creation! store-config)
+          creation-id (ds/store-identity store-config)
+          [done prev] (begin-creation! creation-id)]
+      (try
+        (when prev (<! prev))
+        (<?- (create-in-store* config store-config required opts))
+        (finally (end-creation! creation-id done)))))))
+
+(defn- create-in-store*
+  "The part of `-create-database*` that opens the store and writes the
+   database, serialized per store in this process (`begin-creation!`). Every
+   store handle it opens is released, and the release awaited, on every path."
+  [{:keys [keep-history?] :as config} store-config required opts]
+  (go-try-
+   (let [opened* (volatile! nil)]
+     (try
+       (let [;; An existing store is opened rather than created, for its header:
+             ;; a creation that stopped after the header was written is finished
+             ;; here. Without a header it is refused exactly as before (konserve's
+             ;; create-store refuses an existing memory or file store).
+             store-existed? (<?- (ks/store-exists? store-config opts))
+             raw-store (if store-existed?
+                         (<?- (ks/connect-store store-config opts))
+                         (<?- (ks/create-store store-config opts)))
+             _ (vreset! opened* raw-store)
+             ;; The header first, through the raw store: no Datahike handler is
+             ;; needed to read it, and nothing else is decoded before it is checked.
+             existing-header (<?- (sh/read-header raw-store opts))
+             _ (when existing-header (sh/check-header! existing-header))
+             _ (when (and (nil? existing-header)
+                          (<?- (sh/legacy-store? raw-store :db opts)))
+                 ;; A 0.8 store: refused, and no header is written into it.
+                 (throw (sh/legacy-store-error store-config)))
+             raw-store (if (and store-existed? (nil? existing-header))
+                         (do (vreset! opened* nil)
+                             (<?- (ks/release-store store-config raw-store opts))
+                             (<?- (ks/create-store store-config opts)))
+                         raw-store)
+             _ (vreset! opened* raw-store)
+             config (ds/with-default-compressor config raw-store)
+             store (ds/add-cache-and-handlers raw-store config)
+             _ (vreset! opened* store)
+             _ (when (<?- (k/exists? store initial-branch opts))
+                 (log/raise "Database already exists."
+                            {:type :db-already-exists :config store-config}))
+             {:keys [eavt aevt avet temporal-eavt temporal-aevt temporal-avet
+                     schema rschema system-entities ref-ident-map ident-ref-map
+                     config max-tx max-eid op-count hash meta] :as db}
+             (db/empty-db nil config store)
+             backend (di/konserve-backend (:index config) store)
+             schema-meta {:schema schema
+                          :rschema rschema
+                          :system-entities system-entities
+                          :ident-ref-map ident-ref-map
+                          :ref-ident-map ref-ident-map}
+             schema-meta-key (uuid schema-meta)
          ;; Flush first → cid sees post-flush storage addresses.
-         eavt'          (di/-flush eavt backend)
-         aevt'          (di/-flush aevt backend)
-         avet'          (di/-flush avet backend)
-         temporal-eavt' (when keep-history? (di/-flush temporal-eavt backend))
-         temporal-aevt' (when keep-history? (di/-flush temporal-aevt backend))
-         temporal-avet' (when keep-history? (di/-flush temporal-avet backend))
-         safe-root      (fn [x]
-                          (when x
-                            (try (audit/-merkle-root x)
-                                 (catch #?(:clj Throwable :cljs :default) _ nil))))
-         merkle-roots   (cond-> {:eavt-key (safe-root eavt')
-                                 :aevt-key (safe-root aevt')
-                                 :avet-key (safe-root avet')}
-                          keep-history?
-                          (assoc :temporal-eavt-key (safe-root temporal-eavt')
-                                 :temporal-aevt-key (safe-root temporal-aevt')
-                                 :temporal-avet-key (safe-root temporal-avet')))
+             eavt'          (di/-flush eavt backend)
+             aevt'          (di/-flush aevt backend)
+             avet'          (di/-flush avet backend)
+             temporal-eavt' (when keep-history? (di/-flush temporal-eavt backend))
+             temporal-aevt' (when keep-history? (di/-flush temporal-aevt backend))
+             temporal-avet' (when keep-history? (di/-flush temporal-avet backend))
+             safe-root      (fn [x]
+                              (when x
+                                (try (audit/-merkle-root x)
+                                     (catch #?(:clj Throwable :cljs :default) _ nil))))
+             merkle-roots   (cond-> {:eavt-key (safe-root eavt')
+                                     :aevt-key (safe-root aevt')
+                                     :avet-key (safe-root avet')}
+                              keep-history?
+                              (assoc :temporal-eavt-key (safe-root temporal-eavt')
+                                     :temporal-aevt-key (safe-root temporal-aevt')
+                                     :temporal-avet-key (safe-root temporal-avet')))
          ;; Detach roots before they enter the store (see db->stored).
-         detach (fn [idx] (di/with-storage (:index config) idx nil))
-         pre-cid-stored
-         (merge {:max-tx          max-tx
-                 :max-eid         max-eid
-                 :op-count        op-count
-                 :hash            hash
-                 :merkle-roots    merkle-roots
-                 :schema-meta-key schema-meta-key
-                 :config          (ds/config->stored
-                                   (update config :initial-tx (comp not empty?)))
-                 :meta            meta
-                 :eavt-key        (detach eavt')
-                 :aevt-key        (detach aevt')
-                 :avet-key        (detach avet')}
-                (when keep-history?
-                  {:temporal-eavt-key (detach temporal-eavt')
-                   :temporal-aevt-key (detach temporal-aevt')
-                   :temporal-avet-key (detach temporal-avet')}))
-         cid (create-commit-id db pre-cid-stored)
-         meta (assoc meta :datahike/commit-id cid)
-         db-to-store (assoc pre-cid-stored :meta meta)
+             detach (fn [idx] (di/with-storage (:index config) idx nil))
+             pre-cid-stored
+             (merge {:max-tx          max-tx
+                     :max-eid         max-eid
+                     :op-count        op-count
+                     :hash            hash
+                     :merkle-roots    merkle-roots
+                     :schema-meta-key schema-meta-key
+                     :config          (ds/config->stored
+                                       (update config :initial-tx (comp not empty?)))
+                     :meta            meta
+                     :eavt-key        (detach eavt')
+                     :aevt-key        (detach aevt')
+                     :avet-key        (detach avet')}
+                    (when keep-history?
+                      {:temporal-eavt-key (detach temporal-eavt')
+                       :temporal-aevt-key (detach temporal-aevt')
+                       :temporal-avet-key (detach temporal-avet')}))
+             cid (create-commit-id db pre-cid-stored)
+             meta (assoc meta :datahike/commit-id cid)
+             db-to-store (assoc pre-cid-stored :meta meta)
          ;; GC guard: same values-then-pointer sequence as commit!. A brand-new
          ;; store cannot be collected (no :branches key yet), but a store being
          ;; RE-created after delete-database can still have a background collector
          ;; running against it from a previous connection.
-         gc-store-id (ds/canonical-store-id store store-config)
-         gc-token (guard/writing! gc-store-id)]
-     (try
+             gc-store-id (ds/canonical-store-id store store-config)
+             intended-header (sh/make-header config (:datahike/version meta) required)
+         ;; The store header, create-if-absent, before anything else is
+         ;; written. A header already there is from a creation that stopped
+         ;; before its first head (or a concurrent creator); it is kept, never
+         ;; written a second time, and this create finishes the database only
+         ;; with the settings it holds.
+             header (if existing-header
+                      existing-header
+                      (sh/check-header! (<?- (sh/write-header! store intended-header opts))))
+             _ (check-finishing-creation! header intended-header store-config)
+             gc-token (guard/writing! gc-store-id)]
+         (try
        ;; schema-meta-key = (uuid schema-meta) → content-addressed, immutable.
        ;; AWAITED before the proof is recorded, like every other write of it.
-       (<?- (k/assoc store schema-meta-key schema-meta {:immutable? true} opts))
-       (sc/mark-schema-meta-durable! store schema-meta-key)
-       (when-not (sc/cache-has? schema-meta-key)
-         (sc/cache-miss schema-meta-key schema-meta))
+           (<?- (k/assoc store schema-meta-key schema-meta {:immutable? true} opts))
+           (sc/mark-schema-meta-durable! store schema-meta-key)
+           (when-not (sc/cache-has? schema-meta-key)
+             (sc/cache-miss schema-meta-key schema-meta))
 
        ;; Process pending KVs from index flushes synchronously
-       (let [pending-kvs (get-and-clear-pending-kvs! store)]
-         (<?- (write-pending-kvs! store pending-kvs false)))
+           (let [pending-kvs (get-and-clear-pending-kvs! store)]
+             (<?- (write-pending-kvs! store pending-kvs false)))
 
-       (<?- (k/assoc store cid db-to-store {:immutable? true} opts)) ; content-addressed commit
+           (<?- (k/assoc store cid db-to-store {:immutable? true} opts)) ; content-addressed commit
        ;; Claim the initial mutable head. The existence check above is useful for
        ;; its message but cannot serialize two creators in different processes;
        ;; on a conditional store, exactly one absent-key CAS wins. Everything the
        ;; loser wrote before this point is immutable and collectable.
-       (try
-         (<?- (k/assoc store :db db-to-store
-                       (cond-> opts
-                         (k/conditional-write-domain store)
-                         (assoc :expected-revision k/absent))))
-         (catch #?(:clj Throwable :cljs :default) e
-           (if (= :konserve/revision-mismatch (:type (ex-data e)))
-             (log/raise "Database already exists."
-                        {:type :db-already-exists :config store-config})
-             (throw e))))
+           (try
+             (<?- (k/assoc store initial-branch db-to-store
+                           (cond-> opts
+                             (k/conditional-write-domain store)
+                             (assoc :expected-revision k/absent))))
+             (catch #?(:clj Throwable :cljs :default) e
+               (if (= :konserve/revision-mismatch (:type (ex-data e)))
+                 (log/raise "Database already exists."
+                            {:type :db-already-exists :config store-config})
+                 (throw e))))
        ;; :branches names :db, so it is a POINTER and must be written LAST — a
        ;; collector that reads it before the head exists marks nothing for :db.
-       (<?- (k/assoc store :branches #{:db} opts))           ; mutable: branch set
-       (ks/release-store store-config store)
-       config
-       (finally
-         (guard/done! gc-store-id gc-token))))))
+           (<?- (k/assoc store :branches #{initial-branch} opts))           ; mutable: branch set
+           (finally
+             (guard/done! gc-store-id gc-token)))
+         (vreset! opened* nil)
+         (<?- (ks/release-store store-config store opts))
+         config)
+       (catch #?(:clj Throwable :cljs :default) e
+         (when-some [s @opened*]
+           (try
+             (<?- (ks/release-store store-config s opts))
+             (catch #?(:clj Throwable :cljs :default) release-error
+               (log/warn :datahike/create-store-release-failed
+                         {:error (ex-message release-error)}))))
+         (throw e))))))
 
 (defn -delete-database* [config]
   (go-try-

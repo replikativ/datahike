@@ -14,10 +14,11 @@
    #?(:clj  [superv.async :refer [go-try-]]
       :cljs [superv.async :refer-macros [go-try-]])
    ;; Required on both runtimes: `go-try-` expands into `clojure.core.async/go`,
-   ;; whose state machine names `clojure.core.async` vars — :require-macros
-   ;; alone leaves them undeclared in a cljs build.
-   [clojure.core.async])
-  #?(:cljs (:require-macros [clojure.core.async :refer [go]])))
+   ;; whose state machine names `clojure.core.async` vars. On cljs this also
+   ;; loads the `go` macro, through core.async's own :require-macros; naming
+   ;; the namespace in :require-macros as well is refused by the ClojureScript
+   ;; compiler (only shadow-cljs accepted it).
+   [clojure.core.async]))
 
 (def node-cache-key
   "Key under which a connection hands its storage the node cache it reserved.
@@ -133,6 +134,16 @@
 (defmulti default-index-config
   "Returns the default index configuration."
   (fn [index-name] index-name))
+
+(defmulti fixed-index-config
+  "The complete create-time index configuration of `index-name` for the
+   configured `index-config`: every default the index applies when a key is
+   absent made explicit. This is what a store header records, so that an
+   absent key and its default are one value everywhere."
+  (fn [index-name _index-config] index-name))
+
+(defmethod fixed-index-config :default [index-name index-config]
+  (merge (default-index-config index-name) index-config))
 
 (defmulti with-storage
   "Return `index` bound to `storage` as a shallow copy sharing the

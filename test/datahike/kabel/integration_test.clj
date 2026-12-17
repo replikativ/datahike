@@ -22,11 +22,13 @@
             [datahike.connector :refer [release]]
             [hasch.core :as hasch]
             [datahike.kabel.handlers :as handlers]
+            [datahike.store-header :as sh]
             [datahike.kabel.cbor-handlers :as ch]
             [kabel.peer :as peer]
             [kabel.http-kit :refer [create-http-kit-handler!]]
             ;; konserve-sync for store replication
             [konserve.core :as k]
+            [konserve.store :as ks]
             [datahike.versioning :refer [branch! branch-as-db]]
             [konserve-sync.core :as sync]
             [datahike.kabel.walker :as dh-walker]
@@ -185,6 +187,144 @@
           (delete-dir-recursive server-path)
           (delete-dir-recursive client-path))))))
 
+(deftest replica-checks-the-store-header-first
+  (let [port (get-free-port) url (str "ws://localhost:" port)
+        store-id (random-uuid)
+        server-path (create-temp-dir "header-server")
+        client-path (create-temp-dir "header-client")
+        config {:store {:backend :file :path server-path :id store-id}
+                :schema-flexibility :write :keep-history? false}
+        client-config (fn [peer & {:as overrides}]
+                        ;; omits :keep-history?: the server's false is not the
+                        ;; default config loading fills in
+                        (merge {:store {:backend :file :path client-path :id store-id}
+                                :schema-flexibility :write
+                                :writer {:backend :kabel :peer-id server-id :local-peer peer}}
+                               overrides))
+        client (atom nil) peers (atom [])]
+    (d/create-database config)
+    (let [server (d/connect config)
+          server-store (:store @(:wrapped-atom server))
+          header (k/get server-store sh/header-key nil {:sync? true})]
+      (try
+        (d/transact server test-schema)
+        (let [handler (create-http-kit-handler! S url server-id)
+              server-peer (peer/server-peer S handler server-id
+                                            (comp (sync/server-middleware) remote/middleware)
+                                            datahike-serialization-middleware)]
+          (swap! peers conj server-peer)
+          (<?? S (peer/start server-peer))
+          (remote/serve server-peer)
+          (handlers/register-global-handlers! server-peer)
+          (handlers/register-store-for-remote-access! store-id server server-peer)
+          (let [client-peer (peer/client-peer S (random-uuid)
+                                              (comp (sync/client-middleware) remote/middleware)
+                                              datahike-serialization-middleware)]
+            (swap! peers conj client-peer)
+            (remote/serve client-peer)
+            (<?? S (remote/connect S client-peer url))
+            (testing "a required capability this process does not understand is refused before any head"
+              (k/assoc server-store sh/header-key
+                       (update header :required-capabilities conj :other-library/edges) {:sync? true})
+              (let [result (within 15000 "Refused replica connect"
+                                   #(<!! (d/connect (client-config client-peer) {:sync? false})))]
+                (is (instance? Throwable result))
+                (is (= :datahike.store/unknown-required-capability (:error (ex-data result)))))
+              (k/assoc server-store sh/header-key header {:sync? true}))
+            (testing "a replica config that names another create-time setting is refused"
+              (let [result (within 15000 "Refused replica connect"
+                                   #(<!! (d/connect (client-config client-peer :keep-history? true
+                                                                   :allow-unsafe-config true)
+                                                    {:sync? false})))]
+                (is (instance? Throwable result))
+                (is (= :datahike.store/header-settings-mismatch (:error (ex-data result))))
+                (is (= {:keep-history? {:header false :config true}} (:conflicts (ex-data result))))))
+            (testing "an invalid branch is refused before the server is asked"
+              (let [result (within 15000 "Refused replica connect"
+                                   #(<!! (d/connect (client-config client-peer :branch :branches)
+                                                    {:sync? false})))]
+                (is (= :datahike.store/invalid-branch-name (:error (ex-data result))))))
+            (let [conn (within 15000 "Initial replica sync"
+                               #(<!! (d/connect (client-config client-peer) {:sync? false})))
+                  _ (when (instance? Throwable conn) (throw conn))
+                  _ (reset! client conn)]
+              (testing "the replica takes the header's create-time settings"
+                (is (= (:settings header) (select-keys (:config @conn) sh/settings-keys))))
+              (testing "a raised epoch stops publication and fails a resubscription"
+                (k/assoc server-store sh/header-key (assoc header :epoch 1) {:sync? true})
+                (Thread/sleep 500)
+                (d/transact server [{:person/name "After the upgrade" :person/age 1}])
+                (Thread/sleep 500)
+                (is (nil? (d/q '[:find ?age . :where [?e :person/name "After the upgrade"]
+                                 [?e :person/age ?age]] @conn))
+                    "a head under a header the replica refused is not published")
+                (let [result (within 15000 "Refused resubscription"
+                                     #(<!! (connector/resubscribe! conn {:epoch (random-uuid)})))]
+                  (is (instance? Throwable result))
+                  (is (= :datahike.store/epoch-advanced (:error (ex-data result)))))))))
+        (finally
+          (when-let [conn @client]
+            (release-replica! conn))
+          (doseq [p (reverse @peers)] (<?? S (peer/stop p)))
+          (release server)
+          (d/delete-database config)
+          (delete-dir-recursive server-path)
+          (delete-dir-recursive client-path))))))
+
+(deftest replica-header-fetch-is-bounded
+  (let [port (get-free-port) url (str "ws://localhost:" port)
+        store-id (random-uuid)
+        client-path (create-temp-dir "header-bounded-client")
+        client-config (fn [peer peer-id]
+                        {:store {:backend :file :path client-path :id store-id}
+                         :schema-flexibility :write :keep-history? false
+                         :writer {:backend :kabel :peer-id peer-id :local-peer peer}})
+        timed-connect (fn [cfg]
+                        (let [t0 (System/currentTimeMillis)
+                              result (within 15000 "Bounded replica connect"
+                                             #(<!! (d/connect cfg {:sync? false :handshake-timeout-ms 300})))]
+                          [result (- (System/currentTimeMillis) t0)]))
+        peers (atom [])
+        handler-name 'datahike.kabel/store-header
+        original (get @@#'remote/functions handler-name)]
+    (try
+      (let [client-peer (peer/client-peer S (random-uuid)
+                                          (comp (sync/client-middleware) remote/middleware)
+                                          datahike-serialization-middleware)]
+        (swap! peers conj client-peer)
+        (remote/serve client-peer)
+        (testing "a missing :peer-id is refused with the other required options"
+          (let [[result] (timed-connect (client-config client-peer nil))]
+            (is (= :kabel-missing-peer-id (:type (ex-data result))))))
+        (testing "an unreachable server fails the connect after the bound"
+          (let [[result ms] (timed-connect (client-config client-peer (random-uuid)))]
+            (is (= :kabel.remote/not-connected (:type (ex-data result))))
+            (is (< ms 10000))))
+        (testing "a server that never answers the header request fails it after the bound"
+          (let [handler (create-http-kit-handler! S url server-id)
+                server-peer (peer/server-peer S handler server-id
+                                              (comp (sync/server-middleware) remote/middleware)
+                                              datahike-serialization-middleware)]
+            (swap! peers conj server-peer)
+            (<?? S (peer/start server-peer))
+            (remote/serve server-peer)
+            (remote/register! handler-name (fn [_] (clojure.core.async/chan)))
+            (<?? S (remote/connect S client-peer url))
+            (let [[result ms] (timed-connect (client-config client-peer server-id))]
+              (is (= :kabel.remote/timeout (:type (ex-data result))))
+              (is (< ms 10000)))
+            (testing "and so is one the local peer would answer itself"
+              ;; kabel runs the handler directly and applies no timeout
+              (let [[result ms] (timed-connect (client-config client-peer (:id @client-peer)))]
+                (is (= :datahike.kabel/header-timeout (:error (ex-data result))))
+                (is (< ms 10000)))))))
+      (finally
+        (if original
+          (remote/register! handler-name original)
+          (remote/unregister! handler-name))
+        (doseq [p (reverse @peers)] (<?? S (peer/stop p)))
+        (delete-dir-recursive client-path)))))
+
 (deftest test-full-flow-with-official-api
   (testing "Full flow: d/connect with KabelWriter, d/transact routed to server"
     (let [port (get-free-port)
@@ -259,6 +399,10 @@
       (is (instance? datahike.kabel.writer.KabelWriter
                      (:writer @(:wrapped-atom client-conn)))
           "Writer should be KabelWriter")
+      (is (= (k/get (:store @server-conn) [:header] nil {:sync? true})
+             (k/get (:store @(:wrapped-atom client-conn)) [:header] nil {:sync? true}))
+          "the store header is replicated with the nodes")
+      (is (some? (k/get (:store @server-conn) [:header] nil {:sync? true})))
 
       ;; =====================================================================
       ;; TRANSACTION VIA OFFICIAL API
@@ -719,6 +863,87 @@
       ;; Cleanup
       (<?? S (peer/stop server-peer))
       (delete-dir-recursive server-path))))
+
+(deftest remote-create-and-replica-take-the-canonical-defaults
+  (let [port (get-free-port) url (str "ws://localhost:" port)
+        store-id (random-uuid)
+        server-path (create-temp-dir "canonical-defaults-server")
+        client-path (create-temp-dir "canonical-defaults-client")
+        peers (atom []) client (atom nil)]
+    (try
+      (let [handler (create-http-kit-handler! S url server-id)
+            server-peer (peer/server-peer S handler server-id
+                                          (comp (sync/server-middleware) remote/middleware)
+                                          datahike-serialization-middleware)
+            _ (swap! peers conj server-peer)
+            _ (<?? S (peer/start server-peer))
+            _ (remote/serve server-peer)
+            _ (handlers/register-global-handlers! server-peer)
+            client-peer (peer/client-peer S (random-uuid)
+                                          (comp (sync/client-middleware) remote/middleware)
+                                          datahike-serialization-middleware)
+            _ (swap! peers conj client-peer)
+            _ (remote/serve client-peer)
+            _ (<?? S (remote/connect S client-peer url))
+            writer {:backend :kabel :peer-id server-id :local-peer client-peer}]
+        (testing "a remote create on another branch is refused, and creates nothing"
+          (let [result (within 60000 "refused remote create-database"
+                               #(try (d/create-database {:store {:backend :file :path server-path :id store-id}
+                                                         :branch :experiment
+                                                         :writer writer})
+                                     (catch Throwable e e)))]
+            (is (instance? Throwable result))
+            (is (= :invalid-create-branch (:type (ex-data result))))
+            (is (nil? (handlers/get-connection-for-store store-id :db)) "nothing was registered")))
+        (testing "a remote create omitting :keep-history? gets the local create's default"
+          ;; one non-default setting, the rest omitted
+          (is (:success (within 60000 "remote create-database"
+                                #(d/create-database {:store {:backend :file :path server-path :id store-id}
+                                                     :commit-graph? false
+                                                     :writer writer}))))
+          (let [s (ks/connect-store {:backend :file :path server-path :id store-id} {:sync? true})
+                header (try (k/get s sh/header-key nil {:sync? true})
+                            (finally (ks/release-store {:backend :file :path server-path :id store-id}
+                                                       s {:sync? true})))]
+            (is (= (assoc (sh/settings {}) :commit-graph? false) (:settings header)))))
+        (testing "a replica whose config omits every setting takes the header's"
+          (let [conn (within 15000 "Replica connect"
+                             #(<!! (d/connect {:store {:backend :file :path client-path :id store-id}
+                                               :writer writer}
+                                              {:sync? false})))
+                _ (when (instance? Throwable conn) (throw conn))
+                _ (reset! client conn)]
+            (is (true? (get-in @conn [:config :keep-history?])))
+            (is (false? (get-in @conn [:config :commit-graph?])))))
+        (testing "a replica naming another value is refused"
+          (let [result (within 15000 "Refused replica connect"
+                               #(<!! (d/connect {:store {:backend :file :path client-path :id store-id}
+                                                 :commit-graph? true
+                                                 :writer writer}
+                                                {:sync? false})))]
+            (is (= :datahike.store/header-settings-mismatch (:error (ex-data result))))))
+        (testing "the replica's own config, handed back in"
+          (let [conn-cfg (:config @@client)
+                edited (within 15000 "Refused replica connect"
+                               #(<!! (d/connect (assoc conn-cfg :keep-history? false) {:sync? false})))]
+            (is (= {:keep-history? {:header true :config false}} (:conflicts (ex-data edited)))
+                "edited, it is refused")
+            (release-replica! @client)
+            (reset! client nil)
+            (let [conn (within 15000 "Replica reconnect"
+                               #(<!! (d/connect conn-cfg {:sync? false})))
+                  _ (when (instance? Throwable conn) (throw conn))
+                  _ (reset! client conn)]
+              (is (true? (get-in @conn [:config :keep-history?])) "unchanged, it is accepted"))))
+        (when-let [conn @client] (release-replica! conn) (reset! client nil))
+        (is (:success (within 60000 "remote delete-database"
+                              #(d/delete-database {:store {:backend :file :path server-path :id store-id}
+                                                   :writer writer})))))
+      (finally
+        (when-let [conn @client] (release-replica! conn))
+        (doseq [p (reverse @peers)] (<?? S (peer/stop p)))
+        (delete-dir-recursive server-path)
+        (delete-dir-recursive client-path)))))
 
 ;; =============================================================================
 ;; Fork reflection over the wire (the coordinated-fork keystone)

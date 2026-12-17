@@ -20,9 +20,8 @@
             [datahike.bitemporal.predicate :as bp.pred]
             #?(:clj [clojure.core.async :as async])
             [replikativ.logging :as log]
-            #?(:cljs [clojure.core.async :as async :refer [<! >! chan put! close!]]))
-  #?(:cljs (:require-macros [superv.async :refer [go-try- <?-]]
-                            [clojure.core.async :refer [go]]))
+            #?(:cljs [clojure.core.async :as async :refer [<! >! chan put! close! go]]))
+  #?(:cljs (:require-macros [superv.async :refer [go-try- <?-]]))
   #?(:clj
      (:import [datahike.db HistoricalDB AsOfDB SinceDB FilteredDB]
               [datahike.impl.entity Entity])))
@@ -87,9 +86,12 @@
     (:avet-build-result database)))
 
 ;; necessary to support initial-tx shorthand, which really should have been avoided
-(defn create-database [& args]
+(defn- with-initial-tx
+  "Finish a creation `created` (the writer's result) by running the config's
+   `:initial-tx`."
+  [created]
   #?(:clj
-     (let [config @(apply dw/create-database args)]
+     (let [config @created]
        (when-let [txs (:initial-tx config)]
          (let [conn (dc/connect config)]
            (transact conn txs)
@@ -97,12 +99,26 @@
        config)
      :cljs
      (go
-       (let [config (<! (apply dw/create-database args))]
+       (let [config (<! created)]
          (when-let [txs (:initial-tx config)]
            (let [conn (<! (dc/connect config {:sync? false}))]
              (<! (transact! conn txs))
              (dc/release conn)))
          config))))
+
+(defn create-database [& args]
+  (with-initial-tx (apply dw/create-database args)))
+
+(defn ^:no-doc create-database-requiring
+  "EXPERIMENTAL, internal. `create-database` for a local database whose store
+   header requires the application capabilities `caps` (namespaced keywords
+   outside the `datahike` namespaces, e.g. `#{:pg-datahike/constraints}`), so
+   that processes that do not understand them refuse to open, write or collect
+   it. Every capability must have been declared understood in this process
+   (`datahike.store-header/declare-understood!`). Runs `:initial-tx` and
+   returns what `create-database` returns."
+  [config caps]
+  (with-initial-tx (dw/create-database-requiring config caps)))
 
 (defn delete-database [& args]
   #?(:clj @(apply dw/delete-database args)

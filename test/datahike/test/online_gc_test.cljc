@@ -1,5 +1,11 @@
 (ns datahike.test.online-gc-test
-  "Comprehensive tests for online garbage collection.
+  "Online garbage collection (address recycling).
+
+   Online GC is disabled on stores with a store header, which every database
+   created by this version has (0.9 format, step 1), and is removed before
+   0.9.0. What remains here is the freed-address tracking it consumed and its
+   refusal; the tests of collection itself went with the feature's
+   reachability (`datahike.test.store-header-test` covers create and connect).
 
    Tests verify exact freed address counts to detect subtle memory issues.
    Pattern: 3 + 2n addresses for n data transactions
@@ -10,16 +16,7 @@
       :clj  [clojure.test :as t :refer [is deftest testing]])
    [datahike.api :as d]
    [datahike.online-gc :as online-gc]
-   [datahike.migrate.fs :as fs]
-   [konserve.core :as k]
-   #?(:clj [clojure.core.async :as async]
-      :cljs [cljs.core.async :as async]))
-  #?(:clj (:import [java.util Date])))
-
-#?(:cljs (def Throwable js/Error))
-
-(defn- count-store [db]
-  (count (k/keys (:store db) {:sync? true})))
+   [datahike.migrate.fs :as fs]))
 
 (defn- get-freed-addresses [db]
   "Get current freed addresses vector"
@@ -95,131 +92,6 @@
 
       (d/release conn))))
 
-(deftest precise-gc-deletion-test
-  (testing "Verify freed addresses are actually deleted from storage"
-    (let [cfg (-> base-cfg
-                  (assoc-in [:store :path] (fs/temp-store-path! "online-gc-precise-deletion-test"))
-                  (assoc :online-gc {:enabled? true
-                                     :grace-period-ms 0
-                                     :max-batch 1000}))
-          conn (do
-                 (d/delete-database cfg)
-                 (d/create-database cfg)
-                 (d/connect cfg))
-          initial-store-count (count-store @conn)]
-
-      ;; Transact schema and data
-      (d/transact conn schema)
-      (d/transact conn [{:name "Alice" :age 30}])
-      (d/transact conn [{:name "Bob" :age 25}])
-      (d/transact conn [{:name "Charlie" :age 35}])
-
-      ;; Freed count should be 0 (all deleted by online GC)
-      (is (= 0 (get-freed-count @conn))
-          "Online GC should have deleted all freed addresses")
-
-      ;; Store should not have garbage
-      (let [final-store-count (count-store @conn)
-            growth (- final-store-count initial-store-count)]
-        ;; With online GC, growth should be controlled
-        ;; We have 3 entities + schema + branch metadata + indices
-        ;; Should be much less than without GC
-        (is (< growth 50)
-            (str "Store growth should be controlled with online GC. Growth: " growth)))
-
-      ;; Verify data integrity after releasing and reconnecting
-      (d/release conn)
-      (let [conn2 (d/connect cfg)
-            result (d/q '[:find ?name ?age
-                          :where [?e :name ?name]
-                          [?e :age ?age]]
-                        @conn2)]
-        (is (= 3 (count result))
-            "All 3 entities should be queryable after GC and reconnect")
-        (is (= #{["Alice" 30] ["Bob" 25] ["Charlie" 35]} (set result))
-            "All data should be intact")
-        (d/release conn2)))))
-
-(deftest manual-gc-freed-count-test
-  (testing "Manual GC invocation returns exact deletion count"
-    (let [cfg (-> base-cfg
-                  (assoc-in [:store :path] (fs/temp-store-path! "online-gc-manual-count-test"))
-                  (assoc :online-gc {:enabled? false}))  ;; Disabled for manual control
-          conn (do
-                 (d/delete-database cfg)
-                 (d/create-database cfg)
-                 (d/connect cfg))]
-
-      (d/transact conn schema)
-      (d/transact conn [{:name "Alice" :age 30}])
-      (d/transact conn [{:name "Bob" :age 25}])
-
-      ;; Check how many freed addresses accumulated
-      ;; Schema (3) + Alice (2) + Bob (2) = 7
-      (let [freed-before-gc (get-freed-count @conn)]
-        (is (= 7 freed-before-gc)
-            "Should have 7 freed addresses (schema:3 + Alice:2 + Bob:2)")
-
-        ;; Manually run GC
-        (let [deleted-count (online-gc/online-gc! (:store @conn)
-                                                  {:enabled? true
-                                                   :grace-period-ms 0
-                                                   :max-batch 1000
-                                                   :sync? true})]
-          (is (= 7 deleted-count)
-              "GC should delete exactly 7 addresses"))
-
-        ;; After GC, freed count should be 0
-        (is (= 0 (get-freed-count @conn))
-            "After manual GC, freed addresses should be cleared"))
-
-      ;; Data should still be queryable
-      (d/release conn)
-      (let [conn2 (d/connect cfg)
-            result (d/q '[:find (count ?e) .
-                          :where [?e :name _]]
-                        @conn2)]
-        (is (= 2 result)
-            "Data should be intact after manual GC")
-        (d/release conn2)))))
-
-(deftest recycling-all-at-once-test
-  (testing "Address recycling processes all eligible addresses at once"
-    (let [cfg (-> base-cfg
-                  (assoc-in [:store :path] (fs/temp-store-path! "online-gc-recycle-all-test"))
-                  (assoc :online-gc {:enabled? false}))  ;; Start disabled
-          conn (do
-                 (d/delete-database cfg)
-                 (d/create-database cfg)
-                 (d/connect cfg))]
-
-      (d/transact conn schema)
-      ;; Generate many freed addresses
-      (dotimes [i 20]
-        (d/transact conn [{:name (str "Person-" i) :age (+ 20 i)}]))
-
-      ;; Check accumulated freed count
-      ;; Schema (3) + 20 data transactions × 2 = 43 total
-      (let [total-freed (get-freed-count @conn)]
-        (is (= 43 total-freed)
-            "Should have 43 freed addresses (schema:3 + 20×2=40)")
-
-        ;; Run GC - with recycling, all eligible addresses are processed at once
-        (let [recycled (online-gc/online-gc! (:store @conn)
-                                             {:enabled? true
-                                              :grace-period-ms 0
-                                              :max-batch 5  ;; This only affects delete mode, not recycling
-                                              :sync? true})]
-          (is (= 43 recycled)
-              "Should recycle all 43 addresses at once (recycling is not limited by max-batch)"))
-
-        ;; All addresses should be recycled (moved to freelist)
-        (let [remaining (get-freed-count @conn)]
-          (is (= 0 remaining)
-              "Should have 0 remaining freed addresses (all recycled)")))
-
-      (d/release conn))))
-
 ;;; ============================================================================
 ;;; Integration Tests
 ;;; ============================================================================
@@ -240,104 +112,6 @@
           ;; Freed addresses should increase (not be deleted)
           (is (>= freed-after freed-before))
           (is (pos? freed-after))))
-      (d/release conn))))
-
-(deftest online-gc-with-reconnect-test
-  (testing "Data integrity verified via reconnect after GC"
-    (let [cfg (-> base-cfg
-                  (assoc-in [:store :path] (fs/temp-store-path! "online-gc-reconnect-test"))
-                  (assoc :online-gc {:enabled? true
-                                     :grace-period-ms 0
-                                     :max-batch 1000}))
-          conn (do
-                 (d/delete-database cfg)
-                 (d/create-database cfg)
-                 (d/connect cfg))]
-
-      ;; Insert data
-      (d/transact conn schema)
-      (d/transact conn [{:name "Alice" :age 30}])
-      (d/transact conn [{:name "Bob" :age 25}])
-      (d/transact conn [{:name "Charlie" :age 35}])
-
-      ;; All freed addresses should be cleaned up
-      (is (= 0 (get-freed-count @conn))
-          "Online GC should have cleaned up all freed addresses")
-
-      ;; Release and reconnect
-      (d/release conn)
-      (let [conn2 (d/connect cfg)
-            result (d/q '[:find ?name ?age
-                          :where [?e :name ?name]
-                          [?e :age ?age]]
-                        @conn2)]
-        (is (= 3 (count result))
-            "All 3 entities queryable after reconnect")
-        (is (= #{["Alice" 30] ["Bob" 25] ["Charlie" 35]} (set result))
-            "All data intact after GC and reconnect")
-        (d/release conn2)))))
-
-(deftest grace-period-accumulation-test
-  (testing "Grace period causes freed addresses to accumulate"
-    (let [cfg (-> base-cfg
-                  (assoc-in [:store :path] (fs/temp-store-path! "online-gc-grace-accumulation-test"))
-                  (assoc :online-gc {:enabled? true
-                                     :grace-period-ms 300000  ;; 5 minutes
-                                     :max-batch 1000}))
-          conn (do
-                 (d/delete-database cfg)
-                 (d/create-database cfg)
-                 (d/connect cfg))]
-
-      (d/transact conn schema)
-      (d/transact conn [{:name "Alice" :age 30}])
-      (d/transact conn [{:name "Bob" :age 25}])
-
-      ;; With long grace period, freed addresses should accumulate
-      (let [freed-count (get-freed-count @conn)]
-        (is (pos? freed-count)
-            (str "Freed addresses should accumulate during grace period. Count: " freed-count)))
-
-      ;; Data should be queryable
-      (let [result (d/q '[:find (count ?e) .
-                          :where [?e :name _]]
-                        @conn)]
-        (is (= 2 result)
-            "Data should be queryable with accumulated freed addresses"))
-
-      (d/release conn))))
-
-(deftest online-gc-large-dataset-test
-  (testing "Online GC integration with larger dataset"
-    (let [cfg (-> base-cfg
-                  (assoc-in [:store :path] (fs/temp-store-path! "online-gc-integration-test"))
-                  (assoc :online-gc {:enabled? true
-                                     :grace-period-ms 0
-                                     :max-batch 10000}))
-          conn (do
-                 (d/delete-database cfg)
-                 (d/create-database cfg)
-                 (d/connect cfg))
-          initial-count (count-store @conn)]
-      (d/transact conn schema)
-
-      ;; Bulk insert
-      (doseq [batch (partition-all 100 (range 1000))]
-        (d/transact conn (mapv (fn [i] {:name (str "Person-" i) :age (+ 20 i)}) batch)))
-
-      ;; With online GC, growth should be controlled
-      (let [final-count (count-store @conn)
-            growth-ratio (/ (double final-count) (double initial-count))]
-        ;; Growth should be reasonable - not 100x or 1000x
-        (is (< growth-ratio 50)
-            (str "Store growth should be controlled with online GC. Ratio: " growth-ratio)))
-
-      ;; Verify data integrity
-      (is (= 1000 (d/q '[:find (count ?e) .
-                         :where [?e :name _]]
-                       @conn))
-          "All 1000 entities should be accessible")
-
       (d/release conn))))
 
 ;;; ============================================================================
@@ -375,104 +149,24 @@
       (d/release conn))))
 
 ;;; ============================================================================
-;;; Background GC Tests
+;;; Disabled on headered stores
 ;;; ============================================================================
 
-(deftest background-gc-test
-  (testing "Background GC runs periodically"
-    (let [cfg (-> base-cfg
-                  (assoc-in [:store :path] (fs/temp-store-path! "online-gc-background-test"))
-                  (assoc :online-gc {:enabled? false}))  ;; Disable automatic GC in commit
+(deftest online-gc-skips-headered-stores
+  (testing "a direct call collects nothing and leaves the freed addresses for
+            offline GC"
+    (let [cfg (assoc-in base-cfg [:store :path] (fs/temp-store-path! "online-gc-headered-test"))
           conn (do
                  (d/delete-database cfg)
                  (d/create-database cfg)
                  (d/connect cfg))]
-      (d/transact conn schema)
-
-      ;; Start background GC with short interval
-      (let [stop-ch (online-gc/start-background-gc!
-                     (:store @conn)
-                     {:grace-period-ms 0
-                      :interval-ms 100    ;; Run every 100ms
-                      :max-batch 1000})]
-
-        ;; Generate some freed addresses
-        (d/transact conn [{:name "Alice" :age 30}])
-        (d/transact conn [{:name "Bob" :age 25}])
-        (d/transact conn [{:name "Charlie" :age 35}])
-
-        ;; Wait for background GC to run a few times
-        #?(:clj (Thread/sleep 500)
-           :cljs (async/<! (async/timeout 500)))
-
-        ;; Stop background GC
-        (async/close! stop-ch)
-
-        ;; Wait a bit for cleanup
-        #?(:clj (Thread/sleep 100)
-           :cljs (async/<! (async/timeout 100)))
-
-        ;; Freed addresses should be cleaned up by background GC
-        (let [freed-count (get-freed-count @conn)]
-          (is (< freed-count 10)
-              (str "Background GC should clean up freed addresses. Remaining: " freed-count))))
-
-      (d/release conn))))
-
-;;; ============================================================================
-;;; Safety Tests
-;;; ============================================================================
-
-(deftest multi-branch-safety-test
-  (testing "Multi-branch databases skip online GC entirely for safety"
-    (let [cfg (-> base-cfg
-                  (assoc-in [:store :path] (fs/temp-store-path! "online-gc-multi-branch-test"))
-                  (assoc :online-gc {:enabled? false})
-                  (assoc :crypto-hash? false))
-          conn (do
-                 (d/delete-database cfg)
-                 (d/create-database cfg)
-                 (d/connect cfg))]
-
       (d/transact conn schema)
       (d/transact conn [{:name "Alice" :age 30}])
-
-      ;; Check initial branches - should be single branch #{:db}
-      (let [branches (k/get (:store @conn) :branches nil {:sync? true})]
-        (is (= #{:db} branches)
-            "Should start with single branch"))
-
-      ;; Manually add a second branch to simulate multi-branch scenario
-      (k/assoc (:store @conn) :branches #{:db :branch-a} {:sync? true})
-
-      ;; Verify multi-branch state
-      (let [branches (k/get (:store @conn) :branches nil {:sync? true})]
-        (is (= #{:db :branch-a} branches)
-            "Should have two branches"))
-
-      ;; Add transaction to generate freed addresses
-      (d/transact conn [{:name "Bob" :age 25}])
-
       (let [freed-before (get-freed-count @conn)]
-        (is (pos? freed-before)
-            "Should have freed addresses"))
+        (is (pos? freed-before))
+        (is (= 0 (online-gc/online-gc! (:store @conn)
+                                       {:enabled? true :grace-period-ms 0 :sync? true})))
+        (is (= freed-before (get-freed-count @conn))))
+      (d/release conn)
+      (d/delete-database cfg))))
 
-      ;; Run online GC - should detect multi-branch and SKIP entirely
-      (let [result (online-gc/online-gc! (:store @conn)
-                                         {:enabled? true
-                                          :grace-period-ms 0
-                                          :sync? true})]
-        (is (= 0 result)
-            "Multi-branch GC should be skipped (return 0)"))
-
-      ;; Freed addresses should remain (not deleted, left for offline GC)
-      (let [freed-after (get-freed-count @conn)]
-        (is (pos? freed-after)
-            "Multi-branch GC should leave freed addresses for offline GC"))
-
-      ;; Verify database is still functional
-      (let [result (d/q '[:find ?e ?n :where [?e :name ?n]] @conn)]
-        (is (= 2 (count result))
-            "Both Alice and Bob should still exist"))
-
-      (d/release conn))))

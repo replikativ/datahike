@@ -21,6 +21,14 @@
 (def ^:private current-proximum-store-id
   #uuid "15ff6416-5c8c-454e-bd6c-6ef6bfb231b0")
 
+(defn- reading-released-stores
+  "Run `f` with the internal opt-in that lets this code open stores written by
+   a released 0.8 Datahike: 0.9 refuses them otherwise. Resolved at run time,
+   so this file still loads under the released code that writes the fixtures."
+  [f]
+  (with-bindings {(requiring-resolve 'datahike.store-header/*open-legacy-stores*) true}
+    (f)))
+
 (defn- root []
   (or (System/getenv "BACK_COMPAT_ROOT")
       (throw (ex-info "BACK_COMPAT_ROOT is required." {}))))
@@ -210,9 +218,11 @@
 
 (defn verify-current [_]
   (trove/set-log-fn! (fn [& _]))
-  (current-stratum!)
-  ;; 0.8.1863 is the first release with the immutable generation envelopes.
-  ;; They are now the compatibility baseline, rather than the legacy roots
-  ;; that the transition test deliberately rejected before that release.
-  (verify-released-scriptum!)
-  (verify-released-proximum!))
+  (reading-released-stores
+   (fn []
+     (current-stratum!)
+     ;; 0.8.1863 is the first release with the immutable generation envelopes.
+     ;; They are now the compatibility baseline, rather than the legacy roots
+     ;; that the transition test deliberately rejected before that release.
+     (verify-released-scriptum!)
+     (verify-released-proximum!))))

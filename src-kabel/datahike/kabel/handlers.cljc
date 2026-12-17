@@ -24,6 +24,7 @@
             [datahike.api :as d]
             #?(:cljs [datahike.db :refer [TxReport]])
             [datahike.store :as ds]
+            [datahike.store-header :as sh]
             [datahike.writer :as writer]
             [datahike.writing :as w]
             [kabel.remote :as remote]
@@ -138,6 +139,22 @@
                                             registered-branch)))
                                   set)})))))
 
+(defn- store-header-handler
+  "The store header of a store registered for remote access, read from its
+   authoritative tier. A replica fetches it and checks it BEFORE it
+   synchronizes or decodes any branch head of the store. Only registered
+   stores answer, as for writes."
+  [{:keys [store-id]}]
+  (go-try S
+          (if-let [conn (some :conn (store-registrations store-id))]
+            (let [header (<? S (sh/read-header (:store @(:wrapped-atom conn)) {:sync? false}))]
+              (or header
+                  (throw (ex-info "The store has no header."
+                                  {:error :datahike.store/no-header :store-id store-id}))))
+            (throw (ex-info "Store is not registered for remote access"
+                            {:type :datahike.kabel/store-not-registered
+                             :store-id store-id})))))
+
 (defn global-dispatch-handler
   "Route a writer operation by store and branch. Old clients that omit branch
    address `:db`; the optional report callback is installed at registration."
@@ -177,11 +194,15 @@
                   store-config (request-store opts :create config)
                   store-id (:id store-config)
                   _ (log/info "Global create-database request" {:store-id store-id})
-                  server-config {:store store-config
-                                 :writer {:backend :self}
-                           ;; Preserve logical config from client
-                                 :schema-flexibility (or (:schema-flexibility config) :write)
-                                 :keep-history? (get config :keep-history? false)}
+                  ;; The client's create-time settings, and only those it
+                  ;; supplied: a setting it omits gets the same default as a
+                  ;; local create (`create-database` loads the config and
+                  ;; materializes every setting in the header). Its `:branch`
+                  ;; too, so the common creation check refuses a branch the
+                  ;; first head would not be published under.
+                  server-config (merge (select-keys config (conj sh/settings-keys :value-caps :branch))
+                                       {:store store-config
+                                        :writer {:backend :self}})
                   _ (try
                       (<? S (w/create-database server-config))
                       (catch #?(:clj Exception :cljs :default) e
@@ -269,10 +290,12 @@
 (defn register-global-handlers!
   "Register global handlers for datahike kabel operations.
 
-   This registers three handlers that close over the provided peer:
+   This registers four handlers:
    - datahike.kabel/dispatch - routes transactions by store-id
    - datahike.kabel/create-database - creates database and registers for access
    - datahike.kabel/delete-database - unregisters and deletes database
+   - datahike.kabel/store-header - the store header of a registered store, which
+     a replica checks before it synchronizes any branch head
 
    Call this once per peer at startup. Each peer should register its own handlers.
    The handlers are idempotent - calling multiple times just updates the handlers.
@@ -316,6 +339,8 @@
                        (wrap (make-create-database-handler peer opts)))
      (remote/register! 'datahike.kabel/delete-database
                        (wrap (make-delete-database-handler opts)))
+     (remote/register! 'datahike.kabel/store-header
+                       (wrap store-header-handler))
      (log/info "Registered global datahike.kabel handlers" {:peer-id (some-> @peer :id)}))))
 
 ;; =============================================================================

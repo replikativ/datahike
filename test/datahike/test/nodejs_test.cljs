@@ -92,6 +92,9 @@
             ;; and an async enforcement test below.
             [datahike.test.attr-preds-test]
             [datahike.test.tx-preds-test]
+            ;; Shared transaction rules and installed function arguments.
+            [datahike.test.transaction-invariants-test]
+            [datahike.test.tx-fn-test]
             [datahike.test.listener-ack-test]
             ;; Dump digests. A dump written on the JVM is verified here, so the
             ;; SHA-256 and the xor64+sum64 semantic digest must come out
@@ -263,6 +266,37 @@
                        (is (= ["a" "b" "z"]
                               (mapv :v (d/datoms (d/db conn) :avet attr)))))))
                  (catch :default e (is false (str e)))
+                 (finally
+                   (d/release conn)
+                   (<! (d/delete-database cfg))
+                   (done))))))))
+
+(deftest bigint-index-orders-by-value
+  ;; A :db.type/bigint index on ClojureScript ordered two BigInts by a hash
+  ;; that changes on every call, so its AVET order and lookups depended on
+  ;; when they were asked. Values beyond 2^53 are what a JVM BigInteger reads
+  ;; back as through fress.
+  (async done
+         (go
+           (let [cfg {:store {:backend :memory :id (random-uuid)}
+                      :schema-flexibility :write :keep-history? false}
+                 values (mapv js/BigInt ["12345678901234567890" "-3" "0" "9007199254740993"
+                                         "-98765432109876543210" "42" "7" "100000000000000000000"])]
+             (<! (d/create-database cfg))
+             (let [conn (d/connect cfg)]
+               (try
+                 (<! (d/transact! conn [{:db/ident :n :db/valueType :db.type/bigint
+                                         :db/cardinality :db.cardinality/one :db/index true}]))
+                 (<! (d/transact! conn (mapv (fn [v] {:n v}) values)))
+                 (let [db (d/db conn)
+                       avet (map :v (d/datoms db :avet :n))]
+                   (is (= (map str (sort (fn [x y] (cond (< x y) -1 (> x y) 1 :else 0)) values))
+                          (map str avet))
+                       "AVET holds the BigInts in value order")
+                   (doseq [v values]
+                     (is (= 1 (count (d/datoms db :avet :n (js/BigInt (str v)))))
+                         (str "an equal BigInt finds " v))))
+                 (catch :default e (is false (str "bigint index error: " (.-message e))))
                  (finally
                    (d/release conn)
                    (<! (d/delete-database cfg))
@@ -604,17 +638,17 @@
                        initial-freed (count @freed-atom)]
                    (is (> initial-freed 0) "Should have freed addresses with GC disabled"))
 
-                 ;; Run online GC explicitly
-                 (let [gc-result (<! (online-gc/online-gc! (:store @conn)
+                 ;; Online GC is disabled on stores with a store header,
+                 ;; which every new database has: an explicit run collects
+                 ;; nothing and leaves the freed addresses to offline GC.
+                 (let [freed-atom (-> @conn :store :storage :freed-addresses)
+                       before (count @freed-atom)
+                       gc-result (<! (online-gc/online-gc! (:store @conn)
                                                            {:enabled? true
                                                             :grace-period-ms 0
                                                             :sync? false}))]
-                   (is (number? gc-result) "GC returned a count"))
-
-                 ;; Check that freed addresses were cleared
-                 (let [freed-atom (-> @conn :store :storage :freed-addresses)
-                       final-freed (count @freed-atom)]
-                   (is (= 0 final-freed) "Freed addresses should be cleared after GC"))
+                   (is (= 0 gc-result) "online GC skips a headered store")
+                   (is (= before (count @freed-atom)) "and leaves the freed addresses"))
 
                  (d/release conn))
 
@@ -623,67 +657,6 @@
 
              (catch js/Error e
                (is false (str "Error in online-gc-basic-test: " (.-message e))))
-             (finally
-               (done))))))
-
-(deftest online-gc-multi-branch-safety-test
-  (async done
-         (go
-           (try
-             (let [dir (tmp-dir)
-                   cfg-no-gc {:store {:backend :file :path dir :id (random-uuid)}
-                              :online-gc {:enabled? false}
-                              ;; online GC skips databases with commit records
-                              :commit-graph? false
-                              :crypto-hash? false
-                              :keep-history? false
-                              :schema-flexibility :write}]
-
-               ;; Create database without online GC initially
-               (<! (d/create-database cfg-no-gc))
-               (let [conn (d/connect cfg-no-gc)]
-
-                 ;; Add schema and data
-                 (<! (d/transact! conn [{:db/ident :name
-                                         :db/valueType :db.type/string
-                                         :db/cardinality :db.cardinality/one}]))
-                 (<! (d/transact! conn [{:name "Alice"}]))
-
-                 ;; Simulate multi-branch scenario by adding a second branch
-                 (<! (k/assoc (:store @conn) :branches #{:db :branch-a}))
-
-                 ;; Verify multi-branch state
-                 (let [branches (<! (k/get (:store @conn) :branches))]
-                   (is (= 2 (count branches)) "Should have two branches"))
-
-                 ;; Add more data to generate freed addresses
-                 (<! (d/transact! conn [{:name "Bob"}]))
-
-                 (let [freed-before (count @(-> @conn :store :storage :freed-addresses))]
-                   (is (> freed-before 0) "Should have freed addresses with GC disabled"))
-
-                 ;; Run online GC - should detect multi-branch and SKIP entirely
-                 (let [gc-result (<! (online-gc/online-gc! (:store @conn)
-                                                           {:enabled? true
-                                                            :grace-period-ms 0
-                                                            :sync? false}))]
-                   (is (= 0 gc-result) "Multi-branch GC should be skipped (return 0)"))
-
-                 ;; Freed addresses should remain (not deleted, re-marked for offline GC)
-                 (let [freed-after (count @(-> @conn :store :storage :freed-addresses))]
-                   (is (> freed-after 0) "Multi-branch GC should leave freed addresses for offline GC"))
-
-                 ;; Verify database is still functional
-                 (let [result (d/q '[:find ?e ?n :where [?e :name ?n]] @conn)]
-                   (is (= 2 (count result)) "Both Alice and Bob should still exist"))
-
-                 (d/release conn))
-
-               ;; Cleanup
-               (<! (d/delete-database cfg-no-gc)))
-
-             (catch js/Error e
-               (is false (str "Error in online-gc-multi-branch-safety-test: " (.-message e))))
              (finally
                (done))))))
 
@@ -1070,6 +1043,8 @@
                'datahike.test.lru-weighted-property-test
                'datahike.test.attr-preds-test
                'datahike.test.tx-preds-test
+               'datahike.test.transaction-invariants-test
+               'datahike.test.tx-fn-test
                'datahike.test.listener-ack-test
                'datahike.test.attribute-refs.entity-test
                'datahike.test.attribute-refs.pull-api-test

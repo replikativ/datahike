@@ -14,7 +14,6 @@
             [datahike.gc-guard :refer [with-unreferenced-writes]]
             [datahike.gc-roots :as roots]
             [datahike.index.secondary :as sec]
-            [datahike.online-gc :as online-gc]
             [konserve.core :as k]
             [superv.async :refer [<?? S]])
   (:import [java.util Date]))
@@ -276,21 +275,6 @@
           (is (contains? (gc! conn) key) "control: collected once unrooted")))
       (finally (d/release conn) (d/delete-database c)))))
 
-(deftest online-gc-pauses-while-a-root-exists
-  (let [[conn c] (fresh-conn "online" {:commit-graph? false})] ; online GC skips databases with commit records
-    (try
-      (d/transact conn [{:name "x" :n 1}])
-      (let [store (:store @conn)
-            db (d/db conn)
-            id (<?? S (roots/pin! db {}))]
-        (churn! conn)
-        (is (= 0 (online-gc/online-gc! store {:enabled? true :sync? true :grace-period-ms 0}))
-            "a rooted record older than the head makes freed-address hints unsound")
-        (<?? S (roots/release! db id))
-        (is (pos? (online-gc/online-gc! store {:enabled? true :sync? true :grace-period-ms 0}))
-            "control: the freed addresses were there, and go once the root does"))
-      (finally (d/release conn) (d/delete-database c)))))
-
 (deftest no-roots-means-no-change
   (let [[conn c] (fresh-conn "none")]
     (try
@@ -418,14 +402,3 @@
               (is (not (realized? lost))))))
         (finally (d/release conn) (d/delete-database c))))))
 
-(deftest online-gc-resumes-once-a-root-has-expired
-  (let [[conn c] (fresh-conn "online-expiry" {:commit-graph? false})] ; online GC skips databases with commit records
-    (try
-      (d/transact conn [{:name "x" :n 1}])
-      (let [store (:store @conn)]
-        (<?? S (roots/pin! (d/db conn) {:ttl-ms 1}))
-        (churn! conn)
-        (Thread/sleep 10)
-        (is (pos? (online-gc/online-gc! store {:enabled? true :sync? true :grace-period-ms 0}))
-            "a dead holder's expired root must not pause a process that only runs online GC"))
-      (finally (d/release conn) (d/delete-database c)))))
