@@ -23,7 +23,7 @@ Jolt uses persistent-sorted-set's portable nodes for its indices, so the JVM-onl
 - `background-gc-test`, `backfill-effects-portable-test`, `store-test` (needs `count-slice` from persistent-sorted-set).
 - `stress-test`: 10 000 concurrent `transact!` calls. Each pending call holds a thread on Jolt; on a loaded machine the process stalls with thousands of threads.
 
-A bigint in the long range is a `Long` on Jolt, so a `:db.type/bigint` value such as `5N` reads back as `5`.
+A bigint in the long range is a `Long` on Jolt, so a `:db.type/bigint` value such as `5N` reads back as `5`. Numbers are not boxed either: two equal longs are `identical?`, so `query-rules-test` skips its check that a rule keeps equal but non-identical values apart.
 
 ## Dependencies
 
