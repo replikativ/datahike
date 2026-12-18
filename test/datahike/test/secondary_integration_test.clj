@@ -9,7 +9,6 @@
             [datahike.index.secondary :as sec]
             [datahike.index.entity-set :as es]
             [datahike.query :as q]
-            [datahike.query.execute :as execute]
             [datahike.writing :as writing]
             [datahike.index.secondary.scriptum]
             [datahike.index.secondary.stratum]
@@ -1543,9 +1542,7 @@
                     ;; cache hit would bypass that path and make test order
                     ;; observable, so keep only the plan cache under test.
                     names (binding [q/*disable-planner* false
-                                    q/*query-result-cache?* false
-                                    q/*fold-scalar-ins* false
-                                    execute/*prepared-execution* true]
+                                    q/*query-result-cache?* false]
                             (d/q query db {:query "ML" :field :value}))]
                 (is (= #{"Alice" "Charlie" "Eve"} (set names)))))
             (let [result (sec/-columnar-aggregate

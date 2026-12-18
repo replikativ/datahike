@@ -27,11 +27,8 @@
    every 4096th comparison, which keeps the inner comparison free while
    still giving thousands of checks for any sort large enough to matter.
 
-   JVM only, in practice. On ClojureScript a query runs synchronously,
-   so the `js/setTimeout` that arms a `:timeout` cannot fire until the
-   query has already returned -- `:timeout` there neither stops a query
-   nor reports one. A `:cancel` cell works only if it is already truthy
-   when the query starts."
+   On CLJS a deadline checks the monotonic clock when dereferenced.
+   Only an asynchronous query can also yield to a timer while parked."
   (:refer-clojure :exclude [check]))
 
 (def ^:dynamic *cancel*

@@ -54,6 +54,13 @@ Datahike supports multiple storage backends via [konserve](https://github.com/re
 
 **For detailed backend selection guidance**, see [Storage Backends Documentation](./storage-backends.md).
 
+The database records its creation settings in each commit, so a later connect
+can check them. Of the `:store` map it records only `:backend`, `:id` and the
+compressor; paths, hosts, users, passwords and keys stay with the process that
+opens the store. Commits written by earlier releases hold the whole
+`:store` map of the process that wrote them and are immutable, so rotate any
+credentials that were passed inline.
+
 ### Environment Variable Configuration
 
 The database-default environment variables and equivalent Java system properties
@@ -430,7 +437,7 @@ Three further knobs, all optional:
 | --- | --- | --- |
 | `:head-conflict-retries` | 3 | How many times a rejected transaction is re-applied against the re-read head before the caller is told. `0` reports `:datahike/head-conflict` immediately, which is what you want if the caller must see every conflict. |
 | `:head-conflict-backoff-ms` | 25 | Base for the jittered exponential backoff between retries. |
-| `:max-batch` | 64 | Upper bound on transactions chained into one commit. |
+| `:max-batch` | 64 | Upper bound on transactions chained into one commit. 1 to 1024 for a shared writer. |
 
 Only `transact!` and `load-entities` are retried. Anything that merges branches
 carries a conflict that belongs to the caller, and re-running it against a head

@@ -295,7 +295,6 @@
                               :db/cardinality :db.cardinality/one}])
           _ (d/transact src [{:name "x" :old 1}])
           aid (:db/id (d/entity @src :old))
-          ;; retract-then-add: the spelling that retires the old ident (#966)
           _ (d/transact src [[:db/retract aid :db/ident :old] [:db/add aid :db/ident :new]])
           _ (d/transact src [{:db/id [:name "x"] :new 2}])
           path (export! src)

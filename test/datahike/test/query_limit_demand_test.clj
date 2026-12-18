@@ -3,8 +3,7 @@
    [clojure.test :refer [deftest is testing]]
    [datahike.api :as d]
    [datahike.db :as db]
-   [datahike.query :as q]
-   [datahike.query.execute :as execute]))
+   [datahike.query :as q]))
 
 (def ^:private probe-count 100)
 
@@ -79,8 +78,6 @@
     (testing "prepared direct execution receives the same demand"
       (let [[derefs cancel] (counting-cancel)
             result (binding [q/*disable-planner* false
-                             execute/*prepared-execution* true
-                             q/*fold-scalar-ins* false
                              q/*query-result-cache?* false]
                      (d/q {:query '[:find ?e
                                     :in $ ?group
@@ -96,8 +93,6 @@
   (let [db (fixture-db)
         [derefs cancel] (counting-cancel)
         result (binding [q/*disable-planner* false
-                         execute/*prepared-execution* true
-                         q/*fold-scalar-ins* false
                          q/*query-result-cache?* false]
                  (d/q {:query '[:find ?e
                                 :in $ ?upper
@@ -113,8 +108,6 @@
       (let [[fallback-derefs fallback-cancel] (counting-cancel)
             fallback-result
             (binding [q/*disable-planner* false
-                      execute/*prepared-execution* true
-                      q/*fold-scalar-ins* false
                       q/*query-result-cache?* false]
               (d/q {:query '[:find ?e
                              :in $ ?upper
@@ -133,8 +126,6 @@
             [mixed-derefs mixed-cancel] (counting-cancel)
             mixed-result
             (binding [q/*disable-planner* false
-                      execute/*prepared-execution* true
-                      q/*fold-scalar-ins* false
                       q/*query-result-cache?* false]
               (d/q {:query '[:find ?candidate
                              :in $ ?upper [?candidate ...]
@@ -150,8 +141,6 @@
     (testing "a nested plan keeps the scalar as a relational obligation"
       (let [nested-result
             (binding [q/*disable-planner* false
-                      execute/*prepared-execution* true
-                      q/*fold-scalar-ins* false
                       q/*query-result-cache?* false]
               (d/q {:query '[:find ?e
                              :in $ ?upper
@@ -233,8 +222,6 @@
   (let [scalar-bound
         (fn [db cancel]
           (binding [q/*disable-planner* false
-                    execute/*prepared-execution* true
-                    q/*fold-scalar-ins* false
                     q/*query-result-cache?* false]
             (d/q {:query '[:find ?e
                            :in $ ?upper

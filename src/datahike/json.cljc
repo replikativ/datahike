@@ -9,11 +9,13 @@
             [datahike.db.interface :as dbi]
             [datahike.schema :as s]
             [jsonista.core :as j]
-            [jsonista.tagged :as jt])
+            [jsonista.tagged :as jt]
+            [konserve.secret :as secret])
   #?(:clj
      (:import [datahike.datom Datom]
               [datahike.impl.entity Entity]
               [com.fasterxml.jackson.core JsonGenerator]
+              [com.fasterxml.jackson.databind JsonSerializer]
               [com.fasterxml.jackson.databind.module SimpleModule]
               [datahike.db HistoricalDB AsOfDB SinceDB])))
 
@@ -35,7 +37,17 @@
     (.writeRawValue gen (j/write-value-as-string (f x) mapper))))
 
 (def json-base-handlers
-  {clojure.lang.Keyword
+  {konserve.secret.Secret
+   {:tag "!konserve.secret/Secret"
+    :encode (fn [x _] (secret/refuse-serialization x))
+    :decode secret/refuse-serialization}
+
+   konserve.secret.SecretRef
+   {:tag "!konserve/secret"
+    :encode (write-to-generator secret/ref-data)
+    :decode secret/data-ref}
+
+   clojure.lang.Keyword
    {:tag    "!kw"
     :encode jt/encode-keyword
     :decode keyword}
@@ -81,10 +93,14 @@
   "`jt/module` for `handlers`, which also tags `list-classes` as \"!list\".
    `jt/module` takes one handler per tag, so these are added to it directly."
   ^SimpleModule [handlers]
-  (reduce (fn [^SimpleModule module ^Class c]
-            (.addSerializer module c (jt/serializer "!list" jt/encode-collection)))
-          (jt/module {:handlers handlers})
-          list-classes))
+  (let [module (jt/module {:handlers handlers})]
+    #?(:clj (.addKeySerializer ^SimpleModule module konserve.secret.Secret
+                               (proxy [JsonSerializer] []
+                                 (serialize [x _ _] (secret/refuse-serialization x)))))
+    (reduce (fn [^SimpleModule module ^Class c]
+              (.addSerializer module c (jt/serializer "!list" jt/encode-collection)))
+            module
+            list-classes)))
 
 (def mapper-opts
   {:encode-key-fn true

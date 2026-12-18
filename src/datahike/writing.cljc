@@ -639,43 +639,37 @@
       {} schema)
      :cljs {}))
 
-(defn stored->db
-  "Constructs in-memory db instance from stored map value."
-  [stored-db store]
+(defn- read-schema-meta [store stored-db sync?]
+  ;; Inline legacy schema needs no lookup. A missing named schema is an
+  ;; error. Reading historical metadata must never mark a head durable.
+  (async+sync sync? *default-sync-translation*
+              (go-try-
+               (when-let [key (:schema-meta-key stored-db)]
+                 (or (sc/cache-lookup key)
+                     (if-let [value (<?- (k/get store key nil {:sync? sync?}))]
+                       (do (sc/cache-miss key value) value)
+                       (log/raise "Schema metadata missing from store. The commit names a schema-meta key that no value is stored under, so its schema cannot be reconstructed."
+                                  {:type :schema-meta-missing
+                                   :schema-meta-key key
+                                   :commit-id (get-in stored-db [:meta :datahike/commit-id])
+                                   :branch (get-in stored-db [:config :branch])})))))))
+
+(defn- materialize-db [stored-db store schema-meta]
   (let [{:keys [eavt-key aevt-key avet-key
                 temporal-eavt-key temporal-aevt-key temporal-avet-key
                 eavt-root aevt-root avet-root
                 temporal-eavt-root temporal-aevt-root temporal-avet-root
                 secondary-index-keys
                 schema rschema system-entities ref-ident-map ident-ref-map
-                config max-tx max-eid op-count hash meta schema-meta-key]
+                config max-tx max-eid op-count hash meta]
          :or   {op-count 0}} stored-db
-        ;; A record with NO :schema-meta-key predates the out-of-lining and
-        ;; carries :schema/:rschema inline — the `or` below is that fallback and
-        ;; must stay. A record that NAMES a key and cannot produce it is a
-        ;; different thing entirely: the schema is simply gone, and continuing
-        ;; hands back a db with :schema nil and :rschema nil that throws
-        ;; "because this.rschema is null" from somewhere unrelated, later, on a
-        ;; machine where the cause is no longer visible. Fail here, naming the
-        ;; key, so the store can be diagnosed and repaired.
-        schema-meta (when schema-meta-key
-                      (or (sc/cache-lookup schema-meta-key)
-                          (if-let [schema-meta (k/get store schema-meta-key nil {:sync? true})]
-                            (do (sc/cache-miss schema-meta-key schema-meta)
-                                ;; Deliberately does NOT record a durability
-                                ;; proof. The read is evidence the blob is there,
-                                ;; but this function reads historical commits as
-                                ;; readily as the head, and only the head's key is
-                                ;; ever asked about — so proofs from here are
-                                ;; keys nobody queries. See
-                                ;; `sc/mark-schema-meta-durable!`.
-                                schema-meta)
-                            (log/raise "Schema metadata missing from store. The commit names a schema-meta key that no value is stored under, so its schema cannot be reconstructed."
-                                       {:type            :schema-meta-missing
-                                        :schema-meta-key schema-meta-key
-                                        :commit-id       (get-in stored-db [:meta :datahike/commit-id])
-                                        :branch          (get-in stored-db [:config :branch])}))))
         effective-schema (or (:schema schema-meta) schema)
+        legacy-hash? (and (:attribute-refs? config) (not (:datahike/hash-includes-system-datoms? meta)))
+        hash (if legacy-hash?
+               (+ hash (db/restore-system-datom-hash effective-schema
+                                                     (or (:system-entities schema-meta) system-entities)))
+               hash)
+        meta (cond-> meta legacy-hash? (assoc :datahike/hash-includes-system-datoms? true))
         ;; A partial key-map from an older release must not survive merely
         ;; because stored->db retained it for the carry-forward path.
         secondary-index-keys
@@ -767,6 +761,18 @@
         {::stored-head-identity (stored-head-identity stored-db)})
       runtime-schema-meta))))
 
+(defn stored->db
+  "Constructs in-memory db instance from stored map value."
+  [stored-db store]
+  (materialize-db stored-db store (read-schema-meta store stored-db true)))
+
+(defn- read-only-snapshot [stored-db store sync?]
+  (async+sync sync? *default-sync-translation*
+              (go-try-
+               (let [schema-meta (<?- (read-schema-meta store stored-db sync?))]
+                 (binding [*on-secondary-restore-failure* :drop]
+                   (materialize-db stored-db store schema-meta))))))
+
 (defn stored->db-read-only
   "`stored->db` for a db that can never be written back — a historical commit, a
    branch loaded as a value, a reader-materialized db.
@@ -787,9 +793,10 @@
    `:secondary-index-keys`. An index dropped from that deref is simply absent
    from the reduce, so the new branch is created without its pointer — the same
    durable loss, one level removed."
-  [stored-db store]
-  (binding [*on-secondary-restore-failure* :drop]
-    (stored->db stored-db store)))
+  ([stored-db store]
+   (read-only-snapshot stored-db store true))
+  ([stored-db store sync?]
+   (read-only-snapshot stored-db store sync?)))
 
 (defn reload-head
   "`old` itself when `stored` is the very commit `old` already is, otherwise a
@@ -1295,8 +1302,11 @@
                             _             (reset! primary-commit-id* cid)
                             _             (reset! secondary-index-keys* key-maps)
                             db            (assoc-in db [:meta :datahike/commit-id] cid)
-                            db-to-store   (assoc-in db-to-store-pre
-                                                    [:meta :datahike/commit-id] cid)
+                      ;; The record keeps no store credentials or process-local
+                      ;; settings (`ds/config->stored`); the cid never covered config.
+                            db-to-store   (-> db-to-store-pre
+                                              (assoc-in [:meta :datahike/commit-id] cid)
+                                              (update :config ds/config->stored))
                       ;; Root fusion: roots are inlined in db-to-store, so drop
                       ;; them from the separate-object writes.
                             fused-addrs   (fused-root-addresses config db-to-store)
@@ -1528,6 +1538,12 @@
   (let [{:keys [writer]} old
         {:keys [db-after]
          {:keys [db/txInstant]} :tx-meta} tx-report
+        ;; Writers that install whole indexes (bulk import, recount) inherit
+        ;; the old record's metadata. Every published value needs its own mark.
+        mark (db/snapshot-id db-after)
+        db-after (if (or (nil? mark) (identical? (db/snapshot-id old) mark))
+                   (db/new-snapshot db-after)
+                   db-after)
         new-meta  (assoc (:meta db-after) :datahike/updated-at txInstant)
         db        (tracking/schema-transition old (assoc db-after :meta new-meta :writer writer))
         ;; Propagate query result cache from old DB to new DB
@@ -1578,8 +1594,11 @@
                             "default caps (or set :max-string-length etc. explicitly) to bound "
                             "them, or :max-string-length 0 to stay unbounded and silence this.")))
          {:keys [keep-history?] :as config} (dc/apply-default-value-caps loaded-config)
+         _ (online-gc/assert-safe-config! config)
          store-config (:store config)
-         store (ds/add-cache-and-handlers (<?- (ks/create-store store-config opts)) config)
+         raw-store (<?- (ks/create-store store-config opts))
+         config (ds/with-default-compressor config raw-store)
+         store (ds/add-cache-and-handlers raw-store config)
          stored-db (<?- (k/get store :db nil opts))
          _ (when stored-db
              (log/raise "Database already exists."
@@ -1622,7 +1641,8 @@
                  :hash            hash
                  :merkle-roots    merkle-roots
                  :schema-meta-key schema-meta-key
-                 :config          (update config :initial-tx (comp not empty?))
+                 :config          (ds/config->stored
+                                   (update config :initial-tx (comp not empty?)))
                  :meta            meta
                  :eavt-key        (detach eavt')
                  :aevt-key        (detach aevt')
@@ -2201,59 +2221,99 @@
    changes `load-entities`' BEHAVIOUR (transaction ids no longer vary with
    `:batch-size`). One change to a stable function is a documented bug fix; two
    is a habit."
-  [old entities migration]
-  (log/debug :datahike/load-entities-migrating {:entity-count (count entities)})
-  ;; A dump may put several source transactions in one import batch. If one of
-  ;; those transactions declares a secondary index and a later one contains
-  ;; :db.secondary/only values, applying the whole batch as one pure step would
-  ;; instantiate the index only at the very end. The primary would have to
-  ;; discard the values before an authoritative secondary existed.
-  ;;
-  ;; Checkpoint the PURE in-memory replay after each transaction that declares
-  ;; a secondary. Nothing is published between segments: complete-db-update is
-  ;; still called exactly once below. The checkpoint merely lets
-  ;; finalize-secondary-indices create the fully configured, empty generation
-  ;; before later source transactions feed values into it. Transaction groups
-  ;; without a declaration stay coalesced, so ordinary import throughput is
-  ;; unchanged.
-  (let [secondary-declaration?
-        (fn [records]
-          (some (fn [record]
-                  (contains? #{:db.secondary/type :db.secondary/attrs}
-                             (nth record 1)))
-                records))
-        segments
-        (loop [tx-groups (seq (partition-by #(nth % 3) entities))
-               current []
-               result []]
-          (if-let [group (first tx-groups)]
-            (let [current (into current group)]
-              (if (secondary-declaration? group)
-                (recur (next tx-groups) [] (conj result current))
-                (recur (next tx-groups) current result)))
-            (cond-> result (seq current) (conj current))))
-        report
-        (loop [remaining (seq segments)
-               db old
-               migration migration
-               tx-data []
-               tempids {}]
-          (if-let [segment (first remaining)]
-            (let [segment-report
-                  (binding [sec/*durable-secondary-write-context* :commit]
-                    (core/load-entities-with db segment nil migration))]
-              (recur (next remaining)
-                     (:db-after segment-report)
-                     (:migration segment-report)
-                     (into tx-data (:tx-data segment-report))
-                     (merge tempids (:tempids segment-report))))
-            {:db-before old
-             :db-after db
-             :tx-data tx-data
-             :tempids tempids
-             :tx-meta nil
-             :migration migration}))]
-    (complete-db-update old report)))
+  ([old entities migration] (load-entities-migrating old entities migration nil))
+  ([old entities migration cursor]
+   (log/debug :datahike/load-entities-migrating {:entity-count (count entities)})
+   ;; A dump may put several source transactions in one import batch. If one of
+   ;; those transactions declares a secondary index and a later one contains
+   ;; :db.secondary/only values, applying the whole batch as one pure step would
+   ;; instantiate the index only at the very end. The primary would have to
+   ;; discard the values before an authoritative secondary existed.
+   ;;
+   ;; Checkpoint the PURE in-memory replay after each transaction that declares
+   ;; a secondary. Nothing is published between segments: complete-db-update is
+   ;; still called exactly once below. The checkpoint merely lets
+   ;; finalize-secondary-indices create the fully configured, empty generation
+   ;; before later source transactions feed values into it. Transaction groups
+   ;; without a declaration stay coalesced, so ordinary import throughput is
+   ;; unchanged.
+   (let [secondary-declaration?
+         (fn [records]
+           (some (fn [record]
+                   (contains? #{:db.secondary/type :db.secondary/attrs}
+                              (nth record 1)))
+                 records))
+         segments
+         (loop [tx-groups (seq (partition-by #(nth % 3) entities))
+                current []
+                result []]
+           (if-let [group (first tx-groups)]
+             (let [current (into current group)]
+               (if (secondary-declaration? group)
+                 (recur (next tx-groups) [] (conj result current))
+                 (recur (next tx-groups) current result)))
+             (cond-> result (seq current) (conj current))))
+         report
+         (loop [remaining (seq segments)
+                db old
+                migration migration
+                tx-data []
+                tempids {}]
+           (if-let [segment (first remaining)]
+             (let [segment-report
+                   (binding [sec/*durable-secondary-write-context* :commit]
+                     (core/load-entities-with db segment nil migration))]
+               (recur (next remaining)
+                      (:db-after segment-report)
+                      (:migration segment-report)
+                      (into tx-data (:tx-data segment-report))
+                      (merge tempids (:tempids segment-report))))
+             {:db-before old
+              ;; A resumable import's CURSOR rides in the commit's `:meta`, so
+              ;; it becomes durable in the same head write as the datoms it
+              ;; describes — the two cannot disagree after a crash. See
+              ;; `datahike.migrate/run-import`, "Resuming".
+              :db-after (if cursor
+                          (let [c (if (fn? cursor) (cursor migration) cursor)
+                                head (get-in old [:meta :datahike.import/cursor])
+                                head-pos (when head [(:import-id head) (:status head)
+                                                     (:chunk head) (:offset head)])]
+                            ;; COMPARE-AND-SET on the import's position: the
+                            ;; batch was cut from the position `:prev` names, and
+                            ;; lands only if the head is still there. Two resumers
+                            ;; of one import otherwise both apply the same batch.
+                            ;; This runs inside the writer, against the db every
+                            ;; commit of this connection is built on.
+                            (when (not= (:prev c) head-pos)
+                              (throw (ex-info (str "Another import moved this database on since this batch "
+                                                   "was cut (expected position " (pr-str (:prev c))
+                                                   ", found " (pr-str head-pos) "). Two resumers "
+                                                   "of one import are running; this one stops.")
+                                              {:error :resume/conflict
+                                               :expected (:prev c) :found head-pos})))
+                            ;; ...and on the head's `:max-tx`. An ordinary
+                            ;; transaction between two batches leaves the
+                            ;; position alone; the import keeps the source's
+                            ;; transaction ids, so applying the batch anyway
+                            ;; could land on the id that transaction took, and
+                            ;; the next cursor would hide the interference.
+                            (when (and (contains? c :prev-max-tx)
+                                       (not= (long (:max-tx old)) (long (:prev-max-tx c))))
+                              (throw (ex-info (str "The database was written to since this import's last "
+                                                   "batch (max-tx " (:max-tx old) ", the import expected "
+                                                   (:prev-max-tx c) "). A resumable import needs the target "
+                                                   "to itself; this one stops.")
+                                              {:error :import/resume-target-changed
+                                               :expected-max-tx (:prev-max-tx c) :max-tx (:max-tx old)})))
+                            ;; `:max-tx` from the database this batch produced
+                            (assoc-in db [:meta :datahike.import/cursor]
+                                      (-> c (dissoc :prev :prev-max-tx) (assoc :max-tx (:max-tx db)))))
+                          db)
+              :tx-data tx-data
+              :tempids tempids
+              :tx-meta nil
+              :migration migration}))]
+     (complete-db-update old report))))
 
 (def ^:private index-keys
   [:eavt :aevt :avet :temporal-eavt :temporal-aevt :temporal-avet])

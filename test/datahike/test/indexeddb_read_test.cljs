@@ -1,0 +1,88 @@
+(ns datahike.test.indexeddb-read-test
+  "Real cold index and immutable snapshot reads against IndexedDB."
+  (:require [cljs.cache.wrapped :as cw]
+            [cljs.test :refer-macros [is]]
+            [clojure.core.async :refer [<!]]
+            [datahike.api :as d]
+            [datahike.db :as db]
+            [datahike.index.interface :as di]
+            [datahike.schema-cache :as sc]
+            [datahike.test.async :refer-macros [deftest-async]]
+            [datahike.test.cold-index :as cold]
+            [datahike.test.read-parity :as parity]
+            [datahike.versioning :as versioning]
+            [datahike.writing :as writing]
+            [konserve.core :as k]
+            [konserve.indexeddb :as idb]))
+
+(deftest-async reopen-indexes
+  (let [id (random-uuid)
+        name (str "datahike-read-" id)
+        attach #(di/add-konserve-handlers {:index :datahike.index/persistent-set
+                                           :store {:id id} :store-cache-size 1} %)
+        [source t1] (parity/validity)]
+    (try
+      (let [writer (attach (<! (idb/connect-idb-store name)))
+            {:keys [basis roots]}
+            (try
+              (let [snapshot (cold/snapshot-db! source #(cold/store-root! % (:storage writer)))
+                    written (<! (writing/flush-pending-nodes! writer false))]
+                (when (instance? js/Error written) (throw written))
+                snapshot)
+              (finally (<! (.close (:backing writer)))))
+            reader (attach (<! (idb/connect-idb-store name)))
+            storage (:storage reader)]
+        (try
+          (let [reopened (db/new-snapshot
+                          (reduce-kv (fn [db k root] (assoc db k (cold/restore-root root storage)))
+                                     basis roots))
+                reads #(get @(:stats storage) :reads)
+                _ (is (zero? (reads)))
+                result (<! (cold/run (d/q {:query '[:find ?n . :where [1 :name ?n]]
+                                           :args [reopened] :sync? false})))
+                after-query (reads)]
+            (is (= {:value "Alice" :inline? false} result))
+            (is (pos? after-query))
+            (is (= {:value {:name "Ada"} :inline? false}
+                   (<! (cold/run (d/pull (d/valid-at (d/as-of reopened t1) parity/second-instant)
+                                         {:selector [:name] :eid [:code "A"] :sync? false})))))
+            (is (> (reads) after-query)))
+          (finally (<! (.close (:backing reader))))))
+      (catch :default e (is false (str e)))
+      (finally (<! (idb/delete-idb name))))))
+
+(deftest-async reopen-snapshot
+  (let [id (random-uuid)
+        name (str "snapshot-" id)
+        attach #(di/add-konserve-handlers {:index :datahike.index/persistent-set
+                                           :store {:id id} :store-cache-size 1} %)
+        raw (<! (idb/connect-idb-store name))]
+    (try
+      (let [store (attach raw)
+            source (-> (d/db-with (db/empty-db {:name {:db/index true}} {:keep-history? false})
+                                  [{:db/id 1 :name "Alice"}])
+                       (assoc :store store)
+                       (assoc-in [:config :store] {:backend :indexeddb :id id})
+                       (assoc-in [:meta :datahike/commit-id] id))
+            source (reduce (fn [db k] (update db k #(di/with-storage :datahike.index/persistent-set % (:storage store))))
+                           source [:eavt :aevt :avet])
+            [[key schema] stored] (writing/db->stored source true)]
+        (is (not (instance? js/Error (<! (writing/flush-pending-nodes! store false)))))
+        (doseq [[k v] [[key schema] [id stored] [:db stored]]]
+          (is (not (instance? js/Error (<! (k/assoc store k v {:sync? false}))))))
+        (doseq [open [#(d/commit-as-db % id) #(d/branch-as-db % :db)]]
+          (cw/evict sc/schema-meta-cache key)
+          (let [snapshot (<! (open (attach raw)))]
+            (is (sc/cache-has? key))
+            (is (= {:name "Alice"}
+                   (:value (<! (cold/run (d/pull snapshot {:selector [:name] :eid 1 :sync? false}))))))))
+        (cw/evict sc/schema-meta-cache key)
+        (let [conn (atom {:store (attach raw) :config {:branch :db}})
+              history (<! (versioning/branch-history conn))]
+          (is (= [id] (mapv d/commit-id history)))
+          (is (sc/cache-has? key)))
+        (is (nil? (<! (d/commit-as-db store (random-uuid)))))
+        (<! (k/assoc store id (assoc stored :schema-meta-key (random-uuid)) {:sync? false}))
+        (is (= :schema-meta-missing (:type (ex-data (<! (d/commit-as-db store id)))))))
+      (catch :default e (is false (str e " " (.-stack e))))
+      (finally (<! (.close (:backing raw))) (<! (idb/delete-idb name))))))

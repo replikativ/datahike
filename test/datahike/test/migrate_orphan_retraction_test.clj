@@ -1,10 +1,9 @@
 (ns datahike.test.migrate-orphan-retraction-test
-  "A history can hold a retraction without the assertion before it: narrowing
-   an attribute from cardinality many to one leaves its earlier values'
-   assertions out of history, and so did switching `:db/noHistory` off before
-   #1217. The export wrote such a retraction, the replay found nothing to
-   retract and dropped it, and the import failed verification. The export now
-   leaves it out."
+  "Older databases can hold a retraction without the assertion before it.
+   Narrowing cardinality before #1135 or disabling `:db/noHistory` before
+   #1217 could leave a surviving value's assertion out of history. Export
+   omits the orphan retraction so the declared count matches what replay
+   can restore."
   (:require [clojure.java.io :as io]
             [clojure.test :refer [deftest is testing]]
             [datahike.api :as d]
@@ -32,7 +31,13 @@
   [db]
   (set (d/q '[:find ?k ?v ?op :where [?e :tags ?v _ ?op] [?e :k ?k]] db)))
 
-(defn- narrowed!
+(defn- legacy-schema-change! [conn change]
+  ;; Old writers updated the schema without copying open assertions into
+  ;; temporal indexes. Reproduce that gap only while applying this change.
+  (with-redefs [datahike.db.transaction/follow-history-setting (fn [db-after _ _] db-after)]
+    (d/transact conn [change])))
+
+(defn- narrowed-before-1135!
   "a's `:x` is overwritten after the narrowing; its assertion was written under
    cardinality many and is not in history."
   [conn]
@@ -42,7 +47,7 @@
                      :db/cardinality :db.cardinality/many}])
   (d/transact conn [{:k "a" :tags [:x :y]}])
   (d/transact conn [[:db/retract [:k "a"] :tags :y]])
-  (d/transact conn [{:db/id [:db/ident :tags] :db/cardinality :db.cardinality/one}])
+  (legacy-schema-change! conn {:db/id [:db/ident :tags] :db/cardinality :db.cardinality/one})
   (d/transact conn [{:k "a" :tags :q}]))
 
 (defn- switched-off-before-1217!
@@ -54,12 +59,11 @@
                     {:db/ident :tags :db/valueType :db.type/keyword
                      :db/cardinality :db.cardinality/one :db/noHistory true}])
   (d/transact conn [{:k "a" :tags :x}])
-  (with-redefs [datahike.db.transaction/follow-history-setting (fn [db-after _ _] db-after)]
-    (d/transact conn [{:db/id [:db/ident :tags] :db/noHistory false}]))
+  (legacy-schema-change! conn {:db/id [:db/ident :tags] :db/noHistory false})
   (d/transact conn [{:k "a" :tags :q}]))
 
 (deftest a-history-export-leaves-out-a-retraction-without-its-assertion
-  (doseq [[label source!] [["narrowed to cardinality one" narrowed!]
+  (doseq [[label source!] [["narrowed to cardinality one before #1135" narrowed-before-1135!]
                            ["noHistory switched off before #1217" switched-off-before-1217!]]]
     (testing label
       (let [src (fresh)

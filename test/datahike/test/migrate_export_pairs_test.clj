@@ -8,8 +8,18 @@
    which stores them the way those transactions were written."
   (:require [clojure.test :refer [deftest testing is]]
             [datahike.api :as d]
+            [datahike.datom :as datom]
             [datahike.migrate :as m]
+            [datahike.migrate.manifest :as manifest]
             [datahike.test.utils :as utils]))
+
+(deftest retractions-before-assertions-in-the-index
+  ;; One EAV in signed-tx order. At tx 3 the next retraction tells us the
+  ;; value ended present, so only the assertion from that pair survives.
+  (let [events [[4 false] [3 false] [2 false] [1 true] [3 true]]
+        records (map (fn [[tx added?]] (datom/datom 10 :tag :x tx added?)) events)]
+    (is (= [[1 true] [2 false] [3 true] [4 false]]
+           (into [] (comp (manifest/net-same-tx-pairs nil) (map (juxt :tx :added))) records)))))
 
 (def ^:private schema
   [{:db/ident :many :db/valueType :db.type/keyword :db/cardinality :db.cardinality/many}
@@ -108,9 +118,11 @@
     (d/transact src [[:db/retract 1001 :many :x] {:db/id 1001 :one 2}])
     (d/transact src [[:db/add 1001 :many :x]])
     (let [[report tgt] (roundtrip src {} {})
-          history (fn [db] (set (d/q '[:find ?a ?v ?added :where [_ ?a ?v _ ?added] [(#{:many :one} ?a)]]
+          history (fn [db] (set (d/q '[:find ?a ?v ?added :where [_ ?a ?v _ ?added] [(contains? #{:many :one} ?a)]]
                                      (d/history db))))]
-      (is (= (history @src) (history @tgt)))
+      (is (= #{[:many :x true] [:many :x false] [:many :y true]
+               [:one 1 true] [:one 1 false] [:one 2 true]}
+             (history @src) (history @tgt)))
       (is (true? (:verified? report)))
       (d/release src)
       (d/release tgt))))

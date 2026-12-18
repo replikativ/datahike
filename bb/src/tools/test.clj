@@ -228,7 +228,7 @@
         (p/destroy server-process)))))
 
 (defn all [config]
-  (kaocha "--skip" "specs")
+  (kaocha "--skip" "specs" "--skip" "migrate-slow")
   (specs)
   (kabel)
   (back-compat config)

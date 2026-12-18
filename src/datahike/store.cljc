@@ -8,6 +8,7 @@
    - store-identity: Returns store UUID from config
    - ready-store: Tiered-specific initialization (populate cache from backend)"
   (:require [konserve.tiered :as kt]
+            [konserve.core :as k]
             [konserve.protocols :as kp]
             [datahike.index :as di]
             [konserve.cache :as kc]
@@ -21,6 +22,112 @@
 ;; =============================================================================
 ;; Cache and Handlers
 ;; =============================================================================
+
+(def ^:private default-compressor
+  "What a new database compresses with when its store config names no
+  compressor and its store can write it."
+  :zstd)
+
+(defn- compressor-in
+  "The compressor type one store config names, in `:config :encoding` or the
+  older `:config` spelling; nil when it names none."
+  [store-config]
+  (or (get-in store-config [:config :encoding :compressor :type])
+      (get-in store-config [:config :compressor :type])))
+
+(defn- store-configs
+  "`store-config` and every store config nested in it, tiers included."
+  [store-config]
+  (when store-config
+    (cons store-config
+          (mapcat store-configs [(:frontend-config store-config)
+                                 (:backend-config store-config)]))))
+
+(defn configured-compressor
+  "The compressor type `store-config` names, nil when it names none. A tiered
+  store config names one when it, or any tier in it, does: a compressor named
+  for one tier is a choice the default must not override."
+  [store-config]
+  (some compressor-in (store-configs store-config)))
+
+(defn with-compressor
+  "`store-config` naming compressor `type` for the store as a whole."
+  [store-config type]
+  (assoc-in store-config [:config :encoding :compressor] {:type type}))
+
+(defn with-default-compressor
+  "`config` for a new database on `raw-store`: when its store config names no
+  compressor and the store can write the default one, the store config names
+  that. The store config is stored with the database, so the choice is made
+  once, at creation; `connector` adopts it on every connect. Existing
+  databases, and stores that keep values as they are (memory, LMDB), name
+  none and write uncompressed as before."
+  [config raw-store]
+  (if (or (configured-compressor (:store config))
+          (not (contains? (k/supported-compressors raw-store) default-compressor)))
+    config
+    (update config :store with-compressor default-compressor)))
+
+;; =============================================================================
+;; Config as a stored record keeps it
+;; =============================================================================
+
+(def ^:private process-local-config-keys
+  "Top-level config keys that describe the process, not the database. Every
+   0.8 connect ignores them in a stored config: `ensure-stored-config-consistency`
+   drops the cache sizes and always drops `:writer`, and `connect` strips
+   `:remote-peer` from its own config. Readers of a stored record default them
+   when absent. `:writer` and `:remote-peer` can carry a token.
+
+   A deny-list on purpose: a key connect compares that a record no longer
+   carried would make every connect naming it fail, on this release and on
+   earlier ones. That is why `:allow-unsafe-config` stays (an explicit `false`
+   is compared) and so does `:online-gc` (compared before #1233)."
+  [:writer :remote-peer :search-cache-size :store-cache-size])
+
+(defn- store-config->stored
+  "The part of a store config a stored record keeps: `:backend` and `:id`, the
+   store's identity (audit, connect's identity check and GC read them from a
+   record), plus the compressor the database writes with, which connect
+   adopts when its own store config names none. Everything else — paths, hosts,
+   buckets, users, passwords, keys, tier configs, encryption settings — belongs
+   to the process that opens the store and is not written into it."
+  [store-config]
+  (when store-config
+    (let [compressor (configured-compressor store-config)]
+      (cond-> (select-keys store-config [:backend :id])
+        compressor (with-compressor compressor)))))
+
+(defn config->stored
+  "`config` as a record written into the store keeps it: head and commit
+   records, and GC root records copied from them. The record keeps the
+   settings the database was created with, which connect compares or adopts;
+   the connecting process's store access details (credentials included) and
+   its process-local settings stay out. Idempotent, so a record copied from
+   another record (`versioning/branch!`, a GC pin) can pass through it again;
+   nil stays nil."
+  [config]
+  (when config
+    (cond-> (apply dissoc config process-local-config-keys)
+      (contains? config :store) (update :store store-config->stored))))
+
+(defn- apply-compressor
+  "`raw-store` writing new values with the compressor `store-config` names for
+  the store as a whole. konserve applies a compressor it is connected with
+  itself; this covers one adopted from the stored config after connecting, and
+  a tiered store, whose tiers konserve connects with their own configs."
+  [raw-store store-config]
+  (if-let [type (compressor-in store-config)]
+    (try
+      (k/assoc-compressor raw-store type)
+      (catch #?(:clj Exception :cljs :default) e
+        (throw (ex-info (str "This database writes with compressor " (pr-str type)
+                             ", which this store or platform cannot write. "
+                             (ex-message e))
+                        {:type :datahike/compressor-unavailable
+                         :compressor type}
+                        e))))
+    raw-store))
 
 (defn add-cache-and-handlers
   "Wrap a raw konserve store with LRU cache and Datahike BTSet handlers.
@@ -38,7 +145,7 @@
    (di/add-konserve-handlers
     config
     (kc/ensure-cache
-     raw-store
+     (apply-compressor raw-store (:store config))
      (atom (cache/lru-cache-factory {} :threshold (:store-cache-size config)))))
    ;; The key and the cell's shape (`{:key … :at …}`, or nil) are
    ;; `datahike.schema-cache`'s; spelled out here rather than required, because

@@ -4,6 +4,7 @@
       :clj  [clojure.test :as t :refer [is deftest testing]])
    [datahike.api :as d]
    [datahike.query :as dq]
+   [datahike.test.utils :as utils]
    #?(:clj [datahike.migrate :as m])
    #?(:clj [datahike.datom :as dd])
    #?(:clj [datahike.versioning :as v]))
@@ -170,8 +171,8 @@
 ;; What a cached result is keyed on. A result may only be served for a
 ;; database whose answer to the query is the same: the same store and branch,
 ;; the same datoms, and the same schema (which names resolve to which
-;; attribute). Under :attribute-refs? an attribute keeps its old ident as an
-;; alias after a rename, and the alias is not a datom.
+;; attribute). Older attribute-ref snapshots can carry a retired name as an
+;; alias in the schema. The alias has no datom.
 
 (defn- with-refs-conn [f]
   (let [cfg {:store {:backend :memory :id (random-uuid)}
@@ -199,11 +200,8 @@
       (let [aid (:db/id (d/entity @conn :p/old))
             db @conn
             q '[:find ?v :where [_ :p/old ?v]]
-            ;; Same datoms, max-tx and max-eid; in `kept` the old name stays
-            ;; an alias, in `dropped` it was retracted.
-            kept    (d/db-with db [[:db/add aid :db/ident :p/new] fixed-tx-instant])
-            dropped (d/db-with db [[:db/retract aid :db/ident :p/old]
-                                   [:db/add aid :db/ident :p/new] fixed-tx-instant])]
+            dropped (d/db-with db [[:db/add aid :db/ident :p/new] fixed-tx-instant])
+            kept (utils/with-legacy-ident-alias dropped :p/old :p/new)]
         (is (= #{["Ann"]} (d/q q kept)))
         (is (= (cold-q q dropped) (d/q q dropped)))))))
 
@@ -215,11 +213,12 @@
       (let [aid (:db/id (d/entity @conn :p/old))
             q '[:find ?v :where [_ :p/old ?v]]]
         (d/transact conn [[:db/add aid :db/ident :p/new]])
-        (d/transact conn [{:db/id 1000 :p/new "a"}])
-        (is (= #{["a"]} (d/q q @conn)))
-        (d/transact conn [[:db/add 1000 :p/new "b"]])
-        (is (= #{["b"]} (cold-q q @conn)))
-        (is (= #{["b"]} (d/q q @conn)))))))
+        (let [legacy (utils/with-legacy-ident-alias @conn :p/old :p/new)
+              first-write (d/db-with legacy [{:db/id 1000 :p/new "a"}])]
+          (is (= #{["a"]} (d/q q first-write)))
+          (let [second-write (d/db-with first-write [[:db/add 1000 :p/new "b"]])]
+            (is (= #{["b"]} (cold-q q second-write)))
+            (is (= #{["b"]} (d/q q second-write)))))))))
 
 #?(:clj
    (deftest a-restored-database-does-not-share-results-with-its-source
@@ -237,12 +236,13 @@
                            :db/cardinality :db.cardinality/one}])
          (d/transact src [{:a/x "Ann"}])
          (d/transact src [[:db/add (:db/id (d/entity @src :a/x)) :db/ident :a/b]])
-         (m/export-db @src dir)
-         (m/import-db dst dir)
-         (is (= #{["Ann"]} (d/q '[:find ?v :where [_ :a/b ?v]] @dst)))
-         (is (= #{["Ann"]} (d/q q @src)) "the old name is an alias on the source")
-         (is (= (cold-q q @dst) (d/q q @dst))
-             "the target has no alias; it must not get the source's row")
+         (let [legacy (utils/with-legacy-ident-alias @src :a/x :a/b)]
+           (m/export-db legacy dir)
+           (m/import-db dst dir)
+           (is (= #{["Ann"]} (d/q '[:find ?v :where [_ :a/b ?v]] @dst)))
+           (is (= #{["Ann"]} (d/q q legacy)) "the historical source has an alias")
+           (is (= (cold-q q @dst) (d/q q @dst))
+               "the target has no alias; it must not get the source's row"))
          (finally
            (d/release src) (d/release dst)
            (d/delete-database src-cfg) (d/delete-database dst-cfg))))))
@@ -464,18 +464,21 @@
         (d/transact conn [{:c/id "t1" :c/note "new"}])
         (is (= #{} (d/q q @conn ["t1"] old?)))))))
 
-(deftest a-rule-named-like-a-clause-invalidates
-  ;; The base engine resolves a supplied rule before the clause of that name.
-  (binding [dq/*disable-planner* true]
-    (with-temp-db label-schema
-      (fn [conn]
-        (d/transact conn [{:c/id "t1" :c/note "old"}])
-        (let [rules '[[(or ?unused) [_ :c/note "old"]]]
-              q '[:find ?n :in $ % :where [?e :c/id ?n] (or [?e :c/id ?n])]
-              before (d/q q @conn rules)]
-          (d/transact conn [{:c/id "t1" :c/note "new"}])
-          (is (= (cold-q q @conn rules) (d/q q @conn rules)))
-          (is (not= before (d/q q @conn rules))))))))
+(deftest rule-results-follow-changes-to-a-rule-body-attribute
+  ;; Only the rule body reads :c/note. Changing it must affect the same
+  ;; query even though the entity still matches the outer :c/id pattern.
+  (with-temp-db label-schema
+    (fn [conn]
+      (d/transact conn [{:c/id "t1" :c/note "old"}])
+      (let [rules '[[(app/or ?e) [?e :c/note "old"]]]
+            q '[:find ?n :in $ % :where [?e :c/id ?n] (app/or ?e)]]
+        (doseq [disable? [true false]]
+          (binding [dq/*disable-planner* disable?]
+            (is (= #{["t1"]} (d/q q @conn rules)))))
+        (d/transact conn [{:c/id "t1" :c/note "new"}])
+        (doseq [disable? [true false]]
+          (binding [dq/*disable-planner* disable?]
+            (is (= #{} (d/q q @conn rules)))))))))
 
 (deftest a-stored-lookup-ref-invalidates
   (binding [dq/*disable-planner* true]
@@ -540,37 +543,15 @@
               (is (= (cold-q q @conn pat) (d/q q @conn pat)))
               (is (= #{[[:p/uid "u1"]]} (d/q q @conn pat))))))))))
 
-(deftest a-write-to-a-unique-attribute-keeps-unrelated-results
+(deftest repeated-value-queries-reuse-the-result
   (with-temp-db label-schema
     (fn [conn]
       (d/transact conn [{:c/id "t1" :c/note "n"}])
-      (let [runs (atom 0)
-            counting (fn [_] (swap! runs inc) true)
-            q '[:find ?n :in $ ?pred :where [_ :c/note ?n] [(?pred ?n)]]]
-        (is (= #{["n"]} (d/q q @conn counting)))
-        ;; writes only :c/id, unique, which the query neither names nor
-        ;; resolves a lookup ref through
+      (let [q '[:find ?n :where [_ :c/note ?n] [(some? ?n)]]
+            result (d/q q @conn)]
+        (is (= #{["n"]} result))
+        (is (identical? result (d/q q @conn)))
         (d/transact conn [{:c/id "t2"}])
-        (is (= #{["n"]} (d/q q @conn counting)))
-        (is (= 1 @runs))))))
-
-(deftest repeated-queries-hit-the-cache
-  (with-temp-db label-schema
-    (fn [conn]
-      (d/transact conn [{:c/id "t1" :c/note "n"}])
-      (let [runs (atom 0)
-            counting (fn [_] (swap! runs inc) true)
-            q '[:find ?id :in $ ?pred :where [?c :c/id ?id] [(?pred ?id)]]]
-        (is (= #{["t1"]} (d/q q @conn counting)))
-        (is (= 1 @runs))
-        (testing "the same database value"
-          (is (= #{["t1"]} (d/q q @conn counting)))
-          (is (= 1 @runs)))
-        (testing "the next database value, after a write to another attribute"
-          (d/transact conn [{:c/id "t1" :c/note "m"}])
-          (is (= #{["t1"]} (d/q q @conn counting)))
-          (is (= 1 @runs)))
-        (testing "a write to the queried attribute runs the query again"
-          (d/transact conn [{:c/id "t2"}])
-          (is (= #{["t1"] ["t2"]} (d/q q @conn counting)))
-          (is (= 3 @runs)))))))
+        (is (identical? result (d/q q @conn)))
+        (d/transact conn [{:c/id "t2" :c/note "m"}])
+        (is (= #{["n"] ["m"]} (d/q q @conn)))))))

@@ -6,7 +6,7 @@
              #?(:cljs [goog.array :as garray]))
   #?(:cljs (:require-macros [datahike.datom :refer [combine-cmp]])))
 
-(declare hash-datom equiv-datom seq-datom nth-datom assoc-datom val-at-datom)
+(declare equiv-datom seq-datom nth-datom assoc-datom val-at-datom)
 
 (defprotocol IDatom
   (datom-tx [this])
@@ -20,6 +20,42 @@
   #?(:clj  (clojure.lang.Util/hashCombine x y)
      :cljs (hash-combine x y)))
 
+#?(:cljs
+   (defn- bigint?
+     "A JavaScript BigInt: what `:db.type/bigint` holds on ClojureScript, and what
+      fress reads a JVM BigInteger as."
+     [x]
+     (identical? "bigint" (js* "typeof ~{}" x))))
+
+(defn- value-hash
+  "`hash` of a datom's VALUE, by content for the types datahike treats as
+   values.
+
+   A byte/float/double array hashes by IDENTITY, and that leaks out of memory:
+   `:hash` on a database is a SUM of datom hashes, so a database holding an
+   array had a `:hash` that no recomputation could reproduce — measured, two
+   loads of the same stored database recompute to different numbers. The
+   `:build-indexes?` import path recomputes exactly this way, which is why a
+   rebuilt array database could not be `:hash`-equal to its source.
+
+   `wrap-comparable` is identity for every non-array value, so scalars hash
+   exactly as before — no existing array-free database changes by one bit.
+
+   A JavaScript BigInt hashes by its digits. `cljs.core/hash` has no case for
+   one: it falls through to `goog.getUid`, which on stock ClojureScript cannot
+   store an id on a primitive and returns a NEW number on every call, and on
+   Clojurific throws."
+  [v]
+  (cond
+    (da/value-array? v) (hash (da/wrap-comparable v))
+    #?@(:cljs [(bigint? v) (hash (.toString v))])
+    :else (hash v)))
+
+(defn- hash-datom [e a v]
+  (-> (hash e)
+      (combine-hashes (hash a))
+      (combine-hashes (value-hash v))))
+
 (deftype Datom #?(:clj  [^long e a v ^long tx ^:unsynchronized-mutable ^int _hash]
                   :cljs [^number e a v ^number tx ^:mutable ^number _hash])
   IDatom
@@ -28,8 +64,8 @@
 
   #?@(:cljs
       [IHash
-       (-hash [d] (if (zero? _hash)
-                    (set! _hash (hash-datom d))
+       (-hash [_] (if (zero? _hash)
+                    (set! _hash (hash-datom e a v))
                     _hash))
        IEquiv
        (-equiv [d o] (and (instance? Datom o) (equiv-datom d o)))
@@ -60,9 +96,9 @@
                                          opts [(.-e d) (.-a d) (.-v d) (datom-tx d) (datom-added d)]))]
       :clj
       [Object
-       (hashCode [d]
+       (hashCode [_]
                  (if (zero? _hash)
-                   (let [h (int (hash-datom d))]
+                   (let [h (int (hash-datom e a v))]
                      (set! _hash h)
                      h)
                    _hash))
@@ -105,27 +141,6 @@
   ([e a v tx added] (Datom. e a v (if added tx (- tx)) 0)))
 
 (defn datom? [x] (instance? Datom x))
-
-(defn- value-hash
-  "`hash` of a datom's VALUE, by content for the types datahike treats as
-   values.
-
-   A byte/float/double array hashes by IDENTITY, and that leaks out of memory:
-   `:hash` on a database is a SUM of datom hashes, so a database holding an
-   array had a `:hash` that no recomputation could reproduce — measured, two
-   loads of the same stored database recompute to different numbers. The
-   `:build-indexes?` import path recomputes exactly this way, which is why a
-   rebuilt array database could not be `:hash`-equal to its source.
-
-   `wrap-comparable` is identity for every non-array value, so scalars hash
-   exactly as before — no existing array-free database changes by one bit."
-  [v]
-  (if (da/value-array? v) (hash (da/wrap-comparable v)) (hash v)))
-
-(defn- hash-datom [^Datom d]
-  (-> (hash (.-e d))
-      (combine-hashes (hash (.-a d)))
-      (combine-hashes (value-hash (.-v d)))))
 
 (defn- equiv-datom [^Datom d ^Datom o]
   (and (== (.-e d) (.-e o))
@@ -518,6 +533,21 @@
 
          (and (sequential? v1) (sequential? v2))
          (compare-sequential v1 v2)
+
+         ;; A BigInt has no order in `cljs.core/compare` (it throws), and fell
+         ;; through to `hash-order`, whose hash of a BigInt is a new number on
+         ;; every call on stock ClojureScript: two BigInts could compare -1
+         ;; one way and -1 the other, an order no index survives. Order them
+         ;; by value, and against numbers too, which `:db.type/bigint` also
+         ;; holds on ClojureScript; as on the JVM, 2 sorts before 3N. Equal
+         ;; magnitudes of the two types are not `=` here (5 and 5N are on
+         ;; the JVM), so the number sorts first.
+         (or (and (bigint? v1) (or (bigint? v2) (number? v2)))
+             (and (number? v1) (bigint? v2)))
+         (cond (< v1 v2) -1
+               (> v1 v2) 1
+               (bigint? v1) (if (bigint? v2) 0 1)
+               :else -1)
 
          (and (comparable? v1) (comparable? v2)) (compare v1 v2)
 

@@ -277,7 +277,7 @@
       (finally (d/release conn) (d/delete-database c)))))
 
 (deftest online-gc-pauses-while-a-root-exists
-  (let [[conn c] (fresh-conn "online")]
+  (let [[conn c] (fresh-conn "online" {:commit-graph? false})] ; online GC skips databases with commit records
     (try
       (d/transact conn [{:name "x" :n 1}])
       (let [store (:store @conn)
@@ -398,8 +398,28 @@
         (<?? S (roots/release! db id)))
       (finally (d/release conn) (d/delete-database c)))))
 
+(deftest a-root-released-after-its-renewal-ended-is-not-lost
+  (testing "stop returns a channel that closes when the loop has ended; a
+            root released after that is never reported lost, even when the
+            stop lands during the loop's first lookup"
+    (let [[conn c] (fresh-conn "stop-wait")]
+      (try
+        (d/transact conn [{:name "x" :n 1}])
+        (let [db (d/db conn)]
+          (dotimes [_ 20]
+            (let [id (<?? S (roots/pin! db {:ttl-ms 600}))
+                  lost (promise)
+                  stop! (roots/start-renewal! db id {:on-lost #(deliver lost %)})
+                  done (stop!)]
+              (is (some? done))
+              (clojure.core.async/<!! done)
+              (<?? S (roots/release! db id))
+              (Thread/sleep 5)
+              (is (not (realized? lost))))))
+        (finally (d/release conn) (d/delete-database c))))))
+
 (deftest online-gc-resumes-once-a-root-has-expired
-  (let [[conn c] (fresh-conn "online-expiry")]
+  (let [[conn c] (fresh-conn "online-expiry" {:commit-graph? false})] ; online GC skips databases with commit records
     (try
       (d/transact conn [{:name "x" :n 1}])
       (let [store (:store @conn)]

@@ -20,8 +20,7 @@
   "Identity of a DB snapshot for the search cache. The additive :hash alone
    is collision-prone and is shared across stores and branches; scoping the
    key to store + branch + snapshot counters means two databases can never
-   share cached datoms (cf. execute's date-tx-id-cache, which established
-   this key shape)."
+   share cached datoms."
   [db]
   (let [config (:config db)]
     [(:store config) (:branch config) (:hash db) (:max-tx db) (:max-eid db)]))

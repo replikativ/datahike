@@ -24,6 +24,8 @@
             ;; none of it.
             #?(:clj [datahike.api.specification :as api])
             [boring.core :as boring]
+            [datahike.credentials :as credentials]
+            [konserve.secret :as secret]
             [datahike.remote :as remote]
             [datahike.remote.cbor :as rcbor]
             ;; The logger and its printer stay out of the browser bundle; a
@@ -54,7 +56,7 @@
   (let [lower (fn [m] (into {} (map (fn [[k v]] [(str/lower-case (name k)) v])) m))]
     (merge (when headers-fn (lower (headers-fn)))
            (lower base)
-           (when token {"authorization" (str "token " token)}))))
+           (when token {"authorization" (str "token " (secret/reveal token))}))))
 
 (def url-args-limit
   "Encoded arguments up to this many bytes travel in a GET's URL; beyond it
@@ -99,6 +101,7 @@
 #?(:clj
    (do
      (defn request-edn [method end-point remote-peer data]
+       (secret/check-edn-data! data)
        (let [{:keys [url]} remote-peer
              fmt                 "application/edn"
              url                 (str url "/" end-point)
@@ -326,6 +329,12 @@
                                          {:type :datahike.http/request-failed :url target})))))
         out))))
 
+(defn- peer-name
+  "A peer as an error may name it: its backend and URL, without userinfo."
+  [peer]
+  (cond-> (select-keys peer [:backend :url])
+    (string? (:url peer)) (update :url str/replace #"^([A-Za-z][A-Za-z0-9+.-]*://)[^/?#]*@" "$1")))
+
 (defn get-remote [args]
   (let [remotes (remove nil?
                         (cons
@@ -341,8 +350,10 @@
         ;; count as two peers. It adds headers; it does not name a peer.
         peers   (set (map #(dissoc % :headers-fn) remotes))]
     (if (> (count peers) 1)
-      (throw (ex-info "Arguments refer to more than one remote-peer." {:remotes peers
-                                                                       :args args}))
+      ;; The error names the peers by backend and URL only: no tokens, no
+      ;; URL userinfo, and none of the arguments, which can hold credentials.
+      (throw (ex-info "Arguments refer to more than one remote-peer."
+                      {:remotes (set (map peer-name peers))}))
       (first remotes))))
 
 (defn- without-credentials
@@ -586,15 +597,16 @@
                                 :function ~(str n)}))
               `(binding [remote/*remote-peer* (get-remote ~'args)]
                  (let [format# (:format remote/*remote-peer*)
+                       data# (without-credentials (vec ~'args))
                        ~'result (({:transit request-transit
                                    :edn     request-edn
                                    :json    request-json
                                    :cbor    request-cbor} (or format# :cbor))
                                  ~(if referentially-transparent? :get :post)
-                                 ~(api/->url n)
-                                 remote/*remote-peer* (without-credentials (vec ~'args)))]
-                ;; The server echoes the config's :remote-peer as it received
-                ;; it — without the token. The caller's own peer goes back on.
+                                 ~(api/->url n) remote/*remote-peer*
+                                 (cond-> data#
+                                   ~(boolean (#{'create-database 'delete-database 'connect 'database-exists?} n))
+                                   (update 0 credentials/remote-config)))]
                    ~(if (= n 'create-database)
                       `(cond-> ~'result (map? ~'result) (assoc :remote-peer remote/*remote-peer*))
                       'result)))))))))
@@ -605,10 +617,12 @@
       `end-point` (`method` is `:get` for a read), and for `create-database`
       put the caller's peer back on the configuration the server echoes
       without its token."
-     [method end-point args create?]
+     [method end-point args operation]
      (let [remote-peer (get-remote args)
-           result (request-cbor method end-point remote-peer (without-credentials (vec args)))]
-       (if create?
+           data (cond-> (without-credentials (vec args))
+                  operation (update 0 credentials/remote-config))
+           result (request-cbor method end-point remote-peer data)]
+       (if (= :create-database operation)
          (let [out (async/promise-chan)]
            (async/take! result
                         (fn [v]
@@ -859,7 +873,7 @@
             `(defn ~(with-meta n {:arglists (list 'quote (api/malli-schema->argslist args)) :doc doc})
                [& ~'args]
                ~(if supports-remote?
-                  `(remote-call ~(if referentially-transparent? :get :post) ~(api/->url n) ~'args ~(= n 'create-database))
+                  `(remote-call ~(if referentially-transparent? :get :post) ~(api/->url n) ~'args ~(when (#{'create-database 'delete-database 'connect 'database-exists?} n) (keyword n)))
                   `(throw (ex-info (str ~(str n) " is not supported for remote connections.")
                                    {:type :remote-not-supported :function ~(str n)}))))))))
 

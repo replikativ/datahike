@@ -2,6 +2,8 @@
   (:refer-clojure :exclude [seqable?])
   (:require
    [clojure.data :as data]
+   #?(:cljs [is.simm.partial-cps.async :refer [await] :refer-macros [async]])
+   #?(:cljs [is.simm.partial-cps.sequence :as ps :include-macros true])
    [clojure.walk :refer [postwalk]]
    #?(:clj [clojure.pprint :as pp])
    [datahike.config :as dc]
@@ -169,10 +171,12 @@
   (when-let [^Datom c (first (dbi/search db [(.-e d) (.-a d) (.-v d)]))]
     (= (datom-tx c) (datom-tx d))))
 
-(defn assemble-datoms-xform [db]
-  (mapcat
-   (fn [[[_ a] datoms]]
-     (if (dbu/multival? db a)
+(defn assemble-datoms-xform
+  ([db] (assemble-datoms-xform db live-now?))
+  ([db live?]
+   (mapcat
+    (fn [[[_ a] datoms]]
+      (if (dbu/multival? db a)
        ;; Sorted so that within one transaction ASSERTIONS are folded before
        ;; RETRACTIONS, which makes the retraction win on a tie. A temporal
        ;; assertion and retraction sharing a tx can only mean the datom was
@@ -183,77 +187,75 @@
        ;; temporal tree at all; it arrives from the current tree via the merge,
        ;; and `live-now?` is what tells the two apart. Only values the fold
        ;; dropped are probed, so the lookup is paid on retracted values only.
-       ;; Sorted so that within one transaction ASSERTIONS fold before
-       ;; RETRACTIONS, which makes the retraction win on a tie. A temporal
-       ;; assertion and retraction sharing a tx can only mean the datom was
-       ;; created and removed inside that transaction, so absent is right.
-       ;;
-       ;; That alone would be wrong for the other order — retract-then-assert,
-       ;; where the re-assertion is live and must survive. It is not in the
-       ;; temporal tree at all; it arrives from the current tree via the merge,
-       ;; and only `live-now?` tells the two apart.
-       ;;
        ;; The fold itself reports which values need that probe: a `dissoc` whose
        ;; victim was asserted at the SAME tx is precisely the ambiguous case.
        ;; Anything else the fold already resolves, so an ordinary retraction
        ;; costs no lookup. Written with an explicit comparator and no grouping
        ;; because both allocate per datom on a hot path — with `juxt` keys and a
        ;; `group-by` this scan measured 30ms against a 19ms baseline.
-       (let [ordered (sort (fn [^Datom a ^Datom b]
-                             (let [c (compare (datom-tx a) (datom-tx b))]
-                               (if (zero? c)
-                                 (compare (if (datom-added a) 0 1)
-                                          (if (datom-added b) 0 1))
-                                 c)))
-                           datoms)
+        (let [ordered (sort (fn [^Datom a ^Datom b]
+                              (let [c (compare (datom-tx a) (datom-tx b))]
+                                (if (zero? c)
+                                  (compare (if (datom-added a) 0 1)
+                                           (if (datom-added b) 0 1))
+                                  c)))
+                            datoms)
              ;; a volatile rather than a tuple accumulator: the fold runs per
              ;; datom and a `[cur amb]` pair allocated on every step, which cost
              ;; more than the probe it was there to avoid
-             ambiguous (volatile! nil)
-             surviving (reduce (fn [cur ^Datom d]
-                                 (if (datom-added d)
-                                   (assoc cur (.-v d) d)
-                                   (let [^Datom prev (get cur (.-v d))]
-                                     (when (and prev (= (datom-tx prev) (datom-tx d)))
-                                       (vswap! ambiguous conj prev))
-                                     (dissoc cur (.-v d)))))
-                               {}
-                               ordered)
-             ambiguous @ambiguous
-             revived (when ambiguous
-                       (reduce (fn [m ^Datom d]
-                                 (if (live-now? db d) (assoc m (.-v d) d) m))
-                               {} ambiguous))]
-         (vals (if revived (merge surviving revived) surviving)))
+              ambiguous (volatile! nil)
+              surviving (reduce (fn [cur ^Datom d]
+                                  (if (datom-added d)
+                                    (assoc cur (.-v d) d)
+                                    (let [^Datom prev (get cur (.-v d))]
+                                      (when (and prev (= (datom-tx prev) (datom-tx d)))
+                                        (vswap! ambiguous conj prev))
+                                      (dissoc cur (.-v d)))))
+                                {}
+                                ordered)
+              ambiguous @ambiguous
+              revived (when ambiguous
+                        (reduce (fn [m ^Datom d]
+                                  (if (live? db d) (assoc m (.-v d) d) m))
+                                {} ambiguous))]
+          (vals (if revived (merge surviving revived) surviving)))
        ;; Cardinality-one, same rule but PER VALUE. The group is keyed by
        ;; [e a], so a transaction that retracts one value and asserts another
        ;; — `[[:db/retract e :aka "Tupen"] [:db/add e :aka "Devil"]]` — has both
        ;; a retraction and an assertion at the latest tx, and only the retracted
        ;; VALUE may be suppressed by it.
-       (let [last-ea-tx (apply max (map datom-tx datoms))
-             at-last (filter #(= last-ea-tx (datom-tx %)) datoms)
-             retracted-at-last (set (map #(.-v ^Datom %) (remove datom-added at-last)))
-             added-at-last (filter datom-added at-last)
+        (let [last-ea-tx (apply max (map datom-tx datoms))
+              at-last (filter #(= last-ea-tx (datom-tx %)) datoms)
+              retracted-at-last (set (map #(.-v ^Datom %) (remove datom-added at-last)))
+              added-at-last (filter datom-added at-last)
              ;; an assertion whose own value was not retracted in the same tx
-             survivor (first (remove #(contains? retracted-at-last (.-v ^Datom %))
-                                     added-at-last))]
-         (if survivor
-           [survivor]
+              survivor (first (remove #(contains? retracted-at-last (.-v ^Datom %))
+                                      added-at-last))]
+          (if survivor
+            [survivor]
            ;; No assertion survived the tx on its own, so every one of them was
            ;; also retracted in it. Such a value is still live if the retraction
            ;; came FIRST — retract-then-assert — and only the current indices can
            ;; say. Deliberately inside this branch: as a `let` binding it ran on
            ;; every cardinality-one group, one index probe per group, even though
            ;; a survivor makes the answer irrelevant. That is the common case.
-           (if-let [live (first (filter #(live-now? db %) added-at-last))]
-             [live]
-             [])))))))
+            (if-let [live (first (filter #(live? db %) added-at-last))]
+              [live]
+              []))))))))
 
 (defn temporal-datom-filter [datoms pred db]
   (let [filtered-tx-ids (dbu/filter-txInstant datoms pred db)]
     (filter (fn [^Datom d]
               (contains? filtered-tx-ids
                          (datom-tx d))))))
+
+(defn- time-selected-datoms [db context datoms time-xform xform live?]
+  (if (dbi/context-historical? context)
+    (into [] (dbi/nil-comp time-xform xform) datoms)
+    (->> datoms
+         (transduce time-xform
+                    (group-by-step (fn [^Datom d] [(.-e d) (.-a d)])))
+         (into [] (dbi/nil-comp (assemble-datoms-xform db live?) xform)))))
 
 (defn post-process-datoms
   "`added`, when given, keeps the datoms of an ASSEMBLED view (as-of, since)
@@ -269,14 +271,8 @@
      (cond
 
        time-pred
-       (let [time-xform (temporal-datom-filter datoms time-pred db)]
-         (if (dbi/context-historical? context)
-           (into [] (dbi/nil-comp time-xform xform) datoms)
-           (->> datoms
-                (transduce time-xform
-                           (group-by-step (fn [^Datom datom]
-                                            [(.-e datom) (.-a datom)])))
-                (into [] (dbi/nil-comp (assemble-datoms-xform db) xform)))))
+       (time-selected-datoms db context datoms (temporal-datom-filter datoms time-pred db)
+                             xform live-now?)
 
        xform (into [] xform datoms)
 
@@ -380,15 +376,104 @@
     (-> ((contextual-search-fn context) db pattern-mask batch-fn)
         (post-process-datoms db context))))
 
+(defn- current-datoms [db index-type cs #?@(:cljs [opts])]
+  (di/-slice (get db index-type)
+             (dbu/components->pattern db index-type cs e0 tx0)
+             (dbu/components->pattern db index-type cs emax txmax)
+             index-type #?@(:cljs [opts])))
+
+#?(:cljs
+   (defn- matching-txs
+     "Read tx metadata on the physical basis, outside user filters and
+      demand. Like filter-txInstant, require a txInstant even for a tx id."
+     [db datoms pred opts]
+     (let [attr (dbu/attr-ref-or-ident db :db/txInstant)
+           context (assoc dbu/temporal-context ::dbi/read-opts opts)]
+       (async
+        (loop [txs (seq (into #{} (map datom-tx) datoms)) accepted #{}]
+          (if-let [tx (first txs)]
+            (let [rows (await (dbi/-datoms db :eavt [tx attr] context))]
+              (recur (next txs) (cond-> accepted (some pred rows) (conj tx))))
+            accepted))))))
+
+#?(:cljs
+   (defn- collect-slice [tree index from to {:keys [check!] :as opts} xf]
+     (async
+      (when check! (check!))
+      (let [slice (await (di/-slice tree from to index opts))]
+        (when check! (check!))
+        (let [rows (await (ps/into [] xf slice))]
+          (when check! (check!))
+          rows)))))
+
+#?(:cljs
+   (defn- temporal-slice [db index from to context opts check-xf]
+     ;; Keep the original current slice for same-transaction ties. A
+     ;; Datom key compares EAV only, so the live tx is checked separately.
+     (async
+      (let [retain! (:retain! opts)
+            raw-xf (if retain! (comp check-xf (map (fn [d] (retain!) d))) check-xf)
+            collect #(collect-slice (get db %) index from to opts raw-xf)
+            current (await (collect index))
+            past (when (dbi/-keep-history? db)
+                   (await (collect (keyword (str "temporal-" (name index))))))
+            rows (dbu/distinct-datoms db index current past)
+            xf (dbi/context-xform context)]
+        (if-let [pred (dbi/context-time-pred context)]
+          (let [txs (await (matching-txs db rows pred (dissoc opts :retain!)))
+                live (delay (into {} (map (juxt identity datom-tx)) current))]
+            (time-selected-datoms db context rows
+                                  (comp check-xf (filter #(contains? txs (datom-tx %))))
+                                  xf (fn [_ d] (= (datom-tx d) (get @live d)))))
+          (into [] (dbi/nil-comp check-xf xf) rows))))))
+
+#?(:cljs
+   (defn- filter-slice [db index from to context opts check-xf]
+     ;; A nested metadata lookup cannot inherit the caller's limit or
+     ;; scan transform. Only visit the next row if the consumer needs it.
+     (let [pred-opts (cond-> (select-keys opts [:sync? :check!])
+                       (not (dbi/context-temporal? context)) (assoc ::dbi/current-only? true))
+           check! (:check! opts)]
+       (async
+        (when check! (check!))
+        (let [rows (if (dbi/context-temporal? context)
+                     (await (temporal-slice db index from to (assoc context :xform nil) opts check-xf))
+                     (await (di/-slice (get db index) from to index opts)))
+              visible (reduce (fn [xs pred]
+                                (let [test-row (::dbi/async-pred (meta pred))]
+                                  (ps/for [d xs
+                                           :when (do (when check! (check!))
+                                                     (if test-row (await (test-row d pred-opts)) (pred d)))]
+                                    d)))
+                              rows (::dbi/filters context))]
+          (when check! (check!))
+          (let [result (await (ps/into [] (or (::dbi/output-xf context) identity) visible))]
+            (when check! (check!))
+            result))))))
+
+#?(:cljs
+   (defn- read-slice [db index cs context]
+     (let [{:keys [check!] :as opts} (::dbi/read-opts context)
+           [from to] (or (::dbi/bounds context)
+                         [(dbu/components->pattern db index cs e0 tx0)
+                          (dbu/components->pattern db index cs emax txmax)])
+           check-xf (if check! (map (fn [d] (check!) d)) identity)]
+       (cond
+         (some #(::dbi/async-pred (meta %)) (::dbi/filters context))
+         (filter-slice db index from to context opts check-xf)
+         (dbi/context-temporal? context) (temporal-slice db index from to context opts check-xf)
+         :else (collect-slice (get db index) index from to opts
+                              (dbi/nil-comp check-xf (dbi/context-xform context)))))))
+
 (defn contextual-datoms [db index-type cs context]
-  (-> (case (dbi/context-temporal? context)
-        true (dbu/temporal-datoms db index-type cs)
-        false (di/-slice
-               (get db index-type)
-               (dbu/components->pattern db index-type cs e0 tx0)
-               (dbu/components->pattern db index-type cs emax txmax)
-               index-type))
-      (post-process-datoms db context)))
+  (cond
+    #?@(:cljs [(::dbi/read-opts context) (read-slice db index-type cs context)])
+    :else
+    (post-process-datoms
+     (if (dbi/context-temporal? context)
+       (dbu/temporal-datoms db index-type cs)
+       (current-datoms db index-type cs #?@(:cljs [{:sync? true}])))
+     db context)))
 
 (defn contextual-seek-datoms [db index-type cs context]
   (-> (case (dbi/context-temporal? context)
@@ -608,7 +693,11 @@
 
   dbi/IIndexAccess
   (-datoms [db index cs context]
-           (dbi/-datoms (.-unfiltered-db db) index cs context))
+           (dbi/-datoms (.-unfiltered-db db) index cs
+                        #?(:clj context
+                           :cljs (cond-> context
+                                   (::dbi/read-opts context)
+                                   (update ::dbi/filters conj (.-pred db))))))
 
   (-seek-datoms [db index cs context]
                 (dbi/-seek-datoms (.-unfiltered-db db) index cs context))
@@ -1099,7 +1188,7 @@
 (defn get-max-tx [eavt]
   (transduce (map (fn [^Datom d] (datom-tx d))) max tx0 (di/-all eavt)))
 
-(def ref-datoms                                             ;; maps enums as well
+(defn- system-schema-datoms [system-schema]
   (let [idents (reduce (fn [m {:keys [db/ident db/id]}]
                          (assoc m ident id))
                        {}
@@ -1117,6 +1206,25 @@
              (dissoc i :db/id))))
          vec)))
 
+(def ref-datoms (system-schema-datoms system-schema))
+
+(def ^:private ref-datoms-hash
+  (reduce #(+ %1 (hash %2)) 0 ref-datoms))
+
+(defn restore-system-datom-hash
+  "Legacy attribute-ref databases started their running sum at zero. Recover
+   the missing term from the immutable system schema installed by the creating
+   release. Its attribute ids and definitions can differ from today's. The
+   bootstrap transaction itself has no ident and is absent from that schema."
+  [schema system-entities]
+  (let [bootstrap (some #(when (= tx0 (:db/id %)) %) system-schema)
+        entries (into [bootstrap]
+                      (keep (fn [[ident spec]]
+                              (when (and (map? spec) (contains? system-entities (:db/id spec)))
+                                (assoc spec :db/ident ident))))
+                      schema)]
+    (transduce (map hash) + 0 (system-schema-datoms entries))))
+
 (defn get-ident-ref-map
   "Maps IDs of system entities to their names (keyword) and attribute names to the attribute's specification"
   [schema]
@@ -1126,6 +1234,10 @@
        (assoc m a id)))
    {}
    schema))
+
+(defn- initial-meta [index attribute-refs?]
+  (cond-> (dii/mark-counts-complete (meta-data) index)
+    attribute-refs? (assoc :datahike/hash-includes-system-datoms? true)))
 
 (defn ^DB empty-db
   "Prefer create-database in api, schema only in index for attribute reference database."
@@ -1178,11 +1290,11 @@
         :avet avet
         :max-eid max-eid
         :max-tx max-tx
-        :hash 0
+        :hash (if attribute-refs? ref-datoms-hash 0)
         :system-entities system-entities
         :ref-ident-map ref-ident-map
         :ident-ref-map ident-ref-map
-        :meta (dii/mark-counts-complete (meta-data) index)
+        :meta (initial-meta index attribute-refs?)
         :op-count (if attribute-refs? (count ref-datoms) 0)}
        (when keep-history?                                  ;; no difference for attribute references since no update possible
          {:temporal-eavt eavt
@@ -1229,9 +1341,9 @@
                       :max-eid max-eid
                       :max-tx max-tx
                       :op-count op-count
-                      :hash (reduce #(+ %1 (hash %2)) 0 datoms)
+                      :hash (reduce #(+ %1 (hash %2)) (if attribute-refs? ref-datoms-hash 0) datoms)
                       :system-entities system-entities
-                      :meta (dii/mark-counts-complete (meta-data) index)
+                      :meta (initial-meta index attribute-refs?)
                       :ref-ident-map ref-ident-map
                       :ident-ref-map ident-ref-map}
                      (when keep-history?

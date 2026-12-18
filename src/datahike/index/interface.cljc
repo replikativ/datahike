@@ -14,10 +14,11 @@
    #?(:clj  [superv.async :refer [go-try-]]
       :cljs [superv.async :refer-macros [go-try-]])
    ;; Required on both runtimes: `go-try-` expands into `clojure.core.async/go`,
-   ;; whose state machine names `clojure.core.async` vars — :require-macros
-   ;; alone leaves them undeclared in a cljs build.
-   [clojure.core.async])
-  #?(:cljs (:require-macros [clojure.core.async :refer [go]])))
+   ;; whose state machine names `clojure.core.async` vars. On cljs this also
+   ;; loads the `go` macro, through core.async's own :require-macros; naming
+   ;; the namespace in :require-macros as well is refused by the ClojureScript
+   ;; compiler (only shadow-cljs accepted it).
+   [clojure.core.async]))
 
 (def node-cache-key
   "Key under which a connection hands its storage the node cache it reserved.
@@ -33,6 +34,11 @@
   (atom (cache/lru-cache-factory {} :threshold threshold)))
 
 (defprotocol IIndex
+  "Index reads are synchronous by default. In CLJS the options arity
+   accepts {:sync? false} to return a partial-cps expression. A slice
+   then resolves to a PAsyncSeq or nil. Seeking and advancing the cursor
+   may suspend independently. Bounds and comparators are identical in
+   both modes. An index without suspendable reads must reject this mode."
   (-all [index] "Returns a sequence of all datoms in the index")
   (-seq [index] "Returns a sequence of all datoms in the index")
   (-count [index] "Returns the number of datoms in the index")
@@ -41,10 +47,19 @@
   (-upsert [index datom index-type op-count old-datom] "Inserts or updates a datom into the index")
   (-temporal-upsert [index datom index-type op-count old-datom] "Inserts or updates a datom in a history index")
   (-remove [index datom index-type op-count] "Removes a datom from the index")
-  (-slice [index from to index-type] "Returns a slice of the index")
-  (-rslice [index from to index-type] "Returns a REVERSE slice of the index: a lazy backwards iterator over datoms d with to <= d <= from, starting at `from` and descending. Mirrors persistent-sorted-set's rslice argument order (from = upper bound).")
-  (-lookup [index key cmp] "Look up a single key with custom comparator. Returns the stored element or nil.")
-  (-count-slice [index from to cmp] "O(log n) count of elements in [from, to] range using the given comparator.")
+  (-slice [index from to index-type] #?@(:cljs [[index from to index-type opts]])
+    "Return a forward slice from the lower through the upper bound.")
+  (-rslice [index from to index-type] #?@(:cljs [[index from to index-type opts]])
+    "Return a lazy reverse slice from the upper bound down to the lower bound,
+     including both endpoints. As in persistent-sorted-set, from is the upper bound.")
+  (-lookup-prefix [index key index-type] #?@(:cljs [[index key index-type opts]])
+    "Return one stored datom matching the first two components in index order, or nil on a miss.
+     EAVT uses (entity, attribute), AEVT (attribute, entity), and AVET (attribute, value).
+     Callers that need every match use -slice.")
+  #?(:cljs (-lookup-ge [index key] [index key opts]
+                       "First datom at or above key in the full index order, or nil."))
+  (-count-slice [index from to cmp] #?@(:cljs [[index from to cmp opts]])
+    "Count elements in [from, to] with the given comparator. O(log n) with subtree counts.")
   (-has-subtree-counts? [index] "Returns true if count-slice is O(log n). False means counts are missing and count-slice would degrade to O(n).")
   (-flush [index backend] "Saves the changes to the index to the given konserve backend")
   (-transient [index] "Returns a transient version of the index")

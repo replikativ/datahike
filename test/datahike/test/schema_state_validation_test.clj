@@ -245,6 +245,71 @@
     (is (schema-error? #(d/transact conn [[:db/retract :name :db/valueType :db.type/string]]))
         "was: remove-schema left a live attribute with an incomplete entry")))
 
+(deftest removing-a-used-attribute-is-rejected-under-both-attribute-modes
+  ;; #532: under :attribute-refs? the "used?" check looked the attribute's
+  ;; datoms up by ident in db-after — where the retraction had already removed
+  ;; the ident — so it found none, and the datoms stayed behind under an id no
+  ;; schema describes: queries by the attribute returned nothing and `pull '[*]`
+  ;; threw "Attribute ref not found".
+  (let [schema [{:db/ident :name :db/valueType :db.type/string
+                 :db/cardinality :db.cardinality/one :db/unique :db.unique/identity}]
+        conn-with (fn [cfg data]
+                    (let [conn (fresh-conn cfg)]
+                      (d/transact conn schema)
+                      (when (seq data) (d/transact conn data))
+                      conn))]
+    (doseq [refs? [false true]]
+      (testing (str ":attribute-refs? " refs?)
+        (doseq [history? [true false]
+                op [[:db/retractEntity [:db/ident :name]]
+                    [:db/retract [:db/ident :name] :db/ident :name]]]
+          (let [conn (conn-with {:attribute-refs? refs? :keep-history? history?}
+                                [{:name "Alice"}])]
+            (is (schema-error? #(d/transact conn [op]))
+                (pr-str {:history? history? :op op}))
+            (is (= #{["Alice"]} (d/q '[:find ?n :where [_ :name ?n]] @conn))
+                "the attribute and its data are untouched")))
+        (testing "an unused attribute can be removed"
+          (let [conn (conn-with {:attribute-refs? refs?} [])]
+            (is (d/transact conn [[:db/retractEntity [:db/ident :name]]]))
+            (is (nil? (d/entity @conn [:db/ident :name])))))
+        (testing "data and attribute retracted together, without history"
+          (let [conn (conn-with {:attribute-refs? refs? :keep-history? false}
+                                [{:name "Alice"}])]
+            (is (d/transact conn [[:db/retractEntity [:name "Alice"]]
+                                  [:db/retractEntity [:db/ident :name]]]))))
+        (testing "with history, the retracted data still counts"
+          (let [conn (conn-with {:attribute-refs? refs? :keep-history? true}
+                                [{:name "Alice"}])]
+            (is (schema-error? #(d/transact conn [[:db/retractEntity [:name "Alice"]]
+                                                  [:db/retractEntity [:db/ident :name]]])))))))
+    (testing "under :attribute-refs?, a used attribute cannot hand its ident to another entity"
+      ;; the checks by ident then saw the new, empty holder: the old entity's
+      ;; data was orphaned, and narrowing cardinality or adding uniqueness
+      ;; over it was accepted
+      (doseq [[label setup move]
+              [["same schema" [{:name "Alice"}]
+                [[:db/retract [:db/ident :name] :db/ident :name]
+                 {:db/ident :name :db/valueType :db.type/string
+                  :db/cardinality :db.cardinality/one :db/unique :db.unique/identity}]]
+               ["another type" [{:name "Alice"}]
+                [[:db/retract [:db/ident :name] :db/ident :name]
+                 {:db/ident :name :db/valueType :db.type/long
+                  :db/cardinality :db.cardinality/one}]]
+               ["onto an existing attribute"
+                [{:db/ident :spare :db/valueType :db.type/string
+                  :db/cardinality :db.cardinality/one}
+                 {:name "Alice"}]
+                [[:db/retract [:db/ident :name] :db/ident :name]
+                 {:db/id [:db/ident :spare] :db/ident :name}]]]]
+        (let [conn (conn-with {:attribute-refs? true :keep-history? false} setup)]
+          (is (schema-error? #(d/transact conn move)) label)
+          (is (= #{["Alice"]} (d/q '[:find ?n :where [_ :name ?n]] @conn)) label))))
+    (testing "renaming a used attribute is not removing it"
+      (let [conn (conn-with {:attribute-refs? true} [{:name "Alice"}])]
+        (is (d/transact conn [{:db/id [:db/ident :name] :db/ident :person/name}]))
+        (is (= #{["Alice"]} (d/q '[:find ?n :where [_ :person/name ?n]] @conn)))))))
+
 (deftest incremental-raw-vector-schema-in-one-tx-allowed
   (testing "order-independence: a complete entry assembled from raw vectors in one tx"
     (let [conn (fresh-conn)]

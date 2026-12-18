@@ -20,9 +20,8 @@
             [datahike.bitemporal.predicate :as bp.pred]
             #?(:clj [clojure.core.async :as async])
             [replikativ.logging :as log]
-            #?(:cljs [clojure.core.async :as async :refer [<! >! chan put! close!]]))
-  #?(:cljs (:require-macros [superv.async :refer [go-try- <?-]]
-                            [clojure.core.async :refer [go]]))
+            #?(:cljs [clojure.core.async :as async :refer [<! >! chan put! close! go]]))
+  #?(:cljs (:require-macros [superv.async :refer [go-try- <?-]]))
   #?(:clj
      (:import [datahike.db HistoricalDB AsOfDB SinceDB FilteredDB]
               [datahike.impl.entity Entity])))
@@ -194,6 +193,14 @@
     (SinceDB. db time-point (volatile! nil))
     (log/raise "since is only allowed on temporal indexed databases." {:config (dbi/-config db)})))
 
+(defn- point-filter? [db]
+  ;; valid-all clears optimization markers, but retains the predicate.
+  (cond
+    (or (::dbi/point-filter (meta db)) (some? (:datahike/valid-at (meta db)))) true
+    (instance? FilteredDB db) (recur (.-unfiltered-db ^FilteredDB db))
+    (or (instance? HistoricalDB db) (instance? SinceDB db) (instance? AsOfDB db))
+    (recur (dbi/-origin db))))
+
 (defn as-of
   "Snapshot `db` at tx-time `time-point` (a `java.util.Date` or
    tx-id long). Returns an `AsOfDB` wrapper whose reads filter to
@@ -209,7 +216,7 @@
    when invoked on a `d/valid-at`-wrapped db to surface the
    inversion at call-site rather than silently."
   [db time-point]
-  (when (some? (:datahike/valid-at (meta db)))
+  (when (point-filter? db)
     (log/raise (str "Cannot wrap d/as-of around a db already filtered by "
                     "d/valid-at — the supersession check would not see the "
                     "tx-time bound. Compose as (d/valid-at (d/as-of db t) v) "
@@ -236,12 +243,6 @@
     (instance? HistoricalDB db) db
     (dbi/-temporal-index? db) (HistoricalDB. db (volatile! nil))
     :else (log/raise "history is only allowed on temporal indexed databases." {:config (dbi/-config db)})))
-
-;; `vt-meta-attrs`, `tx-covers-at?`, `find-eav-winner`, `mk-vt-pred`,
-;; `mk-vt-overlap-pred` and `mk-vt-during-pred` live in the leaf
-;; namespace `datahike.bitemporal.predicate` so that vt-aware secondary
-;; indices can statically require them without closing a cycle back
-;; through `api.impl` → `query` → `secondary`.
 
 (defn valid-at
   "Snapshot `db` at valid-time `time-point` with **supersession**
@@ -295,6 +296,7 @@
     (let [composed? (dcore/is-filtered db)]
       (-> (dcore/filter db (bp.pred/mk-vt-pred time-point))
           (vary-meta assoc
+                     ::dbi/point-filter true
                      :datahike/valid-at time-point
                      :datahike/secondary-filter-provenance
                      (if composed? :composed :valid-only))))))

@@ -6,11 +6,11 @@
             [clojure.string]
             [konserve.utils :as ku]
             [org.replikativ.persistent-sorted-set :as psset]
-            #?(:cljs [org.replikativ.persistent-sorted-set.btset :refer [BTSet]])
+            #?(:cljs [org.replikativ.persistent-sorted-set.btset :as btset :refer [BTSet]])
             #?(:cljs [org.replikativ.persistent-sorted-set.branch :as branch :refer [Branch]])
             #?(:cljs [org.replikativ.persistent-sorted-set.leaf :refer [Leaf]])
             #?(:cljs [org.replikativ.persistent-sorted-set.impl.storage :refer [IStorage]])
-            #?(:cljs [is.simm.partial-cps.async :refer-macros [async]])
+            #?(:cljs [is.simm.partial-cps.async :as pa :refer-macros [async]])
             #?(:cljs [clojure.core.async :as async])
             [org.replikativ.persistent-sorted-set.arrays :as arrays]
             #?@(:clj  [[clojure.core.cache :as cache]
@@ -302,21 +302,42 @@
         (psset/walk-addresses pset (fn [address] (swap! addresses conj address)))
         @addresses))))
 
+(defn- prefix-comparator [index-type]
+  (case index-type
+    :eavt dd/cmp-datoms-eavt-replace
+    :aevt dd/cmp-datoms-aevt-replace
+    :avet dd/cmp-datoms-av-only))
+
+;; BTSet implements both arities on its prototype. ^not-native lets CLJS
+;; call the options arity directly without a second protocol dispatch.
+#?(:cljs (def ^:private sync-read {:sync? true}))
+
 #?(:jolt nil :default (extend-type #?(:clj PersistentSortedSet :cljs BTSet)
                         IIndex
-                        (-slice [^PersistentSortedSet pset from to index-type]
-                          (psset/slice pset from to (slice-comparator-constructor index-type from to)))
-                        (-rslice [^PersistentSortedSet pset from to index-type]
-    ;; rslice iterates DESCENDING from `from` down to `to` (from = upper
-    ;; bound). Lazy: only the seek path + consumed range restore nodes.
-    ;; The generated comparator inspects nil components of both bounds
-    ;; symmetrically, so the same constructor serves both directions.
-                          (psset/rslice pset from to (slice-comparator-constructor index-type from to)))
-                        (-lookup [^PersistentSortedSet pset key cmp]
-                          #?(:clj  (.lookup pset key cmp)
-                             :cljs (psset/lookup pset key cmp)))
-                        (-count-slice [^PersistentSortedSet pset from to cmp]
-                          (psset/count-slice pset from to cmp))
+                        (-slice
+                          #?(:cljs ([pset from to index-type] (di/-slice ^not-native pset from to index-type sync-read)))
+                          ([^PersistentSortedSet pset from to index-type #?@(:cljs [opts])]
+                           (psset/slice pset from to (slice-comparator-constructor index-type from to) #?@(:cljs [opts]))))
+                        (-rslice
+                          #?(:cljs ([pset from to index-type] (di/-rslice ^not-native pset from to index-type sync-read)))
+                          ([^PersistentSortedSet pset from to index-type #?@(:cljs [opts])]
+     ;; Reverse bounds start at the upper end. The comparator handles
+     ;; nil components of both bounds symmetrically.
+                           (psset/rslice pset from to (slice-comparator-constructor index-type from to) #?@(:cljs [opts]))))
+                        (-lookup-prefix
+                          #?(:cljs ([pset key index-type] (di/-lookup-prefix ^not-native pset key index-type sync-read)))
+                          ([^PersistentSortedSet pset key index-type #?@(:cljs [opts])]
+                           (let [cmp (prefix-comparator index-type)]
+                             #?(:clj  (.lookup pset key cmp)
+                                :cljs (psset/lookup pset key cmp opts)))))
+                        #?(:cljs
+                           (-lookup-ge
+                            ([pset key] (di/-lookup-ge ^not-native pset key sync-read))
+                            ([pset key opts] (btset/lookup-ge pset key nil opts))))
+                        (-count-slice
+                          #?(:cljs ([pset from to cmp] (di/-count-slice ^not-native pset from to cmp sync-read)))
+                          ([^PersistentSortedSet pset from to cmp #?@(:cljs [opts])]
+                           (psset/count-slice pset from to cmp #?@(:cljs [opts]))))
                         (-has-subtree-counts? [^PersistentSortedSet pset]
                           #?(:clj  (psset/has-subtree-counts? pset)
                              :cljs true))
@@ -551,9 +572,9 @@
      [ch]
      (fn [resolve reject]
        (async/take! ch (fn [v]
-                         (if (instance? js/Error v)
-                           (reject v)
-                           (resolve v)))))))
+                         ;; A callback can resume a catch/recur and return
+                         ;; a thunk. core.async ignores callback results.
+                         (pa/invoke-continuation (if (instance? js/Error v) reject resolve) v))))))
 
 (defrecord CachedStorage [store config cache stats pending-writes freed-addresses freed-set freelist cost-center-fn]
   IStorage
@@ -619,6 +640,9 @@
     (wrapped/hit cache address)
     nil)
   (restore [_ address #?(:jolt opts :cljs opts)]
+    ;; A single range seek can await several pages before returning its
+    ;; first chunk. Recheck the caller's deadline between those reads.
+    #?(:cljs (when-let [check! (:check! opts)] (check!)))
     (@cost-center-fn :restore)
     (log/trace :datahike/index-read {:address address})
     (if-let [cached (wrapped/lookup cache address)]
@@ -654,12 +678,9 @@
                                  (catch :default _ nil))]
                (if sync-result
                  (async (admit! (:node sync-result)))
-                 (fn [resolve reject]
-                   ((chan->async-expr (k/get store address nil (assoc opts :sync? false)))
-                    (fn [node]
-                      (try (resolve (admit! node))
-                           (catch :default e (reject e))))
-                    reject))))
+                 (async
+                  (admit! (pa/await (chan->async-expr
+                                     (k/get store address nil (assoc opts :sync? false))))))))
              ;; Sync arm: a read the store cannot serve synchronously (async-
              ;; only backend, or a tiered frontend miss) is the honest runtime
              ;; boundary of the synchronous API — surface it as an actionable
@@ -963,7 +984,7 @@
              (-count-slice [s lo hi cmp] (count (psset/slice s lo hi cmp)))
              (-count [s] (count s))
              (-has-subtree-counts? [s] (when-let [r (.-root s)] (not (neg? (node/subtree-count r)))))
-             (-lookup [s k cmp] (psset/lookup s k cmp))
+             (-lookup-prefix [s k order] (psset/lookup s k (prefix-comparator order)))
              (-rslice [s hi lo order] (psset/rslice s hi lo (slice-comparator-constructor order hi lo)))
              (-slice [s lo hi order] (psset/slice s lo hi (slice-comparator-constructor order lo hi)))
              (-seed-root! [s n] (set! (.-root s) n) s)

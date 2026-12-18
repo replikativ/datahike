@@ -50,6 +50,10 @@
                         :depends [prep]
                         :task (apply clojure "-M:bench" "-m" "benchmark.planner-regression" *command-line-args*)}
 
+         footprint {:doc "Storage footprint of a fixed workload per configuration. Pass --assert to gate against benchmark/footprint-baseline.edn, --write-baseline to accept the results."
+                    :depends [prep]
+                    :task (apply clojure "-M:bench" "-m" "benchmark.footprint" *command-line-args*)}
+
          join-bench {:doc "Ordered join kernels/query regression. Pass --query [--sum] [--scale] [--assert]."
                      :depends [prep]
                      :task (apply clojure "-M:bench" "-m" "benchmark.join-strategy" *command-line-args*)}
@@ -73,7 +77,7 @@
                      :task (reflection/check)}
 
          test {:doc "Run all tests or restrict to 'native-image', 'back-compat' or a kaocha test id (see tests.edn)"
-               :depends [jcompile]
+               :depends [jcompile-test]
                :task (apply test/-main config *command-line-args*)}
 
          kaocha {:doc "Run kaocha with arbitrary arguments"
@@ -96,7 +100,11 @@
                 :task (build/clean (-> config :build :clj))}
 
          prep {:doc "Prepare git dependencies (compile Java sources)"
-               :task (clojure "-X:deps" "prep" ":aliases" "[:test]")}
+               ;; -Sthreads covers CLI bootstrap. prep creates additional bases in its
+               ;; own JVM, where tools.deps sizes each resolver pool from availableProcessors.
+               ;; A single worker avoids Maven's concurrent DefaultModelValidator race.
+               :task (clojure "-Sthreads" "1" "-J-XX:ActiveProcessorCount=1"
+                              "-J-Dclojure.main.report=stderr" "-X:deps" "prep" ":aliases" "[:test]")}
 
          codegen-java {:doc "Generate Java API bindings from specification"
                        :depends [prep]
@@ -148,6 +156,10 @@
          jcompile {:doc "Compile java classes"
                    :depends [clean codegen-java]
                    :task (build/compile-java (-> config :build :clj))}
+
+         jcompile-test {:doc "Compile the Java API's JUnit tests into target/test-classes"
+                        :depends [jcompile]
+                        :task (build/compile-java-tests (-> config :build :test-java))}
 
          javadoc {:doc "Generate Javadoc for Java API (published to javadoc.io)"
                   :task (build/javadoc {})}
@@ -258,11 +270,22 @@
                                   "--enable-url-protocols=http,https"
                                   "-H:IncludeResources=DATAHIKE_VERSION"
                                   "-H:IncludeResources=DATAHIKE_GIT_SHA"
-                                  ;; 5g, not 4g: konserve-s3 brings the AWS SDK, and
-                                  ;; at 4g the builder thrashes until the deadlock
-                                  ;; watchdog aborts it (exit 30), which reads like a
-                                  ;; hang rather than OOM.
-                                  "-J-Xmx5g"
+                                  ;; 6g, the same as libdatahike (bb/src/tools/build.clj).
+                                  ;; konserve-s3 brings the AWS SDK, and a heap that
+                                  ;; is too small makes the builder thrash until the
+                                  ;; deadlock watchdog aborts it (exit 30), which reads
+                                  ;; like a hang rather than OOM. That happened at 4g,
+                                  ;; and again at 5g on Apple Silicon once the
+                                  ;; suspendable query engine (#1285) grew the image:
+                                  ;; the heap filled while building the universe.
+                                  "-J-Xmx6g"
+                                  ;; The watchdog aborts after 10 minutes without a
+                                  ;; progress report. On the 7.5 GB Apple Silicon
+                                  ;; runner a stage spent mostly in GC can take
+                                  ;; longer than that and still finish; the heap
+                                  ;; cannot go higher there. The job's own timeout
+                                  ;; bounds a real hang.
+                                  "-H:DeadlockWatchdogInterval=30"
                                   "-o" "dthk"))}
 
          ni-ccompile {:doc "Compile clojure namespaces for native-image"

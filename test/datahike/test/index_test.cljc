@@ -8,9 +8,70 @@
    [datahike.test.async #?(:clj :refer :cljs :refer-macros) [deftest-async]]
    [datahike.datom :as dd]
    [datahike.db :as db]
+   [datahike.test.utils :as utils]
    [datahike.index :as di]
    [datahike.index.persistent-set :as pset]
    [org.replikativ.persistent-sorted-set :as psset]))
+
+(deftest initial-hash-includes-the-datoms-installed-by-the-constructor
+  (doseq [refs? [false true] history? [false true]]
+    (let [cfg {:attribute-refs? refs? :keep-history? history? :schema-flexibility :write}
+          empty (db/empty-db nil cfg)
+          attr (if refs? (get (:ident-ref-map empty) :db/ident) :db/ident)
+          user-datom (dd/datom 1000 attr :example/first (inc (:max-tx empty)))
+          initialized (db/init-db [user-datom] nil cfg)
+          after (d/db-with empty [[:db/add 1000 :db/ident :example/first]])]
+      (doseq [database [empty initialized after]]
+        (is (= (transduce (map hash) + 0 (d/datoms database :eavt)) (:hash database))
+            (str "attribute refs " refs? ", history " history?))))))
+
+(deftest legacy-hash-uses-the-installed-version-of-the-system-schema
+  (let [database (db/empty-db nil {:attribute-refs? true :schema-flexibility :write})
+        ids (:ident-ref-map database)
+        omitted (ids :db.entity/preds)
+        ident (ids :db/ident)
+        doc (ids :db/doc)
+        ;; Model a release with one fewer system entity and a different
+        ;; definition of :db/ident. The old hash excluded those original rows.
+        schema (-> (:schema database) (dissoc :db.entity/preds) (update :db/ident dissoc :db/doc))
+        installed (disj (:system-entities database) omitted)
+        original-rows (remove (fn [{:keys [e a]}] (or (= omitted e) (and (= ident e) (= doc a))))
+                              (d/datoms database :eavt))]
+    (is (= (transduce (map hash) + 0 original-rows)
+           (db/restore-system-datom-hash schema installed)))))
+
+(deftest installing-a-predeclared-name-preserves-its-schema
+  (let [decl {:db/valueType :db.type/string :db/cardinality :db.cardinality/one :db/index true}
+        before (db/empty-db {:test/name decl} {:attribute-refs? true :schema-flexibility :write})
+        database (d/db-with before [[:db/add 600 :db/ident :test/name]
+                                    [:db/add 1000 :test/name "first"]])]
+    (is (= (assoc decl :db/ident :test/name) (get-in database [:schema :test/name])))
+    (is (= [1000] (mapv :e (d/datoms database :avet :test/name "first"))))))
+
+(deftest a-reused-ident-has-its-own-physical-index
+  (let [cfg {:attribute-refs? true :schema-flexibility :write}
+        before (d/db-with (db/empty-db nil cfg)
+                          [{:db/id 600 :db/ident :test/name :db/unique :db.unique/identity
+                            :db/valueType :db.type/string :db/cardinality :db.cardinality/one}
+                           {:db/id 1000 :test/name "first"}])
+        rename [:db/add 600 :db/ident :test/renamed]
+        renamed (d/db-with before [rename])
+        legacy (utils/with-legacy-ident-alias renamed :test/name :test/renamed)
+        reuse [{:db/id 601 :db/ident :test/name :db/valueType :db.type/long
+                :db/index true :db/cardinality :db.cardinality/one}
+               {:db/id 1001 :test/name 42}]]
+    (is (not (contains? (:schema renamed) :test/name)))
+    (is (not (contains? (:ident-ref-map renamed) :test/name)))
+    (doseq [database [(d/db-with before (into [rename] reuse)) (d/db-with legacy reuse)]]
+      (is (= 1000 (:db/id (d/entity database [:test/renamed "first"]))))
+      (is (= [1001] (mapv :e (d/datoms database :avet :test/name 42))))
+      (is (= 601 (get-in database [:ident-ref-map :test/name])))
+      (is (nil? (get-in database [:schema :test/name :db/unique]))))
+    (testing "the original owner may also take a legacy alias back"
+      (doseq [move [[:db/add 600 :db/ident :test/name] {:db/id 600 :db/ident :test/name}]]
+        (let [database (d/db-with legacy [move])]
+          (is (= 1000 (:db/id (d/entity database [:test/name "first"]))))
+          (is (not (contains? (:ident-ref-map database) :test/renamed))))))))
 
 (deftest test-datoms
   (let [dvec #(vector (:e %) (:a %) (:v %))

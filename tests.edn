@@ -25,6 +25,14 @@
                                  ;; is the only index the feature supports.
                                  {:id          :migrate
                                   :ns-patterns ["^datahike\\.test\\.(migrate-|experimental-diff)"]
+                                  :skip-meta   [:slow]
+                                  :bindings {datahike.config/*default-index* :datahike.index/persistent-set}}
+                                 ;; Opt-in only (`bb test migrate-slow`; `bb test` without
+                                 ;; arguments skips it): the `^:slow` tests of the tier above,
+                                 ;; measurements that take minutes rather than seconds.
+                                 {:id          :migrate-slow
+                                  :ns-patterns ["^datahike\\.test\\.(migrate-|experimental-diff)"]
+                                  :focus-meta  [:slow]
                                   :bindings {datahike.config/*default-index* :datahike.index/persistent-set}}
                                  ;; The `:cljs` kaocha-type profile remains disabled — the
                                  ;; canonical CLJS test workflow is `bb node-cljs-test`, which

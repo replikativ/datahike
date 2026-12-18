@@ -5,8 +5,7 @@
    [datahike.api :as d]
    #?(:clj [datahike.array :as arr])
    [datahike.db :as db]
-   [datahike.query :as q]
-   [datahike.query.execute :as execute]))
+   [datahike.query :as q]))
 
 (defn- bytes-value [n]
   #?(:clj (byte-array [n (inc n)])
@@ -92,9 +91,7 @@
         query '[:find ?a ?b :in $ ?value
                 :where [?a :bucket ?value] [?b :bucket ?value]]]
     (binding [q/*disable-planner* false
-              q/*fold-scalar-ins* false
-              q/*query-result-cache?* false
-              execute/*prepared-execution* true]
+              q/*query-result-cache?* false]
       (is (= #{[1 1] [1 2] [2 1] [2 2]} (d/q query source :shared)))
       (is (= #{[3 3]} (d/q query source :other)))
       (is (= #{} (d/q query source :absent)))

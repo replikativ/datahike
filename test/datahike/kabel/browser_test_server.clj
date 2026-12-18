@@ -20,7 +20,7 @@
             [superv.async :refer [S go-try <?]]
             [clojure.java.io :as io]
             [clojure.core.async :refer [<!!]]
-            [taoensso.timbre :as log]))
+            [replikativ.logging :as log]))
 
 ;; =============================================================================
 ;; Configuration
@@ -60,19 +60,9 @@
   "CBOR middleware with Datahike type handlers -- frame 14."
   ch/datahike-cbor-middleware)
 
-(defn server-store-config-fn
-  "Create server-side store config for a given store-id.
-   Uses file backend since client's TieredStore won't work on JVM.
-   IMPORTANT: Must use client's :id -- it is the key the index-
-   reconstruction registry resolves a synced root's storage by."
-  [_scope-id client-config]
-  (let [base-path (:temp-dir @server-state)
-        ;; Use client's store :id - the index-reconstruction registry keys on it
-        ;; and konserve-sync to match the correct store
-        store-id (-> client-config :store :id)]
-    {:backend :file
-     :path (str base-path "/" store-id)
-     :id store-id}))
+(defn resolve-store [id]
+  "Map the browser's tiered store UUID to its server-side file store."
+  {:backend :file :path (str (:temp-dir @server-state) "/" id)})
 
 ;; =============================================================================
 ;; Server Lifecycle
@@ -89,7 +79,7 @@
   (when @server-state
     (throw (ex-info "Test server already running" @server-state)))
 
-  (log/info "Starting browser test server on port" test-server-port)
+  (log/info :datahike.test/browser-server "Starting browser test server" {:port test-server-port})
 
   (let [temp-dir (create-temp-dir "datahike-browser-test")
         ;; Create server peer with kabel.remote and konserve-sync middleware
@@ -113,9 +103,9 @@
 
     ;; Register global handlers for remote Datahike operations
     ;; This enables clients to use d/create-database, d/delete-database, and d/transact
-    (handlers/register-global-handlers! server {:store-config-fn server-store-config-fn})
+    (handlers/register-global-handlers! server {:resolve-store resolve-store})
 
-    (log/info "Browser test server started successfully"
+    (log/info :datahike.test/browser-server "Browser test server started successfully"
               {:url test-server-url
                :temp-dir temp-dir})
 
@@ -129,7 +119,7 @@
   "Stop the test server and clean up resources."
   []
   (when-let [state @server-state]
-    (log/info "Stopping browser test server")
+    (log/info :datahike.test/browser-server "Stopping browser test server")
 
     ;; Stop the server
     (when-let [server (:server state)]
@@ -140,7 +130,7 @@
       (delete-dir-recursive temp-dir))
 
     (reset! server-state nil)
-    (log/info "Browser test server stopped")))
+    (log/info :datahike.test/browser-server "Browser test server stopped")))
 
 (defn get-server-info
   "Get current server info (url, etc.) if running."

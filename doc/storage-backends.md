@@ -326,6 +326,40 @@ Each backend may have additional configuration options. See the konserve backend
 - [konserve-s3](https://github.com/replikativ/konserve-s3) - S3 backend
 - [konserve-redis](https://github.com/replikativ/konserve-redis) - Redis backend
 
+## Compression
+
+A new database compresses what it stores with [zstd](https://facebook.github.io/zstd/)
+when its store can: every backend built on konserve's default store (file, JDBC,
+S3, GCS, Azure, DynamoDB, Redis, RocksDB, IndexedDB, and a tiered store over
+one of them). The memory store and LMDB keep values as they are and stay
+uncompressed. On the JVM this needs no native library; in ClojureScript it uses
+the npm package `@replikativ/zstd`; on Jolt it needs the system libzstd (1.4.0
+or newer), without which new databases stay uncompressed and zstd databases
+cannot be opened.
+
+The choice is made once, when the database is created, and recorded with it, so
+later connects need not repeat it. Databases created before this default keep
+writing uncompressed. To choose yourself, name a compressor in the store config,
+`:none` included:
+
+```clojure
+{:store {:backend :file
+         :path "/var/lib/myapp/db"
+         :id #uuid "550e8400-e29b-41d4-a716-446655440000"
+         :config {:encoding {:compressor {:type :none}}}}} ; or :zstd, :lz4 (JVM)
+```
+
+A compressor named when a connection is opened decides how new values are
+written, and from the next commit on it is the one the database records, so
+later connects that name none keep it. A connect that finds the connection
+already open gets that connection and its compressor. Every stored value
+records its own compressor, so a database may hold several and reads all of
+them. For a tiered store, a compressor named for one tier is respected and no
+default is added.
+
+Older Datahike versions refuse a database created by a newer one; their
+konserve reads zstd only with `com.github.luben/zstd-jni` on the classpath.
+
 ## Choosing a Backend
 
 ### For Development

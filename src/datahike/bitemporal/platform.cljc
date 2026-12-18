@@ -7,7 +7,7 @@
 
      * `java.util.concurrent.ConcurrentHashMap` — a per-predicate
        memoisation cache that mk-vt-pred / mk-vt-overlap-pred /
-       mk-vt-during-pred / find-eav-winner allocate and write into
+       mk-vt-during-pred / winner-tx allocate and write into
        under heavy read.
 
      * `java.util.Date` `.before` / `.after` instance methods used for
@@ -30,7 +30,7 @@
 ;; Predicate-scoped mutable map
 ;;
 ;; Used by mk-vt-pred / mk-vt-overlap-pred / mk-vt-during-pred /
-;; find-eav-winner to memoise tx-id → Boolean and [e a v] → Datom lookups
+;; winner-tx to memoise tx-id → Boolean and [e a v] → winning transaction lookups
 ;; for the lifetime of one filter predicate. The CHM is the right shape
 ;; on the JVM where multiple query threads may share the same predicate
 ;; closure (the FilteredDB is shared, the predicate is captured in

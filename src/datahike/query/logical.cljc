@@ -12,12 +12,53 @@
   (:require
    [datahike.query.analyze :as analyze]
    [datahike.query.ir :as ir]
-   [datahike.db.interface :as dbi]))
+   [datahike.db.interface :as dbi]
+   [datahike.db #?@(:cljs [:refer [DB SinceDB AsOfDB HistoricalDB]])])
+  #?(:clj (:import [datahike.db DB SinceDB AsOfDB HistoricalDB])))
 
 #?(:clj (set! *warn-on-reflection* true))
 
 ;; ---------------------------------------------------------------------------
 ;; Helpers
+
+(def ^:dynamic *implicit-source*
+  "Source of unqualified scans while compiling a scoped subplan."
+  '$)
+
+#?(:cljs
+   (def ^:dynamic *fuse-outer-scans?*
+     "Only fuse get-else and negation when the executor supports outer and anti merges."
+     true))
+
+(def ^:dynamic *source-plans*
+  "Planning databases, resolved rules and literal arguments by source symbol."
+  nil)
+
+(defn planning-db
+  "For temporal wrappers, return the origin DB for plan creation (schema, indexes).
+   For regular DB, return as-is. Returns nil for nested temporal wrappers
+   (e.g. (d/history (d/as-of ...))) which should fall back to legacy."
+  [db]
+  (cond
+    (instance? DB db) db
+    (or (instance? SinceDB db) (instance? AsOfDB db) (instance? HistoricalDB db))
+    (let [origin (dbi/-origin db)]
+      (when (instance? DB origin) origin))
+    :else nil))
+
+(defn planning-sources
+  ([sources] (planning-sources sources planning-db))
+  ([sources basis]
+   (reduce-kv (fn [m source view] (assoc m source {:db (basis view)})) {} sources)))
+
+(defn source-db
+  "An unqualified operator uses its lexical db. A qualified collection source
+   has no planning database and contributes no index or schema statistics."
+  [db source]
+  (cond
+    (nil? source) db
+    *source-plans* (:db (get *source-plans* source))
+    (= source '$) db))
 
 (defn- make-scan
   "Build an LScan from a classified pattern clause."
@@ -187,6 +228,10 @@
                   ;; Function binding → LBind (or LOptionalScan for get-else)
                   :function
                   (if (and (= 'get-else (:fn-sym ci))
+                           ;; A dynamic attribute must be evaluated per binding.
+                           (not (analyze/free-var? (nth (:args ci) 2 nil)))
+                           #?@(:cljs [*fuse-outer-scans?*])
+                           (or (= '$ *implicit-source*) (= *implicit-source* (first (:args ci))))
                            ;; Preserve legacy `get-else` semantics: a nil
                            ;; default is rejected at runtime with
                            ;; "get-else: nil default value is not supported".
@@ -239,9 +284,10 @@
                                            (= \$ (first (name s))))
                                   s))
                           e-var (second args)
+                          db (source-db db src)
                           raw-attr (nth args 2)
                           attr (if (and (keyword? raw-attr)
-                                        (:attribute-refs? (dbi/-config db)))
+                                        db (:attribute-refs? (dbi/-config db)))
                                  ;; :no-match — an undeclared attribute matches nothing, as it always has without :attribute-refs?
                                  (dbi/ref-for db raw-attr :no-match)
                                  raw-attr)
@@ -309,20 +355,20 @@
                   (let [source-sym (:source-sym ci)
                         inner (:inner-clause ci)
                         inner-ci (analyze/classify-clause inner)]
-                    (case (:type inner-ci)
-                      :pattern
+                    (cond
+                      (rule-call? inner-ci rules)
+                      (update acc :rule-nodes conj
+                              (tag-src (assoc (ir/->LRuleCall inner (:e inner-ci) (vec (rest inner))
+                                                              (:vars inner-ci))
+                                              :source source-sym) idx))
+
+                      (= :pattern (:type inner-ci))
                       (update acc :scans conj (tag-src (make-scan inner-ci source-sym) idx))
 
-                      ;; Source-prefixed NOT/OR → LPassthrough (lowering delegates)
-                      (:not :not-join :or :or-join)
-                      (update acc :passthrough-nodes conj
-                              (tag-src (ir/->LPassthrough (:clause ci) :source-prefix (:vars ci))
-                                       idx))
-
-                      ;; Other source-prefix → passthrough
-                      (update acc :passthrough-nodes conj
-                              (tag-src (ir/->LPassthrough (:clause ci) :source-prefix (:vars ci))
-                                       idx))))
+                      ;; Lowering handles source-qualified compound operators.
+                      :else (update acc :passthrough-nodes conj
+                                    (tag-src (ir/->LPassthrough (:clause ci) :source-prefix (:vars ci))
+                                             idx))))
 
                   ;; Unknown → passthrough
                   (update acc :passthrough-nodes conj
@@ -369,7 +415,8 @@
          foldable-nots
          (reduce
           (fn [acc not-entry]
-            (if (and (nil? (:ir-node not-entry))  ;; not already an IR node from AND flattening
+            (if (and #?@(:cljs [*fuse-outer-scans?*])
+                     (nil? (:ir-node not-entry))  ;; not already an IR node from AND flattening
                      (foldable-not? not-entry scan-groups bound-vars var->clause-idxs))
               (let [sub-ci (analyze/classify-clause (first (:sub-clauses (:ci not-entry))))
                     anti-scan (make-scan sub-ci nil)]

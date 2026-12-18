@@ -118,6 +118,7 @@
    :datahike/STransactionReport "transaction report map"
    :datahike/SQueryArgs "query arguments map"
    :datahike/SPullOptions "pull pattern options"
+   :datahike/SPullManyOptions "pull pattern and entity IDs"
    :datahike/SDatoms "sequence of datoms"
    :datahike/SSchema "database schema map"
    :datahike/SMetrics "database metrics map"

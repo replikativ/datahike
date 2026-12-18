@@ -79,14 +79,22 @@ async function typescriptTest() {
   const queryResults = await d.q<Array<[string, number]>>({
     query: '[:find ?name ?age :where [?e :name ?name] [?e :age ?age]]',
     args: [db],
+    'sync?': false,
     limit: 10
   });
 
   // Pull API with typed options
   const pullResult = await d.pull<{ name: string; age: number }>(db, {
     selector: [':name', ':age'],
-    eid: 1  // number | string
+    eid: 1,
+    'sync?': false
   });
+  const entities: Promise<Array<{name: string}>> = d.pullMany<{name: string}>(db, {
+    selector: [':name'], eids: [1, 2], 'sync?': false
+  });
+  await entities;
+  // @ts-expect-error The map form requires eids, even for one entity.
+  d.pullMany(db, { selector: [':name'], eid: 1 });
 
   // Schema returns Schema type
   const schema: d.Schema = await d.schema(db);

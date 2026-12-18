@@ -1,6 +1,6 @@
 // Generated from datahike.api.specification. DO NOT EDIT.
 import { request } from "./core.js";
-import type { Connection, ConnectOptions, Database, DatabaseConfig, DatahikeUuid, Datom, EntityId, GcOptions, IndexLookupArgs, IndexRangeArgs, Keyword, Metrics, PullOptions, QueryArgs, Schema, Transaction, TransactionReport, UuidValue, VersionRef, WithArgs } from "./core.js";
+import type { Connection, ConnectOptions, Database, DatabaseConfig, DatahikeUuid, Datom, EntityId, GcOptions, IndexLookupArgs, IndexRangeArgs, Keyword, Metrics, PullOptions, PullManyOptions, QueryArgs, Schema, Transaction, TransactionReport, UuidValue, VersionRef, WithArgs } from "./core.js";
 
 /**
  * Returns database state at given time point (Date or transaction ID).
@@ -189,7 +189,8 @@ export function parentCommitIds(...args: unknown[]): Promise<any> {
 }
 
 /**
- * Fetches data using recursive declarative pull pattern.
+ * Fetches data using a recursive declarative pull pattern. In embedded
+ *   ClojureScript, :sync? false on the request map returns a partial-cps expression.
  */
 export function pull<T extends Record<string, any> = Record<string, any>>(db: Database, patternOrOptions: PullOptions): Promise<T | null>;
 export function pull<T extends Record<string, any> = Record<string, any>>(db: Database, patternOrOptions: Array<any>, eid: number | [string, any] | string): Promise<T | null>;
@@ -198,9 +199,11 @@ export function pull(...args: unknown[]): Promise<any> {
 }
 
 /**
- * Same as pull, but accepts sequence of ids and returns sequence of maps.
+ * Pulls entities in input order. The request map requires :selector and
+ *   a sequence of :eids. In embedded ClojureScript, :sync? false on that map
+ *   returns a partial-cps expression.
  */
-export function pullMany<T extends Record<string, any> = Record<string, any>>(db: Database, patternOrOptions: PullOptions): Promise<T[]>;
+export function pullMany<T extends Record<string, any> = Record<string, any>>(db: Database, patternOrOptions: PullManyOptions): Promise<T[]>;
 export function pullMany<T extends Record<string, any> = Record<string, any>>(db: Database, patternOrOptions: Array<any>, eids: Array<number | [string, any] | string>): Promise<T[]>;
 export function pullMany(...args: unknown[]): Promise<any> {
   return request("pull-many", true, args, false);
@@ -208,6 +211,31 @@ export function pullMany(...args: unknown[]): Promise<any> {
 
 /**
  * Executes a datalog query.
+ *
+ *   In embedded ClojureScript, :sync? false on the outer request map returns
+ *   a partial-cps expression. See doc/cljs-support.md for supported queries.
+ *
+ *   The MAP form takes `:order-by`, `:limit` and `:offset` alongside
+ *   `:find`/`:where`, so a "top k by x" question is one query rather than
+ *   a query plus `(->> … (sort-by …) (take k))` in Clojure.
+ *
+ *   `:order-by` is FLAT, alternating keys and directions -- `[?c :desc]`,
+ *   not `[[?c :desc]]`. A key is a `:find` variable or a 0-based column
+ *   index, and the index is how to order by an AGGREGATE, which has no
+ *   variable to name:
+ *
+ *       :order-by ?c                 ascending, the default
+ *       :order-by [?c :desc]
+ *       :order-by [?a :asc ?b :desc] two keys
+ *       :order-by [1 :desc]          the second :find element
+ *
+ *   `:limit` and `:offset` apply after the ordering.
+ *
+ *   Function arguments are flat: bind a sub-expression in its own clause.
+ *   A scalar constant output constrains the result, e.g. `[(subs ?id 6 7) "4"]`.
+ *   `[(if ?condition ?then ?else) ?value]` selects between already evaluated
+ *   values using Clojure truthiness; it does not short-circuit other clauses.
+ *   A nil function result discards the row; a thrown exception fails the query.
  */
 export function q<T = unknown>(query: QueryArgs): Promise<T>;
 export function q<T = unknown>(query: Array<any> | Record<string, any> | string, ...inputs: Array<any>): Promise<T>;
@@ -225,7 +253,7 @@ export function queryStats(...args: unknown[]): Promise<any> {
 }
 
 /**
- * Releases a database connection.
+ * Releases a database connection. Returns nil. Kabel replicas retire resources asynchronously; use datahike.kabel.connector/await-release! after the final release to join cleanup before reconnecting.
  */
 export function release(conn: Connection): Promise<null>;
 export function release(conn: Connection, releaseAll: any): Promise<null>;
@@ -276,7 +304,7 @@ export function since(...args: unknown[]): Promise<any> {
 }
 
 /**
- * Applies transaction to the database and updates connection. Blocks until committed. The map form accepts :tx-options {:allow-index-backfill? true} to permit index/uniqueness backfill for this transaction only; it does not change the database config. WARNING: Do not call from listener callbacks or transaction functions — use transact! instead to avoid deadlocks.
+ * Applies transaction to the database and updates connection. Blocks until committed. The map form accepts :tx-options {:allow-index-backfill? true} to permit index/uniqueness backfill for this transaction only; it does not change the database config. :track-dependencies enrolls snapshot-local dependency selectors; see datahike.dependency-tracking. WARNING: Do not call from listener callbacks or transaction functions — use transact! instead to avoid deadlocks.
  */
 export function transact(arg0: Connection, arg1: Transaction[] | WithArgs): Promise<TransactionReport>;
 export function transact(...args: unknown[]): Promise<any> {

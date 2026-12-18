@@ -6,6 +6,298 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- Async `commit-as-db`, `branch-as-db` and branch history now await cold schema metadata, enabling immutable snapshot reads on async-only stores such as IndexedDB. (0.8.NNNN, [#1291])
+
+- **`:db.type/bigint` indexes order by value on ClojureScript** — a
+  JavaScript BigInt, which `:db.type/bigint` holds on ClojureScript and fress
+  reads a JVM BigInteger as, had no order of its own in `compare-value` and
+  was ranked by a hash that changes on every call, so its AVET order and
+  lookups were not stable. BigInts are now ordered by value, numbers among
+  them, and datoms holding one hash by value. (0.8.NNNN, [#1290])
+
+- **Commit-graph dump** — *Experimental.* `export-graph-dump` writes every
+  retained commit of a store — all branches, merges and pinned commits — as
+  its difference to one exported parent, read from the commits' own trees,
+  for Datahike 0.9 to import; there is no graph import in 0.8, and
+  `import-db` refuses such a dump by name. Each commit's running digest is
+  checked against a digest of its own nodes, and `verify-graph-dump` checks
+  a dump against its source store. JVM and persistent-sorted-set indexes only.
+  `:db.type/store-ref` objects are not carried: such stores are refused unless
+  exported with `:store-refs :external`.
+  See [The commit-graph dump](doc/migration.md#the-commit-graph-dump-for-datahike-09).
+  (0.8.NNNN, [#1286])
+
+- **Query statistics** — `query-stats` now returns only the public fields
+  `:query`, `:ret`, `:stats`, `:consts`, `:rules` and, when present,
+  `:count-fns?` and `:fn-counts`. Code that inspects additional execution
+  context keys should stop relying on them. (0.8.NNNN, [#1285])
+
+- **TypeScript pull options** — `PullOptions.eid` now accepts a single
+  `EntityId`. For multiple entities, change the options type to
+  `PullManyOptions` and pass `pullMany(db, { selector, eids: ids })`.
+  The positional form `pullMany(db, selector, ids)` is unchanged.
+  (0.8.NNNN, [#1285])
+
+- **Named query sources** — Source-qualified logical clauses now enforce
+  repeated variables in both list and vector form. For example,
+  `[$old not [?e :friend ?e]]` excludes only self-links. (0.8.NNNN, [#1285])
+
+- **Temporal queries** — Date-based `as-of` and `since` queries now respect
+  backdated transactions, including joins and `get-else`. When matching
+  transactions do not form a contiguous prefix or the timestamp log has
+  gaps, some joins can take longer. Queries combining
+  a filtered source with another database honor the filter on both hosts.
+  (0.8.NNNN, [#1285])
+
+- **Suspendable ClojureScript reads** — *Experimental.* Embedded callers can
+  pass `:sync? false` on the request map for `q`, `pull` and `pull-many` to
+  await cold index pages. This includes ordered bindings, disjunction,
+  negation, recursive rules with caller inputs and named sources, nested
+  queries and pulls, and reads through filtered, history, as-of, since
+  and valid-time views.
+  Applying `as-of` outside `valid-at` is rejected even after composing
+  filters or clearing markers.
+  See [supported reads and current limits](doc/cljs-support.md#suspendable-reads-experimental).
+  (0.8.NNNN, [#1285])
+
+- **Recursive rule calls** — Multi-source rule queries now handle lookup
+  inputs without passing unresolved vectors to entity scans. Intermediate
+  results respect constant arguments. A recursive call constrained to an
+  unreachable endpoint could previously return unrelated paths.
+  (0.8.NNNN, [#1285])
+
+- **Indexed predicate correctness** — Preserve `false` as an index bound
+  and check conflicting equality and range predicates on the same value.
+  When the projection drops the attribute, count distinct rows before
+  applying the query limit.
+  (0.8.NNNN, [#1285])
+
+- **Resumable streaming import** — *Experimental.* `import-db`,
+  `import-source` and `import-from-datomic!` take `:resume? true`: each batch
+  commits a small cursor in the same commit as its datoms, compare-and-set
+  against the previous position, and a later call with the same source and
+  options continues after the last batch that landed. A resumable import keeps
+  the source's transaction ids and needs a mapping that names every id (not
+  `:allocate`); a function, `ILookup` or `:xform` needs a `:resume-key`.
+  Refused up front for `:on-error :collect`, `:build-indexes?` and a dump the
+  import would have to sort first (`{:sort? false}`), and refused on resume
+  when the target was written to since the interruption. Calling a finished
+  import again re-verifies it. `:scratch-dir` moves the index build's spool and
+  sort runs, and the sort of an unsorted history dump, off the system temp
+  directory. See [Resuming an interrupted import](doc/migration.md#resuming-an-interrupted-import).
+  (0.8.NNNN, [#1128])
+
+- **The streaming import refuses an entity mapped at or above `tx0`** —
+  `:offset` over Datomic-sized ids dropped every entity datom silently; it is
+  now `:import/eid-above-tx0`, as on the index-build path, and
+  `import-from-datomic!` refuses `:offset` by name
+  (`:datomic/eids-offset-unsupported`). A partial `:eids` mapping that assigns
+  an id the importer had already allocated to another entity is refused
+  (`:import/eid-collision`) instead of merging the two. (0.8.NNNN, [#1128])
+
+- **Store credentials** — Each process opens storage with its own credentials.
+  HTTP and Kabel clients send a store UUID for protected stores. Register
+  the server's storage configuration with `:resolve-store` before using them.
+  The server applies `:initial-tx` once and omits it from create replies.
+  See [Store credentials](doc/http-routes.md#store-credentials). (0.8, [#1272])
+
+- **Negation in nested rules avoids unrelated joins** — `not` and `not-join`
+  now join only the relations that bind their variables. Crossing unrelated
+  relations multiplied rows in later rule calls and could exhaust the heap
+  with either query engine. Fixes [#1273]. (0.8, [#1274])
+
+- **Commits no longer record the connecting process's store credentials** —
+  every head and commit record stored the full config of the process that
+  wrote it, including its `:store` map (paths, hosts, users, a JDBC
+  `:password`, access keys) and its `:writer` (a remote writer's token). Anyone
+  who could read the store, or a replica synced from it, could read them. A
+  record, and a GC root copied from one, now keeps `:backend`, `:id` and the
+  compressor of `:store`, and drops `:writer`, `:remote-peer`,
+  `:search-cache-size` and `:store-cache-size`; the creation settings
+  connect checks and adopts are kept, and commit ids are unchanged. Connect on
+  earlier 0.8 releases already ignores the dropped keys, and records written
+  before this change open as before. Those records are immutable and keep
+  what they hold until garbage collection removes them, and replicas and
+  tiered caches copy them as they are, so rotate any
+  credentials that were passed inline in a store config. Database values sent
+  over Kabel are cleaned the same way since [#1270].
+  (0.8, [#1268])
+
+- **Kabel no longer sends the sender's store access details in database
+  values** — a database value or transaction report encoded for Kabel carried
+  the sending process's full config, so a server broadcasting transactions to
+  its clients, browsers included, sent them its own store config (paths,
+  credentials) and writer settings (tokens). The server's reply to a Kabel
+  create-database request also returned its store config. Both now carry the
+  same reduced config as a stored record. Peers look their store up by `[:config :store :id]`, which is
+  kept, and synced connection heads already take the client's own config.
+  Branch heads written before [#1268] still hold the old config and are synced
+  as they are until the branch commits again. Creating a database over Kabel
+  still sends the client's store config to the server, on purpose. Rotate
+  credentials and writer tokens that a server's config held inline.
+  (0.8, [#1270])
+
+- The relational query engine terminates on finite left-recursive reachability
+  queries, including cyclic graphs and rules with required inputs. Positive
+  recursive rules over datom patterns share answers between recursive calls.
+- Changing an attribute from cardinality-many to cardinality-one preserves
+  the original transaction of each surviving assertion in history, including
+  when the value is overwritten in the same transaction as the schema change.
+  Previously lost assertions cannot be reconstructed. ([#1135])
+
+- Both query engines reject user rules named `not`, `not-join`, `or`,
+  `or-join`, or `and`. Rename the rule and its calls to a name such as
+  `app/not`.
+
+- Renaming an attribute in an `:attribute-refs?` database retires its old
+  name for map and vector transactions. Its entity ID, values and indexes
+  follow the new name. A new attribute can take the retired name in the same
+  transaction. Existing snapshots retain the names they recorded.
+  [#972](https://github.com/replikativ/datahike/issues/972)
+
+- Attribute-reference databases now include their initial system datoms in
+  `:hash`. Opening an older database recovers the missing contribution from
+  its stored system schema. The next commit persists the corrected hash.
+  [#943](https://github.com/replikativ/datahike/issues/943)
+
+- A keyword from a query input, stored value, or scalar function can name an
+  entity in a later pattern. Projection keeps the original binding. For
+  example, `[?e :color-key ?k] [?k :db/ident ?ident]` can return
+  `[:color/red :color/red]`. [#1241](https://github.com/replikativ/datahike/pull/1241)
+
+- **A much smaller JVM classpath** — the default classpath a library user
+  resolves drops from 66 jars (36.8 MB) to 57 (11.2 MB). The ClojureScript
+  compiler and Closure (~25 MB) no longer arrive: konserve 0.9.416, hasch,
+  superv.async, geheimnis, incognito and kabel 0.3.146 keep it out of their
+  runtime dependencies. ClojureScript-only libraries (`cljs-cache`,
+  `transit-cljs`, and konserve's `cljs-node-io` and fress) stay runtime
+  dependencies, so ClojureScript consumers declare nothing new; on the JVM
+  they are a few KB that nothing loads. transit's msgpack codec and JUnit
+  (now test-only; the jar no longer ships the Java API's test classes) are
+  gone: JVM code that writes or reads transit's `:msgpack` format adds
+  `org.msgpack/msgpack-core`. The standalone server's classpath loses the
+  compiler too. (0.8, [#1095], [#1240])
+- **A one-value input no longer widens an attribute variable, and a fraction
+  is no entity id** — two wrong answers from rebinding a cached plan with a
+  one-row input. `[?e ?a ?v]` with `?a` bound by a one-element collection,
+  tuple or relation returned every attribute of `?e`: the plan had chosen a
+  scan over all attributes, and writing the value into the clause afterwards
+  did not narrow it. And a number in entity position was seeked as a long, so
+  `1.0` or `1.50M` found entity 1. Both now leave the query to the relation
+  path, which answers as the relational engine and Datomic do. (0.8, [#1239])
+- **The search cache works with core.cache 1.2** — core.cache 1.2's
+  `lookup-or-miss` caches a delay and hands it to the cache's `miss`, and
+  datahike's LRU search cache counted that delay: every cached search failed
+  with "count not supported on this type: Delay" once core.cache 1.2 was on
+  the classpath (as it can be, transitively). It now counts what the delay
+  delivers. (0.8, [#1237])
+- **Dependency security round** — the HTTP server (`datahike-http-server`
+  and the `:http-server` alias) moves to ring 1.15.6, which brings Jetty
+  12.1.14 (CVE-2026-10050 and three moderate advisories), and logback 1.5.38;
+  jsonista 1.0.2 moves Jackson to 2.22.3 for every consumer. (0.8, [#1237])
+- **Removed: `datahike.query/*fold-scalar-ins*` and
+  `datahike.query.execute/*prepared-execution*`** — the escape hatch kept while
+  value-free scalar inputs settled ([#1167]). A scalar `:in` value now always
+  stays a binding and is executed prepared; only a value that shapes the plan
+  (a function, a variable in attribute position) is still written into the
+  clauses. With the hatch on, a value that cannot be an entity matched as a
+  wildcard (`[?x :name ?n]` with `"alice"` returned every value of every
+  attribute) and `=`-equal values such as `1020` and `1020N` shared a cached
+  plan. Code that binds either var must drop the binding. (0.8, [#1238])
+- **An ident passed through `:in` names its entity, as in Datomic** —
+  `[:find ?e :in $ ?i :where [?e :ref-attr ?i]]` with `:an/ident` returned
+  nothing, on both engines, while the literal `[?e :ref-attr :an/ident]`
+  matched. A keyword input now resolves to the entity it names where a pattern
+  expects an entity (entity and tx positions, a ref attribute's value), for
+  scalar, collection and relation bindings and through rules, and the variable
+  keeps the keyword in results. Elsewhere (a keyword attribute's value, a
+  predicate) it stays a keyword. Under `:attribute-refs?` the relational
+  engine now also resolves a lookup ref passed for a ref attribute's value.
+  (0.8, [#75], [#1236])
+- **A `not` comparing its own variable with an outer one now excludes rows** —
+  in `[?e :x/lim ?l] (not [?e :x/val ?v] [(= ?v ?l)])`, the planner treated the
+  negation's local `?v` as already bound, ran the predicate before the pattern
+  that binds it, and so excluded nothing. This returned silently wrong results
+  in the default configuration whenever the outer variable came from a
+  pattern, a function or `:in`. The body is now planned with only the
+  variables bound outside it; the relational engine was already correct.
+  (0.8, [#938], [#1234])
+- **Connect no longer refuses a store over an unknown or longer version** — a
+  dependency loaded from a git or `:local/root` checkout has no version, and
+  `nil` compared as older than any release, so such a setup could not open a
+  store written by released konserve or persistent-sorted-set. Versions were
+  also compared as strings, which would have refused a store written by
+  konserve 0.9.999 once konserve 0.9.1000 is loaded. An unknown version now
+  never reads as older, and versions compare by their numbers. (0.8, [#902])
+- **An attribute that still has data can no longer be removed under
+  `:attribute-refs?`** — `[:db/retractEntity [:db/ident :name]]` (or retracting
+  its `:db/ident`) succeeded on an attribute with datoms, leaving them under an
+  id no schema describes: queries by the attribute found nothing and
+  `pull '[*]` threw "Attribute ref not found". The same happened when the
+  transaction handed the ident to another entity. An attribute entity that
+  loses its ident must now have no current or history datoms; retract the
+  data first (on a database without history), or migrate it to a new
+  attribute. Renaming stays allowed. (0.8, [#532], [#1235])
+- **Online GC is refused where it loses data, and deprecated** — online GC
+  frees the nodes a commit replaced, but a database that keeps commit records
+  (`:commit-graph?`, on by default) or fuses index roots
+  (`:fuse-index-roots?`) still names them: older commits then read another
+  tree's datoms or fail, and with fused roots a later `gc-storage!` could
+  delete the live database. `create-database` and connect now refuse
+  `:online-gc {:enabled? true}` on such a database with `:online-gc-unsafe`,
+  and `online-gc!` skips it when called directly. Both settings are fixed at
+  creation, so existing databases switch online GC off — `:online-gc` is now
+  chosen per connect rather than compared with the stored config — and use
+  offline GC: `datahike.gc/start-background-gc!` with `:history-window-ms`
+  keeps the store bounded. Online GC stays available on databases created with
+  `:commit-graph? false` and without fused roots, warns that it is deprecated,
+  and is removed in 0.9. (0.8, [#1233])
+- **Purging history works on ClojureScript** — `:db.history.purge/before` called
+  the JVM's `Date.before`, so on Node and in the browser it failed with a
+  TypeError. It now uses the cross-platform date comparison, and the purge
+  tests run on Node too. (0.8, [#870])
+- **New databases compress with zstd.** A database created on a store that can
+  compress (file, JDBC, S3 and the other backends built on konserve's default
+  store, and tiered stores over them) records `{:type :zstd}` in its store
+  config and writes zstd from then on; connects adopt it, so configs need no
+  change. In the measurements behind this, a 1M-datom store took 55 MB instead
+  of 204 MB. Existing databases, memory and LMDB stores stay uncompressed, and
+  a compressor named in the store config (`:none` included) wins. zstd now
+  comes from the pure-Java zstd-java, on Jolt from the system libzstd and, in
+  ClojureScript, from the npm package `@replikativ/zstd`, so the npm package
+  now depends on it and needs Node
+  20.19 or 22.12 or newer. Older Datahike versions refuse a database created
+  by a newer one. See [storage backends](doc/storage-backends.md#compression).
+  (0.8, [#1224])
+- **`import-from-datomic!` builds indexes directly** — *Experimental.*
+  `{:build-indexes? true}` now works for a Datomic source end to end: the
+  ident-keyed `:schema` is derived from Datomic, and the entity ids default to
+  the new `dtm/partition-mapping`. It packs every source id exactly (the k-th id
+  of a partition gets the k-th id of its region), so the id space equals the
+  number of distinct source ids however the partitions interleave, and holds
+  about 1–2 bytes per id instead of a per-entity map. The import reads the
+  source at one basis-t (`{:basis-t t}` for an earlier one), and a mapping
+  passed in is checked against it, against the source's id bounds and against
+  the target's ids before anything is scanned or written. A caller mapping that
+  leaves a negative id unnamed is refused on that path (`:import/eid-below-e0`)
+  instead of being written as is. Not resumable yet. (0.8, [#1129])
+- **Datomic transaction ids follow their transaction** — a ref to a
+  transaction, a tuple's ref slot naming one, and a fact written later about a
+  past transaction used to land on a phantom entity on import, and the
+  streaming path still verified; the bulk path aborted. They now name the
+  transaction on every path. The generic index-build `:allocate` mapping also
+  put such facts on a new entity. (0.8, [#1129])
+- **A composite tuple's components keep their names.** A composite names its
+  components by ident in `:db/tupleAttrs`, which cannot change, and derives
+  its value through those names. Renaming a component, retracting its ident,
+  or handing its name to another attribute left the composite silently unset,
+  stale or derived from the wrong attribute; a dump then restored a ref
+  component's references as source ids. Each is now refused while the
+  composite exists, as is a composite naming the old name a rename left
+  behind. Datomic keeps such a composite derived through a rename; Datahike's
+  rule for old names is undecided, so it refuses until it is. A database that
+  renamed a component before this change keeps its broken composite.
+  (0.8, [#1223])
 - **Overwriting a `:db/noHistory` value no longer searches history.** Since
   [#1216] every overwrite or retraction of a `:db/noHistory` attribute in a
   database that keeps history searched the history index for the old value's
@@ -449,8 +741,9 @@ When something is added, it's typically marked *Experimental*. When the API cont
   collection input 0.72–0.98 ms → 0.26–0.43 ms. A range predicate against an
   input and a repeated value are unchanged. Inputs that shape the plan
   are still written in: a function, and a variable in attribute position.
-  `datahike.query/*fold-scalar-ins*` bound to `true` restores the old path for
-  comparison. Supersedes [#1161]; addresses [#1107].
+  `datahike.query/*fold-scalar-ins*` bound to `true` restored the old path for
+  comparison until it was removed in [#1238]. Supersedes [#1161]; addresses
+  [#1107].
 - **Breaking: a scalar input used inside `or-join` / `not-join` must be declared
   ([#1167]).** `(or-join [?e] [?e :name ?x] …)` with `?x` from `:in` used to
   see the input, because its value had been written into the clause. By the
@@ -989,6 +1282,52 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ### Notable fixes
 
+- **A failing connection watch no longer breaks the writer** — a watch added
+  to a connection with `add-watch` runs while the writer publishes a commit
+  that is already durable. When it threw, the committed transaction was
+  reported to its caller as failed and the writer shut down; an `Error` left
+  the callers of queued transactions waiting forever; and an exception typed
+  like a head conflict made a shared writer apply the transaction a second
+  time. The failure is now logged (`:datahike/connection-watch-error`) and the
+  commit stands. (0.8.NNNN, [#1295])
+- **`:max-batch` above 1024 is refused for a shared writer** — a shared
+  writer configured with a larger batch stopped answering under load, because
+  the commit loop's acknowledgements exceeded what core.async can hold. The
+  value is now rejected with `:invalid-writer-config-value` when the writer is
+  created. An exclusive writer is not affected. (0.8.NNNN, [#1295])
+- **A `false` identity resolves its entity** — an upsert through a
+  `:db.unique/identity` attribute whose value is `false` did not find the
+  entity holding it and failed with a uniqueness conflict instead.
+  (0.8.NNNN, [#1293])
+- **Explicit current-transaction valid-time windows are checked** —
+  `[:db/add :db/current-tx :db.valid/from …]` and `:db.valid/to` could leave
+  the transaction with `from >= to`, including by overriding a valid
+  `:tx-meta` window. Such a transaction is now rejected with
+  `:transact/invalid-valid-times-cross-tx`. (0.8.NNNN, [#1293])
+- **Asserted tuple values are validated however they are transacted** — a
+  heterogeneous tuple whose slots were all of the wrong type was accepted,
+  `:db/cas` and `:db.fn/cas` validated the expected value instead of the new
+  one (so a `nil` expected value was refused), and a typed tuple asserted as a
+  datom was not validated at all. Replaying recorded datoms that hold such an
+  invalid tuple is now rejected with `:transact/syntax`; retracting one still
+  works. (0.8.NNNN, [#1293])
+- **The first composite tuple applies to data in its own transaction** —
+  data written after the composite was declared, in the same transaction,
+  got no composite value and could not be found through it. This applied
+  whether the composite was declared by map, vector, compare-and-swap or raw
+  schema datom. (0.8.NNNN, [#1293])
+- **`:db.history.purge/before` keeps a reparented component** — a component
+  that had been retracted from one parent and asserted under another was
+  purged entirely, including its current datoms, because the old link fell
+  before the cutoff. A historical link no longer cascades. (0.8.NNNN, [#1293])
+- **`:db.history.purge/before` removes both halves of a same-transaction pair**
+  — a value added and retracted in one transaction that was stored as written
+  (one that also changed an attribute's ident or a secondary index) kept one
+  of its two history entries after the cutoff. (0.8.NNNN, [#1293])
+- **Transaction function arguments are passed as given** — arguments to
+  `:db.fn/call`, `:db.fn/call-with-tempids` and installed functions were read as an entity, attribute
+  and value, so a string argument was rejected as a tempid and
+  `:db/current-tx` was replaced by the transaction id. (0.8.NNNN, [#1293])
 - **A selective pattern keeps the scan against a collection input** — when a relation bound a variable of an entity group at run time, the engine re-chose the group's driving pattern by comparing the number of bound *keys* with the planned scan's estimated *rows*. A two-element collection on a low-cardinality attribute therefore displaced a constant that selected 15 rows and the query walked a third of the database: 40 ms instead of 0.7 ms on 300k entities, about 100 times slower than the relational engine. Candidates are now scored in rows, counted on the index. The cost was in executing the plan, not in making it. ([#1107], [#1165])
 - **A prepared query with a collection input seeks its scalar parameters** — with `*prepared-execution*` on (as the PostgreSQL wire server runs), a query with scalar parameters and a collection input, such as `name = $1 AND kind IN (...)`, fell back to the relation executor with the scalar values substituted into the patterns. The executor finds and prices a bound pattern through its variable, so the substituted pattern was priced at the whole attribute and a far less selective pattern took the scan: 63 ms instead of 0.2 ms on 300k entities. The fallback now keeps the pattern variables and binds only range bounds. ([#1166])
 - **Index subtree counts survive a write after a reconnect** — the first transaction after reopening a store left each index root with an unknown element count, and it was stored that way, so the query planner estimated from heuristics for that store from then on. Fixed in persistent-sorted-set 0.5.146, where a write on a tree whose nodes are still on disk now keeps the root's count. Stores already written this way are repaired when a connection with a local writer opens them: the counts are computed once and stored by its next transaction; a store that has its counts pays nothing for the check. Thanks to Mark Addleman for the report, the reproduction and the regression test. ([#1108], [#1164])
@@ -1368,6 +1707,24 @@ Thanks to all the contributors and the community for helping on this release. Sp
 - generalize interface to indices
 - integration factui/reactive?
 
+[#1272]: https://github.com/replikativ/datahike/pull/1272
+[#1270]: https://github.com/replikativ/datahike/pull/1270
+[#1268]: https://github.com/replikativ/datahike/pull/1268
+[#1237]: https://github.com/replikativ/datahike/pull/1237
+[#1095]: https://github.com/replikativ/datahike/issues/1095
+[#1240]: https://github.com/replikativ/datahike/pull/1240
+[#1234]: https://github.com/replikativ/datahike/pull/1234
+[#902]: https://github.com/replikativ/datahike/pull/902
+[#1235]: https://github.com/replikativ/datahike/pull/1235
+[#1236]: https://github.com/replikativ/datahike/pull/1236
+[#1239]: https://github.com/replikativ/datahike/pull/1239
+[#1238]: https://github.com/replikativ/datahike/pull/1238
+[#1233]: https://github.com/replikativ/datahike/pull/1233
+[#75]: https://github.com/replikativ/datahike/issues/75
+[#532]: https://github.com/replikativ/datahike/issues/532
+[#870]: https://github.com/replikativ/datahike/pull/870
+[#1224]: https://github.com/replikativ/datahike/pull/1224
+[#1129]: https://github.com/replikativ/datahike/pull/1129
 [#1210]: https://github.com/replikativ/datahike/pull/1210
 [#1212]: https://github.com/replikativ/datahike/pull/1212
 [#1213]: https://github.com/replikativ/datahike/pull/1213
@@ -1378,6 +1735,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1219]: https://github.com/replikativ/datahike/pull/1219
 [#1220]: https://github.com/replikativ/datahike/pull/1220
 [#1221]: https://github.com/replikativ/datahike/pull/1221
+[#1223]: https://github.com/replikativ/datahike/pull/1223
 [#1208]: https://github.com/replikativ/datahike/pull/1208
 [#1207]: https://github.com/replikativ/datahike/pull/1207
 [#1131]: https://github.com/replikativ/datahike/pull/1131
@@ -1536,6 +1894,8 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1123]: https://github.com/replikativ/datahike/pull/1123
 [#1112]: https://github.com/replikativ/datahike/issues/1112
 [#1105]: https://github.com/replikativ/datahike/issues/1105
+[#1128]: https://github.com/replikativ/datahike/pull/1128
+[#1135]: https://github.com/replikativ/datahike/pull/1135
 [#1196]: https://github.com/replikativ/datahike/pull/1196
 [#1126]: https://github.com/replikativ/datahike/pull/1126
 [#1125]: https://github.com/replikativ/datahike/pull/1125
@@ -1578,3 +1938,10 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1164]: https://github.com/replikativ/datahike/pull/1164
 [#1166]: https://github.com/replikativ/datahike/pull/1166
 [#1203]: https://github.com/replikativ/datahike/pull/1203
+[#1273]: https://github.com/replikativ/datahike/issues/1273
+[#1274]: https://github.com/replikativ/datahike/pull/1274
+[#1286]: https://github.com/replikativ/datahike/pull/1286
+[#1291]: https://github.com/replikativ/datahike/pull/1291
+[#1290]: https://github.com/replikativ/datahike/pull/1290
+[#1293]: https://github.com/replikativ/datahike/pull/1293
+[#1295]: https://github.com/replikativ/datahike/pull/1295

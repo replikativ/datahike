@@ -459,7 +459,10 @@
    same-transaction pair replaced by its net effect and every retraction of an
    absent value left out. See `net-same-tx-pairs`."
   [db run]
-  (let [events (partition-by d/datom-tx run)
+  ;; HHT stores the signed transaction field: a retraction can precede
+  ;; its older assertion in a single EAV run. Replay reasons in logical
+  ;; transaction order, independent of the physical index comparator.
+  (let [events (partition-by d/datom-tx (sort-by d/datom-tx run))
         pair?  (fn [event] (and (some d/datom-added event) (some (complement d/datom-added) event)))
         ^datahike.datom.Datom k (first run)]
     (loop [events events, present? false, out []]
@@ -518,7 +521,7 @@
 
    A retraction of a value that is absent at that point is left out too. A
    history can hold one without the assertion before it: an attribute narrowed
-   from cardinality many to one keeps its earlier values' assertions only in
+   from cardinality many to one on older versions kept its earlier assertions only in
    the current index, a value written under `:db/noHistory` before #1217 had
    none, and `:db.history.purge/before` removes an assertion older than its
    cutoff while keeping a later retraction. An import cannot store a
@@ -529,8 +532,8 @@
    in `:eavt`. They are told apart as the index does (`same-eav?`), not with
    `=`: a `##NaN`, or a tuple holding bytes, read back from a store is not `=`
    to itself, and its retraction would start a group of its own. A value without a
-   pair or absent retraction is passed on as it came, so a history without any
-   costs one comparison per datom, and one with a few pays for those few."
+   pair, absent retraction or inversion of logical transaction order is passed
+   on as it came. Only affected runs need chronological normalization."
   [db]
   (fn [rf]
     (let [run   #?(:clj (java.util.ArrayList.) :cljs (array))
@@ -560,11 +563,12 @@
                  #?(:clj (.add ^java.util.ArrayList run dm) :cljs (.push run dm)) acc)
              (let [p (at (dec n))]
                (if (same-eav? p dm)
-                 (do (when (if (== (d/datom-tx p) (d/datom-tx dm))
-                             ;; a same-transaction pair
-                             (not= (d/datom-added p) (d/datom-added dm))
-                             ;; a retraction after a retraction
-                             (not (or (d/datom-added p) (d/datom-added dm))))
+                 (do (when (or (> (d/datom-tx p) (d/datom-tx dm))
+                               (if (== (d/datom-tx p) (d/datom-tx dm))
+                                 ;; a same-transaction pair
+                                 (not= (d/datom-added p) (d/datom-added dm))
+                                 ;; a retraction after a retraction
+                                 (not (or (d/datom-added p) (d/datom-added dm)))))
                        (vreset! odd? true))
                      #?(:clj (.add ^java.util.ArrayList run dm) :cljs (.push run dm))
                      acc)
@@ -796,7 +800,9 @@
     ;; keyword-attribute dump, where `ident-timeline` is empty by construction —
     ;; see its docstring on why applying one there would be wrong).
      (let [tl (dump-timeline db history?)]
-       (cond-> {} (seq tl) (assoc :ident-timeline tl))))))
+       (cond-> {}
+         (seq tl) (assoc :ident-timeline tl)
+         (and (seq tl) (:sort? opts)) (assoc :schema-order :release-idents-first))))))
 
 ;; ---------------------------------------------------------------------------
 ;; sizes and names
@@ -1066,6 +1072,16 @@
       (throw (ex-info (str "Not a datahike dump: " (pr-str source) " has " manifest-key " = "
                            (pr-str v) ", which is not a format version.")
                       {:error :import/not-a-dump :source source :found v})))
+    ;; Before the version test, so the refusal names what the dump is.
+    (when (= :graph-dump (get manifest :datahike.migrate/dump-kind))
+      (throw (ex-info (str (pr-str source) " is a commit-graph dump (format version " v
+                           ", written by export-graph-dump). Datahike 0.9 imports it; "
+                           "0.8 has no graph import. Check it with verify-graph-dump.")
+                      {:error :import/unsupported-format-version
+                       :dump-kind :graph-dump
+                       :source source
+                       :found v
+                       :supported format-version})))
     (when (> (long v) (long format-version))
       (throw (ex-info (str "Dump format version " v " is newer than this datahike "
                            "understands (" format-version "). Upgrade datahike to import it; "

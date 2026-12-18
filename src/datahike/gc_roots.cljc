@@ -71,9 +71,8 @@
             #?(:clj  [superv.async :refer [go-try- <?-]]
                :cljs [superv.async :refer-macros [go-try- <?-]])
             #?(:clj  [clojure.core.async :refer [go-loop <! alts! timeout chan close!]]
-               :cljs [clojure.core.async :refer [<! alts! timeout chan close!]]))
-  #?(:clj  (:import [java.util Date])
-     :cljs (:require-macros [clojure.core.async :refer [go-loop]])))
+               :cljs [clojure.core.async :refer [<! alts! timeout chan close! go-loop]]))
+  #?(:clj  (:import [java.util Date])))
 
 (def registry-key
   "The one mutable key: `{id entry}`."
@@ -225,7 +224,10 @@
                           ;; record must not force every reader to guard nil.
                           (nil? (:datahike/created-at m)) (assoc :datahike/created-at stamp)
                           (nil? (:datahike/updated-at m)) (assoc :datahike/updated-at stamp))))
-        (cond-> (not= :ref kind) (update :meta dissoc :datahike/parents)))))
+        (cond-> (not= :ref kind) (update :meta dissoc :datahike/parents))
+        ;; A copy of a commit written by an earlier release would carry its
+        ;; writer's store credentials into a fresh key.
+        (cond-> (contains? record :config) (update :config ds/config->stored)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Lifecycle
@@ -337,7 +339,10 @@
    ;; record by VALUE, and two index trees holding the same datoms compare
    ;; equal even when their node addresses differ — without the stamp, a
    ;; rewritten checkpoint could look unchanged and its new nodes go unwalked.
-   (k/assoc (:store db) (record-key id) (assoc record :datahike.gc/rev (new-id)) opts)))
+   (k/assoc (:store db) (record-key id)
+            (cond-> (assoc record :datahike.gc/rev (new-id))
+              (contains? record :config) (update :config ds/config->stored))
+            opts)))
 
 (defn release!
   "Drop root `id`. Its record becomes ordinary garbage. Idempotent."
@@ -355,7 +360,12 @@
    `:gc/root-lost` (including an entry missing at start) the loop stops and
    calls `on-lost` (if given) with the exception — the consumer must then
    abandon its work. Prefer renewing from the consumer's own loop where it has
-   one; this exists for consumers that do not."
+   one; this exists for consumers that do not.
+
+   The stop function returns a channel that closes when the loop has ended:
+   a lookup or renewal already in flight completes first. Wait on it before
+   releasing the root, or that last step can find the root gone and report
+   it lost."
   [db id {:keys [interval-ms on-lost]}]
   (let [stop (chan)
         fail! (fn [e]
@@ -369,19 +379,20 @@
                                      :cljs (.-message e))
                            :error-type (:type (ex-data e))})
                 (when on-lost (on-lost e)))]
-    (go-loop [interval interval-ms]
-      (if (nil? interval)
+    (let [done
+          (go-loop [interval interval-ms]
+            (if (nil? interval)
         ;; First pass: derive the cadence from the entry itself.
-        (let [reg (<! (roots (:store db) {:sync? false}))]
-          (if (instance? #?(:clj Throwable :cljs js/Error) reg)
-            (fail! reg)
-            (if-let [entry (get reg id)]
-              (recur (quot (or (:ttl-ms entry) DEFAULT_TTL_MS) 3))
-              (fail! (ex-info (str "GC root " id " is gone.") {:type :gc/root-lost :id id})))))
-        (let [[_ port] (alts! [stop (timeout interval)])]
-          (when-not (= port stop)
-            (let [res (<! (renew! db id {:sync? false}))]
-              (if (instance? #?(:clj Throwable :cljs js/Error) res)
-                (fail! res)
-                (recur interval)))))))
-    (fn stop-renewal! [] (close! stop) nil)))
+              (let [reg (<! (roots (:store db) {:sync? false}))]
+                (if (instance? #?(:clj Throwable :cljs js/Error) reg)
+                  (fail! reg)
+                  (if-let [entry (get reg id)]
+                    (recur (quot (or (:ttl-ms entry) DEFAULT_TTL_MS) 3))
+                    (fail! (ex-info (str "GC root " id " is gone.") {:type :gc/root-lost :id id})))))
+              (let [[_ port] (alts! [stop (timeout interval)])]
+                (when-not (= port stop)
+                  (let [res (<! (renew! db id {:sync? false}))]
+                    (if (instance? #?(:clj Throwable :cljs js/Error) res)
+                      (fail! res)
+                      (recur interval)))))))]
+      (fn stop-renewal! [] (close! stop) done))))

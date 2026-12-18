@@ -1,8 +1,10 @@
 (ns ^:no-doc datahike.query
-  #?(:cljs (:require-macros [datahike.query :refer [basic-index-selector make-vec-lookup-ref-replacer some-of substitution-expansion]]))
+  #?(:cljs (:require-macros [datahike.query :refer [basic-index-selector make-vec-lookup-ref-replacer substitution-expansion]]))
   (:require
    [#?(:cljs cljs.reader :clj clojure.edn) :as edn]
    [clojure.set :as set]
+   [is.simm.partial-cps.async :as pa #?@(:cljs [:refer [await] :refer-macros [async async+sync]]
+                                         :clj [:refer [async+sync]])]
    [clojure.walk :as walk]
    [datahike.datom :as datom]
    [datahike.db.interface :as dbi]
@@ -20,12 +22,15 @@
    [datalog.parser.impl.proto :as dpip]
    [datalog.parser.pull :as dpp]
    #?(:cljs [datalog.parser.type :refer [Aggregate BindColl BindIgnore BindScalar BindTuple Constant
-                                         FindColl FindRel FindScalar FindTuple PlainSymbol Pull
+                                         FindColl FindRel FindScalar FindTuple PlainSymbol Pull Pattern Predicate Function And Or Not
                                          RulesVar SrcVar Variable]])
    [datahike.constants :as const]
    [datahike.query.cancel :as qcancel]
    [datahike.query.resource :as resource]
+   [datahike.query.rule-table :as rule-table]
    [datahike.query.relation :as rel]
+   [datahike.query.ir :as ir]
+   [datahike.query.estimate :as estimate]
    [datahike.query.plan :as plan]
    [datahike.query.analyze :as analyze]
    [datahike.query.resolve :as qr]
@@ -54,7 +59,7 @@
                    [datahike.db DB AsOfDB SinceDB HistoricalDB]
                    [datahike.query.relation Relation]
                    [datalog.parser.type Aggregate BindColl BindIgnore BindScalar BindTuple Constant
-                    FindColl FindRel FindScalar FindTuple PlainSymbol Pull
+                    FindColl FindRel FindScalar FindTuple PlainSymbol Pull Pattern Predicate Function And Or Not
                     RulesVar SrcVar Variable]
                    [java.util Date Map HashSet HashSet]
                    [java.util.concurrent Executors ScheduledExecutorService ThreadFactory TimeUnit])))
@@ -83,8 +88,8 @@
   "The ambient query deadline in milliseconds. nil means no limit. A query's
    own :timeout may shorten this limit but cannot extend it.
 
-   JVM only in practice: on ClojureScript a query runs synchronously, so
-   the `js/setTimeout` below cannot fire before the query returns."
+   CLJS checks elapsed time during execution and arms a timer while
+   an asynchronous request may be waiting on storage."
   nil)
 
 (def ^:dynamic ^:private *query-cancel* nil)
@@ -154,20 +159,31 @@
         limits (remove nil? [*query-timeout-ms* query-timeout map-timeout])]
     (when (seq limits) (apply min limits))))
 
+#?(:cljs
+   (defn- elapsed-deadline [ms start]
+     (when (some? ms)
+       (let [expired (volatile! nil)]
+         (reify IDeref
+           (-deref [_]
+             (or @expired
+                 (let [elapsed (- (js/performance.now) start)]
+                   (when (>= elapsed ms)
+                     (vreset! expired {:type :datahike/query-timeout
+                                       :timeout-ms ms :elapsed-ms (long elapsed)}))))))))))
+
 (defn- run-with-query-timeout [query-map f]
   (let [timeout-ms (effective-query-timeout query-map)
-        timeout-cell (when (some? timeout-ms) (volatile! nil))
-        started #?(:clj (System/nanoTime) :cljs (.now js/Date))
-        fire! (fn []
-                (vreset! timeout-cell
-                         {:type :datahike/query-timeout
-                          :timeout-ms timeout-ms
-                          :elapsed-ms #?(:clj (long (/ (- (System/nanoTime) started) 1000000))
-                                         :cljs (long (- (.now js/Date) started)))}))
-        scheduled #?(:clj (when timeout-cell
-                            (.schedule query-timeout-scheduler
-                                       ^Runnable fire! (long timeout-ms) TimeUnit/MILLISECONDS))
-                     :cljs (when timeout-cell (js/setTimeout fire! timeout-ms)))
+        #?@(:clj [timeout-cell (when (some? timeout-ms) (volatile! nil))
+                  started (System/nanoTime)
+                  fire! (fn []
+                          (vreset! timeout-cell
+                                   {:type :datahike/query-timeout
+                                    :timeout-ms timeout-ms
+                                    :elapsed-ms (long (/ (- (System/nanoTime) started) 1000000))}))
+                  scheduled (when timeout-cell
+                              (.schedule query-timeout-scheduler
+                                         ^Runnable fire! (long timeout-ms) TimeUnit/MILLISECONDS))]
+            :cljs [timeout-cell (elapsed-deadline timeout-ms (js/performance.now))])
         cancel (combined-cancel [(:cancel query-map) timeout-cell *query-cancel*])]
     (try
       (binding [*query-cancel* cancel
@@ -175,12 +191,13 @@
                 ;; is reached as `(reduce rel/hash-join (:rels ctx))`,
                 ;; with no room to pass the context down.
                 qcancel/*cancel* cancel]
+        #?(:cljs (check-cancel! cancel))
         (let [result (f (assoc query-map :cancel cancel))]
           (check-cancel! cancel)
           result))
       (finally
         #?(:clj (when scheduled (.cancel scheduled false))
-           :cljs (when scheduled (js/clearTimeout scheduled)))))))
+           :cljs nil)))))
 
 (declare -collect collect -resolve-clause resolve-clause raw-q)
 
@@ -270,21 +287,31 @@
        (symbol? (first clause))
        (= \$ (first (name (first clause))))))
 
-(defn- data-pattern-clause?
-  "`[e a v tx added]`, possibly with a lookup ref in e. A function/predicate
-   clause `[(f ?x) ?y]` has a seq head and is excluded."
-  [clause]
-  (and (vector? clause)
-       (not (seq? (first clause)))))
-
 (defn- constant-output-clause?
   "A scalar constant output is an equality constraint. Vectors remain binding
    forms; quoted collections are constants. Do not walk into call arguments."
   [clause]
   (and (sequential? clause) (= 2 (count clause)) (seq? (first clause))
+       (symbol? (ffirst clause))
        (let [out (second clause)]
          (or (analyze/quote-form? out)
              (and (not (symbol? out)) (not (sequential? out)))))))
+
+(defn- named-clause-head? [head]
+  (and (symbol? head)
+       (not (analyze/free-var? head))
+       (not= '_ head)
+       (not= \$ (first (name head)))))
+
+(defn- source-clause-body
+  "Strip a source prefix. The head determines the body syntax, regardless
+   of whether the caller used a list or vector for the qualified clause."
+  [clause]
+  (let [body (rest clause)]
+    (if (named-clause-head? (first body)) (seq body) (vec body))))
+
+(def ^:private logical-clause-heads
+  '#{not not-join or or-join and})
 
 (defn- rule-call-args
   "The arguments of a rule call, or nil when `clause` is not one.
@@ -300,11 +327,8 @@
   (when (sequential? clause)
     (let [call (if (source-prefixed-clause? clause) (rest clause) clause)
           head (first call)]
-      (when (and (symbol? head)
-                 (not (analyze/free-var? head))
-                 (not= '_ head)
-                 (not= \$ (first (name head)))
-                 (not (#{'not 'not-join 'and 'or 'or-join} head)))
+      (when (and (named-clause-head? head)
+                 (not (logical-clause-heads head)))
         (vec (rest call))))))
 
 (defn- blank-rule-call? [clause]
@@ -329,8 +353,8 @@
               (constant-output-clause? clause) true
               (blank-rule-call? clause) true
               (repeated-var-rule-call? clause) true
-              (source-prefixed-clause? clause) (pattern-needs-rewrite? (vec (rest clause)))
-              (data-pattern-clause? clause)    (pattern-needs-rewrite? clause)
+              (source-prefixed-clause? clause) (where-needs-normalization? [(source-clause-body clause)])
+              (analyze/data-pattern? clause)  (pattern-needs-rewrite? clause)
               (and (seq? clause) (#{'not 'and 'or} (first clause)))
               (where-needs-normalization? (rest clause))
              ;; `(not-join [vars] body…)` / `(or-join [vars] branches…)` — the
@@ -415,7 +439,7 @@
   [clause]
   (when (and (vector? clause) (nil? (rule-call-args clause)))
     (let [off (if (source-prefixed-clause? clause) 1 0)]
-      (when (and (data-pattern-clause? (if (zero? off) clause (subvec clause 1)))
+      (when (and (analyze/data-pattern? (if (zero? off) clause (subvec clause 1)))
                  (> (count clause) (+ 4 off)))
         (let [x (nth clause (+ 4 off))]
           (when (analyze/free-var? x) x))))))
@@ -425,7 +449,7 @@
   [clause]
   (when (and (vector? clause) (nil? (rule-call-args clause)))
     (let [off (if (source-prefixed-clause? clause) 1 0)]
-      (when (data-pattern-clause? (if (zero? off) clause (subvec clause 1)))
+      (when (analyze/data-pattern? (if (zero? off) clause (subvec clause 1)))
         (filter analyze/free-var? (take 4 (drop off clause)))))))
 
 (defn- added-vars-to-separate
@@ -529,13 +553,13 @@
     (rewrite-rule-call clause fresh!)
 
     (source-prefixed-clause? clause)
-    (let [pattern (vec (rest clause))]
-      (if (and (data-pattern-clause? pattern) (pattern-needs-rewrite? pattern))
-        (let [[pattern' preds] (rewrite-pattern pattern fresh!)]
-          (cons (into [(first clause)] pattern') preds))
-        [clause]))
+    ;; Keep a logical body's fresh variables inside the named scope. For a
+    ;; rewritten pattern the generated equality uses only bound values.
+    (let [[body & preds] (normalize-where-clause (source-clause-body clause) fresh!)
+          src (first clause)]
+      (cons (if (seq? body) (cons src body) (into [src] body)) preds))
 
-    (data-pattern-clause? clause)
+    (analyze/data-pattern? clause)
     (if (pattern-needs-rewrite? clause)
       (let [[pattern' preds] (rewrite-pattern clause fresh!)]
         (cons pattern' preds))
@@ -600,7 +624,7 @@
    The head may be a list or, as CBOR and JSON clients send it, a vector."
   [head]
   (and (sequential? head)
-       (let [vs (filter query-var? (rest head))]
+       (let [vs (filter query-var? (analyze/rule-params head))]
          (not= (count vs) (count (distinct vs))))))
 
 (defn- normalize-rule-head
@@ -628,7 +652,10 @@
                       [(conj ps f) seen (conj extra [(list 'identity p) f])])
                     [(conj ps p) (conj seen p) extra]))
                 [[] #{} []]
-                (rest head))]
+                (analyze/rule-params head))
+        params (if-let [inputs (analyze/required-rule-params head)]
+                 (cons (subvec params 0 (count inputs)) (subvec params (count inputs)))
+                 params)]
     (into [(if (vector? head) (into [(first head)] params) (cons (first head) params))]
           (concat (rest rule) extra))))
 
@@ -741,32 +768,67 @@
 #?(:clj (declare ^:private key-has-bigdec?))
 (declare scale-sensitive-key)
 
+(defn- same-cached-form?
+  "Two equal cache keys can expose different types, metadata, or decimal scales
+   to query functions. Compare the original forms, including nested data."
+  [a b]
+  (or #?(:clj (identical? a b) :cljs (js/Object.is a b))
+      (cond
+        #?(:clj (not= (class a) (class b)) :cljs (not= (type a) (type b))) false
+        (let [ma (meta a) mb (meta b)]
+          (and (not (identical? ma mb))
+               (not (and (= ma mb) (same-cached-form? ma mb))))) false
+        ;; Host equality preserves decimal scale and the sign of floating zero.
+        #?@(:clj [(number? a) (.equals ^Object a b)]
+            :cljs [(number? a) false]) ; Object.is already compared JS numbers.
+        ;; Equal entries in the same order can still have different insertion
+        ;; and lookup behavior when the collection carries a custom comparator.
+        (and (sorted? a)
+             (not (identical? #?(:clj (.comparator ^clojure.lang.Sorted a) :cljs (-comparator a))
+                              #?(:clj (.comparator ^clojure.lang.Sorted b) :cljs (-comparator b))))) false
+        (not (coll? a)) (= a b)
+        ;; A function can observe the iteration order of equal maps and sets.
+        :else (loop [xs (seq a) ys (seq b)]
+                (cond
+                  (nil? xs) (nil? ys)
+                  (nil? ys) false
+                  (same-cached-form? (first xs) (first ys)) (recur (next xs) (next ys))
+                  :else false)))))
+
+;; Reuse the persistent value's cached hash. Check form on an equality hit,
+;; skipping shared subtrees, instead of copying a query or input on each call.
+(deftype QueryFormKey [value same-operands?]
+  #?(:clj Object :cljs IEquiv)
+  (#?(:clj equals :cljs -equiv) [_ other]
+    (and (instance? QueryFormKey other)
+         (identical? same-operands? (.-same-operands? ^QueryFormKey other))
+         (let [v (.-value ^QueryFormKey other)]
+           (or (identical? value v)
+               (and (= value v) (same-cached-form? value v)
+                    (or (nil? same-operands?) (same-operands? value v)))))))
+  #?@(:clj [(hashCode [_] (hash value))]
+      :cljs [IHash (-hash [_] (hash value))]))
+
+(deftype FormIdentity [value]
+  #?(:clj Object :cljs IEquiv)
+  (#?(:clj equals :cljs -equiv) [_ other]
+    (and (instance? FormIdentity other) (identical? value (.-value ^FormIdentity other))))
+  #?@(:clj [(hashCode [_] (System/identityHashCode value))]
+      :cljs [IHash (-hash [_] (hash value))]))
+
+(defn- memoized-form-analysis [k f]
+  (if-some [value (get @form-analysis-cache k)]
+    value
+    (let [value (f)]
+      (vswap! form-analysis-cache assoc k value)
+      value)))
+
 (defn- form-memo [k f]
-  ;; Clojure's =/hash on BigDecimal are scale-INSENSITIVE, so forms
-  ;; differing only in constant scale (1.0M vs 1.00M) would alias one
-  ;; memo entry. Canonicalize such keys with scale-sensitive-key. The
-  ;; bigdec presence check is itself memoized under the scale-insensitive
-  ;; key — that collision is harmless because scale variants answer it
-  ;; identically. CLJS has no BigDecimal.
-  #?(:clj
-     (let [k (if (if-some [clean? (get @form-analysis-cache [::bd-free k] nil)]
-                   clean?
-                   (let [clean? (not (key-has-bigdec? k))]
-                     (vswap! form-analysis-cache assoc [::bd-free k] clean?)
-                     clean?))
-               k
-               (scale-sensitive-key k))]
-       (if-some [v (get @form-analysis-cache k nil)]
-         v
-         (let [v (f)]
-           (vswap! form-analysis-cache assoc k v)
-           v)))
-     :cljs
-     (if-some [v (get @form-analysis-cache k nil)]
-       v
-       (let [v (f)]
-         (vswap! form-analysis-cache assoc k v)
-         v))))
+  ;; Scale variants have the same answer to the presence check itself.
+  (let [k #?(:clj (if (memoized-form-analysis [::bd-free k] #(not (key-has-bigdec? k)))
+                    k (scale-sensitive-key k))
+             :cljs k)]
+    (memoized-form-analysis k f)))
 
 (def ^:private extra-ks
   [:offset :limit :order-by :stats? :count-fns? :settings :cancel :timeout])
@@ -801,12 +863,7 @@
    a data pattern starts with a variable, `_`, a source or a constant, and a
    lookup ref with an attribute."
   [x]
-  (and (vector? x)
-       (let [h (first x)]
-         (and (symbol? h)
-              (not (analyze/free-var? h))
-              (not= '_ h)
-              (not= \$ (first (name h)))))))
+  (and (vector? x) (named-clause-head? (first x))))
 
 (defn- vector-call-error [form clause]
   (ex-info (str "A function call, predicate, rule call or not/or/and clause must be "
@@ -823,13 +880,16 @@
    recursively the bodies of not, not-join, and, or and or-join."
   [clause]
   (cond
+    (source-prefixed-clause? clause)
+    (check-clause-spelling! (source-clause-body clause))
+
     (vector? clause)
     (cond
       (vector-spelled-call? clause) (throw (vector-call-error clause clause))
       (vector-spelled-call? (first clause)) (throw (vector-call-error (first clause) clause)))
 
     (seq? clause)
-    (let [[h & more] (if (source-prefixed-clause? clause) (rest clause) clause)]
+    (let [[h & more] clause]
       (case h
         (not and or) (run! check-clause-spelling! more)
         (not-join or-join) (run! check-clause-spelling! (rest more))
@@ -865,6 +925,14 @@
     (when (and idx (sequential? args) (< idx (count args)))
       (check-rules-spelling! (nth (vec args) idx)))))
 
+(defn- normalize-query-form [form]
+  (let [form (if (string? form) (edn/read-string form) form)
+        form (if (= 'quote (first form)) (second form) form)
+        _ (run! check-clause-spelling! (raw-where-clauses form))
+        query (if (sequential? form) (dpi/query->map form) form)]
+    [(-> (apply dissoc query extra-ks) normalize-list-fn-clauses normalize-repeated-vars)
+     (extras-in-query query)]))
+
 (defn normalize-q-input
   "Turns input to q into a map with :query and :args fields.
    Also normalizes the query into a map representation."
@@ -873,37 +941,25 @@
         ;; (including the DB value); keying on the whole input would pin
         ;; database snapshots in the memo LRU and make every lookup hash
         ;; the argument values.
-        qform (or (and (map? query-input) (:query query-input)) query-input)
-        ;; Before the memo, which keys a list and a vector spelling as one.
-        ;; A string is its own spelling, so it is checked once it is read.
-        _     (when-not (string? qform)
-                (run! check-clause-spelling! (raw-where-clauses qform)))
-        query (form-memo
-               [::qnorm qform]
-               #(-> qform
-                    ((fn [q] (if (string? q)
-                               (let [q (edn/read-string q)]
-                                 (run! check-clause-spelling! (raw-where-clauses q))
-                                 q)
-                               q)))
-                    ((fn [q] (if (= 'quote (first q)) (second q) q)))
-                    ((fn [q] (if (sequential? q) (dpi/query->map q) q)))))
+        qform (if (map? query-input)
+                (or (:query query-input) (dissoc query-input :args))
+                query-input)
+        [query extras] (memoized-form-analysis (if (string? qform) qform (FormIdentity. qform))
+                                               #(normalize-query-form qform))
         args (if (and (map? query-input) (contains? query-input :args))
                (do (when (seq arg-inputs)
                      (log/warn :datahike/query-input-ignored {:query query}))
                    (:args query-input))
                arg-inputs)
         _    (check-rules-in-args! query args)]
-    (-> {:query (-> (apply dissoc query extra-ks)
-                    normalize-list-fn-clauses
-                    normalize-repeated-vars)
+    (-> {:query query
          ;; Rules ride in as the argument bound to `%`; normalise their
          ;; bodies too, or a self-join inside a rule stays wrong on BOTH
          ;; engines.
          :args (normalize-rules-in-args query args)}
         ;; Options may sit in the query itself, in either syntax. Explicit
         ;; options on an input envelope take precedence over nested options.
-        (merge (extras-in-query query))
+        (merge extras)
         (cond-> (map? query-input)
           (merge (select-keys query-input extra-ks)))
         ;; …except `:timeout`, where the envelope must not LOOSEN what
@@ -913,13 +969,16 @@
         ;; :timeout may shorten this limit but cannot extend it". The
         ;; plain merge let `{:query '[… :timeout 100] … :timeout 100000}`
         ;; run to completion.
-        (as-> m (let [a (:timeout (extras-in-query query))
+        (as-> m (let [a (:timeout extras)
                       b (when (map? query-input) (:timeout query-input))]
                   (if (and a b) (assoc m :timeout (min a b)) m)))
         auto-inject-built-in-rules)))
 
 (defn q [query & inputs]
-  (raw-q (normalize-q-input query inputs)))
+  #?(:cljs (if (and (map? query) (contains? query :query) (false? (:sync? query)))
+             (async (await (raw-q (assoc (normalize-q-input query inputs) ::async? true))))
+             (raw-q (normalize-q-input query inputs)))
+     :clj (raw-q (normalize-q-input query inputs))))
 
 (defn query-stats [query & inputs]
   (-> query
@@ -1340,6 +1399,9 @@
   (let [l (count xs)]
     (not= (take (/ l 2) xs) (drop (/ l 2) xs))))
 
+(defn- lookup-arg? [e]
+  (and (sequential? e) (= 2 (count e)) (keyword? (first e))))
+
 (defn- resolve-entity-arg
   "Resolve an entity argument that may be a lookup ref. Every other entity
    position in a query accepts one; `get-else`/`get-some` passed it straight to
@@ -1351,14 +1413,16 @@
    NOT reach `search`: a nil entity there matches every datom of the attribute
    and `first` wins, so a miss silently returned some other entity's value."
   [db e]
-  (if (and (sequential? e) (= 2 (count e)) (keyword? (first e)))
+  (if (lookup-arg? e)
     (or (dbu/entid db e) ::unresolvable)
     e))
 
-(defn- -get-else
-  [db e a else-val]
+(defn- check-default! [else-val]
   (when (nil? else-val)
-    (log/raise "get-else: nil default value is not supported" {:error :query/where}))
+    (log/raise "get-else: nil default value is not supported" {:error :query/where})))
+
+(defn- -get-else [db e a else-val]
+  (check-default! else-val)
   (let [e' (resolve-entity-arg db e)]
     (if (= ::unresolvable e')
       else-val
@@ -1366,18 +1430,21 @@
         (:v datom)
         else-val))))
 
-(defn- -get-some
-  [db e & as]
-  (reduce
-   (fn [_ a]
-     (when-some [datom (when-not (= ::unresolvable (resolve-entity-arg db e))
-                         (first (dbi/search db [(resolve-entity-arg db e) (translate-for db a)])))]
-       (let [a-ident (if (keyword? (:a datom))
-                       (:a datom)
-                       (dbi/ident-for db (:a datom) :error-on-missing))]
-         (reduced [a-ident (:v datom)]))))
-   nil
-   as))
+(defn- attribute-value [db datom]
+  [(if (keyword? (:a datom))
+     (:a datom)
+     (dbi/ident-for db (:a datom) :error-on-missing))
+   (:v datom)])
+
+(defn- -get-some [db e & attrs]
+  (when (seq attrs)
+    (let [eid (resolve-entity-arg db e)]
+      (when-not (= ::unresolvable eid)
+        (loop [xs attrs]
+          (when xs
+            (if-some [datom (first (dbi/search db [eid (translate-for db (first xs))]))]
+              (attribute-value db datom)
+              (recur (next xs)))))))))
 
 (defn- -missing?
   [db e a]
@@ -1405,34 +1472,34 @@
 (extend-protocol CollectionOrder
 
   #?(:clj Number :cljs number)
-  (-strictly-decreasing? [x more] (apply < x more))
-  (-decreasing? [x more] (apply <= x more))
-  (-strictly-increasing? [x more] (apply > x more))
-  (-increasing? [x more] (apply >= x more))
+  (-strictly-decreasing? [x more] (and #?@(:cljs [(every? number? more)]) (apply < x more)))
+  (-decreasing? [x more] (and #?@(:cljs [(every? number? more)]) (apply <= x more)))
+  (-strictly-increasing? [x more] (and #?@(:cljs [(every? number? more)]) (apply > x more)))
+  (-increasing? [x more] (and #?@(:cljs [(every? number? more)]) (apply >= x more)))
 
   #?(:clj Date :cljs js/Date)
   (-strictly-decreasing? [x more] #?(:clj (reduce (fn [res [d1 d2]] (if (.before ^Date d1 ^Date d2)
                                                                       res
                                                                       (reduced false)))
                                                   true (map vector (cons x more) more))
-                                     :cljs (apply < x more)))
+                                     :cljs (and (every? inst? more) (apply < x more))))
   (-decreasing? [x more] #?(:clj (reduce (fn [res [d1 d2]] (if (.after ^Date d1 ^Date d2)
                                                              (reduced false)
                                                              res))
                                          true (map vector (cons x more) more))
-                            :cljs (apply <= x more)))
+                            :cljs (and (every? inst? more) (apply <= x more))))
   (-strictly-increasing? [x more] #?(:clj (reduce (fn [res [d1 d2]] (if (.after ^Date d1 ^Date d2)
                                                                       res
                                                                       (reduced false)))
                                                   true (map vector (cons x more) more))
-                                     :cljs (apply > x more)))
+                                     :cljs (and (every? inst? more) (apply > x more))))
   (-increasing? [x more] #?(:clj (reduce (fn [res [d1 d2]] (if (.before ^Date d1 ^Date d2)
                                                              (reduced false)
                                                              res))
                                          true (map vector (cons x more) more))
-                            :cljs (apply >= x more)))
+                            :cljs (and (every? inst? more) (apply >= x more))))
 
-  #?(:clj Object :cljs object) ;; default
+  #?(:clj Object :cljs default)
   (-strictly-decreasing? [x more] (reduce (fn [res [v1 s2]] (if (neg? (compare  v1 s2))
                                                               res
                                                               (reduced false)))
@@ -1519,22 +1586,31 @@
   ([x y] (not (a= x y)))
   ([x y & more] (not (apply value= x y more))))
 
-(def built-ins {'=          value=, '== ==, 'not= value-not=, '!= value-not=, '< lesser?, '> greater?, '<= lesser-equal?, '>= greater-equal?, '+ +, '- -
-                '*          *, '/ /, 'quot quot, 'rem rem, 'mod mod, 'inc inc, 'dec dec, 'max -max, 'min -min
-                'zero?      zero?, 'pos? pos?, 'neg? neg?, 'even? even?, 'odd? odd?, 'compare datom/compare-value
-                'rand       rand, 'rand-int rand-int
-                'true?      true?, 'false? false?, 'nil? nil?, 'some? some?, 'not not, 'and and-fn, 'or or-fn, 'if if-fn
-                'complement complement, 'identical? identical?
-                'identity   identity, 'meta meta, 'name name, 'namespace namespace, 'type type
-                'vector     vector, 'list list, 'set set, 'hash-map hash-map, 'array-map array-map
-                'count      count, 'range range, 'not-empty not-empty, 'empty? empty, 'contains? contains?
-                'str        str, 'pr-str pr-str, 'print-str print-str, 'println-str println-str, 'prn-str prn-str, 'subs subs
-                're-find    re-find, 're-matches re-matches, 're-seq re-seq
-                '-differ?   -differ?, 'get-else -get-else, 'get-some -get-some, 'missing? -missing?, 'ground identity, 'before? lesser?, 'after? greater?
-                'tuple vector, 'untuple identity
-                'q q
-                'datahike.query/q q
-                #'datahike.query/q q})
+(def ^:private value-built-ins
+  ;; These operations depend on the keyed values and the query's database.
+  {'= value=, '== ==, 'not= value-not=, '!= value-not=, '< lesser?, '> greater?, '<= lesser-equal?, '>= greater-equal?
+   '+ +, '- -, '* *, '/ /, 'quot quot, 'rem rem, 'mod mod, 'inc inc, 'dec dec, 'max -max, 'min -min
+   'zero? zero?, 'pos? pos?, 'neg? neg?, 'even? even?, 'odd? odd?, 'compare datom/compare-value
+   'true? true?, 'false? false?, 'nil? nil?, 'some? some?, 'not not, 'and and-fn, 'or or-fn, 'if if-fn
+   'identity identity, 'meta meta, 'name name, 'namespace namespace, 'type type
+   'vector vector, 'list list, 'set set, 'hash-map hash-map, 'array-map array-map
+   'count count, 'range range, 'not-empty not-empty, 'empty? empty, 'contains? contains?, 'subs subs
+   '-differ? -differ?, 'get-else -get-else, 'get-some -get-some, 'missing? -missing?, 'ground identity
+   'before? lesser?, 'after? greater?, 'tuple vector, 'untuple identity})
+
+#?(:cljs
+   (defn ^:no-doc direct-q
+     "A query clause consumes values. Only the outer request selects suspension."
+     [query & inputs]
+     (raw-q (normalize-q-input query inputs))))
+
+(def built-ins
+  (let [read-q #?(:clj q :cljs direct-q)]
+    (merge value-built-ins
+           {'rand rand, 'rand-int rand-int, 'complement complement, 'identical? identical?
+            'str str, 'pr-str pr-str, 'print-str print-str, 'println-str println-str, 'prn-str prn-str
+            're-find re-find, 're-matches re-matches, 're-seq re-seq
+            'q read-q, 'datahike.query/q read-q, #'datahike.query/q read-q})))
 
 (def clj-core-built-ins
   "The functions a query may name without the caller binding
@@ -1616,7 +1692,7 @@
                      (+ (- v t) sum)))]
         (recur (next vs) t c)))))
 
-(def built-in-aggregates
+(def ^:private value-aggregates
   (letfn [(sum [coll]
             ;; Compensated for FLOATS, exact for everything else.
             ;; `(reduce + 0 coll)` over doubles loses terms that are
@@ -1656,17 +1732,31 @@
      'min            -min
      'max            -max
      'sum            sum
-     'rand           (fn
-                       ([coll] (rand-nth coll))
-                       ([n coll] (vec (repeatedly n #(rand-nth coll)))))
-     'sample         (fn [n coll]
-                       (vec (take n (shuffle coll))))
      'count          count
      'count-distinct (fn [coll] (count (distinct coll)))}))
 
+(def built-in-aggregates
+  (assoc value-aggregates
+         'rand (fn
+                 ([coll] (rand-nth coll))
+                 ([n coll] (vec (repeatedly n #(rand-nth coll)))))
+         'sample (fn [n coll] (vec (take n (shuffle coll))))))
+
 (defn parse-rules [rules]
-  (let [rules (if (string? rules) (edn/read-string rules) rules)] ;; for datahike.js interop
-    (group-by ffirst rules)))
+  (let [rules (if (string? rules) (edn/read-string rules) rules) ;; for datahike.js interop
+        groups (group-by ffirst rules)]
+    (doseq [name (keys groups)
+            :when (logical-clause-heads name)]
+      (log/raise "Rule name " name " is reserved for a logical clause. "
+                 "Rename the rule and its calls, for example to app/" name "."
+                 {:error :query/rules :rule name}))
+    (doseq [[name [branch & others]] groups
+            other others
+            :when (not= (analyze/rule-signature (first branch))
+                        (analyze/rule-signature (first other)))]
+      (log/raise "Inconsistent rule signature for " name
+                 {:error :query/rules :rule name}))
+    groups))
 
 ;; ============================================================================
 ;; Built-in bitemporal rules
@@ -1956,24 +2046,9 @@
         (reduce prod-rel
                 (map #(in->rel %1 %2) bindings values))))))
 
-(def ^:dynamic *fold-scalar-ins*
-  "When FALSE (the default), a scalar :in binding stays a binding: it becomes a one-row
-   relation, the where clauses keep the variable, and one cached plan serves every
-   value. The executor seeks and prices the pattern through that variable, from the
-   value actually bound.
-
-   When true, the value is written into the where clauses before planning, as it was
-   by default before. The plan cache key then contains the value, so every distinct
-   value plans again (0.6-1.0 ms measured, against 0.1-0.2 ms), and a pattern carrying
-   a literal is invisible to the execute-time choice of an entity group's driver.
-   Kept as an escape hatch while the default settles; bind it only to compare.
-
-   Function-valued bindings always fold: they are called in clause position and cannot
-   live in a relation."
-  false)
-
 (def ^:dynamic ^:private *structural-input-vars*
-  "Scalar :in vars that must be folded whatever *fold-scalar-ins* says; see resolve-ins."
+  "Scalar :in vars whose value is written into the clauses because it shapes the
+   plan (a variable in attribute position); see resolve-ins."
   #{})
 
 (defn resolve-in [context [binding value]]
@@ -1985,11 +2060,23 @@
          (instance? RulesVar (:variable binding)))
     ;; Merge user-supplied rules over the built-ins so consumers can
     ;; redefine `valid-at` etc. if they need to.
-    (update context :rules merge (parse-rules value))
+    (let [rules (merge (:rules context) (parse-rules value))]
+      (assoc context :rules rules ::tabled-rules (rule-table/tabled-rule-predicate rules)))
     (and (instance? BindScalar binding)
          (instance? Variable (:variable binding)))
-    (if (or *fold-scalar-ins* (fn? value)
-            (contains? *structural-input-vars* (get-in binding [:variable :symbol])))
+    ;; A scalar input stays a binding: a one-row relation, the clauses keep the
+    ;; variable, and one cached plan serves every value; the executor seeks and
+    ;; prices the pattern through the bound value (see
+    ;; execute/execute-plan-prepared). Only a value that shapes the plan is
+    ;; written into the clauses: a function, called in clause position, and a
+    ;; variable in attribute position.
+    (if (or (fn? value)
+            ;; only a value that can name an attribute: anything else (nil, a
+            ;; string) written into the attribute slot read as a wildcard there
+            (and (contains? *structural-input-vars* (get-in binding [:variable :symbol]))
+                 (or (keyword? value) (integer? value)
+                     ;; an attribute named by lookup ref, e.g. [:db/ident :name]
+                     (and (sequential? value) (= 2 (count value)) (keyword? (first value))))))
       (assoc-in context [:consts (get-in binding [:variable :symbol])] value)
       (update context :rels conj (in->rel binding value)))
 
@@ -2015,21 +2102,49 @@
     (update context :rels conj (in->rel binding value))))
 
 (defn- attribute-position-vars
-  "The variables that stand in ATTRIBUTE position of a data pattern anywhere in `where`."
+  "The variables that stand in ATTRIBUTE position of a data pattern anywhere in
+   `where`, walking clauses as clauses: into negations, disjunctions and `and`,
+   never into a predicate's or function's arguments, where a vector is data
+   (`[(some? [[:tag \"x\"] ?x])]` names no attribute). A variable a function
+   binds is left out: folding its value into the clauses would write it into
+   the function's output position too, which the parser refuses; it stays a
+   binding and unifies on the relation path."
   [where]
   (let [found (volatile! #{})
+        fn-bound (volatile! #{})
         src? (fn [x] (and (symbol? x) (= \$ (first (name x)))))]
-    (letfn [(walk [form]
+    (letfn [(pattern [form]
+              (let [a (second form)]
+                (when (and (symbol? a) (= \? (first (name a)))) (vswap! found conj a))))
+            (clause [form]
               (cond
-                (and (vector? form) (seq form) (not (sequential? (first form))))
-                (let [form (if (src? (first form)) (subvec form 1) form)
-                      a (second form)]
-                  (when (and (symbol? a) (= \? (first (name a)))) (vswap! found conj a)))
+                ;; a data pattern, its entity possibly an inline lookup ref
+                (analyze/data-pattern? form)
+                (pattern (if (src? (first form)) (subvec form 1) form))
 
-                (and (seq? form) (= 'quote (first form))) nil
-                (sequential? form) (run! walk form)))]
-      (run! walk where))
-    @found))
+                (and (seq? form) (src? (first form))) (clause (rest form))
+
+                (and (seq? form) ('#{not or and} (first form)))
+                (run! branch (rest form))
+
+                (and (seq? form) ('#{not-join or-join} (first form)))
+                (run! branch (drop 2 form))
+
+                ;; a function binding [(f …) out]: remember what it binds
+                (and (vector? form) (= 2 (count form)) (seq? (first form)))
+                (vswap! fn-bound into
+                        (filter #(and (symbol? %) (= \? (first (name %)))))
+                        (tree-seq coll? seq (second form)))
+
+                ;; predicates and rule calls: arguments are not clauses
+                :else nil))
+            (branch [form]
+              ;; an `or` branch may be a vector of clauses
+              (if (analyze/branch-group? form)
+                (run! clause form)
+                (clause form)))]
+      (run! clause where))
+    (reduce disj @found @fn-bound)))
 
 (defn resolve-ins
   "Bind the :in values. With `where`, a scalar input that names an ATTRIBUTE stays part
@@ -2044,8 +2159,7 @@
                #{})]
      (reduce resolve-in context (zipmap bindings values)))))
 
-;; Dynamic vars *lookup-attrs* and *implicit-source* are defined in datahike.query.relation
-;; Use rel/*lookup-attrs* and rel/*implicit-source* directly.
+;; Pattern comparison slots and the implicit source live in datahike.query.relation.
 
 ;; One implementation, in datahike.query.relation (see join-tuples).
 (def getter-fn rel/getter-fn)
@@ -2119,7 +2233,10 @@
                                           (.-e datom)))
                                (let [e (.-e ^datahike.datom.Datom datom)
                                      a (.-a ^datahike.datom.Datom datom)
-                                     a-kw (keyword (.-fqn ^clj a))  ; Extract from Keyword object
+                                     ;; a keyword is re-made from its fqn; under
+                                     ;; :attribute-refs? the attribute is a number
+                                     ;; and must stay one (it became nil)
+                                     a-kw (if (number? a) a (keyword (.-fqn ^clj a)))
                                      v (.-v ^datahike.datom.Datom datom)]
                             ;; tx is sign-encoded with the added flag (retraction => negative
                             ;; raw .-tx). Project the ABS tx (datom-tx) and read added from the
@@ -2233,36 +2350,7 @@
     [(update context :rels #(remove (fn [r] (some (fn [x] (identical? r x)) rels)) %)) production]))
 
 (defn -call-fn [context rel f args]
-  (let [sources (:sources context)
-        attrs (:attrs rel)
-        len (count args)
-        static-args (da/make-array len)
-        tuples-args (da/make-array len)]
-    (dotimes [i len]
-      (let [arg (nth args i)]
-        (if (symbol? arg)
-          ;; `contains?`, not truthiness: a constant of FALSE is a constant.
-          ;; Reading it as "no constant" fell through to the tuple-index
-          ;; branch, where the var has no column — so `[(= ?v ?f)]` with `?f`
-          ;; bound to false compared against nil and answered nothing, and
-          ;; `[(vector ?v ?f) ?o]` built `[true nil]`. Same class as the
-          ;; `idx->const` fold below.
-          (if (contains? (:consts context) arg)
-            (da/aset static-args i (get (:consts context) arg))
-            (if-some [source (get sources arg)]
-              (da/aset static-args i source)
-              (da/aset tuples-args i (get attrs arg))))
-          ;; (quote x) args unwrap to their constant — the only seq form
-          ;; allowed by analyze/check-fn-args. All other non-symbol args
-          ;; pass verbatim (vectors/maps/sets are data literals).
-          (da/aset static-args i (if (analyze/quote-form? arg) (second arg) arg)))))
-    (fn [tuple]
-      ;; TODO raise if not all args are bound
-      (dotimes [i len]
-        (when-some [tuple-idx (aget tuples-args i)]
-          (let [v (tget tuple tuple-idx)]
-            (da/aset static-args i v))))
-      (apply f static-args))))
+  (rel/tuple-call context (:attrs rel) f args))
 
 (defn filter-by-pred [context clause]
   (let [[[f & args]] clause
@@ -2282,20 +2370,152 @@
                                     (try (tuple-pred tuple)
                                          #?(:clj (catch ClassCastException _ false)
                                             :cljs (catch :default e
-                                                    (when (or (cancellation? e)
-                                                              (resource/limit-exceeded? e))
-                                                      (throw e))
-                                                    false))
+                                                    (rel/predicate-failure f e)))
                                          #?(:clj (catch IllegalArgumentException _ false))))]
                     (update production :tuples #(filter safe-pred %)))
                   (assoc production :tuples []))]
     (update context :rels conj new-rel)))
 
+#?(:cljs
+   (defn- forward-attribute? [a]
+     (and (keyword? a) (not= :db/id a) (not (dbu/reverse-ref? a)))))
+
+#?(:cljs
+   (defn- async-db-fn [f opts]
+     ;; Resolve each entity once. A missed lookup must never become an open
+     ;; EAVT bound. get-some stops at the first visible attribute, even false.
+     (fn [db e a & more]
+       (async
+        (when (= f 'get-else) (check-default! (first more)))
+        (let [eid (cond
+                    (dbu/numeric-entid? e) e
+                    (= f 'missing?) (when (or (number? e) (sequential? e) (keyword? e))
+                                      (await (dbu/lookup-entid db e nil opts)))
+                    (lookup-arg? e) (await (dbu/lookup-entid db e nil opts))
+                    :else (throw (ex-info "Unsupported asynchronous entity argument"
+                                          {:error :query/unsupported-async :function f})))
+              attrs (if (= f 'get-some) (cons a more) [a])
+              datom (when eid
+                      (loop [xs (seq attrs)]
+                        (when xs
+                          (let [a (first xs)
+                                reverse? (and (= 'missing? f) (keyword? a) (dbu/reverse-ref? a))
+                                _ (when-not (or (forward-attribute? a) reverse? (and (= 'missing? f) (= :db/id a)))
+                                    (throw (ex-info "Expected a query attribute"
+                                                    {:error :query/unsupported-async :attribute a})))
+                                attr (dbu/read-attribute db (if reverse? (dbu/reverse-ref a) a))
+                                ds (cond
+                                     (= :db/id a) [eid]
+                                     (nil? attr) nil
+                                     reverse? (await (execute/reverse-match db attr eid opts))
+                                     :else (await (dbi/datoms db :eavt [eid attr] (assoc opts :limit 1))))]
+                            (if (seq ds) (first ds) (recur (next xs)))))))]
+          (case f
+            get-else (if datom (:v datom) (first more))
+            get-some (when datom (attribute-value db datom))
+            ;; With an ignored binding, nil drops the row and true retains it.
+            missing? (when-not datom true)))))))
+
+(defn- finish-binding [context production binding rels]
+  (let [new-rel (if (empty? rels)
+                  (unify-rel production (empty-rel binding))
+                  (reduce sum-rel rels))
+        ;; `contains?`, not `if-let`: a folded constant of FALSE is a
+        ;; constant like any other, and truthiness silently dropped the
+        ;; obligation — `[(get-else $ ?e :flag false) ?v]` with `?v` bound
+        ;; to false then admitted the entities whose flag is TRUE.
+        idx->const (let [consts (:consts context)]
+                     (reduce-kv (fn [m k v]
+                                  (if (contains? consts k)
+                                    (assoc m v (get consts k)) ;; different value at v for each tuple
+                                    m))
+                                {}
+                                (:attrs new-rel)))]
+    (if (empty? (:tuples new-rel))
+      (update context :rels collapse-rels new-rel)
+      (-> context ;; filter output binding
+          (update :rels collapse-rels
+                  (update new-rel
+                          :tuples
+                          ;; `a=`: an obligation against a CONSTANT is the same
+                          ;; value equality as one against a bound variable, and
+                          ;; `=` compares arrays by identity — so a byte-array
+                          ;; constant never matched an equal-content value.
+                          #(filter (fn [tuple]
+                                     (every? (fn [[ind c]]
+                                               (a= c (get tuple ind)))
+                                             idx->const))
+                                   %)))))))
+
+(defn- bind-production
+  "Invoke once per tuple. The JVM compiles only the direct loop. For
+   suspendable calls, capture the account and cancellation before parking
+   and restore query bindings for each operation that reads them."
+  [context production binding tuple-fn #?@(:cljs [within])]
+  (let [attrs1 (:attrs production)
+        output (resource/account :function-production)
+        cancel *query-cancel*]
+    (async+sync #?(:clj true :cljs (nil? within))
+                ;; Unify an already bound output instead of overwriting it. Reuse the
+                ;; plan and accumulator as long as the binding's attribute map agrees.
+                (let [rels
+                      (loop [ts (seq (:tuples production))
+                             plan-attrs2 nil
+                             plan nil
+                             acc nil
+                             rels []]
+                        (if-not ts
+                          (if acc
+                            (conj rels (rel/->Relation (:attrs plan) (persistent! acc)))
+                            rels)
+                          (let [_ (when cancel (check-cancel! cancel))
+                                tuple (first ts)
+                                val (pa/await (tuple-fn tuple))]
+                            (if (nil? val)
+                              (recur (next ts) plan-attrs2 plan acc rels)
+                              (let [r2 #?(:clj (in->rel binding val)
+                                          :cljs (if within
+                                                  (within in->rel binding val)
+                                                  (in->rel binding val)))
+                                    attrs2 (:attrs r2)
+                                    same? (= attrs2 plan-attrs2)
+                                    pl (if same?
+                                         plan
+                                         (or (unify-rel-plan attrs1 attrs2)
+                                             (prod-rel-plan attrs1 attrs2)))
+                                    rels (if (and acc (not same?))
+                                           (conj rels (rel/->Relation (:attrs plan) (persistent! acc)))
+                                           rels)
+                                    acc (if (and acc same?) acc (transient []))]
+                                (recur (next ts) attrs2 pl
+                                       (join-tuples-into! acc pl tuple (:tuples r2) output)
+                                       rels))))))]
+                  #?(:clj (finish-binding context production binding rels)
+                     :cljs (if within
+                             (within finish-binding context production binding rels)
+                             (finish-binding context production binding rels)))))))
+
+#?(:cljs
+   (defn- nested-query [within]
+     ;; Normalize once per tuple. Start the inner expression inside the
+     ;; caller's deadline, resolver and resource policy, even after a wait.
+     (fn [query & args]
+       (fn [succeed fail]
+         (within (fn []
+                   ((raw-q (assoc (normalize-q-input query args) ::async? true)) succeed fail)))))))
+
 (defn bind-by-fn [context clause]
   (let [[[f & args] out] clause
         _ (analyze/check-fn-args clause args)
         binding (dpi/parse-binding out)
-        fun (or (get built-ins f)
+        #?@(:cljs [kind (when (::scope context) (execute/call-kind f))
+                   within (when (and kind (not= :local kind)) (:within (::scope context)))])
+        fun (or #?@(:cljs [(when within
+                             (case kind
+                               :query (nested-query within)
+                               (:pull :pull-many) (dpa/nested-pull (= :pull-many kind) (:read-opts (::scope context)))
+                               (async-db-fn f (:read-opts (::scope context)))))])
+                (get built-ins f)
                 (qr/*symbol-resolver* f)
                 (context-resolve-val context f)
                 (when (or (fn? f) (var? f)) f)
@@ -2330,88 +2550,28 @@
       ;; Accumulated into the threaded context by fn-symbol; surfaced as result
       ;; metadata. Gated on :count-fns? so normal queries pay nothing.
       (let [context (cond-> context
-                      (:count-fns? context)
+                      #?(:clj (:count-fns? context)
+                         :cljs (and (:count-fns? context) (not= :db-predicate kind)))
                       (update :fn-counts (fn [m] (update (or m {}) f (fnil + 0)
-                                                         (count (:tuples production))))))
-            new-rel (if fun
-                      (let [tuple-fn (-call-fn context production fun args)
-                            attrs1 (:attrs production)
-                            ;; One account covers every tuple retained by this
-                            ;; function binding, including accumulator flushes.
-                            output (resource/account :function-production)
-                            ;; unify-rel, not prod-rel: when the binding names a
-                            ;; variable this tuple already binds, the clause
-                            ;; CONSTRAINS it — the tuple survives only if the
-                            ;; computed value agrees.
-                            ;;
-                            ;; The unification shape is derived from the two attr
-                            ;; MAPS, and `binding` fixes rel2's, so it is the same
-                            ;; for every tuple here. Build it once on the first
-                            ;; surviving tuple and reuse it; `plan-attrs2` guards
-                            ;; the reuse so a binding that ever produced a
-                            ;; differing attr map would still be correct.
-                            rels (loop [ts (seq (:tuples production))
-                                        plan-attrs2 nil
-                                        plan nil
-                                        acc nil
-                                        rels []]
-                                   ;; One accumulator for every surviving tuple of
-                                   ;; this call, instead of a relation per tuple
-                                   ;; folded with sum-rel. A change of the binding's
-                                   ;; attr map flushes it to its own relation.
-                                   (if-not ts
-                                     (if acc
-                                       (conj rels (rel/->Relation (:attrs plan) (persistent! acc)))
-                                       rels)
-                                     (let [_ (when *query-cancel* (check-cancel! *query-cancel*))
-                                           tuple (first ts)
-                                           val (tuple-fn tuple)]
-                                       (if (nil? val)
-                                         (recur (next ts) plan-attrs2 plan acc rels)
-                                         (let [r2 (in->rel binding val)
-                                               attrs2 (:attrs r2)
-                                               same? (= attrs2 plan-attrs2)
-                                               pl (if same?
-                                                    plan
-                                                    (or (unify-rel-plan attrs1 attrs2)
-                                                        (prod-rel-plan attrs1 attrs2)))
-                                               rels (if (and acc (not same?))
-                                                      (conj rels (rel/->Relation (:attrs plan) (persistent! acc)))
-                                                      rels)
-                                               acc (if (and acc same?) acc (transient []))]
-                                           (recur (next ts) attrs2 pl
-                                                  (join-tuples-into! acc pl tuple (:tuples r2) output)
-                                                  rels))))))]
-                        (if (empty? rels)
-                          (unify-rel production (empty-rel binding))
-                          (reduce sum-rel rels)))
-                      (unify-rel (assoc production :tuples []) (empty-rel binding)))
-            ;; `contains?`, not `if-let`: a folded constant of FALSE is a
-            ;; constant like any other, and truthiness silently dropped the
-            ;; obligation — `[(get-else $ ?e :flag false) ?v]` with `?v` bound
-            ;; to false then admitted the entities whose flag is TRUE.
-            idx->const (let [consts (:consts context)]
-                         (reduce-kv (fn [m k v]
-                                      (if (contains? consts k)
-                                        (assoc m v (get consts k)) ;; different value at v for each tuple
-                                        m))
-                                    {}
-                                    (:attrs new-rel)))]
-        (if (empty? (:tuples new-rel))
-          (update context :rels collapse-rels new-rel)
-          (-> context ;; filter output binding
-              (update :rels collapse-rels
-                      (update new-rel
-                              :tuples
-                              ;; `a=`: an obligation against a CONSTANT is the same
-                              ;; value equality as one against a bound variable, and
-                              ;; `=` compares arrays by identity — so a byte-array
-                              ;; constant never matched an equal-content value.
-                              #(filter (fn [tuple]
-                                         (every? (fn [[ind c]]
-                                                   (a= c (get tuple ind)))
-                                                 idx->const))
-                                       %)))))))))
+                                                         (count (:tuples production))))))]
+        (if fun
+          (bind-production context production binding (-call-fn context production fun args)
+                           #?@(:cljs [within]))
+          (finish-binding context (assoc production :tuples []) binding nil))))))
+
+(defn- split-literal-bindings [clauses]
+  (if-some [bindings (not-empty (filterv analyze/literal-function-binding? clauses))]
+    [bindings (into [] (remove analyze/literal-function-binding?) clauses)]
+    [nil clauses]))
+
+#?(:cljs (declare resolve-async-clause read-async-pattern))
+
+(defn- resolve-conjunction [resolver context clauses]
+  (let [[bindings body] (split-literal-bindings clauses)]
+    (cond
+      #?@(:cljs [(::scope context)
+                 (dt/resolve-available resolve-async-clause context (if bindings (into bindings body) body) false)])
+      :else (dt/resolve-available resolver (reduce resolver context bindings) body))))
 
 ;;; RULES
 
@@ -2424,37 +2584,23 @@
 
 (def rule-seqid (atom 0))
 
-#?(:clj
-   (defmacro some-of
-     ([] nil)
-     ([x] x)
-     ([x & more]
-      `(let [x# ~x] (if (nil? x#) (some-of ~@more) x#)))))
-
 (defn expand-rule [clause context _used-args]
   (let [[rule & call-args] clause
         seqid (swap! rule-seqid inc)
         branches (get (:rules context) rule)
-        call-args-new (map #(if (free-var? %) % (symbol (str "?__auto__" %2)))
+        call-args-new (map #(if (free-var? %) % (symbol (str "?__auto__" seqid "_" %2)))
                            call-args
                            (range))
         consts (->> (map vector call-args-new call-args)
                     (filter (fn [[new old]] (not= new old)))
                     (into {}))]
     [(for [branch branches
-           :let [[[_ & rule-args] & clauses] branch
-                 replacements (zipmap rule-args call-args-new)]]
-       (let [subst #(walk/postwalk
-                     (fn [x] (if (free-var? x)
-                               (some-of
-                                (replacements x)
-                                (symbol (str (name x) "__auto__" seqid)))
-                               x))
-                     %)]
-         (keep (fn [c]
-                 (let [c' (subst c)]
-                   (when-not (analyze/collapsed-identity-obligation? c c') c')))
-               clauses)))
+           :let [[head & clauses] branch
+                 replacements (zipmap (analyze/rule-params head) call-args-new)]]
+       (keep (fn [c]
+               (let [c' (analyze/rename-rule-vars c replacements seqid)]
+                 (when-not (analyze/collapsed-identity-obligation? c c') c')))
+             clauses))
      consts]))
 
 (defn remove-pairs [xs ys]
@@ -2484,123 +2630,203 @@
     [(filter pred guards)
      (remove pred guards)]))
 
-(defn solve-rule [context clause]
+(declare all-bound?)
+
+(defn- tabled-rule? [context clause]
+  (when-let [eligible (::tabled-rules context)]
+    (eligible (if (source? (first clause)) (second clause) (first clause)))))
+
+(defn- solve-rule-prefix [context clause clauses]
+  (let [run #(resolve-conjunction resolve-clause % clauses)]
+    (if (:stats context)
+      (let [result (dqs/update-ctx-with-stats
+                    context clause
+                    (fn [ctx]
+                      (let [[result pending] (run (assoc ctx :stats []))]
+                        (assoc result :stats (:stats ctx) ::pending pending
+                               :tmp-stats {:type :solve :clauses clauses
+                                           :branches (:stats result)}))))]
+        [(dissoc result ::pending) (::pending result)])
+      (run context))))
+
+(defn- expand-rule-stack [context clause]
   (let [final-attrs (filter free-var? clause)
         final-attrs-map (zipmap final-attrs (range))
         stats? (:stats context)
-        ;;         clause-cache    (atom {}) ;; TODO
-        solve (fn [prefix-context clause clauses]
-                (if stats?
-                  (dqs/update-ctx-with-stats prefix-context clause
-                                             (fn [ctx]
-                                               (let [tmp-context (dt/resolve-clauses
-                                                                  -resolve-clause
-                                                                  (assoc ctx :stats [])
-                                                                  clauses)]
-                                                 (assoc tmp-context
-                                                        :stats (:stats ctx)
-                                                        :tmp-stats {:type :solve
-                                                                    :clauses clauses
-                                                                    :branches (:stats tmp-context)}))))
-                  (dt/resolve-clauses -resolve-clause prefix-context clauses)))
         empty-rels? (fn [ctx]
-                      (some #(empty? (:tuples %)) (:rels ctx)))]
-    (loop [stack (list {:prefix-clauses []
-                        :prefix-context context
-                        :clauses [clause]
-                        :used-args {}
-                        :pending-guards {}
-                        :clause clause})
-           rel (rel/->Relation final-attrs-map [])
-           tmp-stats []]
+                      (some #(empty? (:tuples %)) (:rels ctx)))
+        collect-branch (fn [prefix-context rel]
+                         (let [tuples (if resource/*max-intermediate-slots*
+                                        (collect prefix-context final-attrs)
+                                        (-collect prefix-context final-attrs))]
+                           (sum-rel rel (rel/->Relation final-attrs-map tuples))))
+        finish (fn [rel] (update context :rels collapse-rels rel))
+        #?@(:cljs [within (or (:within (::scope context)) (fn [f & args] (apply f args)))])]
+    (async+sync
+     #?(:clj true :cljs (nil? (::scope context)))
+     (loop [stack (list {:prefix-clauses []
+                         :prefix-context context
+                         :clauses [clause]
+                         :used-args {}
+                         :pending-guards {}
+                         :clause clause})
+            rel (rel/->Relation final-attrs-map [])
+            tmp-stats []]
       ;; The relational rule solver expands subgoals top-down and had no
       ;; cancellation check, so a rule with no finite proof tree — a cycle plus
       ;; an unbounded counter, say — could not be interrupted. That matters more
       ;; now: the planner DECLINES rules whose recursion it cannot bound to this
       ;; solver, so this is where such a rule ends up.
-      (check-cancel! (:cancel context))
-      (if-some [frame (first stack)]
-        (let [[clauses [rule-clause & next-clauses]] (split-with #(not (rule? context %)) (:clauses frame))]
-          (if (nil? rule-clause)
+       (check-cancel! (:cancel context))
+       (if-some [frame (first stack)]
+         (let [[clauses [rule-clause & next-clauses]]
+               (split-with #(or (not (rule? context %)) (tabled-rule? context %)) (:clauses frame))]
+           (if (nil? rule-clause)
 
             ;; no rules -> expand, collect, sum
-            (let [prefix-context (solve (:prefix-context frame) (:clause frame) clauses)
-                  tuples (if resource/*max-intermediate-slots*
-                           (collect prefix-context final-attrs)
-                           (-collect prefix-context final-attrs))
-                  new-rel (rel/->Relation final-attrs-map tuples)
-                  new-stats (conj tmp-stats (last (:stats prefix-context)))]
-              (recur (next stack) (sum-rel rel new-rel) new-stats))
+             (let [[prefix-context pending] (pa/await (solve-rule-prefix (:prefix-context frame) (:clause frame) clauses))]
+               (when (empty? pending)
+                 (let [result #?(:clj (collect-branch prefix-context rel)
+                                 :cljs (within collect-branch prefix-context rel))
+                       new-stats (conj tmp-stats (last (:stats prefix-context)))]
+                   (recur (next stack) result new-stats))))
 
             ;; has rule -> add guards -> check if dead -> expand rule -> push to stack, recur
-            (let [[rule & call-args] rule-clause
-                  guards (rule-gen-guards rule-clause (:used-args frame))
-                  [active-gs pending-gs] (split-guards (concat (:prefix-clauses frame) clauses)
-                                                       (concat guards (:pending-guards frame)))]
-              (if (some #(= % '[(-differ?)]) active-gs)     ;; trivial always false case like [(not= [?a ?b] [?a ?b])]
+             (let [source (when (source? (first rule-clause)) (first rule-clause))
+                   call (if source (next rule-clause) rule-clause)
+                   [rule & call-args] call
+                  ;; The same predicate on two sources denotes two relations.
+                   guard-key (if source [source rule] rule)
+                   guards (rule-gen-guards (cons guard-key call-args) (:used-args frame))
+                   [active-gs pending-gs] (split-guards (concat (:prefix-clauses frame) clauses)
+                                                        (concat guards (:pending-guards frame)))]
+               (if (some #(= % '[(-differ?)]) active-gs)     ;; trivial always false case like [(not= [?a ?b] [?a ?b])]
 
                 ;; this branch has no data, just drop it from stack
-                (recur (next stack) rel tmp-stats)
+                 (recur (next stack) rel tmp-stats)
 
-                (let [prefix-clauses (concat clauses active-gs)
-                      prefix-context (solve (:prefix-context frame) (:clause frame) prefix-clauses)
-                      new-stats (conj tmp-stats (last (:stats prefix-context)))]
-                  (if (empty-rels? prefix-context)
+                 (let [prefix-clauses (concat clauses active-gs)
+                       [prefix-context pending] (pa/await (solve-rule-prefix (:prefix-context frame) (:clause frame) prefix-clauses))
+                       new-stats (conj tmp-stats (last (:stats prefix-context)))
+                       required (analyze/required-call-vars (get (:rules context) rule) call-args)]
+                   (cond
+                     (empty-rels? prefix-context)
 
                     ;; this branch has no data, just drop it from stack
-                    (recur (next stack) rel new-stats)
+                     (recur (next stack) rel new-stats)
 
-                    ;; need to expand rule to branches
-                    (let [used-args (assoc (:used-args frame) rule
-                                           (conj (get (:used-args frame) rule []) call-args))
-                          [branches rule-consts] (expand-rule rule-clause context used-args)]
-                      (recur (concat
-                              (for [branch branches]
-                                {:prefix-clauses prefix-clauses
-                                 :prefix-context (update prefix-context :consts merge rule-consts)
-                                 :clauses (concatv branch next-clauses)
-                                 :used-args used-args
-                                 :pending-guards pending-gs
-                                 :clause branch})
-                              (next stack))
-                             rel
-                             new-stats))))))))
-        (cond-> (update context :rels collapse-rels rel)
-          stats? (assoc :tmp-stats {:type :rule
-                                    :branches tmp-stats}))))))
+                    ;; Give the remaining clauses a chance to supply the inputs,
+                    ;; just as resolve-clauses does outside a rule body.
+                     (and (seq required) (not (all-bound? prefix-context required)))
+                     (let [progress? (> (count prefix-clauses) (count pending))
+                           deferred (+ (if progress? 0 (:deferred frame 0)) (count pending) 1)
+                           remaining (concat next-clauses pending [rule-clause])]
+                      ;; A whole pass without progress defers this call to its
+                      ;; enclosing conjunction. Never project a partially solved branch.
+                       (when (< deferred (count remaining))
+                         (recur (cons (assoc frame :prefix-context prefix-context
+                                             :clauses remaining :deferred deferred)
+                                      (next stack))
+                                rel new-stats)))
 
-(defn resolve-pattern-lookup-entity-id [source e error-code]
-  (cond
-    (dbu/numeric-entid? e) e
-    (or (lookup-ref? e) (attr? e)) (dbu/entid-strict source e error-code)
-                                        ;(entid? e) e
-    (keyword? e) e
-    (symbol? e) e
-    :else (or error-code (log/raise "Invalid entid" {:error :entity-id/syntax :entity-id e}))))
+                     :else
+                     (let [used-args (update (:used-args frame) guard-key (fnil conj []) call-args)
+                           [branches rule-consts] (expand-rule call context used-args)]
+                       (recur (concat
+                               (for [branch branches]
+                                 (let [[bindings body] (split-literal-bindings branch)
+                                       body (if bindings (into bindings body) body)
+                                      ;; Only the callee inherits the qualifier. The
+                                      ;; continuation already has the caller's scope.
+                                       body (if source
+                                              (mapv #(if (source? (first %)) % (cons source %)) body)
+                                              body)]
+                                   {:prefix-clauses prefix-clauses
+                                    :prefix-context (update prefix-context :consts merge rule-consts)
+                                    :clauses (concatv body (if (seq pending) (concat pending next-clauses) next-clauses))
+                                    :used-args used-args
+                                    :pending-guards pending-gs
+                                    :clause branch}))
+                               (next stack))
+                              rel
+                              new-stats))))))))
+         (cond-> #?(:clj (finish rel) :cljs (within finish rel))
+           stats? (assoc :tmp-stats {:type :rule
+                                     :branches tmp-stats})))))))
+
+(defn solve-rule [context clause]
+  (if (tabled-rule? context clause)
+    (rule-table/solve context clause -resolve-clause collect)
+    (expand-rule-stack context clause)))
+
+(defn- value-lookup? [source attr v]
+  (and v (rel/ref-slot? source attr) (or (lookup-ref? v) (attr? v))))
+
+(defn- tx-lookup? [tx]
+  (or (keyword? tx) (lookup-ref? tx)))
+
+(defn resolve-pattern-lookup-entity-id
+  #?(:cljs ([source e error-code] (resolve-pattern-lookup-entity-id source e error-code nil)))
+  ([source e error-code #?@(:cljs [opts])]
+   (async+sync #?(:clj true :cljs (nil? opts))
+               (cond
+                 (dbu/numeric-entid? e) e
+                 (or (lookup-ref? e) (attr? e))
+                 (pa/await (dbu/entid-strict source e error-code #?@(:cljs [opts])))
+                 (symbol? e) e
+                 :else (or error-code (log/raise "Invalid entid" {:error :entity-id/syntax :entity-id e}))))))
+
+(defn- resolve-attribute-slot [source a error-code]
+  (let [attr (rel/attribute-slot-value source a nil)]
+    (if (and (nil? attr) (some? a))
+      (or error-code
+          (throw (ex-info "Entity id does not name an attribute" {:attribute a})))
+      attr)))
+
+(def ^:private lookup-miss #?(:clj (Object.) :cljs (js-obj)))
+
+#?(:cljs
+   (defn- read-attribute-slot [db a missing opts]
+     ;; A numeric attribute on a keyword-backed index needs a page read.
+     ;; Resolve it before the shared value-slot test inspects the schema.
+     (async+sync (nil? opts)
+                 (let [a (if (and opts (rel/lookup-ref-shape? a))
+                           (or (when (dbu/is-attr? db (first a) :db/unique)
+                                 (pa/await (dbu/lookup-entid db a nil opts))) missing)
+                           a)]
+                   (if (and opts (number? a) (not (:attribute-refs? (dbi/-config db))))
+                     (or (when (and (integer? a) (<= 1 a const/emax))
+                           (:v (first (pa/await (dbi/datoms db :eavt [a :db/ident] (assoc opts :limit 1))))))
+                         missing)
+                     (resolve-attribute-slot db a missing))))))
 
 (defn resolve-pattern-lookup-refs
-  "Translate pattern entries before using pattern for database search"
+  "Translate only entity-bearing slots, preserving pattern length and wildcards."
   ([source pattern] (resolve-pattern-lookup-refs source pattern nil))
-  ([source pattern error-code]
-   (if (dbu/db? source)
-     (dt/with-destructured-vector pattern
-       e (resolve-pattern-lookup-entity-id source e error-code)
-       a (if (and (:attribute-refs? (dbi/-config source)) (keyword? a))
-           (dbi/ref-for source a :no-match)
-           a)
-       v (if (and v (attr? a) (dbu/ref? source a) (or (lookup-ref? v) (attr? v)))
-           (dbu/entid-strict source v error-code)
-           v)
-       tx (if (lookup-ref? tx)
-            (dbu/entid-strict source tx error-code)
-            tx)
-       added added)
-     pattern)))
+  #?(:cljs ([source pattern error-code] (resolve-pattern-lookup-refs source pattern error-code nil)))
+  ([source pattern error-code #?@(:cljs [opts])]
+   (async+sync #?(:clj true :cljs (nil? opts))
+               (if (dbu/db? source)
+                 (let [attr (when (< 1 (count pattern))
+                              (let [a (second pattern) missing (or error-code lookup-miss)]
+                                #?(:clj (resolve-attribute-slot source a missing)
+                                   :cljs (pa/await (read-attribute-slot source a missing opts)))))]
+                   (dt/with-destructured-vector pattern
+                     e (pa/await (resolve-pattern-lookup-entity-id source e error-code #?@(:cljs [opts])))
+                     a attr
+                     v (if (value-lookup? source attr v)
+                         (pa/await (dbu/entid-strict source v error-code #?@(:cljs [opts])))
+                         v)
+                     tx (if (tx-lookup? tx)
+                          (pa/await (dbu/entid-strict source tx error-code #?@(:cljs [opts])))
+                          tx)
+                     added added))
+                 pattern))))
 
 (defn good-lookup-refs? [pattern]
   (if (coll? pattern)
-    (not-any? #(= % ::error) pattern)
-    (not= ::error pattern)))
+    (not-any? #(identical? % lookup-miss) pattern)
+    (not (identical? lookup-miss pattern))))
 
 (defn resolve-pattern-lookup-refs-or-nil
   "This function works just like `resolve-pattern-lookup-refs` but if there is an error it returns `nil` instead of throwing an exception. This is used to reject patterns with variables substituted for invalid values.
@@ -2626,29 +2852,32 @@
 
   [\"A\" :friend 3]
 
-  and consequently, the `result` below will take the value `[::error :friend 3]`.
+  and the result contains the private lookup-miss marker in its entity slot.
   The unit test is currently written to simply ignore illegal illegal entity ids
   such as \"A\" and therefore, we handle that by letting this function return nil
   in those cases.
   "
   [source pattern]
-  (let [result (resolve-pattern-lookup-refs source pattern ::error)]
+  (let [result (resolve-pattern-lookup-refs source pattern lookup-miss)]
     (when (good-lookup-refs? result)
       result)))
 
-(defn dynamic-lookup-attrs [source pattern]
+(defn- pattern-slots [source pattern entity-slot]
   (let [[e a v tx] pattern]
-    (cond-> #{}
-      (free-var? e) (conj e)
-      (free-var? tx) (conj tx)
+    (cond-> {}
+      (free-var? e) (assoc e entity-slot)
+      (free-var? tx) (assoc tx entity-slot)
       (and
        (free-var? v)
-       (not (free-var? a))
-       (dbu/ref? source a)) (conj v))))
+       (rel/ref-slot? source a)) (assoc v entity-slot)
+      (and (free-var? a) (free-var? v) (not= a v)) (assoc v a)
+      (free-var? a) (assoc a :attribute))))
 
 (defn limit-rel [rel vars]
-  (when-some [attrs' (not-empty (select-keys (:attrs rel) vars))]
-    (assoc rel :attrs attrs')))
+  (let [attrs (select-keys (:attrs rel) vars)]
+    ;; An empty relation still makes a branch false after projection.
+    (when (or (seq attrs) (empty? (:tuples rel)))
+      (assoc rel :attrs attrs))))
 
 (defn limit-context [context vars]
   (assoc context
@@ -2726,37 +2955,43 @@
   [rels]
   (if (seq rels) (reduce hash-join rels) (prod-rel)))
 
-(defn- ctx-bound-vars [context]
-  (set (concat (mapcat #(keys (:attrs %)) (:rels context))
-               (keys (:consts context)))))
+(defn- split-rels-by-vars
+  "Split relations into those that bind a negated var and those that can
+   pass through independently. Joining the latter would multiply every
+   candidate row of the negation."
+  [rels vars]
+  (let [vars (set vars)
+        related? (fn [rel] (boolean (some vars (keys (:attrs rel)))))]
+    [(filterv related? rels) (filterv (complement related?) rels)]))
 
 (defn all-bound?
   "True iff every var in `vars` is currently bound in `context`."
   [context vars]
-  (set/subset? (set vars) (ctx-bound-vars context)))
+  (set/subset? (set vars) (rel/context-bound-vars context)))
 
 (defn some-bound?
   "True iff at least one var in `vars` is currently bound in `context`."
   [context vars]
-  (boolean (seq (set/intersection (set vars) (ctx-bound-vars context)))))
+  (boolean (seq (set/intersection (set vars) (rel/context-bound-vars context)))))
 
-(defn check-all-bound [context vars form]
-  (let [bound (ctx-bound-vars context)]
-    (when-not (set/subset? vars bound)
-      (let [missing (set/difference (set vars) bound)]
-        (log/raise "Insufficient bindings: " missing " not bound in " form
-                   {:error :query/where
-                    :form form
-                    :vars missing})))))
+(def check-all-bound rel/check-all-bound)
 
 (defn check-some-bound [context vars form]
-  (when (empty? (set/intersection vars (ctx-bound-vars context)))
+  (when (empty? (set/intersection vars (rel/context-bound-vars context)))
     (log/raise "Insufficient bindings: none of " vars " is bound in " form
                {:error :query/where
                 :form form})))
 
 (defn resolve-context [context clauses]
-  (dt/resolve-clauses resolve-clause context clauses))
+  (let [[context pending] (resolve-conjunction resolve-clause context clauses)]
+    (if (seq pending)
+      (log/raise "Cannot resolve any more clauses" {:clauses pending})
+      context)))
+
+(defn- resolve-body [context clauses]
+  (async+sync #?(:clj true :cljs (nil? (::scope context)))
+              (let [[context pending] (pa/await (resolve-conjunction resolve-clause context clauses))]
+                (when (empty? pending) context))))
 
 (defn tuple-var-mapper [rel]
   (let [attrs (:attrs rel)
@@ -2880,16 +3115,11 @@
   (let [a clean-attribute]
     (case (int pattern-index)
       0 (resolve-pattern-lookup-entity-id source pattern-value error-code)
-      1 (if (and (:attribute-refs? (dbi/-config source)) (keyword? pattern-value))
-          (dbi/ref-for source pattern-value :no-match)
-          pattern-value)
-      2 (if (and pattern-value
-                 (attr? a)
-                 (dbu/ref? source a)
-                 (or (lookup-ref? pattern-value) (attr? pattern-value)))
+      1 (resolve-attribute-slot source pattern-value error-code)
+      2 (if (value-lookup? source a pattern-value)
           (dbu/entid-strict source pattern-value error-code)
           pattern-value)
-      3 (if (lookup-ref? pattern-value)
+      3 (if (tx-lookup? pattern-value)
           (dbu/entid-strict source pattern-value error-code)
           pattern-value)
       4 pattern-value
@@ -2904,7 +3134,7 @@
       pattern-value)))
 
 (defn lookup-ref-replacer
-  ([context] (lookup-ref-replacer context ::error))
+  ([context] (lookup-ref-replacer context lookup-miss))
   ([{:keys [source clean-pattern]} error-value]
    (let [[_ attribute _ _] clean-pattern]
      (if source
@@ -3047,6 +3277,12 @@
 
 (def make-basic-index-selector (basic-index-selector 5))
 
+(defn- tuple-filter-extractor [filtered-vars resolve-slot]
+  ;; Read from the input tuple, resolve according to the consuming datom slot.
+  (let [tuple->slot (into {} (map (juxt :tuple-element-index :pattern-element-index)) filtered-vars)]
+    (index-feature-extractor (map :tuple-element-index filtered-vars) true
+                             (fn [idx v] (resolve-slot (get tuple->slot idx) v)))))
+
 (defn single-substitution-xform
   "Returns a transducer that substitutes the symbols for a single relation."
   [search-context
@@ -3055,7 +3291,7 @@
    filtered-vars-per-relation]
   (let [;; This function maps the value at a pattern at a certain index to
         ;; a new value where the lookup-ref has been replaced. If there is an
-        ;; error, it returns the `::error` value.
+        ;; error, it returns the lookup-miss marker.
         lrr (lookup-ref-replacer search-context)
 
         tuples (:tuples (nth (:rels search-context) relation-index))
@@ -3064,23 +3300,7 @@
         pattern-substitution-inds (map :tuple-element-index substituted-vars)
         pattern-filter-inds (map :tuple-element-index filtered-vars)
 
-        ;; The filter feature-extractor reads a var's value from the RELATION
-        ;; TUPLE (via `:tuple-element-index`) but `lrr`
-        ;; (resolve-pattern-lookup-ref-at-index) resolves lookup-refs by the
-        ;; var's PATTERN position (e/a/v/tx/added). On a wide multi-source
-        ;; relation the two indices differ, so the raw tuple index would pick
-        ;; the wrong resolution case (and, past index 4, formerly crashed).
-        ;; Translate tuple-index → pattern-index before resolving.
-        tuple-idx->pattern-idx (into {} (map (juxt :tuple-element-index :pattern-element-index))
-                                     filtered-vars)
-        lrr-by-tuple-idx (fn [tuple-idx v]
-                           (lrr (get tuple-idx->pattern-idx tuple-idx tuple-idx) v))
-
-        ;; This function returns a unique feature for the values at
-        ;; `pattern-filter-inds` given a pattern.
-        feature-extractor (index-feature-extractor pattern-filter-inds
-                                                   true
-                                                   lrr-by-tuple-idx)
+        feature-extractor (tuple-filter-extractor filtered-vars lrr)
 
         ;; These are the indices of the locations in the pattern that will be substituted
         ;; with values from the tuples in this relation.
@@ -3226,7 +3446,7 @@
               (let [tuples (:tuples (nth rels relation-index))
                     pos-inds (map :pattern-element-index filtered-vars)
                     tup-inds (map :tuple-element-index filtered-vars)
-                    tuple-feature-extractor (index-feature-extractor tup-inds true)
+                    tuple-feature-extractor (tuple-filter-extractor filtered-vars (lookup-ref-replacer search-context))
                     features (if-not resource/*max-intermediate-slots*
                                (into #{} (map tuple-feature-extractor) tuples)
                                (let [account (resource/account :filter-features)
@@ -3366,7 +3586,7 @@
 
 (defn- fast-lookup-type
   "Returns :ea for ground [e a ?v], :av for ground [?e a v] patterns that
-   can use di/-lookup for a single point lookup instead of the full batch
+   can use di/-lookup-prefix for a single point lookup instead of the full batch
    search pipeline. Only matches base DB type and cardinality-one attributes."
   [source pattern1]
   (when (and (instance? #?(:clj DB :cljs datahike.db/DB) source)
@@ -3394,9 +3614,14 @@
              (dbu/is-attr? source a :db/unique))
         :av))))
 
+(defn- point-comparison-slots [context source pattern]
+  (if-let [vars (::lookup-vars context)]
+    (rel/input-slots (pattern-slots source pattern :entity) vars)
+    (pattern-slots source pattern :ident)))
+
 (defn- fast-ground-lookup
   "Fast path for ground point-lookup patterns.
-   Uses di/-lookup with a partial comparator instead of the full batch
+   Uses an exact two-component index prefix instead of the full batch
    search transduction pipeline. ~3x faster for point lookups.
    pattern0 is the pre-resolution pattern (may contain lookup refs),
    pattern1 is the resolved pattern (entity ids, attr refs)."
@@ -3405,34 +3630,63 @@
         [e0 a0 v0] pattern0
         found (case lookup-type
                 :ea (let [[e a] pattern1]
-                      (di/-lookup (:eavt source)
-                                  (datom/datom (long e) a nil 0)
-                                  (datom/index-type->cmp-replace :eavt)))
+                      (di/-lookup-prefix (:eavt source)
+                                         (datom/datom (long e) a nil 0)
+                                         :eavt))
                 :av (let [[_ a v] pattern1]
-                      (di/-lookup (:avet source)
-                                  (datom/datom 0 a v 0)
-                                  datom/cmp-datoms-av-only)))
+                      (di/-lookup-prefix (:avet source)
+                                         (datom/datom 0 a v 0)
+                                         :avet)))
         _ (when (and found resource/*max-intermediate-slots*)
             (resource/check-size! :ground-lookup-output (resource/tuple-slots 5)))
         tuples (if found
-                 (let [d found]
+                 (let [stable (::rule-table/datom-row context)
+                       row (when stable (stable found))
+                       e (if stable (rel/tget row 0) (.-e ^Datom found))
+                       v (if stable (rel/tget row 2) (.-v ^Datom found))
+                       tx (if stable (rel/tget row 3) (.-tx ^Datom found))]
                    (case lookup-type
-                     :ea [#?(:cljs (da/array e0 a0 (.-v ^Datom d) (.-tx ^Datom d) true)
-                             :clj [e0 a0 (.-v ^Datom d) (.-tx ^Datom d) true])]
-                     :av [#?(:cljs (da/array (.-e ^Datom d) a0 v0 (.-tx ^Datom d) true)
-                             :clj [(.-e ^Datom d) a0 v0 (.-tx ^Datom d) true])]))
+                     :ea [#?(:cljs (da/array e0 a0 v tx true)
+                             :clj [e0 a0 v tx true])]
+                     :av [#?(:cljs (da/array e a0 v0 tx true)
+                             :clj [e a0 v0 tx true])]))
                  [])
         new-rel (rel/->Relation var-map tuples)]
-    (cond-> (update context :rels collapse-rels new-rel)
-      (:stats context) (assoc :tmp-stats {:type :lookup}))))
+    (binding [rel/*implicit-source* source
+              rel/*pattern-slots* (point-comparison-slots context source pattern1)]
+      (cond-> (update context :rels collapse-rels new-rel)
+        (:stats context) (assoc :tmp-stats {:type :lookup})))))
+
+(defn- attribute-search-inputs [db rels [_ a v]]
+  ;; Batch search consumes physical values. Keep the caller's tuples for the
+  ;; final join, which also supplies the projected columns.
+  (if (and (free-var? a) (free-var? v) (not= a v))
+    (mapv (fn [{:keys [attrs] :as relation}]
+            (if (and (contains? attrs a) (contains? attrs v))
+              (let [value (rel/attribute-value-getter db attrs a v)
+                    vi (get attrs v)]
+                (update relation :tuples
+                        (fn [tuples]
+                          (eduction
+                           (map (fn [tuple]
+                                  (let [raw (rel/tget tuple vi)
+                                        key (value tuple)]
+                                    (if (identical? raw key)
+                                      tuple
+                                      (assoc (vec tuple) vi key)))))
+                           tuples))))
+              relation))
+          rels)
+    rels))
 
 (defn lookup-batch-search [source context orig-pattern pattern1]
   (let [new-rel (if (dbu/db? source)
-                  (let [rels (vec (:rels context))
+                  (let [rels (attribute-search-inputs source (vec (:rels context)) pattern1)
                         bsm (bound-symbol-map rels)
-                        clean-pattern (->> pattern1
-                                           (replace-unbound-symbols-by-nil bsm)
-                                           (resolve-pattern-eid source))
+                        clean-pattern (when (good-lookup-refs? pattern1)
+                                        (->> pattern1
+                                             (replace-unbound-symbols-by-nil bsm)
+                                             (resolve-pattern-eid source)))
                         search-context {:source source
                                         :bsm bsm
                                         :clean-pattern clean-pattern
@@ -3448,18 +3702,74 @@
 
                                  [])
 
-                        new-rel (relation-from-datoms
-                                 context orig-pattern datoms)]
+                        ;; Intern stored rows before substituting lookup refs or
+                        ;; projecting any of the caller's bound values.
+                        datoms (if-let [stable (::rule-table/datom-row context)]
+                                 (map stable datoms)
+                                 datoms)
+                        new-rel (relation-from-datoms context orig-pattern datoms)]
                     new-rel)
                   (lookup-pattern-coll source pattern1 orig-pattern))]
 
-    ;; This binding is needed for `collapse-rels` to work, and more specifically,
-    ;; `hash-join` to work, that in turn depends on `getter-fn`.
-    (binding [rel/*lookup-attrs* (if (satisfies? dbi/IDB source)
-                                   (dynamic-lookup-attrs source pattern1)
-                                   rel/*lookup-attrs*)]
+    (binding [rel/*implicit-source* source
+              rel/*pattern-slots* (when (dbu/db? source)
+                                    (pattern-slots source pattern1 :entity))]
       (cond-> (update context :rels collapse-rels new-rel)
         (:stats context) (assoc :tmp-stats {:type :lookup})))))
+
+(defn- resolve-or-branch [context branch]
+  (resolve-clause context (if (analyze/branch-group? branch) (cons 'and branch) branch)))
+
+(defn- branch-context [context]
+  #?(:clj (assoc context :stats [])
+     :cljs (if (::scope context) context (assoc context :stats []))))
+
+(defn- finish-disjunction [context join-vars results]
+  ;; A deferred branch can still contribute rows once its caller supplies
+  ;; an input. Union is defined only after every branch has a result.
+  (when (every? some? results)
+    (let [results (if join-vars (mapv #(limit-context % join-vars) results) results)
+          rels (map #(join-rels (:rels %)) results)
+          branch-rel (union-branch-rels (if join-vars (align-branch-rels context rels) rels))]
+      (cond-> context
+        (and branch-rel join-vars) (update :rels collapse-rels (rel/distinct-rel branch-rel))
+        (and branch-rel (nil? join-vars)) (assoc :rels [branch-rel])
+        (:stats context) (assoc :tmp-stats
+                                (if join-vars
+                                  {:type :or-join :branches (mapv #(first (:stats %)) results)}
+                                  {:type :or :branches (mapv :stats results)}))))))
+
+(defn- resolve-disjunction [context branches join-vars]
+  (let [start (cond-> (branch-context context) join-vars (limit-context join-vars))]
+    (cond
+      #?@(:cljs [(::scope context)
+                 (async
+                  (loop [xs (seq branches) results []]
+                    (if xs
+                      (let [branch (first xs)
+                            form (if (analyze/branch-group? branch) (cons 'and branch) branch)
+                            result (await (resolve-async-clause start form))]
+                        (recur (next xs) (conj results result)))
+                      ((:within (::scope context)) finish-disjunction context join-vars results))))])
+      :else (finish-disjunction context join-vars (mapv #(resolve-or-branch start %) branches)))))
+
+(defn- finish-negation [context vars project? outer unrelated result]
+  ;; Decide satisfiability before projection. An empty relation without a
+  ;; join column still makes the whole inner conjunction unsatisfiable.
+  (let [empty-body? (some #(empty? (:tuples %)) (:rels result))
+        result (cond-> result project? (limit-context vars))
+        rows (if empty-body? outer (subtract-rel outer (join-rels (:rels result))))]
+    (cond-> (assoc context :rels (conj unrelated rows))
+      (:stats context) (assoc :tmp-stats {:type :not :branches (:stats result)}))))
+
+(defn- resolve-negation [context clauses vars project?]
+  (let [[related unrelated] (split-rels-by-vars (:rels context) vars)
+        outer (join-rels related)
+        start (cond-> (assoc (branch-context context) :rels [outer]) project? (limit-context vars))]
+    (async+sync #?(:clj true :cljs (nil? (::scope context)))
+                (when-let [result (pa/await (resolve-body start clauses))]
+                  (let [finish #(finish-negation context vars project? outer unrelated result)]
+                    #?(:clj (finish) :cljs (if-let [within (:within (::scope context))] (within finish) (finish))))))))
 
 (defn -resolve-clause*
   ([context clause]
@@ -3474,7 +3784,10 @@
      ;; than a misleading single-clause error from this site.
      (let [vars (filter free-var? (first clause))]
        (when (all-bound? context vars)
-         (filter-by-pred context clause)))
+         #?(:clj (filter-by-pred context clause)
+            :cljs (if (and (::scope context) (= :db-predicate (execute/call-kind (ffirst clause))))
+                    (bind-by-fn context (execute/predicate-binding clause))
+                    (filter-by-pred context clause)))))
 
      [[symbol? '*] '_] ;; function [(fn ?a ?b) ?res]
      (bind-by-fn context clause)
@@ -3484,108 +3797,49 @@
        (binding [rel/*implicit-source* (get (:sources context) source-sym)]
          (-resolve-clause context rest clause)))
 
-     '[or *] ;; (or ...)
-     (let [[_ & branches] clause
-           context' (assoc context :stats [])
-           contexts (mapv #(resolve-clause context' %) branches)
-           branch-rel (union-branch-rels (map #(join-rels (:rels %)) contexts))]
-       (cond-> (if branch-rel (assoc context :rels [branch-rel]) context)
-         (:stats context) (assoc :tmp-stats {:type :or
-                                             :branches (mapv :stats contexts)})))
+     '[or *]
+     (resolve-disjunction context (rest clause) nil)
 
-     '[or-join [[*] *] *] ;; (or-join [[req-vars] vars] ...)
-     (let [[_ [req-vars & vars] & branches] clause]
-       (when (all-bound? context req-vars)
-         (recur context (list* 'or-join (concat req-vars vars) branches) clause)))
+     '[or-join [[*] *] *]
+     (let [[_ [required & vars] & branches] clause]
+       (when (all-bound? context required)
+         (resolve-disjunction context branches (set (concat required vars)))))
 
-     '[or-join [*] *] ;; (or-join [vars] ...)
-     ;; TODO required vars
-     (let [[_ vars & branches] clause
-           vars (set vars)
-           join-context (-> context
-                            (assoc :stats [])
-                            (limit-context vars))
-           contexts (map #(-> join-context
-                              (resolve-clause %)
-                              (limit-context vars))
-                         branches)
-           branch-rel (union-branch-rels
-                       (align-branch-rels context (map #(join-rels (:rels %)) contexts)))]
-       ;; Rejoin the visible bindings once each. Projecting the outer context
-       ;; dropped columns, so several copies of a key may have reached a branch.
-       (cond-> (if branch-rel (update context :rels collapse-rels (rel/distinct-rel branch-rel)) context)
-         (:stats context) (assoc :tmp-stats {:type :or-join
-                                             :branches (mapv #(-> % :stats first) contexts)})))
+     '[or-join [*] *]
+     (let [[_ vars & branches] clause]
+       (resolve-disjunction context branches (set vars)))
 
-     '[and *] ;; (and ...)
-     (let [[_ & clauses] clause]
+     '[and *]
+     (let [clauses (rest clause)]
        (if (:stats context)
-         (let [and-context (-> context
-                               (assoc :stats [])
-                               (resolve-context clauses))]
-           (assoc and-context
-                  :tmp-stats {:type :and
-                              :branches (:stats and-context)}
-                  :stats (:stats context)))
-         (resolve-context context clauses)))
+         (when-let [result (resolve-body (assoc context :stats []) clauses)]
+           (assoc result :stats (:stats context)
+                  :tmp-stats {:type :and :branches (:stats result)}))
+         (resolve-body context clauses)))
 
-     '[not *] ;; (not ...)
-     (let [[_ & clauses] clause
-           negation-vars (collect-vars clauses)]
-       (when (some-bound? context negation-vars)
-         ;; With every var of the query supplied as a scalar :in, nothing has
-         ;; been bound into a RELATION yet, and `reduce hash-join` over no
-         ;; relations threw on arity 0. The unit relation — one empty tuple —
-         ;; is the identity here, and it makes the negation behave as the gate
-         ;; it is: subtract leaves the tuple when the body has no solution and
-         ;; removes it when it has one.
-         (let [join-rel (join-rels (:rels context))
-               negation-context (-> context
-                                    (assoc :rels [join-rel])
-                                    (assoc :stats [])
-                                    (resolve-context clauses))
-               negation-join-rel (join-rels (:rels negation-context))
-               negation (subtract-rel join-rel negation-join-rel)]
-           (cond-> (assoc context :rels [negation])
-             (:stats context) (assoc :tmp-stats {:type :not
-                                                 :branches (:stats negation-context)})))))
+     '[not *]
+     (let [body (rest clause)
+           vars (collect-vars body)]
+       (when (some-bound? context vars)
+         (resolve-negation context body vars false)))
 
-     '[not-join [*] *] ;; (not-join [vars] ...)
-     (let [[_ vars & clauses] clause]
+     '[not-join [*] *]
+     (let [[_ vars & body] clause]
        (when (all-bound? context vars)
-         (let [join-rel (join-rels (:rels context))
-               resolved (-> context
-                            (assoc :rels [join-rel])
-                            (assoc :stats [])
-                            (limit-context vars)
-                            (resolve-context clauses))
-               ;; Satisfiability is decided on the FULL negation, before
-               ;; projecting to the join vars: `limit-context` drops every
-               ;; relation with no join-var column — including the EMPTY one
-               ;; that is the whole reason the body has no solution. Dropping it
-               ;; left the body looking satisfiable, so
-               ;; `(not-join [?g] [?g :name "a"] [999 :city ?c])` excluded ?g
-               ;; even though no ?c exists. A negation whose body has no
-               ;; solution excludes nothing.
-               unsatisfiable? (some #(zero? (count (:tuples %))) (:rels resolved))
-               negation-context (limit-context resolved vars)
-               negation-join-rel (when-not unsatisfiable?
-                                   (join-rels (:rels negation-context)))
-               negation (if negation-join-rel
-                          (subtract-rel join-rel negation-join-rel)
-                          join-rel)]
-           (cond-> (assoc context :rels [negation])
-             (:stats context) (assoc :tmp-stats {:type :not
-                                                 :branches (:stats negation-context)})))))
+         (resolve-negation context body vars true)))
 
      '[*] ;; pattern
-     (let [source rel/*implicit-source*
-           pattern0 (replace (:consts context) clause)
-           pattern1 (resolve-pattern-lookup-refs source pattern0)
-           lt (fast-lookup-type source pattern1)]
-       (if lt
-         (fast-ground-lookup lt source context clause pattern0 pattern1)
-         (lookup-batch-search source context clause pattern1))))))
+     (cond
+       #?@(:cljs [(::scope context) (read-async-pattern context clause)])
+       :else
+       (let [source rel/*implicit-source*
+             pattern0 (replace (:consts context) clause)
+             pattern1 (resolve-pattern-lookup-refs source pattern0)
+             lt (when (good-lookup-refs? pattern1)
+                  (fast-lookup-type source pattern1))]
+         (if lt
+           (fast-ground-lookup lt source context clause pattern0 pattern1)
+           (lookup-batch-search source context clause pattern1)))))))
 
 (defn -resolve-clause
   ([context clause]
@@ -3600,13 +3854,15 @@
     (if (source? (first clause))
       (binding [rel/*implicit-source* (get (:sources context) (first clause))]
         (resolve-clause context (next clause)))
-      (dqs/update-ctx-with-stats context clause
-                                 (fn [context] (solve-rule context clause))))
+      (let [required (analyze/required-call-vars (get (:rules context) (first clause)) (rest clause))]
+        (when (or (empty? required) (all-bound? context required))
+          (dqs/update-ctx-with-stats context clause
+                                     (fn [context] (solve-rule context clause))))))
     (-resolve-clause context clause)))
 
 (defn -q [context clauses]
   (binding [rel/*implicit-source* (get (:sources context) '$)]
-    (dt/resolve-clauses resolve-clause context clauses)))
+    (resolve-context context clauses)))
 
 (defn -collect
   ([context symbols]
@@ -3724,12 +3980,14 @@
   (-post-process [_ tuples]
     (first tuples)))
 
+(defn- pull-columns [find-elements context]
+  (for [find find-elements]
+    (when (instance? Pull find)
+      [(-context-resolve (:source find) context)
+       (dpp/parse-pull (-context-resolve (:pattern find) context))])))
+
 (defn- pull [find-elements context resultset]
-  (let [resolved (for [find find-elements]
-                   (when (instance? Pull find)
-                     [(-context-resolve (:source find) context)
-                      (dpp/parse-pull
-                       (-context-resolve (:pattern find) context))]))]
+  (let [resolved (pull-columns find-elements context)]
     ;; Per tuple. `pull` materialises a map per row, so a
     ;; `[:find (pull ?e [*])]` over a few million rows exhausts the heap
     ;; before the exit check ever runs -- 600x600 with a 1000ms deadline
@@ -3744,6 +4002,32 @@
                   el))
               resolved
               tuple)))))
+
+#?(:cljs
+   (defn- pull-async [find-elements context resultset]
+     ;; A missing pull is a nil cell. pull-many drops such cells, so never
+     ;; zip its results back onto the input tuples.
+     (let [columns (when (seq resultset) (vec (pull-columns find-elements context)))
+           cancel (:cancel context)
+           check! #(check-cancel! cancel)
+           read-opts (:read-opts (::scope context))
+           ;; Force lazy aggregate groups while the query resolver is bound.
+           rows (vec resultset)]
+       (async
+        (loop [xs (seq rows) out []]
+          (if xs
+            (let [tuple (first xs)
+                  row (loop [i 0 acc []]
+                        (if (< i (count columns))
+                          (let [v (nth tuple i)
+                                cell (if-let [[src spec] (nth columns i)]
+                                       (do (check!)
+                                           (await (dpa/pull-spec src spec [v] false read-opts)))
+                                       v)]
+                            (recur (inc i) (conj acc cell)))
+                          acc))]
+              (recur (next xs) (conj out row)))
+            out))))))
 
 (def ^:private query-cache (volatile! (datahike.lru/lru lru-cache-size)))
 
@@ -3999,18 +4283,22 @@
                              (into (dbi/-attrs-by db :db/unique))))))))
 
 (defn- plain-input?
-  "Whether an input can be part of the cache key: a scalar, a function, or a
+  "Whether a value can be part of the result cache key: a scalar or a
    persistent vector, list, set or map of those, metadata included. Anything
    else (a database, a Datom, whose equality ignores the tx, a record, a host
-   or mutable object) makes the query uncached."
+   or mutable object, or a sorted collection with a callable comparator)
+   makes the query uncached."
   [x]
   (cond
-    (or (nil? x) (string? x) (number? x) (keyword? x) (symbol? x)
-        (boolean? x) (char? x) (uuid? x) (inst? x) (fn? x))
+    (symbol? x) (plain-input? (meta x))
+
+    (or (nil? x) (string? x) (keyword? x) (boolean? x) (char? x) (uuid? x)
+        #?(:cljs (number? x)
+           :clj (or (integer? x) (float? x) (ratio? x) (decimal? x))))
     true
 
     (and (or (vector? x) (seq? x) (set? x) (map? x))
-         (not (record? x)) (not (dbu/db? x)))
+         (not (record? x)) (not (sorted? x)) (not (dbu/db? x)))
     (and (every? plain-input? x) (plain-input? (meta x)))
 
     :else false))
@@ -4018,7 +4306,7 @@
 (defn- canonical-attr-deps
   "The attributes a query depends on, by current ident. Under
    `:attribute-refs?` a query may name an attribute by an alias (the old ident
-   kept after a rename) or by its entity id, while a write's modified
+   kept by older databases after a rename) or by its entity id, while a write's modified
    attributes are named by current ident (see `propagate-query-cache`
    callers); without this a write through the new name would not invalidate
    a query through the old one."
@@ -4147,12 +4435,105 @@
                 (when (seq child-entries)
                   (swap! query-result-cache assoc child-key child-entries))))))))))
 
+(defn- result-cache-clause? [clause]
+  (cond
+    (instance? Pattern clause)
+    (let [raw (dpi/get-source clause)
+          pattern (if (source-prefixed-clause? raw) (vec (rest raw)) raw)]
+      (and (analyze/data-pattern? pattern) (not (analyze/branch-group? pattern))))
+    (or (instance? Predicate clause) (instance? Function clause))
+    (contains? value-built-ins (:symbol (:fn clause)))
+    (or (instance? And clause) (instance? Or clause) (instance? Not clause))
+    (every? result-cache-clause? (:clauses clause))
+    :else false))
+
+(defn- result-cache-query? [{:keys [qfind qwhere qhaving]} query]
+  (and (plain-input? query)
+       (empty? qhaving)
+       ;; Rule bodies arrive at execution and may call functions with observable effects.
+       (not (some #{'%} (:in query)))
+       (every? result-cache-clause? qwhere)
+       (every? (fn [el]
+                 (or (instance? Variable el) (instance? Pull el)
+                     (and (instance? Aggregate el)
+                          (contains? value-aggregates
+                                     (:symbol (:fn el))))))
+               (dpip/find-elements qfind))))
+
+(defn- matching-items?
+  "Compare corresponding items in structurally equal forms, skipping shared tails."
+  [match? xs ys]
+  (loop [xs xs ys ys]
+    (or (identical? xs ys)
+        (empty? xs)
+        (and (match? (first xs) (first ys)) (recur (next xs) (next ys))))))
+
+(defn- same-plan-operand? [x y]
+  ;; Variables and operand slots are instructions. Every other argument is
+  ;; held by the physical plan and can be passed verbatim to a function.
+  (or #?(:clj (identical? x y) :cljs (js/Object.is x y))
+      (or (free-var? x) (source? x))
+      (ir/literal-operand? x)))
+
+(defn- same-clause-operands? [x y]
+  (or (identical? x y)
+      (if-not (sequential? x)
+        (same-plan-operand? x y)
+        (let [head (first x)]
+          (cond
+            (source? head) (same-clause-operands? (rest x) (rest y))
+            (and (sequential? head) (not (analyze/pattern-head? head)))
+            (matching-items? same-plan-operand? (rest head) (rest (first y)))
+            ;; Scan constants select datoms by value. Projections read the matched datom.
+            (or (vector? x) (not (named-clause-head? head))) true
+            :else
+            (case head
+              (not and) (matching-items? same-clause-operands? (rest x) (rest y))
+              not-join (matching-items? same-clause-operands? (drop 2 x) (drop 2 y))
+              (or or-join)
+              (let [branches (if (= head 'or) rest nnext)]
+                (matching-items? (fn [a b]
+                                   (if (analyze/branch-group? a)
+                                     (matching-items? same-clause-operands? a b)
+                                     (same-clause-operands? a b)))
+                                 (branches x) (branches y)))
+              (matching-items? same-plan-operand? (rest x) (rest y))))))))
+
+(defn- same-rule-operands? [rules other]
+  (or (identical? rules other)
+      (every? (fn [[name branches]]
+                (matching-items? (fn [a b]
+                                   (or (identical? a b)
+                                       (matching-items? same-clause-operands? (rest a) (rest b))))
+                                 branches (get other name)))
+              rules)))
+
+(defn- same-where-operands? [a b]
+  (matching-items? same-clause-operands? a b))
+
+(defn- same-find-operands? [a b]
+  (cond
+    (identical? a b) true
+    (and (sequential? a) (named-clause-head? (first a)))
+    (matching-items? same-plan-operand? (rest a) (rest b))
+    (sequential? a) (matching-items? same-find-operands? a b)
+    :else (same-plan-operand? a b)))
+
+(defn- same-query-operands? [a b]
+  (let [a (if (map? a) a (dpi/query->map a))
+        b (if (map? b) b (dpi/query->map b))]
+    (and (same-where-operands? (:where a) (:where b))
+         (matching-items? same-find-operands? (:find a) (:find b))
+         (matching-items? same-find-operands? (:having a) (:having b)))))
+
 (defn memoized-parse-query [q]
-  (if-some [cached (get @query-cache q nil)]
-    cached
-    (let [qp (parse q)]
-      (vswap! query-cache assoc q qp)
-      qp)))
+  (let [k (QueryFormKey. q same-query-operands?)]
+    (if-some [cached (get @query-cache k nil)]
+      cached
+      (let [parsed (parse q)
+            qp (assoc parsed ::result-cache? (result-cache-query? parsed q))]
+        (vswap! query-cache assoc k qp)
+        qp))))
 
 (defn convert-to-return-maps [{:keys [mapping-type mapping-keys]} resultset]
   (let [mapping-keys (map #(get % :mapping-key) mapping-keys)
@@ -4224,18 +4605,6 @@
 
 (def default-settings {})
 
-(defn- context-bound-vars
-  "Extract the set of variables already bound by :in — both relation bindings
-   and scalar ones. Mirrors the base engine's `ctx-bound-vars`: a scalar :in
-   var IS bound, even though the planner also folds its value into the clauses.
-   The fold does not reach a not-join/or-join's declared var vector, so leaving
-   consts out made the planner reject `(not-join [?P] …)` with \"Insufficient
-   bindings\" for a `?P` the base engine happily treats as bound."
-  [context]
-  (into (set (keys (:consts context)))
-        (mapcat (comp keys :attrs))
-        (:rels context)))
-
 (defn- in-card-seed
   "Value-independent {var → card} cardinality seed for :in bindings, derived
    from binding SHAPE alone (so it is safe to fold into the plan cache key).
@@ -4295,45 +4664,34 @@
 
 (declare substitute-consts-with-lookup-refs*)
 
-#?(:clj
-   (def ^:private prepared-execution-var
-     (delay (requiring-resolve 'datahike.query.execute/*prepared-execution*))))
-
-(defn- prepared-execution?
-  "Current value of datahike.query.execute/*prepared-execution* (see its
-   docstring). Resolved lazily on the JVM to keep the load order the rest
-   of this namespace uses for the execute namespace."
-  []
-  ;; Value-free inputs are ALWAYS executed prepared: without the per-call rebinding a
-  ;; pushed-down predicate keeps the input's symbol where its value belongs and the
-  ;; query answers wrongly, so that combination is not selectable.
-  (or (not *fold-scalar-ins*)
-      #?(:clj (deref (deref prepared-execution-var))
-         :cljs execute/*prepared-execution*)))
-
 (defn- clauses-have-lookup-candidates?
   "Structure-only pre-scan: could `resolve-pattern-lookup-refs` change anything
    in these clauses? True when any data-pattern e/v/tx slot holds a keyword or
    collection (ident / lookup-ref candidate). Conservative on unknown forms.
    Schema-independent, so the answer is memoizable per clause form."
   [clauses]
-  (letfn [(pattern? [c] (and (vector? c) (not (sequential? (first c)))))
-          (candidate-e? [x] (not (or (nil? x) (symbol? x) (number? x))))
-          (candidate-v? [x] (or (keyword? x) (coll? x)))
-          (scan-pattern [c]
-            (let [c (if (and (symbol? (first c)) (= \$ (first (name (first c)))))
-                      (vec (rest c))
-                      c)]
-              (or (candidate-e? (get c 0))
-                  (candidate-v? (get c 2))
-                  (coll? (get c 3)))))
+  (letfn [(scan-pattern [c]
+            ;; The parser strips the optional source and tags variables and
+            ;; blanks separately. Only constants have a :value. This scan is
+            ;; memoized by form and never resolves an ID against a database.
+            (let [[e a v tx] (:pattern (dpi/parse-pattern c))
+                  entity (:value e)
+                  value (:value v)
+                  transaction (:value tx)]
+              (or (not (or (nil? entity) (symbol? entity) (number? entity)))
+                  (coll? (:value a))
+                  (keyword? value) (coll? value)
+                  (keyword? transaction) (coll? transaction))))
+          (scan-branch [b]
+            (if (analyze/branch-group? b) (some scan-clause b) (scan-clause b)))
           (scan-clause [c]
             (cond
-              (pattern? c) (scan-pattern c)
-              ;; [[:ident v] :attr ?v] — inline lookup-ref in e position IS a
-              ;; data pattern (vector first element); only a SEQ first element
-              ;; ((f …) call form) marks a predicate/function clause.
-              (and (vector? c) (vector? (first c))) true
+              (source-prefixed-clause? c)
+              (let [body (rest c)]
+                (if (named-clause-head? (first body))
+                  (scan-clause body)
+                  (scan-pattern c)))
+              (analyze/data-pattern? c) (scan-pattern c)
               ;; predicate/function vector [(f …) …] — untouched by the walk
               (vector? c) false
               (sequential? c)
@@ -4341,17 +4699,21 @@
                 (cond
                   (not (symbol? h)) true
                   (#{'not 'and} h) (boolean (some scan-clause (rest c)))
-                  (#{'not-join 'or-join} h) (boolean (some scan-clause (drop 2 c)))
-                  (= 'or h) (boolean (some (fn [b]
-                                             (if (and (sequential? b) (sequential? (first b)))
-                                               (some scan-clause b)
-                                               (scan-clause b)))
-                                           (rest c)))
-                  (= \$ (first (name h))) (scan-pattern (vec c))
+                  (= 'not-join h) (some scan-clause (drop 2 c))
+                  (= 'or-join h) (some scan-branch (drop 2 c))
+                  (= 'or h) (some scan-branch (rest c))
                   ;; rule call — const substitution only, no-op with empty consts
                   :else false))
               :else true))]
     (boolean (some scan-clause clauses))))
+
+(defn- needs-slot-resolution? [db clauses sources]
+  ;; Keep both planners on the same literal-validation path, including
+  ;; the single-source fast path for clauses with no lookup candidates.
+  (or (next sources)
+      (and (dbu/db? db) (:attribute-refs? (dbi/-config db)))
+      (form-memo [::lookup-candidates clauses]
+                 #(clauses-have-lookup-candidates? clauses))))
 
 (defn- substitute-consts-with-lookup-refs
   "Like substitute-consts but also resolves lookup refs in pattern positions.
@@ -4361,11 +4723,7 @@
    against its own db."
   ([db where-clauses consts] (substitute-consts-with-lookup-refs db where-clauses consts nil))
   ([db where-clauses consts sources]
-   (if (and (prepared-execution?)
-            (empty? consts) (nil? sources)
-            (not (and (dbu/db? db) (:attribute-refs? (dbi/-config db))))
-            (not (form-memo [::lookup-candidates where-clauses]
-                            #(clauses-have-lookup-candidates? where-clauses))))
+   (if (and (empty? consts) (not (needs-slot-resolution? db where-clauses sources)))
      ;; Nothing to substitute and nothing resolvable — the walk is an identity.
      where-clauses
      (substitute-consts-with-lookup-refs* db where-clauses consts sources))))
@@ -4383,12 +4741,11 @@
                       (= \$ (first s))))
                (let [src-sym (first clause)
                      src-db (if sources (get sources src-sym resolve-db) resolve-db)
-                     inner-pattern (vec (rest clause))
-                     resolved-inner (resolve-clause src-db inner-pattern)]
-                 (cons src-sym resolved-inner))
+                     inner (source-clause-body clause)]
+                 (cons src-sym (resolve-clause src-db inner)))
 
               ;; Data pattern: [e a v ...]
-               (and (vector? clause) (not (sequential? (first clause))))
+               (analyze/data-pattern? clause)
                (let [had-consts? (some #(and (symbol? %) (contains? consts %)) clause)
                      substituted (if had-consts?
                                    (mapv (fn [x]
@@ -4399,20 +4756,11 @@
                                    clause)
                     ;; Use lenient resolution when consts were substituted (values might be invalid),
                     ;; UNLESS the entity position is a lookup ref — those should throw on missing entities.
-                     has-lookup-ref-entity? (and had-consts?
-                                                 (let [e (first substituted)]
-                                                   (and (sequential? e) (= 2 (count e)) (keyword? (first e)))))
-                     resolved (if (or (not had-consts?) has-lookup-ref-entity?)
+                     strict? (or (not had-consts?) (lookup-ref? (first substituted)))
+                     resolved (if strict?
                                 (resolve-pattern-lookup-refs resolve-db substituted)
                                 (resolve-pattern-lookup-refs-or-nil resolve-db substituted))]
                  (or resolved substituted))
-
-              ;; Data pattern where first elem is a lookup ref
-              ;; e.g., [[:name "Ivan"] :age ?v]
-               (and (vector? clause) (vector? (first clause))
-                    (= 2 (count (first clause))))
-              ;; Inline lookup refs use strict resolution (should throw on missing entities)
-               (resolve-pattern-lookup-refs resolve-db clause)
 
               ;; (not ...) / (not-join [...] ...)
                (and (sequential? clause) (symbol? (first clause))
@@ -4427,14 +4775,14 @@
                     (#{'or 'or-join} (first clause)))
                (if (= 'or (first clause))
                  (cons 'or (map (fn [branch]
-                                  (if (and (sequential? branch) (sequential? (first branch)))
+                                  (if (analyze/branch-group? branch)
                                     (mapv (partial resolve-clause resolve-db) branch)
                                     (resolve-clause resolve-db branch)))
                                 (rest clause)))
                  (let [[_ join-vars & branches] clause]
                    (list* 'or-join join-vars
                           (map (fn [branch]
-                                 (if (and (sequential? branch) (sequential? (first branch)))
+                                 (if (analyze/branch-group? branch)
                                    (mapv (partial resolve-clause resolve-db) branch)
                                    (resolve-clause resolve-db branch)))
                                branches))))
@@ -4452,7 +4800,7 @@
                (and (sequential? clause) (not (vector? clause))
                     (symbol? (first clause))
                    ;; Not a known special form
-                    (not (#{'not 'not-join 'or 'or-join 'and} (first clause)))
+                    (not (logical-clause-heads (first clause)))
                    ;; Not source-prefixed
                     (not (and (string? (name (first clause)))
                               (= \$ (first (name (first clause)))))))
@@ -4545,7 +4893,7 @@
       :function      (analyze/extract-vars (:binding ci))
       :and           (into #{} (mapcat clause-output-vars) (:sub-clauses ci))
       :or            (into #{} (mapcat (fn [b]
-                                         (if (and (sequential? b) (sequential? (first b)))
+                                         (if (analyze/branch-group? b)
                                            (into #{} (mapcat clause-output-vars) b)
                                            (clause-output-vars b))))
                            (:branches ci))
@@ -4557,7 +4905,50 @@
 (defn- branch-clauses
   "A branch of an or/or-join is either a single clause or a seq of them."
   [b]
-  (if (and (sequential? b) (sequential? (first b))) (vec b) [b]))
+  (if (analyze/branch-group? b) (vec b) [b]))
+
+(declare plan-rule-literals)
+
+(defn- nested-planner-scope
+  "Check scoped execution requirements and record rules reached from this component."
+  [context clauses f]
+  (let [visited (volatile! #{})
+        arguments (volatile! {})
+        literal-call? (volatile! false)]
+    (letfn [(visit [source body]
+              (or (f source body) (some #(nested? source %) body)))
+            (nested? [source clause]
+              (if (rule? context clause)
+                (let [qualified? (source? (first clause))
+                      [source call] (if qualified? [(first clause) (rest clause)] [source clause])
+                      rule (first call)
+                      key [source rule]]
+                  (when (and (not @literal-call?) (some (complement symbol?) (rest call)))
+                    (vreset! literal-call? true))
+                  (cond
+                    (and (not= '$ source) #?@(:cljs [(not (::scope context))])
+                         (nil? (logical/planning-db (get (:sources context) source))))
+                    "rule source has no planner-eligible database"
+
+                    (plan-rule-literals context source call arguments)
+                    "a literal rule argument requires slot-specific resolution"
+
+                    (not (contains? @visited key))
+                    (do (vswap! visited conj key)
+                        (some #(visit source (rest %)) (get (:rules context) rule)))))
+                (when (and (sequential? clause)
+                           (or (named-clause-head? (first clause)) (source? (first clause))))
+                  (if (source? (first clause))
+                    (visit (first clause) [(if (vector? clause) (subvec clause 1) (rest clause))])
+                    (let [{:keys [type sub-clauses branches]} (analyze/classify-clause clause)]
+                      (case type
+                        (:and :not :not-join) (visit source sub-clauses)
+                        (:or :or-join) (some #(visit source (branch-clauses %)) branches)
+                        nil))))))]
+      (let [reason (some #(nested? '$ %) clauses)]
+        (when (or reason (seq @visited))
+          {:reason reason :rule-scopes @visited :arguments (not-empty @arguments)
+           :literal-call? @literal-call?})))))
 
 ;; ---------------------------------------------------------------------------
 ;; A scalar :in var inside an or-join / not-join that does not declare it
@@ -4671,7 +5062,7 @@
    folded: it is not used undeclared inside an or-join / not-join (see
    `undeclared-scoped-inputs`), and as a lookup ref in entity position it resolves, or
    raises exactly as the folded path does."
-  [where qin args sources]
+  [where qin args sources #?@(:cljs [pending])]
   (let [{:keys [scalars undeclared entity-sources]}
         (form-memo [::scalar-input-shape where qin] #(scalar-input-shape where qin))]
     (when (seq scalars)
@@ -4684,14 +5075,17 @@
                                       undeclared))]
             (raise-undeclared-scoped-input! u)))
         ;; the fold resolves these itself, and raises
-        (when (and (not *fold-scalar-ins*) (seq entity-sources))
+        (when (seq entity-sources)
           (doseq [[i sym] scalars
                   :let [v (nth args i nil)]
                   :when (lookup-ref-value? v)
                   src (get entity-sources sym)
                   :let [db (get sources src)]
                   :when (dbu/db? db)]
-            (dbu/entid-strict db v)))))))
+            #?(:clj (dbu/entid-strict db v)
+               :cljs (if pending
+                       (vswap! pending conj [src v])
+                       (dbu/entid-strict db v)))))))))
 
 (defn- validate-clause-bindings
   "Raise if a predicate references a var nothing can bind, or a negation
@@ -4765,51 +5159,6 @@
                new-arr))
     (assoc t idx v)))
 
-(defn- rel-lookup-ref-cols
-  "The [sym idx] columns of `rel` worth examining: those whose var is not read
-   by a foreign source."
-  [rel skip-vars]
-  (into [] (remove (fn [[sym _idx]] (contains? skip-vars sym))) (:attrs rel)))
-
-(defn- has-lookup-ref-bindings?
-  "Check if any :in binding contains lookup refs (sequential values like [:name \"Ivan\"]).
-   These need entity-id resolution before the query planner can join them.
-   Covers both relation bindings and SCALAR ones — a scalar lives in :consts,
-   and looking only at :rels meant a scalar lookup ref got no reverse mapping,
-   so a find var bound to one came back as a bare entity id on some planner
-   paths and as the lookup ref on others.
-
-   Scans EVERY tuple. It used to look at `(first (:tuples rel))` alone, so
-   `:in [?e ...]` with `[103 [:uid \"u100\"]]` skipped resolution for the whole
-   binding: the raw vector was then joined against entity ids, matched nothing,
-   and that row silently vanished. Nothing makes row 0 representative — a
-   collection binding may mix entity ids and lookup refs freely."
-  [context-in skip-vars]
-  ;; Hot: this runs for every planner query, and the common answer is "no", which
-  ;; cannot exit early — it has to look at every value. Written as an indexed
-  ;; loop over a pre-extracted index vector rather than nested `some` over the
-  ;; :attrs map, which re-seq'd the columns and destructured a MapEntry per row.
-  (boolean
-   (some (fn [rel]
-           (let [idxs (mapv second (rel-lookup-ref-cols rel skip-vars))
-                 n (count idxs)]
-             (when (pos? n)
-               (reduce (fn [_ t]
-                         (let [arr? (da/array? t)]
-                           (if (loop [i 0]
-                                 (cond
-                                   (>= i n) false
-                                   (lookup-ref-value?
-                                    (let [idx (nth idxs i)]
-                                      (if arr? (aget ^objects t idx) (get t idx))))
-                                   true
-                                   :else (recur (inc i))))
-                             (reduced true)
-                             false)))
-                       false
-                       (:tuples rel)))))
-         (:rels context-in))))
-
 (defn- foreign-source-vars
   "The :in vars that some clause may read from a source other than `$`.
 
@@ -4833,68 +5182,569 @@
   [where-clauses in-spec]
   (let [foreign? (fn [x] (and (symbol? x) (source? x) (not= '$ x)))
         parts (fn [clause] (tree-seq coll? seq (list clause)))]
-    (if (some #(= '% %) in-spec)
+    (if (some #{'%} in-spec)
       :all
       (into #{}
             (comp (filter (fn [c] (some foreign? (parts c))))
                   (mapcat (fn [c] (filter free-var? (parts c)))))
             where-clauses))))
 
-(defn- resolve-lookup-ref-bindings
-  "Resolve lookup-ref values in :in binding relations to entity IDs for joining.
-   Returns [context-in' reverse-map] where reverse-map is
-   {var-sym {entity-id original-lookup-ref, ...}} for restoring output.
-   Returns [context-in nil] when no lookup-refs are present (common fast path)."
-  [db context-in skip-vars]
-  (if-not (has-lookup-ref-bindings? context-in skip-vars)
-    [context-in nil]
-    (let [reverse-map (volatile! {})
-          context-in'
-          (update context-in :rels
-                  (fn [rels]
-                    (mapv (fn [rel]
-                            (let [tuples (:tuples rel)
-                                  cols (rel-lookup-ref-cols rel skip-vars)]
-                              (if (or (empty? tuples) (empty? cols))
-                                rel
-                                (assoc rel :tuples
-                                       (mapv (fn [tuple]
-                                               (reduce
-                                                (fn [t [sym idx]]
-                                                  ;; Resolve only what the SCHEMA says is a
-                                                  ;; lookup ref. Shape alone never proves it:
-                                                  ;; `[:limit 5]` and `[:db/ident :name]` are
-                                                  ;; two-element keyword-led vectors too, and
-                                                  ;; calling entid on them threw and killed
-                                                  ;; the query. A non-resolvable value is left
-                                                  ;; exactly as the caller supplied it.
-                                                  (if-let [eid (resolved-lookup-ref-eid
-                                                                db (tuple-val t idx))]
-                                                    (do
-                                                      ;; Track reverse mapping for this var
-                                                      (vswap! reverse-map update sym
-                                                              assoc eid (tuple-val t idx))
+;; ---------------------------------------------------------------------------
+;; Idents passed as inputs (#75)
+;;
+;; Datomic resolves a keyword input to the entity it names wherever a pattern
+;; expects an entity: the entity and tx positions, and the value position of a
+;; ref attribute. Anywhere else — a keyword attribute's value, a predicate, an
+;; attribute position — the keyword stays a keyword. The relational engine does
+;; this per pattern at match time (`rel/getter-fn`). The planner fixes its plan
+;; before it sees a row, so it resolves the input up front when every use of the
+;; variable expects an entity, and leaves a variable used both ways to the
+;; relational engine.
+
+(defn- entity-input-vars
+  "Input variables carrying a keyword or a lookup ref eligible for resolution
+   against the primary source.
+
+   It looks at EVERY tuple. Looking at the first alone skipped resolution for
+   `:in [?e ...]` with `[103 [:uid \"u100\"]]`: the raw vector was then joined
+   against entity ids, matched nothing, and that row silently vanished. A
+   collection binding may mix entity ids, lookup refs and idents freely.
+   Scalars bound as relations are covered too; a scalar folded into :consts
+   is not an input relation and is resolved by the const fold."
+  [context-in skip-vars]
+  (reduce
+   (fn [acc rel]
+     (let [cols (vec (:attrs rel))
+           n (count cols)]
+       (reduce
+        (fn [acc t]
+          (let [arr? (da/array? t)]
+            (loop [i 0 acc acc]
+              (if (>= i n)
+                acc
+                (let [[sym idx] (nth cols i)
+                      x (if arr? (aget ^objects t idx) (get t idx))]
+                  (recur (inc i)
+                         (if (or (keyword? x)
+                                 (and (lookup-ref-value? x) (not (contains? skip-vars sym))))
+                           (conj acc sym)
+                           acc)))))))
+        acc
+        (:tuples rel))))
+   #{}
+   (:rels context-in)))
+
+(defn- input-values
+  "The values `sym` is bound to by an :in binding, or nil if it is not one."
+  [context-in sym]
+  (some (fn [rel]
+          (when-let [idx (get (:attrs rel) sym)]
+            (into #{} (map #(rel/tget % idx)) (:tuples rel))))
+        (:rels context-in)))
+
+(defn- keyword-attribute? [db attr]
+  (when (and (dbu/db? db) (keyword? attr))
+    (let [value-type (:db/valueType (dbu/attr-schema db attr))]
+      (= :db.type/keyword
+         (if (number? value-type)
+           (dbi/ident-for db value-type :allow-missing)
+           value-type)))))
+
+(defn- scoped-ident-uses
+  "Trace a variable through clauses and rule heads. Each pattern use carries the
+   source that interprets its slots. An unqualified child inherits its caller."
+  [db context-in clauses v]
+  (let [rules (:rules context-in)
+        seen (volatile! #{})]
+    (letfn [(mentions? [form v] (some #(= v %) (tree-seq coll? seq form)))
+            (value-use [db a]
+              (cond
+                (or (keyword? a) (number? a)) (if (dbu/ref? db a) :entity :raw)
+                (symbol? a) (let [attrs (input-values context-in a)]
+                              (cond
+                                (and (seq attrs) (every? #(and (or (keyword? %) (number? %))
+                                                               (not (dbu/ref? db %)))
+                                                         attrs)) :raw
+                                (and (seq attrs) (every? #(and (or (keyword? %) (number? %))
+                                                               (dbu/ref? db %))
+                                                         attrs)) :entity
+                                :else :unknown))
+                :else :unknown))
+            (pattern-uses [source [e a val tx] v]
+              (let [db (if source (get (:sources context-in) source) db)]
+                (into #{} (map (fn [role] [source role]))
+                      (cond-> #{}
+                        (= e v) (conj :entity)
+                        (= tx v) (conj :entity)
+                        (= a v) (conj :attribute)
+                        (= val v) (conj :value-slot (if (dbu/db? db) (value-use db a) :unknown))
+                        (and (= val v) (keyword-attribute? db a)) (conj :keyword-output)))))
+            (rule-uses [source clause v]
+              (let [rule-name (first clause)
+                    args (vec (rest clause))]
+                (if-let [branches (get rules rule-name)]
+                  (into #{}
+                        (mapcat
+                         (fn [i]
+                           (when (and (= v (nth args i))
+                                      (not (contains? @seen [source rule-name i])))
+                             (vswap! seen conj [source rule-name i])
+                             (mapcat (fn [[head & body]]
+                                       (let [params (vec (analyze/rule-params head))]
+                                         (when (< i (count params))
+                                           (walk source body (nth params i)))))
+                                     branches))))
+                        (range (count args)))
+                  #{[source :raw]})))
+            (uses [source clause v]
+              (cond
+                (not (mentions? clause v)) #{}
+                (source? (first clause))
+                (let [inner (rest clause)]
+                  (uses (first clause) (if (named-clause-head? (first inner)) inner (vec inner)) v))
+                (analyze/data-pattern? clause) (pattern-uses source clause v)
+                (and (seq? clause) ('#{not or and} (first clause)))
+                (into #{} (mapcat #(branch-uses source % v)) (rest clause))
+                (and (seq? clause) ('#{not-join or-join} (first clause)))
+                (into #{} (mapcat #(branch-uses source % v)) (drop 2 clause))
+                (and (seq? clause) (symbol? (first clause)))
+                (rule-uses source clause v)
+                (and (vector? clause) (sequential? (first clause)))
+                (let [{:keys [type binding fn-sym args]} (analyze/classify-clause clause)]
+                  (if (and (= :function type) (contains? (analyze/extract-vars binding) v))
+                    (let [columns (:binding-columns (analyze/external-engine-meta fn-sym))]
+                      (if (and (sequential? columns) (= :entity-id (first columns))
+                               (= v (first (analyze/external-binding-vars binding))))
+                        (cond-> #{[source :entity]} (mentions? args v) (conj [source :raw]))
+                        #{[source :raw] [source :function-output]}))
+                    #{[source :raw]}))
+                :else #{[source :raw]}))
+            (branch-uses [source c v]
+              ;; an `or` branch may be a vector of clauses; a pattern whose
+              ;; entity is a lookup ref also starts with a vector, of a keyword
+              (if (analyze/branch-group? c)
+                (walk source c v)
+                (uses source c v)))
+            (walk [source clauses v]
+              (into #{} (mapcat #(uses source % v)) clauses))]
+      (walk nil clauses v))))
+
+(defn- ident-uses
+  "Project scoped uses onto the input binding's database. Entity IDs and
+   ref values in another database require per-pattern comparison."
+  [db context clauses v]
+  (into #{}
+        (map (fn [[source role]]
+               (if (and source (not (identical? db (get (:sources context) source)))
+                        (#{:entity :value-slot} role))
+                 :unknown role)))
+        (scoped-ident-uses db context clauses v)))
+
+(defn- plan-rule-literals
+  "Record a source-local constant only when every consuming branch agrees on
+   its representation. Return truthy when comparison or validation needs rows."
+  [context source [rule & args] arguments]
+  (some (fn [[i arg]]
+          (when (or (attr? arg) (coll? arg))
+            (let [db (get (:sources context) source)
+                  uses (into #{} (mapcat (fn [[head & body]]
+                                           (let [params (analyze/rule-params head)]
+                                             (scoped-ident-uses db context body (nth params i nil)))))
+                             (get (:rules context) rule))
+                  roles (into #{} (map second) uses)
+                  consumers (into #{} (keep (fn [[src role]]
+                                              (when (#{:entity :attribute} role)
+                                                [(or src source) role]))) uses)
+                  [consumer slot] (when (and (= 1 (count consumers))
+                                             (= 1 (count (disj roles :value-slot))))
+                                    (first consumers))]
+              (cond
+                slot
+                (let [db (get (:sources context) consumer)
+                      value (when (dbu/db? db)
+                              (case slot
+                                :entity (let [v (rel/entity-slot-value db true true arg)]
+                                          (when (number? v) v))
+                                :attribute (let [v (rel/attribute-slot-value db arg nil)]
+                                             (when (or (number? v) (keyword? v) (string? v)) v))))]
+                  (if (some? value)
+                    (do (vswap! arguments assoc-in [source [rule i arg]] value) false)
+                    true))
+
+                (some #{:unknown :entity :attribute} roles) true
+                ;; Datom value validation depends on the attribute schema.
+                (and (contains? roles :value-slot) (vector? arg) (not= 2 (count arg))) true
+                :else false))))
+        (map-indexed vector args)))
+
+(defn- entity-input-plan
+  "Which ident or lookup-ref :in variables the planner resolves to entities up
+   front (`:resolve`), and whether some variable is used in a way only the
+   relational engine resolves per pattern (`:mixed?`): both as an entity and
+   as a plain value, or where the planner cannot tell before it sees rows."
+  [db context-in where-clauses skip-vars input-vars]
+  (if (empty? input-vars)
+    {:resolve #{} :mixed? false}
+    (reduce (fn [acc v]
+              (let [u (ident-uses db context-in where-clauses v)]
+                (cond
+                  (contains? u :unknown) (assoc acc :mixed? true)
+                  (not (contains? u :entity)) acc
+                  (or (contains? u :raw) (contains? u :attribute)
+                      (= :all skip-vars) (contains? skip-vars v))
+                  (assoc acc :mixed? true)
+                  :else (update acc :resolve conj v))))
+            {:resolve #{} :mixed? false}
+            input-vars)))
+
+(defn- resolve-input-entities
+  "Replace each input value in the columns `col?` accepts by the entity id
+   `resolve` gives for it (nil: leave it). Returns [context-in' reverse-map
+   ambiguous?]: the reverse map {var {eid original}} restores the caller's
+   value in results; `ambiguous?` says two different inputs of one variable
+   name the same entity (`:an/ident` and its id, or a lookup ref and an
+   ident), which a reverse map of one original per entity cannot restore —
+   it collapsed their rows into one."
+  [context-in col? resolve]
+  (let [reverse-map (volatile! {})
+        raw (volatile! {})
+        ambiguous? (volatile! false)
+        context-in'
+        (update context-in :rels
+                (fn [rels]
+                  (mapv (fn [rel]
+                          (let [cols (filterv (fn [[sym _]] (col? sym)) (:attrs rel))]
+                            (if (or (empty? cols) (empty? (:tuples rel)))
+                              rel
+                              (assoc rel :tuples
+                                     (mapv (fn [tuple]
+                                             (reduce
+                                              (fn [t [sym idx]]
+                                                (let [x (tuple-val t idx)]
+                                                  (if-let [eid (resolve x)]
+                                                    (let [prior (get-in @reverse-map [sym eid] ::none)]
+                                                      (when-not (or (= ::none prior) (= prior x))
+                                                        (vreset! ambiguous? true))
+                                                      (vswap! reverse-map assoc-in [sym eid] x)
                                                       (assoc-tuple t idx eid))
-                                                    t))
-                                                tuple
-                                                cols))
-                                             tuples)))))
-                          rels)))]
-      [context-in' @reverse-map])))
+                                                    (do (when (number? x)
+                                                          (vswap! raw update sym (fnil conj #{}) x))
+                                                        t))))
+                                              tuple cols))
+                                           (:tuples rel))))))
+                        rels)))]
+    (when (some (fn [[sym m]] (some #(contains? (get @raw sym) %) (keys m))) @reverse-map)
+      (vreset! ambiguous? true))
+    [context-in' (not-empty @reverse-map) @ambiguous?]))
+
+(defn- resolve-entity-bindings
+  "Only variables used as entities are eligible for input-wide resolution."
+  [db context-in vars]
+  (if (empty? vars)
+    [context-in nil false]
+    (resolve-input-entities context-in vars
+                            #(if (keyword? %)
+                               (dbu/entid db %)
+                               (resolved-lookup-ref-eid db %)))))
+
+(defn- row-binding [clause source]
+  (when (vector? clause)
+    (let [{:keys [type a v fn-sym args binding source-sym inner-clause]}
+          (analyze/classify-clause clause)]
+      (case type
+        :source-prefix (recur inner-clause source-sym)
+        :pattern (when (or (free-var? a) (number? a) (and (free-var? v) (keyword? a)))
+                   {:var v :source source :attr a :pattern? true})
+        :function (when (and (= 'get-else fn-sym) (free-var? binding))
+                    (let [[source _ attr default] args]
+                      {:var binding :source source :attr attr
+                       :ident-default? (keyword? default)}))
+        nil))))
+
+(defn- planner-slot-requirement
+  "Identify the slot comparison required by these row bindings."
+  [db context source clauses]
+  (let [bindings (form-memo
+                  [::row-bindings source clauses]
+                  #(into [] (keep (fn [clause]
+                                    (when-let [binding (row-binding clause source)]
+                                      (assoc binding :producer clause))))
+                         clauses))
+        ref-attribute-vars (into #{}
+                                 (keep (fn [{:keys [source attr pattern?]}]
+                                         (when (and pattern? (free-var? attr))
+                                           (let [source-db (get (:sources context) source)]
+                                             (when (and (dbu/db? source-db)
+                                                        (:attribute-refs? (dbi/-config source-db)))
+                                               attr)))))
+                                 bindings)]
+    (some (fn [{:keys [var source attr pattern? ident-default? producer]}]
+            (let [source-db (get (:sources context) source)
+                  refs? (when (dbu/db? source-db) (:attribute-refs? (dbi/-config source-db)))
+                  needs-attribute-resolution? (fn [value]
+                                                (cond
+                                                  (number? value) (or (not refs?)
+                                                                      (nil? (dbi/-ident-for source-db value)))
+                                                  (keyword? value) refs?
+                                                  :else (or (sequential? value) #?(:cljs (array? value) :clj false))))
+                  other-clauses (remove #{producer} clauses)
+                  produces-keyword? (and (free-var? var)
+                                         (or ident-default? (keyword-attribute? source-db attr)))
+                  entity-use? (fn [v]
+                                (let [uses (ident-uses db context other-clauses v)]
+                                  (or (contains? uses :entity) (contains? uses :unknown))))]
+              (cond
+                (and pattern? (dbu/db? source-db) (number? attr)
+                     (needs-attribute-resolution? attr))
+                :numeric-attribute
+
+                (and pattern? (dbu/db? source-db) (free-var? attr)
+                     (or (needs-attribute-resolution? (get (:consts context) attr))
+                         (some needs-attribute-resolution? (input-values context attr))
+                         (and (not refs?) (entity-use? attr))))
+                :bound-attribute
+
+                (and produces-keyword? (contains? ref-attribute-vars var))
+                :keyword-as-attribute
+
+                (and produces-keyword? (entity-use? var))
+                :keyword-as-entity)))
+          bindings)))
+
+(def ^:private slot-requirement-reason
+  {:numeric-attribute "a numeric attribute needs resolution in its source"
+   :bound-attribute "an attribute binding needs a source-specific comparison"
+   :keyword-as-attribute "a row-produced keyword may be matched in a reference attribute slot"
+   :keyword-as-entity "a row-produced keyword may be matched in an entity slot"})
+
+(defn- binding-order-sensitive?
+  "Can a clause establish a binding whose representation another clause
+   interprets by slot? The cost planner can reorder those two clauses."
+  [db context clauses]
+  (when (next clauses)
+    (some (fn [clause]
+            (let [unprefixed (if (source? (first clause)) (rest clause) clause)
+                  head (first unprefixed)
+                  scoped? (or (rule? context clause) (contains? '#{and or or-join} head))
+                  function? (and (sequential? head) (symbol? (first head)) (= 2 (count unprefixed)))]
+              (when (or scoped? function?)
+                (let [others (remove #{clause} clauses)]
+                  (some (fn [v]
+                          (let [uses (ident-uses db context others v)
+                                entity-use? (or (:entity uses) (:unknown uses))
+                                attribute-use? (:attribute uses)]
+                            (when (or entity-use? attribute-use?)
+                              (let [producer-db (if (source? (first clause))
+                                                  (get (:sources context) (first clause))
+                                                  db)
+                                    producer-uses (when (dbu/db? producer-db)
+                                                    (ident-uses producer-db context [unprefixed] v))]
+                                (or (:function-output producer-uses)
+                                    (:keyword-output producer-uses)
+                                    (and (:attribute producer-uses) entity-use?)
+                                    (and (:entity producer-uses) attribute-use?))))))
+                        (clause-output-vars clause))))))
+          clauses)))
+
+(defn- input-pattern-scan?
+  "One ordinary pattern can consume an ident from the original input rows.
+   Its compiled scan and relation join both compare in the pattern's slots."
+  [db clauses input-vars]
+  (when (and (seq input-vars) (= 1 (count clauses)) (instance? DB db))
+    (let [[pattern] clauses
+          [e a v] pattern]
+      (and (vector? pattern) (= 3 (count pattern)) (keyword? a)
+           (not= e v)
+           (or (contains? input-vars e)
+               (and (contains? input-vars v) (rel/ref-slot? db a)))))))
+
+(defn- paired-input-scan? [db context clauses]
+  (when (and (= 1 (count clauses)) (instance? DB db))
+    (let [[pattern] clauses
+          [e a v] pattern]
+      (and (vector? pattern) (= 3 (count pattern))
+           (free-var? a) (free-var? v) (distinct? e a v)
+           (some #(and (contains? (:attrs %) a) (contains? (:attrs %) v)) (:rels context))))))
+
+(defn- ordered-binding-scope?
+  [db context clauses]
+  (and (instance? DB db)
+       (= #{'$} (set (keys (:sources context))))
+       (every? (fn [clause]
+                 (and (vector? clause)
+                      (let [[head attr value] clause]
+                        (if (not (analyze/pattern-head? head))
+                          (and (= 2 (count clause))
+                               (symbol? (first head))
+                               (not (free-var? (first head)))
+                               (not (analyze/external-engine-meta (first head)))
+                               (free-var? attr)
+                               (every? #(or (free-var? %)
+                                            #?@(:cljs [(and (::scope context) (= '$ %))])
+                                            (not (or (symbol? %) (seq? %))))
+                                       (rest head)))
+                          (and (= 3 (count clause)) (keyword? attr)
+                               (not= head value)
+                               (not (source? head))
+                               (or (keyword? head) (integer? head) (symbol? head)
+                                   (lookup-ref? head)))))))
+               clauses)))
+
+(defn- resolve-planner-inputs
+  "Lookup refs and idents among the inputs become entity ids for the planner,
+   with a reverse map that keeps the caller's values for the results. Returns
+   {:context context-in' :reverse-map m}, or {:reason why} when only the
+   relational engine, which resolves per pattern, can answer: an ident input
+   used both as an entity and as a plain value (or where the planner cannot
+   tell), or two different inputs of one variable naming the same entity.
+
+   Vars a FOREIGN source reads are not resolved against the primary db — a
+   lookup ref means a different entity in a different database — and are left
+   for per-source resolution at match time. Scoping this per var rather than
+   per query matters: any second source, used or not, used to disable
+   resolution wholesale."
+  [db context-in query multi-source?]
+  (let [clauses (:where query)]
+    (if (and #?@(:cljs [(not (::scope context-in))])
+             (not multi-source?) (paired-input-scan? db context-in clauses))
+      {:context (assoc context-in :input-pattern-scan? true)}
+      (let [slot (planner-slot-requirement db context-in '$ clauses)
+            order-sensitive? (or (= :keyword-as-entity slot)
+                                 (binding-order-sensitive? db context-in clauses))
+            ordered? (and order-sensitive? (ordered-binding-scope? db context-in clauses))
+            local-reason (or (when (and multi-source? #?@(:cljs [(not (::scope context-in))])
+                                        (some #(and (dbu/db? %) (nil? (logical/planning-db %)))
+                                              (vals (:sources context-in))))
+                               "a secondary view requires contextual reads")
+                             (when-not (and ordered? (= :keyword-as-entity slot))
+                               (slot-requirement-reason slot))
+                             (when (and order-sensitive? (not ordered?))
+                               "a binding's representation depends on clause order"))
+            scope (when-not local-reason
+                    (nested-planner-scope
+                     context-in clauses
+                     (fn [source body]
+                       (let [source-db (get (:sources context-in) source)]
+                         (or (when (some analyze/literal-function-binding? body)
+                               "a nested scope has runtime literal bindings")
+                             (when (dbu/db? source-db)
+                               (or (slot-requirement-reason (planner-slot-requirement source-db context-in source body))
+                                   (when (binding-order-sensitive? source-db context-in body)
+                                     "a nested binding's representation depends on clause order"))))))))
+            reason (or local-reason (:reason scope))
+            context-in (cond-> context-in
+                         (:rule-scopes scope) (assoc :plan-rule-scopes (:rule-scopes scope))
+                         (:arguments scope) (assoc :rule-arguments (:arguments scope))
+                         (:literal-call? scope) (assoc :literal-rule-call? true))]
+        (cond
+          reason {:reason reason}
+          ordered? {:context (assoc context-in :ordered-bindings? true)}
+          ;; Retain each input's representation. Each join interprets its
+          ;; own keys against the database that supplied that pattern.
+          #?@(:cljs [(::scope context-in)
+                     {:context (cond-> context-in
+                                 (seq (entity-input-vars context-in #{}))
+                                 (assoc :input-pattern-scan? true))}])
+          :else
+          (let [skip (when multi-source? (foreign-source-vars clauses (:in query)))
+                entity-vars (entity-input-vars context-in (if (= :all skip) #{} skip))
+                input-plan (entity-input-plan db context-in clauses skip entity-vars)]
+            (cond
+              (and (not multi-source?) (input-pattern-scan? db clauses entity-vars))
+              {:context (assoc context-in :input-pattern-scan? true)}
+
+              (:mixed? input-plan)
+              {:reason "an entity-valued input is used both as an entity and as a value, or where only the rows tell"}
+
+              :else
+              (let [[ctx originals ambiguous?] (resolve-entity-bindings db context-in (:resolve input-plan))]
+                (if ambiguous?
+                  {:reason "two inputs of one variable name the same entity"}
+                  {:context ctx :reverse-map originals})))))))))
+
+(defn- resolved-plan-rules
+  "Resolve literal pattern slots before caching a plan. A rule may execute
+   against a different snapshot on the next call. Include its resolved body
+   in the existing plan key, and leave uncalled rules unevaluated."
+  [sources rules db scopes]
+  (if (empty? scopes)
+    (not-empty rules)
+    (reduce (fn [rules [_ name]]
+              (let [resolve-body (fn [[head & body :as branch]]
+                                   (let [resolved (substitute-consts-with-lookup-refs
+                                                   db body {} (when (next sources) sources))]
+                                     (if (identical? body resolved) branch (into [head] resolved))))]
+                (update rules name #(mapv resolve-body %))))
+            rules scopes)))
+
+(defn- lower-stage [db clauses bound-vars rules in-cards]
+  (lower/lower (logical/build-logical-plan db clauses bound-vars rules) db rules in-cards))
+
+(defn- assign-binding-stage
+  "Assign a runnable clause to its earliest compatible stage. A variable
+   shared in entity/ref slots carries a stored eid in both scans. An
+   arbitrary function or raw value can establish a different representation,
+   so keep competing producers involving either in reference order."
+  [db {:keys [bindings last-function-stage] :as state} clause]
+  (let [[head attr value] clause
+        call? (not (analyze/pattern-head? head))
+        inputs (when call? (filter free-var? (rest head)))]
+    (when (every? #(contains? bindings %) inputs)
+      (let [outputs (if call?
+                      {attr :function}
+                      (cond-> {}
+                        (free-var? head) (assoc head :entity)
+                        (free-var? value) (assoc value (if (rel/ref-slot? db attr) :entity :value))))
+            ;; Moving a late filter onto its entity scan can shrink function
+            ;; input dramatically. Pulling a fan-out across that same function
+            ;; repeats it once per match. Keep the latter on its original side.
+            may-expand? (and (some? last-function-stage) (not call?)
+                             (not (and (or (not (symbol? head)) (contains? bindings head))
+                                       (or (not (symbol? value)) (not (dbu/multival? db attr))))))
+            earliest (if may-expand? (inc last-function-stage) 0)
+            after-inputs (reduce max earliest (map #(inc (:stage (bindings %))) inputs))
+            stage (reduce-kv
+                   (fn [earliest var slot]
+                     (if-let [previous (bindings var)]
+                       (max earliest (if (= :entity slot (:slot previous))
+                                       (:stage previous)
+                                       (inc (:stage previous))))
+                       earliest))
+                   after-inputs outputs)]
+        (cond-> (-> state
+                    (update-in [:stages stage] (fnil conj []) clause)
+                    (update :bindings #(reduce-kv (fn [m var slot]
+                                                    (assoc m var {:slot slot :stage stage}))
+                                                  % outputs)))
+          call? (update :last-function-stage (fnil max 0) stage))))))
+
+(defn- create-ordered-binding-plan
+  "Derive precedence before grouping scans. Each stage is an ordinary costed
+   plan; fusion, predicate movement and adaptive replanning stay within it."
+  [db clauses bound-vars rules in-cards]
+  (let [initial {:bindings (zipmap bound-vars (repeat {:slot :input :stage -1}))
+                 :stages (sorted-map)}
+        {:keys [stages]} (dt/resolve-clauses (partial assign-binding-stage db) initial clauses)]
+    (loop [remaining (vals stages) bound bound-vars plans []]
+      (if-let [stage (first remaining)]
+        (recur (next remaining)
+               (into bound (mapcat clause-output-vars) stage)
+               (conj plans (lower-stage db stage bound rules in-cards)))
+        (let [unsupported (some :unsupported-op plans)]
+          {:ordered-stages plans :ops (into [] (mapcat :ops) plans)
+           :unsupported-op unsupported :has-passthrough? (some? unsupported)})))))
 
 (defn- create-plan-via-ir
   "Build a plan using the IR pipeline: logical IR → lowering.
    `in-cards` is the value-independent :in cardinality seed (see in-card-seed)."
-  [db clauses bound-vars rules in-cards]
-  (let [bound-set (if (map? bound-vars) (set (keys bound-vars)) (set bound-vars))
-        scalar-input-vars (set/difference bound-set (set (keys in-cards)))
-        logical (logical/build-logical-plan db clauses bound-vars rules)]
-    ;; Cardinality cannot distinguish a root scalar from a correlated outer var
-    ;; estimated at one row. Lowering consumes this provenance at top level;
-    ;; recursive sub-plan factories deliberately clear it until prepared-plan
-    ;; rebinding can rewrite nested plans soundly.
-    (binding [lower/*scalar-input-vars* scalar-input-vars]
-      (lower/lower logical db rules in-cards))))
+  [db clauses bound-vars rules in-cards ordered?]
+  ;; Identify scalar inputs once, before any stage adds its own bindings.
+  ;; A stage output or correlated outer var can have many rows even when
+  ;; estimated at one. Recursive sub-plans clear this provenance separately.
+  (let [bound-set (if (map? bound-vars) (set (keys bound-vars)) (set bound-vars))]
+    (binding [lower/*scalar-input-vars* (set/difference bound-set (set (keys in-cards)))]
+      ((if ordered? create-ordered-binding-plan lower-stage)
+       db clauses bound-vars rules in-cards))))
 
 #?(:clj
    (defn- key-has-bigdec?
@@ -4959,59 +5809,211 @@
                    :else       v))]
          (walk x)))))
 
-(defn- get-or-create-plan
-  "Get a cached query plan or create a new one. Plans are cached by
-   [clauses bound-vars rules-keys in-cards schema-hash] since the plan structure
-   (index selection, merge ordering) depends on query shape and schema,
-   not on the actual data. `in-cards` (shape-derived, value-independent) is in
-   the key only to separate tuple from relation :in bindings (see
-   get-or-create-plan body) — it does not make the plan data-dependent.
+(defn- plan-counts-current? [plan db source-plans]
+  (every? (fn [[source {:keys [snapshot counted? counts]}]]
+            (let [source-db (if (= source '$) db (get-in source-plans [source :db]))
+                  mark (ddb/snapshot-id source-db)]
+              (or (and mark (identical? mark @snapshot))
+                  (when (estimate/counts-current? source-db counted? counts)
+                    (vreset! snapshot mark)
+                    true))))
+          (::statistics (meta plan))))
 
-   `clauses` may embed substituted constants (substitute-consts-with-lookup-refs),
-   so the key is run through `scale-sensitive-key` to keep BigDecimals of
-   different scale distinct (Clojure `=`/`hash` would otherwise collapse them)."
-  [db clauses bound-vars rules in-cards]
-  (let [started (dhm/query-timer)
-        schema-hash (hash (dbi/-schema db))
+(defn- compile-cached-plan [db clauses bound-vars rules in-cards ordered? source-plans]
+  (let [observations (volatile! {})
+        ;; A single snapshot can enter the query under several source names.
+        ;; Keep the lexical name on the planning view as it passes through
+        ;; nested rules and estimates. Views are local to this compilation.
+        planning-sources (reduce-kv (fn [m source info]
+                                      (assoc m source
+                                             (cond-> info
+                                               (:db info) (update :db vary-meta assoc ::source source))))
+                                    source-plans source-plans)
+        record-count (fn [source-db request n]
+                       (let [source (if planning-sources (::source (meta source-db)) '$)]
+                         (vswap! observations assoc-in [source request] n)))
+        plan (binding [logical/*source-plans* planning-sources
+                       estimate/*record-count* record-count]
+               (create-plan-via-ir (or (get-in planning-sources ['$ :db]) db)
+                                   clauses bound-vars rules in-cards ordered?))
+        statistics (reduce-kv (fn [m source counts]
+                                (let [source-db (if (= source '$) db (get-in source-plans [source :db]))]
+                                  (assoc m source {:counts counts
+                                                   :counted? (estimate/counted-indices? source-db)
+                                                   :snapshot (volatile! (ddb/snapshot-id source-db))})))
+                              {} @observations)]
+    (vary-meta plan assoc ::statistics statistics :datahike.query.execute/program-cache (atom {}))))
+
+(defn- same-plan-operands? [[clauses rules sources] [other-clauses other-rules other-sources]]
+  (and (same-where-operands? clauses other-clauses)
+       (same-rule-operands? rules other-rules)
+       (or (identical? sources other-sources)
+           (every? (fn [[source scope]]
+                     (same-rule-operands? (:rules scope) (:rules (get other-sources source))))
+                   sources))))
+
+(defn- get-or-create-plan
+  "Look up a plan by query form, binding shape and source schema. When a
+   source snapshot changes, validate the index counts that informed the
+   original estimates before reusing its plan and compiled programs."
+  ([db clauses bound-vars rules in-cards]
+   (get-or-create-plan db clauses bound-vars rules in-cards false))
+  ([db clauses bound-vars rules in-cards ordered-bindings?]
+   (get-or-create-plan db clauses bound-vars rules in-cards ordered-bindings? nil))
+  ([db clauses bound-vars rules in-cards ordered-bindings? source-plans]
+   (let [started (dhm/query-timer)
+         schema-hash (hash (dbi/-schema db))
         ;; `in-cards` is part of the key: it is value-independent (shape-only),
         ;; but it distinguishes bindings the bound-var SET cannot — e.g. a tuple
         ;; [?a ?b] (#{?a ?b}, card 1) from a relation [[?a ?b]] (#{?a ?b}, many)
         ;; — which would otherwise collide on identical clauses + bound-vars.
-        ;; scale-sensitive-key walks the whole key looking for BigDecimals.
-        ;; The [clauses bound-vars rules in-cards] prefix is form-shaped and
-        ;; stable across calls — memoize its cleanliness and only rebuild
-        ;; when it actually contains BigDecimals (folded constants).
-        key-prefix [clauses bound-vars (when rules rules) (not-empty in-cards)]
-        cache-key #?(:cljs (conj key-prefix schema-hash qr/*symbol-resolver*)
-                     :clj (if (form-memo [::bigdec-free key-prefix]
-                                         #(not (key-has-bigdec? key-prefix)))
-                            (conj key-prefix schema-hash qr/*symbol-resolver*)
-                            (scale-sensitive-key (conj key-prefix schema-hash qr/*symbol-resolver*))))]
-    (if-some [cached (get @plan-cache cache-key nil)]
-      (do
-        (dhm/query-planning! started :hit :success)
-        cached)
-      (try
-        (let [plan (-> (create-plan-via-ir db clauses bound-vars rules in-cards)
-                     ;; per-plan compiled-program slot: the direct executor
-                     ;; caches its per-[find-vars consts-keys] compilation here
-                     ;; (see execute/direct-program), so repeated executions of
-                     ;; a cached plan skip fuse checks and shape analysis.
-                     ;; metadata, not a map key: plans are VALUES (compared,
-                     ;; printed, potentially serialized) and the compiled-
-                     ;; program cache is an identity-scoped accelerator.
-                     ;; Attached only in prepared mode so stock plans stay
-                     ;; bit-identical (an atom in meta is not serializable);
-                     ;; a plan cached while OFF simply compiles uncached if
-                     ;; the flag flips later.
-                       (cond-> (prepared-execution?)
-                         (vary-meta assoc :datahike.query.execute/program-cache (atom {}))))]
-          (vswap! plan-cache assoc cache-key plan)
-          (dhm/query-planning! started :miss :success)
-          plan)
-        (catch #?(:clj Exception :cljs :default) e
-          (dhm/query-planning! started :miss :error)
-          (throw e))))))
+         source-keys (when source-plans
+                       (reduce-kv (fn [m src {:keys [db rules arguments]}]
+                                    (assoc m src {:schema (when db (dbi/-schema db))
+                                                  :attribute-refs? (when db (:attribute-refs? (dbi/-config db)))
+                                                  :idents (:ident-ref-map db)
+                                                  :rules rules :arguments arguments}))
+                                  {} source-plans))
+         cache-key (QueryFormKey. [clauses rules source-keys bound-vars (not-empty in-cards)
+                                   ordered-bindings? schema-hash
+                                   (when (:attribute-refs? (dbi/-config db)) (:ident-ref-map db))
+                                   qr/*symbol-resolver*]
+                                  same-plan-operands?)
+         cached (get @plan-cache cache-key)]
+     (if (and cached (plan-counts-current? cached db source-plans))
+       (do
+         (dhm/query-planning! started :hit :success)
+         cached)
+       (try
+         (let [plan (compile-cached-plan db clauses bound-vars rules in-cards ordered-bindings? source-plans)]
+           (vswap! plan-cache assoc cache-key plan)
+           (dhm/query-planning! started :miss :success)
+           plan)
+         (catch #?(:clj Exception :cljs :default) e
+           (dhm/query-planning! started :miss :error)
+           (throw e)))))))
+
+(defn- ordinary-call? [{:keys [type fn-sym args]}]
+  (and (#{:predicate :function} type)
+       (nil? (namespace fn-sym))
+       (not-any? source? args)))
+
+(defn- function-rule? [branches]
+  ;; All consumers in these branches are ordinary calls. A rule containing
+  ;; scans, another rule, or a namespaced function with a cost model can use
+  ;; the operand during planning.
+  (every? (fn [[_ & body]]
+            (every? #(ordinary-call? (analyze/classify-clause %))
+                    body))
+          branches))
+
+(defn- planning-call? [predicate? f]
+  ;; Range predicates feed bounds and estimates. Ground consumes its literal
+  ;; collection's size when estimating output cardinality.
+  (or (and predicate? (contains? analyze/range-ops f)) (= 'ground f)))
+
+(defn- direct-literal-site? [clause]
+  (let [head (first clause)]
+    (if (sequential? head)
+      (and (symbol? (first head))
+           (not (planning-call? (= 1 (count clause)) (first head)))
+           (some (complement symbol?) (rest head)))
+      (case head
+        (not and) (some direct-literal-site? (rest clause))
+        not-join (some direct-literal-site? (drop 2 clause))
+        false))))
+
+(defn- direct-operand-scope? [clause]
+  ;; A cost hook may inspect the arguments of an earlier producer through
+  ;; provenance. Check the scope before abstracting any producer in it.
+  (let [ci (analyze/classify-clause clause)]
+    (case (:type ci)
+      :pattern true
+      (:not :not-join :and) (every? direct-operand-scope? (:sub-clauses ci))
+      (ordinary-call? ci))))
+
+(defn- prepare-operands [clauses rules scopes]
+  (let [values (volatile! [])
+        store-value (fn [v]
+                      (let [operand (ir/->LiteralOperand (count @values))]
+                        (vswap! values conj v)
+                        operand))
+        capture (fn [arg quoted?]
+                  ;; Preserve variable dependencies visible to rule renaming
+                  ;; and scheduling. The evaluator unwraps quoted data once.
+                  (if (or (symbol? arg) (and (coll? arg) (some free-var? (tree-seq coll? seq arg))))
+                    arg
+                    (store-value (if (and quoted? (analyze/quote-form? arg)) (second arg) arg))))
+        prepare-call (fn [clause]
+                       (when (and (some (complement symbol?) (rest clause))
+                                  (when-let [branches (get rules (first clause))]
+                                    (function-rule? branches)))
+                         (let [n (count @values)
+                               args (mapv #(capture % false) (rest clause))]
+                           (when (< n (count @values))
+                             (if (vector? clause)
+                               (into [(first clause)] args)
+                               (apply list (first clause) args))))))
+        ;; Most clauses have no operands. Copy a body only at the first
+        ;; replacement, so the plan key retains the original shared subtrees.
+        rewrite (fn [xs start f]
+                  (loop [i start todo (seq (drop start xs)) result xs]
+                    (if todo
+                      (recur (inc i) (next todo)
+                             (if-some [x (f (first todo))] (assoc (vec result) i x) result))
+                      result)))
+        direct-clause
+        (fn prepare [clause]
+          (let [{:keys [type fn-sym args]} (analyze/classify-clause clause)]
+            (case type
+              (:not :not-join :and)
+              (let [prepared (rewrite clause (if (= :not-join type) 2 1) prepare)]
+                (when-not (identical? prepared clause) (apply list prepared)))
+
+              (:function :predicate)
+              (when-not (planning-call? (= :predicate type) fn-sym)
+                (let [n (count @values)
+                      args (mapv #(capture % true) args)]
+                  (when (< n (count @values))
+                    (assoc (vec clause) 0 (apply list fn-sym args)))))
+              nil)))
+        clauses (rewrite clauses 0 (if (seq scopes) prepare-call direct-clause))
+        rules (reduce (fn [rs [_ rule]]
+                        (update rs rule rewrite 0
+                                (fn [branch]
+                                  (let [prepared (rewrite branch 1 prepare-call)]
+                                    (when-not (identical? prepared branch) prepared)))))
+                      rules (sort-by second scopes))]
+    [clauses rules @values]))
+
+(defn- plan-for-context
+  "Return the reusable physical plan and its execution context. Resolve index
+   slots against the current source snapshots before consulting the plan cache."
+  [plan-db db where context qin]
+  (let [{:keys [sources rules plan-rule-scopes rule-arguments]} context
+        by-source (when (seq plan-rule-scopes) (group-by first plan-rule-scopes))
+        primary-rules (resolved-plan-rules sources rules db (get by-source '$))
+        source-plans (when (or (next sources) (not (contains? sources '$)) rule-arguments)
+                       (reduce-kv (fn [m src scopes]
+                                    (assoc m src {:db (get-in m [src :db])
+                                                  :rules (resolved-plan-rules sources rules (get sources src) scopes)
+                                                  :arguments (get rule-arguments src)}))
+                                  (assoc (logical/planning-sources sources)
+                                         '$ {:db plan-db :rules primary-rules :arguments (get rule-arguments '$)})
+                                  (dissoc by-source '$)))
+        clauses (substitute-consts-with-lookup-refs db where (:consts context)
+                                                    (when (next sources) sources))
+        [clauses rules values] (if (and (nil? source-plans)
+                                        (or (:literal-rule-call? context)
+                                            (and (empty? plan-rule-scopes)
+                                                 (some direct-literal-site? clauses)
+                                                 (every? direct-operand-scope? clauses))))
+                                 (prepare-operands clauses primary-rules plan-rule-scopes)
+                                 [clauses primary-rules nil])
+        plan (get-or-create-plan plan-db clauses (rel/context-bound-vars context) rules
+                                 (form-memo [::in-cards qin] #(in-card-seed qin))
+                                 (boolean (:ordered-bindings? context)) source-plans)]
+    [plan (cond-> context (seq values) (assoc :literal-values values))]))
 
 (def ^:dynamic *profile?* false)
 
@@ -5173,7 +6175,7 @@
          positive-limit? (take limit)
          true vec))))
 
-(declare planner-eligible-db? planner-origin-db connected-components)
+(declare planner-eligible-db? connected-components)
 
 (defn explain
   "Returns a human-readable string explaining the query plan.
@@ -5186,7 +6188,8 @@
    and the database source is resolved exactly like execution: `$` if present,
    else the first planner-eligible source. Caveats explain cannot see:
    a warm query result cache returns without executing at all, and the
-   columnar/secondary-index paths depend on a runtime probe.
+   columnar/secondary-index paths depend on a runtime probe. Literal function
+   bindings are shown without evaluation because their results can affect routing.
 
    Usage:
      (explain '[:find ?e2 :in $ ?e1 % :where (follow ?e1 ?e2)]
@@ -5199,6 +6202,7 @@
            {:keys [qfind qin]} (memoized-parse-query query)
            context-in (-> (Context. [] {} built-in-rules {} default-settings nil)
                           (resolve-ins qin args (:where query)))
+           [literal-bindings where] (split-literal-bindings (:where query))
            ;; SAME source resolution as raw-q*: `$` if present, else the first
            ;; planner-eligible db source. (Previously hardcoded '$, which
            ;; NPE'd for queries whose only source is named, e.g. :in $data.)
@@ -5206,10 +6210,15 @@
                 (or (get sources '$)
                     (some (fn [[_k v]] (when (and (dbu/db? v) (planner-eligible-db? v)) v))
                           sources)))
-           use-planner? (and (some? db) (dbu/db? db) (planner-eligible-db? db)
-                             (some? (planner-origin-db db)))
+           eligible? (and (some? db) (dbu/db? db) (planner-eligible-db? db)
+                          (some? (logical/planning-db db)))
+           ;; as in raw-q*: some inputs only the relational engine resolves
+           routing (when (and eligible? (empty? literal-bindings))
+                     (resolve-planner-inputs db context-in query
+                                             (> (count (:sources context-in)) 1)))
+           use-planner? (and eligible? (some? (:context routing)))
            find-vars (mapv #(.-symbol ^Variable %) (filter #(instance? Variable %) (dpip/find-elements qfind)))
-           bound-vars (context-bound-vars context-in)
+           bound-vars (rel/context-bound-vars context-in)
            ;; Mirror the execution dispatch: explain must fail where d/q fails.
            _ (when use-planner?
                (validate-clause-bindings (:where query) bound-vars))
@@ -5226,26 +6235,33 @@
                          "engine: " engine "\n"
                          (when path (str "path: " path "\n"))
                          "---\n"))]
-       (if-not use-planner?
+       (cond
+         (seq literal-bindings)
+         (str (header "determined at execution" nil)
+              "runtime bindings: " (pr-str literal-bindings) "\n"
+              "remaining clauses: " (pr-str where) "\n")
+
+         (not use-planner?)
          (str (header "legacy (relational)" nil)
               (cond
                 (nil? db) "no planner-eligible database source — clauses resolve via the relational fixpoint loop\n"
-                (nil? (planner-origin-db db)) "nested temporal wrapper (e.g. (history (as-of …))) — planner not applicable\n"
+                (nil? (logical/planning-db db)) "nested temporal wrapper (e.g. (history (as-of …))) — planner not applicable\n"
+                (:reason routing) (str (:reason routing) "\n")
                 :else "database not planner-eligible\n"))
+
+         :else
          (let [;; Temporal wrappers (HistoricalDB/AsOfDB/SinceDB) carry no own
                ;; :eavt/:avet indexes; plan against the origin, mirroring
-               ;; execute-plan's (planner-origin-db …).
-               plan-db (planner-origin-db db)
-               clauses (substitute-consts-with-lookup-refs db (:where query) (:consts context-in))
-               ;; The SAME cached plan execution will use — create-plan-via-ir
-               ;; here could diverge from a previously cached plan.
-               plan (get-or-create-plan plan-db clauses bound-vars rules (form-memo [::in-cards qin] #(in-card-seed qin)))
+               ;; execute-plan's (logical/planning-db …).
+               plan-db (logical/planning-db db)
+               ordered-bindings? (:ordered-bindings? (:context routing))
+               [plan execution-context] (plan-for-context plan-db db (:where query) (:context routing) qin)
                find-elements (dpip/find-elements qfind)
                has-aggs? (some #(instance? Aggregate %) find-elements)
                has-pull? (some #(instance? Pull %) find-elements)
                find-rel? (instance? FindRel qfind)
                no-in-rels? (empty? (:rels context-in))
-               split? (and find-rel? (not (:with query)) (not has-aggs?) (not has-pull?)
+               split? (and (not ordered-bindings?) find-rel? (not (:with query)) (not has-aggs?) (not has-pull?)
                            (> (count (:components (connected-components
                                                    (:where query)
                                                    (set (keys (:consts context-in)))
@@ -5257,17 +6273,24 @@
                                                                (filter #(> (count %) 1)))
                                                          (:rels context-in)))))
                               1))
-               direct? (and find-rel? (not (:with query)) (not has-aggs?) (not has-pull?)
+               direct? (and (not ordered-bindings?) find-rel? (not (:with query)) (not has-aggs?) (not has-pull?)
                             no-in-rels?
                             (let [cdf (requiring-resolve 'datahike.query.execute/can-direct-fuse?)]
-                              (boolean (cdf plan find-vars (:consts context-in)))))
-               aggregate-fast? (and has-aggs? (not has-pull?) no-in-rels?)
+                              (and ((requiring-resolve 'datahike.query.execute/direct-index?) plan-db)
+                                   (boolean (cdf plan find-vars (:consts context-in))))))
+               aggregate-fast? (and (not ordered-bindings?) has-aggs? (not has-pull?) no-in-rels?)
                path (cond
                       split?    "cartesian-split — disjoint components run as sub-queries and merge"
                       direct?   "direct — fused scans write straight to the result set"
                       aggregate-fast? "aggregate-fast-path if primary ordered/secondary/columnar execution accepts (runtime probe); else relation"
+                      ordered-bindings? "relation — costed stages preserve binding order"
                       :else     "relation — execute-plan over relations")]
-           (str (header "planned" path) (format-plan-ops (:ops plan) 0) "\n"))))
+           (if-let [unsupported (:unsupported-op plan)]
+             (str (header "legacy (relational)" nil) "unsupported clause " (pr-str (:clause unsupported)) "\n")
+             (str (header "planned" path)
+                  (when-let [values (:literal-values execution-context)]
+                    (str "literal inputs: " (pr-str values) "\n"))
+                  (format-plan-ops (:ops plan) 0) "\n")))))
      :cljs (throw (ex-info "explain is not supported in ClojureScript" {}))))
 
 ;; ---------------------------------------------------------------------------
@@ -5660,7 +6683,7 @@
    (defn- try-columnar-aggregate
      "Path 2: Aggregate via PSS scan + column extraction → stratum.
       Returns result tuples or nil if not applicable."
-     [plan db find-elements cancel]
+     [plan db find-elements context]
      (try
        (let [agg-ops (vec (keep (fn [fe]
                                   (when (instance? Aggregate fe)
@@ -5673,7 +6696,7 @@
                  (exec-col-agg plan db find-elements
                                (fn [column-map group-keys agg-specs]
                                  (col-agg-fn column-map group-keys agg-specs find-elements))
-                               cancel))))))
+                               (:cancel context) context))))))
        (catch Exception e
          (when (or (cancellation? e) (resource/limit-exceeded? e)) (throw e))
          (log/debug "columnar-aggregate not applicable:" (.getMessage e))
@@ -5773,8 +6796,8 @@
 (defn- connected-components
   "Partition where-clauses into connected components by shared free vars.
 
-   Returns {:components [{:clauses [...], :find-vars [...]}, ...]
-            :post-filters [predicate-clause ...]}.
+   Returns {:components [{:indices [...], :find-vars [...]}, ...]
+            :post-filters [clause-index ...]}.
 
    `bound-vars` is the set of externally bound vars (from :in).
    `find-vars` is the original ordered seq of result-projection vars.
@@ -5876,7 +6899,6 @@
                                                       (= r no-var-root))))
                                     i))
                                 clause-roots))
-                 cs (mapv #(nth clauses %) own-idxs)
                  ;; :vars is read as "what this component can project" — by
                  ;; find-var assignment, post-filter var placement and the
                  ;; existence-component fallback below. Drop only the vars NO
@@ -5898,15 +6920,15 @@
                                          pairs)]
                       positive)
                  fvs (vec (filter vs find-vars))]
-             {:clauses cs :vars vs :find-vars fvs}))
+             {:indices own-idxs :vars vs :find-vars fvs}))
          (remove #(= no-var-root %) roots-in-order))
         ;; If there are ONLY no-var clauses (no real components), keep
         ;; them as one degenerate component so the user's query still runs.
         components (if (and (empty? components) (some #(= no-var-root %) roots-in-order))
-                     [{:clauses clauses :vars #{} :find-vars (vec find-vars)}]
+                     [{:indices (range (count clauses)) :vars #{} :find-vars (vec find-vars)}]
                      components)
         post-filters (vec (keep-indexed
-                           (fn [i c] (when (nth post-filter? i) c))
+                           (fn [i _] (when (nth post-filter? i) i))
                            clauses))]
     {:components components
      :post-filters post-filters}))
@@ -6059,32 +7081,18 @@
 
 (defn- planner-eligible-db?
   "Check if db is eligible for the query planner.
-   Accepts regular DB and all temporal wrappers (AsOfDB, SinceDB, HistoricalDB).
-   Date-based time-points are resolved to tx-ids at execution time via AVET lookup."
+   Accepts regular DB and all temporal wrappers (AsOfDB, SinceDB, HistoricalDB)."
   [db]
   (or (instance? DB db)
       (instance? SinceDB db)
       (instance? AsOfDB db)
       (instance? HistoricalDB db)))
 
-(defn- planner-origin-db
-  "For temporal wrappers, return the origin DB for plan creation (schema, indexes).
-   For regular DB, return as-is. Returns nil for nested temporal wrappers
-   (e.g. (d/history (d/as-of ...))) which should fall back to legacy."
-  [db]
-  (cond
-    (instance? DB db) db
-    (or (instance? SinceDB db) (instance? AsOfDB db) (instance? HistoricalDB db))
-    (let [origin (dbi/-origin db)]
-      (when (instance? DB origin) origin))
-    :else nil))
-
 (defn- execute-planned-direct
   "Direct HashSet path: write tuples directly, no Relations.
    Returns result set or nil if not eligible."
   [plan db qfind find-elements context-in query stats? qreturnmaps max-results]
-  (let [prepared? (prepared-execution?)
-        direct-eligible? (and (nil? resource/*max-intermediate-slots*)
+  (let [direct-eligible? (and (nil? resource/*max-intermediate-slots*)
                               (instance? FindRel qfind)
                               (not stats?)
                               ;; the fused HashSet path applies fns via post-apply-fns,
@@ -6094,55 +7102,59 @@
                               (not qreturnmaps)
                               (not (:with query))
                               (not-any? #(instance? Aggregate %) find-elements)
-                              (not-any? #(instance? Pull %) find-elements)
-                              ;; Stock mode: input relations disqualify the
-                              ;; direct path (they need the relation engine's
-                              ;; joins). Prepared mode absorbs single-tuple
-                              ;; rels as per-call consts instead.
-                              (or prepared? (empty? (:rels context-in))))]
+                              (not-any? #(instance? Pull %) find-elements))]
     (when direct-eligible?
       ;; requiring-resolve is cheap after first call: just a ns-map lookup via resolve,
       ;; since the namespace is already loaded. No need to cache the resolved var.
       (let [find-var-syms (mapv (fn [^Variable el] (.-symbol el)) (:elements qfind))]
-        (if prepared?
-          ;; Scalar/tuple :in bindings kept as single-tuple rels (so the plan
-          ;; cache key stays value-free) are absorbed as per-call consts inside
-          ;; execute-plan-prepared — the prepared-query path: one cached plan
-          ;; (and one compiled program), any parameter value, still direct.
-          (let [exec-prepared #?(:clj (requiring-resolve 'datahike.query.execute/execute-plan-prepared)
-                                 :cljs execute/execute-plan-prepared)]
-            ;; pass the context so a NOT-JOIN sub-plan keeps its sources and cancel flag
-            (exec-prepared plan db find-var-syms (:rels context-in) (:consts context-in)
-                           max-results (:cancel context-in) context-in))
-          (let [exec-direct #?(:clj (requiring-resolve 'datahike.query.execute/execute-plan-direct)
-                               :cljs execute/execute-plan-direct)]
-            (exec-direct plan db find-var-syms max-results (:consts context-in) (:cancel context-in)
-                         context-in)))))))
+        ;; Scalar/tuple :in bindings kept as single-tuple rels (so the plan
+        ;; cache key stays value-free) are absorbed as per-call consts inside
+        ;; execute-plan-prepared: one cached plan (and one compiled program),
+        ;; any parameter value, still direct.
+        (let [exec-prepared #?(:clj (requiring-resolve 'datahike.query.execute/execute-plan-prepared)
+                               :cljs execute/execute-plan-prepared)]
+          ;; pass the context so a NOT-JOIN sub-plan keeps its sources and cancel flag
+          (exec-prepared plan db find-var-syms (:rels context-in) (:consts context-in)
+                         max-results (:cancel context-in) context-in))))))
 
-(defn- post-process-result
-  "Shared post-processing pipeline for both planned-relation and legacy paths.
-   Applies :with truncation, aggregation, pull, post-process, return-maps,
-   ordering, offset/limit, and stats wrapping."
-  [deduped context-in context-out query qfind find-elements
-   result-arity order-spec offset limit stats? qreturnmaps]
-  (cond->> deduped
-    (:with query)                                 (mapv #(subvec % 0 result-arity))
-    (some #(instance? Aggregate %) find-elements) (aggregate find-elements context-in)
-    (some #(instance? Pull %) find-elements)      (pull find-elements context-in)
-    true                                          (-post-process qfind)
+(defn- shape-result
+  [tuples context-out query qfind order-spec offset limit stats? qreturnmaps]
+  (cond->> (-post-process qfind tuples)
     qreturnmaps                                   (convert-to-return-maps qreturnmaps)
     order-spec                                    (#(apply-order-by % order-spec offset limit))
     (and (not order-spec) (or offset (and limit (pos? limit))))
     (into #{}
           (comp (if offset (drop offset) identity)
                 (if (and limit (pos? limit)) (take limit) identity)))
+    ;; Only expose diagnostic fields. Execution context also contains private lookup and rule state.
     stats?                                        (#(-> context-out
-                                                        (dissoc :rels :sources :settings :cancel)
+                                                        (select-keys [:consts :rules :stats :count-fns? :fn-counts])
                                                         (update :rules
                                                                 (fn [rs]
                                                                   ;; Subtract built-ins; stats only show user-supplied rules.
                                                                   (apply dissoc rs (keys built-in-rules))))
                                                         (assoc :ret % :query query)))))
+
+(defn- post-process-result
+  "Aggregate before pulling, and shape only after all pull cells settle."
+  [deduped context-in context-out query qfind find-elements
+   result-arity order-spec offset limit stats? qreturnmaps]
+  (let [rows (cond->> deduped
+               (:with query) (mapv #(subvec % 0 result-arity))
+               (some #(instance? Aggregate %) find-elements) (aggregate find-elements context-in))
+        pull? (some #(instance? Pull %) find-elements)]
+    (cond
+      #?@(:cljs
+          [(and pull? (::scope context-in))
+           (let [rows (if (or (instance? FindScalar qfind) (instance? FindTuple qfind))
+                        (take 1 rows)
+                        rows)
+                 expr (pull-async find-elements context-in rows)
+                 within (:within (::scope context-in))]
+             (async
+              (within shape-result (await expr) context-out query qfind order-spec offset limit stats? qreturnmaps)))])
+      :else (shape-result (if pull? (pull find-elements context-in rows) rows)
+                          context-out query qfind order-spec offset limit stats? qreturnmaps))))
 
 (defn- with-fn-counts
   "Surface the engine-collected {fn-sym → invocations} map (accumulated in the
@@ -6153,69 +7165,11 @@
     (cond-> result (coll? result) (vary-meta assoc :fn-counts fc))
     result))
 
-(defn- execute-planned-relation
-  "Relation path: fused scan → collect → dedup → aggregate/pull.
-   Returns final result."
-  [plan db qfind find-elements context-in query all-vars
-   result-arity lookup-ref-reverse-map order-spec offset limit
-   stats? qreturnmaps]
-  (let [;; Prepared scalar/tuple inputs remain one-tuple relations so the
-        ;; cached plan is value-free. The direct prepared executor rebinds its
-        ;; copy before opening an index slice; do the same when a predicate,
-        ;; aggregate, pull, or another unsupported shape routes that plan to
-        ;; the relation executor. Keep the input relation in the context — it
-        ;; still supplies ordinary joins and projected input variables.
-        rel-consts (when (and (prepared-execution?) (seq (:rels context-in)))
-                     (#?(:clj (requiring-resolve
-                               'datahike.query.execute/singleton-rel-consts)
-                         :cljs execute/singleton-rel-consts)
-                      (:rels context-in)))
-        plan (if (seq rel-consts)
-               (let [bind #?(:clj (requiring-resolve
-                                   'datahike.query.execute/bind-plan-consts)
-                             :cljs execute/bind-plan-consts)]
-                 ;; The relations stay in the context below, so the patterns
-                 ;; keep their variables: the fused scan seeks and prices a
-                 ;; bound pattern through its variable (see bind-plan-consts).
-                 ;; ClojureScript has no probe-driven scan, so there a
-                 ;; substituted literal is still the only way to a point seek —
-                 ;; tried first, and where that cannot be done soundly the
-                 ;; variable-keeping rebinding, which always can, takes over.
-                 ;; There is no third case: an unbound plan is a wrong answer.
-                 #?(:clj (bind plan rel-consts {:patterns? false})
-                    :cljs (or (bind plan rel-consts nil)
-                              (bind plan rel-consts {:patterns? false}))))
-               plan)
-        exec-direct-rel #?(:clj (requiring-resolve 'datahike.query.execute/execute-plan-direct-rel)
-                           :cljs execute/execute-plan-direct-rel)
-        ;; Only take the direct-rel fast path when there are NO input relations.
-        ;; That path executes the plan from scratch and `collapse-rels`-joins the
-        ;; result with the :in rels AFTERWARD, which defeats sideways-information-
-        ;; passing: a pattern whose value/entity var is bound by an :in binding
-        ;; would scan its whole attribute instead of probing the bound values.
-        ;; execute-plan threads context-in into execute-fused-scan-rel, whose SIP
-        ;; extracts a probe-set from the input rels and uses AVET/EAVT seeks
-        ;; (jobtech batched lookups: 43ms -> 0.26ms at small batch sizes). This
-        ;; mirrors the `(empty? (:rels context-in))` gate already in
-        ;; execute-planned-direct.
-        fused-rel (when (and (nil? resource/*max-intermediate-slots*)
-                             (empty? (:rels context-in)))
-                    (try (exec-direct-rel plan db (:cancel context-in))
-                         (catch #?(:clj Exception :cljs :default) e
-                           (when (or (cancellation? e) (resource/limit-exceeded? e)) (throw e))
-                           (log/debug "fused-scan-rel not applicable:" #?(:clj (.getMessage ^Exception e) :cljs (str e)))
-                           nil)))
-        context-out (if fused-rel
-                      (update context-in :rels collapse-rels fused-rel)
-                      (#?(:clj (requiring-resolve 'datahike.query.execute/execute-plan)
-                          :cljs execute/execute-plan) plan context-in db))
-        resultset (collect context-out all-vars)
-        deduped (if (and (not order-spec)
-                         (:unique-results? context-out)
-                         (not offset)
-                         (or (nil? limit) (neg? limit)))
-                  (tuple-set resultset)
-                  (tuple-set resultset))
+(defn- finish-planned-relation
+  [context-in context-out query qfind find-elements all-vars
+   result-arity lookup-ref-reverse-map order-spec offset limit stats? qreturnmaps]
+  (let [resultset (collect context-out all-vars)
+        deduped (tuple-set resultset)
         deduped (if lookup-ref-reverse-map
                   (let [var-vec (vec all-vars)
                         idx-maps (keep-indexed
@@ -6240,11 +7194,74 @@
       (post-process-result deduped context-in context-out query qfind find-elements
                            result-arity order-spec offset limit stats? qreturnmaps))))
 
+(defn- bind-relation-plan [plan context-in]
+  (let [ordered-bindings? (boolean (:ordered-stages plan))
+        ;; Prepared scalar/tuple inputs remain one-tuple relations so the
+        ;; cached plan is value-free. The direct prepared executor rebinds its
+        ;; copy before opening an index slice; do the same when a predicate,
+        ;; aggregate, pull, or another unsupported shape routes that plan to
+        ;; the relation executor. Keep the input relation in the context — it
+        ;; still supplies ordinary joins and projected input variables.
+        rel-consts (when (and (not ordered-bindings?)
+                              (not (:input-pattern-scan? context-in))
+                              (seq (:rels context-in)))
+                     (#?(:clj (requiring-resolve
+                               'datahike.query.execute/singleton-rel-consts)
+                         :cljs execute/singleton-rel-consts)
+                      (:rels context-in)))]
+    (if (seq rel-consts)
+      (let [bind #?(:clj (requiring-resolve
+                          'datahike.query.execute/bind-plan-consts)
+                    :cljs execute/bind-plan-consts)]
+        ;; The relations stay in the context below, so the patterns
+        ;; keep their variables: the fused scan seeks and prices a
+        ;; bound pattern through its variable (see bind-plan-consts).
+        ;; CLJS still substitutes literals when sound, including values
+        ;; that drive AVET. When substitution would lose a variable, the
+        ;; ordinary scan can seek bound numeric entities from the relations.
+        #?(:clj (bind plan rel-consts {:patterns? false})
+           :cljs (or (bind plan rel-consts nil)
+                     (bind plan rel-consts {:patterns? false}))))
+      plan)))
+
+(defn- execute-planned-relation
+  "Relation path: fused scan → collect → dedup → aggregate/pull.
+   Returns final result."
+  [plan db qfind find-elements context-in query all-vars
+   result-arity lookup-ref-reverse-map order-spec offset limit
+   stats? qreturnmaps]
+  (let [ordered-bindings? (boolean (:ordered-stages plan))
+        plan (bind-relation-plan plan context-in)
+        exec-direct-rel #?(:clj (requiring-resolve 'datahike.query.execute/execute-plan-direct-rel)
+                           :cljs execute/execute-plan-direct-rel)
+        ;; Only take the direct-rel fast path when there are NO input relations.
+        ;; That path executes the plan from scratch and `collapse-rels`-joins the
+        ;; result with the :in rels AFTERWARD, which defeats sideways-information-
+        ;; passing: a pattern whose value/entity var is bound by an :in binding
+        ;; would scan its whole attribute instead of probing the bound values.
+        ;; execute-plan threads context-in into execute-fused-scan-rel, whose SIP
+        ;; extracts a probe-set from the input rels and uses AVET/EAVT seeks
+        ;; (jobtech batched lookups: 43ms -> 0.26ms at small batch sizes). This
+        ;; mirrors the `(empty? (:rels context-in))` gate already in
+        ;; execute-planned-direct.
+        fused-rel (when (and (not ordered-bindings?)
+                             (nil? resource/*max-intermediate-slots*)
+                             (empty? (:rels context-in)))
+                    (exec-direct-rel plan db (:cancel context-in) context-in))
+        context-out (if fused-rel
+                      (update context-in :rels collapse-rels fused-rel)
+                      (#?(:clj (requiring-resolve 'datahike.query.execute/execute-plan)
+                          :cljs execute/execute-plan) plan context-in db))]
+    (finish-planned-relation context-in context-out query qfind find-elements all-vars
+                             result-arity lookup-ref-reverse-map order-spec offset limit stats? qreturnmaps)))
+
 (defn- execute-legacy
   "Legacy engine path: -q → collect → dedup → aggregate/pull."
   [context-in query qfind find-elements all-vars result-arity
    order-spec offset limit stats? qreturnmaps]
-  (let [context-out (-q context-in (:where query))
+  (let [context-in (cond-> context-in
+                     (seq (:rels context-in)) (assoc ::lookup-vars (rel/context-bound-vars context-in)))
+        context-out (-q context-in (:where query))
         resultset (collect context-out all-vars)
         deduped (tuple-set resultset)]
     (with-fn-counts context-out
@@ -6263,19 +7280,313 @@
                 :else false))]
     (boolean (some #(in? 2 %) args))))
 
-(defn- raw-q* [{:keys [query args offset limit order-by stats? count-fns? settings cancel] :as _query-map}]
+(defn- literal-inputs-need-relational? [context clauses]
+  (let [pattern-vars (into #{}
+                           (mapcat (fn [clause]
+                                     (let [info (analyze/classify-clause clause)
+                                           info (if (= :source-prefix (:type info))
+                                                  (analyze/classify-clause (:inner-clause info))
+                                                  info)]
+                                       (when (= :pattern (:type info)) (:vars info)))))
+                           (filter vector? clauses))]
+    (some (fn [{:keys [attrs tuples]}]
+            ;; Empty inputs annihilate the result. A multirow binding with
+            ;; columns outside scans needs the relational product and projection.
+            (or (empty? tuples)
+                (and (next tuples) (some #(not (contains? pattern-vars %)) (keys attrs)))
+                (symbol-valued-input? (eduction (mapcat (fn [tuple]
+                                                          (map #(rel/tget tuple %) (vals attrs))))
+                                                tuples))))
+          (:rels context))))
+
+#?(:cljs
+   (defn- scope-prefix [clause]
+     (when (seq? clause)
+       (case (first clause)
+         (or not and) 1
+         (or-join not-join) 2
+         nil))))
+
+#?(:cljs
+   (defn- resolve-scan-ids [sources implicit clauses read-opts]
+     ;; Resolve only entity-bearing positions. A keyword in an ordinary
+     ;; value slot is data. Keep the original clause arity and wildcards.
+     (async
+      (loop [remaining (seq clauses) out []]
+        (if-let [clause (first remaining)]
+          (let [src (when (source-prefixed-clause? clause) (first clause))
+                db (get sources (or src implicit))
+                clause (if src (source-clause-body clause) clause)
+                prefix (scope-prefix clause)
+                clause (if prefix
+                         (let [body (await (resolve-scan-ids sources (or src implicit) (drop prefix clause) read-opts))]
+                           (apply list (concat (take prefix clause) body)))
+                         clause)
+                clause (if (analyze/data-pattern? clause)
+                         (await (resolve-pattern-lookup-refs db clause nil read-opts))
+                         clause)]
+            (recur (next remaining) (conj out (if src (if (seq? clause) (cons src clause) (into [src] clause)) clause))))
+          out)))))
+
+#?(:cljs
+   (def ^:dynamic ^:no-doc *on-read-route*
+     "Diagnostic hook captured at request start. Called once at physical dispatch."
+     nil))
+
+#?(:cljs
+   (defn- request-scope [cancel]
+     ;; Dynamic bindings in CLJS last only until the current callback
+     ;; returns. Bind each synchronous segment without leaking to its caller.
+     (let [resolver qr/*symbol-resolver*
+           observe *on-read-route*
+           disabled? *disable-planner*
+           slots resource/*max-intermediate-slots*]
+       ;; Scope lives on the query context. Only the storage options cross
+       ;; into database operations, never the resolver or application policy.
+       {:observe observe
+        :read-opts (cond-> {:sync? false}
+                     cancel (assoc :check! #(check-cancel! cancel)))
+        :within (fn [f & args]
+                  (binding [qr/*symbol-resolver* resolver
+                            *on-read-route* observe
+                            *disable-planner* disabled?
+                            resource/*max-intermediate-slots* slots
+                            qcancel/*cancel* cancel
+                            *query-cancel* cancel]
+                    (check-cancel! cancel)
+                    (apply f args)))})))
+
+#?(:cljs
+   (defn- validate-lookup-inputs [sources inputs opts]
+     (async
+      (loop [xs (seq inputs)]
+        (when xs
+          (let [[src value] (first xs)]
+            (await (dbu/entid-strict (get sources src) value nil opts))
+            (recur (next xs))))))))
+
+#?(:cljs
+   (defn- resolve-rule-scans [ctx plans opts]
+     ;; A rule can be called on several snapshots. Resolve its literals
+     ;; once per reached source, preserving the original definitions.
+     (async
+      (loop [xs (seq (for [[src rule] (:plan-rule-scopes ctx)
+                           [i branch] (map-indexed vector (get (:rules ctx) rule))]
+                       [src rule i branch]))
+             plans plans]
+        (if-let [[src rule i [head & body]] (first xs)]
+          (let [body (await (resolve-scan-ids (:sources ctx) src body opts))
+                rules (get-in plans [src :rules] (:rules ctx))]
+            (recur (next xs) (assoc-in plans [src :rules] (assoc-in rules [rule i] (into [head] body)))))
+          plans)))))
+
+#?(:cljs
+   (defn- read-basis
+     "Only schema and statistics may bypass a view. The read driver keeps
+      the original source for every scan, lookup, function and pull."
+     [source]
+     (cond
+       (instance? DB source) source
+       (instance? ddb/FilteredDB source) (recur (.-unfiltered-db source))
+       (planner-eligible-db? source) (recur (dbi/-origin source)))))
+
+#?(:cljs
+   (defn read-async-pattern [ctx clause]
+     ;; The rule table may supply a memoized collection of stable rows.
+     (let [db rel/*implicit-source*
+           within (:within (::scope ctx))
+           opts (:read-opts (::scope ctx))
+           pattern (replace (:consts ctx) (vec clause))]
+       (if (dbu/db? db)
+         (async
+          (let [pattern (await (resolve-pattern-lookup-refs db pattern nil opts))
+                slots (if (fast-lookup-type db pattern)
+                        (point-comparison-slots ctx db pattern)
+                        (pattern-slots db pattern :entity))]
+            (if (identical? lookup-miss (second pattern))
+              (within update ctx :rels collapse-rels (rel/->Relation (var-mapping pattern (range)) []))
+              (await (within execute/read-pattern ctx db pattern slots (::rule-table/datom-row ctx))))))
+         (lookup-batch-search db ctx (vec clause) pattern)))))
+
+#?(:cljs
+   (defn resolve-async-clause
+     "Drive the ordinary relational resolver. Keep the source lexical through
+      a parked clause, restoring the caller's source before the next one."
+     [ctx clause]
+     (let [src (when (source? (first clause)) (first clause))
+           form (if src (source-clause-body clause) clause)
+           local (if src (assoc ctx ::implicit src) ctx)
+           db (get (:sources ctx) (::implicit local))
+           within (:within (::scope ctx))]
+       (async
+        (let [step (within (fn []
+                             (binding [rel/*implicit-source* db]
+                               (resolve-clause local form))))
+              result (if (pa/async-expr? step) (await step) step)]
+          (when result
+            (cond-> result
+              src (assoc ::implicit (::implicit ctx)))))))))
+
+#?(:cljs
+   (defn- async-reference [ctx clauses]
+     (let [ctx (cond-> (assoc ctx ::implicit '$)
+                 (seq (:rels ctx)) (assoc ::lookup-vars (rel/context-bound-vars ctx)))]
+       (async
+        (let [[result pending] (await (resolve-conjunction resolve-clause ctx clauses))]
+          (when (seq pending)
+            (log/raise "Cannot resolve any more clauses" {:clauses pending}))
+          result)))))
+
+#?(:cljs
+   (defn- async-relation
+     [planned? db context query qin qfind find-elements all-vars result-arity order-spec
+      offset limit qreturnmaps result-demand]
+     (let [{:keys [within read-opts observe]} (::scope context)
+           disabled? *disable-planner*
+           demand (when (and (instance? FindRel qfind) (not (:with query))
+                             (empty? (:rels context)) (not qreturnmaps)
+                             (every? #(instance? Variable %) find-elements))
+                    result-demand)
+           plan! (fn [clauses ctx plans]
+                   (binding [estimate/*metadata-only?* true
+                             logical/*fuse-outer-scans?* false
+                             logical/*source-plans* plans]
+                     (-> (create-plan-via-ir (read-basis db) clauses (rel/context-bound-vars ctx)
+                                             (get-in plans ['$ :rules] (:rules ctx)) (in-card-seed qin)
+                                             (:ordered-bindings? ctx))
+                         (bind-relation-plan ctx))))]
+       (async
+        (let [ctx context
+              _ (await (validate-lookup-inputs (:sources ctx) (::strict-inputs ctx) read-opts))
+              where (:where query)
+              where (if (and planned? (needs-slot-resolution? db where (:sources ctx)))
+                      (await (resolve-scan-ids (:sources ctx) '$ where read-opts))
+                      where)
+              plans (when planned? (logical/planning-sources (:sources ctx) read-basis))
+              plans (if (and planned? (seq (:plan-rule-scopes ctx)))
+                      (await (resolve-rule-scans ctx plans read-opts)) plans)
+              steps (when planned?
+                      (within execute/prepare-async (within plan! where ctx plans) (:sources ctx)))
+              execution (assoc ctx
+                               ;; Lowering can encode a named call as a vector.
+                               ;; Recover rule syntax before tracing its arguments.
+                               ::rule-slots (fn [source-db clause]
+                                              (let [call (seq clause)]
+                                                (into {} (for [v (rest call)
+                                                               :when (and (free-var? v)
+                                                                          (contains? (ident-uses source-db ctx [call] v) :entity))]
+                                                           [v :entity])))))
+              _ (when observe
+                  (observe (cond steps :planned
+                                 disabled? :planner-disabled
+                                 planned? :unsupported-plan
+                                 :else :relational)))
+              out (if steps
+                    (await (execute/execute-plan-async steps execution db all-vars demand))
+                    (await (async-reference execution (:where query))))
+              result (within finish-planned-relation ctx out query qfind find-elements all-vars
+                             result-arity nil order-spec offset limit false qreturnmaps)]
+          (if (some #(instance? Pull %) find-elements) (with-fn-counts out (await result)) result))))))
+
+#?(:cljs
+   (defn- async-call? [sources clause kind]
+     (let [[f source _ & attrs] (first clause)
+           binding? (= 2 (count clause))
+           forward? #(or (free-var? %) (forward-attribute? %))]
+       (case kind
+         :query (and binding? (some? source))
+         (:pull :pull-many) (and binding? (contains? sources source) (<= 3 (count (first clause)) 4))
+         :local (and (<= 1 (count clause) 2) (not-any? source? (rest (first clause))))
+         :db-function (and binding? (contains? sources source)
+                           (case f
+                             get-else (and (= 2 (count attrs)) (forward? (first attrs)))
+                             get-some (and (seq attrs) (every? forward? attrs))))
+         :db-predicate (and (= 1 (count clause)) (contains? sources source) (= 1 (count attrs))
+                            (or (keyword? (first attrs)) (free-var? (first attrs))))
+         false))))
+
+#?(:cljs
+   (defn- validate-async-query!
+     "Check the complete clause and rule trees before evaluating literal
+      bindings or reading storage."
+     [{:keys [where in]} context]
+     (let [sources (if in (set (filter source? in)) #{'$})
+           reference? (volatile! (empty? where))
+           lookup-inputs (delay (entity-input-vars context #{}))
+           visited (volatile! #{})
+           supported? (fn supported? [implicit c]
+                        (if-let [prefix (scope-prefix c)]
+                          (let [body (drop prefix c)]
+                            (and (seq body) (every? #(supported? implicit %) body)))
+                          (let [src (when (source-prefixed-clause? c) (first c))
+                                source (or src implicit '$)
+                                body (if src (source-clause-body c) c)]
+                            (when (and implicit src) (vreset! reference? true))
+                            (cond
+                              (and src (not (contains? sources src))) false
+                              (and (vector? body) (not (analyze/data-pattern? body)))
+                              (let [[f & args] (first body)
+                                    kind (execute/call-kind f)]
+                                (when (or src (#{:query :pull :pull-many} kind)) (vreset! reference? true))
+                                (or (async-call? sources body kind)
+                                    (and (fn? (get (:consts context) f))
+                                         (not-any? source? args))))
+                              (not (contains? sources source)) false
+                              (and src (scope-prefix body))
+                              (do (vreset! reference? true)
+                                  (supported? source body))
+                              (and (seq? body) (rule? context body))
+                              (let [rule (first body) key [source rule]]
+                                (when (some #(or (keyword? %) (coll? %)) (rest body))
+                                  (vreset! reference? true))
+                                (when (and (nil? implicit)
+                                           (:mixed? (entity-input-plan (get (:sources context) source)
+                                                                       context [body] #{}
+                                                                       (filter @lookup-inputs (rest body)))))
+                                  (vreset! reference? true))
+                                (or (contains? @visited key)
+                                    (do (vswap! visited conj key)
+                                        (every? #(supported? source %)
+                                                (mapcat rest (get (:rules context) rule))))))
+                              :else
+                              (and (analyze/data-pattern? body)
+                                   (<= 1 (count body) 5)
+                                   (let [a (second body)]
+                                     (or (= 1 (count body)) (keyword? a) (symbol? a)
+                                         (and (or (entid? a) (rel/lookup-ref-shape? a)) (vreset! reference? true)))))))))]
+       (when-not (and (= (count sources) (count (filter source? (or in ['$]))))
+                      (every? #(supported? nil %) where))
+         (throw (ex-info "Unsupported asynchronous input or clause"
+                         {:error :query/unsupported-async})))
+       @reference?)))
+
+(defn- raw-q* [{:keys [query args offset limit order-by stats? count-fns? settings cancel] :as query-map}
+               realized-inputs]
   (let [t0 (when *profile?* #?(:clj (System/nanoTime) :cljs (* 1000 (.getTime (js/Date.)))))
         settings (merge default-settings settings)
         {:keys [qfind qwith qreturnmaps qin]} (memoized-parse-query query)
         t1 (when *profile?* #?(:clj (System/nanoTime) :cljs (* 1000 (.getTime (js/Date.)))))
-        context-in (-> (if stats?
-                         (StatContext. [] {} built-in-rules {} [] settings cancel)
-                         (Context. [] {} built-in-rules {} settings cancel))
-                       (resolve-ins qin args (:where query))
-                       ;; When set, bind-by-fn accumulates {fn-sym → invocations}
-                       ;; into the threaded context :fn-counts; surfaced as result
-                       ;; metadata. (Extra defrecord keys persist via the extmap.)
-                       (cond-> count-fns? (assoc :count-fns? true)))
+        context-in (or realized-inputs
+                       (-> (if stats?
+                             (StatContext. [] {} built-in-rules {} [] settings cancel)
+                             (Context. [] {} built-in-rules {} settings cancel))
+                           (resolve-ins qin args (:where query))
+                           (cond-> count-fns? (assoc :count-fns? true))))
+        #?@(:cljs [reference? (when (::async? query-map)
+                                (or (validate-async-query! query context-in)
+                                    (seq (:consts context-in))
+                                    (not-every? read-basis (vals (:sources context-in)))))])
+        user-where (:where query)
+        [bindings where] (if (or stats? #?@(:cljs [reference?]) (and limit (zero? limit)))
+                           [nil user-where]
+                           (split-literal-bindings user-where))
+        context-in (reduce -resolve-clause context-in bindings)
+        #?@(:cljs [context-in (cond-> context-in
+                                (::async? query-map) (assoc ::scope (request-scope cancel)))])
+        ;; Split components start with the same raw bindings. Each component
+        ;; can choose its own slot normalization and keep the original values.
+        carried-inputs (when (or realized-inputs (seq bindings)) context-in)
+        query (assoc query :where where)
         t2 (when *profile?* #?(:clj (System/nanoTime) :cljs (* 1000 (.getTime (js/Date.)))))
 
         all-vars      (concat (dpi/find-vars qfind) (map :symbol qwith))
@@ -6286,50 +7597,65 @@
         result-demand (unordered-result-demand order-spec offset limit)
 
         ;; Find the primary db for planning: $ if available, else first eligible source
+        #?@(:cljs [eligible-source? (if (::async? query-map) read-basis planner-eligible-db?)])
         primary-db (let [sources (:sources context-in)]
                      (or (get sources '$)
-                         (some (fn [[_k v]] (when (and (dbu/db? v) (planner-eligible-db? v)) v))
+                         (some (fn [[_k v]] (when (and (dbu/db? v) (#?(:clj planner-eligible-db? :cljs eligible-source?) v)) v))
                                sources)))
         multi-source? (> (count (:sources context-in)) 1)
-        use-planner? (and (not *disable-planner*)
-                          (not stats?)
+        planner-eligible? (and (not *disable-planner*)
+                               #?@(:cljs [(not reference?)])
+                               (not stats?)
                           ;; A symbol passed as DATA (a :db.type/symbol value) is
                           ;; left to the reference engine. The planner writes
                           ;; input values into clauses when it rebinds a plan, and
                           ;; in a clause a symbol is a variable or a blank: `_x`
                           ;; as a value matched everything, `?q` became a
                           ;; variable.
-                          (not (symbol-valued-input? args))
-                          (some? primary-db)
-                          (dbu/db? primary-db)
-                          (planner-eligible-db? primary-db))
-        [context-in lookup-ref-reverse-map]
-        (if use-planner?
-          ;; Resolve against the primary db every :in var except those a FOREIGN
-          ;; source reads — a lookup ref means a different entity in a different
-          ;; database, so those are left for per-source resolution at match time.
-          ;; Scoping this per var rather than per query matters: any second
-          ;; source, used or not, used to disable resolution wholesale.
-          (let [skip (when multi-source?
-                       (foreign-source-vars (:where query) (:in query)))]
-            (if (= :all skip)
-              [context-in nil]
-              (resolve-lookup-ref-bindings primary-db context-in skip)))
-          [context-in nil])
+                               (not (symbol-valued-input? args))
+                               (not (and carried-inputs
+                                         (literal-inputs-need-relational? context-in where)))
+                               (some? primary-db)
+                               (dbu/db? primary-db)
+                               (#?(:clj planner-eligible-db? :cljs eligible-source?) primary-db))
+        resolved (when planner-eligible?
+                   (resolve-planner-inputs primary-db context-in query multi-source?))
+        use-planner? (some? (:context resolved))
+        relational-context context-in
+        [context-in lookup-ref-reverse-map] (if use-planner?
+                                              [(:context resolved) (:reverse-map resolved)]
+                                              [context-in nil])
         ;; Before the const fold and before the Cartesian split, so the whole
         ;; query is judged once with the bindings the user supplied.
         ;; Memoized on [where bound-var-set]: the check either raises or
         ;; passes, and both are pure functions of form + binding shape.
         ;; Both engines, and before anything is folded: see `undeclared-scoped-inputs`.
-        _ (check-scalar-inputs! (:where query) qin args (:sources context-in))
+        #?@(:cljs [strict-inputs (when (::async? query-map) (volatile! #{}))])
+        _ (check-scalar-inputs! user-where qin args (:sources context-in) #?@(:cljs [strict-inputs]))
         _ (when use-planner?
-            (let [bv (context-bound-vars context-in)]
+            (let [bv (rel/context-bound-vars context-in)]
               (form-memo [::validated (:where query) bv]
                          #(do (validate-clause-bindings (:where query) bv) true))))]
 
-    (if (and limit (zero? limit))
-      #{}
+    (cond
+      #?@(:cljs
+          [(::async? query-map)
+           (cond
+             (or stats? (not-every? #(or (read-basis %) (sequential? %) (set? %)) (vals (:sources context-in))))
+             (throw (ex-info "Unsupported asynchronous query" {:error :query/unsupported-async}))
+             (and limit (zero? limit))
+             (async
+              ;; LIMIT 0 skips execution, but scalar lookup validation is
+              ;; part of input admission on both engines.
+              (await (validate-lookup-inputs (:sources context-in) @strict-inputs (:read-opts (::scope context-in))))
+              #{})
+             :else
+             (async-relation use-planner? primary-db (assoc context-in ::strict-inputs @strict-inputs) query qin qfind find-elements all-vars
+                             result-arity order-spec offset limit qreturnmaps result-demand))])
 
+      (and limit (zero? limit)) #{}
+
+      :else
       ;; Cartesian-product detection: if the where-clauses split into
       ;; two-or-more components sharing no free vars, the executor's
       ;; assumption of a connected join graph is violated. Recursively
@@ -6341,7 +7667,8 @@
       ;; collapse-rels / -collect, so no special-casing needed.
       (if-let [split-result
                (when (and use-planner?
-                          (planner-origin-db primary-db)
+                          (not (:ordered-bindings? context-in))
+                          (logical/planning-db primary-db)
                           (instance? FindRel qfind)
                           (not qreturnmaps)
                           (not (:with query))
@@ -6365,7 +7692,7 @@
                        {:keys [components post-filters]}
                        ;; Pure function of form + binding SHAPE — memoized:
                        ;; ran on every call before (12% of point-query CPU).
-                       (form-memo [::components (:where query) in-bound-vars
+                       (form-memo [::components (QueryFormKey. (:where query) nil) in-bound-vars
                                    find-var-syms in-rel-var-sets]
                                   #(connected-components (:where query) in-bound-vars
                                                          find-var-syms in-rel-var-sets))]
@@ -6380,7 +7707,9 @@
                      ;; merged wide tuples carry every value the
                      ;; post-filter evaluator needs. After filtering, we
                      ;; project back down to the user's find layout.
-                     (let [post-filter-vars (into #{}
+                     (let [where (vec (:where query))
+                           post-filters (mapv where post-filters)
+                           post-filter-vars (into #{}
                                                   (mapcat (comp :vars analyze/classify-clause))
                                                   post-filters)
                            extended-find
@@ -6402,13 +7731,14 @@
                                        [(first vars)]
                                        ef)))
                                  components)
+                           component-inputs (some-> carried-inputs (dissoc :fn-counts))
                            sub-results
                            (mapv
-                            (fn [{:keys [clauses]} sub-find]
+                            (fn [{:keys [indices]} sub-find]
                               (let [sub-q (-> query
                                               (assoc :find sub-find)
-                                              (assoc :where (vec clauses)))
-                                    sub-input (-> _query-map
+                                              (assoc :where (mapv where indices)))
+                                    sub-input (-> query-map
                                                   (assoc :query sub-q)
                                                   ;; offset/limit/order-by apply to
                                                   ;; the merged result only.
@@ -6416,7 +7746,7 @@
                                                   ;; stats? applies to the top-level
                                                   ;; query only.
                                                   (dissoc :stats?))]
-                                {:tuples (raw-q* sub-input)
+                                {:tuples (raw-q* sub-input component-inputs)
                                  :vars   sub-find}))
                             components extended-find)
                            wide-vars (vec (mapcat :vars sub-results))
@@ -6425,14 +7755,15 @@
                            ;; bound: folded into :consts, or kept as a one-row
                            ;; relation. No component produces it, so a post-filter or
                            ;; a find var naming it reads its value from this map.
+                           projection-context (or carried-inputs context-in)
                            input-consts
-                           (if (seq (:rels context-in))
+                           (if (seq (:rels projection-context))
                              (merge (#?(:clj (requiring-resolve
                                               'datahike.query.execute/singleton-rel-consts)
                                         :cljs execute/singleton-rel-consts)
-                                     (:rels context-in))
-                                    (:consts context-in))
-                             (:consts context-in))
+                                     (:rels projection-context))
+                                    (:consts projection-context))
+                             (:consts projection-context))
                            filtered  (apply-post-filters merged wide-vars post-filters
                                                          input-consts)
                            ;; Project wide tuples back to the user's find-var order.
@@ -6464,33 +7795,28 @@
                                                           (if (= ::slot kind) (nth t x) x))
                                                         wide->find)))
                                            filtered)]
-                       (apply-result-transforms projected order-spec offset limit qreturnmaps)))))]
+                       (with-fn-counts
+                         {:fn-counts (apply merge-with + (:fn-counts context-in)
+                                            (map (comp :fn-counts meta :tuples) sub-results))}
+                         (apply-result-transforms projected order-spec offset limit qreturnmaps))))))]
         (do
           (dhm/query-engine! :planner :cartesian)
           split-result)
 
-        (if (and use-planner?
-               ;; Nested temporal wrappers (e.g. (d/history (d/as-of ...))) → legacy
-                 (planner-origin-db primary-db))
+        (if-let [[plan context-in]
+                 (when-let [plan-db (when use-planner? (logical/planning-db primary-db))]
+                   (let [[plan :as prepared] (plan-for-context plan-db primary-db (:where query) context-in qin)]
+                     (when-not (:unsupported-op plan) prepared)))]
           (let [db primary-db
-              ;; For temporal wrappers, use origin-db for plan creation (schema, index stats)
-                plan-db (planner-origin-db db)
-                bound-vars (context-bound-vars context-in)
-              ;; Use the actual db (not origin) for lookup-ref resolution — temporal
-              ;; DBs (history) can resolve retracted entities that origin-db can't.
-              ;; For multi-source, pass sources so each clause resolves against its source db.
-                clauses (substitute-consts-with-lookup-refs db (:where query) (:consts context-in)
-                                                            (when multi-source? (:sources context-in)))
-                rules (not-empty (:rules context-in))
-                plan (get-or-create-plan plan-db clauses bound-vars rules (form-memo [::in-cards qin] #(in-card-seed qin)))]
+                ordered-bindings? (:ordered-bindings? context-in)]
 
           ;; Try paths in order of preference:
           ;; 1. Direct HashSet (non-aggregate simple queries)
             ;; Lookup-ref :in bindings were rewritten to eids in the rels
-            ;; (resolve-lookup-ref-bindings); only the relation path knows to
+            ;; (resolve-entity-bindings); only the relation path knows to
             ;; project the ORIGINAL lookup-ref value back out via
             ;; lookup-ref-reverse-map. The direct paths would leak raw eids.
-            (if-let [direct-result (when-not lookup-ref-reverse-map
+            (if-let [direct-result (when-not (or ordered-bindings? lookup-ref-reverse-map (:input-pattern-scan? context-in))
                                      (execute-planned-direct
                                       plan db qfind find-elements context-in query stats? qreturnmaps
                                       result-demand))]
@@ -6517,7 +7843,9 @@
                     agg-plan (when (and (nil? resource/*max-intermediate-slots*)
                                         has-aggs?
                                         (not (some #(instance? Pull %) find-elements))
-                                        (not lookup-ref-reverse-map))
+                                        (not lookup-ref-reverse-map)
+                                        (not (:input-pattern-scan? context-in))
+                                        (not ordered-bindings?))
                                (if (empty? (:rels context-in))
                                  plan
                                  (when-some [rc (not-empty
@@ -6546,7 +7874,7 @@
                     (or ordered-result
                         (when columnar-eligible?
                           #?(:clj (or (try-secondary-index-aggregate db agg-plan find-elements)
-                                      (try-columnar-aggregate agg-plan db find-elements (:cancel context-in)))
+                                      (try-columnar-aggregate agg-plan db find-elements context-in))
                              :cljs nil)))
                     tc (when *profile?* #?(:clj (System/nanoTime) :cljs 0))]
                 (if columnar-result
@@ -6560,7 +7888,7 @@
                                             (/ (- t1 t0) 1e6) (/ (- t2 t1) 1e6) (/ (- ta t2) 1e6)
                                             (/ (- tb ta) 1e6) (/ (- tc tb) 1e6) (/ (- t3 tc) 1e6)
                                             (/ (- t3 t0) 1e6))))))
-                    result)
+                    (with-fn-counts context-in result))
 
                 ;; 3. Standard Relation path
                   (let [result (execute-planned-relation
@@ -6577,7 +7905,7 @@
                     result)))))
 
         ;; Legacy engine
-          (let [result (execute-legacy context-in query qfind find-elements all-vars result-arity
+          (let [result (execute-legacy relational-context query qfind find-elements all-vars result-arity
                                        order-spec offset limit stats? qreturnmaps)]
             (dhm/query-engine! :base :relation)
             #?(:clj
@@ -6602,7 +7930,8 @@
                 (not order-by)
                 (not offset)
                 (not (and limit (pos? limit)))
-                (= 1 (count args)))
+                (= 1 (count args))
+                (not-any? analyze/literal-function-binding? (:where query)))
        (let [db (first args)]
          (when (and (dbu/db? db) (instance? DB db)
                     (seq (:secondary-indices db)))
@@ -6626,13 +7955,19 @@
                                         (resolve-ins qin args (:where query)))
                          _ (qcancel/check!)
                          clauses (substitute-consts-with-lookup-refs db (:where query) (:consts context-in))
-                         bound-vars (context-bound-vars context-in)
-                         plan (get-or-create-plan db clauses bound-vars nil (form-memo [::in-cards qin] #(in-card-seed qin)))]
-                     (when (and (empty? (:rels context-in))
+                         bound-vars (rel/context-bound-vars context-in)
+                         plan (get-or-create-plan db clauses bound-vars nil
+                                                  (form-memo [::in-cards qin] #(in-card-seed qin)) false)]
+                     (when (and (nil? (:unsupported-op plan))
+                                (empty? (:rels context-in))
                                 (seq (:ops plan)))
                        (when-let [result (try-secondary-index-aggregate db plan find-elements)]
                          (dhm/query-engine! :secondary-index :aggregate)
                          (-post-process qfind result)))))))))))))
+
+(defn- query-failed! [started cache-status sampled? error]
+  (dhm/query! started cache-status :error sampled?)
+  (throw error))
 
 (defn- raw-q-unbounded [{:keys [query args stats? count-fns? offset limit order-by] :as query-map}]
   (let [sampled? (dhm/sample-query?)
@@ -6643,14 +7978,13 @@
                        (dhm/query! started result-cache :success sampled?)
                        result)
                      (catch #?(:clj Exception :cljs :default) e
-                       (dhm/query! started result-cache :error sampled?)
-                       (throw e))))
+                       (query-failed! started result-cache sampled? e))))
         uncached (fn []
                    (binding [dhm/*record-query-metrics?* sampled?]
                      #?(:clj (or (when-not resource/*max-intermediate-slots*
                                    (try-secondary-index-aggregate-fast query-map))
-                                 (raw-q* query-map))
-                        :cljs (raw-q* query-map))))]
+                                 (raw-q* query-map nil))
+                        :cljs (raw-q* query-map nil))))]
     (if (or resource/*max-intermediate-slots*
             (not *query-result-cache?*)
             stats?
@@ -6662,23 +7996,15 @@
             ;; One database input only: the key names that one by its mark,
             ;; and propagation follows writes to it alone.
             cacheable? (and (dbu/db? db) (instance? DB db) (ddb/snapshot-id db)
+                            (try (::result-cache? (memoized-parse-query query))
+                                 (catch #?(:clj Exception :cljs :default) e
+                                   (query-failed! started :miss sampled? e)))
                             (every? plain-input? (rest args)))]
         (if-not cacheable?
           (recorded :bypass uncached)
           (let [non-db-args (vec (rest args))
-                ;; scale-sensitive-key: BigDecimal args/consts of equal value but
-                ;; different scale (1.50M vs 1.500M) are `=` with equal hash in
-                ;; Clojure, so they'd share a result-cache entry and return the
-                ;; first-cached scale. Keep them distinct. The QUERY form's
-                ;; cleanliness is memoized so the per-call walk covers only
-                ;; the args (the form walk was 9% of point-query CPU).
-                cache-key #?(:cljs [query non-db-args offset limit order-by *disable-planner* qr/*symbol-resolver*]
-                             :clj (if (and (form-memo [::bigdec-free-q query]
-                                                      #(not (key-has-bigdec? query)))
-                                           (not (key-has-bigdec? non-db-args)))
-                                    [query non-db-args offset limit order-by *disable-planner* qr/*symbol-resolver*]
-                                    (scale-sensitive-key
-                                     [query non-db-args offset limit order-by *disable-planner* qr/*symbol-resolver*])))
+                cache-key (QueryFormKey. [query non-db-args offset limit order-by
+                                          *disable-planner* qr/*symbol-resolver*] nil)
                 entry (result-cache-get db cache-key)]
             (if entry
               (recorded :hit (fn [] (:result entry)))
@@ -6708,15 +8034,54 @@
                    (result-cache-put! db cache-key result attr-deps)
                    result))))))))))
 
+#?(:cljs
+   (defn- run-async-query
+     "Fresh state on every invocation. A parked read can outlive the timer.
+      Check elapsed time in CPU loops too, where a JS timer cannot run."
+     [query-map]
+     (fn [resolve reject]
+       (let [ms (effective-query-timeout query-map)
+             start (js/performance.now)
+             deadline (elapsed-deadline ms start)
+             cancel (combined-cancel [(:cancel query-map) deadline *query-cancel*])
+             done? (volatile! false)
+             timer (volatile! nil)
+             finish (fn [f value]
+                      (when-not @done?
+                        (vreset! done? true)
+                        (when @timer (js/clearTimeout @timer))
+                        (pa/invoke-continuation f value)))
+             fail #(finish reject %)
+             succeed (fn [result]
+                       (check-cancel! cancel)
+                       (finish resolve result))]
+         (try
+           (check-cancel! cancel)
+           (when ms
+             ;; JS timers have a signed 32-bit delay and may fire early.
+             (letfn [(arm! []
+                       (if-let [reason @deadline]
+                         (fail (ex-info "query timed out" reason))
+                         (let [left (- ms (- (js/performance.now) start))]
+                           (vreset! timer (js/setTimeout arm! (min 2147483647 (max 1 left)))))))]
+               (arm!)))
+           (let [expr (binding [*query-cancel* cancel qcancel/*cancel* cancel]
+                        (raw-q* (assoc query-map :cancel cancel) nil))]
+             (check-cancel! cancel)
+             (expr succeed fail))
+           (catch :default e (fail e)))))))
+
 (defn raw-q [query-map]
-  (if (or *query-cancel* *query-timeout-ms*
+  (cond
+    #?@(:cljs [(::async? query-map) (run-async-query query-map)])
+    (or *query-cancel* *query-timeout-ms*
           ;; BOTH spellings. `:timeout` was read only from inside the
           ;; query, so `{:query '[…] :args [db] :timeout 3000}` never
           ;; entered the timeout path -- no deadline, no error, and a
           ;; runaway query. Every other option here works in either
           ;; place (see `extra-ks`), and this one now does too.
-          (some? (:timeout query-map))
-          (some? (:timeout (:query query-map)))
+        (some? (:timeout query-map))
+        (some? (:timeout (:query query-map)))
           ;; …and a caller's own `:cancel` cell, which had the same
           ;; problem for the same reason: setting it did nothing unless
           ;; a timeout happened to be set too, because this is what
@@ -6727,10 +8092,10 @@
           ;; a cell that can never fire: +2.3us, +30% on a cached point
           ;; query. `combined-cancel` drops nil cells anyway, so there
           ;; was nothing to gain.
-          (some? (:cancel query-map))
-          (some? (:cancel (:query query-map))))
+        (some? (:cancel query-map))
+        (some? (:cancel (:query query-map))))
     (run-with-query-timeout query-map raw-q-unbounded)
-    (raw-q-unbounded query-map)))
+    :else (raw-q-unbounded query-map)))
 
 ;; ---------------------------------------------------------------------------
 ;; Register legacy functions for CLJS execute.cljc (breaks circular dep)

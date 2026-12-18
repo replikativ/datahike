@@ -336,6 +336,9 @@
      :referentially-transparent? true
      :doc "Executes a datalog query.
 
+  In embedded ClojureScript, :sync? false on the outer request map returns
+  a partial-cps expression. See doc/cljs-support.md for supported queries.
+
   The MAP form takes `:order-by`, `:limit` and `:offset` alongside
   `:find`/`:where`, so a \"top k by x\" question is one query rather than
   a query plus `(->> … (sort-by …) (take k))` in Clojure.
@@ -417,7 +420,8 @@
      :stability :stable
      :supports-remote? true
      :referentially-transparent? true
-     :doc "Fetches data using recursive declarative pull pattern."
+     :doc "Fetches data using a recursive declarative pull pattern. In embedded
+  ClojureScript, :sync? false on the request map returns a partial-cps expression."
      :examples [{:desc "Pull with pattern"
                  :code "(pull db [:db/id :name :likes {:friends [:db/id :name]}] 1)"}
                 {:desc "Pull with arg-map"
@@ -426,16 +430,20 @@
 
     pull-many
     {:args [:function
-            [:=> [:cat :datahike/SDB :datahike/SPullOptions] [:sequential :map]]
+            [:=> [:cat :datahike/SDB :datahike/SPullManyOptions] [:sequential :map]]
             [:=> [:cat :datahike/SDB [:vector :any] [:sequential :datahike/SEId]] [:sequential :map]]]
      :ret [:sequential :map]
      :categories [:query :pull]
      :stability :stable
      :supports-remote? true
      :referentially-transparent? true
-     :doc "Same as pull, but accepts sequence of ids and returns sequence of maps."
+     :doc "Pulls entities in input order. The request map requires :selector and
+  a sequence of :eids. In embedded ClojureScript, :sync? false on that map
+  returns a partial-cps expression."
      :examples [{:desc "Pull multiple entities"
-                 :code "(pull-many db [:db/id :name] [1 2 3])"}]
+                 :code "(pull-many db [:db/id :name] [1 2 3])"}
+                {:desc "Pull multiple entities with a request map"
+                 :code "(pull-many db {:selector [:name] :eids [2 1 2]})"}]
      :impl datahike.pull-api/pull-many}
 
     entity

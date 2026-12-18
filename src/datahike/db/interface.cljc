@@ -1,5 +1,6 @@
 (ns datahike.db.interface
-  (:require [replikativ.logging :as log]))
+  (:require [replikativ.logging :as log]
+            #?(:cljs [is.simm.partial-cps.async :refer [await] :refer-macros [async]])))
 
 ;; Database Protocols
 
@@ -90,8 +91,45 @@
   (-rseek-datoms [db index components context])
   (-index-range [db attr start end context]))
 
-(defn datoms [db index components]
-  (-datoms db index components (-search-context db)))
+#?(:cljs
+   (defn with-async-filter [combined prev pred db]
+     (let [left (::async-pred (meta prev))
+           right (::async-pred (meta pred))]
+       (if (or left right)
+         (with-meta combined
+           {::async-pred (fn [d opts]
+                           (async
+                            (and (if left (await (left d opts)) (or (nil? prev) (prev d)))
+                                 (if right (await (right db d opts)) (pred db d)))))})
+         combined))))
+
+#?(:cljs
+   (defn- read-context [db xf opts]
+     ;; Keep consumer demand separate so a suspending predicate can run
+     ;; after time selection and before the first counted result.
+     (assoc (context-with-xform-after (-search-context db) xf)
+            ::read-opts opts ::output-xf xf)))
+
+(defn datoms
+  "Read an index prefix through the database view. Internal CLJS callers
+   can pass {:sync? false} with resolved components to collect visible
+   datoms asynchronously. A limit counts only datoms passing the view."
+  ([db index components]
+   (-datoms db index components (-search-context db)))
+  #?(:cljs
+     ([db index components {:keys [sync? limit] :as opts}]
+      (let [xf (when limit (take limit))]
+        (-datoms db index components
+                 (if (false? sync?)
+                   (read-context db xf opts)
+                   (context-with-xform-after (-search-context db) xf)))))))
+
+#?(:cljs
+   (defn scan
+     "Reduce a bounded asynchronous query scan after the view has selected
+      its visible datoms. The physical index bounds are already resolved."
+     [db index from to xf opts]
+     (-datoms db index [] (assoc (read-context db xf opts) ::bounds [from to]))))
 
 (defn seek-datoms [db index components]
   (-seek-datoms db index components (-search-context db)))

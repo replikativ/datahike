@@ -29,6 +29,30 @@
 
 (def ^:private heuristic-warned? (atom false))
 
+(def ^:dynamic *record-count*
+  "Bound during plan creation to record the index counts used by the estimator."
+  nil)
+
+#?(:cljs
+   (def ^:dynamic *metadata-only?*
+     "During synchronous lowering for a suspendable read, even a counted
+      index can have a cold root. Never open it for planning statistics."
+     false))
+
+(defn- slice-count
+  ([db index from to cmp] (slice-count db index from to cmp true))
+  ([db index from to cmp track?]
+   (let [n (di/-count-slice (get db index) from to cmp)]
+     (when (and track? *record-count*) (*record-count* db [index from to cmp] n))
+     n)))
+
+(defn- total-count [db]
+  (let [n (if #?(:cljs *metadata-only?* :clj false)
+            di/unknown-count-estimate
+            (di/estimated-count (:index (dbi/-config db)) (:eavt db)))]
+    (when *record-count* (*record-count* db [:eavt] n))
+    n))
+
 ;; ---------------------------------------------------------------------------
 ;; Heuristic fallback estimation (no subtree counts available)
 
@@ -37,7 +61,7 @@
    Uses total datom count (O(1)) divided by pattern-specific factors.
    Rough but gives differential estimates so the planner can still order joins."
   [db pattern-info schema-info]
-  (when-not @heuristic-warned?
+  (when-not (or #?(:cljs *metadata-only?* :clj false) @heuristic-warned?)
     (reset! heuristic-warned? true)
     (log/info :datahike/estimate-heuristic-fallback
               "An index root has no element count (#1108); planning from heuristics. For a persistent-set database, (datahike.index.recount/recount! conn) stores the counts."))
@@ -51,7 +75,7 @@
         ;; that lost it too -- minutes on a remote store, paid by the first
         ;; query that got here. The factors below only need a common scale to
         ;; order joins by, so a fixed one serves.
-        total (max 1 (di/estimated-count (:index (dbi/-config db)) (:eavt db)))]
+        total (max 1 (total-count db))]
     (cond
       ;; [e a ?v] — single datom for card-one, small fan-out for card-many
       (and e-ground? a-ground? (not v-ground?))
@@ -109,10 +133,10 @@
       (and e-ground? a-ground? (not v-ground?))
       (if (:card-one? schema-info)
         1
-        (di/-count-slice (:eavt db)
-                         (datom (long e) resolved-a nil tx0)
-                         (datom (long e) resolved-a nil txmax)
-                         (datom/index-type->cmp-replace :eavt)))
+        (slice-count db :eavt
+                     (datom (long e) resolved-a nil tx0)
+                     (datom (long e) resolved-a nil txmax)
+                     (datom/index-type->cmp-replace :eavt)))
 
       ;; [e a v] — exact point, 0 or 1
       (and e-ground? a-ground? v-ground?)
@@ -121,16 +145,17 @@
       ;; [?e a v] — count on AVET if indexed, otherwise sample from AEVT
       (and (not e-ground?) a-ground? v-ground?)
       (if (:indexed? schema-info)
-        (di/-count-slice (:avet db)
-                         (datom e0 resolved-a v tx0)
-                         (datom emax resolved-a v txmax)
-                         datom/cmp-datoms-av-only)
+        (slice-count db :avet
+                     (datom e0 resolved-a v tx0)
+                     (datom emax resolved-a v txmax)
+                     datom/cmp-datoms-av-only
+                     (not (:unique? schema-info)))
         ;; Without AVET, sample datoms from the attribute slice to estimate
         ;; what fraction have this value. More accurate than fixed 10% heuristic.
-        (let [attr-count (di/-count-slice (:aevt db)
-                                          (datom e0 resolved-a nil tx0)
-                                          (datom emax resolved-a nil txmax)
-                                          cmp-attr-only)]
+        (let [attr-count (slice-count db :aevt
+                                      (datom e0 resolved-a nil tx0)
+                                      (datom emax resolved-a nil txmax)
+                                      cmp-attr-only)]
           (if (<= attr-count sample-size)
             ;; Small enough to count exactly via sampling the whole slice
             (let [datoms (di/-slice (:aevt db)
@@ -152,21 +177,21 @@
 
       ;; [?e a ?v] — all datoms for attribute
       (and (not e-ground?) a-ground? (not v-ground?))
-      (di/-count-slice (:aevt db)
-                       (datom e0 resolved-a nil tx0)
-                       (datom emax resolved-a nil txmax)
-                       cmp-attr-only)
+      (slice-count db :aevt
+                   (datom e0 resolved-a nil tx0)
+                   (datom emax resolved-a nil txmax)
+                   cmp-attr-only)
 
       ;; [e ?a ?v] — all datoms for entity
       (and e-ground? (not a-ground?) (not v-ground?))
-      (di/-count-slice (:eavt db)
-                       (datom (long e) nil nil tx0)
-                       (datom (long e) nil nil txmax)
-                       cmp-entity-only)
+      (slice-count db :eavt
+                   (datom (long e) nil nil tx0)
+                   (datom (long e) nil nil txmax)
+                   cmp-entity-only)
 
       ;; [?e ?a ?v] — full scan (worst case)
       :else
-      (di/estimated-count (:index (dbi/-config db)) (:eavt db)))))
+      (total-count db))))
 
 (defn counted-indices?
   "Do all of `db`'s current indices know their counts? The counted estimator picks
@@ -174,9 +199,25 @@
    `(count db)` gives EAVT its count and leaves AEVT and AVET as they were, and a
    `-count-slice` over an uncounted one reads its way down (#1108)."
   [db]
-  (and (di/-has-subtree-counts? (:eavt db))
+  (and #?@(:cljs [(not *metadata-only?*)])
+       (di/-has-subtree-counts? (:eavt db))
        (di/-has-subtree-counts? (:aevt db))
        (or (nil? (:avet db)) (di/-has-subtree-counts? (:avet db)))))
+
+(defn counts-current?
+  "Compare the inexpensive counts behind a plan with the current snapshot.
+   Allow small fluctuations while detecting accumulated growth or shrinkage
+   against the original observations."
+  [db counted? observations]
+  (and (= counted? (counted-indices? db))
+       (every? (fn [[[index from to cmp] previous]]
+                 (let [current (if from
+                                 (di/-count-slice (get db index) from to cmp)
+                                 (di/estimated-count (:index (dbi/-config db)) (:eavt db)))
+                       lo (min previous current)
+                       hi (max previous current)]
+                   (< hi (max 16 (* 4.0 lo)))))
+               observations)))
 
 (defn estimate-pattern
   "Estimate the cardinality (number of matching datoms) for a pattern clause.
@@ -217,10 +258,10 @@
                          (dbi/ref-for db a :allow-missing)
                          a)
             attr-count (when (some? resolved-a)
-                         (di/-count-slice (:aevt db)
-                                          (datom e0 resolved-a nil tx0)
-                                          (datom emax resolved-a nil txmax)
-                                          cmp-attr-only))]
+                         (slice-count db :aevt
+                                      (datom e0 resolved-a nil tx0)
+                                      (datom emax resolved-a nil txmax)
+                                      cmp-attr-only))]
         (cond
           ;; an attribute that was never installed selects nothing; 1 is this
           ;; function's own floor for an empty slice, so it is the same answer
@@ -345,7 +386,7 @@
     (> < >= <=) 0.33
     0.5))
 
-(defn sample-predicate-selectivity
+(defn- sample-index-selectivity
   "Sample datoms from the index and apply the predicate to estimate
    actual selectivity. Returns a double in (0.01, 1.0].
 
@@ -446,6 +487,11 @@
                  {:pred-op pred-op :error #?(:clj (.getMessage ^Exception e) :cljs (str e))})
       (estimate-predicate-selectivity-heuristic pred-op))))
 
+(defn sample-predicate-selectivity [db scan-op pred-op pred-var const-val]
+  (if #?(:cljs *metadata-only?* :clj false)
+    (estimate-predicate-selectivity-heuristic pred-op)
+    (sample-index-selectivity db scan-op pred-op pred-var const-val)))
+
 (defn estimate-pushdown-range
   "Estimate cardinality after applying pushdown predicates to a pattern.
    Uses sampled predicate selectivity when db and scan-op are provided,
@@ -483,5 +529,6 @@
    NOTE: counts total datoms, not distinct entities. This overestimates
    for entities with many attributes but is acceptable for merge ordering."
   [db]
-  (let [eavt (:eavt db)]
-    (max 1 (di/estimated-count (:index (dbi/-config db)) eavt))))
+  (if #?(:cljs *metadata-only?* :clj false)
+    di/unknown-count-estimate
+    (max 1 (di/estimated-count (:index (dbi/-config db)) (:eavt db)))))

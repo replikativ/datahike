@@ -98,6 +98,34 @@
      true
      (update-in [:db-after] advance-max-eid eid))))
 
+(defn- ident-owner [db ident]
+  ;; An older snapshot may still map a retired spelling to its former owner.
+  (let [e (get (:ident-ref-map db) ident)]
+    (when (= ident (get (:ref-ident-map db) e)) e)))
+
+(defn- bind-schema-ident [db e ident]
+  (let [schema (dbi/-schema db)
+        owner (ident-owner db ident)
+        previous (get schema e)]
+    (when (and owner (not= e owner))
+      (log/raise (str "Schema with attribute " ident " already exists")
+                 {:error :transact/schema :attribute ident}))
+    ;; An unnamed entity holds its properties under its eid. A schema
+    ;; supplied at creation can already declare properties under the name.
+    ;; A legacy alias belongs to its former owner and supplies no properties.
+    (let [entry (if (keyword? previous)
+                  (get schema previous)
+                  (merge (when (or owner (nil? (get (:ident-ref-map db) ident))) (get schema ident))
+                         previous))
+          db (if (and (keyword? previous) (not= previous ident))
+               (-> db (update :schema dissoc previous) (update :ident-ref-map dissoc previous))
+               db)]
+      (-> db
+          (assoc-in [:schema ident] (assoc entry :db/ident ident))
+          (assoc-in [:schema e] ident)
+          (assoc-in [:ident-ref-map ident] e)
+          (assoc-in [:ref-ident-map e] ident)))))
+
 (defn update-schema [db ^Datom datom]
   (let [schema (dbi/-schema db)
         attribute-refs? (:attribute-refs? (dbi/-config db))
@@ -114,30 +142,7 @@
       (log/raise "System schema entity cannot be changed"
                  {:error :transact/schema :entity-id e}))
     (let [new-db (if (= a-ident :db/ident)
-                   (if (schema v-ident)
-                     (log/raise (str "Schema with attribute " v-ident " already exists")
-                                {:error :transact/schema :attribute v-ident})
-                     ;; `[:schema e]` holds a POINTER to the ident's entry as soon as
-                     ;; :db/ident has been asserted for `e` — the `assoc-in` on the
-                     ;; very next line is what puts it there. FOLLOW IT, exactly as
-                     ;; the non-ident branch below and `remove-schema` both do.
-                     ;;
-                     ;; Without this a SECOND :db/ident assertion on the same entity —
-                     ;; an attribute RENAME — reaches `merge` with a keyword where a
-                     ;; map belongs, and `conj` throws ClassCastException. Whether it
-                     ;; threw depended on the CALLER's ordering: a retraction clears
-                     ;; the pointer, so retract-before-assert survived while
-                     ;; assert-before-retract did not. Resolving here makes the
-                     ;; function total on its own input rather than dependent on an
-                     ;; ordering it cannot see. Whether a rename is ALLOWED is a
-                     ;; separate question, decided by `validate-ident-renames!`.
-                     (-> (assoc-in db [:schema v-ident]
-                                   (merge (let [prev (schema e)]
-                                            (if (keyword? prev) (or (schema prev) {}) (or prev {})))
-                                          (hash-map a-ident v-ident)))
-                         (assoc-in [:schema e] v-ident)
-                         (assoc-in [:ident-ref-map v-ident] e)
-                         (assoc-in [:ref-ident-map e] v-ident)))
+                   (bind-schema-ident db e v-ident)
                    ;; Many-valued schema attrs (entity-spec preds/attrs, :db.attr/preds)
                    ;; accumulate into a vector; single-valued overwrite. Applied in EVERY
                    ;; branch so the result is order-independent — a pred datom arriving
@@ -795,12 +800,6 @@
          (assert-secondary-only-transactional! db a-ident datom sec-idx-idents)
          (assert-secondary-only-storable! db a-ident datom sec-idx-idents)))
      (cond-> db
-            ;; Optimistic removal of the schema entry (because we don't know whether it is already present or not)
-       schema? (try
-                 (apply-schema-datom db datom remove-schema)
-                 (catch ExceptionInfo _e
-                   db))
-
        true (tracking/changed a-ident (or schema? (ds/entity-spec-attr? a-ident)))
 
        keep-history? (update-in [:temporal-eavt] #(di/-temporal-upsert % prim :eavt op-count old-datom))
@@ -893,6 +892,15 @@
    that `e`."
   [migration-state e]
   (or (get (:tids migration-state) e)
+      ;; A RESUMABLE import keeps the source's transaction ids (`:tx-floor`
+      ;; present), so a source id in the transaction range IS its target id —
+      ;; whether its `:tids` entry was made in this process or died with an
+      ;; earlier one. That is what lets a resumed import translate a ref to a
+      ;; transaction committed before the interruption, identically to an
+      ;; uninterrupted run. See `datahike.migrate/run-import`, "Resuming".
+      (when (and (:tx-floor migration-state) (integer? e)
+                 (<= (long tx0) (long e) (long txmax)))
+        e)
       ;; `mids/lookup-id` rather than a local branch: the bulk-index path reads the
       ;; SAME `:eids` through `ids/apply-mapping`, and when the two spelled the rule
       ;; out separately they disagreed — a function was called here and `get`-ed
@@ -1103,7 +1111,7 @@
                        true (update-in [:db-after] write)
                        (and db-attr? (#{:db/ident :db/index :db/unique :db/valueType} a-ident))
                        (sync-new-attribute-index db (.-e datom))
-                       (and db-attr? (= :db/noHistory a-ident))
+                       (and db-attr? (#{:db/noHistory :db/cardinality} a-ident))
                        (update :db-after #(-> (follow-history-setting % db (.-e datom))
                                               (drop-history-setting db (.-e datom))))
                        collision? (update-in [:db-after :hash] + (hash old))
@@ -1153,7 +1161,8 @@
                      v (if tempid-val
                          (tempids v-original)
                          v-original)]
-                 (if-some [e (when v
+                 ;; `false` is a value: it identifies an entity as well as any other.
+                 (if-some [e (when (some? v)
                                (validate-val v [nil nil a v nil] db)
                                (:e (first (dbi/datoms db :avet [a v]))))]
                    (cond
@@ -1372,19 +1381,19 @@
         v (if (dbu/ref? db a-ident) (dbu/entid-strict db v) v)
         new-datom (datom e a v tx)
         upsert? (not (dbu/multival? db a))
-        ;; Cross-tx vf<vt guard: when a :db.valid/from or :db.valid/to
-        ;; is written onto a PRIOR tx-entity, queue that tx-eid for
-        ;; end-of-loop validation. Pattern mirrors ::queued-tuples
-        ;; (composite-tuple recomputation). Validation itself is
-        ;; deferred so that the same tx writing BOTH halves on the
-        ;; same prior tx-entity is checked against the final combined
-        ;; state, not the half-way state. Retracts can only broaden
-        ;; the window so they're skipped — a retract+add in the same
-        ;; tx is caught by the add side.
+        ;; vf<vt guard: when a :db.valid/from or :db.valid/to is written
+        ;; onto a tx-entity, queue that tx-eid for end-of-loop validation.
+        ;; Pattern mirrors ::queued-tuples (composite-tuple recomputation).
+        ;; Validation itself is deferred so that the same tx writing BOTH
+        ;; halves on the same tx-entity is checked against the final
+        ;; combined state, not the half-way state. That includes explicit
+        ;; writes to :db/current-tx, which can override the :tx-meta window
+        ;; checked before the loop. Retracts can only broaden the window so
+        ;; they're skipped — a retract+add in the same tx is caught by the
+        ;; add side.
         report (cond-> report
                  (and (vt-meta-attr? a-ident)
-                      (>= ^long e ^long tx0)
-                      (not= e (current-tx report)))
+                      (>= ^long e ^long tx0))
                  (update ::pending-vt-validation (fnil conj #{}) e))]
     ;; ONE index lookup decides all three cases, as DataScript's `transact-add`
     ;; does. It used to take up to three per cardinality-one write — a
@@ -1765,7 +1774,7 @@
         (when-let [new-ident (:db/ident entity)]
           (when (and (get-in db [:config :attribute-refs?])
                      (not= new-ident attr-name)
-                     (get-in db [:schema new-ident]))
+                     (ident-owner db new-ident))
             (log/raise "Schema with attribute " new-ident " already exists"
                        {:error :transact/schema :attribute new-ident})))
         (when-let [invalid-updates (ds/find-invalid-schema-updates
@@ -1924,7 +1933,7 @@
                   (log/raise (str "Cannot store heterogeneous tuple: expecting " (count (:db/tupleTypes attr-schema)) " values, got " (count v))
                              {:error :transact/syntax, :tx-data op-vec})
 
-                  (not (apply = (map s/valid? (:db/tupleTypes attr-schema) v)))
+                  (not (every? true? (map s/valid? (:db/tupleTypes attr-schema) v)))
                   (log/raise (str "Cannot store heterogeneous tuple: there is a mismatch between values " v " and their types " (:db/tupleTypes attr-schema))
                              {:error :transact/syntax, :tx-data op-vec}))))
     (when (and (:db/tupleAttrs attr-schema)
@@ -1947,9 +1956,9 @@
                            {:error :transact/max-length :attribute a :length (count slot)
                             :limit limit :unit :chars :context op-vec})))))))))
 
-(defn- filter-before [datoms ^Date before-date db]
+(defn- filter-before [datoms before-date db]
   (let [before-pred (fn [^Datom d]
-                      (.before ^Date (.-v d) before-date))
+                      (bp/date-before? (.-v d) before-date))
         filtered-tx-ids (dbu/filter-txInstant datoms before-pred db)]
     (filter
      (fn [^Datom d]
@@ -2034,18 +2043,21 @@
                                     {:error :transact/purge :operation op :tx-data op-vec}))
 
       :db.history.purge/before (if (dbi/-keep-history? db)
-                                 (let [history (HistoricalDB. db (volatile! nil))
-                                       into-sorted-set #(apply sorted-set-by dd/cmp-datoms-eavt-quick %)
-                                       e-datoms (-> (clojure.set/difference
-                                                     (into-sorted-set (dbs/search-temporal-indices db nil))
-                                                     (into-sorted-set (dbs/search-current-indices db nil)))
+                                 (let [current (apply sorted-set-by dd/cmp-datoms-eavt-quick
+                                                      (dbs/search-current-indices db nil))
+                                       ;; Every history entry that is not a current datom,
+                                       ;; BOTH signs of it: an add and a retract written
+                                       ;; under one transaction differ only in `added`, and
+                                       ;; a set ordered without it kept one of the two.
+                                       e-datoms (-> (remove #(contains? current %)
+                                                            (dbs/search-temporal-indices db nil))
                                                     (filter-before e db)
-                                                    vec)
-                                       ;; a component link asserted again is current, and so is its child
-                                       old-links (remove (fn [^Datom d] (seq (dbi/search db [(.-e d) (.-a d) (.-v d)])))
-                                                         e-datoms)]
-                                   [(reduce transact-purge-history-datom report e-datoms)
-                                    (purge-components history old-links)])
+                                                    vec)]
+                                   ;; Only history is purged. A historical component
+                                   ;; link confers no ownership of the child today, so
+                                   ;; there is no cascade: the child's own history is
+                                   ;; selected above like any other datom's.
+                                   [(reduce transact-purge-history-datom report e-datoms) []])
                                  (log/raise "Purge entity is only available in temporal databases."
                                             {:error :transact/purge :operation op :tx-data op-vec}))
 
@@ -2100,8 +2112,8 @@
                    {:error :transact/syntax, :operation op, :tx-data op-vec})))))
 
 (defn- validate-cross-tx-vt-windows!
-  "Cross-tx vf<vt guard. For each prior tx-entity that received a
-   retroactive :db.valid/from or :db.valid/to write in this tx (see
+  "Cross-tx vf<vt guard. For each tx-entity that received a
+   :db.valid/from or :db.valid/to write in this tx (see
    `transact-add` ::pending-vt-validation queue), look up the
    resulting (vf, vt) pair on db-after and raise if vf >= vt.
 
@@ -2111,7 +2123,8 @@
 
    Mirrors the pre-loop guard at the top of `transact-tx-data` which
    checks the *current* tx's :tx-meta; this one covers the closure
-   formed by editing a *prior* tx-entity's vt-meta.
+   formed by editing a tx-entity's vt-meta, including explicit writes
+   to :db/current-tx.
 
    Throws `:transact/invalid-valid-times-cross-tx` on first violation."
   [{:keys [db-after] :as report}]
@@ -2218,7 +2231,9 @@
   ;; lookup refs see exactly the same rows as an attribute scan.
   [{:keys [db-before db-after] :as report} prior-db eid]
   (let [ident (get (:schema db-after) eid)]
-    (if (and (keyword? ident) (nil? (get (:schema db-before) ident)))
+    (if (and (keyword? ident) (if (:attribute-refs? (dbi/-config db-after))
+                                (nil? (get (:ref-ident-map db-before) eid))
+                                (nil? (get (:schema db-before) ident))))
       (let [;; A rename in an attribute-refs DB keeps the physical index
             ;; key (the attribute EID). Compare against its previous name.
             prior-ident (get (:schema prior-db) eid ident)
@@ -2237,26 +2252,20 @@
           (and (get-in db-after [:schema ident :db/unique])
                (not (get-in prior-db [:schema prior-ident :db/unique]))
                (seq (schema-attr-current-datoms db-after ident)))
-          (update ::new-unique-checks (fnil conj #{}) ident)))
+          (update ::new-unique-checks (fnil conj #{}) (if (:attribute-refs? (dbi/-config db-after)) eid ident))))
       report)))
 
 (defn- follow-history-setting
-  "After a `:db/noHistory` datom on attribute entity `e`: when the attribute
-   stopped being `:db/noHistory`, put its current values into the temporal
-   indexes. `db-before` is the database before that datom.
-
-   The history view reads a `:db/noHistory` attribute's values from the
-   current index, and a cardinality-one attribute's from the temporal one,
-   where each write puts its assertion. A value written while the flag was on
-   has no such assertion, so once the flag was off it was missing from
-   history, and an overwrite then recorded only its retraction. A history
-   export dropped a current value. Copied here, with their own transactions,
-   at the datom, so writes later in the same transaction find them."
+  "When a schema change starts keeping open assertions in temporal indexes,
+   copy the attribute's current datoms with their original transaction IDs.
+   The history view previously obtained those assertions from the current
+   index (cardinality-many or :db/noHistory). The next card-one overwrite
+   will record their retractions and expects the assertions to be present."
   [db-after db-before e]
-  (let [ident (let [x (get (dbi/-schema db-after) e)] (when (keyword? x) x))]
-    (if (and ident (dbi/-keep-history? db-after)
-             (dbu/no-history? db-before ident) (not (dbu/no-history? db-after ident))
-             (not (dbu/multival? db-after ident)))
+  (let [ident (get (dbi/-schema db-after) e)]
+    (if (and (keyword? ident) (dbi/-keep-history? db-after)
+             (dbu/history-reads-current? db-before ident)
+             (not (dbu/history-reads-current? db-after ident)))
       (let [indexing? (dbu/indexing? db-after ident)]
         (reduce (fn [db ^Datom d]
                   (let [n (:op-count db)]
@@ -2362,6 +2371,47 @@
           (validate-unique-avet! db ident))
         db))))
 
+(defn- schema-transitions
+  "Compare named schema entries by the key their datoms actually store. A
+   rename keeps that key under attribute refs, while reusing a retired name
+   for another entity creates an independent attribute."
+  [{:keys [db-before db-after] :as report}]
+  (let [before (dbi/-schema db-before)
+        after (dbi/-schema db-after)]
+    (when-not (identical? before after)
+      (let [refs? (:attribute-refs? (dbi/-config db-after))
+            physical-key (fn [db other ident]
+                           (if refs?
+                             (or (get (:ident-ref-map db) ident) (get (:ident-ref-map other) ident) ident)
+                             ident))
+            ident-at (fn [db other attr-key]
+                       (if (number? attr-key)
+                         (or (get (:ref-ident-map db) attr-key)
+                             (let [ident (get (:ref-ident-map other) attr-key)]
+                               (when (nil? (get (:ident-ref-map db) ident)) ident)))
+                         attr-key))
+            add-changed (fn [acc db other]
+                          (let [other-schema (dbi/-schema other)
+                                owners (:ident-ref-map db)
+                                other-owners (:ident-ref-map other)]
+                            (reduce-kv (fn [acc ident entry]
+                                         (if (and (keyword? ident)
+                                                  (or (not (identical? entry (get other-schema ident)))
+                                                      (and refs? (not (identical? owners other-owners))
+                                                           (not= (get owners ident) (get other-owners ident)))))
+                                           (conj acc (physical-key db other ident))
+                                           acc))
+                                       acc (dbi/-schema db))))]
+        (for [k (-> (or (::new-unique-checks report) #{})
+                    (add-changed db-before db-after)
+                    (add-changed db-after db-before))
+              :let [old-ident (ident-at db-before db-after k)
+                    new-ident (ident-at db-after db-before k)
+                    old (get before old-ident)
+                    new (get after new-ident)]
+              :when (or (not (identical? old new)) (contains? (::new-unique-checks report) k))]
+          [(if new new-ident old-ident) k old new])))))
+
 (defn- backfill-enabled-indices
   "Index-backfill migration: for every attribute whose :db/index or
    :db/unique was ENABLED by this transaction (assess-schema-transition's
@@ -2376,44 +2426,22 @@
    re-inserting an identical datom is an idempotent upsert in the index
    implementations, so the backfill can sweep the full :aevt slice
    without tracking which datoms arrived when."
-  [{:keys [db-before db-after] :as report} prepared]
-  (let [old-schema (dbi/-schema db-before)
-        new-schema (dbi/-schema db-after)]
-    (if (identical? old-schema new-schema)
-      report
-      (let [indexed-entry? (fn [e] (and (map? e) (or (:db/index e) (:db/unique e))))
-            enabled (into []
-                          (comp (filter keyword?)
-                                (filter (fn [ident]
-                                          (let [o (get old-schema ident)
-                                                n (get new-schema ident)]
-                                            (or (and (map? o) (indexed-entry? n)
-                                                     (or (not (indexed-entry? o))
-                                                         (and (:db/unique n)
-                                                              (not (:db/unique o)))))
-                                                (and (:db/unique n)
-                                                     (contains? (::new-unique-checks report) ident)))))))
-                          (keys new-schema))
-            enabled #?(:clj (remove #(admission/covers? prepared %
-                                                        (get old-schema %) (get new-schema %)) enabled)
-                       :cljs enabled)]
-        (if (empty? enabled)
-          report
-          (update report :db-after
-                  (fn [db]
-                    (reduce
-                     (fn [db ident]
-                       (let [unique? (get-in new-schema [ident :db/unique])
-                             db (if (or (nil? (get old-schema ident))
-                                        (indexed-entry? (get old-schema ident)))
-                                  db
-                                  (backfill-attribute db ident))]
-                         ;; Validate only after the candidate index is complete.
-                         ;; An ordered scan needs no all-values hash set, and
-                         ;; rejection still precedes publication of any changes.
-                         (when unique? (validate-unique-avet! db ident))
-                         db))
-                     db enabled))))))))
+  [report prepared transitions]
+  (let [indexed? (fn [entry] (or (:db/index entry) (:db/unique entry)))]
+    (reduce
+     (fn [report [ident k old new]]
+       (if (and (indexed? new)
+                (or (and old (or (not (indexed? old))
+                                 (and (:db/unique new) (not (:db/unique old)))))
+                    (and (:db/unique new) (contains? (::new-unique-checks report) k)))
+                #?(:clj (not (admission/covers? prepared ident old new)) :cljs true))
+         (update report :db-after
+                 (fn [db]
+                   (let [db (if (and old (not (indexed? old))) (backfill-attribute db k) db)]
+                     (when (:db/unique new) (validate-unique-avet! db ident))
+                     db)))
+         report))
+     report transitions)))
 
 (defn- remove-disabled-indices
   "Remove current AVET entries when an attribute stops being indexed.
@@ -2428,38 +2456,20 @@
    name their immutable trees, while a history-enabled current root may still
    need the old entries to answer an as-of view whose schema had the index.
    Re-enabling performs the existing full current+history backfill."
-  [{:keys [db-before db-after] :as report}]
-  (let [old-schema (dbi/-schema db-before)
-        new-schema (dbi/-schema db-after)]
-    (if (identical? old-schema new-schema)
-      report
-      (let [indexed-entry?
-            (fn [entry]
-              (and (map? entry)
-                   (or (:db/index entry)
-                       (:db/unique entry)
-                       (= :db.type/ref (:db/valueType entry)))))
-            disabled
-            (into []
-                  (comp (filter keyword?)
-                        (filter (fn [ident]
-                                  (and (indexed-entry? (get old-schema ident))
-                                       (not (indexed-entry? (get new-schema ident)))))))
-                  (keys old-schema))]
-        (if (empty? disabled)
-          report
-          (update report :db-after
-                  (fn [db]
-                    (reduce clear-current-avet db disabled))))))))
+  [report transitions]
+  (let [indexed? (fn [entry] (or (:db/index entry) (:db/unique entry)
+                                 (= :db.type/ref (:db/valueType entry))))]
+    (reduce (fn [report [_ k old new]]
+              (if (and (indexed? old) (not (indexed? new)))
+                (update report :db-after clear-current-avet k)
+                report))
+            report transitions)))
 
 (defn- validate-ident-renames!
   "Refuse an attribute RENAME that would silently split the attribute in two.
 
-   A rename is invisible to `validate-schema-changes!`: the old schema entry is
-   left untouched and the new one is indistinguishable from a brand-new
-   attribute, so `assess-schema-transition` sees nil -> entry and waves it
-   through. The two names are tied together in exactly one place —
-   `:ref-ident-map`, which maps the attribute ENTITY to its CURRENT ident.
+   Compare the old and current ident of each entity in the completed
+   transaction. The guards here protect consumers that refer to it by name.
 
    Whether a rename MEANS anything depends on how a datom stores its attribute,
    which is what `:attribute-refs?` decides:
@@ -2470,9 +2480,8 @@
              it. Allowed.
      false — the attribute KEYWORD is the storage key in every datom. Renaming
              the ident renames nothing: the old datoms keep answering to the old
-             keyword while the new name starts empty, both names resolve, and the
-             attribute is SPLIT across the two with no error. Refused while the
-             old name still has data.
+             keyword while the new name starts empty, and later writes would use
+             the new storage key. Refused while the old name still has data.
 
    Deliberately NOT inside `update-schema`. This is policy, and the import path
    (`transact-entities-directly`) bypasses the deferred validators on purpose: an
@@ -2482,17 +2491,51 @@
   (let [old-rim (:ref-ident-map db-before)
         new-rim (:ref-ident-map db-after)]
     (when-not (identical? old-rim new-rim)
-      ;; A rename is all a transaction may do to that attribute. The schema
-      ;; validators and the index backfill match entries by ident, so anything
-      ;; else changed along with it (`:db/unique`, `:db/index`, …) would be
-      ;; taken for part of a new attribute and applied unchecked.
+      ;; A composite names its components by ident in :db/tupleAttrs, which
+      ;; cannot change, and derives its value through those names. An
+      ;; attribute that gives up such a name (renamed, its ident retracted, or
+      ;; the name handed to another attribute) would leave the composite
+      ;; silently underived or derived from the wrong attribute. A component
+      ;; keeps its name while its composite exists.
+      (let [old-schema (dbi/-schema db-before)
+            new-schema (dbi/-schema db-after)
+            old-irm (:ident-ref-map db-before)
+            entry-of (fn [e] (let [x (get old-schema e)] (if (keyword? x) (get old-schema x) x)))
+            composite? (fn [entry] (and (map? entry) (:db/tupleAttrs entry)
+                                        (= :db.type/tuple (:db/valueType entry))))
+            ;; the composites before this transaction, by entity id through
+            ;; the entity's own entry; by name only for one without an entity
+            ;; (a schema passed at creation). A name a rename left behind is
+            ;; not the composite.
+            composites (keep (fn [[k v]]
+                               (if (number? k)
+                                 (let [entry (entry-of k)]
+                                   (when (composite? entry) [k (:db/tupleAttrs entry)]))
+                                 (when (and (nil? (get old-irm k)) (composite? v))
+                                   [k (:db/tupleAttrs v)])))
+                             old-schema)]
+        (doseq [[id tuple-attrs] composites
+                ;; it still exists: dropped with its components is fine
+                :when (if (number? id) (some? (get new-schema id)) (contains? new-schema id))
+                n tuple-attrs
+                :let [holder (get old-irm n)]
+                ;; the attribute that held the name gives it up in this transaction
+                :when (and holder (= n (get old-rim holder)) (not= n (get new-rim holder)))]
+          (let [new-ident (get new-rim holder)
+                tuple (if (number? id) (let [x (get new-schema id)] (if (keyword? x) x id)) id)]
+            (log/raise (str "Cannot " (if new-ident (str "rename " n " to " new-ident)
+                                          (str "retract the ident " n))
+                            ": composite tuple " tuple " names it in :db/tupleAttrs, which"
+                            " cannot change. A component keeps its name while its composite"
+                            " exists.")
+                       {:error :transact/schema :attribute n :new-attribute new-ident
+                        :tuple tuple :entity-id holder}))))
+      ;; A rename preserves the attribute's declaration, including its index.
       (when (:attribute-refs? (dbi/-config db-after))
         (doseq [[e new-ident] new-rim]
           (let [old-ident (get old-rim e)]
             (when (and old-ident (not= old-ident new-ident))
-              ;; An entity spec names its required attributes by ident, and
-              ;; the old name is an alias only until it is retracted or the
-              ;; database is restored from a dump.
+              ;; Entity specs refer to required attributes by name.
               (when-let [spec (some (fn [[k m]]
                                       (when (and (keyword? k) (map? m)
                                                  (some #{old-ident} (:db.entity/attrs m)))
@@ -2551,25 +2594,32 @@
    - composite :db/tupleAttrs must not reference attributes defined as
      cardinality-many or as tuples (undeclared references are supported —
      their slots stay nil)."
-  [{:keys [db-before db-after] :as _report} tx-options prepared]
+  [{:keys [db-before db-after] :as _report} tx-options prepared transitions]
   (let [old-schema (dbi/-schema db-before)
         new-schema (dbi/-schema db-after)]
     (when-not (identical? old-schema new-schema)
-      (let [write? (= :write (:schema-flexibility (dbi/-config db-after)))
-            idents (into #{}
-                         (filter keyword?)
-                         (concat (keys old-schema) (keys new-schema)))]
-        (doseq [ident idents]
-          (let [old-entry (let [e (get old-schema ident)] (when (map? e) e))
-                new-entry (let [e (get new-schema ident)] (when (map? e) e))]
-            (when (and (or old-entry new-entry)
-                       (not= old-entry new-entry))
-              (let [{:keys [invalid data-checks]}
-                    (ds/assess-schema-transition old-entry new-entry write?)]
-                (when (seq invalid)
-                  (log/raise (str "Invalid schema state for " ident " after transaction")
-                             {:error :transact/schema :attribute ident
-                              :invalid-updates invalid}))
+      ;; Dropping an attribute entity that still has datoms would orphan its
+      ;; data (#532), including when a new entity takes over its former name.
+      (when (:attribute-refs? (dbi/-config db-after))
+        (let [after-rim (:ref-ident-map db-after)]
+          (doseq [[id old-ident] (:ref-ident-map db-before)]
+            (when (and (not (contains? after-rim id))
+                       (or (seq (schema-attr-current-datoms db-after id))
+                           (seq (schema-attr-history-datoms db-after id))))
+              (log/raise (str "Cannot remove the attribute " old-ident " (entity " id
+                              "): it has existing (or history) datoms, which would be"
+                              " left without an attribute. Migrate the data to a new"
+                              " attribute instead.")
+                         {:error :transact/schema :attribute old-ident :entity-id id})))))
+      (let [write? (= :write (:schema-flexibility (dbi/-config db-after)))]
+        (doseq [[ident k old-entry new-entry] transitions]
+          (when (not= old-entry new-entry)
+            (let [{:keys [invalid data-checks]}
+                  (ds/assess-schema-transition old-entry new-entry write?)]
+              (when (seq invalid)
+                (log/raise (str "Invalid schema state for " ident " after transaction")
+                           {:error :transact/schema :attribute ident
+                            :invalid-updates invalid}))
                 ;; "Used" is evaluated on the RESULTING state: retracting an
                 ;; attribute's datoms and removing its schema entry in ONE
                 ;; transaction is the legitimate drop-table pattern, so
@@ -2578,59 +2628,74 @@
                 ;; includes the just-retracted datoms), so history-keeping
                 ;; databases keep their protection; and a valueType change
                 ;; with surviving datoms is still rejected.
-                (when (and (contains? data-checks :attr-used?)
-                           (or (seq (schema-attr-current-datoms db-after ident))
-                               (seq (schema-attr-history-datoms db-after ident))))
-                  (log/raise (str "Schema change on " ident " requires the attribute to be unused,"
-                                  " but it has existing (or history) datoms. Migrate the data to a"
-                                  " new attribute instead.")
-                             {:error :transact/schema :attribute ident
-                              :old old-entry :new new-entry}))
-                (when (contains? data-checks :single-valued?)
-                  (when-let [e (multi-valued-entity db-after ident)]
-                    (log/raise (str "Cannot narrow " ident " to :db.cardinality/one: entity " e
-                                    " holds more than one value.")
-                               {:error :transact/schema :attribute ident :entity-id e})))
+              (when (and (contains? data-checks :attr-used?)
+                         (or (seq (schema-attr-current-datoms db-after k))
+                             (seq (schema-attr-history-datoms db-after k))))
+                (log/raise (str "Schema change on " ident " requires the attribute to be unused,"
+                                " but it has existing (or history) datoms. Migrate the data to a"
+                                " new attribute instead.")
+                           {:error :transact/schema :attribute ident
+                            :old old-entry :new new-entry}))
+              (when (contains? data-checks :single-valued?)
+                (when-let [e (multi-valued-entity db-after k)]
+                  (log/raise (str "Cannot narrow " ident " to :db.cardinality/one: entity " e
+                                  " holds more than one value.")
+                             {:error :transact/schema :attribute ident :entity-id e})))
                 ;; Enabling :db/index or adding :db/unique on a USED attribute
                 ;; requires the end-of-transaction AVET backfill migration,
                 ;; which is opt-in: without :allow-index-backfill? true in the
                 ;; database config the transition keeps its historical
                 ;; rejection. An unused attribute needs no migration and is
                 ;; accepted as before.
-                (when (and (or (contains? data-checks :index-backfill)
-                               (contains? data-checks :unique-backfill))
-                           (not (or #?(:clj (admission/covers? prepared ident old-entry new-entry)
-                                       :cljs false)
-                                    (:allow-index-backfill? (dbi/-config db-after))
-                                    (:allow-index-backfill? tx-options)))
-                           (or (seq (schema-attr-current-datoms db-after ident))
-                               (seq (schema-attr-history-datoms db-after ident))))
-                  (log/raise (str "Schema change on " ident " enables indexing/uniqueness on a"
-                                  " used attribute. Set :allow-index-backfill? true in the"
-                                  " database config to run the backfill migration (Experimental),"
-                                  " or migrate the data to a new attribute.")
-                             {:error :transact/schema :attribute ident
-                              :old old-entry :new new-entry}))
+              (when (and (or (contains? data-checks :index-backfill)
+                             (contains? data-checks :unique-backfill))
+                         (not (or #?(:clj (admission/covers? prepared ident old-entry new-entry)
+                                     :cljs false)
+                                  (:allow-index-backfill? (dbi/-config db-after))
+                                  (:allow-index-backfill? tx-options)))
+                         (or (seq (schema-attr-current-datoms db-after k))
+                             (seq (schema-attr-history-datoms db-after k))))
+                (log/raise (str "Schema change on " ident " enables indexing/uniqueness on a"
+                                " used attribute. Set :allow-index-backfill? true in the"
+                                " database config to run the backfill migration (Experimental),"
+                                " or migrate the data to a new attribute.")
+                           {:error :transact/schema :attribute ident
+                            :old old-entry :new new-entry}))
                 ;; Composite tuple definitions: an UNDECLARED referenced
                 ;; attribute is supported (its slot stays nil until declared
                 ;; and asserted), but a reference to an attribute DEFINED as
                 ;; cardinality-many or as a tuple itself can never index
                 ;; soundly.
-                (when-let [tuple-attrs (and new-entry
-                                            (not= (:db/tupleAttrs old-entry)
-                                                  (:db/tupleAttrs new-entry))
-                                            (:db/tupleAttrs new-entry))]
-                  (doseq [ta tuple-attrs]
-                    (let [entry (get new-schema ta)]
-                      (when (map? entry)
-                        (when (= :db.cardinality/many (:db/cardinality entry))
-                          (log/raise (str ":db/tupleAttrs of " ident " references " ta
-                                          ", which must not have :db.cardinality/many.")
-                                     {:error :transact/schema :attribute ident :tuple-attr ta}))
-                        (when (= :db.type/tuple (:db/valueType entry))
-                          (log/raise (str ":db/tupleAttrs of " ident " references " ta
-                                          ", which is itself a tuple attribute.")
-                                     {:error :transact/schema :attribute ident :tuple-attr ta}))))))))))))))
+              (when-let [tuple-attrs (and new-entry
+                                          (not= (:db/tupleAttrs old-entry)
+                                                (:db/tupleAttrs new-entry))
+                                          (:db/tupleAttrs new-entry))]
+                (doseq [ta tuple-attrs]
+                  (let [entry (get new-schema ta)
+                        holder (get (:ident-ref-map db-after) ta)
+                        current (get (:ref-ident-map db-after) holder)
+                          ;; the composite's entry before, by entity: a
+                          ;; renamed composite is not a new definition
+                        prior (let [e (get (:ident-ref-map db-after) ident)
+                                    x (when e (get old-schema e))]
+                                (if (keyword? x) (get old-schema x) x))]
+                      ;; an old name a rename left behind: a new composite
+                      ;; would never be derived through it
+                    (when (and holder current (not= ta current)
+                               (not= tuple-attrs (:db/tupleAttrs prior)))
+                      (log/raise (str ":db/tupleAttrs of " ident " references " ta
+                                      ", an old name of " current ". Name it " current ".")
+                                 {:error :transact/schema :attribute ident :tuple-attr ta
+                                  :current current}))
+                    (when (map? entry)
+                      (when (= :db.cardinality/many (:db/cardinality entry))
+                        (log/raise (str ":db/tupleAttrs of " ident " references " ta
+                                        ", which must not have :db.cardinality/many.")
+                                   {:error :transact/schema :attribute ident :tuple-attr ta}))
+                      (when (= :db.type/tuple (:db/valueType entry))
+                        (log/raise (str ":db/tupleAttrs of " ident " references " ta
+                                        ", which is itself a tuple attribute.")
+                                   {:error :transact/schema :attribute ident :tuple-attr ta})))))))))))))
 
 (defn validate-tx-options!
   "Validate transaction-local execution options. nil means no options. These
@@ -2725,7 +2790,7 @@
           (recur (dissoc report ::ensuring) es)
 
           (empty? es)
-          (do
+          (let [transitions (schema-transitions report)]
             ;; Cross-tx vf<vt validation: any prior tx-entity touched
             ;; by this commit's vt-meta writes is checked against the
             ;; final combined state. Throws on invalid window. The
@@ -2736,17 +2801,18 @@
             ;; Deferred schema validation on the RESULTING state — covers
             ;; raw datom vectors, retracts and any datom order uniformly
             ;; (check-schema-update only sees the entity-map path).
-            (validate-schema-changes! report tx-options prepared)
             (validate-ident-renames! report)
+            (validate-schema-changes! report tx-options prepared transitions)
             (-> report
                 ;; Index-backfill migration for :db/index / :db/unique
                 ;; enabled on existing attributes — must run while
                 ;; :db-after is still transient.
-                (backfill-enabled-indices prepared)
+                (cond-> transitions (backfill-enabled-indices prepared transitions))
                 (dissoc ::new-unique-checks)
+                (dissoc ::tuple-boundaries)
                 ;; The inverse transition is equally atomic: remove the full
                 ;; current AVET slice before this database value is published.
-                remove-disabled-indices
+                (cond-> transitions (remove-disabled-indices transitions))
                 (dissoc ::pending-vt-validation)
                 (assoc-in [:tempids :db/current-tx] (current-tx report))
                 (update-in [:db-after :max-tx] inc)
@@ -2773,9 +2839,31 @@
               (recur new-report (concat new-entities entities))))
 
           (sequential? entity)
-          (let [[op e a v] entity]
-            (when (dbu/tuple? db a)
-              (check-tuple db entity))
+          (let [op (first entity)
+                ;; Function arguments are application data. Neither a string
+                ;; argument nor a :db/current-tx in these positions is an
+                ;; entity, attribute or value of this transaction.
+                [_ e a v] (when (or (= :db/add op)
+                                    (and (builtin-op? op)
+                                         (not= :db.fn/call op)
+                                         (not= :db.fn/call-with-tempids op)))
+                            entity)
+                tuple? (dbu/tuple? db a)
+                ;; The first composite may be installed in this transaction.
+                ;; Schedule tuple flushes once for the remaining operations,
+                ;; so later lookups see the entire tuple of earlier data.
+                ;; A compare-and-swap installs one as well as an add does.
+                start-tuples? (and tuple? (not has-tuples?)
+                                   (or (= op :db/add) (= op :db/cas) (= op :db.fn/cas))
+                                   (= :db/tupleAttrs (dbu/attr-ident db a))
+                                   (not (::tuple-boundaries report)))
+                report (if start-tuples? (assoc report ::tuple-boundaries true) report)
+                entities (if start-tuples? (interleave entities (repeat ::flush-tuples)) entities)]
+            (when tuple?
+              ;; CAS asserts the replacement. Its expected value may be nil.
+              (check-tuple db (if (or (= op :db.fn/cas) (= op :db/cas))
+                                [:db/add e a (nth entity 4 nil)]
+                                entity)))
             (cond
 
               (tx-id? e)
@@ -2821,9 +2909,23 @@
 
           (datom? entity)
           (let [[e a v tx added] entity]
-            (if added
-              (recur (transact-add report [:db/add e a v tx]) entities)
-              (recur (transact-retract-datom report entity true) entities)))
+            ;; Validate an asserted typed tuple as on every other entry point.
+            ;; A recorded composite is left as before: it carries a derived
+            ;; value. So is a retraction, which must stay able to remove a
+            ;; value an older version accepted.
+            (when (and added
+                       (dbu/tuple? db a)
+                       (nil? (:db/tupleAttrs (dbu/attr-schema db a))))
+              (check-tuple db [:db/add e a v]))
+            (cond
+              (not added)
+              (recur (transact-retract-datom report entity true) entities)
+              ;; Installing a composite through a raw schema datom needs
+              ;; the same tuple flushes as an explicit schema add.
+              (= :db/tupleAttrs (dbu/attr-ident db a))
+              (recur report (cons [:db/add e a v tx] entities))
+              :else
+              (recur (transact-add report [:db/add e a v tx]) entities)))
 
           :else
           (log/raise "Bad entity type at " entity ", expected map or vector"
@@ -2833,6 +2935,45 @@
   ([initial-report initial-es] (transact-tx-data initial-report initial-es nil))
   ([initial-report initial-es tx-options]
    (transact-tx-data-internal initial-report initial-es tx-options nil)))
+
+(defn- source-tid
+  "The target transaction for source transaction `t` seen for the first time:
+   the next free id, or — in a RESUMABLE import (`:tx-floor`) — `t` itself,
+   which must lie above the floor (the target's `:max-tx` when the import
+   began) or it would land on a transaction that was already there."
+  [migration-state t max-tid]
+  (if-let [floor (:tx-floor migration-state)]
+    (do (when (<= (long t) (long floor))
+          (log/raise (str "Source transaction " t " is at or below the target's :max-tx when this "
+                          "resumable import began (" floor "). A resumable import keeps the source's "
+                          "transaction ids, so it cannot add a source whose ids the target already uses.")
+                     {:error :import/resume-tx-collision :t t :tx-floor floor}))
+        t)
+    max-tid))
+
+(defn- unnamed!
+  "A resumable import's mapping must name every id: what the importer would
+   allocate for an unnamed one exists only in this process, so a resume could
+   not reproduce it."
+  [e]
+  (log/raise (str "The :eids mapping names no target id for source id " e ". A resumable import "
+                  "needs a mapping that names every id (allocations for unnamed ones would not "
+                  "survive a resume).")
+             {:error :import/resume-partial-mapping :source-id e}))
+
+(defn- check-named!
+  "A caller mapping named `mapped` for source id `e` — an id the importer had
+   already ALLOCATED to a different, unnamed source id. Left alone, the two
+   entities merge into one."
+  [migration-state e mapped]
+  (when-let [owner (get (:allocated-for migration-state) mapped)]
+    (when (not= owner e)
+      (log/raise (str "The :eids mapping assigns target id " mapped " to source id " e
+                      ", which the import already allocated to source id " owner
+                      " (an id the mapping did not name). A partial mapping must not name ids"
+                      " in the range the importer allocates from; name every id, or none above"
+                      " the target's :max-eid.")
+                 {:error :import/eid-collision :source-id e :target-id mapped :allocated-to owner}))))
 
 (defn transact-entities-directly
   "Load `initial-es` (raw `[e a v t op]` records) into `(:db-after
@@ -2942,12 +3083,20 @@
 
           ;; meta entity
           (ds/meta-attr? a-ident)
-          (let [new-t (get-in migration-state [:tids t] max-tid)
+          (let [new-t (or (get-in migration-state [:tids t]) (source-tid migration-state t max-tid))
                 new-datom (dd/datom new-t a v new-t op)
                 new-e (.-e new-datom)
                 upsert? (not (dbu/multival? db a-ident))]
             (recur (-> (transact-report report new-datom upsert?)
-                       (assoc-in [:db-after :max-tx] max-tid))
+                       ;; A non-resumable import advances :max-tx per METADATA
+                       ;; RECORD, exactly as before (a transaction with two
+                       ;; metadata attributes moves it twice). A resumable one
+                       ;; keeps the source's tx ids, so :max-tx is the highest
+                       ;; id it has written.
+                       (assoc-in [:db-after :max-tx]
+                                 (if (:tx-floor migration-state)
+                                   (max (long (get-in report [:db-after :max-tx])) (long new-t))
+                                   max-tid)))
                    entities
                    ;; `:tids` already answers for `e` (`migrated-eid` reads it
                    ;; first), so the alias into `:eids` is kept only where `:eids`
@@ -2959,18 +3108,47 @@
 
           ;; tx not added yet
           (nil? (get-in migration-state [:tids t]))
-          (recur (update-in report [:db-after :max-tx] inc) es (assoc-in migration-state [:tids t] max-tid))
+          (let [tid (source-tid migration-state t max-tid)]
+            (recur (update-in report [:db-after :max-tx] #(max (long %) (long tid)))
+                   es (assoc-in migration-state [:tids t] tid)))
 
           ;; ref not added yet
           (and (dbu/ref? db a) (nil? (migrated-eid migration-state v)))
-          (recur (allocate-eid report max-eid) es (remember-eid migration-state v max-eid))
+          (do (when (:require-total? migration-state) (unnamed! v))
+              (recur (allocate-eid report max-eid) es
+                     (cond-> (remember-eid migration-state v max-eid)
+                       (:caller-mapping? migration-state)
+                       (assoc-in [:allocated-for max-eid] v))))
 
           ;; a tuple's ref element not added yet — one per pass, as above
           (some? unmapped-slot)
-          (recur (allocate-eid report max-eid) es (remember-eid migration-state unmapped-slot max-eid))
+          (do (when (:require-total? migration-state) (unnamed! unmapped-slot))
+              (recur (allocate-eid report max-eid) es
+                     (cond-> (remember-eid migration-state unmapped-slot max-eid)
+                       (:caller-mapping? migration-state)
+                       (assoc-in [:allocated-for max-eid] unmapped-slot))))
 
           :else
           (let [mapped (migrated-eid migration-state e)
+                _ (cond
+                    (nil? mapped)
+                    (when (:require-total? migration-state) (unnamed! e))
+                    ;; An ENTITY id at or above tx0 is indistinguishable from a
+                    ;; transaction. `:offset` over ids that are already huge (a
+                    ;; Datomic source) lands every entity there; the index-build
+                    ;; path refuses that, and so does this one now — before, the
+                    ;; datoms were dropped without a word and only the count check
+                    ;; noticed.
+                    ;; (a SOURCE id in [tx0, txmax] names a transaction, and
+                    ;; maps to one by design)
+                    (and (not (and (integer? e) (<= (long tx0) (long e) (long txmax))))
+                         (>= (long mapped) (long tx0)))
+                    (log/raise (str "The :eids mapping put entity " e " at " mapped ", at or above tx0 ("
+                                    tx0 "). Entity ids must stay below it — that is where transaction"
+                                    " ids begin.")
+                               {:error :import/eid-above-tx0 :entity-id e :mapped mapped :tx0 tx0})
+                    (seq (:allocated-for migration-state))
+                    (check-named! migration-state e mapped))
                 new-datom ^Datom (dd/datom
                                   (or mapped max-eid)
                                   a
@@ -3012,10 +3190,12 @@
             (recur (cond-> (transact-report report new-datom upsert?)
                      (contains? #{:db/index :db/unique :db/valueType} a-ident)
                      (update :db-after follow-index-setting (:db-after report) (.-e new-datom))
-                     (= :db/noHistory a-ident)
+                     (#{:db/noHistory :db/cardinality} a-ident)
                      (update :db-after #(-> (follow-history-setting % (:db-after report) (.-e new-datom))
                                             (drop-history-setting (:db-after report) (.-e new-datom)))))
                    entities
                    (if mapped
                      migration-state
-                     (remember-eid migration-state e (.-e new-datom))))))))))
+                     (cond-> (remember-eid migration-state e (.-e new-datom))
+                       (:caller-mapping? migration-state)
+                       (assoc-in [:allocated-for (.-e new-datom)] e))))))))))
