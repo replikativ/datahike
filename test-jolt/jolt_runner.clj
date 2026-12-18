@@ -14,11 +14,11 @@
     datahike.test.attribute-refs.entity-test
     datahike.test.attribute-refs.pull-api-test
     datahike.test.attribute-refs.query-find-specs-test
-    datahike.test.attribute_refs.query-fns-test
+    datahike.test.attribute-refs.query-fns-test
     datahike.test.attribute-refs.query-not-test
     datahike.test.attribute-refs.query-or-test
     datahike.test.attribute-refs.query-pull-test
-    datahike.test.attribute_refs.query-rules-test
+    datahike.test.attribute-refs.query-rules-test
     datahike.test.attribute-refs.query-test
     datahike.test.attribute-refs.temporal-search
     datahike.test.attribute-refs.transact-test
