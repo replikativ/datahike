@@ -2088,7 +2088,9 @@
        r))))
 
 (defn- purge-index [db temporal? #?@(:cljs [opts])]
-  (let [empty-index (sorted-set-by dd/cmp-datoms-eavt-quick)]
+  ;; Same-tx adds and retracts differ only in polarity. Preserve both
+  ;; through the set difference and the subsequent history removal.
+  (let [empty-index (sorted-set-by dd/cmp-temporal-datoms-eavt-quick)]
     (cond
       #?@(:cljs [opts (async
                        (let [tree (if temporal? (:temporal-eavt db) (:eavt db))
@@ -3081,7 +3083,8 @@
                   tuple? (dbu/tuple? db a)
                   ;; The first composite may be installed in this transaction.
                   ;; Schedule boundaries once before expanding the next map.
-                  start-tuples? (and tuple? (not has-tuples?) (= op :db/add)
+                  start-tuples? (and tuple? (not has-tuples?)
+                                     (or (= op :db/add) (= op :db/cas) (= op :db.fn/cas))
                                      (= :db/tupleAttrs (dbu/attr-ident db a))
                                      (not (::tuple-boundaries report)))
                   report (if start-tuples? (assoc report ::tuple-boundaries true) report)
@@ -3141,8 +3144,8 @@
                   ;; same input derive it again, so it is never written as given
                   ;; and a stale value cannot enter.
                   derived? (and tuple? (some? (:db/tupleAttrs (dbu/attr-schema db a))))]
-              (when (and tuple? (not derived?))
-                (check-tuple db [(if added :db/add :db/retract) e a v]))
+              (when (and added tuple? (not derived?))
+                (check-tuple db [:db/add e a v]))
               (cond
                 derived?
                 (recur report entities)

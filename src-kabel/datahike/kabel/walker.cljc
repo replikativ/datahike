@@ -23,9 +23,8 @@
             [konserve.core :as k]
             [org.replikativ.persistent-sorted-set.arrays :as arrays]
             #?@(:clj [[superv.async :refer [go-try- <?-]]]
-                :cljs [[clojure.core.async :refer [<!]]]))
-  #?(:cljs (:require-macros [clojure.core.async :refer [go]]
-                            [superv.async :refer [go-try- <?-]]))
+                :cljs [[clojure.core.async :refer [<! go]]]))
+  #?(:cljs (:require-macros [superv.async :refer [go-try- <?-]]))
   #?(:clj (:import [org.replikativ.persistent_sorted_set PersistentSortedSet Branch])))
 
 ;; ============================================================================

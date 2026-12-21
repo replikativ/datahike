@@ -42,6 +42,65 @@
                          (is (nil? error) (str error))
                          (vec value)))])))
 
+(defn- attribute [ident & [extra]]
+  (merge {:db/ident ident :db/valueType :db.type/long
+          :db/cardinality :db.cardinality/one} extra))
+
+(defn- identity-db [refs?]
+  (-> (db/empty-db nil {:attribute-refs? refs? :keep-history? true
+                        :schema-flexibility :write})
+      (d/db-with [(attribute :amount)
+                  (attribute :uid {:db/unique :db.unique/identity})
+                  (attribute :target {:db/valueType :db.type/ref :db/unique :db.unique/identity})
+                  (attribute :flag {:db/valueType :db.type/boolean :db/unique :db.unique/identity})])
+      (d/db-with [{:db/id 10003 :uid 3}
+                  {:db/id 10001 :target 10003 :flag false}])))
+
+(deftest-async false-and-reference-identities-resolve-the-existing-entity
+  (doseq [refs? [false true] mode modes]
+    (let [src (identity-db refs?)]
+      (doseq [ops [[{:flag false :amount 77}]
+                   [{:target [:uid 3] :amount 77}]
+                   [[:db/add -1 :target [:uid 3]] [:db/add -1 :amount 77]]
+                   [[:db.ensure/attrs [:target [:uid 3]] :required [:amount :flag]]
+                    [:db/add 10001 :amount 77]]]]
+        (testing (pr-str [refs? ops])
+          (let [{:keys [value error]} (<! (attempt mode src {:tx-data ops}))]
+            (is (nil? error) (str error))
+            (is (some #(and (= 10001 (:e %)) (= 77 (:v %))) (:tx-data value)))))))))
+
+(deftest-async history-cutoff-removes-both-signs-of-a-same-transaction-pair
+  (doseq [refs? [false true] mode modes]
+    (testing (pr-str refs?)
+      ;; Installing an attribute leaves the transaction as written, so the
+      ;; add and the retract of one value both reach history under one tx.
+      (let [src (-> (basis refs?)
+                    (tx-at #inst "2027-01-02" [(attribute :extra)
+                                               [:db/add 10020 :score 5]
+                                               [:db/retract 10020 :score 5]]))
+            score (dbu/attr-ref-or-ident src :score)
+            {:keys [value error]} (<! (attempt mode src {:tx-data [[:db.history.purge/before #inst "2027-01-04"]]}))]
+        (is (= #{true false} (set (map :added (d/datoms (d/history src) :eavt 10020 score)))))
+        (is (some? (:db-after value)) (str error))
+        (when-let [after (:db-after value)]
+          (is (empty? (<! (rows mode (d/history after) :eavt [10020 score])))))))))
+
+(deftest-async compare-and-swap-installs-first-composite-before-data
+  (doseq [refs? [false true] mode modes
+          cas [:db/cas :db.fn/cas]]
+    (testing (pr-str [refs? cas])
+      (let [src (basis refs?)
+            {:keys [value error]} (<! (attempt mode src {:tx-data [{:db/id 10010 :db/ident :pair
+                                                                    :db/valueType :db.type/tuple
+                                                                    :db/cardinality :db.cardinality/one}
+                                                                   [cas 10010 (dbu/attr-ref-or-ident src :db/tupleAttrs) nil
+                                                                    [:score :code]]
+                                                                   {:db/id 10033 :score 77 :code 33}]}))]
+        (is (some? (:db-after value)) (str error))
+        (is (not (contains? value :datahike.db.transaction/queued-tuples)))
+        (when-let [after (:db-after value)]
+          (is (= [[77 33]] (mapv :v (<! (rows mode after :eavt [10033 (dbu/attr-ref-or-ident after :pair)]))))))))))
+
 (deftest-async history-cutoff-preserves-a-reparented-child
   (doseq [refs? [false true] mode modes]
     (testing (pr-str [refs? mode])

@@ -2026,7 +2026,7 @@
                      ::sec/store store
                      ::sec/store-id store-id
                      ::sec/index-ident :idx/body
-                     :path (str "/tmp/" prefix (random-uuid))}
+                     :path (scratch/path (str prefix (random-uuid)))}
                     nil))
 
 (defn- scriptum-add [source eid value]
@@ -2131,7 +2131,7 @@
                          :db.secondary/type :scriptum
                          :db.secondary/attrs [:doc/body]
                          :db.secondary/config
-                         {:path (str "/tmp/dh-scriptum-pipeline-" (random-uuid))}}])
+                         {:path (scratch/path "dh-scriptum-pipeline")}}])
       (await-secondary-status conn :idx/body :ready)
       (let [failures (atom [])
             writers (doall

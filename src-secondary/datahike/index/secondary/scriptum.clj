@@ -365,33 +365,27 @@
 
       sec/ISecondaryCandidateScan
       (-candidate-page [_ query-spec entity-filter page-request]
-        (let [precision :recheck
-              recall :complete
-              ordering :none]
-          (if-not snapshot
-            {:candidates [] :precision precision :recall recall
-             :ordering ordering :exhausted? true :continuation nil
-             :stop-reason :source-exhausted}
-            (let [{:keys [query query-id]}
-                  (filtered-lucene-query query-spec entity-filter)
-                  page (sc/candidate-page
-                        snapshot query
-                        {:page-size (:limit page-request)
-                         :after (:continuation page-request)
-                         :query-id query-id
-                         :order :doc-id
-                         :fields ["_entity_id" "_attr" "_vhash"]})
-                  candidates
-                  (into []
-                        (keep (partial result-candidate attrs))
-                        (:candidates page))]
-              {:candidates candidates
-               :precision precision
-               :recall recall
-               :ordering ordering
-               :exhausted? (:exhausted? page)
-               :continuation (:continuation page)
-               :stop-reason (when (:exhausted? page) :source-exhausted)}))))
+        (if-not snapshot
+          {:candidates [] :precision :recheck :recall :complete
+           :ordering :none :exhausted? true :continuation nil
+           :stop-reason :source-exhausted}
+          (let [{:keys [query query-id]} (filtered-lucene-query query-spec entity-filter)
+                ;; Scriptum owns native option semantics. Datahike owns paging,
+                ;; filter identity and the stored fields needed for rechecks.
+                opts (merge {:order :doc-id}
+                            (:scriptum/options query-spec)
+                            {:page-size (:limit page-request)
+                             :after (:continuation page-request)
+                             :query-id query-id
+                             :fields ["_entity_id" "_attr" "_vhash"]})
+                page (sc/candidate-page snapshot query opts)]
+            {:candidates (into [] (keep (partial result-candidate attrs)) (:candidates page))
+             :precision :recheck
+             :recall :complete
+             :ordering (if (= :score-desc-doc-id-asc (:ordering page)) :exact :none)
+             :exhausted? (:exhausted? page)
+             :continuation (:continuation page)
+             :stop-reason (when (:exhausted? page) :source-exhausted)})))
 
       sec/ISecondaryScannable
       (-sec-value [_ attr eid]

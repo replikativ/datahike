@@ -641,43 +641,30 @@
       {} schema)
      :cljs {}))
 
-(defn #?(:clj stored->db :cljs ^:private materialize-stored-db)
-  "Constructs in-memory db instance from stored map value."
-  [stored-db store #?@(:cljs [loaded-schema])]
+(defn- read-schema-meta [store stored-db sync?]
+  ;; Inline legacy schema needs no lookup. A missing named schema is an
+  ;; error. Reading historical metadata must never mark a head durable.
+  (async+sync sync? *default-sync-translation*
+              (go-try-
+               (when-let [key (:schema-meta-key stored-db)]
+                 (or (sc/cache-lookup key)
+                     (if-let [value (<?- (k/get store key nil {:sync? sync? :await-read-through? true}))]
+                       (do (sc/cache-miss key value) value)
+                       (log/raise "Schema metadata missing from store. The commit names a schema-meta key that no value is stored under, so its schema cannot be reconstructed."
+                                  {:type :schema-meta-missing
+                                   :schema-meta-key key
+                                   :commit-id (get-in stored-db [:meta :datahike/commit-id])
+                                   :branch (get-in stored-db [:config :branch])})))))))
+
+(defn- materialize-db [stored-db store schema-meta]
   (let [{:keys [eavt-key aevt-key avet-key
                 temporal-eavt-key temporal-aevt-key temporal-avet-key
                 eavt-root aevt-root avet-root
                 temporal-eavt-root temporal-aevt-root temporal-avet-root
                 secondary-index-keys
                 schema rschema system-entities ref-ident-map ident-ref-map
-                config max-tx max-eid op-count hash meta schema-meta-key]
+                config max-tx max-eid op-count hash meta]
          :or   {op-count 0}} stored-db
-        ;; A record with NO :schema-meta-key predates the out-of-lining and
-        ;; carries :schema/:rschema inline — the `or` below is that fallback and
-        ;; must stay. A record that NAMES a key and cannot produce it is a
-        ;; different thing entirely: the schema is simply gone, and continuing
-        ;; hands back a db with :schema nil and :rschema nil that throws
-        ;; "because this.rschema is null" from somewhere unrelated, later, on a
-        ;; machine where the cause is no longer visible. Fail here, naming the
-        ;; key, so the store can be diagnosed and repaired.
-        schema-meta (when schema-meta-key
-                      (or #?(:cljs loaded-schema)
-                          (sc/cache-lookup schema-meta-key)
-                          (if-let [schema-meta (k/get store schema-meta-key nil {:sync? true})]
-                            (do (sc/cache-miss schema-meta-key schema-meta)
-                                ;; Deliberately does NOT record a durability
-                                ;; proof. The read is evidence the blob is there,
-                                ;; but this function reads historical commits as
-                                ;; readily as the head, and only the head's key is
-                                ;; ever asked about — so proofs from here are
-                                ;; keys nobody queries. See
-                                ;; `sc/mark-schema-meta-durable!`.
-                                schema-meta)
-                            (log/raise "Schema metadata missing from store. The commit names a schema-meta key that no value is stored under, so its schema cannot be reconstructed."
-                                       {:type            :schema-meta-missing
-                                        :schema-meta-key schema-meta-key
-                                        :commit-id       (get-in stored-db [:meta :datahike/commit-id])
-                                        :branch          (get-in stored-db [:config :branch])}))))
         effective-schema (or (:schema schema-meta) schema)
         legacy-hash? (and (:attribute-refs? config) (not (:datahike/hash-includes-system-datoms? meta)))
         hash (if legacy-hash?
@@ -776,31 +763,25 @@
         {::stored-head-identity (stored-head-identity stored-db)})
       runtime-schema-meta))))
 
-#?(:cljs
-   (defn stored->db
-     "Constructs in-memory db instance from stored map value."
-     [stored-db store]
-     (materialize-stored-db stored-db store nil)))
+(defn stored->db
+  "Constructs in-memory db instance from stored map value."
+  [stored-db store]
+  (materialize-db stored-db store (read-schema-meta store stored-db true)))
 
 #?(:cljs
    (defn load-stored-db
-     "Pass schema metadata directly to the materializer. Eviction cannot
-      force a sync retry and stored fields cannot override the lookup."
-     [stored store sync?]
+     "Await schema metadata before materializing a writable snapshot."
+     [stored-db store sync?]
      (async+sync sync? *default-sync-translation*
                  (go-try-
-                  (let [key (:schema-meta-key stored)
-                        schema (when key
-                                 (or (sc/cache-lookup key)
-                                     (let [value (<?- (k/get store key nil {:sync? sync? :await-read-through? true}))]
-                                       (when-not value
-                                         (log/raise "Schema metadata missing from store."
-                                                    {:type :schema-meta-missing :schema-meta-key key
-                                                     :commit-id (get-in stored [:meta :datahike/commit-id])
-                                                     :branch (get-in stored [:config :branch])}))
-                                       (sc/cache-miss key value)
-                                       value)))]
-                    (materialize-stored-db stored store schema))))))
+                  (materialize-db stored-db store (<?- (read-schema-meta store stored-db sync?)))))))
+
+(defn- read-only-snapshot [stored-db store sync?]
+  (async+sync sync? *default-sync-translation*
+              (go-try-
+               (let [schema-meta (<?- (read-schema-meta store stored-db sync?))]
+                 (binding [*on-secondary-restore-failure* :drop]
+                   (materialize-db stored-db store schema-meta))))))
 
 (defn stored->db-read-only
   "`stored->db` for a db that can never be written back — a historical commit, a
@@ -822,9 +803,10 @@
    `:secondary-index-keys`. An index dropped from that deref is simply absent
    from the reduce, so the new branch is created without its pointer — the same
    durable loss, one level removed."
-  [stored-db store]
-  (binding [*on-secondary-restore-failure* :drop]
-    (stored->db stored-db store)))
+  ([stored-db store]
+   (read-only-snapshot stored-db store true))
+  ([stored-db store sync?]
+   (read-only-snapshot stored-db store sync?)))
 
 (defn reload-head
   "`old` itself when `stored` is the very commit `old` already is, otherwise a

@@ -102,3 +102,33 @@
       (is (= :async/no-result (:error (ex-data err))))
       (is (= :commit/node (:op (ex-data err)))))
     (a/close! later)))
+
+(deftest-async throwing-watch-cannot-replay-a-published-transaction
+  (doseq [ownership [:shared :exclusive]]
+    (let [cfg {:store {:backend :memory :id (random-uuid)}
+               :schema-flexibility :read
+               :writer {:backend :self :writer-ownership ownership}}
+          calls (atom 0)
+          fired? (atom false)
+          increment (fn [db]
+                      (swap! calls inc)
+                      [[:db/add 101 :amount (inc (:amount (d/pull db [:amount] 101)))]])]
+      (<! (d/create-database cfg))
+      (let [conn (d/connect cfg)]
+        (try
+          (<! (d/transact! conn [[:db/add 101 :amount 0]]))
+          (add-watch conn ::boom
+                     (fn [_ _ _ _]
+                       (when (compare-and-set! fired? false true)
+                         (throw (ex-info "watch failed" {:type :konserve/revision-mismatch})))))
+          (let [[report] (a/alts! [(d/transact! conn [[:db.fn/call increment]]) (a/timeout 5000)])
+                [next-report] (a/alts! [(d/transact! conn [[:db/cas 101 :amount 1 2]]) (a/timeout 5000)])]
+            (is @fired?)
+            (is (= 1 @calls))
+            (is (some? (:db-after report)))
+            (is (some? (:db-after next-report)))
+            (is (= 2 (:amount (d/pull @(:wrapped-atom conn) [:amount] 101)))))
+          (finally
+            (remove-watch conn ::boom)
+            (d/release conn true)
+            (<! (d/delete-database cfg))))))))

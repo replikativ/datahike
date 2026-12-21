@@ -20,9 +20,8 @@
             [datahike.bitemporal.predicate :as bp.pred]
             #?(:clj [clojure.core.async :as async])
             [replikativ.logging :as log]
-            #?(:cljs [clojure.core.async :as async :refer [<! >! chan put! close!]]))
-  #?(:cljs (:require-macros [superv.async :refer [go-try- <?-]]
-                            [clojure.core.async :refer [go]]))
+            #?(:cljs [clojure.core.async :as async :refer [<! >! chan put! close! go]]))
+  #?(:cljs (:require-macros [superv.async :refer [go-try- <?-]]))
   #?(:clj
      (:import [datahike.db HistoricalDB AsOfDB SinceDB FilteredDB]
               [datahike.impl.entity Entity])))

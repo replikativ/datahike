@@ -45,8 +45,15 @@
         ;; 0.9.417 (konserve#216) provides credential wrappers and data codec safeguards.
         ;; 0.9.418 (konserve#217): `async+sync` no longer adds `:tag nil` to
         ;; forms, which made fn literals under it compile to invalid JavaScript.
-        ;; 0.9.419 (konserve#218) closes IndexedDB handles on store release.
-        org.replikativ/konserve                     {:mvn/version "0.9.419"
+        ;; 0.9.423: one :require per namespace in konserve.metrics, so the
+        ;; ClojureScript compiler and Clojurific accept it (konserve#200), and
+        ;; konserve.core loading on the JVM with trove 1.2.0, which the :test
+        ;; alias resolves through konserve-redis and konserve-sync (konserve#221);
+        ;; between them, conditional writes with a system-managed revision
+        ;; (konserve#219, #220) and the owned IndexedDB connection closed on
+        ;; release (konserve#218). 0.9.424 honors IndexedDB payload offsets in
+        ;; the shared binary reader (konserve#222).
+        org.replikativ/konserve                     {:mvn/version "0.9.424"
                                                      :exclusions [org.msgpack/msgpack-core]}
 
         ;; 0.3.57 no longer declares the ClojureScript compiler (superv.async#34).
@@ -110,8 +117,11 @@
         ;; the same bytes.
         org.replikativ/boring                      {:mvn/version "0.1.42"}
         ;; partial-cps moved to org.replikativ (namespaces unchanged:
-        ;; is.simm.partial-cps.*).
-        org.replikativ/partial-cps                  {:mvn/version "0.1.80"}
+        ;; is.simm.partial-cps.*). 0.1.82 runs a step its caller dropped
+        ;; inside a running trampoline (partial-cps#25) and stops expanding a
+        ;; macro that returns its own form, which overflowed the stack
+        ;; compiling datahike.query under Clojurific (partial-cps#26).
+        org.replikativ/partial-cps                  {:mvn/version "0.1.82"}
         nrepl/bencode                               {:mvn/version "1.2.0"}
         org.replikativ/logging                      {:mvn/version "0.1.3"}
         org.replikativ/metrics                      {:mvn/version "0.1.4"}
