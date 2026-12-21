@@ -56,18 +56,21 @@
       (d/db-with [{:db/id 10003 :uid 3}
                   {:db/id 10001 :target 10003 :flag false}])))
 
+(def ^:private identity-cases
+  (for [refs? [false true] mode modes
+        ops [[{:flag false :amount 77}]
+             [{:target [:uid 3] :amount 77}]
+             [[:db/add -1 :target [:uid 3]] [:db/add -1 :amount 77]]
+             [[:db.ensure/attrs [:target [:uid 3]] :required [:amount :flag]]
+              [:db/add 10001 :amount 77]]]]
+    [refs? mode ops]))
+
 (deftest-async false-and-reference-identities-resolve-the-existing-entity
-  (doseq [refs? [false true] mode modes]
-    (let [src (identity-db refs?)]
-      (doseq [ops [[{:flag false :amount 77}]
-                   [{:target [:uid 3] :amount 77}]
-                   [[:db/add -1 :target [:uid 3]] [:db/add -1 :amount 77]]
-                   [[:db.ensure/attrs [:target [:uid 3]] :required [:amount :flag]]
-                    [:db/add 10001 :amount 77]]]]
-        (testing (pr-str [refs? ops])
-          (let [{:keys [value error]} (<! (attempt mode src {:tx-data ops}))]
-            (is (nil? error) (str error))
-            (is (some #(and (= 10001 (:e %)) (= 77 (:v %))) (:tx-data value)))))))))
+  (doseq [[refs? mode ops] identity-cases]
+    (testing (pr-str [refs? mode ops])
+      (let [{:keys [value error]} (<! (attempt mode (identity-db refs?) {:tx-data ops}))]
+        (is (nil? error) (str error))
+        (is (some #(and (= 10001 (:e %)) (= 77 (:v %))) (:tx-data value)))))))
 
 (deftest-async history-cutoff-removes-both-signs-of-a-same-transaction-pair
   (doseq [refs? [false true] mode modes]
@@ -86,8 +89,8 @@
           (is (empty? (<! (rows mode (d/history after) :eavt [10020 score])))))))))
 
 (deftest-async compare-and-swap-installs-first-composite-before-data
-  (doseq [refs? [false true] mode modes
-          cas [:db/cas :db.fn/cas]]
+  (doseq [[refs? mode cas] (for [refs? [false true] mode modes cas [:db/cas :db.fn/cas]]
+                             [refs? mode cas])]
     (testing (pr-str [refs? cas])
       (let [src (basis refs?)
             {:keys [value error]} (<! (attempt mode src {:tx-data [{:db/id 10010 :db/ident :pair
@@ -249,3 +252,54 @@
       (is (some? value) (str error))
       (when-let [after (:db-after value)]
         (is (= [[10002 7]] (mapv :v (<! (rows mode after :eavt [10003 :identity])))))))))
+
+(defn- replay-fixture [refs? tuple kind]
+  (let [schema (d/db-with (basis refs?)
+                          [(attribute :x) (attribute :y)
+                           (attribute tuple {:db/valueType :db.type/tuple :db/tupleAttrs [:x :y]
+                                             :db/unique :db.unique/identity})])
+        initial (d/with schema [{:db/id 10001 :x 1} {:db/id 10002 :x 1 :y 2}])
+        src (:db-after initial)
+        changed (d/with src [[:db/retract 10001 :x 1] [:db/add 10002 :y 3]])
+        ;; Force replay to distinguish the recorded tx from the local one.
+        dest (-> (if (= kind :change) src schema)
+                 (d/db-with [{:db/id 10100 :score 10}])
+                 (d/db-with [{:db/id 10100 :score 11}]))
+        input (case kind
+                :report (:tx-data initial)
+                :change (:tx-data changed)
+                :snapshot (d/datoms src :eavt)
+                :mixed (d/datoms (:db-after changed) :eavt))]
+    [dest (filterv #(<= 10001 (:e %) 10002) input)
+     (if (#{:change :mixed} kind) (:db-after changed) src)]))
+
+(defn- recorded-facts [datoms]
+  (mapv (juxt :e :a :v :tx :added) datoms))
+
+(deftest-async replay-computes-composites-before-checking-uniqueness
+  ;; :ab sorts before both sources, :zz after them. Both entities have
+  ;; x=1, but only the first has the partial identity [1 nil].
+  (doseq [[refs? mode tuple kind]
+          (for [refs? [false true] mode modes tuple [:ab :zz] kind [:report :change :snapshot :mixed]]
+            [refs? mode tuple kind])]
+    (testing (pr-str [refs? mode tuple kind])
+      (let [[dest data expected] (replay-fixture refs? tuple kind)
+            attr (dbu/attr-ref-or-ident dest tuple)
+            {:keys [value error]} (<! (attempt mode dest {:tx-data data}))]
+        (is (some? (:db-after value)) (str error))
+        (is (not (contains? value :datahike.db.transaction/recorded-tuples)))
+        (when-let [after (:db-after value)]
+          (is (= (recorded-facts (d/datoms expected :avet attr))
+                 (recorded-facts (<! (rows mode after :avet [attr])))))
+          ;; A current snapshot carries no earlier retractions.
+          (when-not (= kind :mixed)
+            (is (= (recorded-facts (d/datoms (d/history expected) :aevt attr))
+                   (recorded-facts (<! (rows mode (d/history after) :aevt [attr])))))))))))
+
+(deftest-async recorded-composite-cannot-mask-a-real-conflict
+  (doseq [mode modes]
+    (let [[dest data] (replay-fixture false :ab :report)
+          duplicate [(dd/datom 10003 :x 1 (:max-tx dest) true)
+                     (dd/datom 10003 :ab [9 9] (:max-tx dest) true)]
+          {:keys [error]} (<! (attempt mode dest {:tx-data (into data duplicate)}))]
+      (is (= :transact/unique (:error (ex-data error))) (str error)))))

@@ -1786,10 +1786,17 @@
                           value)
                   value (when-not (every? nil? value) value)
                   current (pa/await (first-attribute-value db eid tuple #?@(:cljs [opts])))]
-              (cond
-                (= value current) entities
-                (nil? value) (conj entities ^::internal [:db/retract eid tuple current])
-                :else (conj entities ^::internal [:db/add eid tuple value])))))
+              (if (= value current)
+                entities
+                ;; Recorded composites are evidence for the transaction id only.
+                ;; Never let a stale value override the sources or create a fact.
+                (let [recorded (get-in (::recorded-tuples report) [eid tuple (some? value)])
+                      op (if value
+                           ^::internal [:db/add eid tuple value]
+                           ^::internal [:db/retract eid tuple current])]
+                  (conj entities (cond-> op
+                                   (and recorded (= (:v recorded) (or value current)))
+                                   (conj (datom-tx recorded)))))))))
          entities values #?@(:cljs [opts])))
       [] (::queued-tuples report) #?@(:cljs [opts])))))
 
@@ -2002,7 +2009,9 @@
                        (validate-val v op-vec db)
                        [e a (if (dbu/secondary-only? db a) (secondary-only-hash v) v)]))
            rows (pa/await (removal-datoms db pattern #?@(:cljs [opts])))]
-       [(pa/await (retract-rows db report rows #?@(:cljs [opts])))
+       [(if-let [tx (and (::internal (meta op-vec)) (nth op-vec 4 nil))]
+          (pa/await (transact-retract-datom report (datom e a value tx false) true #?@(:cljs [opts])))
+          (pa/await (retract-rows db report rows #?@(:cljs [opts]))))
         (if cascade? (retract-components db rows) [])])
      [report []])))
 
@@ -3061,9 +3070,9 @@
             (= ::flush-tuples entity)
             (if (contains? report ::queued-tuples)
               (recur
-               (dissoc report ::queued-tuples)
+               (dissoc report ::queued-tuples ::recorded-tuples)
                (concat (pa/await (flush-tuples report #?@(:cljs [opts]))) entities))
-              (recur report entities))
+              (recur (dissoc report ::recorded-tuples) entities))
 
             (map? entity)
             (let [{:keys [new-report new-entities retry? old-eid upserted-eid]} (pa/await (entity-map->op-vec db report entity #?@(:cljs [opts])))]
@@ -3139,16 +3148,22 @@
             (datom? entity)
             (let [[e a v tx added] entity
                   tuple? (dbu/tuple? db a)
-                  ;; A recorded datom may carry a derived composite, e.g. when
-                  ;; replaying :tx-data or copying datoms. Its sources in the
-                  ;; same input derive it again, so it is never written as given
-                  ;; and a stale value cannot enter.
-                  derived? (and tuple? (some? (:db/tupleAttrs (dbu/attr-schema db a))))]
+                  derived? (and tuple? (some? (:db/tupleAttrs (dbu/attr-schema db a))))
+                  ;; A report can interleave entities within a transaction. A
+                  ;; current EAVT copy can mix assertion times within an entity.
+                  ;; In either case wait for the sources before checking a
+                  ;; composite for uniqueness. Explicit ops keep their boundary.
+                  following (when (= ::flush-tuples (first entities)) (second entities))
+                  entities (if (and (datom? following)
+                                    (or (= tx (datom-tx following))
+                                        (and added (datom-added following) (= e (:e following)))))
+                             (next entities)
+                             entities)]
               (when (and added tuple? (not derived?))
                 (check-tuple db [:db/add e a v]))
               (cond
                 derived?
-                (recur report entities)
+                (recur (assoc-in report [::recorded-tuples e (dbu/attr-ident db a) added] entity) entities)
                 (not added)
                 (recur (pa/await (transact-retract-datom report entity true #?@(:cljs [opts]))) entities)
                 ;; Installing a composite through a raw schema datom needs
