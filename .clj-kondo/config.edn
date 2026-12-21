@@ -2,10 +2,13 @@
  ["../resources/clj-kondo.exports/io.replikativ/datahike"],
  :lint-as
  {datahike.db/defrecord-updatable clojure.core/deftype,
+  datahike.test.async/deftest-async clojure.test/deftest,
   datahike.lru/defcache clojure.core/deftype,
   datalog.parser.type/deftrecord clojure.core/defrecord},
  :linters
  {:unresolved-var {:exclude [babashka.fs datahike.http.client]},
+  ;; The JVM expansion of write-index drops the CLJS-only options argument.
+  :unresolved-symbol {:exclude [(datahike.db.transaction-macros/write-index [opts])]},
   :clojure-lsp/unused-public-var
   {:exclude
    [tools.build/clean
