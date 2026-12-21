@@ -5,7 +5,8 @@
    [datahike.index.entity-set :as es]
    [datahike.index.secondary :as sec]
    [datahike.index.secondary.scriptum]
-   [datahike.test.scratch :as scratch]))
+   [datahike.test.scratch :as scratch]
+   [scriptum.core :as sc]))
 
 (clojure.test/use-fixtures :each scratch/fixture)
 
@@ -110,19 +111,16 @@
                                       {:attrs #{:doc/body}
                                        :path (scratch/path "scriptum-ranked-")} nil)]
     (let [builder (sec/-as-transient index)
-          spec {:query "common" :field :value :scriptum/order :score}
+          spec {:query "common" :field :value :scriptum/options {:order :score}}
           eligible (es/entity-bitset-from-longs [1 2 3])]
       (try
-        (is (= :exact (:ordering (sec/-candidate-page index spec nil {:limit 1}))))
-        (is (= :secondary/invalid-scriptum-order
-               (:type (error-data #(sec/-candidate-page index (assoc spec :scriptum/order :other)
-                                                        nil {:limit 1})))))
+        (is (= :none (:ordering (sec/-candidate-page index spec nil {:limit 1}))))
         (add-docs! builder [[1 "common with several other words"]
                             [2 "common"] [3 "common"] [4 "common"]])
         (with-open [idx (sec/-persistent! builder)]
           (let [read-page (fn [query after]
                             (sec/-candidate-page idx query eligible {:limit 1 :continuation after}))
-                plain (dissoc spec :scriptum/order)
+                plain (dissoc spec :scriptum/options)
                 unordered (read-page plain nil)
                 first-page (read-page spec nil)
                 second-page (read-page spec (:continuation first-page))
@@ -130,6 +128,20 @@
                 pages (sec/validate-candidate-scan [first-page second-page last-page])
                 hits (mapcat :candidates pages)
                 reference (sec/-slice-ordered idx spec eligible nil :desc 10)]
+            (is (= :other (:order (error-data #(read-page (assoc-in spec [:scriptum/options :order] :other) nil)))))
+            (testing "forward native options, preserve adapter fields and use the returned order"
+              (let [native sc/candidate-page
+                    request (update spec :scriptum/options assoc
+                                    :extension true :page-size 100 :after :invalid
+                                    :fields [] :query-id :invalid)]
+                (with-redefs [sc/candidate-page
+                              (fn [snapshot query opts]
+                                (is (true? (:extension opts)))
+                                (is (not= :invalid (:query-id opts)))
+                                (assoc (native snapshot query opts) :ordering :unknown))]
+                  (let [page (read-page request nil)]
+                    (is (= (:candidates first-page) (:candidates page)))
+                    (is (= :none (:ordering page)))))))
             (is (= :none (:ordering unordered)))
             (is (= 1 (-> unordered :candidates first :entity-id)))
             (is (every? #(= [:exact :complete :recheck]

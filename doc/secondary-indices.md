@@ -96,7 +96,7 @@ Otherwise, page in descending score order and apply the predicate against
 the same database value before counting each hit.
 
 ```clojure
-(def spec {:query "machine learning" :field :value :scriptum/order :score})
+(def spec {:query "machine learning" :field :value :scriptum/options {:order :score}})
 (def page (sec/candidate-page db :idx/fulltext ft spec nil {:limit 32}))
 (when-not (:exhausted? page)
   (sec/candidate-page db :idx/fulltext ft spec nil
@@ -107,8 +107,14 @@ Keep the snapshot, query, order and entity filter fixed across pages.
 `:ordering :exact` describes Lucene scores. Candidates still require
 `:precision :recheck` against primary data and multiple datoms can match
 one entity. Stop on exhaustion or once enough eligible results have been
-collected. The default `:scriptum/order :doc-id` skips scoring and reports
-`:ordering :none`.
+collected.
+
+Datahike forwards `:scriptum/options` to Scriptum's `candidate-page`.
+The default `:order :doc-id` skips scoring. Datahike supplies `:page-size`,
+`:after`, `:query-id` and `:fields` even if native options specify them.
+Only a returned score ordering warrants `:ordering :exact`. An index without
+a snapshot returns an exhausted page with `:ordering :none` without
+calling Scriptum.
 
 ## Vector Similarity with Proximum
 
