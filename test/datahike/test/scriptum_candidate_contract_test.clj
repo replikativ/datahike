@@ -5,7 +5,9 @@
    [datahike.index.entity-set :as es]
    [datahike.index.secondary :as sec]
    [datahike.index.secondary.scriptum]
-   [datahike.migrate.fs :as fs]))
+   [datahike.test.scratch :as scratch]))
+
+(clojure.test/use-fixtures :each scratch/fixture)
 
 (defn- add-docs!
   [index docs]
@@ -26,7 +28,7 @@
   (testing "the mutable generation never drops a late allowed entity after LIMIT"
     (let [index (sec/create-index :scriptum
                                   {:attrs #{:doc/body}
-                                   :path (fs/temp-dir! "scriptum-transient-filter-")}
+                                   :path (scratch/path "scriptum-transient-filter-")}
                                   nil)
           transient-index (sec/-as-transient index)
           entity-filter (es/entity-bitset-from-longs [3])]
@@ -53,7 +55,7 @@
 (deftest persistent-scriptum-cursors-bind-query-and-entity-filter
   (let [index (sec/create-index :scriptum
                                 {:attrs #{:doc/body}
-                                 :path (fs/temp-dir! "scriptum-cursor-identity-")}
+                                 :path (scratch/path "scriptum-cursor-identity-")}
                                 nil)
         transient-index (sec/-as-transient index)]
     (try
