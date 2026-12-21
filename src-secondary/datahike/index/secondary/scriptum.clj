@@ -367,7 +367,15 @@
       (-candidate-page [_ query-spec entity-filter page-request]
         (let [precision :recheck
               recall :complete
-              ordering :none]
+              order (get query-spec :scriptum/order :doc-id)
+              ;; Exact only with respect to Lucene score order. Primary
+              ;; predicates still need to be rechecked before counting hits.
+              ordering (case order
+                         :doc-id :none
+                         :score :exact
+                         (throw (ex-info "Scriptum candidate order must be :doc-id or :score"
+                                         {:type :secondary/invalid-scriptum-order
+                                          :order order})))]
           (if-not snapshot
             {:candidates [] :precision precision :recall recall
              :ordering ordering :exhausted? true :continuation nil
@@ -379,7 +387,7 @@
                         {:page-size (:limit page-request)
                          :after (:continuation page-request)
                          :query-id query-id
-                         :order :doc-id
+                         :order order
                          :fields ["_entity_id" "_attr" "_vhash"]})
                   candidates
                   (into []

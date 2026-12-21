@@ -104,3 +104,42 @@
       (finally
         (sec/-abort-transient! transient-index)
         (.close ^java.io.Closeable index)))))
+
+(deftest ranked-pages-preserve-filtered-score-order
+  (with-open [index (sec/create-index :scriptum
+                                      {:attrs #{:doc/body}
+                                       :path (scratch/path "scriptum-ranked-")} nil)]
+    (let [builder (sec/-as-transient index)
+          spec {:query "common" :field :value :scriptum/order :score}
+          eligible (es/entity-bitset-from-longs [1 2 3])]
+      (try
+        (is (= :exact (:ordering (sec/-candidate-page index spec nil {:limit 1}))))
+        (is (= :secondary/invalid-scriptum-order
+               (:type (error-data #(sec/-candidate-page index (assoc spec :scriptum/order :other)
+                                                        nil {:limit 1})))))
+        (add-docs! builder [[1 "common with several other words"]
+                            [2 "common"] [3 "common"] [4 "common"]])
+        (with-open [idx (sec/-persistent! builder)]
+          (let [read-page (fn [query after]
+                            (sec/-candidate-page idx query eligible {:limit 1 :continuation after}))
+                plain (dissoc spec :scriptum/order)
+                unordered (read-page plain nil)
+                first-page (read-page spec nil)
+                second-page (read-page spec (:continuation first-page))
+                last-page (read-page spec (:continuation second-page))
+                pages (sec/validate-candidate-scan [first-page second-page last-page])
+                hits (mapcat :candidates pages)
+                reference (sec/-slice-ordered idx spec eligible nil :desc 10)]
+            (is (= :none (:ordering unordered)))
+            (is (= 1 (-> unordered :candidates first :entity-id)))
+            (is (every? #(= [:exact :complete :recheck]
+                            ((juxt :ordering :recall :precision) %)) pages))
+            (is (= [2 3 1] (mapv :entity-id hits)))
+            (is (> (:score (first hits)) (:score (last hits))))
+            (is (= (mapv (juxt :entity-id :score) reference)
+                   (mapv (juxt :entity-id :score) hits)))
+            (is (= :scriptum/continuation-mismatch
+                   (:type (error-data #(read-page plain (:continuation first-page))))))
+            (is (= :scriptum/continuation-mismatch
+                   (:type (error-data #(read-page spec (:continuation unordered))))))))
+        (finally (sec/-abort-transient! builder))))))
