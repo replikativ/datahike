@@ -133,6 +133,14 @@ A lookup reference later in that transaction can use the new identity.
 The baseline could finish with an unflushed tuple. The regression asserts
 the expected value independently of the baseline.
 
+When replaying recorded datoms, keep each transaction report or EAVT
+entity together. The evaluator groups adjacent datoms with the same
+transaction ID and adjacent assertions for the same entity. This lets
+it check uniqueness on the complete derived tuple, even if the recorded
+composite sorts before its sources. A matching recorded composite
+supplies the transaction ID. Its value alone can never create or retract
+a fact. Ordinary operations retain their existing flush boundaries.
+
 A source purge removes every matching occurrence in composite history.
 Purging a referenced entity also checks former owners, even when the
 source attribute no longer has history. This may scan the history of
@@ -228,7 +236,9 @@ throughput and cold latency. JVM evaluation remains direct.
 - `split-batch-test` makes a peer win a conditional write and checks the
   reopened state with retries disabled and after one or two conflicts on both hosts.
 - `commit-ack-test` injects closed channels and a lost response after
-  publication. `writer-release-test` parks evaluation and commit separately.
+  publication. It also checks that a throwing connection watch cannot
+  replay a committed increment. `writer-release-test` parks evaluation
+  and commit separately.
 
 Use disposable stores for rollback tests. Reinstalling older software
 cannot undo a committed write. Check JVM throughput independently of
