@@ -26,7 +26,7 @@ When something is added, it's typically marked *Experimental*. When the API cont
   seconds `connect` fails with `:type :datahike/connection-closing`. The store
   and secondary indexes of a released connection are closed when its writer has
   finished, no longer before `release` returns. In ClojureScript only a `connect`
-  with `{:sync? false}` waits. (0.8.NNNN, [#NNNN])
+  with `{:sync? false}` waits. (0.8.NNNN, [#1299])
 
 - Async `commit-as-db`, `branch-as-db` and branch history now await cold schema metadata, enabling immutable snapshot reads on async-only stores such as IndexedDB. (0.8.NNNN, [#1291])
 
@@ -1963,6 +1963,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1273]: https://github.com/replikativ/datahike/issues/1273
 [#1274]: https://github.com/replikativ/datahike/pull/1274
 [#1286]: https://github.com/replikativ/datahike/pull/1286
+[#1299]: https://github.com/replikativ/datahike/pull/1299
 [#1298]: https://github.com/replikativ/datahike/pull/1298
 [#1291]: https://github.com/replikativ/datahike/pull/1291
 [#1290]: https://github.com/replikativ/datahike/pull/1290
