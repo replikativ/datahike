@@ -109,12 +109,16 @@ caller must reconnect and inspect the head before retrying. Missing node,
 schema, batch, commit record and head responses cannot produce a success
 report. Fenced writes also require the new revision.
 
-On final release the CLJS connection becomes unusable immediately. The
-local writer finishes accepted operations and delivers their results before
-closing the store. A late commit cannot restore the released handle.
-An asynchronous reconnect to the same branch waits for those results.
-A synchronous reconnect during the drain throws `:writer-draining`.
-Await transaction results to check for errors before releasing.
+On final release the CLJS connection becomes unusable immediately.
+The local writer queues transactions, loads, merges and garbage collection
+before their calls return. It finishes accepted work and makes results
+available before closing the store. A late commit cannot restore the
+released handle. Await results to check for errors.
+
+An asynchronous reconnect to the same branch waits for outstanding work.
+Deleting the database waits for all branches in the same connection
+registry. Neither wait has a separate timeout. A synchronous reconnect
+during the drain throws `:writer-draining`.
 
 ## Schema transitions
 
@@ -247,8 +251,9 @@ throughput and cold latency. JVM evaluation remains direct.
   reopened state with retries disabled and after one or two conflicts on both hosts.
 - `commit-ack-test` injects closed channels and a lost response after
   publication. It also checks that a throwing connection watch cannot
-  replay a committed increment. `writer-release-test` parks evaluation
-  and commit separately.
+  replay a committed increment. `writer-release-test` parks evaluation,
+  commit and garbage collection separately and checks immediate release
+  after loads and merges.
 
 Use disposable stores for rollback tests. Reinstalling older software
 cannot undo a committed write. Check JVM throughput independently of

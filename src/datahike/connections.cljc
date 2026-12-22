@@ -17,19 +17,25 @@
      ;; writer (especially an exclusive one) must not open on a stale head.
      (defonce ^:private drains (atom {}))
 
-     (defn pending-drain [conn-id] (get @drains conn-id))
+     ;; Separate registries represent independent processes. Capture the
+     ;; registry at release since the last reply can arrive outside its binding.
+     (defn pending-drain [conn-id] (get @drains [*connections* conn-id]))
 
      (defn store-drains [store-id]
-       (for [[[id _] done] @drains :when (= store-id id)] done))
+       (let [registry *connections*]
+         (for [[[owner [id _]] done] @drains
+               :when (and (identical? owner registry) (= store-id id))]
+           done)))
 
      (defn- begin-drain! [conn-id conn]
        (when-let [start (some-> (:wrapped-atom conn) deref :writer :datahike/begin-drain!)]
-         (let [done (async/promise-chan)
+         (let [key [*connections* conn-id]
+               done (async/promise-chan)
                finish! (fn []
-                         (swap! drains dissoc conn-id)
+                         (swap! drains dissoc key)
                          (async/put! done true))]
            (when (start @(:wrapped-atom conn) finish!)
-             (swap! drains assoc conn-id done)))))))
+             (swap! drains assoc key done)))))))
 
 (defn lookup-connection
   "The connection under `conn-id` without taking a lease — for code that only

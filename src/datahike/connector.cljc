@@ -510,7 +510,7 @@
    (file locks such as Lucene's write.lock), and for a local connection its
    writer and store handle. `db` is the connection's value from before it was
    marked :released."
-  [connection db]
+  [connection db #?@(:cljs [pending-replies])]
   #?(:clj
      (doseq [[_ident idx] (:secondary-indices db)]
        (when (instance? java.io.Closeable idx)
@@ -526,6 +526,9 @@
       #?(:clj (ks/release-store (get-in db [:config :store]) (:store db))
          :cljs (go
                  (when drained (<! drained))
+                 ;; Channel-returning operations such as GC can outlive
+                 ;; the commit loop and still need the open store.
+                 (when pending-replies (<! pending-replies))
                  (let [result (<! (ks/release-store (get-in db [:config :store]) (:store db)))]
                    (when (instance? js/Error result)
                      (log/warn :datahike/store-release-failed {:error result})))))
@@ -539,7 +542,7 @@
   (let [db @(:wrapped-atom conn)]
     (reset! conn :released)
     (try
-      (close-connection-resources! conn db)
+      (close-connection-resources! conn db #?@(:cljs [nil]))
       (catch #?(:clj Exception :cljs :default) e
         (log/warn :datahike/unpublished-connection-close-failed
                   {:error (ex-message e)})))))
@@ -788,7 +791,8 @@
         (case (release-lease! conn-id connection release-all? strict?)
           :held nil
           :absent (log/trace :datahike/connection-already-released {:conn-id conn-id})
-          :removed (close-connection-resources! connection db))))))
+          :removed (close-connection-resources! connection db
+                                                #?@(:cljs [(datahike.connections/pending-drain conn-id)])))))))
 
 (defn release
   ([connection] (release connection false))

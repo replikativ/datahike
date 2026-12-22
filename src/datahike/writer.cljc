@@ -1568,20 +1568,26 @@
            (deliver p tx-report)))
        p)))
 
-(defn- dispatch-load!
-  "`args` is the argument vector as the write-fn will receive it AFTER `old` —
-   so it must match that op's arity exactly. Passing a trailing `nil` for the
-   plain op sent three arguments to a two-arity `writing/load-entities`; that
-   was invisible while the extra arity existed to absorb it."
-  [connection op args]
+(defn- dispatch-operation!
+  "Submit a local CLJS operation before returning so an immediate release
+   drains it. Keep remote dispatch and JVM delivery on the go block."
+  [connection op args notify?]
   (let [p (throwable-promise)
-        writer (:writer @(:wrapped-atom connection))]
+        writer (:writer @(:wrapped-atom connection))
+        invocation {:op op :args args}
+        submitted #?(:cljs (when (instance? LocalWriter writer)
+                             (dispatch! writer invocation))
+                     :clj nil)]
     (go
-      (let [tx-report (<! (dispatch! writer {:op op :args args}))]
-        (when (instance? TxReport tx-report)
-          (notify-transaction-listeners! connection tx-report))
-        (#?(:clj deliver :cljs put!) p tx-report)))
+      (let [result (<! (or submitted (dispatch! writer invocation)))]
+        (when (and notify? (notify? result))
+          (notify-transaction-listeners! connection result))
+        (#?(:clj deliver :cljs put!) p result)))
     p))
+
+(defn- dispatch-load! [connection op args]
+  ;; Keep each op's exact arity. The plain load has no migration argument.
+  (dispatch-operation! connection op args #(instance? TxReport %)))
 
 (defn load-entities
   [connection entities]
@@ -1615,47 +1621,21 @@
    before anything references them, and the guard must not close until the root
    that references them has landed."
   [connection fields]
-  (let [p (throwable-promise)
-        writer (:writer @(:wrapped-atom connection))]
-    (go
-      (let [tx-report (<! (dispatch! writer {:op 'publish-built-db! :args [fields]}))]
-        (#?(:clj deliver :cljs put!) p tx-report)))
-    p))
+  (dispatch-operation! connection 'publish-built-db! [fields] nil))
 
 (defn recount-indices!
   "Rewrite every uncounted index branch with its count through the writer; see
    `datahike.index.recount/recount!`. The promise resolves once the commit is
    published."
   [connection]
-  (let [p (throwable-promise)
-        writer (:writer @(:wrapped-atom connection))]
-    (go
-      (let [tx-report (<! (dispatch! writer {:op 'recount-indices! :args []}))]
-        (#?(:clj deliver :cljs put!) p tx-report)))
-    p))
+  (dispatch-operation! connection 'recount-indices! [] nil))
 
 (defn merge-db!
   "Merge parent branches/commits into the current branch through the writer.
    Parents is a set of branch keywords or commit UUIDs.
    tx-data contains the merged changes."
-  [connection {:keys [parents tx-data tx-meta] :as arg-map}]
-  (let [p (throwable-promise)
-        writer (:writer @(:wrapped-atom connection))]
-    (go
-      (let [tx-report (<! (dispatch! writer
-                                     {:op 'merge!
-                                      :args [arg-map]}))]
-        (when (map? tx-report)
-          (notify-transaction-listeners! connection tx-report))
-        (#?(:clj deliver :cljs put!) p tx-report)))
-    p))
+  [connection arg-map]
+  (dispatch-operation! connection 'merge! [arg-map] map?))
 
 (defn gc-storage! [conn & args]
-  (let [p (throwable-promise)
-        writer (:writer @(:wrapped-atom conn))]
-    (go
-      (let [result (<! (dispatch! writer
-                                  {:op 'gc-storage!
-                                   :args (vec args)}))]
-        (#?(:clj deliver :cljs put!) p result)))
-    p))
+  (dispatch-operation! conn 'gc-storage! (vec args) nil))
