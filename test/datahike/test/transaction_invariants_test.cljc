@@ -318,13 +318,22 @@
         src (case kind
               :handoff (d/db-with schema [{:db/id 10001 :x 1 :y 2} {:db/id 10002 :x 5 :y 5}])
               :shift (d/db-with schema (mapv (fn [i] {:db/id (+ 10001 i) :x 1 :y i}) (range 9)))
-              :reports schema)
+              :reassert (d/db-with schema [[:db/add 10001 :x 1]])
+              (:reports :other-owner) schema)
         ops (case kind
               :handoff [[:db/add 10002 :x 1] [:db/add 10001 :x 3] [:db/add 10002 :y 2]]
               :shift (mapv (fn [i] [:db/add (+ 10001 i) :y (inc i)]) (reverse (range 9)))
-              :reports [[:db/add 10001 :x 1]])
+              :reports [[:db/add 10001 :x 1]]
+              ;; A non-source assertion straddles the report boundary.
+              :other-owner [[:db/add 10002 :x 1] [:db/add 10001 :score 1]]
+              :reassert [[:db/retract 10001 :x 1] [:db/add 10001 :score 1]])
         first-tx (d/with src ops)
-        second-tx (when (= kind :reports) (d/with (:db-after first-tx) [[:db/add 10001 :y 2]]))
+        second-ops (case kind
+                     :reports [[:db/add 10001 :y 2]]
+                     :other-owner [[:db/add 10001 :code 2] [:db/add 10002 :y 2]]
+                     :reassert [[:db/add 10001 :x 2]]
+                     nil)
+        second-tx (when second-ops (d/with (:db-after first-tx) second-ops))
         data (into (:tx-data first-tx) (:tx-data second-tx))]
     ;; Strip transaction metadata and put the destination ahead of the source.
     [(-> src (d/db-with [[:db/add 10100 :score 10]]) (d/db-with [[:db/add 10100 :score 11]]))
@@ -332,7 +341,7 @@
      (:db-after (or second-tx first-tx))]))
 
 (deftest-async replay-preserves-identity-handoffs-and-report-boundaries
-  (doseq [[refs? mode kind] (for [refs? [false true] mode modes kind [:handoff :shift :reports]]
+  (doseq [[refs? mode kind] (for [refs? [false true] mode modes kind [:handoff :shift :reports :other-owner :reassert]]
                               [refs? mode kind])]
     (testing (pr-str [refs? mode kind])
       (let [[dest data expected] (identity-replay refs? kind)
@@ -344,3 +353,20 @@
                  (recorded-facts (<! (rows mode after :avet [attr])))))
           (is (= (recorded-facts (d/datoms (d/history expected) :aevt attr))
                  (recorded-facts (<! (rows mode (d/history after) :aevt [attr]))))))))))
+
+(deftest-async replay-keeps-a-leading-composite-until-its-sources-arrive
+  ;; Both owners have :ab at t2. The first owner is complete when the
+  ;; second owner's :ab is followed by its older :x assertion from t1.
+  (let [schema (d/db-with (basis false)
+                          [(attribute :x) (attribute :y)
+                           (attribute :ab {:db/valueType :db.type/tuple :db/tupleAttrs [:x :y]})])
+        src (-> schema
+                (d/db-with [[:db/add 10002 :x 1]])
+                (d/db-with [[:db/add 10001 :x 2] [:db/add 10002 :y 3]]))
+        snapshot (filterv #(<= 10001 (:e %) 10002) (d/datoms src :eavt))]
+    (doseq [mode modes]
+      (let [{:keys [value error]} (<! (attempt mode schema {:tx-data snapshot}))]
+        (is (some? (:db-after value)) (str error))
+        (when-let [after (:db-after value)]
+          (is (= (recorded-facts (d/datoms src :aevt :ab))
+                 (recorded-facts (<! (rows mode after :aevt [:ab]))))))))))

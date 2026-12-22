@@ -1819,20 +1819,34 @@
             [[] []] (::queued-tuples report) #?@(:cljs [opts])))]
       (into removals additions)))))
 
+(defn- incomplete-replay? [report eid]
+  (let [queued (::queued-tuples report)
+        recorded (::recorded-tuples report)]
+    (or (empty? queued)
+        ;; A composite can sort before its sources in an EAVT snapshot.
+        (some (fn [[tuple ops]]
+                (and (contains? ops true) (not (contains? (get queued eid) tuple))))
+              (get recorded eid))
+        ;; The last assertion in a report can be unrelated to the owners
+        ;; whose tuples need flushing. Check the entire pending group.
+        (some (fn [[owner values]]
+                (some (fn [[tuple value]]
+                        (let [ops (get-in recorded [owner tuple])]
+                          (if (and (vector? value) (every? nil? value))
+                            (not (contains? ops false))
+                            (not= value (get-in ops [true :v])))))
+                      values))
+              queued))))
+
 (defn- replay-tail [report ^Datom d entities]
-  ;; An EAVT snapshot can mix assertion dates in one entity. Keep collecting
-  ;; sources until the recorded composite agrees. At that point a different
-  ;; tx starts a new report, even if its txInstant was filtered out.
-  (let [following (when (= ::flush-tuples (first entities)) (second entities))
-        eid (:e d)]
+  ;; A snapshot can mix assertion dates within one entity. Once all the
+  ;; composites agree, a new transaction starts a separate report even
+  ;; when the caller removed its txInstant.
+  (let [following (when (= ::flush-tuples (first entities)) (second entities))]
     (if (and (datom? following)
              (or (= (datom-tx d) (datom-tx following))
-                 (and (datom-added d) (datom-added following) (= eid (:e following))
-                      (let [queued (get (::queued-tuples report) eid)]
-                        (or (empty? queued)
-                            (some (fn [[tuple value]]
-                                    (not= value (get-in (::recorded-tuples report) [eid tuple true :v])))
-                                  queued))))))
+                 (and (datom-added d) (datom-added following) (= (:e d) (:e following))
+                      (incomplete-replay? report (:e d)))))
       (next entities)
       entities)))
 
