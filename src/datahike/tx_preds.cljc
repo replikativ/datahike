@@ -22,7 +22,8 @@
    by the transactor, including operations expanded from transaction functions.
    It is distinct from the datom delta: a history purge may leave no retraction
    datom, so a predicate can use it to decide when a broader before/after audit
-   is required. From the report a consumer can reconstruct the four invariant
+   is required. A fast-forward to an existing commit has empty `:tx-data` and the
+   operation `:db/fast-forward`. From the report a consumer can reconstruct the four invariant
    sources it needs ($before/$after/$empty+txs/$txs), post-resolution.
 
    Referenced OUT OF BAND — keyed by store-id in a process-local registry, never

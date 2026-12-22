@@ -328,6 +328,23 @@
                               client-db)]
         (is (= 30 alice-client) "Alice should be queryable on client after sync"))
 
+      (testing "fast-forward through the remote writer"
+        (let [head (d/commit-id @client-conn)
+              unchanged (within 15000 "A fast-forward to the current head"
+                                #(d/fast-forward! client-conn head))]
+          (is (= head (d/commit-id (:db-after unchanged)))))
+        (branch! server-conn :db :feature)
+        (let [feature-conn (d/connect (assoc server-config :branch :feature))]
+          (try
+            (d/transact feature-conn [{:person/name "Feature" :person/age 1}])
+            (let [before (d/commit-id @server-conn)
+                  error (within 15000 "A refused fast-forward"
+                                #(try (d/fast-forward! client-conn :feature)
+                                      (catch Throwable e e)))]
+              (is (re-find #"served to replicas" (str (ex-message error))))
+              (is (= before (d/commit-id @server-conn) (d/commit-id @client-conn))))
+            (finally (release feature-conn)))))
+
       ;; =====================================================================
       ;; CLEANUP
       ;; =====================================================================

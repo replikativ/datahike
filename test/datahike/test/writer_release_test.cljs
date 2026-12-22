@@ -135,23 +135,48 @@
                                             (a/put! closed (or (a/poll! reply) :early-close)))
                                           (release config store {:sync? false}))
                                          ([config store opts] (release config store opts)))]
-          (d/release conn)
-          (is (true? (first (a/alts! [started deadline]))))
-          ;; The commit loop exits while this channel-returning operation
-          ;; is still pending. Only its own registry should wait for it.
-          (is (= thread (second (a/alts! [thread deadline]))))
-          (is (nil? (a/poll! closed)))
-          (is (= :writer-draining
-                 (try (d/connect cfg) nil
-                      (catch :default e (:type (ex-data e))))))
-          (binding [connections/*connections* (atom {})]
-            (let [peer (d/connect cfg)]
-              (is (some? (:wrapped-atom peer)))
-              (d/release peer)))
-          (a/put! resume :finished)
-          (is (= :finished (first (a/alts! [reply deadline]))))
-          (is (= :finished (first (a/alts! [closed deadline])))))
+          (let [released (d/release conn {:sync? false})]
+            (is (true? (first (a/alts! [started deadline]))))
+            ;; The commit loop exits while this channel-returning operation
+            ;; is still pending. Only its own registry should wait for it.
+            (is (= thread (second (a/alts! [thread deadline]))))
+            (is (nil? (a/poll! released)))
+            (is (nil? (a/poll! closed)))
+            (is (= :writer-draining
+                   (try (d/connect cfg) nil
+                        (catch :default e (:type (ex-data e))))))
+            (binding [connections/*connections* (atom {})]
+              (let [peer (d/connect cfg)]
+                (is (some? (:wrapped-atom peer)))
+                (d/release peer)))
+            (a/put! resume :finished)
+            (is (= :finished (first (a/alts! [reply deadline]))))
+            (is (= :finished (first (a/alts! [closed deadline]))))
+            (is (true? (first (a/alts! [released deadline]))))))
         (finally
           (a/close! resume)
           (d/release conn)
           (<! (d/delete-database cfg)))))))
+
+(deftest-async deletion-invalidates-a-suspended-writer
+  (let [started (a/promise-chan)
+        resume (a/promise-chan)
+        deadline (a/timeout 6000)
+        cfg {:store {:backend :memory :id (random-uuid)}
+             :schema-flexibility :read
+             :writer {:backend :self :writer-ownership :exclusive
+                      :write-fn-map {'transact! (paused-evaluation started resume)}}}]
+    (<! (d/create-database cfg))
+    (let [conn (d/connect cfg)
+          reply (d/transact! conn [[:db/add 101 :amount 42]])]
+      (try
+        (is (true? (first (a/alts! [started deadline]))))
+        ;; Deletion bypasses release. The private head must no longer be usable.
+        (<! (d/delete-database cfg))
+        (is (= :released @(:wrapped-atom conn)))
+        (a/put! resume true)
+        (is (= :writer-shut-down (:type (ex-data (first (a/alts! [reply deadline]))))))
+        (is (false? (<! (d/database-exists? cfg))))
+        (finally
+          (a/close! resume)
+          (d/release conn))))))

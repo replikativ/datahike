@@ -1,6 +1,7 @@
 (ns ^:no-doc datahike.connector
   (:require [datahike.connections :refer [get-connection add-connection! release-lease!
                                           acquire-node-cache! abandon-reservation!
+                                          closable! closed! closing
                                           *connections*]]
             [datahike.readers]
             [datahike.store :as ds]
@@ -18,7 +19,7 @@
             [konserve.utils :refer [#?(:clj async+sync) *default-sync-translation*]
              #?@(:cljs [:refer-macros [async+sync]])]
             [superv.async :refer [go-try- <?-]]
-            [clojure.core.async :refer [go <!] :as async])
+            [clojure.core.async :as async])
   #?(:clj (:import [clojure.lang IDeref IAtom IMeta ILookup IRef])))
 
 ;; connection
@@ -505,34 +506,47 @@
       (release* conn false true)
       (throw e))))
 
-(defn- close-connection-resources!
-  "Close what a connection owns outside the registry: secondary index writers
-   (file locks such as Lucene's write.lock), and for a local connection its
-   writer and store handle. `db` is the connection's value from before it was
-   marked :released."
-  [connection db #?@(:cljs [pending-replies])]
+(defn- close-secondary-indices! [db]
   #?(:clj
      (doseq [[_ident idx] (:secondary-indices db)]
        (when (instance? java.io.Closeable idx)
          (try (.close ^java.io.Closeable idx)
               (catch Exception e
-                (log/warn :datahike/secondary-index-close-failed {:error (.getMessage e)}))))))
+                (log/warn :datahike/secondary-index-close-failed {:error (.getMessage e)})))))
+     :cljs nil))
+
+(defn- close-connection-resources!
+  "Close what a connection owns outside the registry: secondary index writers
+   (file locks such as Lucene's write.lock), and for a local connection its
+   writer and store handle. `db` is the connection's value from before it was
+   marked :released.
+
+   Returns at once. The writer first finishes what it accepted, for which it
+   needs the indices and the store; they are closed after that. `on-closed` is
+   called at the end, whatever happened."
+  [connection db on-closed]
   (if (:datahike/retire! (meta connection))
     ;; Kabel owns fence -> subscription drain -> registry lease ->
     ;; native close. Never close its store before asynchronous drain.
-    nil
-    (let [drained (w/shutdown (:writer db))]
-      ;; An IndexedDB handle must outlive the writer's last pending commit.
-      #?(:clj (ks/release-store (get-in db [:config :store]) (:store db))
-         :cljs (go
-                 (when drained (<! drained))
-                 ;; Channel-returning operations such as GC can outlive
-                 ;; the commit loop and still need the open store.
-                 (when pending-replies (<! pending-replies))
-                 (let [result (<! (ks/release-store (get-in db [:config :store]) (:store db)))]
-                   (when (instance? js/Error result)
-                     (log/warn :datahike/store-release-failed {:error result})))))
-      nil)))
+    (do (close-secondary-indices! db)
+        (on-closed))
+    (let [writer-closed (w/shutdown (:writer db))
+          ;; Release the underlying store to clean up resources (memory registry, etc.).
+          ;; Native store decoders are lexical and own no wire-registry lease.
+          close! (fn []
+                   (try
+                     (close-secondary-indices! (w/last-db (:writer db) db))
+                     (ks/release-store (get-in db [:config :store]) (:store db))
+                     (catch #?(:clj Throwable :cljs :default) e
+                       (log/warn :datahike/connection-close-failed {:error (ex-message e)}))))]
+      (async/go
+        ;; A remote writer returns no channel.
+        (when (w/chan? writer-closed) (async/<! writer-closed))
+        (let [released (async/<! #?(:clj (async/thread (close!))
+                                    :cljs (async/go (close!))))]
+          (when (w/chan? released) (async/<! released)))
+        (on-closed))))
+  nil)
 
 (defn- discard-unpublished!
   "Tear down a connection this connect built but did not publish. Nobody else
@@ -542,7 +556,7 @@
   (let [db @(:wrapped-atom conn)]
     (reset! conn :released)
     (try
-      (close-connection-resources! conn db #?@(:cljs [nil]))
+      (close-connection-resources! conn db (fn []))
       (catch #?(:clj Exception :cljs :default) e
         (log/warn :datahike/unpublished-connection-close-failed
                   {:error (ex-message e)})))))
@@ -591,35 +605,23 @@
   [writer idents]
   #?(:clj
      (when (instance? datahike.writer.LocalWriter writer)
-       (doseq [ident idents]
-         (log/trace :datahike/secondary-index-backfill {:ident ident})
-         (go
-         ;; The delta journal that covered transactions
-         ;; after the stored boundary died with the
-         ;; previous process. Re-anchor the boundary at
-         ;; this head first so the scan picks those
-         ;; datoms up from the primary index; only
-         ;; transactions after this point are journaled.
-           (let [reset-result (<! (w/dispatch! writer
-                                               {:op 'reset-secondary-index-build-boundary!
-                                                :args [ident]}))
-                 build-result (if (map? reset-result)
-                                (<! (w/dispatch! writer
-                                                 {:op 'build-secondary-index!
-                                                  :args [ident]}))
-                                reset-result)]
-             (if-not (map? build-result)
-               (log/warn :datahike/secondary-index-recovery-failed
-                         {:ident ident :error build-result})
-               (let [install-result
-                     (<! (w/dispatch! writer
-                                      {:op 'install-secondary-index!
-                                       :args [build-result]}))]
-                 (when-not (map? install-result)
-                   (log/warn :datahike/secondary-index-recovery-failed
-                             {:ident ident :error install-result})
-                   (dsi/finish-secondary-index-build!
-                    build-result))))))))))
+       (w/rebuild-secondary-indices! writer idents))))
+
+(defn- closed-in-time! [conn-id closed?]
+  (when (false? closed?)
+    (log/raise "A released connection to this branch has not finished its transactions, and a second writer must not start before that. Is one of them blocked, or waiting for this connect?"
+               {:type :datahike/connection-closing :connection conn-id})))
+
+(defn- wait-for-close [conn-id sync?]
+  #?(:cljs (if sync?
+             (when (datahike.connections/draining? conn-id)
+               (throw (ex-info "Previous writer is draining. Await its results or connect asynchronously."
+                               {:type :writer-draining})))
+             (closing #(= conn-id %)))
+     :clj (when-let [closed (closing #(= conn-id %))]
+            (if sync?
+              (closed-in-time! conn-id (async/<!! closed))
+              closed))))
 
 (defn -connect-impl* [config opts]
   (async+sync (:sync? opts) *default-sync-translation*
@@ -633,12 +635,12 @@
                      _ (ds/validate-tiered-config! store-config)
                      store-id (ds/store-identity store-config)
                      conn-id [store-id (:branch config)]
-                     #?@(:cljs [_ (when-let [done (datahike.connections/pending-drain conn-id)]
-                                    (if (:sync? opts)
-                                      (throw (ex-info "Previous writer is draining. Await its results or connect asynchronously."
-                                                      {:type :writer-draining}))
-                                      (<?- done)))])
-                     lease* (volatile! nil)]
+                     lease* (volatile! nil)
+                     ;; A released connection to this branch may still be
+                     ;; committing. ClojureScript cannot wait synchronously;
+                     ;; there, connect with {:sync? false}.
+                     _ (when-let [closed (wait-for-close conn-id (:sync? opts))]
+                         (closed-in-time! conn-id (<?- closed)))]
                  (if-let [conn (get-connection conn-id)]
                    (reuse-connection! config conn)
                    (try
@@ -656,6 +658,10 @@
                            [lease node-cache] (acquire-node-cache! conn-id threshold
                                                                    #(dii/make-node-cache threshold))
                            _ (vreset! lease* lease)
+                         ;; Again, for a release since the check above. One after
+                         ;; this takes the reservation, and this connect fails.
+                           _ (when-let [closed (wait-for-close conn-id (:sync? opts))]
+                               (closed-in-time! conn-id (<?- closed)))
                            raw-store  (assoc raw-store dii/node-cache-key node-cache)
                            store     (ds/add-cache-and-handlers raw-store config)
                            _ (<?- (ds/ready-store (assoc store-config :opts opts) store))
@@ -721,7 +727,8 @@
                            conn      (conn-from-db #?(:clj (dsi/stored->db (assoc stored-db :config config) store)
                                                       :cljs (<?- (dsi/load-stored-db (assoc stored-db :config config) store (:sync? opts)))))]
                        (let [writer (w/create-writer (:writer config) conn)
-                             _ (swap! (:wrapped-atom conn) assoc :writer writer)
+                             _ (w/attach! writer (swap! (:wrapped-atom conn) assoc :writer writer))
+                             _ (closable! conn)
                              building (building-indices conn)
                              registered (add-connection! conn-id lease conn interchangeable?)]
                          (cond
@@ -791,10 +798,40 @@
         (case (release-lease! conn-id connection release-all? strict?)
           :held nil
           :absent (log/trace :datahike/connection-already-released {:conn-id conn-id})
-          :removed (close-connection-resources! connection db
-                                                #?@(:cljs [(datahike.connections/pending-drain conn-id)])))))))
+          :removed (let [registry *connections*]
+                     (close-connection-resources! connection db
+                                                  #(closed! registry conn-id connection))))))))
+
+(defn- await-closed
+  "Yields true when `connection`, on which `release` was called, has closed. At
+   once if there is nothing to wait for: other leases keep it open, or it is a
+   client of a remote server."
+  [connection]
+  (go-try-
+   (if-let [retire! (and (= :released @(:wrapped-atom connection))
+                         (:datahike/retire! (meta connection)))]
+     (<?- (retire!))
+     (if-let [closed (closing any? connection)]
+       (if (<?- closed)
+         true
+         (log/raise "The released connection has not finished its transactions in time. It is still closing."
+                    {:type :datahike/connection-closing}))
+       true))))
 
 (defn release
   ([connection] (release connection false))
-  ([connection release-all?]
-   (release* connection release-all? false)))
+  ([connection release-all?-or-opts]
+   (if (map? release-all?-or-opts)
+     (let [{:keys [release-all? sync?] :as opts} release-all?-or-opts]
+       #?(:cljs (when sync?
+                  (throw (ex-info "ClojureScript cannot wait synchronously. Use {:sync? false}."
+                                  {:type :release/sync-not-supported}))))
+       (release* connection release-all? false)
+       (when (contains? opts :sync?)
+         (let [closed (await-closed connection)]
+           (if sync?
+             #?(:clj (let [result (async/<!! closed)]
+                       (when (instance? Throwable result) (throw result)))
+                :cljs nil)
+             closed))))
+     (release* connection release-all?-or-opts false))))

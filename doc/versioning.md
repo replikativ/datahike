@@ -63,6 +63,7 @@ The versioning API provides the following operations:
 
 - `branch!` - Create a new branch from an existing branch
 - `merge!` - Merge changes from one or more branches
+- `fast-forward!` - Move a branch to an existing commit that descends from its head
 - `force-branch!` - Create a branch from any in-memory DB value
 - `delete-branch!` - Remove a branch
 - `branch-history` - View commit history for a branch
@@ -209,6 +210,49 @@ form that is in a `branch1` db but not in `branch2` is
 ~~~
 
 but you might want to be more selective when creating the data for `merge!`.
+
+## Fast-forward
+
+If a branch has only moved ahead of another, there is nothing to merge. The other
+branch can take over its commit, like `git merge --ff-only`:
+
+```clojure
+(d/branch! conn :db :feature)
+(d/transact feature-conn [...])
+
+(d/fast-forward! conn :feature)          ;; or a commit id
+
+(= (d/commit-id @conn) (d/commit-id @feature-conn)) ;; => true
+```
+
+No new commit is written, so both branches are at the same commit afterwards.
+`merge-db` always creates a new one, which the other branch then has to merge in
+turn.
+
+- If `:db` has a commit that `:feature` does not contain, nothing changes and the
+  call fails with `:type :fast-forward/diverged`. Merge instead.
+- The call is ordered with the transactions of the connection. If another process
+  moves the branch meanwhile, it fails with `:type :datahike/head-conflict`. As for
+  transactions, a store without conditional writes cannot detect this.
+- If writing the head fails and it is unclear whether it took effect, the error has
+  `:type :fast-forward/outcome-unknown` and the writer shuts down, as after a failed
+  commit. Release and reconnect.
+- It is refused while a garbage collection with a cutoff runs in the same process
+  (`:type :fast-forward/gc-running`). Do not run one in another process at the same
+  time: it may collect a target that its branch has already left.
+- It is refused on a store that is served to replicas over Kabel (`:type
+  :fast-forward/replicated-store`): they are sent what is written, and a
+  fast-forward writes only the branch head. Merge instead.
+- Listeners are told, but there are no datoms to report: `listen` gets a report with
+  empty `:tx-data`, and `listen-commits` an event with `:fast-forward? true`. Code
+  that maintains something derived from the datoms has to compare `:db-before` with
+  `:db-after`.
+- It reads one record for each commit between the two heads, and the whole history
+  of the target if they have diverged. Transactions wait meanwhile.
+- It is refused while an index is being built, and in databases created with
+  `:commit-graph? false`.
+- It is not available over the HTTP writer (`:datahike-server`). Call it through
+  the HTTP client API or where the writer runs.
 
 ## Query Pattern: Extracting Branch Differences
 

@@ -525,3 +525,30 @@
    (datahike.writer/merge-db! conn {:parents parents
                                     :tx-data tx-data
                                     :tx-meta tx-meta})))
+
+(defn fast-forward!
+  "Make an existing commit the head of this connection's branch, like
+  `git merge --ff-only`. `target` is a commit id or a branch in the same store.
+  The current head must be an ancestor of it; otherwise nothing changes and the
+  error has `:type :fast-forward/diverged`. The commit keeps its id and no new
+  commit is written.
+
+  The target is protected from garbage collection meanwhile, except from one with
+  a cutoff (`remove-before`) that another process is already running.
+
+  Goes through the writer, so it is ordered with transactions. The connection
+  shows the new head, `listen-commits!` callbacks get an event with
+  `:fast-forward? true`, and `listen!` callbacks the returned report. Neither
+  has datoms: compare `:db-before` with `:db-after` for the difference.
+
+  Returns `{:db-before :db-after :tx-data [] ...}`, or with `{:sync? false}` a
+  promise (CLJ) or channel (CLJS) of it. `:db-after` is `:db-before` if the
+  branch was at the target already."
+  ([conn target] (fast-forward! conn target #?(:clj {:sync? true} :cljs {:sync? false})))
+  ([conn target {:keys [sync?]}]
+   #?(:cljs (when sync?
+              (throw (ex-info "Synchronous fast-forward is not supported in ClojureScript."
+                              {:type :fast-forward/sync-not-supported}))))
+   (let [result (datahike.writer/fast-forward! conn target)]
+     #?(:clj (if sync? @result result)
+        :cljs result))))

@@ -110,15 +110,18 @@ schema, batch, commit record and head responses cannot produce a success
 report. Fenced writes also require the new revision.
 
 On final release the CLJS connection becomes unusable immediately.
-The local writer queues transactions, loads, merges and garbage collection
-before their calls return. It finishes accepted work and makes results
-available before closing the store. A late commit cannot restore the
-released handle. Await results to check for errors.
+The local writer queues transactions, loads, merges, fast-forwards and
+garbage collection before their calls return. It finishes accepted work
+before closing the store. A late commit cannot restore the released handle.
+Await individual results to check for errors. Use
+`(d/release conn {:sync? false})` to wait for cleanup.
 
-An asynchronous reconnect to the same branch waits for outstanding work.
-Deleting the database waits for all branches in the same connection
-registry. Neither wait has a separate timeout. A synchronous reconnect
-during the drain throws `:writer-draining`.
+An asynchronous reconnect to the same branch waits for cleanup. Both
+this wait and the release channel report `:datahike/connection-closing`
+after 60 seconds by default. A synchronous reconnect while replies are
+outstanding throws `:writer-draining`. Deleting the database waits for
+closing connections on all branches in the registry. After the same
+timeout it logs a warning and proceeds with deletion.
 
 ## Schema transitions
 

@@ -149,3 +149,41 @@
       (is (nil? error))
       (pa/invoke-continuation @late [])
       (is (= 1 @calls)))))
+
+(deftest-async fast-forward-awaits-veto-and-orders-the-next-write
+  (doseq [ownership [:shared :exclusive]]
+    (let [cfg (assoc-in (config) [:writer :writer-ownership] ownership)
+          id (get-in cfg [:store :id])]
+      (<! (d/create-database cfg))
+      (let [conn (d/connect cfg)
+            initial (d/commit-id @conn)]
+        (try
+          (<! (d/branch! conn :db :feature))
+          (let [feature (d/connect (assoc cfg :branch :feature))
+                target (try
+                         (d/commit-id (:db-after (<! (d/transact! feature [[:db/add 101 :amount 1]]))))
+                         (finally (d/release feature)))]
+            (txp/register-tx-pred!
+             id (d/async-tx-fn
+                 (fn [{:keys [datahike/tx-ops]}]
+                   (fn [_ reject]
+                     (js/setTimeout #(reject (ex-info "denied" {:ops tx-ops})) 0)))))
+            (is (= #{:db/fast-forward} (:ops (ex-data (<! (d/fast-forward! conn target))))))
+            (is (= initial (d/commit-id @conn)))
+            (txp/unregister-tx-pred! id)
+            ;; Both operations must survive release. CAS needs the target's value.
+            (let [move (d/fast-forward! conn target)
+                  change (d/transact! conn [[:db/cas 101 :amount 1 2]])
+                  closed (d/release conn {:sync? false})]
+              (is (true? (<! closed)))
+              (is (= target (d/commit-id (:db-after (<! move)))))
+              (is (= 2 (amount (:db-after (<! change)) 101)))
+              (let [reader (d/connect cfg)]
+                (try
+                  (is (= #{target} (d/parent-commit-ids @reader)))
+                  (is (= 2 (amount @reader 101)))
+                  (finally (d/release reader))))))
+          (finally
+            (txp/unregister-tx-pred! id)
+            (d/release conn)
+            (<! (d/delete-database cfg))))))))
