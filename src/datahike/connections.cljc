@@ -40,7 +40,7 @@
 ;; entries sees them, and changed in the same `swap!` as the entry.
 
 (def ^:dynamic *close-timeout-ms*
-  "How long a connect waits for a connection to the same branch that is closing."
+  "How long to wait for a connection that is closing."
   60000)
 
 (defn closable!
@@ -68,10 +68,13 @@
 (defn closing
   "The connections under the ids for which `conn-id?` holds that are closing:
    nil if there are none, else a channel that yields true when they have closed,
-   or false after `*close-timeout-ms*`."
-  [conn-id?]
-  (when-let [chs (seq (mapcat val (filter (comp conn-id? key)
-                                          (::closing (meta @*connections*)))))]
+   or false after `*close-timeout-ms*`. Given `conn`, only that one."
+  [conn-id? & [conn]]
+  (when-let [chs (->> (::closing (meta @*connections*))
+                      (filter (comp conn-id? key))
+                      (mapcat val)
+                      (filter #(or (nil? conn) (= % (::closed (meta conn)))))
+                      seq)]
     (let [expired (async/timeout *close-timeout-ms*)]
       (async/go-loop [chs chs]
         (if-let [ch (first chs)]

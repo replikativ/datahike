@@ -26,7 +26,9 @@ When something is added, it's typically marked *Experimental*. When the API cont
   seconds `connect` fails with `:type :datahike/connection-closing`. The store
   and secondary indexes of a released connection are closed when its writer has
   finished, no longer before `release` returns. In ClojureScript only a `connect`
-  with `{:sync? false}` waits. (0.8.NNNN, [#1299])
+  with `{:sync? false}` waits. To wait for the release itself, use
+  `(release conn {:sync? true})`, or `{:sync? false}` for a channel; the options
+  also take `:release-all?`. (0.8.NNNN, [#1299])
 
 - Async `commit-as-db`, `branch-as-db` and branch history now await cold schema metadata, enabling immutable snapshot reads on async-only stores such as IndexedDB. (0.8.NNNN, [#1291])
 

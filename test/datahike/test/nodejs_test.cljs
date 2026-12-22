@@ -566,6 +566,33 @@
                (finally
                  (done)))))))
 
+(deftest release-finishes-accepted-transactions-test
+  (async done
+         (go
+           (let [cfg {:store {:backend :file :path (tmp-dir) :id (random-uuid)}
+                      :schema-flexibility :read}
+                 names #(set (map first (d/q '[:find ?n :where [_ :name ?n]] %)))]
+             (try
+               (<! (d/create-database cfg))
+               (let [conn (<! (d/connect cfg {:sync? false}))
+                     txs (mapv #(d/transact! conn [{:name %}]) ["a" "b" "c"])]
+                 (d/release conn)
+                 ;; not awaited: the connect has to wait for them itself
+                 (let [again (<! (d/connect cfg {:sync? false}))]
+                   (is (= #{"a" "b" "c"} (names @again)))
+                   (loop [txs txs]
+                     (when-let [tx (first txs)]
+                       (is (map? (<! tx)))
+                       (recur (next txs))))
+                   (let [tx (d/transact! again [{:name "d"}])]
+                     (is (true? (<! (d/release again {:sync? false}))))
+                     (is (map? (<! tx))))
+                   (is (thrown? js/Error (d/release again {:sync? true})))))
+               (<! (d/delete-database cfg))
+               (catch js/Error e
+                 (is false (str "Error: " (.-message e))))
+               (finally (done)))))))
+
 (deftest opaque-secondary-generation-roots-survive-cljs-test
   (testing "CLJS preserves JVM-owned immutable secondary addresses without loading their adapters"
     (async done

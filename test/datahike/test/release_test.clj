@@ -159,6 +159,37 @@
             (is (= #{"first"} (names @other)))
             (d/release other)))))))
 
+(deftest a-release-can-wait
+  (doseq [ownership [:exclusive :shared]
+          wait [#(d/release % {:sync? true})
+                #(async/<!! (d/release % {:sync? false}))]]
+    (let [config (cfg :memory ownership)]
+      (with-slow-transaction* config
+        (fn [conn slow go-on!]
+          (testing "not for a connection others hold"
+            (is (identical? conn (d/connect config)))
+            (is (not= ::pending (answer (future (wait conn)) 5000))))
+          (let [released (future (wait conn))]
+            (is (= ::pending (answer released 200)))
+            (testing "gives up"
+              (binding [connections/*close-timeout-ms* 50]
+                (is (= :datahike/connection-closing
+                       (:type (ex-data (answer (future (d/release conn {:sync? true})))))))))
+            (go-on!)
+            (is (contains? #{nil true} (answer released)))
+            (is (map? (answer slow 0)) "answered before the release is"))
+          (is (nil? (d/release conn {:sync? true})) "again")
+          (is (true? (async/<!! (d/release conn {:sync? false})))))))))
+
+(deftest a-release-for-all-holders
+  (let [config (cfg :memory :shared)]
+    (d/create-database config)
+    (let [conn (d/connect config)]
+      (d/connect config)
+      (is (nil? (d/release conn {:release-all? true :sync? true})))
+      (is (= :released @(:wrapped-atom conn))))
+    (d/delete-database config)))
+
 (deftest a-delete-waits-for-the-released-writer
   (let [config (cfg :file :exclusive)]
     (with-slow-transaction* config

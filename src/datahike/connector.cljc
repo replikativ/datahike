@@ -794,7 +794,36 @@
                      (close-connection-resources! connection db
                                                   #(closed! registry conn-id connection))))))))
 
+(defn- await-closed
+  "Yields true when `connection`, on which `release` was called, has closed. At
+   once if there is nothing to wait for: other leases keep it open, or it is a
+   client of a remote server."
+  [connection]
+  (go-try-
+   (if-let [retire! (and (= :released @(:wrapped-atom connection))
+                         (:datahike/retire! (meta connection)))]
+     (<?- (retire!))
+     (if-let [closed (closing any? connection)]
+       (if (<?- closed)
+         true
+         (log/raise "The released connection has not finished its transactions in time. It is still closing."
+                    {:type :datahike/connection-closing}))
+       true))))
+
 (defn release
   ([connection] (release connection false))
-  ([connection release-all?]
-   (release* connection release-all? false)))
+  ([connection release-all?-or-opts]
+   (if (map? release-all?-or-opts)
+     (let [{:keys [release-all? sync?] :as opts} release-all?-or-opts]
+       #?(:cljs (when sync?
+                  (throw (ex-info "ClojureScript cannot wait synchronously. Use {:sync? false}."
+                                  {:type :release/sync-not-supported}))))
+       (release* connection release-all? false)
+       (when (contains? opts :sync?)
+         (let [closed (await-closed connection)]
+           (if sync?
+             #?(:clj (let [result (async/<!! closed)]
+                       (when (instance? Throwable result) (throw result)))
+                :cljs nil)
+             closed))))
+     (release* connection release-all?-or-opts false))))
