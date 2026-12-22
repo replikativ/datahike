@@ -1948,6 +1948,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1273]: https://github.com/replikativ/datahike/issues/1273
 [#1274]: https://github.com/replikativ/datahike/pull/1274
 [#1286]: https://github.com/replikativ/datahike/pull/1286
+[#1298]: https://github.com/replikativ/datahike/pull/1298
 [#1291]: https://github.com/replikativ/datahike/pull/1291
 [#1290]: https://github.com/replikativ/datahike/pull/1290
 [#1293]: https://github.com/replikativ/datahike/pull/1293
