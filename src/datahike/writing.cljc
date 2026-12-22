@@ -2266,8 +2266,13 @@
                       (:tx-data args))
             initial (cond-> (core/initial-report old tx-meta)
                       attempt (update :db-after bind-primary-storage attempt))
+            ;; Memory stores keep the index trees inline. Exclude restored
+            ;; roots (including lazy snapshots over a custom reader).
+            resident? (and storage (= :memory (get-in old [:config :store :backend]))
+                           (not-any? #(some-> (get old %) audit/-merkle-root) primary-index-keys))
             report (pa/await (dbtx/transact-tx-data-internal
-                              initial tx-data tx-options nil {:sync? false}))]
+                              initial tx-data tx-options nil (cond-> {:sync? false}
+                                                               resident? (assoc ::dbtx/resident? true))))]
         (when (and attempt (seq @(:pending-writes attempt)))
           (throw (ex-info "Unexpected index flush during evaluation"
                           {:error :transact/premature-flush})))

@@ -2260,7 +2260,16 @@
      (case op
        :db/add (async+sync
                 #?(:clj true :cljs (nil? opts))
-                [(pa/await (transact-add report op-vec #?@(:cljs [opts]))) []])
+                ;; Only an ordinary addition to inline primary trees can skip
+                ;; suspension. The surrounding attempt still awaits callbacks,
+                ;; validates the report and stages writes exactly once.
+                [(if #?(:clj false
+                        :cljs (and (::resident? opts)
+                                   (let [ident (dbu/attr-ident db (nth op-vec 2 nil))]
+                                     (and (keyword? ident) (not (system-ident? ident))
+                                          (not (dbu/secondary-only? db ident))))))
+                   (transact-add report op-vec)
+                   (pa/await (transact-add report op-vec #?@(:cljs [opts])))) []])
        (:db.fn/cas :db/cas) (compare-and-swap db report op-vec #?@(:cljs [opts]))
        (:db/retract :db.fn/retractAttribute) (retract-attribute db report op-vec #?@(:cljs [opts]))
        (:db/retractEntity :db.fn/retractEntity) (retract-entity db report op-vec #?@(:cljs [opts]))

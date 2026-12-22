@@ -13,6 +13,11 @@ index traversal, mutation and flush. A write attempt owns its pending
 pages and reclamation hints. A failed attempt cannot make pages of the
 original snapshot eligible for reuse.
 
+For a memory store with inline primary indexes, the writer can apply an
+ordinary `:db/add` directly inside the pending attempt. It still waits for
+asynchronous transaction functions and predicate checks before publishing.
+An addressed index root keeps evaluation on the suspendable path.
+
 This applies to **local transactions**. Remote writers, bulk import,
 branch merges, custom operations and maintenance have separate entry
 points. Synchronous APIs still need resident data or synchronous storage.
