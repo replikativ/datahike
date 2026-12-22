@@ -630,6 +630,11 @@
                      _ (ds/validate-tiered-config! store-config)
                      store-id (ds/store-identity store-config)
                      conn-id [store-id (:branch config)]
+                     #?@(:cljs [_ (when-let [done (datahike.connections/pending-drain conn-id)]
+                                    (if (:sync? opts)
+                                      (throw (ex-info "Previous writer is draining. Await its results or connect asynchronously."
+                                                      {:type :writer-draining}))
+                                      (<?- done)))])
                      lease* (volatile! nil)]
                  (if-let [conn (get-connection conn-id)]
                    (reuse-connection! config conn)

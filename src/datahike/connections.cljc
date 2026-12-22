@@ -1,5 +1,6 @@
 (ns ^:no-doc datahike.connections
-  (:require [replikativ.logging :as log]))
+  (:require [replikativ.logging :as log]
+            #?(:cljs [clojure.core.async :as async])))
 
 ;; Entry shape: {:conn <Connection|nil> :count <n> :leases #{<uuid>}
 ;;               :node-cache <atom> :threshold <n>}
@@ -9,6 +10,26 @@
 ;; exists so a sibling branch connecting concurrently finds the same node cache
 ;; instead of racing to build a second one.
 (def ^:dynamic *connections* (atom {}))
+
+#?(:cljs
+   (do
+     ;; Final release removes the public handle immediately. A replacement
+     ;; writer (especially an exclusive one) must not open on a stale head.
+     (defonce ^:private drains (atom {}))
+
+     (defn pending-drain [conn-id] (get @drains conn-id))
+
+     (defn store-drains [store-id]
+       (for [[[id _] done] @drains :when (= store-id id)] done))
+
+     (defn- begin-drain! [conn-id conn]
+       (when-let [start (some-> (:wrapped-atom conn) deref :writer :datahike/begin-drain!)]
+         (let [done (async/promise-chan)
+               finish! (fn []
+                         (swap! drains dissoc conn-id)
+                         (async/put! done true))]
+           (when (start @(:wrapped-atom conn) finish!)
+             (swap! drains assoc conn-id done)))))))
 
 (defn lookup-connection
   "The connection under `conn-id` without taking a lease — for code that only
@@ -238,7 +259,10 @@
           (and (identical? registered (:conn entry-after))
                (= (get-in before [conn-id :count]) (:count entry-after)))) :absent
       (identical? registered (:conn entry-after)) :held
-      :else (do (retire-connection! registered) :removed))))
+      :else (do
+              #?(:cljs (begin-drain! conn-id registered))
+              (retire-connection! registered)
+              :removed))))
 
 (defn delete-connection! [conn-id]
   (let [[before _] (swap-vals! *connections* dissoc conn-id)]

@@ -13,10 +13,11 @@ index traversal, mutation and flush. A write attempt owns its pending
 pages and reclamation hints. A failed attempt cannot make pages of the
 original snapshot eligible for reuse.
 
-For a memory store with inline primary indexes, the writer can apply an
-ordinary `:db/add` directly inside the pending attempt. It still waits for
-asynchronous transaction functions and predicate checks before publishing.
-An addressed index root keeps evaluation on the suspendable path.
+The writer can apply ordinary `:db/add` operations directly when the
+primary index reader is Konserve's native memory store. Custom readers
+stay on the suspendable path, even after a write leaves a new root with
+cold children. The writer still awaits transaction functions and predicate
+checks before publishing.
 
 This applies to **local transactions**. Remote writers, bulk import,
 branch merges, custom operations and maintenance have separate entry
@@ -108,10 +109,12 @@ caller must reconnect and inspect the head before retrying. Missing node,
 schema, batch, commit record and head responses cannot produce a success
 report. Fenced writes also require the new revision.
 
-On final release the CLJS connection becomes unusable immediately. An
-in-flight commit can still succeed. The local store closes after the writer
-drains and a late publication cannot restore the released handle. Wait for
-all transaction results before releasing a connection in application code.
+On final release the CLJS connection becomes unusable immediately. The
+local writer finishes accepted operations and delivers their results before
+closing the store. A late commit cannot restore the released handle.
+An asynchronous reconnect to the same branch waits for those results.
+A synchronous reconnect during the drain throws `:writer-draining`.
+Await transaction results to check for errors before releasing.
 
 ## Schema transitions
 
@@ -138,13 +141,15 @@ A lookup reference later in that transaction can use the new identity.
 The baseline could finish with an unflushed tuple. The regression asserts
 the expected value independently of the baseline.
 
-When replaying recorded datoms, keep each transaction report or EAVT
-entity together. The evaluator groups adjacent datoms with the same
-transaction ID and adjacent assertions for the same entity. This lets
-it check uniqueness on the complete derived tuple, even if the recorded
-composite sorts before its sources. A matching recorded composite
-supplies the transaction ID. Its value alone can never create or retract
-a fact. Ordinary operations retain their existing flush boundaries.
+Keep each report together and in source order when replaying recorded
+datoms. A transaction ID change after the recorded composites agree with
+their sources preserves the intermediate history, even if transaction
+metadata was filtered out. In a current EAVT snapshot the sources of one
+tuple can have different ages. The evaluator collects them before checking
+uniqueness. It releases superseded unique keys before assigning new owners.
+A matching recorded composite supplies the transaction ID. Its value alone
+can never create or retract a fact. Ordinary operations retain their existing
+flush boundaries.
 
 A source purge removes every matching occurrence in composite history.
 Purging a referenced entity also checks former owners, even when the

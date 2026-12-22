@@ -26,6 +26,7 @@
             [datahike.schema-cache :as sc]
             [datahike.online-gc :as online-gc]
             [konserve.core :as k]
+            #?(:cljs [konserve.memory :refer [MemoryStore]])
             [konserve.store :as ks]
             [replikativ.logging :as log]
             [hasch.core :refer [uuid squuid]]
@@ -1810,6 +1811,9 @@
   (go-try-
    (let [config (dc/load-config config {})
          config-store-id (ds/store-identity (:store config))]
+     ;; A final release may still be committing accepted writes.
+     #?(:cljs (doseq [done (datahike.connections/store-drains config-store-id)]
+                (async/<! done)))
      ;; AWAIT the deletion.
      ;;
      ;; konserve.store/delete-store defaults to {:sync? false}, and the async backends
@@ -2266,10 +2270,11 @@
                       (:tx-data args))
             initial (cond-> (core/initial-report old tx-meta)
                       attempt (update :db-after bind-primary-storage attempt))
-            ;; Memory stores keep the index trees inline. Exclude restored
-            ;; roots (including lazy snapshots over a custom reader).
-            resident? (and storage (= :memory (get-in old [:config :store :backend]))
-                           (not-any? #(some-> (get old %) audit/-merkle-root) primary-index-keys))
+            ;; A mutated root loses its address even if siblings are still
+            ;; cold. Check the actual reader bound to the attempt. Only the
+            ;; native memory store guarantees synchronous reads here.
+            resident? (and (= :memory (get-in old [:config :store :backend]))
+                           (instance? MemoryStore (:store storage)))
             report (pa/await (dbtx/transact-tx-data-internal
                               initial tx-data tx-options nil (cond-> {:sync? false}
                                                                resident? (assoc ::dbtx/resident? true))))]

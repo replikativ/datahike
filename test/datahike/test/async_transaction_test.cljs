@@ -91,6 +91,26 @@
     (is (nil? error) (str error))
     (is (= (header (w/transact! src args)) (header value)))))
 
+(deftest-async rewritten-roots-can-still-have-cold-siblings
+  (let [src (fixture false)
+        {:keys [db reads]} (cold/restore-db (cold/snapshot-db! src))
+        ;; Use the same async-only reader for every index, as a writer does.
+        db (-> db (assoc-in [:config :store :backend] :memory)
+               (assoc :store {:storage (.-storage (:eavt db))}))
+        left (request [[:db/add 1 :score 301]])
+        right (request [[:db/add 128 :score 302]])
+        first-result (<! (cold/run (w/transact-async db left)))]
+    (is (nil? (:error first-result)) (str (:error first-result)))
+    (when-let [after (get-in first-result [:value :db-after])]
+      (is (nil? (.-address (:eavt after))))
+      (reset! reads [])
+      (let [{:keys [value error]} (<! (cold/run (w/transact-async after right)))]
+        (is (nil? error) (str error))
+        (is (seq @reads))
+        (when value
+          (let [expected (w/transact! (:db-after (w/transact! src left)) right)]
+            (<! (compare-indexes (:db-after expected) (:db-after value) false))))))))
+
 (deftest-async suspended-failure-aborts
   (let [snapshot (cold/snapshot-db! (fixture true))
         fail? (atom true)
