@@ -167,7 +167,8 @@
    one are not called for this update."
   [connection commit-db]
   (try
-    (reset! connection commit-db)
+    ;; A connection released meanwhile stays released.
+    (swap! (:wrapped-atom connection) #(if (= :released %) % commit-db))
     (catch #?(:clj Throwable :cljs :default) error
       ;; Only a failure AFTER the value was set is a watch's. If the connection
       ;; does not hold the committed db (a validator on the wrapped atom refused
@@ -183,6 +184,40 @@
                     :error error})
         (catch #?(:clj Throwable :cljs :default) _ nil))))
   nil)
+
+#?(:clj
+   (defn rebuild-secondary-indices!
+     "Rebuild each index of `idents`, shown as :building, from the primary index.
+      Runs in the background, through `writer`."
+     [writer idents]
+     (doseq [ident idents]
+       (log/trace :datahike/secondary-index-backfill {:ident ident})
+       (go
+         ;; The delta journal that covered transactions
+         ;; after the stored boundary died with the
+         ;; previous process. Re-anchor the boundary at
+         ;; this head first so the scan picks those
+         ;; datoms up from the primary index; only
+         ;; transactions after this point are journaled.
+         (let [reset-result (<! (-dispatch! writer
+                                            {:op 'reset-secondary-index-build-boundary!
+                                             :args [ident]}))
+               build-result (if (map? reset-result)
+                              (<! (-dispatch! writer
+                                              {:op 'build-secondary-index!
+                                               :args [ident]}))
+                              reset-result)]
+           (if-not (map? build-result)
+             (log/warn :datahike/secondary-index-recovery-failed
+                       {:ident ident :error build-result})
+             (let [install-result
+                   (<! (-dispatch! writer
+                                   {:op 'install-secondary-index!
+                                    :args [build-result]}))]
+               (when-not (map? install-result)
+                 (log/warn :datahike/secondary-index-recovery-failed
+                           {:ident ident :error install-result})
+                 (w/finish-secondary-index-build! build-result)))))))))
 
 (defn- publish-fast-forward!
   "Install the head a fast-forward has written and tell the commit listeners.
@@ -364,7 +399,10 @@
         ;; Reports handed to the commit loop that it has not finished with. An
         ;; exclusive writer owes no commit-done signals, so this is what a
         ;; fast-forward waits on.
-        uncommitted                 (atom 0)]
+        uncommitted                 (atom 0)
+        ;; A fast-forward that found transactions before it in the retry queue.
+        ;; Taken once those are through, before anything submitted after it.
+        deferred                    (atom nil)]
     [transaction-queue commit-queue
      (#?(:clj thread-try :cljs try)
       S
@@ -470,6 +508,9 @@
                                        (<! (timeout (+ (* backoff (bit-shift-left 1 (min 16 (dec n))))
                                                        (rand-int (inc backoff))))))
                                      inv))
+                                 (when-let [inv @deferred]
+                                   (reset! deferred nil)
+                                   inv)
                                  (<?- transaction-queue))]
                       (do
                         (when (> (count transaction-queue-buffer) (* 0.9 transaction-queue-size))
@@ -489,6 +530,9 @@
                                     old)
                               needs-reload? (or drain? needs-reload?)
                               pending (if drain? 0 pending)
+                              ;; Transactions submitted before it lost their
+                              ;; batch to a head conflict: they go first.
+                              defer? (and fast-forward? (pos? (count retry-queue-buffer)))
                               ;; The invocation remains owned here while the
                               ;; prior speculative batch drains completely.
                               ;; SHARED: another process may have committed
@@ -523,7 +567,7 @@
                               ;; the head; the rest chain onto it, exactly as the
                               ;; streaming path chains onto :db-after. See
                               ;; MAX_SHARED_WRITER_BATCH for why that is sound.
-                              old (if (or (not shared?) (not needs-reload?))
+                              old (if (or (not shared?) (not needs-reload?) defer?)
                                     old
                                     (try (let [reloaded (<?- (w/reload-branch-head old false))]
                                            #?(:clj (if avet-runtime
@@ -543,6 +587,7 @@
                                                      (close! commit-queue)
                                                      (close! commit-done)
                                                      (close! retry-queue)
+                                                     (some-> @deferred :callback (put! e))
                                                      (fail-queued-invocations! transaction-queue e)
                                                      (fail-queued-invocations! retry-queue e)
                                                      (throw e)))
@@ -589,7 +634,7 @@
                                       ;; also the more useful one, so the
                                       ;; unknown-op check below is skipped rather
                                       ;; than delivering a second error nobody sees.
-                                      (if reload-failed?
+                                      (if (or reload-failed? defer?)
                                         :error
                                         (do
                                           ;; The op has to be NAMED before it is
@@ -680,6 +725,7 @@
                                                   (close! commit-queue)
                                                   (close! commit-done)
                                                   (close! retry-queue)
+                                                  (some-> @deferred :callback (put! e))
                                                   (fail-queued-invocations! transaction-queue e)
                                                   (fail-queued-invocations! retry-queue e)
                                                   (throw e)))
@@ -693,17 +739,32 @@
                                 ;; reload when the previous batch has drained.
                                 (recur @(:wrapped-atom connection) true 0)
 
+                                defer?
+                                (do (reset! deferred invocation)
+                                    (recur old needs-reload? pending))
+
                                 ;; Writes the head itself, so nothing may be
                                 ;; applied before it has finished.
-                                fast-forward?
+                                (and fast-forward? (not= res :error))
                                 (let [v (<! res)
                                       moved? (and (map? v)
                                                   (not (identical? (:db-before v) (:db-after v))))
                                       publish-error (when moved?
                                                       (publish-fast-forward! connection v))]
+                                  ;; As after a commit that failed: no later
+                                  ;; operation may build on a head that is not
+                                  ;; known. What is queued finds the queues closed.
+                                  (when (= :fast-forward/outcome-unknown (:type (ex-data v)))
+                                    (log/error :datahike/writer-shutdown {:error v})
+                                    (reset! writer-down? true)
+                                    (close! commit-queue)
+                                    (close! transaction-queue)
+                                    (close! commit-done)
+                                    (close! retry-queue))
                                   (put! callback
                                         (cond
                                           publish-error publish-error
+                                          moved? (with-meta v nil)
                                           (nil? v)
                                           (ex-info "The fast-forward failed in a way that could not be reported."
                                                    {:type :writer-no-result :op op})
@@ -714,6 +775,9 @@
                                                     :op op
                                                     :error v})
                                           :else v))
+                                  #?(:clj (when moved?
+                                            (rebuild-secondary-indices!
+                                             (get-in v [:db-after :writer]) (::w/rebuild (meta v)))))
                                   (cond
                                     (not moved?) (recur old needs-reload? pending)
                                     shared? (recur (:db-after v) true 0)

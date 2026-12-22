@@ -1,6 +1,10 @@
 (ns datahike.test.fast-forward-test
-  (:require [clojure.test :refer [deftest is testing]]
+  (:require [clojure.core.async :as async]
+            [clojure.test :refer [deftest is testing]]
             [datahike.api :as d]
+            [datahike.gc :as gc]
+            [datahike.gc-roots :as roots]
+            [datahike.index.secondary :as sec]
             [datahike.tx-preds :as txp]
             [datahike.versioning :as v]
             [konserve.core :as k])
@@ -241,3 +245,218 @@
         (is (= 2001 (count (names @again))))
         (d/transact again [{:name "more"}])
         (is (= 2002 (count (names @again))))))))
+
+(defn- answer
+  "The value of a promise, its error, or ::timed-out."
+  [p]
+  (try (deref p 15000 ::timed-out) (catch Throwable e e)))
+
+(defn- with-paused-pred*
+  "Call `f` with a promise that is delivered when a write for which `pause?`
+   holds reaches the predicates, and with a function that lets it go on. Given an
+   error, that function rejects the write with it."
+  [config pause? f]
+  (let [store-id (get-in config [:store :id]) entered (promise) release (promise)]
+    (txp/register-tx-pred! store-id
+                           (fn [report]
+                             (when (pause? report)
+                               (deliver entered true)
+                               (when-let [e @release] (throw e)))))
+    (try (f entered #(deliver release %))
+         (finally (deliver release nil)
+                  (txp/unregister-tx-pred! store-id)))))
+
+(defn- fast-forward? [report] (contains? (:datahike/tx-ops report) :db/fast-forward))
+
+(deftest a-released-connection-does-not-overwrite-its-successor
+  (let [config (cfg :file :exclusive)]
+    (d/create-database config)
+    (let [conn (d/connect config)]
+      (d/transact conn [{:name "a"}])
+      (d/branch! conn :db :feature)
+      (with-branch [feature config :feature]
+        (d/transact feature [{:name "b"}]))
+      (with-paused-pred* config fast-forward?
+        (fn [entered go-on!]
+          (let [ff (v/fast-forward! conn :feature {:sync? false})]
+            (is (true? (deref entered 15000 false)))
+            (d/release conn)
+            (with-branch [successor config :db]
+              (d/transact successor [{:name "successor"}])
+              (go-on! nil)
+              (is (= :datahike/head-conflict (:type (ex-data (answer ff)))))
+              (is (= :connection-has-been-released (error-type #(deref conn))))
+              (d/transact successor [{:name "more"}])
+              (is (= #{"a" "successor" "more"} (names @successor))))))))
+    (with-branch [conn config :db]
+      (is (= #{"a" "successor" "more"} (names @conn))))
+    (d/delete-database config)))
+
+(defn- failing-head-write
+  "`k/assoc` that reports a failure for the next write to `:db`, after having
+   performed it if `lands?`."
+  [lands?]
+  (let [original k/assoc failed? (atom false)]
+    (fn [store key & args]
+      (if (and (= :db key) (compare-and-set! failed? false true))
+        (async/go (when lands? (async/<! (apply original store key args)))
+                  (ex-info "connection reset" {:type ::reset}))
+        (apply original store key args)))))
+
+(deftest an-uncertain-head-write
+  (doseq [ownership [:shared :exclusive]]
+    (testing (str ownership)
+      (let [config (cfg :memory ownership)]
+        (with-db [conn config]
+          (d/transact conn [{:name "a"}])
+          (d/branch! conn :db :feature)
+          (with-branch [feature config :feature]
+            (d/transact feature [{:name "b"}])
+            (testing "that landed is a success"
+              (with-redefs [k/assoc (failing-head-write true)]
+                (is (= (d/commit-id @feature)
+                       (d/commit-id (:db-after (d/fast-forward! conn :feature))))))
+              (d/transact conn [{:name "main"}])
+              (is (= #{"a" "b" "main"} (names @conn))))
+            (testing "that cannot be confirmed stops the writer"
+              (d/branch! conn :db :other)
+              (with-branch [other config :other]
+                (d/transact other [{:name "c"}])
+                (with-redefs [k/assoc (failing-head-write false)]
+                  (let [ff (v/fast-forward! conn :other {:sync? false})
+                        queued (d/transact! conn [{:name "queued"}])]
+                    (is (= :fast-forward/outcome-unknown (:type (ex-data (answer ff)))))
+                    (is (instance? Throwable (answer queued)))))
+                (is (= :writer-shut-down
+                       (error-type #(d/transact conn [{:name "late"}]))))))))))))
+
+(deftest the-target-survives-a-collection
+  (let [config (cfg :file :shared)]
+    (with-db [conn config]
+      (d/transact conn [{:name "a"}])
+      (d/branch! conn :db :feature)
+      (with-branch [feature config :feature]
+        (d/transact feature (mapv #(hash-map :name (str "n" %)) (range 2000)))
+        (let [target (d/commit-id @feature)]
+          (with-paused-pred* config fast-forward?
+            (fn [entered go-on!]
+              (let [ff (v/fast-forward! conn target {:sync? false})]
+                (is (true? (deref entered 15000 false)))
+                (d/transact feature (mapv #(hash-map :name (str "m" %)) (range 2000)))
+                (Thread/sleep 5)
+                @(d/gc-storage feature (java.util.Date.) {:min-age-ms 0})
+                (go-on! nil)
+                (is (= target (d/commit-id (:db-after (answer ff))))))))
+          (is (some? (k/get (:store @conn) target nil {:sync? true})))
+          (is (= {} (roots/roots (:store @conn) {:sync? true})) "the root is released")
+          (with-redefs [gc/cutoff-collections (constantly {:active 1 :generation 1})]
+            (is (= :fast-forward/gc-running (error-type #(d/fast-forward! conn :feature))))
+            (is (= {} (roots/roots (:store @conn) {:sync? true}))))))
+      (d/release conn)
+      (with-branch [again config :db]
+        (is (= 2001 (count (names @again))))))))
+
+(deftest queued-fast-forwards-are-answered-when-the-writer-stops
+  (doseq [ownership [:shared :exclusive]]
+    (let [config (cfg :memory ownership)]
+      (d/create-database config)
+      (let [conn (d/connect config)]
+        (d/transact conn [{:name "a"}])
+        (d/branch! conn :db :feature)
+        (with-branch [feature config :feature]
+          (d/transact feature [{:name "b"}]))
+        (with-paused-pred* config #(seq (:tx-data %))
+          (fn [entered go-on!]
+            (let [tx (d/transact! conn [{:name "rejected"}])
+                  _ (is (true? (deref entered 15000 false)))
+                  ffs (mapv (fn [_] (v/fast-forward! conn :feature {:sync? false})) (range 2))]
+              (d/release conn)
+              (go-on! (ex-info "no" {:type ::refused}))
+              (is (= ::refused (:type (ex-data (answer tx)))))
+              (is (every? #(instance? Throwable (answer %)) ffs)))))
+        (d/delete-database config)))))
+
+(deftest goes-after-a-transaction-that-is-retried
+  (let [config (cfg :memory :shared)]
+    (with-db [conn config]
+      (d/transact conn [{:name "a"}])
+      (d/branch! conn :db :feature)
+      (with-branch [feature config :feature]
+        (d/transact feature [{:name "b"}]))
+      (let [original k/assoc
+            store (:store @conn)
+            raced? (atom false)]
+        (with-redefs [k/assoc (fn [s key & args]
+                                (when (and (= :db key) (compare-and-set! raced? false true))
+                                  (original store :db (k/get store :db nil {:sync? true})
+                                            {:sync? true}))
+                                (apply original s key args))]
+          (let [tx (d/transact! conn [{:name "main"}])
+                ff (v/fast-forward! conn :feature {:sync? false})
+                later (d/transact! conn [{:name "later"}])]
+            (is (map? (answer tx)))
+            (is (= :fast-forward/diverged (:type (ex-data (answer ff)))))
+            (is (map? (answer later)))
+            (is @raced?)
+            (is (= #{"a" "main" "later"} (names @conn)))))))))
+
+(deftest a-tiered-store-is-asked-for-the-current-branch
+  (let [id (random-uuid)
+        config {:store {:backend :tiered :id id
+                        :frontend-config {:backend :memory :id id}
+                        :backend-config {:backend :file :id id
+                                         :path (str (System/getProperty "java.io.tmpdir")
+                                                    "/dh-fast-forward-" id)}}
+                :schema-flexibility :read}]
+    (with-db [conn config]
+      (d/transact conn [{:name "a"}])
+      (d/branch! conn :db :feature)
+      (with-branch [feature config :feature]
+        (d/transact feature [{:name "b"}])
+        (let [frontend (:frontend-store (:store @conn))
+              stale (k/get (:store @conn) :feature nil {:sync? true})]
+          (d/transact feature [{:name "c"}])
+          ;; as if another process had written the second transaction
+          (k/assoc frontend :feature stale {:sync? true})
+          (d/fast-forward! conn :feature)
+          (is (= (d/commit-id @feature) (d/commit-id @conn)))
+          (is (= #{"a" "b" "c"} (names @conn))))))))
+
+(defrecord RebuiltIndex [attrs values]
+  sec/ISecondaryIndex
+  (-search [_ _ _] nil)
+  (-estimate [_ _] 0)
+  (-can-order? [_ _ _] false)
+  (-slice-ordered [_ _ _ _ _ _] nil)
+  (-indexed-attrs [_] attrs)
+  (-transact [this {:keys [datom added?]}]
+    (assoc this :values ((if added? conj disj) values (:v datom)))))
+
+(sec/register-index-type! :test/fast-forward-rebuilt
+                          (fn [config _db] (->RebuiltIndex (set (:attrs config)) #{})))
+
+(deftest rebuilds-indexes-that-are-not-stored
+  (let [config (cfg :memory :exclusive)
+        ready? (fn [conn]
+                 (loop [n 500]
+                   (let [status (get-in @conn [:schema :idx/names :db.secondary/status])]
+                     (cond (= :ready status) true
+                           (zero? n) status
+                           :else (do (Thread/sleep 10) (recur (dec n)))))))
+        indexed (fn [conn] (:values (get-in @conn [:secondary-indices :idx/names])))]
+    (with-db [conn config]
+      (d/transact conn [{:db/ident :name :db/valueType :db.type/string
+                         :db/cardinality :db.cardinality/one}
+                        {:db/ident :idx/names
+                         :db.secondary/type :test/fast-forward-rebuilt
+                         :db.secondary/attrs [:name]}])
+      (d/transact conn [{:name "a"}])
+      (is (true? (ready? conn)))
+      (d/branch! conn :db :feature)
+      (with-branch [feature config :feature]
+        (is (true? (ready? feature)))
+        (d/transact feature [{:name "b"}])
+        (d/fast-forward! conn :feature)
+        (d/transact conn [{:name "c"}])
+        (is (true? (ready? conn)))
+        (is (= #{"a" "b" "c"} (names @conn) (indexed conn)))))))

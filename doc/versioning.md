@@ -232,7 +232,17 @@ turn.
 - If `:db` has a commit that `:feature` does not contain, nothing changes and the
   call fails with `:type :fast-forward/diverged`. Merge instead.
 - The call is ordered with the transactions of the connection. If another process
-  moves the branch meanwhile, it fails with `:type :datahike/head-conflict`.
+  moves the branch meanwhile, it fails with `:type :datahike/head-conflict`. As for
+  transactions, a store without conditional writes cannot detect this.
+- If writing the head fails and it is unclear whether it took effect, the error has
+  `:type :fast-forward/outcome-unknown` and the writer shuts down, as after a failed
+  commit. Release and reconnect.
+- It is refused while a garbage collection with a cutoff runs in the same process
+  (`:type :fast-forward/gc-running`). Do not run one in another process at the same
+  time: it may collect a target that its branch has already left.
+- It is refused on a store that is served to replicas over Kabel (`:type
+  :fast-forward/replicated-store`): they are sent what is written, and a
+  fast-forward writes only the branch head. Merge instead.
 - Listeners are told, but there are no datoms to report: `listen` gets a report with
   empty `:tx-data`, and `listen-commits` an event with `:fast-forward? true`. Code
   that maintains something derived from the datoms has to compare `:db-before` with

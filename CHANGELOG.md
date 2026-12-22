@@ -11,7 +11,8 @@ When something is added, it's typically marked *Experimental*. When the API cont
   of its ancestors. The commit keeps its id and no new commit is written, where
   `merge-db` and `force-branch!` always write one. It goes through the writer,
   so open connections and listeners see it. See
-  [Fast-forward](doc/versioning.md#fast-forward). (0.8.NNNN, [#1298])
+  [Fast-forward](doc/versioning.md#fast-forward). Not available on a store that is
+  served to Kabel replicas. (0.8.NNNN, [#1298])
 
 - Async `commit-as-db`, `branch-as-db` and branch history now await cold schema metadata, enabling immutable snapshot reads on async-only stores such as IndexedDB. (0.8.NNNN, [#1291])
 
