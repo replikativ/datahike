@@ -18,6 +18,8 @@
             [cljs.nodejs :as nodejs]
             ;; Sibling test namespaces — included so `bb node-cljs-test`
             ;; covers them too.
+            [datahike.test.datom-test]
+            [datahike.test.filter-test]
             [datahike.test.index-test]
             [datahike.test.cljs-tiered-storage-test]
             [datahike.test.cljs-pattern-scan-test]
@@ -1055,6 +1057,8 @@
                'datahike.test.migrate-fault-node-test
                'datahike.test.migrate-import-source-node-test
                'datahike.test.nodejs-test
+               'datahike.test.datom-test
+               'datahike.test.filter-test
                'datahike.test.index-test
                'datahike.test.cljs-tiered-storage-test
                'datahike.test.cljs-pattern-scan-test

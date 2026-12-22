@@ -1,6 +1,10 @@
 (ns datahike.test.dependency-tracking-test
   (:require #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
+            [clojure.core.async :refer [<! go]]
+            [datahike.test.async #?(:clj :refer :cljs :refer-macros) [await-api deftest-async]]
+            #?(:cljs [konserve.node-filestore])
+            [datahike.migrate.fs :as fs]
             [datahike.core :as dc]
             [datahike.api :as d]
             [datahike.dependency-tracking :as deps]))
@@ -303,69 +307,73 @@
         (is (= #{1} (set (d/q '[:find [?v ...] :where [10000 :meta/flag ?v]]
                               (d/history after-purge)))))))))
 
-#?(:clj
-   (deftest native-writer-publication-preserves-only-unaffected-tokens
-     (let [config {:store {:backend :memory :id (random-uuid)}
-                   :schema-flexibility :write :keep-history? true}]
-       (d/create-database config)
-       (let [conn (d/connect config)]
-         (try
-           (d/transact conn [{:db/ident :meta/flag :db/valueType :db.type/long
-                              :db/cardinality :db.cardinality/one}
-                             {:db/ident :row/value :db/valueType :db.type/long
-                              :db/cardinality :db.cardinality/one}
-                             {:db/id 10000 :meta/flag 0 :row/value 0}])
-           (let [report (d/transact conn {:tx-data []
-                                          :tx-options {:track-dependencies {::catalog selector}}})
-                 captured (deps/token (:db-after report) ::catalog)]
-             (is (some? captured))
-             (is (true? (deps/valid? captured @conn ::catalog)))
-             (d/transact conn [[:db/add 10000 :row/value 1]])
-             (is (true? (deps/valid? captured @conn ::catalog)))
-             (is (thrown? Exception
-                          (d/transact conn [[:db/add 10000 :meta/flag 1]
-                                            [:db/add 10000 :row/value "invalid"]])))
-             (is (true? (deps/valid? captured @conn ::catalog)))
-             (let [seen (atom [])
-                   observe (fn [txdb] (swap! seen conj (deps/token txdb ::catalog)) [])]
-               (d/transact conn [[:db.fn/call observe]
-                                 [:db/add 10000 :meta/flag 2]
-                                 [:db.fn/call observe]])
-               (is (= 2 (count @seen)))
-               (is (identical? captured (first @seen)))
-               (is (not (identical? (first @seen) (second @seen))))
-               (is (identical? (second @seen) (deps/token @conn ::catalog))))
-             (is (false? (deps/valid? captured @conn ::catalog)))
-             (is (some? (deps/token @conn ::catalog))))
-           (finally (d/release conn) (d/delete-database config)))))))
+(defn- connect [config]
+  #?(:clj (d/connect config)
+     :cljs (d/connect config {:sync? false})))
 
-#?(:clj
-   (deftest reconnect-does-not-restore-runtime-tokens
-     (let [^java.nio.file.Path directory
-           (java.nio.file.Files/createTempDirectory
-            "datahike-dependency-token-" (make-array java.nio.file.attribute.FileAttribute 0))
-           config {:store {:backend :file :id (random-uuid) :path (str directory "/store")}
-                   :schema-flexibility :write}
-           open-conn (atom nil)]
-       (try
-         (d/create-database config)
-         (let [conn (d/connect config)]
-           (reset! open-conn conn)
-           (d/transact conn [{:db/ident :meta/flag :db/valueType :db.type/long
-                              :db/cardinality :db.cardinality/one}
-                             {:db/id 10000 :meta/flag 7}])
-           (d/transact conn {:tx-data [] :tx-options {:track-dependencies {::catalog selector}}})
-           (let [captured (deps/token @conn ::catalog)]
-             (is (some? captured))
-             (d/release conn)
-             (reset! open-conn nil)
-             (let [reopened (d/connect config)]
-               (reset! open-conn reopened)
-               (is (not (identical? conn reopened)))
-               (is (= 7 (:meta/flag (d/entity @reopened 10000))))
-               (is (nil? (deps/token @reopened ::catalog)))
-               (is (false? (deps/valid? captured @reopened ::catalog))))))
-         (finally
-           (when-let [conn @open-conn] (d/release conn))
-           (when (d/database-exists? config) (d/delete-database config))
-           (java.nio.file.Files/deleteIfExists directory))))))
+(defn- transact [conn tx]
+  #?(:clj (d/transact conn tx)
+     :cljs (d/transact! conn tx)))
+
+(deftest-async native-writer-publication-preserves-only-unaffected-tokens
+  (let [config {:store {:backend :memory :id (random-uuid)}
+                :schema-flexibility :write :keep-history? true}]
+    (await-api (d/create-database config))
+    (let [conn (await-api (connect config))]
+      (try
+        (await-api (transact conn [{:db/ident :meta/flag :db/valueType :db.type/long
+                                    :db/cardinality :db.cardinality/one}
+                                   {:db/ident :row/value :db/valueType :db.type/long
+                                    :db/cardinality :db.cardinality/one}
+                                   {:db/id 10000 :meta/flag 0 :row/value 0}]))
+        (let [report (await-api (transact conn {:tx-data []
+                                                :tx-options {:track-dependencies {::catalog selector}}}))
+              captured (deps/token (:db-after report) ::catalog)]
+          (is (some? captured))
+          (is (true? (deps/valid? captured @conn ::catalog)))
+          (await-api (transact conn [[:db/add 10000 :row/value 1]]))
+          (is (true? (deps/valid? captured @conn ::catalog)))
+          (is (thrown? #?(:clj Exception :cljs js/Error)
+                       (await-api (transact conn [[:db/add 10000 :meta/flag 1]
+                                                  [:db/add 10000 :row/value "invalid"]]))))
+          (is (true? (deps/valid? captured @conn ::catalog)))
+          (let [seen (atom [])
+                observe (fn [txdb] (swap! seen conj (deps/token txdb ::catalog)) [])]
+            (await-api (transact conn [[:db.fn/call observe]
+                                       [:db/add 10000 :meta/flag 2]
+                                       [:db.fn/call observe]]))
+            (is (= 2 (count @seen)))
+            (is (identical? captured (first @seen)))
+            (is (not (identical? (first @seen) (second @seen))))
+            (is (identical? (second @seen) (deps/token @conn ::catalog))))
+          (is (false? (deps/valid? captured @conn ::catalog)))
+          (is (some? (deps/token @conn ::catalog))))
+        (finally (d/release conn) (await-api (d/delete-database config)))))))
+
+(deftest-async reconnect-does-not-restore-runtime-tokens
+  (let [config {:store {:backend :file :id (random-uuid)
+                        :path (fs/temp-store-path! "datahike-dependency-token-")}
+                :schema-flexibility :write}
+        open-conn (atom nil)]
+    (try
+      (await-api (d/create-database config))
+      (let [conn (await-api (connect config))]
+        (reset! open-conn conn)
+        (await-api (transact conn [{:db/ident :meta/flag :db/valueType :db.type/long
+                                    :db/cardinality :db.cardinality/one}
+                                   {:db/id 10000 :meta/flag 7}]))
+        (await-api (transact conn {:tx-data [] :tx-options {:track-dependencies {::catalog selector}}}))
+        (let [captured (deps/token @conn ::catalog)]
+          (is (some? captured))
+          (d/release conn)
+          (reset! open-conn nil)
+          (let [reopened (await-api (connect config))]
+            (reset! open-conn reopened)
+            (is (not (identical? conn reopened)))
+            (is (= 7 (:meta/flag (d/entity @reopened 10000))))
+            (is (nil? (deps/token @reopened ::catalog)))
+            (is (false? (deps/valid? captured @reopened ::catalog))))))
+      (finally
+        (when-let [conn @open-conn] (d/release conn))
+        (when (await-api (d/database-exists? config))
+          (await-api (d/delete-database config)))))))

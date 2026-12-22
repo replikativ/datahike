@@ -86,6 +86,7 @@
        (-nth [this i not-found] (nth-datom this i not-found))
 
        IAssociative
+       (-contains-key? [_ k] (contains? #{:e :a :v :tx :added} k))
        (-assoc [d k v] (assoc-datom d k v))
 
        IPrintWithWriter
@@ -234,7 +235,7 @@
      :cljs (- a b)))
 
 (defn boolean-cmp [a b]
-  #?(:clj  (Boolean/compare ^Boolean a ^Boolean b)
+  #?(:jolt (compare a b) :clj  (Boolean/compare ^Boolean a ^Boolean b)
      :cljs (- a b)))
 
 (comment
@@ -290,7 +291,8 @@
 
 (defn cmp-attr-quick [a1 a2]
   ;; either both are keywords or both are strings
-  #?(:cljs
+  #?(:jolt (compare a1 a2)
+     :cljs
      (if (keyword? a1)
        (-compare a1 a2)
        (garray/defaultCompare a1 a2))

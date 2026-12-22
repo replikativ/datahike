@@ -15,6 +15,13 @@
                      [datahike.audit :as audit]
                      [datahike.index.audit :as idx-audit]
                      [konserve.core :as k])
+     ;; The hitchhiker-tree index is JVM-only; Jolt reads :clj branches too.
+     :jolt (:require [clojure.test :as t :refer [is deftest testing]]
+                     [datahike.api :as d]
+                     [datahike.audit :as audit]
+                     [datahike.datom :as dd]
+                     [datahike.index.audit :as idx-audit]
+                     [konserve.core :as k])
      :clj  (:require [datahike.index.hitchhiker-tree]
                      [clojure.test :as t :refer [is deftest testing]]
                      [datahike.api :as d]

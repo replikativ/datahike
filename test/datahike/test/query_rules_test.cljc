@@ -1130,7 +1130,10 @@
       (is (= #{[true] [false]}
              (d/q '[:find ?shape :in $ % ?inspect :where (r 1 ?v) [(?inspect ?v) ?shape]]
                   [[1 :a [1]] [1 :b '(1)]] rules vector?)))
-      #?(:clj
+      ;; Jolt has no boxed Long: equal numbers are identical, so the
+      ;; two values cannot be told apart there.
+      #?(:jolt nil
+         :clj
          (let [a (Long. 1024) b (Long. 1024)]
            (doseq [source [[[1 :a a] [1 :b b]]
                            (d/db-with (db/empty-db) [[:db/add 1 :a a] [:db/add 1 :b b]])]]

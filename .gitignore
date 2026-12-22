@@ -39,6 +39,8 @@ npm-package/karma.conf.js
 .#*
 /.gitold/COMMIT_EDITMSG
 .cpcache
+# Jolt's classpath cache
+.jolt/
 lsp/
 .calva/
 out/
