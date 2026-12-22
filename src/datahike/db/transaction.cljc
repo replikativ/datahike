@@ -1769,36 +1769,72 @@
          (recur (next attrs) (conj values value)))
        values))))
 
+(defn- tuple-changes [report eid tuple current value]
+  ;; Recorded composites supply dates only when their values agree with the
+  ;; sources. When replaying a replacement its assertion also dates the
+  ;; implicit retraction if no matching retraction was supplied.
+  (let [recorded (get-in (::recorded-tuples report) [eid tuple])
+        asserted (get recorded true)
+        removed (get recorded false)
+        add-tx (when (and asserted (= value (:v asserted))) (datom-tx asserted))
+        retract-tx (if (and removed (= current (:v removed))) (datom-tx removed) add-tx)
+        ;; One upsert already handles a replacement. For a handoff, release
+        ;; every old identity first, independently of queue iteration order.
+        release? (and current
+                      (or (nil? value)
+                          (and (> (count (::queued-tuples report)) 1)
+                               (dbu/is-attr? (:db-after report) tuple :db/unique))))]
+    [(when release? (cond-> ^::internal [:db/retract eid tuple current]
+                      retract-tx (conj retract-tx)))
+     (when value (cond-> ^::internal [:db/add eid tuple value]
+                   add-tx (conj add-tx)))]))
+
 (defn flush-tuples
-  "Emit only changed composite values. Generated operations carry ::internal
-   so ordinary input still cannot write a derived attribute directly."
+  "Derive changed values from the same snapshot, then release superseded
+   identities before checking new owners. Only generated ops are internal."
   #?(:cljs ([report] (flush-tuples report nil)))
   ([report #?@(:cljs [opts])]
-   (let [db (:db-after report)]
-     (reduce-map-entries
-      (fn [entities eid values]
-        (reduce-map-entries
-         (fn [entities tuple value]
-           (async+sync
-            #?(:clj true :cljs (nil? opts))
-            (let [value (if (= ::rebuild value)
-                          (pa/await (rebuild-tuple db eid tuple #?@(:cljs [opts])))
-                          value)
-                  value (when-not (every? nil? value) value)
-                  current (pa/await (first-attribute-value db eid tuple #?@(:cljs [opts])))]
-              (if (= value current)
-                entities
-                ;; Recorded composites are evidence for the transaction id only.
-                ;; Never let a stale value override the sources or create a fact.
-                (let [recorded (get-in (::recorded-tuples report) [eid tuple (some? value)])
-                      op (if value
-                           ^::internal [:db/add eid tuple value]
-                           ^::internal [:db/retract eid tuple current])]
-                  (conj entities (cond-> op
-                                   (and recorded (= (:v recorded) (or value current)))
-                                   (conj (datom-tx recorded)))))))))
-         entities values #?@(:cljs [opts])))
-      [] (::queued-tuples report) #?@(:cljs [opts])))))
+   (async+sync
+    #?(:clj true :cljs (nil? opts))
+    (let [db (:db-after report)
+          [removals additions]
+          (pa/await
+           (reduce-map-entries
+            (fn [ops eid values]
+              (reduce-map-entries
+               (fn [[removals additions :as ops] tuple value]
+                 (async+sync
+                  #?(:clj true :cljs (nil? opts))
+                  (let [value (if (= ::rebuild value)
+                                (pa/await (rebuild-tuple db eid tuple #?@(:cljs [opts])))
+                                value)
+                        value (when-not (every? nil? value) value)
+                        current (pa/await (first-attribute-value db eid tuple #?@(:cljs [opts])))]
+                    (if (= value current)
+                      ops
+                      (let [[remove-op add-op] (tuple-changes report eid tuple current value)]
+                        [(cond-> removals remove-op (conj remove-op))
+                         (cond-> additions add-op (conj add-op))])))))
+               ops values #?@(:cljs [opts])))
+            [[] []] (::queued-tuples report) #?@(:cljs [opts])))]
+      (into removals additions)))))
+
+(defn- replay-tail [report ^Datom d entities]
+  ;; An EAVT snapshot can mix assertion dates in one entity. Keep collecting
+  ;; sources until the recorded composite agrees. At that point a different
+  ;; tx starts a new report, even if its txInstant was filtered out.
+  (let [following (when (= ::flush-tuples (first entities)) (second entities))
+        eid (:e d)]
+    (if (and (datom? following)
+             (or (= (datom-tx d) (datom-tx following))
+                 (and (datom-added d) (datom-added following) (= eid (:e following))
+                      (let [queued (get (::queued-tuples report) eid)]
+                        (or (empty? queued)
+                            (some (fn [[tuple value]]
+                                    (not= value (get-in (::recorded-tuples report) [eid tuple true :v])))
+                                  queued))))))
+      (next entities)
+      entities)))
 
 (defn flush-tx-meta
   "Generates add-operations for transaction meta data."
@@ -3157,30 +3193,18 @@
             (datom? entity)
             (let [[e a v tx added] entity
                   tuple? (dbu/tuple? db a)
-                  derived? (and tuple? (some? (:db/tupleAttrs (dbu/attr-schema db a))))
-                  ;; A report can interleave entities within a transaction. A
-                  ;; current EAVT copy can mix assertion times within an entity.
-                  ;; In either case wait for the sources before checking a
-                  ;; composite for uniqueness. Explicit ops keep their boundary.
-                  following (when (= ::flush-tuples (first entities)) (second entities))
-                  entities (if (and (datom? following)
-                                    (or (= tx (datom-tx following))
-                                        (and added (datom-added following) (= e (:e following)))))
-                             (next entities)
-                             entities)]
+                  derived? (and tuple? (some? (:db/tupleAttrs (dbu/attr-schema db a))))]
               (when (and added tuple? (not derived?))
                 (check-tuple db [:db/add e a v]))
-              (cond
-                derived?
-                (recur (assoc-in report [::recorded-tuples e (dbu/attr-ident db a) added] entity) entities)
-                (not added)
-                (recur (pa/await (transact-retract-datom report entity true #?@(:cljs [opts]))) entities)
-                ;; Installing a composite through a raw schema datom needs
-                ;; the same flush boundaries as an explicit schema add.
-                (= :db/tupleAttrs (dbu/attr-ident db a))
+              ;; Installing a composite through a raw schema datom needs
+              ;; the same flush boundaries as an explicit schema add.
+              (if (and added (= :db/tupleAttrs (dbu/attr-ident db a)))
                 (recur report (cons [:db/add e a v tx] entities))
-                :else
-                (recur (pa/await (transact-add report [:db/add e a v tx] #?@(:cljs [opts]))) entities)))
+                (let [report (cond
+                               derived? (assoc-in report [::recorded-tuples e (dbu/attr-ident db a) added] entity)
+                               added (pa/await (transact-add report [:db/add e a v tx] #?@(:cljs [opts])))
+                               :else (pa/await (transact-retract-datom report entity true #?@(:cljs [opts]))))]
+                  (recur report (replay-tail report entity entities)))))
 
             :else
             (log/raise "Bad entity type at " entity ", expected map or vector"

@@ -256,11 +256,15 @@
 (defn- replay-fixture [refs? tuple kind]
   (let [schema (d/db-with (basis refs?)
                           [(attribute :x) (attribute :y)
+                           ;; In a mixed-age snapshot this tuple is already
+                           ;; complete at :x while the unique one still needs :y.
+                           (attribute :a {:db/valueType :db.type/tuple :db/tupleAttrs [:x :score]})
                            (attribute tuple {:db/valueType :db.type/tuple :db/tupleAttrs [:x :y]
                                              :db/unique :db.unique/identity})])
         initial (d/with schema [{:db/id 10001 :x 1} {:db/id 10002 :x 1 :y 2}])
         src (:db-after initial)
-        changed (d/with src [[:db/retract 10001 :x 1] [:db/add 10002 :y 3]])
+        changed (d/with src (cond-> [[:db/add 10002 :y 3]]
+                              (= kind :change) (conj [:db/retract 10001 :x 1])))
         ;; Force replay to distinguish the recorded tx from the local one.
         dest (-> (if (= kind :change) src schema)
                  (d/db-with [{:db/id 10100 :score 10}])
@@ -303,3 +307,40 @@
                      (dd/datom 10003 :ab [9 9] (:max-tx dest) true)]
           {:keys [error]} (<! (attempt mode dest {:tx-data (into data duplicate)}))]
       (is (= :transact/unique (:error (ex-data error))) (str error)))))
+
+(defn- identity-replay [refs? kind]
+  (let [schema (d/db-with (basis refs?)
+                          [(attribute :x) (attribute :y)
+                           (attribute :xy {:db/valueType :db.type/tuple :db/tupleAttrs [:x :y]
+                                           :db/unique :db.unique/identity})])
+        ;; The first entity touched takes a key that the second one gives up.
+        ;; With nine owners a hash map can also reorder a descending shift.
+        src (case kind
+              :handoff (d/db-with schema [{:db/id 10001 :x 1 :y 2} {:db/id 10002 :x 5 :y 5}])
+              :shift (d/db-with schema (mapv (fn [i] {:db/id (+ 10001 i) :x 1 :y i}) (range 9)))
+              :reports schema)
+        ops (case kind
+              :handoff [[:db/add 10002 :x 1] [:db/add 10001 :x 3] [:db/add 10002 :y 2]]
+              :shift (mapv (fn [i] [:db/add (+ 10001 i) :y (inc i)]) (reverse (range 9)))
+              :reports [[:db/add 10001 :x 1]])
+        first-tx (d/with src ops)
+        second-tx (when (= kind :reports) (d/with (:db-after first-tx) [[:db/add 10001 :y 2]]))
+        data (into (:tx-data first-tx) (:tx-data second-tx))]
+    ;; Strip transaction metadata and put the destination ahead of the source.
+    [(-> src (d/db-with [[:db/add 10100 :score 10]]) (d/db-with [[:db/add 10100 :score 11]]))
+     (filterv #(<= 10001 (:e %) 10009) data)
+     (:db-after (or second-tx first-tx))]))
+
+(deftest-async replay-preserves-identity-handoffs-and-report-boundaries
+  (doseq [[refs? mode kind] (for [refs? [false true] mode modes kind [:handoff :shift :reports]]
+                              [refs? mode kind])]
+    (testing (pr-str [refs? mode kind])
+      (let [[dest data expected] (identity-replay refs? kind)
+            attr (dbu/attr-ref-or-ident dest :xy)
+            {:keys [value error]} (<! (attempt mode dest {:tx-data data}))]
+        (is (some? (:db-after value)) (str error))
+        (when-let [after (:db-after value)]
+          (is (= (recorded-facts (d/datoms expected :avet attr))
+                 (recorded-facts (<! (rows mode after :avet [attr])))))
+          (is (= (recorded-facts (d/datoms (d/history expected) :aevt attr))
+                 (recorded-facts (<! (rows mode (d/history after) :aevt [attr]))))))))))
