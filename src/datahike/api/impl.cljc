@@ -425,6 +425,9 @@
   ([conn parents tx-data tx-meta]
    (dv/merge-async! conn parents tx-data tx-meta)))
 
+(defn fast-forward! [conn target]
+  (dv/fast-forward! conn target))
+
 (defn commit-id [db]
   (dv/commit-id db))
 

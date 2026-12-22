@@ -18,7 +18,7 @@
             [konserve.utils :refer [#?(:clj async+sync) *default-sync-translation*]
              #?@(:cljs [:refer-macros [async+sync]])]
             [superv.async :refer [go-try- <?-]]
-            [clojure.core.async :refer [go <!] :as async])
+            [clojure.core.async :as async])
   #?(:clj (:import [clojure.lang IDeref IAtom IMeta ILookup IRef])))
 
 ;; connection
@@ -585,35 +585,7 @@
   [writer idents]
   #?(:clj
      (when (instance? datahike.writer.LocalWriter writer)
-       (doseq [ident idents]
-         (log/trace :datahike/secondary-index-backfill {:ident ident})
-         (go
-         ;; The delta journal that covered transactions
-         ;; after the stored boundary died with the
-         ;; previous process. Re-anchor the boundary at
-         ;; this head first so the scan picks those
-         ;; datoms up from the primary index; only
-         ;; transactions after this point are journaled.
-           (let [reset-result (<! (w/dispatch! writer
-                                               {:op 'reset-secondary-index-build-boundary!
-                                                :args [ident]}))
-                 build-result (if (map? reset-result)
-                                (<! (w/dispatch! writer
-                                                 {:op 'build-secondary-index!
-                                                  :args [ident]}))
-                                reset-result)]
-             (if-not (map? build-result)
-               (log/warn :datahike/secondary-index-recovery-failed
-                         {:ident ident :error build-result})
-               (let [install-result
-                     (<! (w/dispatch! writer
-                                      {:op 'install-secondary-index!
-                                       :args [build-result]}))]
-                 (when-not (map? install-result)
-                   (log/warn :datahike/secondary-index-recovery-failed
-                             {:ident ident :error install-result})
-                   (dsi/finish-secondary-index-build!
-                    build-result))))))))))
+       (w/rebuild-secondary-indices! writer idents))))
 
 (defn -connect-impl* [config opts]
   (async+sync (:sync? opts) *default-sync-translation*

@@ -167,7 +167,8 @@
    one are not called for this update."
   [connection commit-db]
   (try
-    (reset! connection commit-db)
+    ;; A connection released meanwhile stays released.
+    (swap! (:wrapped-atom connection) #(if (= :released %) % commit-db))
     (catch #?(:clj Throwable :cljs :default) error
       ;; Only a failure AFTER the value was set is a watch's. If the connection
       ;; does not hold the committed db (a validator on the wrapped atom refused
@@ -183,6 +184,62 @@
                     :error error})
         (catch #?(:clj Throwable :cljs :default) _ nil))))
   nil)
+
+#?(:clj
+   (defn rebuild-secondary-indices!
+     "Rebuild each index of `idents`, shown as :building, from the primary index.
+      Runs in the background, through `writer`."
+     [writer idents]
+     (doseq [ident idents]
+       (log/trace :datahike/secondary-index-backfill {:ident ident})
+       (go
+         ;; The delta journal that covered transactions
+         ;; after the stored boundary died with the
+         ;; previous process. Re-anchor the boundary at
+         ;; this head first so the scan picks those
+         ;; datoms up from the primary index; only
+         ;; transactions after this point are journaled.
+         (let [reset-result (<! (-dispatch! writer
+                                            {:op 'reset-secondary-index-build-boundary!
+                                             :args [ident]}))
+               build-result (if (map? reset-result)
+                              (<! (-dispatch! writer
+                                              {:op 'build-secondary-index!
+                                               :args [ident]}))
+                              reset-result)]
+           (if-not (map? build-result)
+             (log/warn :datahike/secondary-index-recovery-failed
+                       {:ident ident :error build-result})
+             (let [install-result
+                   (<! (-dispatch! writer
+                                   {:op 'install-secondary-index!
+                                    :args [build-result]}))]
+               (when-not (map? install-result)
+                 (log/warn :datahike/secondary-index-recovery-failed
+                           {:ident ident :error install-result})
+                 (w/finish-secondary-index-build! build-result)))))))))
+
+(defn- publish-fast-forward!
+  "Install the head a fast-forward has written and tell the commit listeners.
+   Returns an error if the connection refused the value."
+  [connection {:keys [db-before db-after]}]
+  (try
+    (publish-head! connection db-after)
+    (notify-commit-listeners!
+     connection
+     {:type :datahike/commit
+      :fast-forward? true
+      :store-id (ds/canonical-store-id (:store db-after) (get-in db-after [:config :store]))
+      :branch (get-in db-after [:config :branch])
+      :commit-id (get-in db-after [:meta :datahike/commit-id])
+      :parent-commit-ids (or (get-in db-after [:meta :datahike/parents]) #{})
+      :max-tx (:max-tx db-after)
+      :tx-count 0
+      :db-before db-before
+      :db-after db-after
+      :tx-reports []})
+    nil
+    (catch #?(:clj Throwable :cljs :default) e e)))
 
 (defn- notify-transaction-listeners!
   "A transaction listener observes an applied transaction and cannot veto it.
@@ -338,7 +395,14 @@
         ;; queueing while a loop remains to drain it, and there is no
         ;; non-destructive way to ask a core.async channel whether it is closed —
         ;; `poll!` would CONSUME an invocation to find out.
-        writer-down?                (atom false)]
+        writer-down?                (atom false)
+        ;; Reports handed to the commit loop that it has not finished with. An
+        ;; exclusive writer owes no commit-done signals, so this is what a
+        ;; fast-forward waits on.
+        uncommitted                 (atom 0)
+        ;; A fast-forward that found transactions before it in the retry queue.
+        ;; Taken once those are through, before anything submitted after it.
+        deferred                    (atom nil)]
     [transaction-queue commit-queue
      (#?(:clj thread-try :cljs try)
       S
@@ -444,18 +508,31 @@
                                        (<! (timeout (+ (* backoff (bit-shift-left 1 (min 16 (dec n))))
                                                        (rand-int (inc backoff))))))
                                      inv))
+                                 (when-let [inv @deferred]
+                                   (reset! deferred nil)
+                                   inv)
                                  (<?- transaction-queue))]
                       (do
                         (when (> (count transaction-queue-buffer) (* 0.9 transaction-queue-size))
                           (log/warn :datahike/tx-queue-pressure "Transaction queue buffer >90% full" {:count (count transaction-queue-buffer) :size transaction-queue-size}))
                         (let [install? (= op 'try-install-avet-build!)
-                              drain? (and install? (pos? pending))
+                              fast-forward? (= op 'fast-forward!)
+                              drain? (and (or install? fast-forward?) (pos? pending))
                               _ (when drain?
                                   (loop [n pending]
                                     (when (pos? n) (<! commit-done) (recur (dec n)))))
-                              old (if drain? @(:wrapped-atom connection) old)
+                              ;; An exclusive writer owes no commit-done signals.
+                              _ (when (and fast-forward? (not shared?))
+                                  (while (and (pos? @uncommitted) (not @writer-down?))
+                                    (<! (timeout 1))))
+                              old (if (or drain? (and fast-forward? (not shared?)))
+                                    @(:wrapped-atom connection)
+                                    old)
                               needs-reload? (or drain? needs-reload?)
                               pending (if drain? 0 pending)
+                              ;; Transactions submitted before it lost their
+                              ;; batch to a head conflict: they go first.
+                              defer? (and fast-forward? (pos? (count retry-queue-buffer)))
                               ;; The invocation remains owned here while the
                               ;; prior speculative batch drains completely.
                               ;; SHARED: another process may have committed
@@ -490,7 +567,7 @@
                               ;; the head; the rest chain onto it, exactly as the
                               ;; streaming path chains onto :db-after. See
                               ;; MAX_SHARED_WRITER_BATCH for why that is sound.
-                              old (if (or (not shared?) (not needs-reload?))
+                              old (if (or (not shared?) (not needs-reload?) defer?)
                                     old
                                     (try (let [reloaded (<?- (w/reload-branch-head old false))]
                                            #?(:clj (if avet-runtime
@@ -510,6 +587,7 @@
                                                      (close! commit-queue)
                                                      (close! commit-done)
                                                      (close! retry-queue)
+                                                     (some-> @deferred :callback (put! e))
                                                      (fail-queued-invocations! transaction-queue e)
                                                      (fail-queued-invocations! retry-queue e)
                                                      (throw e)))
@@ -556,7 +634,7 @@
                                       ;; also the more useful one, so the
                                       ;; unknown-op check below is skipped rather
                                       ;; than delivering a second error nobody sees.
-                                      (if reload-failed?
+                                      (if (or reload-failed? defer?)
                                         :error
                                         (do
                                           ;; The op has to be NAMED before it is
@@ -585,6 +663,13 @@
                                                             {:type :writer/unknown-op
                                                              :op op
                                                              :supported (set (keys write-fn-map))})))
+                                          ;; It would go by the connection's head,
+                                          ;; which is not the durable one here.
+                                          (when (and fast-forward?
+                                                     (or @writer-down?
+                                                         (= :released @(:wrapped-atom connection))))
+                                            (throw (ex-info "Writer is shut down; release and reconnect."
+                                                            {:type :writer-shut-down})))
                                           #?(:clj (let [report (capture/prepare-report!
                                                                 journal-owner
                                                                 (if avet-runtime
@@ -640,6 +725,7 @@
                                                   (close! commit-queue)
                                                   (close! commit-done)
                                                   (close! retry-queue)
+                                                  (some-> @deferred :callback (put! e))
                                                   (fail-queued-invocations! transaction-queue e)
                                                   (fail-queued-invocations! retry-queue e)
                                                   (throw e)))
@@ -652,6 +738,54 @@
                                 ;; pending is 0 here by the loop invariant: we only
                                 ;; reload when the previous batch has drained.
                                 (recur @(:wrapped-atom connection) true 0)
+
+                                defer?
+                                (do (reset! deferred invocation)
+                                    (recur old needs-reload? pending))
+
+                                ;; Writes the head itself, so nothing may be
+                                ;; applied before it has finished.
+                                (and fast-forward? (not= res :error))
+                                (let [v (<! res)
+                                      moved? (and (map? v)
+                                                  (not (identical? (:db-before v) (:db-after v))))
+                                      publish-error (when moved?
+                                                      (publish-fast-forward! connection v))]
+                                  ;; As after a commit that failed: no later
+                                  ;; operation may build on a head that is not
+                                  ;; known. What is queued finds the queues closed.
+                                  (when (= :fast-forward/outcome-unknown (:type (ex-data v)))
+                                    (log/error :datahike/writer-shutdown {:error v})
+                                    (reset! writer-down? true)
+                                    (close! commit-queue)
+                                    (close! transaction-queue)
+                                    (close! commit-done)
+                                    (close! retry-queue))
+                                  (put! callback
+                                        (cond
+                                          publish-error publish-error
+                                          moved? (with-meta v nil)
+                                          (nil? v)
+                                          (ex-info "The fast-forward failed in a way that could not be reported."
+                                                   {:type :writer-no-result :op op})
+                                          (= :konserve/revision-mismatch (:type (ex-data v)))
+                                          (ex-info "The branch head moved during the fast-forward, so it was not applied."
+                                                   {:type :datahike/head-conflict
+                                                    :branch (:branch (:config old))
+                                                    :op op
+                                                    :error v})
+                                          :else v))
+                                  #?(:clj (when moved?
+                                            (rebuild-secondary-indices!
+                                             (get-in v [:db-after :writer]) (::w/rebuild (meta v)))))
+                                  (cond
+                                    (not moved?) (recur old needs-reload? pending)
+                                    shared? (recur (:db-after v) true 0)
+                                    :else (recur #?(:clj (if avet-runtime
+                                                           (avet-runtime/reconcile-db! avet-runtime (:db-after v))
+                                                           (:db-after v))
+                                                    :cljs (:db-after v))
+                                                 false 0)))
 
                                 (chan? res)
                                 ;; async op, run in parallel in background, no sequential commit handling needed
@@ -722,7 +856,8 @@
                                         (recur old needs-reload? pending))
 
                                     (not shared?)
-                                    (recur (:db-after res) false 0)
+                                    (do (swap! uncommitted inc)
+                                        (recur (:db-after res) false 0))
 
                                     ;; Chain onto this transaction's db-after
                                     ;; without re-reading the head, so a batch
@@ -1031,9 +1166,10 @@
                         ;; are capped at 1024 and THROW past it; a shared batch
                         ;; is at most MAX_SHARED_WRITER_BATCH_LIMIT, which keeps
                         ;; the count within that.
-                        (when shared?
+                        (if shared?
                           (dotimes [_ (count txs)]
-                            (put! commit-done true)))
+                            (put! commit-done true))
+                          (swap! uncommitted - (count txs)))
                         (<! (timeout commit-wait-time))
                         (recur (<?- commit-queue)
                                ;; Non-throwing read, for two reasons that meet
@@ -1085,6 +1221,8 @@
                                      w/reset-secondary-index-build-boundary!])
                            ;; merge with multi-parent commit tracking
                            'merge! (with-tx-pred w/merge-writer!)
+                           ;; runs the tx-preds itself, before it writes the head
+                           'fast-forward! w/fast-forward!
                            ;; bulk import: indexes built outside, substituted here.
                            ;; NOT wrapped — its :tx-data is empty by construction,
                            ;; so a tx-pred has nothing to judge (see w/publish-built-db!)
@@ -1603,6 +1741,27 @@
         (when (map? tx-report)
           (notify-transaction-listeners! connection tx-report))
         (#?(:clj deliver :cljs put!) p tx-report)))
+    p))
+
+(defn fast-forward!
+  "Make the existing commit `target`, a commit id or a branch, the head of the
+   connection's branch. See `datahike.versioning/fast-forward!`."
+  [connection target]
+  (let [p (throwable-promise)
+        writer (:writer @(:wrapped-atom connection))
+        invocation {:op 'fast-forward! :args [target]}
+        ;; As in transact!: enqueued before returning, so that transactions
+        ;; submitted next are applied after it.
+        submitted (when (instance? LocalWriter writer) (dispatch! writer invocation))]
+    (go
+      (let [report (<! (or submitted (dispatch! writer invocation)))
+            cid #(get-in % [:meta :datahike/commit-id])]
+        ;; There are no datoms to report, but whoever follows the head through
+        ;; its listeners (the HTTP change stream does) has to learn that it moved.
+        (when (and (map? report)
+                   (not= (cid (:db-before report)) (cid (:db-after report))))
+          (notify-transaction-listeners! connection report))
+        (#?(:clj deliver :cljs put!) p report)))
     p))
 
 (defn gc-storage! [conn & args]

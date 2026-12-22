@@ -149,6 +149,7 @@
     branch-as-db "Returns DB object - use input_format='branch:NAME' instead"
     commit-as-db "Returns DB object - use input_format='commit:UUID' instead"
     merge-db! "Async variant - use merge-db (FFI calls are naturally synchronous)"
+    fast-forward! "Experimental - deferred until the API is stable"
     force-branch! "Takes DB value as input + reset-hard semantics - deferred to a follow-up PR"
     ;; Index warming (EXPERIMENTAL). A warm prefetches into the node cache of a
     ;; LIVE connection; the FFI shape connects per call and drops the cache with

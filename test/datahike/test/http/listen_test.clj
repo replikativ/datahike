@@ -165,6 +165,39 @@
           (.stop server)
           (routes/release-all! app))))))
 
+(deftest a-fast-forward-reaches-the-stream
+  (let [port (free-port)
+        store-id (random-uuid)
+        cfg {:store {:backend :memory :id store-id} :schema-flexibility :read}
+        connections (atom {})
+        app (routes/handler {:token token} {:connections connections})
+        server (run-jetty app {:host "127.0.0.1" :port port :join? false})
+        url (str "http://127.0.0.1:" port)
+        remote-peer {:backend :datahike-server :url url :token token :format :cbor}]
+    (binding [*connections* connections]
+      (d/create-database cfg))
+    (let [main (client/connect (assoc cfg :remote-peer remote-peer))]
+      (try
+        (client/transact main [{:name "a"}])
+        (client/branch! main :db :feature)
+        (let [branch (client/connect (assoc cfg :branch :feature :remote-peer remote-peer))
+              target (client/commit-id (:db-after (client/transact branch [{:name "b"}])))
+              stream (open-stream url store-id {:since (:commit-id @main)})]
+          (try
+            (let [report (client/fast-forward! main :feature)]
+              (is (= target (client/commit-id (:db-after report)) (client/commit-id @main)))
+              (is (empty? (:tx-data report))))
+            (is (= target (get-in (read-event stream) [:data :commit-id])))
+            (finally
+              (close-stream! stream)
+              (try (client/release branch) (catch Throwable _)))))
+        (finally
+          (try (client/release main) (catch Throwable _))
+          (try (client/delete-database (assoc cfg :remote-peer remote-peer))
+               (catch Throwable _))
+          (.stop server)
+          (routes/release-all! app))))))
+
 (deftest a-slow-writer-is-coalesced
   (let [store-id (random-uuid)
         cfg {:store {:backend :memory :id store-id} :schema-flexibility :read}
