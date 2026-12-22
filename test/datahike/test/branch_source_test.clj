@@ -39,7 +39,7 @@
         thread (Thread/currentThread)
         calls (atom 0)
         acting? (atom false)]
-    (with-redefs [ds/config->stored
+    (with-redefs [ds/config->stored ; for the root, then for the head
                   (fn [config]
                     (when (and (identical? thread (Thread/currentThread))
                                (not @acting?)
@@ -157,3 +157,25 @@
                          (d/release taken))))
           (is (= :branch-already-exists (error-type #(d/branch! conn :db :taken))))
           (is (= #{"a" "b" "theirs"} (names config :taken))))))))
+
+(deftest commits-copied-from-another-store
+  (with-db* (file-store (random-uuid))
+    (fn [source _]
+      (d/transact source [{:name "a"}])
+      (with-db* (file-store (random-uuid))
+        (fn [conn config]
+          (let [copy! (fn []
+                        (doseq [key (map :key (k/keys (:store @source) {:sync? true}))
+                                :when (uuid? key)]
+                          (k/assoc (:store @conn) key
+                                   (k/get (:store @source) key nil {:sync? true}) {:sync? true}))
+                        (d/commit-id @source))]
+            (testing "can be branched from, and the branch opened here"
+              (d/branch! conn (copy!) :theirs)
+              (is (= #{"a"} (names config :theirs))))
+            (testing "can be fast-forwarded to, and the branch opened again"
+              (d/transact source [{:name "b"}])
+              (let [theirs (d/connect (assoc config :branch :theirs))]
+                (d/fast-forward! theirs (copy!))
+                (d/release theirs {:sync? true}))
+              (is (= #{"a" "b"} (names config :theirs))))))))))

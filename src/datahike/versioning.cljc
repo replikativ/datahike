@@ -332,12 +332,8 @@
                                 ;; them requires no adapter, so CLJS must preserve
                                 ;; generations produced by a JVM writer too.
                                 branched-sec-keys (not-empty sec-keys)
-                                ;; A head written before `ds/config->stored` still
-                                ;; holds its writer's store config; the new branch's
-                                ;; record does not copy it.
                                 updated-db (cond-> (-> stored-db
-                                                       (update :config ds/config->stored)
-                                                       (assoc-in [:config :branch] new-branch)
+                                                       (update :config ds/head-config (:config db) new-branch)
                                                        (dissoc :secondary-index-keys))
                                              (seq branched-sec-keys) (assoc :secondary-index-keys branched-sec-keys))]
                             (<?- (create-head! store new-branch updated-db revision opts))

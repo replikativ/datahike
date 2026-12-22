@@ -40,6 +40,11 @@ When something is added, it's typically marked *Experimental*. When the API cont
   branching from the id of an older commit fails with
   `:type :branch/gc-running`. (0.8.NNNN, [#1300])
 
+- **Heads made from copied commits can be opened** — `branch!` and
+  `fast-forward!` kept the `:store :id` of the store in which the commit was
+  written. If its objects had been copied from another store, `connect` then
+  refused the branch with `:store-identity-mismatch`. (0.8.NNNN, [#1300])
+
 - Async `commit-as-db`, `branch-as-db` and branch history now await cold schema metadata, enabling immutable snapshot reads on async-only stores such as IndexedDB. (0.8.NNNN, [#1291])
 
 - **`:db.type/bigint` indexes order by value on ClojureScript** — a

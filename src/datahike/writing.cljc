@@ -2299,8 +2299,7 @@
                        written (<?- (write-fast-forward-head!
                                      store branch
                                      (-> stored
-                                         (update :config ds/config->stored)
-                                         (assoc-in [:config :branch] branch))
+                                         (update :config ds/head-config config branch))
                                      revision))]
                    (with-meta
                      (assoc result :db-after (cond-> db written (assoc ::head-revision written)))
