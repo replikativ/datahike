@@ -1,5 +1,6 @@
 (ns ^:no-doc datahike.connections
-  (:require [replikativ.logging :as log]))
+  (:require [replikativ.logging :as log]
+            [clojure.core.async :as async]))
 
 ;; Entry shape: {:conn <Connection|nil> :count <n> :leases #{<uuid>}
 ;;               :node-cache <atom> :threshold <n>}
@@ -27,6 +28,59 @@
                      (update-in m [conn-id :count] inc)
                      m)))
           [conn-id :conn]))
+
+;; ---------------------------------------------------------------------------
+;; Closing connections
+;; ---------------------------------------------------------------------------
+;;
+;; The last release takes a connection out of the registry at once, but its
+;; writer still has to finish what it accepted. A second writer on the same
+;; branch must not start before that, so the registry remembers the connections
+;; that are closing: in the METADATA of its map, where nobody who enumerates the
+;; entries sees them, and changed in the same `swap!` as the entry.
+
+(def ^:dynamic *close-timeout-ms*
+  "How long to wait for a connection that is closing."
+  60000)
+
+(defn closable!
+  "Have `conn` tracked while it closes. Its owner must call `closed!`."
+  [conn]
+  (alter-meta! (:wrapped-atom conn) assoc ::closed (async/promise-chan))
+  conn)
+
+(defn- mark-closing [m conn-id conn]
+  (if-let [ch (::closed (meta conn))]
+    (vary-meta m update-in [::closing conn-id] (fnil conj #{}) ch)
+    m))
+
+(defn closed!
+  "`conn`, released under `conn-id` in `registry`, has closed."
+  [registry conn-id conn]
+  (when-let [ch (::closed (meta conn))]
+    (swap! registry vary-meta update ::closing
+           (fn [closing]
+             (let [chs (disj (get closing conn-id #{}) ch)]
+               (if (seq chs) (assoc closing conn-id chs) (dissoc closing conn-id)))))
+    (async/close! ch))
+  nil)
+
+(defn closing
+  "The connections under the ids for which `conn-id?` holds that are closing:
+   nil if there are none, else a channel that yields true when they have closed,
+   or false after `*close-timeout-ms*`. Given `conn`, only that one."
+  [conn-id? & [conn]]
+  (when-let [chs (->> (::closing (meta @*connections*))
+                      (filter (comp conn-id? key))
+                      (mapcat val)
+                      (filter #(or (nil? conn) (= % (::closed (meta conn)))))
+                      seq)]
+    (let [expired (async/timeout *close-timeout-ms*)]
+      (async/go-loop [chs chs]
+        (if-let [ch (first chs)]
+          (let [[_ port] (async/alts! [ch expired] :priority true)]
+            (if (= port ch) (recur (next chs)) false))
+          true)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Node cache
@@ -227,7 +281,10 @@
                                      (and (not strict?) (not (released? conn)))))
                           (let [n (dec (:count entry))]
                             (if (or release-all? (<= n 0))
-                              (dissoc m conn-id)
+                              ;; Only the caller's own connection: it closes no
+                              ;; other, see WHICH above.
+                              (cond-> (dissoc m conn-id)
+                                (identical? conn registered) (mark-closing conn-id conn))
                               (assoc-in m [conn-id :count] n)))
                           m))))
         registered (get-in before [conn-id :conn])

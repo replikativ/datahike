@@ -2,6 +2,7 @@
   (:require [clojure.core.async :as async]
             [clojure.test :refer [deftest is testing]]
             [datahike.api :as d]
+            [datahike.connections :as connections]
             [datahike.gc :as gc]
             [datahike.gc-roots :as roots]
             [datahike.index.secondary :as sec]
@@ -281,13 +282,16 @@
           (let [ff (v/fast-forward! conn :feature {:sync? false})]
             (is (true? (deref entered 15000 false)))
             (d/release conn)
-            (with-branch [successor config :db]
-              (d/transact successor [{:name "successor"}])
-              (go-on! nil)
-              (is (= :datahike/head-conflict (:type (ex-data (answer ff)))))
-              (is (= :connection-has-been-released (error-type #(deref conn))))
-              (d/transact successor [{:name "more"}])
-              (is (= #{"a" "successor" "more"} (names @successor))))))))
+            ;; A connect here waits for the released writer. Another process
+            ;; does not know of it.
+            (binding [connections/*connections* (atom {})]
+              (with-branch [successor config :db]
+                (d/transact successor [{:name "successor"}])
+                (go-on! nil)
+                (is (= :datahike/head-conflict (:type (ex-data (answer ff)))))
+                (is (= :connection-has-been-released (error-type #(deref conn))))
+                (d/transact successor [{:name "more"}])
+                (is (= #{"a" "successor" "more"} (names @successor)))))))))
     (with-branch [conn config :db]
       (is (= #{"a" "successor" "more"} (names @conn))))
     (d/delete-database config)))
@@ -356,7 +360,7 @@
       (with-branch [again config :db]
         (is (= 2001 (count (names @again))))))))
 
-(deftest queued-fast-forwards-are-answered-when-the-writer-stops
+(deftest queued-fast-forwards-are-answered-after-a-release
   (doseq [ownership [:shared :exclusive]]
     (let [config (cfg :memory ownership)]
       (d/create-database config)
@@ -373,7 +377,7 @@
               (d/release conn)
               (go-on! (ex-info "no" {:type ::refused}))
               (is (= ::refused (:type (ex-data (answer tx)))))
-              (is (every? #(instance? Throwable (answer %)) ffs)))))
+              (is (every? #(map? (answer %)) ffs) "accepted before the release, so they take place"))))
         (d/delete-database config)))))
 
 (deftest goes-after-a-transaction-that-is-retried

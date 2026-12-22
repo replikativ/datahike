@@ -261,7 +261,7 @@ export function queryStats(...args: unknown[]): Promise<any> {
 }
 
 /**
- * Releases a database connection. Returns nil. Kabel replicas retire resources asynchronously; use datahike.kabel.connector/await-release! after the final release to join cleanup before reconnecting.
+ * Releases a database connection. Returns nil, without waiting. With a local writer, transactions submitted before are still committed and answered, and a later connect to the same branch in this process waits for them. To wait here, pass {:sync? true}, or {:sync? false} for a channel that yields true when the connection has closed, or an exception; after 60 seconds, or if called from one of the transactions waited for, that is one of :type :datahike/connection-closing. There is nothing to wait for while others hold the connection. The second argument can also be true, or {:release-all? true}, to release it for all holders. Kabel replicas retire resources asynchronously; use datahike.kabel.connector/await-release! after the final release to join cleanup before reconnecting.
  */
 export function release(conn: Connection): Promise<null>;
 export function release(conn: Connection, releaseAll: any): Promise<null>;
