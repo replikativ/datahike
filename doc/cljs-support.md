@@ -227,42 +227,83 @@ does not abort an outstanding storage request. Async reads can still do
 substantial CPU work and materialize entire intermediate relations.
 This option does not change transaction or lazy entity access.
 
-## Transaction results
+## Local transactions (experimental)
 
-In embedded CLJS, `d/transact!` returns a channel. Check its value for a
-`js/Error` before using the transaction report. The JavaScript API rejects
-the corresponding Promise on failure. A failing `:initial-tx` also reports
-its error through `create-database`. The database may already exist because
-creation and initialization are separate commits.
+Use `d/transact!` as usual. The local CLJS writer fetches missing index
+pages automatically, without a `:sync?` option. Take the channel result and check
+for a `js/Error` before using the transaction report. The JavaScript API
+returns a Promise that rejects on failure.
 
-Local `transact!` waits for missing index pages automatically. No
-`:sync?` option is needed. Pure `with` and `db-with` remain synchronous.
-Use [local transaction functions and predicates](cljs-writer-compatibility.md#local-functions-and-predicates)
-for reads that may suspend. Check the same guide for restrictions on
-secondary indexes and deprecated online GC.
-After an ambiguous publication error, reconnect and inspect the durable
-state before retrying.
+### Transaction functions
+
+Keep using `defn` on the JVM. In CLJS, ordinary functions also work if
+their reads can complete synchronously. Use `d/def-tx-fn` when a read
+inside a transaction function may need to wait for storage.
+
+This example increments an existing score. In a `.cljc` file, the macro
+binds `sync?` to `false` for the local CLJS writer and `true` for the JVM
+and synchronous CLJS calls such as `d/with` and `d/db-with`.
+
+```clojure
+(ns example.score
+  (:require [datahike.api :as d #?@(:cljs [:include-macros true])]
+            [is.simm.partial-cps.async :as pa #?@(:cljs [:include-macros true])]))
+
+(d/def-tx-fn increment-by [db eid n]
+  (let [m (pa/await (d/pull db {:selector [:score] :eid eid :sync? sync?}))]
+    [[:db/add eid :score (+ (:score m) n)]]))
+
+(defn increment! [conn eid]
+  (d/transact! conn [[:db.fn/call increment-by eid 1]]))
+```
+
+For queries, use `(pa/await (d/q {:query q :args [db] :sync? sync?}))`.
+Use the supplied database only during the call. It includes earlier
+operations in the transaction. Keep callbacks free of side effects
+because the writer may retry a transaction.
+
+For CLJS-only code, `(d/async-tx-fn f)` wraps a function that returns a
+partial-cps expression such as `(pa/async ...)`. A Promise or channel
+won't work here. Use `(d/async-tx-fn direct f)` to also support synchronous
+calls. Store-level transaction predicates can use the same wrappers.
+Throw to reject a transaction. Returning `false` allows it.
+
+### Errors and release
+
+- If `:initial-tx` fails, `d/create-database` reports the error but the
+  empty database may already exist.
+- If storage failed to acknowledge a commit, reconnect and check whether
+  the write landed before retrying.
+- Final release finishes accepted work. Use `(d/release conn {:sync? false})`
+  to wait for cleanup. An asynchronous reconnect waits for the previous
+  writer. A synchronous reconnect with outstanding writes throws
+  `:writer-draining`. By default, release and reconnect waits time out
+  after 60 seconds. Deletion warns and proceeds after that timeout.
 
 ## Node.js
 
-Node.js supports the file backend via
-[konserve-node-filestore](https://github.com/replikativ/konserve):
+Require `konserve.node-filestore` to register the file backend.
+This example creates a database in a new directory.
 
 ```clojure
 (ns my-app.core
   (:require [datahike.api :as d]
-            [datahike.nodejs]  ;; Registers :file backend
-            [cljs.core.async :refer [<!] :refer-macros [go]]))
+            [konserve.node-filestore]
+            [clojure.core.async :refer [<! go] :include-macros true]))
 
 (go
   (let [config {:store {:backend :file
                         :path "./my-database"
                         :id #uuid "550e8400-e29b-41d4-a716-446655440000"}
-                :schema-flexibility :write}]
+                :schema-flexibility :read}]
     (<! (d/create-database config))
-    (let [conn (<! (d/connect config))]
-      (<! (d/transact! conn [{:name "Alice"}]))
-      (println (d/q '[:find ?n :where [?e :name ?n]] (d/db conn))))))
+    (let [conn (<! (d/connect config {:sync? false}))]
+      (try
+        (let [result (<! (d/transact! conn [{:name "Alice"}]))]
+          (if (instance? js/Error result)
+            (js/console.error result)
+            (println (d/q '[:find ?n :where [?e :name ?n]] (:db-after result)))))
+        (finally (<! (d/release conn {:sync? false})))))))
 ```
 
 ## Browser
@@ -277,18 +318,11 @@ Fast but not persistent across page reloads:
 {:store {:backend :memory :id #uuid "550e8400-e29b-41d4-a716-446655440000"}}
 ```
 
-### IndexedDB reads
+### IndexedDB with TieredStore
 
-The browser tests store persistent sorted index nodes in Konserve's
-IndexedDB backend and reopen them with a fresh reader and cache. They
-keep the database basis and schema in memory. Datahike still rejects a
-direct `:indexeddb` connection because other operations require synchronous
-access. Use a tiered store for embedded transactions.
-
-### TieredStore
-
-For optimal performance, use TieredStore which combines a fast memory frontend
-with a persistent IndexedDB backend:
+Use a memory frontend with an IndexedDB backend for persistent browser
+storage. Datahike rejects direct `:indexeddb` connections because some
+operations still require synchronous access.
 
 ```clojure
 {:store {:backend :tiered
@@ -303,9 +337,8 @@ with a persistent IndexedDB backend:
 Writes go to both stores (write-through). On connection, TieredStore
 populates memory from IndexedDB before the sync handshake. CLJS requires
 this step even with suspendable reads and rejects `:populate-on-connect? false`.
-The read option lets a query or pull fetch a missing page after connection.
-Wait for pending transactions to finish before calling `d/release` on each
-connection. An open IndexedDB handle in any tab can block database deletion.
+Release connections in every tab before deleting the database. An open
+IndexedDB handle can block deletion.
 
 ## Distributed Setup with KabelWriter
 
@@ -359,7 +392,12 @@ console.log(results);
 
 ## Limitations
 
-- History queries still require synchronously accessible index pages.
+- The local writer requires persistent sorted indexes. It rejects deprecated
+  online GC, background index builds, durable or transient secondary indexes,
+  and secondary-only values with `:transact/unsupported-async`. Check
+  `:operation` in the error data for the unsupported feature.
+- CLJS supports required entity attributes. Entity predicates require the JVM.
+  Retracting incoming references requires an indexed reverse lookup.
 - **Large datasets**: Browser memory constraints apply; consider server-side
   queries for large result sets
 - **Concurrent tabs**: Each tab has its own connection; use KabelWriter for

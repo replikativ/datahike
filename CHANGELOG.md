@@ -104,8 +104,8 @@ When something is added, it's typically marked *Experimental*. When the API cont
   the drain, while a synchronous reconnect during it raises `:writer-draining`.
   Local functions and full-report predicates can use `d/def-tx-fn` or
   `d/async-tx-fn` to await reads. Ordinary synchronous callbacks still need
-  resident data or synchronous storage. Review the [writer compatibility guide](doc/cljs-writer-compatibility.md)
-  for secondary index and deprecated online GC restrictions. (0.8.NNNN, [#1289])
+  resident data or synchronous storage. See [local transactions](doc/cljs-support.md#local-transactions-experimental)
+  and [CLJS limitations](doc/cljs-support.md#limitations). (0.8.NNNN, [#1289])
 
 - **Transaction correctness** — A shared writer now rejects or retries all
   dependent commit groups after a head conflict. A history cutoff preserves
@@ -113,7 +113,9 @@ When something is added, it's typically marked *Experimental*. When the API cont
   current-transaction time windows and tuple replacements, derive the first
   composite in its declaring transaction and resolve false-valued identities.
   Partial purges remove derived tuple history, rebuild surviving identities
-  and adjust the database hash for removed historical assertions. Installed
+  and adjust the database hash for removed historical assertions. A purge
+  fails if the resulting composite violates uniqueness. When replaying datoms,
+  keep each transaction report together and in source order. Installed
   transaction functions receive their arguments without tempid rewriting.
   (0.8.NNNN, [#1289])
 
