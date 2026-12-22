@@ -135,25 +135,19 @@
             ;; export/import ON NODE — the point of the whole conversion.
             [datahike.test.migrate-node-test]
             [datahike.test.migrate-fault-node-test]
-            ;; Portable .cljc suites (DataScript-style, storeless `db-with`
-            ;; databases). Their connection-based tests are wrapped in
-            ;; `#?(:clj ...)`: they use the synchronous API, while on cljs
-            ;; create-database returns a channel and d/transact throws.
+            ;; Portable .cljc suites include storeless db-with tests as well
+            ;; as connection tests that await the default CLJS writer.
             ;; Not registered, and why:
             ;;  - all or nearly all tests use the synchronous connection API
             ;;    (needs a deftest-async port): api, as-of-resolution,
             ;;    attribute-refs.{datoms,db,differences,temporal-search,
-            ;;    transact,tuples}, audit-verify, cache, db-equality-symmetry,
+            ;;    tuples}, audit-verify, cache, db-equality-symmetry,
             ;;    db-hash, delete-database, entity-spec, insert, listen,
             ;;    net-effect, online-gc, prepared-execution, query-cache,
             ;;    query-cartesian, query-cyclic-join, query-ident-input,
             ;;    query-merge-slot, query-nonground-value, query-scoped-input,
             ;;    redundant-assertion, schema-ident-rename, schema,
-            ;;    store, stress, temporal-insert, tuples, versioning
-            ;;    (attribute-refs.differences, attribute-refs.transact and
-            ;;    tuples each hold a few storeless tests that do pass here:
-            ;;    test-with, test-retract-fns, test-read-schema,
-            ;;    test-schema-declaration, test-validation, test-indexes)
+            ;;    store, stress, temporal-insert, versioning
             ;;  - JVM-only: gc (blocking <??, java.util.Date), json (jsonista),
             ;;    upsert-impl (hitchhiker-tree internals)
             ;;  - cljs bug: unstructured (datahike.experimental.unstructured
@@ -168,6 +162,7 @@
             [datahike.test.attribute-refs.query-pull-test]
             [datahike.test.attribute-refs.query-rules-test]
             [datahike.test.attribute-refs.query-test]
+            [datahike.test.attribute-refs.transact-test]
             [datahike.test.components-test]
             [datahike.test.config-test]
             [datahike.test.core-test]
@@ -189,6 +184,7 @@
             [datahike.test.secondary-vt-test]
             [datahike.test.specification-test]
             [datahike.test.transact-test]
+            [datahike.test.tuples-test]
             [datahike.test.upsert-test]
             [datahike.test.validation-test]))
 
@@ -640,6 +636,28 @@
                    (done))))))))
 
 ;; Reference adapter for the same rules used by synchronous db-with.
+(defn- resident-mode? []
+  (some #{"--resident-transactor"} (array-seq (.-argv js/process))))
+
+(deftest-async default-writer-uses-selected-evaluator
+  ;; Both evaluators return channels. Use different callback bodies to
+  ;; prove which one actually ran, without overriding the writer.
+  (let [cfg {:store {:backend :memory :id (random-uuid)} :schema-flexibility :read}
+        marker (d/async-tx-fn
+                (fn [_] [[:db/add 101 :path :resident]])
+                (fn [_] (fn [resolve _]
+                          (js/setTimeout #(resolve [[:db/add 101 :path :async]]) 0))))]
+    (<! (d/create-database cfg))
+    (let [conn (d/connect cfg)]
+      (try
+        (let [report (<! (d/transact! conn [[:db.fn/call marker]]))]
+          (is (some? (:db-after report)) (when-not (:db-after report) (str report)))
+          (is (= (if (resident-mode?) :resident :async)
+                 (:path (d/entity @conn 101)))))
+        (finally
+          (d/release conn)
+          (<! (d/delete-database cfg)))))))
+
 (defn- resident-transact [old args]
   (txp/check-report (dw/transact! old args)))
 
@@ -993,9 +1011,12 @@
     (is (not (str/includes? (pr-str [cfg uri]) value)))))
 
 (defn -main []
+  ;; A parked take alone cannot keep Node alive. Only :end-run-tests
+  ;; may exit successfully, even if a writer fails to deliver a reply.
+  (set! (.-exitCode js/process) 1)
   ;; One evaluator per Node process. Override only the test runner's default,
   ;; keeping per-writer operation overrides and the production API intact.
-  (when (some #{"--resident-transactor"} (array-seq (.-argv js/process)))
+  (when (resident-mode?)
     (println "Testing the resident local transactor")
     (set! writer/default-write-fn-map
           (assoc writer/default-write-fn-map 'transact! resident-transact)))
@@ -1085,6 +1106,7 @@
                'datahike.test.attribute-refs.query-pull-test
                'datahike.test.attribute-refs.query-rules-test
                'datahike.test.attribute-refs.query-test
+               'datahike.test.attribute-refs.transact-test
                'datahike.test.components-test
                'datahike.test.config-test
                'datahike.test.core-test
@@ -1106,5 +1128,6 @@
                'datahike.test.secondary-vt-test
                'datahike.test.specification-test
                'datahike.test.transact-test
+               'datahike.test.tuples-test
                'datahike.test.upsert-test
                'datahike.test.validation-test))

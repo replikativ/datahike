@@ -213,6 +213,14 @@ node target/out/node-test.js
 node target/out/node-test.js --resident-transactor
 ```
 
+CI runs `bb node-cljs-test` with the default async writer. The Node runner
+submits a transaction function with separate direct and async bodies and
+checks which one committed. The shared writer fixture uses `d/transact` on
+the JVM and awaits `d/transact!` on CLJS. Transaction, numeric attribute
+reference, tuple and upsert tests use this fixture. Tests of `d/with` and
+`d/db-with` still exercise the synchronous API. Cold-index tests run the
+async evaluator with a reader that requires suspension.
+
 The test-only flag runs the resident evaluator for comparison. Explicit
 operation maps still apply. In particular the deprecated online GC test always uses
 the original evaluator. A separate test checks that the default refuses

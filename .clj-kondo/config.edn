@@ -3,6 +3,7 @@
  :lint-as
  {datahike.db/defrecord-updatable clojure.core/deftype,
   datahike.test.async/deftest-async clojure.test/deftest,
+  datahike.test.writer-fixture/deftest clojure.test/deftest,
   datahike.lru/defcache clojure.core/deftype,
   datalog.parser.type/deftrecord clojure.core/defrecord},
  :linters

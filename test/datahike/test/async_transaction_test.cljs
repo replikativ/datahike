@@ -251,7 +251,8 @@
             (is (nil? value))
             (is (= expected-error (:error (ex-data error))) (str error))
             (is (= (select-keys (ex-data expected) [:attribute :entity-id :value :tx-eid :db.valid/from :db.valid/to])
-                   (select-keys (ex-data error) [:attribute :entity-id :value :tx-eid :db.valid/from :db.valid/to]))))
+                   (select-keys (ex-data error) [:attribute :entity-id :value :tx-eid :db.valid/from :db.valid/to])))
+            (<! (compare-indexes src db history?)))
           (do
             (is (nil? error) (str error))
             (is (some? value))
@@ -262,6 +263,18 @@
                 (is (= (get (:db-after expected) k) (get (:db-after value) k)) (name k)))
               (<! (compare-indexes (:db-after expected) (:db-after value) history?))))))
       (catch :default e (is false (str "Transaction comparison failed " e))))))
+
+(deftest-async cold-upsert-retries
+  (let [src (fixture true)
+        snapshot (cold/snapshot-db! src)]
+    ;; Re-run the map and vector upsert cases with an async-only reader.
+    ;; A failed retry must not leak the speculative score into any index.
+    (doseq [ops [[{:db/id -1 :score 35} {:db/id -1 :code "key-17" :score 36}]
+                 [[:db/add -1 :score 35] [:db/add -1 :code "key-17"]]]]
+      (<! (compare-transaction src snapshot (request ops) nil)))
+    (doseq [ops [[{:db/id -1 :code "key-17"} {:db/id -1 :code "key-99"}]
+                 [[:db/add -1 :score 35] [:db/add -1 :code "key-17"] [:db/add -1 :code "key-99"]]]]
+      (<! (compare-transaction src snapshot (request ops) :transact/upsert)))))
 
 (deftest-async cold-schema-transitions
   (doseq [refs? [false true] history? [false true]]
