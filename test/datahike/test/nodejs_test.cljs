@@ -531,6 +531,16 @@
                      (is (contains? main-name-set "Charlie") "Main has Charlie after merge")
                      (is (contains? main-name-set "Alice") "Main still has Alice"))
 
+                   ;; Feature can take over the merge commit
+                   (let [report (<! (d/fast-forward! feat-conn :db))]
+                     (is (= [] (:tx-data report)) "Fast-forward transacts nothing")
+                     (is (= (d/commit-id @conn) (d/commit-id @feat-conn)) "Same commit on both branches"))
+                   (<! (d/transact! conn [{:name "Dora"}]))
+                   (<! (d/transact! feat-conn [{:name "Erik"}]))
+                   (is (= :fast-forward/diverged
+                          (:type (ex-data (<! (d/fast-forward! feat-conn :db)))))
+                       "Diverged branches are refused")
+
                    ;; branch-as-db
                    (let [feat-db (<! (d/branch-as-db conn :feature))]
                      (is (some? feat-db) "branch-as-db returns a db"))

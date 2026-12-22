@@ -814,6 +814,20 @@
                  :code "@(d/merge-db! conn #{:feature} [{:name \"merged\"}])"}]
      :impl datahike.api.impl/merge-db!}
 
+    fast-forward!
+    {:args [:=> [:cat :datahike/SConnection :any] :any]
+     :ret :any
+     :categories [:versioning :write :async]
+     :stability :experimental
+     :supports-remote? true
+     :referentially-transparent? false
+     :doc "Make an existing commit, given by commit id or branch, the head of the connection's branch, like git merge --ff-only. The current head must be an ancestor of it, otherwise nothing changes. The commit keeps its id and no new commit is written. Returns a report with :db-before, :db-after and empty :tx-data (a channel in ClojureScript)."
+     :examples [{:desc "Bring main up to a branch that is only ahead"
+                 :code "(fast-forward! conn :feature)"}
+                {:desc "Move to a specific commit"
+                 :code "(fast-forward! conn #uuid \"...\")"}]
+     :impl datahike.api.impl/fast-forward!}
+
     commit-id
     {:args [:=> [:cat :datahike/SDB] [:maybe :uuid]]
      :ret [:maybe :uuid]

@@ -129,6 +129,14 @@ export function entityDb(...args: unknown[]): Promise<any> {
 }
 
 /**
+ * Make an existing commit, given by commit id or branch, the head of the connection's branch, like git merge --ff-only. The current head must be an ancestor of it, otherwise nothing changes. The commit keeps its id and no new commit is written. Returns a report with :db-before, :db-after and empty :tx-data (a channel in ClojureScript).
+ */
+export function fastForward(conn: Connection, target: VersionRef): Promise<TransactionReport>;
+export function fastForward(...args: unknown[]): Promise<any> {
+  return request("fast-forward", false, args, false);
+}
+
+/**
  * Invokes garbage collection on connection's store. Removes old snapshots before given time point. `:min-age-ms` spares anything written more recently than that, which is what makes collecting from outside the writer process possible — it must exceed the longest values-then-pointer window any writer can have. When omitted it defaults to 0 under an exclusive local writer (`:writer {:backend :self :writer-ownership :exclusive}`) and to 15 minutes under a shared or remote writer, where another process's commit in flight is invisible to this collector. The default is a bound on one awaited request, not a guarantee: size an explicit value above your longest in-flight window plus the largest clock difference between your processes (the stamps it compares against are each writer's own). Pass `{:min-age-ms 0}` explicitly to sweep without a floor.
  */
 export function gcStorage(conn: Connection, removeBefore: number | Date, options: GcOptions): Promise<unknown[]>;
