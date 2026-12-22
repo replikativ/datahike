@@ -30,6 +30,16 @@ When something is added, it's typically marked *Experimental*. When the API cont
   `(release conn {:sync? true})`, or `{:sync? false}` for a channel; the options
   also take `:release-all?`. (0.8.NNNN, [#1299])
 
+- **`branch!` is safe next to other writers and collections** — with a tiered
+  store it could copy an outdated head, and take the name of a branch that
+  another process had created, losing that branch's transactions. The same could
+  happen to two callers creating the same branch at once. A garbage collection
+  with a cutoff could delete the data of the commit being branched from. Now the
+  store itself is asked, the second creator gets `:branch-already-exists`, and
+  the source is kept. While a collection with a cutoff runs in the same process,
+  branching from the id of an older commit fails with
+  `:type :branch/gc-running`. (0.8.NNNN, [#1300])
+
 - Async `commit-as-db`, `branch-as-db` and branch history now await cold schema metadata, enabling immutable snapshot reads on async-only stores such as IndexedDB. (0.8.NNNN, [#1291])
 
 - **`:db.type/bigint` indexes order by value on ClojureScript** — a
@@ -1965,6 +1975,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1273]: https://github.com/replikativ/datahike/issues/1273
 [#1274]: https://github.com/replikativ/datahike/pull/1274
 [#1286]: https://github.com/replikativ/datahike/pull/1286
+[#1300]: https://github.com/replikativ/datahike/pull/1300
 [#1299]: https://github.com/replikativ/datahike/pull/1299
 [#1298]: https://github.com/replikativ/datahike/pull/1298
 [#1291]: https://github.com/replikativ/datahike/pull/1291
