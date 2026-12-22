@@ -1,6 +1,6 @@
 (ns datahike.writing
   "Manage all state changes and access to state of durable store."
-  (:require [datahike.connections :refer [invalidate-store-connections!]]
+  (:require [datahike.connections :refer [invalidate-store-connections! closing]]
             [datahike.db :as db]
             [datahike.dependency-tracking :as tracking]
             [datahike.gc-guard :as guard]
@@ -1722,7 +1722,11 @@
      ;; :tiered dropped its backend's channel entirely — so a tiered delete over S3
      ;; removed nothing. konserve#152 makes all backends honour the contract, which is
      ;; what lets us simply await here.
-     (let [result (<?- (ks/delete-store (:store config)))]
+     (let [;; Nor delete under a released connection that is still writing.
+           _ (when-let [closed (closing (fn [[store-id _branch]] (= store-id config-store-id)))]
+               (when-not (<?- closed)
+                 (log/warn :datahike/delete-with-closing-connection {:store-id config-store-id})))
+           result (<?- (ks/delete-store (:store config)))]
        ;; Do not invalidate healthy connections when the physical deletion
        ;; failed. Successful remote backends follow the same ordering.
        ;; The schema-meta durability proof needs nothing here: it lives on the

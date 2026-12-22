@@ -14,6 +14,20 @@ When something is added, it's typically marked *Experimental*. When the API cont
   [Fast-forward](doc/versioning.md#fast-forward). Not available on a store that is
   served to Kabel replicas. (0.8.NNNN, [#1298])
 
+- **`release` finishes what the connection accepted** — `release` returned while
+  a local writer could still be working on transactions, and did not keep a
+  reconnect from starting a second writer on the same branch. With
+  `:writer-ownership :exclusive`, the released writer could then overwrite
+  transactions that the new connection had confirmed. With `:shared`, callers
+  could wait forever for a transaction submitted before the release. Now
+  everything submitted before a release is committed and answered. `release`
+  still returns at once; a `connect` to the same branch in the same process, and
+  `delete-database`, wait until the released writer has finished. After 60
+  seconds `connect` fails with `:type :datahike/connection-closing`. The store
+  and secondary indexes of a released connection are closed when its writer has
+  finished, no longer before `release` returns. In ClojureScript only a `connect`
+  with `{:sync? false}` waits. (0.8.NNNN, [#NNNN])
+
 - Async `commit-as-db`, `branch-as-db` and branch history now await cold schema metadata, enabling immutable snapshot reads on async-only stores such as IndexedDB. (0.8.NNNN, [#1291])
 
 - **`:db.type/bigint` indexes order by value on ClojureScript** — a

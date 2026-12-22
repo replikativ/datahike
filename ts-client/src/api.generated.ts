@@ -261,7 +261,7 @@ export function queryStats(...args: unknown[]): Promise<any> {
 }
 
 /**
- * Releases a database connection. Returns nil. Kabel replicas retire resources asynchronously; use datahike.kabel.connector/await-release! after the final release to join cleanup before reconnecting.
+ * Releases a database connection. Returns nil, without waiting. With a local writer, transactions submitted before are still committed and answered, and a later connect to the same branch in this process waits for them. Kabel replicas retire resources asynchronously; use datahike.kabel.connector/await-release! after the final release to join cleanup before reconnecting.
  */
 export function release(conn: Connection): Promise<null>;
 export function release(conn: Connection, releaseAll: any): Promise<null>;
