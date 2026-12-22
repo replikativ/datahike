@@ -9,7 +9,9 @@
    orphaned buffer → `Node not found in storage`; with it the data is
    recoverable, including a write made after a cold reconnect."
   (:require [cljs.test :refer [deftest is async]]
+            [cljs.cache.wrapped :as cw]
             [datahike.api :as d]
+            [datahike.schema-cache :as sc]
             [datahike.test.async :refer-macros [deftest-async]]
             [datahike.tx-preds :as txp]
             [datahike.writer :as writer]
@@ -74,6 +76,45 @@
          (<! (d/delete-database tiered))
          (catch :default e (is false (str "unexpected throw: " (.-message e)))))
        (done)))))
+
+(deftest-async schema-fill-failure-during-snapshot-and-head-reads
+  (let [id (random-uuid)
+        cfg {:store {:backend :tiered :id id
+                     :frontend-config {:backend :memory :id id}
+                     :backend-config {:backend :file :path (tmp-dir) :id id}}
+             :schema-flexibility :write}]
+    (<! (d/create-database cfg))
+    (let [conn (<! (d/connect cfg {:sync? false}))
+          before @conn
+          store (:store before)
+          front (:frontend-store store)
+          state (:state front)
+          validator (get-validator state)]
+      (try
+        (let [tx (<! (d/transact! conn [{:db/ident :score :db/valueType :db.type/long
+                                         :db/cardinality :db.cardinality/one}
+                                        [:db/add 101 :score 42]]))
+              cid (d/commit-id (:db-after tx))
+              key (:schema-meta-key (<! (k/get store cid)))]
+          ;; The backend can read the blob. Only writing it back to memory fails.
+          (k/dissoc front key {:sync? true})
+          (cw/evict sc/schema-meta-cache key)
+          (sc/forget-schema-meta-durable! store)
+          (set-validator! state (fn [entries]
+                                  (when (contains? entries key)
+                                    (throw (ex-info "Rejected schema fill" {:type ::fill})))
+                                  true))
+          (let [snapshot (<! (d/commit-as-db store cid))]
+            (is (= :db.type/long (get-in snapshot [:schema :score :db/valueType])))
+            (is (not (sc/schema-meta-durable? store key nil)))
+            (cw/evict sc/schema-meta-cache key)
+            (is (= {:score 42} (d/pull snapshot [:score] 101))))
+          (is (= ::fill (:type (ex-data (<! (w/reload-branch-head before false))))))
+          (is (not (sc/cache-has? key))))
+        (finally
+          (set-validator! state validator)
+          (<! (d/release conn {:sync? false}))
+          (<! (d/delete-database cfg)))))))
 
 (deftest-async rejected-attempt-does-not-leak-storage-state
   (let [id (random-uuid)

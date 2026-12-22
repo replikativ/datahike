@@ -645,14 +645,14 @@
       {} schema)
      :cljs {}))
 
-(defn- read-schema-meta [store stored-db sync?]
-  ;; Inline legacy schema needs no lookup. A missing named schema is an
-  ;; error. Reading historical metadata must never mark a head durable.
+(defn- read-schema-meta [store stored-db {:keys [sync?] :as opts}]
+  ;; A snapshot holds the schema itself. Only head hydration needs to wait
+  ;; for a tiered cache fill on a miss. Neither read proves durability.
   (async+sync sync? *default-sync-translation*
               (go-try-
                (when-let [key (:schema-meta-key stored-db)]
                  (or (sc/cache-lookup key)
-                     (if-let [value (<?- (k/get store key nil {:sync? sync? :await-read-through? true}))]
+                     (if-let [value (<?- (k/get store key nil opts))]
                        (do (sc/cache-miss key value) value)
                        (log/raise "Schema metadata missing from store. The commit names a schema-meta key that no value is stored under, so its schema cannot be reconstructed."
                                   {:type :schema-meta-missing
@@ -770,7 +770,7 @@
 (defn stored->db
   "Constructs in-memory db instance from stored map value."
   [stored-db store]
-  (materialize-db stored-db store (read-schema-meta store stored-db true)))
+  (materialize-db stored-db store (read-schema-meta store stored-db {:sync? true})))
 
 #?(:cljs
    (defn load-stored-db
@@ -778,12 +778,12 @@
      [stored-db store sync?]
      (async+sync sync? *default-sync-translation*
                  (go-try-
-                  (materialize-db stored-db store (<?- (read-schema-meta store stored-db sync?)))))))
+                  (materialize-db stored-db store (<?- (read-schema-meta store stored-db {:sync? sync?})))))))
 
 (defn- read-only-snapshot [stored-db store sync?]
   (async+sync sync? *default-sync-translation*
               (go-try-
-               (let [schema-meta (<?- (read-schema-meta store stored-db sync?))]
+               (let [schema-meta (<?- (read-schema-meta store stored-db {:sync? sync?}))]
                  (binding [*on-secondary-restore-failure* :drop]
                    (materialize-db stored-db store schema-meta))))))
 
@@ -864,24 +864,15 @@
 (defn- hydrate-moved-head
   "Materialize a moved persistent-set head without enumerating the store.
 
-   Schema metadata is fetched explicitly because `stored->db` is synchronous.
-   Each primary index is then walked against the connection's old root. Shared
-   subtrees are pruned by persistent-sorted-set; reads of the remaining frontier
-   use Konserve's awaited read-through so a nested S3 -> IndexedDB -> memory
-   store is complete from the deepest tier outward before this returns."
+   Wait for tiered read-through on schema and index misses so synchronous
+   readers can use the changed index pages immediately. Shared subtrees
+   are pruned by persistent-sorted-set."
   [old stored store sync?]
   (async+sync sync? *default-sync-translation*
               (go-try-
-               #?(:clj (when-let [schema-key (:schema-meta-key stored)]
-                         (when-not (sc/cache-has? schema-key)
-                           (when-let [schema-meta
-                                      (<?- (k/get store schema-key nil
-                                                  {:sync? sync?
-                                                   :await-read-through? true}))]
-                             (sc/cache-miss schema-key schema-meta)))))
-               (let [new-db #?(:clj (stored->db (assoc stored :config (:config old)) store)
-                               :cljs (<?- (load-stored-db (assoc stored :config (:config old)) store sync?)))
-                     walk-opts {:sync? sync? :await-read-through? true}]
+               (let [walk-opts {:sync? sync? :await-read-through? true}
+                     schema-meta (<?- (read-schema-meta store stored walk-opts))
+                     new-db (materialize-db (assoc stored :config (:config old)) store schema-meta)]
                  #?(:clj
                     (doseq [index-key primary-index-keys]
                       (let [old-index (get old index-key)
@@ -2393,7 +2384,9 @@
                (try
                  (let [;; The stored status: loading shows an index that is not
                        ;; stored as :building although its build has finished.
-                       schema-meta (<?- (read-schema-meta store stored false))
+                       ;; This first read can satisfy materialize-head from the
+                       ;; schema cache, so await any tiered fill here too.
+                       schema-meta (<?- (read-schema-meta store stored {:sync? false :await-read-through? true}))
                        _ (check-no-index-build! (:avet-build stored)
                                                 (or (:schema schema-meta) (:schema stored))
                                                 target-cid)
