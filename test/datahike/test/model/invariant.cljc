@@ -26,10 +26,10 @@
   "Convert datoms to a set of [e a v] tuples, filtering to user-attrs.
    
    Handles both :attribute-refs? true and false:
-   - When true, :a is entity ID, uses dbi/-ident-for to convert
+   - When true, :a is entity ID, uses dbi/ident-for to convert
    - When false, :a is already a keyword ident"
   [db user-attrs datoms]
-  (let [attr-refs? (:attribute-refs? (.-config db))]
+  (let [attr-refs? (:attribute-refs? (dbi/-config db))]
     (into #{}
           (comp (filter (if attr-refs?
                           (comp user-attrs #(dbi/ident-for db % :error-on-missing) :a)
@@ -92,12 +92,11 @@
           (for [actual-tx actual-tx-ids
                 :let [model-tx (- actual-tx tx-offset)
                       expected (model/get-datoms-at-tx model-state model-tx)
-                      actual (try
-                               (eav-triplet-set (d/as-of actual-db actual-tx) user-attrs (d/datoms (d/as-of actual-db actual-tx) :eavt))
-                               (catch Exception _ nil))
-                      missing (when actual (set/difference expected actual))
-                      extra (when actual (set/difference actual expected))]
-                :when (and actual (or (seq missing) (seq extra)))]
+                      view (d/as-of actual-db actual-tx)
+                      actual (eav-triplet-set view user-attrs (d/datoms view :eavt))
+                      missing (set/difference expected actual)
+                      extra (set/difference actual expected)]
+                :when (or (seq missing) (seq extra))]
             {:tx-id actual-tx
              :model-tx model-tx
              :missing (vec (take 5 missing))

@@ -51,8 +51,16 @@
 
 (defn- mark-closing [m conn-id conn]
   (if-let [ch (::closed (meta conn))]
-    (vary-meta m update-in [::closing conn-id] (fnil conj #{}) ch)
+    (vary-meta m assoc-in [::closing conn-id ch]
+               #?(:clj nil :cljs (get-in @(:wrapped-atom conn) [:writer :datahike/pending])))
     m))
+
+#?(:cljs
+   (defn draining?
+     "A synchronous reconnect cannot wait for accepted work. Once all replies
+      are available, the old writer can no longer move the head."
+     [conn-id]
+     (some #(and % (pos? @%)) (vals (get-in (meta @*connections*) [::closing conn-id])))))
 
 (defn closed!
   "`conn`, released under `conn-id` in `registry`, has closed."
@@ -60,7 +68,7 @@
   (when-let [ch (::closed (meta conn))]
     (swap! registry vary-meta update ::closing
            (fn [closing]
-             (let [chs (disj (get closing conn-id #{}) ch)]
+             (let [chs (dissoc (get closing conn-id) ch)]
                (if (seq chs) (assoc closing conn-id chs) (dissoc closing conn-id)))))
     (async/close! ch))
   nil)
@@ -72,7 +80,7 @@
   [conn-id? & [conn]]
   (when-let [chs (->> (::closing (meta @*connections*))
                       (filter (comp conn-id? key))
-                      (mapcat val)
+                      (mapcat (comp keys val))
                       (filter #(or (nil? conn) (= % (::closed (meta conn)))))
                       seq)]
     (let [expired (async/timeout *close-timeout-ms*)]
@@ -295,7 +303,16 @@
           (and (identical? registered (:conn entry-after))
                (= (get-in before [conn-id :count]) (:count entry-after)))) :absent
       (identical? registered (:conn entry-after)) :held
-      :else (do (retire-connection! registered) :removed))))
+      :else (do
+              #?(:cljs (alter-meta! (:wrapped-atom registered) assoc ::released true))
+              (retire-connection! registered)
+              :removed))))
+
+#?(:cljs
+   (defn invalidated?
+     "Deletion invalidates the writer's private head. A normal release preserves it."
+     [conn]
+     (and (= :released @(:wrapped-atom conn)) (not (::released (meta conn))))))
 
 (defn delete-connection! [conn-id]
   (let [[before _] (swap-vals! *connections* dissoc conn-id)]

@@ -1,7 +1,7 @@
 (ns datahike.api
   "Public API for datahike. Expanded from api.specification."
   (:refer-clojure :exclude [filter])
-  #?(:cljs (:require-macros [datahike.api :refer [emit-api]]))
+  #?(:cljs (:require-macros [datahike.api :refer [emit-api def-tx-fn]]))
   (:require [datahike.connector :as dc]
             [datahike.config :as config]
             #?(:clj [datahike.api.specification :refer [api-specification malli-schema->argslist]])
@@ -10,6 +10,7 @@
             #?(:clj [malli.util :as mu])
             [datahike.api.impl]
             [datahike.writer :as dw]
+            #?(:cljs [datahike.tx-fn :as txf])
             #?(:clj [datahike.http.writer])
             [datahike.writing :as writing]
             [konserve.store]
@@ -30,6 +31,30 @@
      (:import [clojure.lang Keyword PersistentArrayMap]
               [datahike.db HistoricalDB AsOfDB SinceDB FilteredDB]
               [datahike.impl.entity Entity])))
+
+#?(:cljs
+   (defn async-tx-fn
+     "Wrap a local callback returning a partial-cps expression. An optional
+      direct implementation is used by synchronous with and db-with.
+      Callbacks can be evaluated again on upsert or head conflict."
+     ([f] (async-tx-fn (fn [& _]
+                         (throw (ex-info "Callback requires the local async writer"
+                                         {:error :transact/async-callback}))) f))
+     ([direct f] (txf/callback direct f))))
+
+#?(:clj
+   (defmacro def-tx-fn
+     "Define a local transaction function with a lexical sync? flag.
+      Use partial-cps await around reads with :sync? sync?. The JVM
+      compiles only the direct implementation."
+     [name argv & body]
+     (let [impl (fn [direct?]
+                  `(fn ~argv
+                     (let [~'sync? ~direct?]
+                       (is.simm.partial-cps.async/async+sync ~direct? ~@body))))]
+       `(def ~name ~(if (:ns &env)
+                      `(async-tx-fn ~(impl true) ~(impl false))
+                      (impl true))))))
 
 (defmacro ^:private emit-api []
   `(do

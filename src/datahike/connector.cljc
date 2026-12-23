@@ -612,6 +612,17 @@
     (log/raise "A released connection to this branch has not finished its transactions, and a second writer must not start before that. Is one of them blocked, or waiting for this connect?"
                {:type :datahike/connection-closing :connection conn-id})))
 
+(defn- wait-for-close [conn-id sync?]
+  #?(:cljs (if sync?
+             (when (datahike.connections/draining? conn-id)
+               (throw (ex-info "Previous writer is draining. Await its results or connect asynchronously."
+                               {:type :writer-draining})))
+             (closing #(= conn-id %)))
+     :clj (when-let [closed (closing #(= conn-id %))]
+            (if sync?
+              (closed-in-time! conn-id (async/<!! closed))
+              closed))))
+
 (defn -connect-impl* [config opts]
   (async+sync (:sync? opts) *default-sync-translation*
               (go-try-
@@ -624,14 +635,12 @@
                      _ (ds/validate-tiered-config! store-config)
                      store-id (ds/store-identity store-config)
                      conn-id [store-id (:branch config)]
-                     lease* (volatile! nil)
+                     pending* (volatile! nil)
                      ;; A released connection to this branch may still be
                      ;; committing. ClojureScript cannot wait synchronously;
                      ;; there, connect with {:sync? false}.
-                     _ (when-let [closed (closing #(= conn-id %))]
-                         (if (:sync? opts)
-                           #?(:clj (closed-in-time! conn-id (async/<!! closed)) :cljs nil)
-                           (closed-in-time! conn-id (<?- closed))))]
+                     _ (when-let [closed (wait-for-close conn-id (:sync? opts))]
+                         (closed-in-time! conn-id (<?- closed)))]
                  (if-let [conn (get-connection conn-id)]
                    (reuse-connection! config conn)
                    (try
@@ -639,6 +648,7 @@
                            _         (when-not raw-store
                                        (log/raise "Backend does not exist." {:type   :backend-does-not-exist
                                                                              :config store-config}))
+                           _ (vreset! pending* {:store raw-store})
                          ;; Reserve this connection's node cache BEFORE building
                          ;; storage, and hand it to storage explicitly. The
                          ;; reservation is what lets a sibling branch connecting
@@ -648,19 +658,16 @@
                            threshold  (:store-cache-size config)
                            [lease node-cache] (acquire-node-cache! conn-id threshold
                                                                    #(dii/make-node-cache threshold))
-                           _ (vreset! lease* lease)
+                           _ (vswap! pending* assoc :lease lease)
                          ;; Again, for a release since the check above. One after
                          ;; this takes the reservation, and this connect fails.
-                           _ (when-let [closed (closing #(= conn-id %))]
-                               (if (:sync? opts)
-                                 #?(:clj (closed-in-time! conn-id (async/<!! closed)) :cljs nil)
-                                 (closed-in-time! conn-id (<?- closed))))
+                           _ (when-let [closed (wait-for-close conn-id (:sync? opts))]
+                               (closed-in-time! conn-id (<?- closed)))
                            raw-store  (assoc raw-store dii/node-cache-key node-cache)
                            store     (ds/add-cache-and-handlers raw-store config)
                            _ (<?- (ds/ready-store (assoc store-config :opts opts) store))
                            stored-db (<?- (k/get store (:branch config) nil opts))
                            _         (when-not stored-db
-                                       (ks/release-store store-config store opts)
                                        (log/raise "Database does not exist." {:type   :db-does-not-exist
                                                                               :config config}))
                            [config store stored-db]
@@ -717,12 +724,16 @@
                            _ (warn-incomplete-counts! config stored-db)
                            _ (when-not (:allow-unsafe-config config)
                                (ensure-stored-config-consistency config (:config stored-db)))
-                           conn      (conn-from-db (dsi/stored->db (assoc stored-db :config config) store))]
+                           conn      (conn-from-db #?(:clj (dsi/stored->db (assoc stored-db :config config) store)
+                                                      :cljs (<?- (dsi/load-stored-db (assoc stored-db :config config) store (:sync? opts)))))]
+                       (vswap! pending* assoc :conn conn)
                        (let [writer (w/create-writer (:writer config) conn)
                              _ (w/attach! writer (swap! (:wrapped-atom conn) assoc :writer writer))
                              _ (closable! conn)
                              building (building-indices conn)
                              registered (add-connection! conn-id lease conn interchangeable?)]
+                         ;; The registry or discard-unpublished! now owns the handle.
+                         (vreset! pending* nil)
                          (cond
                            (identical? registered conn)
                            (do (recover-building-indices! writer building)
@@ -740,15 +751,19 @@
                              (log/raise "Database was deleted while connecting."
                                         {:type :database-deleted-during-connect
                                          :config config})))))
-                     ;; Any failure between reserving the node cache and
-                     ;; registering the connection -- a missing branch, a bad
-                     ;; stored config, `ready-store`, writer creation -- would
-                     ;; otherwise strand the reservation, and with it a cache
-                     ;; nothing could reach to release. A no-op if the connect
-                     ;; got as far as `add-connection!`.
                      (catch #?(:clj Exception :cljs :default) e
-                       (when-some [lease @lease*]
-                         (abandon-reservation! conn-id lease))
+                       (when-let [{:keys [lease store conn]} @pending*]
+                         (when lease (abandon-reservation! conn-id lease))
+                         ;; Even a failed head read owns an open store. Await its
+                         ;; release so the caller can immediately delete or retry.
+                         (if (and conn (:writer @(:wrapped-atom conn)))
+                           (discard-unpublished! conn)
+                           (try
+                             (when conn (close-secondary-indices! @(:wrapped-atom conn)))
+                             (<?- (ks/release-store store-config store opts))
+                             (catch #?(:clj Exception :cljs :default) close-error
+                               (log/warn :datahike/connection-close-failed
+                                         {:error (ex-message close-error)})))))
                        (throw e))))))))
 
 ;; Multimethod dispatch for different writer backends

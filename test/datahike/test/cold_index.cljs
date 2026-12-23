@@ -1,7 +1,10 @@
 (ns datahike.test.cold-index
   "Cold reads against the actual PSS and Datahike node cache. Only the
    backing Konserve reads are simulated. Each restore owns its cache."
-  (:require [clojure.core.async :as a]
+  (:require [cljs.test :refer-macros [is]]
+            [clojure.core.async :as a :refer [<!]]
+            [datahike.api :as d]
+            [datahike.db.interface :as dbi]
             [datahike.db :as db]
             [datahike.index.interface :as di]
             [datahike.index.persistent-set :as dip]
@@ -55,7 +58,12 @@
 (defn snapshot-db!
   "Flush every nonempty root of a fresh owned database, including history.
    Keep schema, ident maps, configuration and basis with the roots."
-  ([db] (snapshot-db! db snapshot!))
+  ([db]
+   ;; Current and history trees can share addressed children. Each tree
+   ;; must be able to fetch nodes first stored by any of its siblings.
+   (let [snapshot (snapshot-db! db snapshot!)
+         nodes (into {} (mapcat :nodes) (vals (:roots snapshot)))]
+     (update snapshot :roots update-vals #(assoc % :nodes nodes))))
   ([db save!]
    (let [indexes (filter #(some-> (get db %) di/-count pos?)
                          [:eavt :aevt :avet :temporal-eavt :temporal-aevt :temporal-avet])]
@@ -91,3 +99,29 @@
     (expr #(deliver {:value %}) #(deliver {:error %}))
     (vreset! inline? false)
     out))
+
+(defn facts
+  "Datom equality alone ignores transaction and polarity."
+  [rows]
+  (mapv (juxt :e :a :v :tx :added) rows))
+
+(defn report-header [report]
+  [(facts (:tx-data report)) (:tempids report) (:tx-meta report)
+   (:datahike/tx-ops report)
+   (select-keys (:db-after report) [:max-tx :max-eid :op-count :hash
+                                    :schema :rschema :ident-ref-map :ref-ident-map])])
+
+(defn compare-indexes
+  "Check a cold database against a resident one, including order and history."
+  [expected actual & [context]]
+  (a/go
+    (try
+      (doseq [index [:eavt :aevt :avet]
+              history? (if (dbi/-keep-history? expected) [false true] [false])]
+        (let [view (if history? d/history identity)
+              want (dbi/datoms (view expected) index [])
+              {:keys [value error]} (<! (run (dbi/datoms (view actual) index [] {:sync? false})))
+              evidence [context index history?]]
+          (is (nil? error) (pr-str [evidence error]))
+          (is (= (facts want) (facts value)) (pr-str evidence))))
+      (catch :default e (is false (pr-str [context e]))))))

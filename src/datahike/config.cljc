@@ -348,13 +348,13 @@
   (when (= :indexeddb (:backend store-config))
     (throw (ex-info
             (str "The :indexeddb backend cannot be used directly.\n\n"
-                 "Datahike's query engine requires synchronous reads, but "
+                 "Some Datahike operations still require synchronous reads, but "
                  "IndexedDB is async-only.\n\n"
                  "Use a TieredStore with memory frontend instead:\n\n"
                  "{:store {:backend :tiered\n"
                  "         :id <your-uuid>\n"
                  "         :frontend-config {:backend :memory :id <your-uuid>}\n"
-                 "         :backend-config {:backend :indexeddb :id <your-uuid>}}}\n\n"
+                 "         :backend-config {:backend :indexeddb :name \"example\" :id <your-uuid>}}}\n\n"
                  "See: https://github.com/replikativ/datahike/blob/main/doc/cljs-support.md")
             {:type :async-only-backend
              :backend :indexeddb
