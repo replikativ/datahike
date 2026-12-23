@@ -2,9 +2,11 @@
   (:require
    #?(:cljs [cljs.test    :as t :refer-macros [is are deftest testing]]
       :clj  [clojure.test :as t :refer        [is are deftest testing]])
+   [clojure.walk :as walk]
    [datahike.api :as d]
    #?(:cljs [datahike.cljs :refer [Throwable]])
    [datahike.db :as db]
+   [datahike.query :as dq]
    [datahike.test.core-test]))
 
 (def test-db
@@ -265,6 +267,59 @@
       [[?e :name]
        ($2 or ($ or [?e :name "Ivan"]))]
       #{1})))
+
+(deftest test-branch-order-follows-plan-order
+  ;; The branches of a disjunction, and of a rule call, are planned with the
+  ;; variables of the clauses written before it taken as bound. The planner
+  ;; could then run the disjunction before the clause that binds one of them.
+  ;; The branch read the variable before its own pattern had bound it: wrong
+  ;; rows, or "Cannot resolve any more clauses". Steps of equal cost were taken
+  ;; in the iteration order of a hash set, so the outcome depended on the names
+  ;; of the variables. Each query therefore runs under several names for ?k.
+  (let [db (d/db-with (db/empty-db)
+                      (map-indexed (fn [i [from to]] {:db/id (inc i) :from from :to to})
+                                   [[0 0] [0 1] [1 2] [2 2] [2 0]
+                                    [3 1] [1 3] [4 4] [4 0] [3 4]]))
+        rules '[[(edge ?a ?b) [?e :from ?a] [?e :to ?b]]
+                [(step ?a ?b) (edge ?a ?b) [(not= ?a ?b)]]
+                [(back ?a ?b) (edge ?a ?k) (step ?k ?b)]]
+        rename (fn [i form]
+                 (walk/postwalk #(if (= '?k %) (symbol (str "?k" i)) %) form))
+        answers (fn [planner? where]
+                  (binding [dq/*disable-planner* (not planner?)
+                            dq/*query-result-cache?* false]
+                    (into #{}
+                          (map (fn [i]
+                                 (d/q {:find '[?a ?b] :in '[$ %] :where (rename i where)}
+                                      db (rename i rules))))
+                          (range 30))))]
+    (are [where res] (= {:planner #{res} :base #{res}}
+                        {:planner (answers true where) :base (answers false where)})
+      ;; a rule that calls a rule with a filter
+      '[(edge ?a ?b) (back ?b ?a)]
+      #{[0 1] [1 2] [2 0]}
+
+      ;; the same in a negation
+      '[(edge ?a ?b) (not (back ?b ?a))]
+      #{[0 0] [1 3] [2 2] [3 1] [3 4] [4 0] [4 4]}
+
+      ;; the same with an or-join in place of the rules
+      '[(edge ?a ?b)
+        (not-join [?a ?b]
+                  (edge ?b ?k)
+                  (or-join [?k ?a] (and (edge ?k ?a) [(not= ?k ?a)])))]
+      #{[0 0] [1 3] [2 2] [3 1] [3 4] [4 0] [4 4]}
+
+      ;; no negation: the disjunction alone gave wrong rows
+      '[(edge ?a ?b) (or-join [?a] (edge ?k ?a)) (back ?k ?a) (edge ?b ?k)]
+      #{[0 0] [0 1] [1 2] [1 3] [2 0] [2 2] [3 1] [3 4] [4 0]}
+
+      ;; a function in the branch, from a variable passed twice to a rule
+      '[(edge ?k ?a) (or-join [?k ?b] (and (edge ?k ?k) (edge ?b ?k)))]
+      #{[0 0] [0 1] [0 2] [0 3] [0 4] [1 0] [1 2] [1 4] [2 1] [2 2] [4 3] [4 4]}
+
+      '[(edge ?a ?b) (or-join [?a] (edge ?a ?a))]
+      #{[0 0] [0 1] [2 0] [2 2] [4 0] [4 4]})))
 
 (deftest test-errors
   (is (thrown-with-msg? Throwable #"Join variable not declared inside clauses"

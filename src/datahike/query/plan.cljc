@@ -1654,6 +1654,20 @@
     :all (every? #(contains? bound %) required)
     :any (some #(contains? bound %) required)))
 
+(defn- nested-plans [op]
+  (case (:op op)
+    (:or :or-join) (:branches op)
+    (:not :not-join) [(:sub-plan op)]
+    nil))
+
+(defn- visible-bound-vars
+  "Which of `bound` the plans nested in `op` can read. A plain `not` sees them
+   all; the other forms run on a context limited to their own vars."
+  [op bound]
+  (if (= :not (:op op))
+    bound
+    (into #{} (filter (set (or (:join-vars op) (:vars op)))) bound)))
+
 (defn- unresolved-lookups [ops seeds]
   (let [advance (fn [bound op]
                   (let [required (cond
@@ -1803,7 +1817,66 @@
                     [cost (if (and (= :recursive-rule (:op op)) (empty? (:required-rule-vars op))) 0 1)])
                   scored)))
 
-(defn order-plan-ops
+(declare order-plan-ops)
+
+(defn runs-in-order?
+  "Can `ops` run in their given order when only `bound` is bound at the start?
+   Each op must find its inputs bound by `bound` or by an op before it, and so
+   must the ops of nested branches and negation bodies.
+
+   Readiness is `op-required-vars`, except for a recursive rule without declared
+   inputs: its required vars are an ordering hint only, because it computes its
+   own relation and is correct as a pure producer."
+  [ops bound]
+  (loop [ops (seq ops)
+         bound (set bound)]
+    (if-let [op (first ops)]
+      (when (and (or (and (= :recursive-rule (:op op)) (empty? (:required-rule-vars op)))
+                     (inputs-ready? (op-required-vars op) bound))
+                 (every? #(runs-in-order? (:ops %) (visible-bound-vars op bound))
+                         (nested-plans op)))
+        (recur (next ops) (into bound (branch-produced-vars {:ops [op]}))))
+      true)))
+
+(defn- settle-nested-plan
+  "Order `sub-plan` again when it can't run in its planned order with only
+   `bound` bound. Kept as it is when no order can run: execution then raises."
+  [sub-plan bound db]
+  (if (runs-in-order? (:ops sub-plan) bound)
+    sub-plan
+    (let [ops (order-plan-ops (:ops sub-plan) bound db)]
+      (if (runs-in-order? ops bound)
+        (assoc sub-plan
+               :ops ops
+               :group-joins (detect-inter-group-joins
+                             (filterv #(#{:entity-group :pattern-scan} (:op %)) ops))
+               :structurally-fusable? (structurally-fusable? ops))
+        sub-plan))))
+
+(defn- settle-nested-plans
+  "Make every nested plan in `ordered` fit the position its op was given.
+
+   The branches of a disjunction (a rule call is one too) are planned before
+   the ops around them are ordered, with the vars of the clauses written before
+   it taken as bound. That is an estimate: `op-required-vars` asks only for the
+   join vars that some branch does not produce, so the op may run before the
+   clause that was expected to bind one. In `(edge ?a ?k) (step ?k ?b)`, with
+   `step` = `(edge ?k ?b) [(not= ?k ?b)]`, the predicate was then first in its
+   branch and read a ?k that nothing had bound: silently wrong rows."
+  [ordered seed-bound db]
+  (first
+   (reduce (fn [[out bound] op]
+             (let [visible (visible-bound-vars op bound)
+                   settle #(settle-nested-plan % visible db)
+                   op (case (:op op)
+                        (:or :or-join) (update op :branches #(mapv settle %))
+                        (:not :not-join) (update op :sub-plan settle)
+                        op)]
+               [(conj out op) (into bound (op-available-vars op))]))
+           [[] seed-bound]
+           ordered)))
+
+(defn- order-ops
   "Order plan operations using DP for entity-group ordering and greedy
    interleaving for dependency-constrained ops (predicates, functions, etc.).
    The DP phase finds the optimal group execution order by minimizing
@@ -1820,8 +1893,6 @@
    bindings` even though they're well-formed at execute time. Top-
    level callers (lower's outer scope) pass `nil` / omit and we treat
    the outer scope as empty."
-  ([ops] (order-plan-ops ops nil nil))
-  ([ops outer-bound-vars] (order-plan-ops ops outer-bound-vars nil))
   ([ops outer-bound-vars db]
    (let [;; Correlated variable-attribute driving scans get :requires-bound so
         ;; they leave the DP producer pool and wait for their (attr, value) —
@@ -1956,6 +2027,20 @@
                                        (into bound-vars (op-available-vars chosen-op))
                                        (merge-with min var-cards (op-output-cards chosen-op))
                                        (conj result chosen-op)))))))))))))
+
+(defn order-plan-ops
+  "Order plan operations (see `order-ops`), then fit the plans nested in them
+   to the positions they were given (see `settle-nested-plans`).
+
+   `outer-bound-vars` is a set of vars or a map of var to cardinality."
+  ([ops] (order-plan-ops ops nil nil))
+  ([ops outer-bound-vars] (order-plan-ops ops outer-bound-vars nil))
+  ([ops outer-bound-vars db]
+   (settle-nested-plans (order-ops ops outer-bound-vars db)
+                        (if (map? outer-bound-vars)
+                          (set (keys outer-bound-vars))
+                          (set outer-bound-vars))
+                        db)))
 
 ;; ---------------------------------------------------------------------------
 ;; OR / NOT / Rule plan ops
