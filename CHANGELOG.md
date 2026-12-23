@@ -6,6 +6,11 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **Compiles next to `replikativ/logging` 0.1.5** — since 0.8.2041, loading
+  Datahike in an application that brings that version failed with `Method code
+  too large!`. The writer's loops now stay well below the JVM's limit, and
+  Datahike itself depends on 0.1.5. (0.8.NNNN, [#1304])
+
 - **`merge-db` with an unknown parent, and parents of merge commits** — merging
   a branch that does not exist shut down the connection's writer, so that every
   later transaction failed until a reconnect. Now only that merge fails, with
@@ -2007,6 +2012,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1274]: https://github.com/replikativ/datahike/pull/1274
 [#1286]: https://github.com/replikativ/datahike/pull/1286
 [#1303]: https://github.com/replikativ/datahike/pull/1303
+[#1304]: https://github.com/replikativ/datahike/pull/1304
 [#1299]: https://github.com/replikativ/datahike/pull/1299
 [#1298]: https://github.com/replikativ/datahike/pull/1298
 [#1291]: https://github.com/replikativ/datahike/pull/1291
