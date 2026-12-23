@@ -6,6 +6,15 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **`merge-db` with an unknown parent, and parents of merge commits** — merging
+  a branch that does not exist shut down the connection's writer, so that every
+  later transaction failed until a reconnect. Now only that merge fails, with
+  `:type :parent-does-not-exist-in-store`. With `:writer-ownership :exclusive`,
+  the commits after a merge also recorded the current head of the merged branch
+  as a parent, although nothing newer had been merged; now only the merge commit
+  does. Merges that were queued together and written as one commit keep all their
+  parents, not only those of the last one. (0.8.NNNN, [#1303])
+
 - **Two keywords as the values of an attribute** — a map such as
   `{:tags [:user/id :user/name]}` was refused, or without a value type stored as
   a single value, when `:tags` has many values and `:user/id` is an identity
@@ -1997,6 +2006,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1273]: https://github.com/replikativ/datahike/issues/1273
 [#1274]: https://github.com/replikativ/datahike/pull/1274
 [#1286]: https://github.com/replikativ/datahike/pull/1286
+[#1303]: https://github.com/replikativ/datahike/pull/1303
 [#1299]: https://github.com/replikativ/datahike/pull/1299
 [#1298]: https://github.com/replikativ/datahike/pull/1298
 [#1291]: https://github.com/replikativ/datahike/pull/1291
