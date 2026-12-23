@@ -253,21 +253,27 @@
 (deftest a-resumed-import-keeps-its-numbering
   (let [conn (fresh-conn)
         {:keys [records source-meta]} (source @conn)
+        t3 (inc t2)
+        records (into records [[t3 :db/txInstant #inst "2021-03-01" t3 true]
+                               [24 :person/name "Cy" t3 true]])
         source-meta (assoc source-meta :source-id "s" :expected-count (count records))
         interrupt? (atom true)
         run #(m/import-source conn (m/records->chunk-src records 4)
                               {:source-meta % :resume? true :eids :offset :batch-size 4
                                :resume-key "k" :xform-stateless? true
                                :xform (map (fn [[_ _ v :as record]]
-                                             (when (and @interrupt? (= "Bob" v)) (throw (ex-info "stop" {})))
+                                             (when (and @interrupt? (= "Cy" v)) (throw (ex-info "stop" {})))
                                              record))})]
     (try
       (is (thrown? Exception (run source-meta)))
       (reset! interrupt? false)
+      (is (and (contains? (:schema @conn) :person/name)
+               (empty? (d/q '[:find ?e :where [?e :person/name "Cy"]] @conn)))
+          "interrupted after the schema was imported")
       (is (= :import/resume-mismatch
              (try (run (update source-meta :system-idents
                                (fn [ids] (into {} (map (fn [[e i]] [(inc e) i])) ids))))
                   (catch clojure.lang.ExceptionInfo e (:error (ex-data e))))))
       (run source-meta)
-      (is (= #{["Ann"] ["Bob"]} (d/q '[:find ?n :where [_ :person/name ?n]] @conn)))
+      (is (= #{["Ann"] ["Bob"] ["Cy"]} (d/q '[:find ?n :where [_ :person/name ?n]] @conn)))
       (finally (teardown conn)))))

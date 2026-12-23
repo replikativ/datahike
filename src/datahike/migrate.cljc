@@ -1187,15 +1187,14 @@
                  the whole of what the source can name: a system id it does not
                  cover is an error rather than a target id
      :declared?  whether the source declared its numbering (`:system-idents`)
-     :overlaps?  some target system entity is not a system entity in the source,
+     :overlaps?  some target system id is not one the source can name here,
                  i.e. its id may be a source USER id; preserving source ids would
                  then collide with it. Conservative: a source that numbers the
                  same system ids differently is still safe, and is not flagged.
 
    A source that does not declare a numbering has none: only a tagged system ref
-   names a system entity, under an id made up here that no source record holds.
-   A plain number is then an entity of the source's own, whatever the target
-   keeps at that id."
+   names a system entity, and its ident stands in for the id. A number is then an
+   entity of the source's own, whatever the target keeps at that id."
   [db source-idents]
   (when-not (every? integer? (keys source-idents))
     (throw (ex-info ":system-idents must map integer source ids to idents."
@@ -1209,8 +1208,13 @@
           current-name #(if (= :db.part/sys %) :db.part/db %)
           source (if declared?
                    (into {} (map (fn [[e i]] [(long e) (current-name i)])) source-idents)
-                   (into {} (map (fn [[e i]] [(- (inc (long e))) i])) target))
-          by-ident (into {} (map (fn [[e i]] [i e])) source)]
+                   (into {} (map (fn [[_ i]] [i i])) target))
+          by-ident (into {} (map (fn [[e i]] [i e])) source)
+          ;; idents only, not `-ref-for`: that warns for each ident this target
+          ;; lacks, and a newer source naming one is only an error if a record
+          ;; actually uses it
+          eids (into {} (map (fn [[e i]] [i e])) target)
+          seed (into {} (keep (fn [[e i]] (when-let [t (get eids i)] [e t]))) source)]
       {:resolve (fn [ident]
                   (let [ident (current-name ident)
                         e (get by-ident ident)]
@@ -1223,13 +1227,9 @@
                                       {:error :import/unknown-system-entity
                                        :ident ident})))
                     e))
-       ;; idents only, not `-ref-for`: that warns for each ident this target
-       ;; lacks, and a newer source naming one is only an error if a record
-       ;; actually uses it
-       :seed (let [target (into {} (map (fn [[e i]] [i e])) target)]
-               (into {} (keep (fn [[e i]] (when-let [t (get target i)] [e t]))) source))
+       :seed seed
        :declared? declared?
-       :overlaps? (and declared? (not-every? #(contains? source %) (keys target)))})))
+       :overlaps? (and declared? (not-every? #(contains? seed %) (keys target)))})))
 
 (defn- resolve-sysrefs
   "Replace any SysRef value in a record with the id `system-ids` gives it."
@@ -2133,7 +2133,9 @@
   {:source-id (digest-of (cond-> [(or (:source-id source-meta) [:chunks (vec (:chunks chunk-src))])]
                            ;; the same records mean something else under another numbering
                            (seq (:system-idents source-meta))
-                           (conj (into (sorted-map) (:system-idents source-meta)))))
+                           (conj (into {}
+                                       (map (fn [[e i]] [(if (integer? e) (long e) e) i]))
+                                       (:system-idents source-meta)))))
    :opts-digest (digest-of {:eids (let [e (:eids opts)]
                                     (cond (nil? e) :allocate
                                           (keyword? e) e

@@ -77,7 +77,10 @@
                    [22 :p/name "Ann" t true]
                    [57 :p/name "Bob" t true]
                    [57 :p/friend 22 t true]
-                   [57 :p/pair [22 22] t true]]
+                   [57 :p/pair [22 22] t true]
+                   ;; the Datomic importer numbers an entity of its own -1
+                   [-1 :p/name "Cy" t true]
+                   [-1 :p/friend -1 t true]]
           run (fn [eids]
                 (let [dst (fresh-conn)
                       system (fn [] (into #{} (comp (filter #(contains? (:system-entities @dst) (:e %)))
@@ -90,12 +93,14 @@
                                       nil
                                       (catch clojure.lang.ExceptionInfo e
                                         (set (map (comp :error ex-data) (take-while some? (iterate ex-cause e))))))
-                          ann (d/q '[:find ?e . :where [?e :p/name "Ann"]] @dst)]
+                          ann (d/q '[:find ?e . :where [?e :p/name "Ann"]] @dst)
+                          cy (d/q '[:find ?e . :where [?e :p/name "Cy"]] @dst)]
                       (is (= before (system))
                           "no system entity gained or lost a datom")
                       (or errors
-                          (= #{[ann [ann 22]]}
-                             (d/q '[:find ?f ?p :where [?e :p/name "Bob"] [?e :p/friend ?f] [?e :p/pair ?p]] @dst))))
+                          (= [cy #{[ann [ann 22]]}]
+                             [(d/q '[:find ?f . :in $ ?e :where [?e :p/friend ?f]] @dst cy)
+                              (d/q '[:find ?f ?p :where [?e :p/name "Bob"] [?e :p/friend ?f] [?e :p/pair ?p]] @dst)])))
                     (finally (d/release dst)))))]
       (is (= true (run :allocate) (run :offset)))
       (is (contains? (run :preserve) :import/system-entity-collision)
