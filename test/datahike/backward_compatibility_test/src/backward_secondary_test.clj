@@ -37,15 +37,16 @@
   (str (root) "/" suffix))
 
 (defn- config [kind]
-  {:store {:backend :file
-           :path (path (str "primary-" (name kind)))
-           :id (primary-ids kind)}
-   ;; 0.8's name for the main branch, which 0.9 does not default to
-   :branch :db
-   :writer {:backend :self :writer-ownership :exclusive}
-   :schema-flexibility :write
-   :keep-history? true
-   :max-string-length 0})
+  (cond-> {:store {:backend :file
+                   :path (path (str "primary-" (name kind)))
+                   :id (primary-ids kind)}
+           :writer {:backend :self :writer-ownership :exclusive}
+           :schema-flexibility :write
+           :keep-history? true
+           :max-string-length 0}
+    ;; A store the release wrote has its head under 0.8's name for the main
+    ;; branch, which 0.9 does not default to.
+    (contains? #{:stratum :scriptum :proximum} kind) (assoc :branch :db)))
 
 (defn- await-ready [conn ident]
   (let [deadline (+ (System/currentTimeMillis) 30000)]
