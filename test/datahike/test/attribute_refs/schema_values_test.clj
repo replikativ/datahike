@@ -13,6 +13,7 @@
   (:require [clojure.test :refer [deftest testing is]]
             [datahike.api :as d]
             [datahike.constants :as c]
+            [datahike.db :as db]
             [datahike.schema :as ds]))
 
 (defn- cfg
@@ -318,3 +319,31 @@
       (d/transact conn [{:p/bytes (byte-array [1 2]) :p/floats (float-array [1 2]) :p/doubles (double-array [1 2])}])
       (is (= [[1 2] [1.0 2.0] [1.0 2.0]]
              (map vec (d/q '[:find [?b ?f ?d] :where [?e :p/bytes ?b] [?e :p/floats ?f] [?e :p/doubles ?d]] @conn)))))))
+
+(deftest entity-zero-is-an-entity
+  (with-conn
+    (fn [conn]
+      (let [db @conn
+            ident (sys-id :db/ident)]
+        (is (= 0 (sys-id :db.part/db)))
+        (is (= {:db/ident :db.part/db} (d/pull db [:db/ident] 0)))
+        (is (= :db.part/db (:db/ident (d/entity db 0))))
+        (is (= [[0 ident :db.part/db]] (map (juxt :e :a :v) (d/datoms db :eavt 0))))
+        (is (= :db.part/db (:v (first (d/seek-datoms db :eavt 0)))))
+        (doseq [q '[[:find ?i . :in $ ?e :where [?e :db/ident ?i]]
+                    [:find ?i . :in $ [?e ...] :where [?e :db/ident ?i]]]]
+          (is (= :db.part/db (d/q q db (if (= '?e (nth q 5)) 0 [0])))))
+        (is (= 0 (d/q '[:find ?e . :where [?e :db/ident :db.part/db]] db)))
+        (d/transact conn [{:db/ident :p/part :db/valueType :db.type/ref :db/cardinality :db.cardinality/one}])
+        (d/transact conn [{:p/part 0} {:p/part :db.part/db}])
+        (is (= 2 (count (d/q '[:find ?e :where [?e :p/part 0]] @conn))))
+        (is (= #{[:db.part/db]}
+               (d/q '[:find ?i :where [_ :p/part ?p] [?p :db/ident ?i]] @conn)))))))
+
+(deftest init-db-knows-the-system-entities
+  (let [config {:attribute-refs? true :schema-flexibility :write}
+        empty (db/empty-db nil config)
+        initialized (db/init-db [] nil config)]
+    (doseq [k [:ident-ref-map :ref-ident-map :max-eid :system-entities]]
+      (is (= (k empty) (k initialized)) (str k)))
+    (is (= (map (juxt :e :a :v) (d/datoms empty :avet)) (map (juxt :e :a :v) (d/datoms initialized :avet))))))

@@ -1314,7 +1314,7 @@
                                   c/ref-implicit-schema
                                   c/non-ref-implicit-schema))
          rschema (dbu/rschema complete-schema)
-         ident-ref-map (if attribute-refs? (get-ident-ref-map schema) {})
+         ident-ref-map (if attribute-refs? (get-ident-ref-map complete-schema) {})
          ref-ident-map (if attribute-refs? (clojure.set/map-invert ident-ref-map) {})
          system-entities (if attribute-refs? c/system-entities #{})
 

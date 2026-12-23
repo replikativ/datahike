@@ -225,9 +225,49 @@
                    [3000 :db/valueType 22 t1 true]
                    [3000 :db/cardinality 11 t1 true]]]
       (try
-        (is (= :import/undeclared-system-entity
-               (try (m/import-source conn (m/records->chunk-src records 4) {})
-                    (catch clojure.lang.ExceptionInfo e
-                      (some (comp :error ex-data) (take-while some? (iterate ex-cause e)))))))
+        (is (= :import/unknown-system-entity (import-error conn records {})))
         (is (not (contains? (:schema @conn) :person/born)))
         (finally (teardown conn))))))
+
+(deftest the-0.8-name-of-the-db-partition-is-translated
+  (let [conn (fresh-conn)]
+    (try
+      (let [{:keys [records source-meta]} (source @conn)
+            sid (into {} (map (fn [[e i]] [i e])) (:system-idents source-meta))
+            part (sid :db.part/db)
+            source-meta (assoc-in source-meta [:system-idents part] :db.part/sys)
+            records (into records
+                          [[30 :db/ident :person/pair t2 true]
+                           [30 :db/valueType (sid :db.type/tuple) t2 true]
+                           [30 :db/tupleTypes [:db.type/ref :db.type/long] t2 true]
+                           [30 :db/cardinality (sid :db.cardinality/one) t2 true]
+                           [21 :person/kind (mcbor/->SysRef :db.part/sys) t2 true]
+                           [21 :person/pair [part 1] t2 true]])]
+        (m/import-source conn (m/records->chunk-src records 4)
+                         {:source-meta (assoc source-meta :expected-count (count records))})
+        (is (= [[0 [0 1]]]
+               (vec (d/q '[:find ?k ?p :where [?e :person/name "Ann"] [?e :person/kind ?k]
+                           [?e :person/pair ?p]] @conn)))))
+      (finally (teardown conn)))))
+
+(deftest a-resumed-import-keeps-its-numbering
+  (let [conn (fresh-conn)
+        {:keys [records source-meta]} (source @conn)
+        source-meta (assoc source-meta :source-id "s" :expected-count (count records))
+        interrupt? (atom true)
+        run #(m/import-source conn (m/records->chunk-src records 4)
+                              {:source-meta % :resume? true :eids :offset :batch-size 4
+                               :resume-key "k" :xform-stateless? true
+                               :xform (map (fn [[_ _ v :as record]]
+                                             (when (and @interrupt? (= "Bob" v)) (throw (ex-info "stop" {})))
+                                             record))})]
+    (try
+      (is (thrown? Exception (run source-meta)))
+      (reset! interrupt? false)
+      (is (= :import/resume-mismatch
+             (try (run (update source-meta :system-idents
+                               (fn [ids] (into {} (map (fn [[e i]] [(inc e) i])) ids))))
+                  (catch clojure.lang.ExceptionInfo e (:error (ex-data e))))))
+      (run source-meta)
+      (is (= #{["Ann"] ["Bob"]} (d/q '[:find ?n :where [_ :person/name ?n]] @conn)))
+      (finally (teardown conn)))))

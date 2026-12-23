@@ -145,7 +145,7 @@
        (satisfies? dbi/IDB x)))
 
 (defn numeric-entid? [x]
-  (and (number? x) (pos? x)))
+  (and (number? x) (not (neg? x))))
 
 (defn- lookup-key
   "Validate a non-numeric ID without doing I/O. Return the AVET key to

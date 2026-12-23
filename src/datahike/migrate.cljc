@@ -1171,7 +1171,7 @@
 ;; import
 
 (defn- system-ids
-  "How this import names system entities: `{:resolve :seed :renumbered?}`.
+  "How this import names system entities: `{:resolve :seed :declared? :overlaps?}`.
 
    A record's ids are SOURCE ids until the id mapping translates them, so a
    `#datahike/sysref` has to become a source id too. It used to become the
@@ -1183,41 +1183,41 @@
    current system schema still runs.
 
      :resolve    ident -> the id a record carries for that system entity
-     :seed       {that id -> the target's eid}, merged into the id mapping
-     :strict?    the seed is the source's own numbering, so a system id it does
-                 not cover is an error rather than a target id
+     :seed       {that id -> the target's eid}, merged into the id mapping. It is
+                 the whole of what the source can name: a system id it does not
+                 cover is an error rather than a target id
+     :declared?  whether the source declared its numbering (`:system-idents`)
      :overlaps?  some target system entity is not a system entity in the source,
                  i.e. its id may be a source USER id; preserving source ids would
                  then collide with it. Conservative: a source that numbers the
                  same system ids differently is still safe, and is not flagged.
 
-   A source that does not declare its numbering (`:system-idents`) cannot name a
-   system entity by id (`undeclared-system-entity!` refuses it). Only a tagged
-   system ref resolves, to the target's id, which is seeded to itself."
+   A source that does not declare a numbering has none: only a tagged system ref
+   names a system entity, under an id made up here that no source record holds.
+   A plain number is then an entity of the source's own, whatever the target
+   keeps at that id."
   [db source-idents]
   (when-not (every? integer? (keys source-idents))
     (throw (ex-info ":system-idents must map integer source ids to idents."
                     {:error :import/bad-system-idents
                      :keys (vec (remove integer? (keys source-idents)))})))
-  (cond
-    (not (attribute-refs? db))
-    {:resolve #(dbi/-ref-for db %) :seed nil :strict? false :overlaps? false}
-
-    (empty? source-idents)
-    {:resolve #(dbi/-ref-for db %)
-     :seed (into {} (map (fn [e] [e e])) (dbi/-system-entities db))
-     :strict? false
-     :overlaps? false}
-
-    :else
-    (let [source (into {} (map (fn [[e i]] [(long e) i])) source-idents)
+  (if-not (attribute-refs? db)
+    {:resolve #(dbi/-ref-for db %) :seed nil :declared? false :overlaps? false}
+    (let [target (system-idents db)
+          declared? (boolean (seq source-idents))
+          ;; 0.8's name for the partition Datomic calls :db.part/db
+          current-name #(if (= :db.part/sys %) :db.part/db %)
+          source (if declared?
+                   (into {} (map (fn [[e i]] [(long e) (current-name i)])) source-idents)
+                   (into {} (map (fn [[e i]] [(- (inc (long e))) i])) target))
           by-ident (into {} (map (fn [[e i]] [i e])) source)]
       {:resolve (fn [ident]
-                  (let [e (get by-ident ident)]
+                  (let [ident (current-name ident)
+                        e (get by-ident ident)]
                     (when (or (nil? e) (nil? (dbi/-ref-for db ident)))
                       (throw (ex-info (str "The dump refers to system entity " ident
                                            ", which "
-                                           (if (nil? e)
+                                           (if (and declared? (nil? e))
                                              "its manifest's :system-idents does not list."
                                              "this database does not have."))
                                       {:error :import/unknown-system-entity
@@ -1226,10 +1226,10 @@
        ;; idents only, not `-ref-for`: that warns for each ident this target
        ;; lacks, and a newer source naming one is only an error if a record
        ;; actually uses it
-       :seed (let [target (into {} (map (fn [[e i]] [i e])) (system-idents db))]
+       :seed (let [target (into {} (map (fn [[e i]] [i e])) target)]
                (into {} (keep (fn [[e i]] (when-let [t (get target i)] [e t]))) source))
-       :strict? true
-       :overlaps? (not-every? #(contains? source %) (keys (system-idents db)))})))
+       :declared? declared?
+       :overlaps? (and declared? (not-every? #(contains? source %) (keys target)))})))
 
 (defn- resolve-sysrefs
   "Replace any SysRef value in a record with the id `system-ids` gives it."
@@ -2130,7 +2130,10 @@
                          "Pass :source-meta {:source-id …}, a value that differs whenever the "
                          "source's content does (a database id and basis, a backup's digest).")
                     {:error :import/resume-needs-source-id})))
-  {:source-id (digest-of (or (:source-id source-meta) [:chunks (vec (:chunks chunk-src))]))
+  {:source-id (digest-of (cond-> [(or (:source-id source-meta) [:chunks (vec (:chunks chunk-src))])]
+                           ;; the same records mean something else under another numbering
+                           (seq (:system-idents source-meta))
+                           (conj (into (sorted-map) (:system-idents source-meta)))))
    :opts-digest (digest-of {:eids (let [e (:eids opts)]
                                     (cond (nil? e) :allocate
                                           (keyword? e) e
@@ -2509,6 +2512,20 @@
             sys (:seed sids)
             _ (when (= :preserve (:eids opts)) (refuse-preserve-renumbered! sids))
             policy (eid-policy (:eids opts) db (when cursor0 (or off-delta 0)))
+            ;; A preserved id that is one of this database's system entities
+            ;; would attach the source's data to it, or point a ref at it.
+            policy (if (and (= :preserve (:eids opts)) (not (:declared? sids)) (attribute-refs? db))
+                     (let [taken (dbi/-system-entities db)]
+                       (fn [e]
+                         (when (contains? taken e)
+                           (throw (ex-info (str ":eids :preserve cannot keep the source's entity " e
+                                                ", a system entity of this database. If the source means"
+                                                " a system entity too, declare its numbering as"
+                                                " :source-meta {:system-idents {id ident}}; otherwise use"
+                                                " :eids :allocate.")
+                                           {:error :import/system-entity-collision :entity-id e})))
+                         (policy e)))
+                     policy)
             eids (cond
                  ;; A policy is about the caller's OWN entities. System entities
                  ;; are translated regardless, or `:offset` would shift the
@@ -2537,7 +2554,7 @@
                          ;; a caller's mapping: allocations for ids it does not
                          ;; name are checked against the ids it does
                          (and policy (not resumable?)) (assoc :caller-mapping? true)
-                         (:strict? sids) (assoc :system-seed sys))
+                         sys (assoc :system-seed sys))
             ;; Transactions in all: those counted before the resume point plus
             ;; this run's `:tids`, less the split transaction when BOTH halves
             ;; counted it. Either half may hold nothing but ignored records
@@ -2615,37 +2632,6 @@
                                                     true))))
                                        rs)
                         :else (do (run! mman/validate-record! rs) rs)))
-              ;; A source that declared no system numbering is taken to share the
-              ;; target's. If it does not — an :attribute-refs? database older than
-              ;; the system schema's last addition, read without a manifest — one
-              ;; of its own entities sits on a target system id, and its data would
-              ;; be attached to that system entity. A system entity only ever holds
-              ;; system attributes, so anything else there is such an entity.
-              ;; Only the undeclared case: a declared numbering, an `:eids` mapping
-              ;; or an `:xform` that puts an entity there says so on purpose.
-              sys-attrs (when (and (:seed sids) (not (:strict? sids)))
-                          (set (vals (mman/system-idents sref-db))))
-              undeclared-system-entity!
-              (fn [r]
-                (let [e (nth r 0) a (nth r 1) v (nth r 2)]
-                  ;; The id of a type, say, means another type or nothing here:
-                  ;; 0.8 numbered the system entities differently.
-                  (when (and sys-attrs (number? v) (keyword? a)
-                             (dbu/system-attrib-ref? sref-db (dbi/-ref-for sref-db a)))
-                    (throw (ex-info (str "The source names system entity " v " as the value of " a
-                                         " without saying how it numbers its system entities. Supply"
-                                         " the numbering as :source-meta {:system-idents {id ident}}.")
-                                    {:error :import/undeclared-system-entity
-                                     :value v :attribute a :datom r})))
-                  (when (and sys-attrs (contains? (:seed sids) e) (keyword? a)
-                             (not (contains? sys-attrs a)))
-                    (throw (ex-info (str "The source holds " a " on entity " e ", which is a system"
-                                         " entity of this database. Its system entities are numbered"
-                                         " differently: supply the source's numbering as"
-                                         " :source-meta {:system-idents {id ident}}.")
-                                    {:error :import/system-entity-collision
-                                     :entity-id e :attribute a :datom r})))
-                  r))
               ;; ONE RAW RECORD at a time, so the batching loop below knows
               ;; which raw record each output came from: a resumable import's
               ;; cursor is a RAW position, taken before the `:xform`, because
@@ -2656,8 +2642,7 @@
                                   ;; did not declare is a bad RECORD: under
                                   ;; `:collect` it is reported like any other
                                   r (try (->> record (resolve-sysrefs sids)
-                                              (resolve-attr-refs sref-db tl)
-                                              undeclared-system-entity!)
+                                              (resolve-attr-refs sref-db tl))
                                          (catch #?(:clj Exception :cljs :default) e
                                            (if (and collect?
                                                     (= :import/unknown-system-entity
@@ -4029,7 +4014,8 @@
                    system entities, as a dump's manifest carries it. With it, a
                    SysRef and a schema value name system entities in the
                    source's own numbering, and the import translates them by
-                   ident. Without it, they must already be the target's ids.
+                   ident. Without it, only a SysRef names a system entity; any
+                   id is an entity of the source's own.
      :schema       source schema map, index-build path only (ref detection).
 
    ## Verification is DECLINED, not defaulted away

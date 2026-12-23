@@ -3451,11 +3451,10 @@
                                     (dbu/ref? db a)
                                     (migrated-eid migration-state v)
                                     ;; `:db/valueType`, `:db/cardinality`, … name
-                                    ;; a SYSTEM entity, in the source's numbering.
-                                    ;; A source that declared that numbering is
-                                    ;; translated by it alone: an id it does not
-                                    ;; cover would otherwise land as a target id,
-                                    ;; or go through an `:offset` policy.
+                                    ;; a SYSTEM entity, in the source's numbering,
+                                    ;; and are translated by it alone: an id it
+                                    ;; does not cover would otherwise land as a
+                                    ;; target id, or go through an `:offset` policy.
                                     (and (number? v) (dbu/system-attrib-ref? db a))
                                     (if-let [seed (:system-seed migration-state)]
                                       (or (get seed v)
@@ -3466,10 +3465,8 @@
                                                           " have it.")
                                                      {:error :import/unknown-system-entity
                                                       :value v :attribute a-ident :data entity}))
-                                      ;; no declared numbering: the value is
-                                      ;; already the target's, as before. It
-                                      ;; is not an entity the importer mapped,
-                                      ;; even when a source entity has its id.
+                                      ;; not an import (`load-entities`): the
+                                      ;; value is already this database's.
                                       v)
                                     :else v)
                                   (get-in migration-state [:tids t])

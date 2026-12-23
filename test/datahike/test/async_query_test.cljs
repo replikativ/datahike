@@ -514,7 +514,7 @@
 (deftest-async named-source-literal-validation
   (let [db (graph)
         reader (cold/restore-db (cold/snapshot-db! db))]
-    (doseq [eid [nil -1 0]]
+    (doseq [eid [nil -1]]
       (let [query (conj '[:find ?v :in $ $b :where] ['$b eid :name '?v])
             expr (d/q {:query query :args [db (:db reader)] :sync? false})]
         (is (= :entity-id/syntax (try (d/q query db db) (catch :default e (:error (ex-data e))))))
