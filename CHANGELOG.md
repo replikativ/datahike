@@ -6,6 +6,12 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **Two keywords as the values of an attribute** — a map such as
+  `{:tags [:user/id :user/name]}` was refused, or without a value type stored as
+  a single value, when `:tags` has many values and `:user/id` is an identity
+  attribute: the pair was taken for a lookup ref. Now only ref attributes read a
+  pair that way.
+
 - **Fast-forward** — *Experimental.* `fast-forward!` makes an existing commit
   the head of a branch, like `git merge --ff-only`, if the current head is one
   of its ancestors. The commit keeps its id and no new commit is written, where

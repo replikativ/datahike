@@ -1248,8 +1248,10 @@
              (and (coll? vs) (not (map? vs)))))
     [vs]
 
-    ;; probably lookup ref, but not an entity spec
+    ;; probably lookup ref, but not an entity spec; only refs can have one, so
+    ;; for others these are two keywords
     (and (= (count vs) 2)
+         (or (dbu/reverse-ref? a-ident) (dbu/ref? db a-ident))
          (keyword? (first vs))
          (dbu/is-attr? db (first vs) :db.unique/identity)
          (not (ds/entity-spec-attr? a-ident)))
