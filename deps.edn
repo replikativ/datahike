@@ -123,7 +123,7 @@
         ;; compiling datahike.query under Clojurific (partial-cps#26).
         org.replikativ/partial-cps                  {:mvn/version "0.1.82"}
         nrepl/bencode                               {:mvn/version "1.2.0"}
-        org.replikativ/logging                      {:mvn/version "0.1.3"}
+        org.replikativ/logging                      {:mvn/version "0.1.5"}
         org.replikativ/metrics                      {:mvn/version "0.1.4"}
         medley/medley                               {:mvn/version "1.4.0"}
         metosin/spec-tools                          {:mvn/version "0.10.8"}

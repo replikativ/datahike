@@ -387,6 +387,201 @@
       (let [report (dt/delivered! (pa/await (apply op-fn db args)) {:op :transact/evaluation})]
         (pa/await (txp/check-report report true))))))
 
+;; The loops of `create-thread` are `go` blocks, and each compiles to one JVM
+;; method of at most 64 KB. What does not park belongs in functions like the
+;; following. Log calls count too: what they expand to depends on the version of
+;; `replikativ/logging`, which an application may choose.
+
+(defn- warn-queue-pressure! [id message queue-buffer size]
+  (log/warn id message {:count (count queue-buffer) :size size}))
+
+#?(:clj
+   (defn- crash-writer!
+     "Close the `queues` of the transaction loop after the Error `e`, answer what
+      waits in them, and throw it. A dead loop with open queues would accept
+      further transactions whose callers wait forever."
+     [writer-down? deferred transaction-queue retry-queue queues e]
+     (reset! writer-down? true)
+     (run! close! queues)
+     (some-> @deferred :callback (put! e))
+     (fail-queued-invocations! transaction-queue e)
+     (fail-queued-invocations! retry-queue e)
+     (throw e)))
+
+(defn- unknown-op [op write-fn-map]
+  (ex-info (str "This writer has no operation `" op "`. It supports: "
+                (str/join ", " (sort (map str (keys write-fn-map))))
+                ". A remote writer older than the client is the usual cause.")
+           {:type :writer/unknown-op
+            :op op
+            :supported (set (keys write-fn-map))}))
+
+(defn- report-write-error!
+  "Log that an operation failed and tell its caller."
+  [connection {:keys [op args callback] :as invocation} e]
+  (log/error :datahike/write-error {:invocation (dissoc invocation :bindings) :error e :args args})
+  (put! callback
+        #?(:cljs e
+           ;; An NPE from INSIDE an op is still most often a
+           ;; released connection, so the hint stays — but as
+           ;; a hint, not a rewrite. It used to replace the
+           ;; exception outright, on a guess its own comment
+           ;; admitted to ("take a guess"), which meant every
+           ;; unrelated NPE arrived wearing that explanation
+           ;; and the real stack trace only in `:error`.
+           :clj (if (= (type e) NullPointerException)
+                  (ex-info (str "NullPointerException during `" op "`. If this connection's "
+                                "database was deleted or released elsewhere, that is the "
+                                "usual cause; otherwise see :error for the original.")
+                           {:type       :writer-error-during-invocation
+                            :op         op
+                            :invocation (dissoc invocation :bindings)
+                            :connection connection
+                            :error      e}
+                           e)
+                  e))))
+
+(defn- fast-forward-answer
+  "What the caller of a fast-forward gets for its result `v`."
+  [v moved? publish-error branch op]
+  (cond
+    publish-error publish-error
+    moved? (with-meta v nil)
+    (nil? v)
+    (ex-info "The fast-forward failed in a way that could not be reported."
+             {:type :writer-no-result :op op})
+    (= :konserve/revision-mismatch (:type (ex-data v)))
+    (ex-info "The branch head moved during the fast-forward, so it was not applied."
+             {:type :datahike/head-conflict
+              :branch branch
+              :op op
+              :error v})
+    :else v))
+
+#?(:clj
+   (defn- finish-build-guards!
+     "Release the GC guards of background secondary builds that `txs` install."
+     [txs]
+     (doseq [[tx-report _] txs
+             :let [build-guard (:secondary-index-build-guard tx-report)]
+             :when build-guard]
+       (w/finish-secondary-index-build! build-guard))))
+
+(defn- publish-commit!
+  "Make the durable `commit-db` visible for the group `txs` that it stands for,
+   and tell the commit listeners. Returns `[report callback]` for each of them.
+   `db` is what was committed."
+  [{:keys [head journal-owner avet-runtime avet-coordinator transaction-queue]}
+   connection commit-db db txs commit-time build-cleanup-complete?]
+  (let [commit-id (get-in commit-db [:meta :datahike/commit-id])
+        ;; Finalize once, then hand these SAME report
+        ;; values to both the durable-batch listener and
+        ;; each transaction's caller. This preserves
+        ;; transaction boundaries while making every
+        ;; :db-after the head that actually landed.
+        finalized-txs
+        (mapv (fn [[tx-report callback]]
+                [(-> tx-report
+                     (dissoc :datahike.backfill.capture/retired ::avet-install-token ::avet-generation
+                             :datahike/merge-parents)
+                     (assoc-in [:tx-meta :db/commitId] commit-id)
+                     (assoc :db-after commit-db))
+                 callback])
+              txs)
+        tx-reports (mapv first finalized-txs)]
+    #?(:clj (committed-avet! avet-runtime avet-coordinator transaction-queue commit-db txs))
+    (log/trace :datahike/commit-time {:duration-ms commit-time})
+    (metrics/commit! (:config db)
+                     commit-time
+                     (count txs)
+                     (reduce + 0 (map (comp count :tx-data first) txs)))
+    ;; The head is durable now, so the background build's
+    ;; pin can be released. Do this BEFORE publishing
+    ;; `commit-db` through the connection or callback:
+    ;; observing :ready must mean its GC lifecycle is
+    ;; finished, not merely that cleanup is about to run
+    ;; in the commit loop's `finally`.
+    #?(:clj (finish-build-guards! txs))
+    (reset! build-cleanup-complete? true)
+    #?(:clj
+       (doseq [[tx-report _] txs]
+         (capture/finish! journal-owner tx-report)))
+    (publish-head! connection head commit-db)
+    ;; This is the one exact durable-commit boundary. A
+    ;; drained group may contain many transaction reports,
+    ;; but commit! wrote one immutable commit and flipped
+    ;; one branch head. Transaction listeners cannot infer
+    ;; that grouping because every report below receives
+    ;; the same final db-after and commit id.
+    (notify-commit-listeners!
+     connection
+     {:type :datahike/commit
+      :store-id (ds/canonical-store-id
+                 (:store commit-db)
+                 (get-in commit-db [:config :store]))
+      :branch (get-in commit-db [:config :branch])
+      :commit-id commit-id
+      :parent-commit-ids
+      (or (get-in commit-db [:meta :datahike/parents]) #{})
+      :max-tx (:max-tx commit-db)
+      :tx-count (count txs)
+      ;; Rich process-local view. Attaching these is
+      ;; cheap: the writer already retains them until
+      ;; callers are notified. Consumers that keep the
+      ;; event also keep the immutable DB values alive.
+      :db-before (:db-before (first tx-reports))
+      :db-after commit-db
+      :tx-reports tx-reports})
+    finalized-txs))
+
+(defn- settle-head-conflict!
+  "The commit of the group `txs` lost against another writer. Hand each
+   invocation back to the transaction loop, or tell its caller about `e`."
+  [{:keys [retries retry-queue writer-down?]} db txs e]
+  (log/warn :datahike/head-conflict
+            {:branch (:branch (:config db)) :transactions (count txs)})
+  ;; EXACTLY ONE outcome per invocation: it is either
+  ;; handed back for replay or its caller is told.
+  ;; Never both — the caller is still waiting on that
+  ;; one callback.
+  (doseq [[_ callback _ _ invocation] txs]
+    (let [attempt (inc (get invocation :datahike/attempt 0))
+          op      (:op invocation)]
+      (if (and (contains? retryable-ops op)
+               (<= attempt retries)
+               invocation
+               ;; A retry is only worth queueing while
+               ;; a loop remains to drain it. `put!`
+               ;; alone cannot tell us that — it
+               ;; returns true on an OPEN channel
+               ;; whatever its buffer state — so the
+               ;; flag is the real check and the `put!`
+               ;; below is the last line of defence for
+               ;; the narrow race where the writer goes
+               ;; down between the two: `put!` returns
+               ;; false on a CLOSED channel, and a
+               ;; dropped invocation whose caller is
+               ;; still holding the callback is exactly
+               ;; the permanent hang we are closing.
+               (not @writer-down?)
+               (put! retry-queue
+                     (assoc invocation :datahike/attempt attempt)))
+        (do
+          (metrics/head-conflict! (:config db) :retried)
+          (log/trace :datahike/head-conflict-retry {:op op :attempt attempt}))
+        (do
+          (metrics/head-conflict! (:config db) :failed)
+          (put! callback
+                (ex-info (str "The branch head moved while this transaction was being "
+                              "prepared, so it was NOT applied — another writer committed "
+                              "first. Nothing was lost and nothing partially applied; "
+                              "re-read and transact again.")
+                         {:type    :datahike/head-conflict
+                          :branch  (:branch (:config db))
+                          :op      op
+                          :attempt attempt
+                          :error   e})))))))
+
 (defn create-thread
   "Creates new transaction thread.
 
@@ -443,7 +638,10 @@
         uncommitted                 (atom 0)
         ;; A fast-forward that found transactions before it in the retry queue.
         ;; Taken once those are through, before anything submitted after it.
-        deferred                    (atom nil)]
+        deferred                    (atom nil)
+        loop-state {:head head :transaction-queue transaction-queue :retry-queue retry-queue
+                    :writer-down? writer-down? :retries retries :journal-owner journal-owner
+                    :avet-runtime avet-runtime :avet-coordinator avet-coordinator}]
     [transaction-queue commit-queue
      (#?(:clj thread-try :cljs try)
       S
@@ -558,7 +756,7 @@
                                  (<?- transaction-queue))]
                       (do
                         (when (> (count transaction-queue-buffer) (* 0.9 transaction-queue-size))
-                          (log/warn :datahike/tx-queue-pressure "Transaction queue buffer >90% full" {:count (count transaction-queue-buffer) :size transaction-queue-size}))
+                          (warn-queue-pressure! :datahike/tx-queue-pressure "Transaction queue buffer >90% full" transaction-queue-buffer transaction-queue-size))
                         (let [replay-left (cond
                                             (pos? replay-left) (dec replay-left)
                                             (:datahike/attempt invocation) (count retry-queue-buffer)
@@ -631,15 +829,8 @@
                                                       {:invocation (dissoc invocation :bindings) :error e})
                                            (put! callback e)
                                            #?(:clj (when (instance? Error e)
-                                                     (reset! writer-down? true)
-                                                     (close! transaction-queue)
-                                                     (close! commit-queue)
-                                                     (close! commit-done)
-                                                     (close! retry-queue)
-                                                     (some-> @deferred :callback (put! e))
-                                                     (fail-queued-invocations! transaction-queue e)
-                                                     (fail-queued-invocations! retry-queue e)
-                                                     (throw e)))
+                                                     (crash-writer! writer-down? deferred transaction-queue retry-queue
+                                                                    [transaction-queue commit-queue commit-done retry-queue] e)))
                                            ::reload-failed)))
                               reload-failed? (= ::reload-failed old)
                               ;; Legacy CBOR import can raise the connection's
@@ -701,12 +892,7 @@
                                           ;; honest thing is to say which op is
                                           ;; missing and which exist.
                                           (when-not op-fn
-                                            (throw (ex-info (str "This writer has no operation `" op "`. It supports: "
-                                                                 (str/join ", " (sort (map str (keys write-fn-map))))
-                                                                 ". A remote writer older than the client is the usual cause.")
-                                                            {:type :writer/unknown-op
-                                                             :op op
-                                                             :supported (set (keys write-fn-map))})))
+                                            (throw (unknown-op op write-fn-map)))
                                           ;; It would go by a head that is not the
                                           ;; durable one.
                                           (when (and fast-forward? @writer-down?)
@@ -738,44 +924,15 @@
                                                   (avet-coordinator/abort-install! avet-coordinator (first args) true)
                                                   (when-let [generation (::avet-generation invocation)]
                                                     (enqueue-avet-cancel! avet-runtime transaction-queue generation))))
-                                        (log/error :datahike/write-error {:invocation (dissoc invocation :bindings) :error e :args args})
-                                ;; short circuit on errors
-                                        #?(:cljs (put! callback e)
-                                           :clj
-                                           (put! callback
-                                ;; An NPE from INSIDE an op is still most often a
-                                ;; released connection, so the hint stays — but as
-                                ;; a hint, not a rewrite. It used to replace the
-                                ;; exception outright, on a guess its own comment
-                                ;; admitted to ("take a guess"), which meant every
-                                ;; unrelated NPE arrived wearing that explanation
-                                ;; and the real stack trace only in `:error`.
-                                                 (if (= (type e) NullPointerException)
-                                                   (ex-info (str "NullPointerException during `" op "`. If this connection's "
-                                                                 "database was deleted or released elsewhere, that is the "
-                                                                 "usual cause; otherwise see :error for the original.")
-                                                            {:type       :writer-error-during-invocation
-                                                             :op         op
-                                                             :invocation (dissoc invocation :bindings)
-                                                             :connection connection
-                                                             :error      e}
-                                                            e)
-                                                   e)))
+                                        (report-write-error! connection invocation e)
                                 ;; Re-throw Errors (AssertionError, OutOfMemoryError, etc.) to crash the writer
                                 ;; Only Exceptions should be handled and allow the writer to continue.
                                 ;; CLOSE the queues first: a dead loop with open queues would accept
                                 ;; further transacts whose callbacks can never be delivered — every
                                 ;; subsequent transact would hang silently instead of failing loudly.
                                         #?(:clj (when (instance? Error e)
-                                                  (reset! writer-down? true)
-                                                  (close! transaction-queue)
-                                                  (close! commit-queue)
-                                                  (close! commit-done)
-                                                  (close! retry-queue)
-                                                  (some-> @deferred :callback (put! e))
-                                                  (fail-queued-invocations! transaction-queue e)
-                                                  (fail-queued-invocations! retry-queue e)
-                                                  (throw e)))
+                                                  (crash-writer! writer-down? deferred transaction-queue retry-queue
+                                                                 [transaction-queue commit-queue commit-done retry-queue] e)))
                                         :error))]
                           (cond reload-failed?
                                 ;; Resume from the last committed db rather than
@@ -809,19 +966,7 @@
                                     (close! commit-done)
                                     (close! retry-queue))
                                   (put! callback
-                                        (cond
-                                          publish-error publish-error
-                                          moved? (with-meta v nil)
-                                          (nil? v)
-                                          (ex-info "The fast-forward failed in a way that could not be reported."
-                                                   {:type :writer-no-result :op op})
-                                          (= :konserve/revision-mismatch (:type (ex-data v)))
-                                          (ex-info "The branch head moved during the fast-forward, so it was not applied."
-                                                   {:type :datahike/head-conflict
-                                                    :branch (:branch (:config old))
-                                                    :op op
-                                                    :error v})
-                                          :else v))
+                                        (fast-forward-answer v moved? publish-error (:branch (:config old)) op))
                                   #?(:clj (when moved?
                                             (rebuild-secondary-indices!
                                              (get-in v [:db-after :writer]) (::w/rebuild (meta v)))))
@@ -867,7 +1012,7 @@
                                 (not= res :error)
                                 (do
                                   (when (> (count commit-queue-buffer) (/ commit-queue-size 2))
-                                    (log/warn :datahike/commit-queue-pressure "Commit queue buffer >50% full" {:count (count commit-queue-buffer) :size commit-queue-size})
+                                    (warn-queue-pressure! :datahike/commit-queue-pressure "Commit queue buffer >50% full" commit-queue-buffer commit-queue-size)
                                     (<! (timeout 50)))
                                   (cond
                                     ;; Same hazard as -dispatch!, one queue further
@@ -984,77 +1129,13 @@
                                                     {:type :writer-shut-down})))
                                 _ #?(:clj (check-avet-installs! avet-coordinator txs) :cljs nil)
                                 start-ts (get-time-ms)
-                                {{:keys [datahike/commit-id]} :meta
-                                 :as commit-db} #?(:clj (<?- (w/commit! db merge-parents false last-cid head-rev))
-                                                   :cljs (dt/delivered!
-                                                          (<?- (w/commit! db merge-parents false last-cid head-rev))
-                                                          {:op :commit/result}))
+                                commit-db #?(:clj (<?- (w/commit! db merge-parents false last-cid head-rev))
+                                             :cljs (dt/delivered!
+                                                    (<?- (w/commit! db merge-parents false last-cid head-rev))
+                                                    {:op :commit/result}))
                                 _ (reset! committed? true)
-                                commit-time (- (get-time-ms) start-ts)
-                                ;; Finalize once, then hand these SAME report
-                                ;; values to both the durable-batch listener and
-                                ;; each transaction's caller. This preserves
-                                ;; transaction boundaries while making every
-                                ;; :db-after the head that actually landed.
-                                finalized-txs
-                                (mapv (fn [[tx-report callback]]
-                                        [(-> tx-report
-                                             (dissoc :datahike.backfill.capture/retired ::avet-install-token ::avet-generation
-                                                     :datahike/merge-parents)
-                                             (assoc-in [:tx-meta :db/commitId] commit-id)
-                                             (assoc :db-after commit-db))
-                                         callback])
-                                      txs)
-                                tx-reports (mapv first finalized-txs)]
-                            #?(:clj (committed-avet! avet-runtime avet-coordinator transaction-queue commit-db txs))
-                            (log/trace :datahike/commit-time {:duration-ms commit-time})
-                            (metrics/commit! (:config db)
-                                             commit-time
-                                             (count txs)
-                                             (reduce + 0 (map (comp count :tx-data first) txs)))
-                            ;; The head is durable now, so the background build's
-                            ;; pin can be released. Do this BEFORE publishing
-                            ;; `commit-db` through the connection or callback:
-                            ;; observing :ready must mean its GC lifecycle is
-                            ;; finished, not merely that cleanup is about to run
-                            ;; in this loop's `finally`.
-                            #?(:clj
-                               (doseq [[tx-report _] txs
-                                       :let [build-guard
-                                             (:secondary-index-build-guard
-                                              tx-report)]
-                                       :when build-guard]
-                                 (w/finish-secondary-index-build! build-guard)))
-                            (reset! build-cleanup-complete? true)
-                            #?(:clj
-                               (doseq [[tx-report _] txs]
-                                 (capture/finish! journal-owner tx-report)))
-                            (publish-head! connection head commit-db)
-                            ;; This is the one exact durable-commit boundary. A
-                            ;; drained group may contain many transaction reports,
-                            ;; but commit! wrote one immutable commit and flipped
-                            ;; one branch head. Transaction listeners cannot infer
-                            ;; that grouping because every report below receives
-                            ;; the same final db-after and commit id.
-                            (notify-commit-listeners!
-                             connection
-                             {:type :datahike/commit
-                              :store-id (ds/canonical-store-id
-                                         (:store commit-db)
-                                         (get-in commit-db [:config :store]))
-                              :branch (get-in commit-db [:config :branch])
-                              :commit-id commit-id
-                              :parent-commit-ids
-                              (or (get-in commit-db [:meta :datahike/parents]) #{})
-                              :max-tx (:max-tx commit-db)
-                              :tx-count (count txs)
-                              ;; Rich process-local view. Attaching these is
-                              ;; cheap: the writer already retains them until
-                              ;; callers are notified. Consumers that keep the
-                              ;; event also keep the immutable DB values alive.
-                              :db-before (:db-before (first tx-reports))
-                              :db-after commit-db
-                              :tx-reports tx-reports})
+                                finalized-txs (publish-commit! loop-state connection commit-db db txs
+                                                               (- (get-time-ms) start-ts) build-cleanup-complete?)]
                     ;; notify all processes that transaction is complete
                             (doseq [[tx-report callback] finalized-txs]
                               (>! callback tx-report)))
@@ -1076,8 +1157,7 @@
                               (and (not @committed?)
                                    (= :datahike/fencing-unavailable (:type (ex-data e))))
                               (do
-                                (log/warn :datahike/commit-admission-rejected
-                                          {:branch (:branch (:config db)) :error e})
+                                (log/warn :datahike/commit-admission-rejected {:branch (:branch (:config db)) :error e})
                                 (doseq [[_ callback] txs]
                                   (put! callback e)))
 
@@ -1104,50 +1184,8 @@
                               ;; `connection` is deliberately NOT reset: nothing was
                               ;; committed, so the db this writer holds is still the
                               ;; last one that was.
-                              (do
-                                (log/warn :datahike/head-conflict
-                                          {:branch (:branch (:config db)) :transactions (count txs)})
-                                ;; EXACTLY ONE outcome per invocation: it is either
-                                ;; handed back for replay or its caller is told.
-                                ;; Never both — the caller is still waiting on that
-                                ;; one callback.
-                                (doseq [[_ callback _ _ invocation] txs]
-                                  (let [attempt (inc (get invocation :datahike/attempt 0))
-                                        op      (:op invocation)]
-                                    (if (and (contains? retryable-ops op)
-                                             (<= attempt retries)
-                                             invocation
-                                             ;; A retry is only worth queueing while
-                                             ;; a loop remains to drain it. `put!`
-                                             ;; alone cannot tell us that — it
-                                             ;; returns true on an OPEN channel
-                                             ;; whatever its buffer state — so the
-                                             ;; flag is the real check and the `put!`
-                                             ;; below is the last line of defence for
-                                             ;; the narrow race where the writer goes
-                                             ;; down between the two: `put!` returns
-                                             ;; false on a CLOSED channel, and a
-                                             ;; dropped invocation whose caller is
-                                             ;; still holding the callback is exactly
-                                             ;; the permanent hang we are closing.
-                                             (not @writer-down?)
-                                             (put! retry-queue
-                                                   (assoc invocation :datahike/attempt attempt)))
-                                      (do
-                                        (metrics/head-conflict! (:config db) :retried)
-                                        (log/trace :datahike/head-conflict-retry {:op op :attempt attempt}))
-                                      (do
-                                        (metrics/head-conflict! (:config db) :failed)
-                                        (put! callback
-                                              (ex-info (str "The branch head moved while this transaction was being "
-                                                            "prepared, so it was NOT applied — another writer committed "
-                                                            "first. Nothing was lost and nothing partially applied; "
-                                                            "re-read and transact again.")
-                                                       {:type    :datahike/head-conflict
-                                                        :branch  (:branch (:config db))
-                                                        :op      op
-                                                        :attempt attempt
-                                                        :error   e})))))))
+                              (settle-head-conflict! loop-state db txs e)
+
                               :else
                               (do
                             ;; Close the queues BEFORE delivering the failed
@@ -1184,13 +1222,7 @@
                             ;; until the commit that publishes its ready key-map
                             ;; has either landed or definitively failed.
                             (when-not @build-cleanup-complete?
-                              #?(:clj
-                                 (doseq [[tx-report _] txs
-                                         :let [build-guard
-                                               (:secondary-index-build-guard
-                                                tx-report)]
-                                         :when build-guard]
-                                   (w/finish-secondary-index-build! build-guard))))))
+                              #?(:clj (finish-build-guards! txs)))))
                         ;; Signalled AFTER the head flip (or after the failure
                         ;; path closed everything), so the transaction loop's
                         ;; next head read sees this commit.
