@@ -594,7 +594,7 @@
             (recur)))))))
 
 #?(:cljs
-   (defn- chan->async-expr
+   (defn ^:no-doc chan->async-expr
      "Adapt a konserve async-op channel to a partial-cps async expression.
       konserve delivers errors as values on the channel (js/Error instances)."
      [ch]
