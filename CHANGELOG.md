@@ -15,7 +15,7 @@ When something is added, it's typically marked *Experimental*. When the API cont
   queries failed with `Cannot resolve any more clauses`. Which one happened
   could depend on the names of the variables. The steps are now ordered again
   when the rule or `or` runs earlier than its plan assumed; the relational
-  engine was already correct. (0.8.NNNN, [#TODO])
+  engine was already correct. (0.8.NNNN, [#1307])
 
 - **Compiles next to `replikativ/logging` 0.1.5** — since 0.8.2041, loading
   Datahike in an application that brings that version failed with `Method code
@@ -2024,6 +2024,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1286]: https://github.com/replikativ/datahike/pull/1286
 [#1303]: https://github.com/replikativ/datahike/pull/1303
 [#1304]: https://github.com/replikativ/datahike/pull/1304
+[#1307]: https://github.com/replikativ/datahike/pull/1307
 [#1299]: https://github.com/replikativ/datahike/pull/1299
 [#1298]: https://github.com/replikativ/datahike/pull/1298
 [#1291]: https://github.com/replikativ/datahike/pull/1291
