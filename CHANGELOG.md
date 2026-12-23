@@ -13,7 +13,7 @@ When something is added, it's typically marked *Experimental*. When the API cont
   its local `?k` from outside. With a second `not` inside it, the planner could
   return silently wrong rows instead. Both engines now answer such a query.
   A `not` that shares no variable with the rest of the query is still refused.
-  (0.8.NNNN, [#TODO])
+  (0.8.NNNN, [#1309])
 
 - **Compiles next to `replikativ/logging` 0.1.5** — since 0.8.2041, loading
   Datahike in an application that brings that version failed with `Method code
@@ -2022,6 +2022,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1286]: https://github.com/replikativ/datahike/pull/1286
 [#1303]: https://github.com/replikativ/datahike/pull/1303
 [#1304]: https://github.com/replikativ/datahike/pull/1304
+[#1309]: https://github.com/replikativ/datahike/pull/1309
 [#1299]: https://github.com/replikativ/datahike/pull/1299
 [#1298]: https://github.com/replikativ/datahike/pull/1298
 [#1291]: https://github.com/replikativ/datahike/pull/1291
