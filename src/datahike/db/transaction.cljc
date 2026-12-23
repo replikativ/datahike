@@ -786,8 +786,6 @@
 (defn- current-datom-for-ea [db e a]
   (first-eav db e a nil #?@(:cljs [nil])))
 
-(declare vt-mode-attr? temporal-entry)
-
 (defn- with-datom-upsert
   "`old-datom` is the current `[e a]` datom. `transact-add` has already looked it
    up to decide whether this assertion is redundant or a supersession, so it is
@@ -813,15 +811,7 @@
           secondary-only? (dbu/secondary-only? db a-ident)
         ;; primary indexes hold the content hash for :db.secondary/only attrs;
         ;; the full value goes only to the secondary index (`datom` below).
-          prim ^Datom (project-primary secondary-only? datom)
-        ;; Whether history already holds this very assertion: the transaction
-        ;; made it before, perhaps with other writes to the attribute since.
-        ;; For all but valid-time attributes `net-transaction` accounts for those.
-          stored? (and keep-history?
-                       (or (and has-secondary? (vt-mode-attr? db a-ident))
-                           (and old-datom (= (datom-tx old-datom) (datom-tx prim))
-                                (zero? (dd/compare-value (.-v ^Datom old-datom) (.-v prim)))))
-                       (some? (pa/await (temporal-entry db prim true #?@(:cljs [opts])))))]
+          prim ^Datom (project-primary secondary-only? datom)]
       (when (and secondary-only? (not has-secondary?))
         (log/raise "Attribute " a-ident " is :db.secondary/only but no secondary index covers it — its value would be lost"
                    {:error :transact/secondary-only-uncovered :attribute a-ident :datom datom}))
@@ -850,40 +840,15 @@
         true    (update :op-count inc)
         true    (advance-max-eid (.-e datom))
       ;; `:hash` counts every assertion the current and history indexes hold,
-      ;; once. Without history the old datom survives nowhere, so its term goes.
-        (and old-datom (not keep-history?)) (update :hash - (hash old-datom))
-        (not stored?) (update :hash + (hash prim))
+      ;; once. The old datom's term goes when nothing holds it any more, which
+      ;; is without history, or when this is the same assertion again.
+        (and old-datom
+             (or (not keep-history?)
+                 (and (= (datom-tx old-datom) (datom-tx prim))
+                      (zero? (dd/compare-value (.-v ^Datom old-datom) (.-v prim))))))
+        (update :hash - (hash old-datom))
+        true    (update :hash + (hash prim))
         schema? (apply-schema-datom datom update-schema))))))
-
-(defn- vt-mode-attr?
-  "True when a covering secondary index is in valid-time (SCD2) mode — i.e. keys
-   on more than `[e a v]`.
-
-   For such an attribute a re-assertion is NOT redundant: an `IValidTimeAware`
-   adapter stores SCD2 rows keyed by (entity, valid-time window), and
-   `update-secondary-indices` hands it the in-progress tx's `:tx-meta`. The same
-   `[e a v]` under a new `:db.valid/from` is a new version — the row it opens
-   has to carry every column, including the ones whose values did not change.
-
-   Reproducing that from the no-op path is not merely a matter of re-emitting
-   the events: the stratum adapter builds each new row solely from the
-   assertions it receives during the transaction (`pending-adds`, stratum.clj),
-   with no merge from the previous row, so a suppressed restatement leaves that
-   column nil. The full write runs for these attributes and is reported — which
-   is the same rule as everywhere else, since for them the write really happens.
-
-   The question is about how the index STORES, so it is answered from the
-   schema. `IValidTimeAware` is a different property — a query capability, and
-   an optional one: `secondary.cljc` says non-implementers stay correct via a
-   generic post-hoc filter, while `-native-valid-time?` lets a persistent
-   adapter instance opt into native query pushdown. Mid-transaction
-   `:secondary-indices` holds a `TransientStratumIndex`, which does not expose
-   that query protocol, so `sec/vt-aware?` would answer false exactly when this
-   storage-layout question is asked."
-  [db a-ident]
-  (boolean
-   (some #(get-in db [:schema % :db.secondary/config :valid-time])
-         (get-in db [:rschema :db.secondary/index a-ident]))))
 
 (defn- migrated-eid
   "The target eid for source eid `e`, or nil.
@@ -1020,9 +985,11 @@
    `::rewritten` is set once any key has been written twice; without it the
    transaction has nothing to net.
 
-   A removal of a datom that carries this transaction's id and is not in
-   `db-before` is the second write to a key this transaction asserted."
-  [report ^Datom k hash-delta #?@(:cljs [opts])]
+   A removal of a datom that carries this transaction's id is the second write
+   to a key this transaction asserted: a new one, or a value of a valid-time
+   attribute written again. The assertion added its own term to `:hash`, except
+   where it replaced the earlier datom because no history is kept (`hist?`)."
+  [report ^Datom k hash-delta hist? #?@(:cljs [opts])]
   (async+sync
    #?(:clj true :cljs (nil? opts))
    (let [touched (or (::touched report) (sorted-map-by cmp-keys))
@@ -1033,10 +1000,11 @@
        (assoc report ::rewritten true
               ::touched (assoc touched k (-> entry (update :hd + hash-delta) (assoc :net? true))))
 
-       (and (= (datom-tx k) (current-tx report))
-            (nil? (pa/await (current-datom db-before (.-e k) (.-a k) (.-v k) #?@(:cljs [opts])))))
-       (assoc report ::rewritten true
-              ::touched (assoc touched k {:before nil :hd (+ (hash k) hash-delta) :net? true}))
+       (= (datom-tx k) (current-tx report))
+       (let [before (pa/await (current-datom db-before (.-e k) (.-a k) (.-v k) #?@(:cljs [opts])))
+             asserted (if (or hist? (nil? before)) (hash k) 0)]
+         (assoc report ::rewritten true
+                ::touched (assoc touched k {:before before :hd (+ asserted hash-delta) :net? true})))
 
        :else
        (assoc report ::touched (assoc touched k {:before k :hd hash-delta :net? false}))))))
@@ -1096,8 +1064,7 @@
               track?  (and (not as-given?)
                            (not (::as-written report))
                            (or (not added?) supersedes? (some? (::touched report)))
-                           (not= :db/txInstant a-ident)
-                           (not (vt-mode-attr? db a-ident)))
+                           (not= :db/txInstant a-ident))
               hist?   (and (or track? supersedes?) (history-kept? db a-ident))
              ;; attributes that describe the schema or a secondary index all
              ;; live in a `db` namespace; asking the spec is for those only
@@ -1108,10 +1075,10 @@
                         (and track? (not added?))
                        ;; what `with-datom` does to `:hash`: the stored datom's
                        ;; term goes, and with history the retraction's own comes
-                        (as-> r (pa/await (track-removal r removing (- (if hist? (hash datom) 0) (hash removing)) #?@(:cljs [opts]))))
+                        (as-> r (pa/await (track-removal r removing (- (if hist? (hash datom) 0) (hash removing)) hist? #?@(:cljs [opts]))))
 
                         (and track? supersedes?)
-                        (as-> r (pa/await (track-removal r old (if hist? 0 (- (hash old))) #?@(:cljs [opts]))))
+                        (as-> r (pa/await (track-removal r old (if hist? 0 (- (hash old))) hist? #?@(:cljs [opts]))))
 
                         (and track? added?)
                         (track-assertion prim))
@@ -1382,26 +1349,6 @@
              (and (= :db.secondary/status ident) (= :building v))
              (dbu/secondary-only? db ident)) (unsupported! :secondary-index)))))
 
-(declare set-temporal-entry)
-
-(defn- drop-own-retraction
-  "A transaction that retracts a valid-time value and then asserts it again ends
-   with the value current. `net-transaction` leaves valid-time attributes as
-   written, and history cannot say which of the two came last, so the retraction
-   goes and the assertion `d` stands."
-  [{:keys [db-before db-after] :as report} a-ident ^Datom d #?@(:cljs [opts])]
-  (async+sync
-   #?(:clj true :cljs (nil? opts))
-   (if (and (vt-mode-attr? db-after a-ident)
-            (history-kept? db-after a-ident)
-            ;; a write dated to another transaction replays recorded data
-            (= (datom-tx d) (current-tx report)))
-     (assoc report :db-after
-            (pa/await (set-temporal-entry db-after db-before a-ident
-                                          (dd/datom (.-e d) (.-a d) (.-v d) (datom-tx d) false)
-                                          false (dbu/indexing? db-after a-ident) #?@(:cljs [opts]))))
-     report)))
-
 (defn- transact-add #?(:cljs ([report ent] (transact-add report ent nil)))
   ([{:keys [db-after] :as report} [_ e a v tx :as ent] #?@(:cljs [opts])]
    (async+sync
@@ -1462,8 +1409,10 @@
         ;;
         ;; `vt-mode-attr?` is the one exception, and it documents itself: under a
         ;; bitemporal index a re-assertion in a new valid-time window is not a
-        ;; restatement.
-          (and same-value? (not (vt-mode-attr? db a-ident)))
+        ;; restatement. A second one in the same transaction, and so the same
+        ;; window, is.
+          (and same-value? (or (= (datom-tx old) tx)
+                               (not (dbu/vt-mode-attr? db a-ident))))
           report
 
         ;; Cardinality-one over a DIFFERENT value. The supersession is a real
@@ -1472,18 +1421,11 @@
         ;; contradicted its own :tx-data. Reported WITHOUT changing the write:
         ;; routing it through `with-datom` instead, as DataScript does having no
         ;; history to keep, drops the new value's own temporal record.
-          (and upsert? (some? old))
-          (-> (update report :tx-data conj (datom (.-e old) (.-a old) (.-v old) tx false))
-              (transact-report new-datom upsert? old #?@(:cljs [opts]))
-              pa/await
-              (drop-own-retraction a-ident prim #?@(:cljs [opts]))
-              pa/await)
+          (and upsert? (some? old) (not same-value?))
+          (pa/await (transact-report (update report :tx-data conj (datom (.-e old) (.-a old) (.-v old) tx false))
+                                     new-datom upsert? old #?@(:cljs [opts])))
 
-          :else
-          (let [report (pa/await (transact-report report new-datom upsert? old #?@(:cljs [opts])))]
-            (if upsert?
-              (pa/await (drop-own-retraction report a-ident prim #?@(:cljs [opts])))
-              report))))))))
+          :else (pa/await (transact-report report new-datom upsert? old #?@(:cljs [opts])))))))))
 
 (defn- transact-retract-datom [report ^Datom d keep-tx-id #?@(:cljs [opts])]
   #?(:cljs (when opts (check-suspendable-attr! (:db-after report) (:a d) (:v d))))
@@ -1571,7 +1513,9 @@
   "Bring what the transaction left for one re-written key `k` to its net effect.
    Returns `[db net]`, the second being what `:tx-data` reports for the key:
    the datom now current, the retraction of the one that was, or nil when the
-   key ends as it began."
+   key ends as it began. A valid-time attribute's value that was there before and
+   is there again was asserted anew (see `dbu/vt-mode-attr?`): it is reported and
+   kept as that assertion."
   [db db-before a-ident ^Datom k {:keys [^Datom before hd]} tx #?@(:cljs [opts])]
   (async+sync
    #?(:clj true :cljs (nil? opts))
@@ -1583,10 +1527,13 @@
          created? (and (nil? before) (some? after))
          removed? (and (some? before) (nil? after))
          kept? (and (some? before) (some? after))
-        ;; a value that is current again keeps the transaction it came from.
+        ;; a valid-time value written again is a new assertion, which stays
+         restated? (and kept? (not= (datom-tx before) (datom-tx after))
+                        (dbu/vt-mode-attr? db a-ident))
+        ;; any other value that is current again keeps the transaction it came from.
         ;; Two op-counts: the hitchhiker tree orders buffered operations by
         ;; them, and the removal has to run first.
-         db (if (and kept? (not= (datom-tx before) (datom-tx after)))
+         db (if (and kept? (not restated?) (not= (datom-tx before) (datom-tx after)))
               (let [oc (:op-count db) oc' (inc oc)]
                 (cond-> db
                   true (-> (write-index :eavt di/-remove opts after :eavt oc)
@@ -1602,7 +1549,7 @@
          db (if hist?
               (cond-> db
                 true (as-> tree (pa/await (set-temporal-entry tree db-before a-ident (dd/datom e a v tx true)
-                                                              (and created? (not multi?))
+                                                              (and (or created? restated?) (not multi?))
                                                               indexing? #?@(:cljs [opts]))))
                 true (as-> tree (pa/await (set-temporal-entry tree db-before a-ident (dd/datom e a v tx false)
                                                               removed? indexing? #?@(:cljs [opts]))))
@@ -1610,15 +1557,17 @@
                 removed? (as-> tree (pa/await (set-temporal-entry tree db-before a-ident before true indexing? #?@(:cljs [opts]))))
                ;; a retraction the transaction took back wrote that assertion
                ;; too; `set-temporal-entry` keeps it if it was there before
-                kept? (as-> tree (pa/await (set-temporal-entry tree db-before a-ident before false indexing? #?@(:cljs [opts])))))
+                (and kept? (not restated?))
+                (as-> tree (pa/await (set-temporal-entry tree db-before a-ident before false indexing? #?@(:cljs [opts])))))
               db)
         ;; the stored datoms are hashed: under `:schema-flexibility :read` two
         ;; values can be one key and still hash apart (1 and 1.0)
          net-hash (cond created? (hash after)
+                        restated? (if hist? (hash after) 0)
                         removed? (if hist? 0 (- (hash before)))
                         :else 0)]
      [(update db :hash + (- net-hash hd))
-      (cond created? after
+      (cond (or created? restated?) after
             removed? (dd/datom e a (.-v before) tx false)
             :else nil)])))
 

@@ -25,6 +25,7 @@
             [datahike.index.secondary.stratum]
             [datahike.migrate :as m]
             [datahike.migrate.fs :as fs]
+            [datahike.migrate.manifest :as manifest]
             [datahike.versioning :as dv]
             [stratum.api :as st]))
 
@@ -465,8 +466,9 @@
 ;; transaction. That is an assertion of its own, so history holds it too. The
 ;; deprecated hitchhiker tree does not record it, hence the explicit index.
 
-(defn- pss-conn []
-  (fresh-conn {:index :datahike.index/persistent-set}))
+(defn- pss-conn
+  ([] (pss-conn {}))
+  ([config] (fresh-conn (assoc config :index :datahike.index/persistent-set))))
 
 (defn- salary-history [db bob]
   (mapv (juxt :v :tx :added) (d/datoms (d/history db) :eavt bob :emp/salary)))
@@ -527,19 +529,27 @@
            ["asserted, retracted, asserted" [[:db/add 50000] [:db/retract 50000] [:db/add 50000]]
             50000 #{[50000 :before true] [50000 :tx true]}]
            ["changed and changed back" [[:db/add 50000] [:db/add 60000] [:db/add 50000]]
-            50000 #{[50000 :before true] [50000 :tx true] [60000 :tx true] [60000 :tx false]}]
+            50000 #{[50000 :before true] [50000 :tx true]}]
+           ["changed twice" [[:db/add 60000] [:db/add 65000]]
+            65000 #{[50000 :before true] [50000 :tx false] [65000 :tx true]}]
+           ["asserted, then changed" [[:db/add 50000] [:db/add 60000]]
+            60000 #{[50000 :before true] [50000 :tx false] [60000 :tx true]}]
            ["asserted, then retracted" [[:db/add 50000] [:db/retract 50000]]
-            nil #{[50000 :before true] [50000 :tx true] [50000 :tx false]}]]]
+            nil #{[50000 :before true] [50000 :tx false]}]]]
     (testing label
       (with-bob
         (fn [conn bob t1]
-          (let [db (:db-after (d/transact conn {:tx-data (mapv (fn [[op v]] [op bob :emp/salary v]) writes)
-                                                :tx-meta {:db.valid/from #inst "2024-07-01"}}))
+          (let [{db :db-after :keys [tx-data]}
+                (d/transact conn {:tx-data (mapv (fn [[op v]] [op bob :emp/salary v]) writes)
+                                  :tx-meta {:db.valid/from #inst "2024-07-01"}})
                 t2 (:max-tx db)
                 value (fn [db] (:v (first (d/datoms db :eavt bob :emp/salary))))]
             (is (= current (value db)))
             (is (= history (set (map (fn [[v tx added]] [v ({t1 :before t2 :tx} tx) added])
                                      (salary-history db bob)))))
+            (is (= (frequencies (filter #(= t2 (second %)) (salary-history db bob)))
+                   (frequencies (map (juxt :v :tx :added) (filter #(= :emp/salary (:a %)) tx-data))))
+                ":tx-data reports what history holds")
             (is (= (:hash db) (every-assertion-once db)))
             (testing "stays so after later writes, also through a dump"
               (let [t3 (salary-at! conn bob 50000 #inst "2024-08-01")
@@ -555,10 +565,62 @@
                   (let [db (d/db target)
                         bob (:db/id (d/entity db [:emp/name "Bob"]))
                         txs (sort (map second (filter last (salary-history db bob))))]
-                    (is (= (if current [50000 50000 50000 70000] [50000 50000 70000])
+                    (is (= (if current [50000 current 50000 70000] [50000 50000 70000])
                            (mapv #(value (d/as-of db %)) txs))
                         "at each transaction that wrote a salary"))
                   (finally (d/release target)))))))))))
+
+(deftest valid-at-finds-every-window-of-a-restated-value
+  (with-bob
+    (fn [conn bob _]
+      (d/transact conn {:tx-data [{:db/id bob :emp/salary 50000}]
+                        :tx-meta {:db.valid/from #inst "2024-07-01"
+                                  :db.valid/to #inst "2024-10-01"}})
+      (let [db (d/db conn)
+            from-at (fn [db t]
+                      (d/q '[:find [?from ...]
+                             :in $ $all ?e
+                             :where [$ ?e :emp/salary 50000 ?tx true]
+                             [$all ?tx :db.valid/from ?from]]
+                           (d/valid-at db t) db bob))]
+        (is (= [#inst "2024-01-01"] (from-at (d/history db) #inst "2024-03-01")))
+        (is (= [#inst "2024-07-01"] (from-at (d/history db) #inst "2024-08-01")))
+        (is (= [#inst "2024-01-01"] (from-at (d/history db) #inst "2024-11-01"))
+            "after the second window closed, the first still covers")
+        (is (= [#inst "2024-01-01"]
+               (from-at (d/history (d/as-of db (:max-tx db))) #inst "2024-03-01")))))))
+
+(deftest a-restated-value-with-attribute-refs
+  (let [conn (pss-conn {:attribute-refs? true})]
+    (try
+      (register-vt-index! conn)
+      (let [write #(d/transact conn {:tx-data [%] :tx-meta {:db.valid/from %2}})
+            _ (write {:emp/name "Bob" :emp/salary 50000} #inst "2024-01-01")
+            bob (:db/id (d/entity (d/db conn) [:emp/name "Bob"]))
+            base (- (:hash @conn) (every-assertion-once @conn))
+            _ (write {:db/id bob :emp/salary 50000} #inst "2024-07-01")
+            db (d/db conn)]
+        (is (= [50000 50000]
+               (d/q '[:find [?s ...] :with ?tx :in $ ?e :where [?e :emp/salary ?s ?tx true]]
+                    (d/history db) bob)))
+        (is (= base (- (:hash db) (every-assertion-once db)))))
+      (finally (d/release conn)))))
+
+(deftest a-pair-stored-by-an-older-version-is-no-gap
+  (testing "older versions stored both the retraction and the assertion of a
+            value replaced by itself. A later restatement does not show that
+            the value was gone in between"
+    (with-bob
+      (fn [conn bob t1]
+        (d/transact conn [{:emp/name "Eve" :emp/salary 1}])
+        ;; dated to another transaction, so stored as given
+        (d/transact conn [(dd/datom bob :emp/salary 50000 (inc t1) false)
+                          (dd/datom bob :emp/salary 50000 (inc t1) true)])
+        (let [t (salary-at! conn bob 50000 #inst "2099-01-01")
+              exported (->> (manifest/export-datoms (d/db conn) true)
+                            (filter #(and (= bob (:e %)) (= :emp/salary (:a %))))
+                            (mapv (juxt :tx :added)))]
+          (is (= [[t1 true] [t true]] exported)))))))
 
 (deftest a-recorded-retraction-stays
   (testing "datoms that carry another transaction's id are stored as given"

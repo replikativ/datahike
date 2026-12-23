@@ -134,6 +134,15 @@ wrap `d/as-of` first, then `d/valid-at` outermost:
 `d/as-of` will throw on a valid-time-marked db to catch the wrong
 ordering at the call site.
 
+`d/as-of` keeps one datom per cardinality-one attribute: the latest write
+known at that time, with that write's window. An earlier write whose window
+covers the audited date is not in that view. To consider every write known
+at that time, take its history, and match added datoms only (see below):
+
+```clojure
+(d/valid-at (d/history (d/as-of @conn audit-system-time)) audit-valid-time)
+```
+
 ## Back-Corrections
 
 The point of a second time axis: when you learn that yesterday's

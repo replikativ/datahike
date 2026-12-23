@@ -7,13 +7,18 @@ When something is added, it's typically marked *Experimental*. When the API cont
 ## 0.8
 
 - **Repeated valid-time values are kept in history** — writing an unchanged
-  value again, for an attribute of a secondary index with `:valid-time true`,
-  moved the current value to the new transaction but did not record it in
-  history. After a `:db.history.purge/before` between the two writes, the value
-  was still current but missing from `d/history`, and an export with
-  `:history? true` left it out. Now history holds both writes. Existing
-  databases are not repaired, but writing the value once more records it. The
-  deprecated hitchhiker-tree index still does not record it. (0.8.NNNN, [#1310])
+  value again, for a cardinality-one attribute of a secondary index with
+  `:valid-time true`, moved the current value to the new transaction but did not
+  record it in history. After a `:db.history.purge/before` between the two
+  writes, the value was still current but missing from `d/history`, and an
+  export with `:history? true` left it out. Now history holds both writes, and
+  `:tx-data` reports the new one without a retraction. `d/as-of` returns the
+  value with its latest write, so `d/valid-at` on top of it uses that write's
+  window; see [Valid time](doc/valid_time.md#querying-at-a-valid-time) for
+  querying all of them. Several writes of such an attribute in one transaction
+  are recorded as their net effect, as for other attributes. Existing databases
+  are not repaired, but writing the value once more records it.
+  (0.8.NNNN, [#1310])
 
 - **Compiles next to `replikativ/logging` 0.1.5** — since 0.8.2041, loading
   Datahike in an application that brings that version failed with `Method code
