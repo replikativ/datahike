@@ -100,6 +100,8 @@ When something is added, it's typically marked *Experimental*. When the API cont
   The local writer now waits for cold index pages during evaluation and
   publication. The channel and Promise APIs are unchanged. Failed initial
   transactions and missing storage acknowledgements now reach callers.
+  If reading the branch head fails, `connect` closes its store handle so
+  it won’t block IndexedDB deletion.
   Final release drains accepted writes. An asynchronous reconnect waits for
   the drain, while a synchronous reconnect during it raises `:writer-draining`.
   Local functions and full-report predicates can use `d/def-tx-fn` or
