@@ -6,6 +6,15 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **A variable that occurs only inside a `not` stays local to it** — when a
+  `not` repeated a variable in one clause, as in
+  `(edge ?a ?b) (not (edge ?a ?k) (edge ?k ?k))`, the query failed with
+  `Cannot resolve any more clauses`: the `not` then also demanded a value for
+  its local `?k` from outside. With a second `not` inside it, the planner could
+  return silently wrong rows instead. Both engines now answer such a query.
+  A `not` that shares no variable with the rest of the query is still refused.
+  (0.8.NNNN, [#TODO])
+
 - **Compiles next to `replikativ/logging` 0.1.5** — since 0.8.2041, loading
   Datahike in an application that brings that version failed with `Method code
   too large!`. The writer's loops now stay well below the JVM's limit, and

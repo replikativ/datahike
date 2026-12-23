@@ -402,14 +402,9 @@
 ;; database an assertion paired with a retraction. Both are restated here as a
 ;; variable plus an equality, a shape every path already evaluates.
 
-(def ^:private ^:dynamic *slot-rewrites?*
-  "False while asking what the OTHER rewrites alone would do to a clause."
-  true)
-
 (defn- literal-tx-pattern?
   [pattern]
-  (and *slot-rewrites?*
-       (> (count pattern) 3)
+  (and (> (count pattern) 3)
        (number? (nth pattern 3))
        ;; `[r ?a ?b ?c 5]` is a rule call spelled as a vector
        (nil? (rule-call-args pattern))))
@@ -457,13 +452,12 @@
    names: in its own `added` slot, or in any other slot (`[?e :flag ?p]
    [?e :b _ _ ?p]`). Nil when there are none."
   [clauses]
-  (when *slot-rewrites?*
-    (let [added (keep pattern-added-var clauses)]
-      (when (seq added)
-        (let [elsewhere (into #{} (mapcat pattern-other-vars) clauses)
-              repeated (into #{} (keep (fn [[v n]] (when (> n 1) v))) (frequencies added))
-              vs (into #{} (filter #(or (elsewhere %) (repeated %))) added)]
-          (when (seq vs) {:vars vs :elsewhere elsewhere}))))))
+  (let [added (keep pattern-added-var clauses)]
+    (when (seq added)
+      (let [elsewhere (into #{} (mapcat pattern-other-vars) clauses)
+            repeated (into #{} (keep (fn [[v n]] (when (> n 1) v))) (frequencies added))
+            vs (into #{} (filter #(or (elsewhere %) (repeated %))) added)]
+        (when (seq vs) {:vars vs :elsewhere elsewhere})))))
 
 (defn- separate-shared-added-vars
   "Give such a pattern its own `added` variable, equal to the shared one. The
@@ -568,21 +562,11 @@
     (and (seq? clause) (= 'and (first clause)))
     [(cons 'and (normalize-where-clauses (rest clause) fresh!))]
 
-    ;; Generated variables are local to the negation. Project them away before
-    ;; subtracting its answers from the surrounding relation.
+    ;; A fresh variable occurs nowhere outside the negation, so the clause stays
+    ;; a plain `not`. As a `not-join` over the body's variables it would also
+    ;; join on those that are local to it, and demand a binding from outside.
     (and (seq? clause) (= 'not (first clause)))
-    (let [body (rest clause)
-          rewritten (normalize-where-clauses body fresh!)]
-      (cond
-        (= (vec body) rewritten) [clause]
-        ;; Only a transaction or `added` slot was restated: the fresh variable
-        ;; occurs nowhere outside, so the clause stays a plain `not` and keeps
-        ;; its rule that a variable local to it need not be bound.
-        (= (vec body) (binding [*slot-rewrites?* false]
-                        (normalize-where-clauses body (fresh-var-fn #{}))))
-        [(cons 'not rewritten)]
-        :else
-        [(concat (list 'not-join (vec (clause-free-vars body))) rewritten)]))
+    [(cons 'not (normalize-where-clauses (rest clause) fresh!))]
 
     ;; `(not-join [vars] body…)`: the body is a CONJUNCTION, so the rewritten
     ;; pattern and its equality can sit side by side. The declared var vector is

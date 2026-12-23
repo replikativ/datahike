@@ -451,6 +451,46 @@
           [?e2 :age 20])]
     #{[4 3] [3 3] [4 4]}))
 
+(deftest test-not-local-var-repeated
+  ;; A variable that occurs only inside a `not` and twice in one clause there.
+  ;; Restating the repetition turned the `not` into a `not-join` over every
+  ;; variable of its body, the local one included, so it demanded a binding
+  ;; from outside that nothing could give: "Cannot resolve any more clauses",
+  ;; or wrong rows from a `not` inside it.
+  (let [db (d/db-with (db/empty-db)
+                      (map-indexed (fn [i [from to]] {:db/id (inc i) :from from :to to})
+                                   [[1 1] [1 2] [2 3] [3 1] [4 5]]))
+        rules '[[(edge ?a ?b) [?e :from ?a] [?e :to ?b]]]
+        answer (fn [planner? where]
+                 (binding [dq/*disable-planner* (not planner?)
+                           dq/*query-result-cache?* false]
+                   (d/q {:find '[?a ?b] :in '[$ %] :where where} db rules)))]
+    (are [where res] (= {:planner res :base res}
+                        {:planner (answer true where) :base (answer false where)})
+      ;; ?k is local: drop the edges from a node that leads to a loop
+      '[(edge ?a ?b) (not (edge ?a ?k) (edge ?k ?k))]
+      #{[2 3] [4 5]}
+
+      ;; the same with the variable repeated in a pattern
+      '[(edge ?a ?b) (not (edge ?a ?k) [?k :from ?k])]
+      #{[2 3] [4 5]}
+
+      ;; the repeated variable comes from outside, the local one does not repeat
+      '[(edge ?a ?b) (not (edge ?a ?a) (edge ?k ?a))]
+      #{[2 3] [3 1] [4 5]}
+
+      ;; the local variable is in a `not` inside the `not`
+      '[(edge ?a ?b) (not (edge ?a ?a) (not (edge ?k ?a) [(< ?a ?k)]))]
+      #{[1 1] [1 2] [2 3] [3 1] [4 5]}
+
+      '[(edge ?a ?b) (not (edge ?b ?b) (not (edge ?k ?b) [(< ?k ?b)]))]
+      #{[1 2] [2 3] [4 5]})
+
+    (testing "a `not` that shares no variable with the query is still refused"
+      (doseq [planner? [true false]]
+        (is (thrown-with-msg? Throwable #"Cannot resolve any more clauses|Insufficient bindings"
+                              (answer planner? '[(edge ?a ?b) (not (edge ?k ?k))])))))))
+
 (deftest test-insufficient-bindings
   ;; Both engines now accept NOT before its binder — the legacy engine's
   ;; iterative resolver defers an unresolvable NOT and retries it after
