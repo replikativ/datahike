@@ -98,7 +98,7 @@
     (let [conn (setup-db ref-cfg)]
       (testing "Last entity id for empty reference DB"
         (is (= const/ue0 (:max-eid @conn)))
-        (is (= const/ue0 (find-last-entity-id @conn))))
+        (is (= (apply max const/system-entities) (find-last-entity-id @conn))))
 
       (testing "Last entity id for non-empty reference DB"
         (d/transact conn simple-schema)
@@ -264,10 +264,10 @@
             ref (fn [ident] (get-in @conn [:ident-ref-map ident]))]
         (d/transact conn schema)
         (is (= (difference (avet-a-v @conn) initial-avet)
-               #{[1 :age] [1 :name]}))
+               #{[(ref :db/ident) :age] [(ref :db/ident) :name]}))
         (d/transact conn tx1)
         (is (= (difference (avet-a-v @conn) initial-avet)
-               #{[(ref :name) "Alice"] [1 :age] [1 :name]}))
+               #{[(ref :name) "Alice"] [(ref :db/ident) :age] [(ref :db/ident) :name]}))
         (d/release conn)))))
 
 (deftest test-transact-nested-data
@@ -370,7 +370,7 @@
     (let [[no-ref-cfg ref-cfg] (init-cfgs)
           conn (setup-db ref-cfg)
           next-eid (inc (:max-eid @conn))]
-      (is (not (nil? (d/transact conn [[:db/add next-eid 1 :name]]))))
+      (is (not (nil? (d/transact conn [[:db/add next-eid (get-in @conn [:ident-ref-map :db/ident]) :name]]))))
       (d/release conn))))
 
 (deftest test-system-schema-protection
@@ -379,12 +379,12 @@
     (testing "Transact sequential system schema update"
       (is (thrown-with-msg? Throwable
                             #"System schema entity cannot be changed"
-                            (d/transact conn [[:db/add 1 1 :name]]))))
+                            (d/transact conn [[:db/add 10 10 :name]]))))
 
     (testing "Transact system schema update as map"
       (is (thrown-with-msg? Throwable
-                            #"Entity with ID 1 is a system attribute :db/ident and cannot be changed"
-                            (d/transact conn [{:db/id 1 :db/ident :name}]))))
+                            #"Entity with ID 10 is a system attribute :db/ident and cannot be changed"
+                            (d/transact conn [{:db/id 10 :db/ident :name}]))))
     (d/release conn)))
 
 (deftest test-system-attribute-protection

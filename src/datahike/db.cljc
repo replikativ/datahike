@@ -1329,7 +1329,8 @@
          avet (di/init-index index store indexed-datoms :avet op-count index-config)
          eavt (di/init-index index store new-datoms :eavt op-count index-config)
          aevt (di/init-index index store new-datoms :aevt op-count index-config)
-         max-eid (init-max-eid eavt)
+         ;; a database without entities of its own ends at the system entities
+         max-eid (cond-> (init-max-eid eavt) attribute-refs? (max ue0))
          max-tx (get-max-tx eavt)
          op-count (count new-datoms)]
      (map->DB (merge {:schema complete-schema

@@ -1191,8 +1191,9 @@
                  then collide with it. Conservative: a source that numbers the
                  same system ids differently is still safe, and is not flagged.
 
-   A source that does not declare its numbering (`:system-idents`) keeps the old
-   behaviour: target ids, seeded to themselves."
+   A source that does not declare its numbering (`:system-idents`) cannot name a
+   system entity by id (`undeclared-system-entity!` refuses it). Only a tagged
+   system ref resolves, to the target's id, which is seeded to itself."
   [db source-idents]
   (when-not (every? integer? (keys source-idents))
     (throw (ex-info ":system-idents must map integer source ids to idents."
@@ -2626,7 +2627,16 @@
                           (set (vals (mman/system-idents sref-db))))
               undeclared-system-entity!
               (fn [r]
-                (let [e (nth r 0) a (nth r 1)]
+                (let [e (nth r 0) a (nth r 1) v (nth r 2)]
+                  ;; The id of a type, say, means another type or nothing here:
+                  ;; 0.8 numbered the system entities differently.
+                  (when (and sys-attrs (number? v) (keyword? a)
+                             (dbu/system-attrib-ref? sref-db (dbi/-ref-for sref-db a)))
+                    (throw (ex-info (str "The source names system entity " v " as the value of " a
+                                         " without saying how it numbers its system entities. Supply"
+                                         " the numbering as :source-meta {:system-idents {id ident}}.")
+                                    {:error :import/undeclared-system-entity
+                                     :value v :attribute a :datom r})))
                   (when (and sys-attrs (contains? (:seed sids) e) (keyword? a)
                              (not (contains? sys-attrs a)))
                     (throw (ex-info (str "The source holds " a " on entity " e ", which is a system"

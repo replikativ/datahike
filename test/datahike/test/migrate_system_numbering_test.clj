@@ -39,10 +39,9 @@
   (let [cfg (:config @conn)] (d/release conn) (d/delete-database cfg)))
 
 (def ^:private shift
-  "The source puts its system entities 100 above the target's, so its user
-   entities 1-3 sit exactly on the target's :db/ident, :db/valueType and
-   :db/cardinality."
-  100)
+  "The source puts its system entities 1000 above the target's, so its user
+   entities 10 and 20-23 sit on the target's :db/ident and value types."
+  1000)
 
 (defn- source
   "Records and source meta for that source, as `export-db` writes them: schema
@@ -53,20 +52,20 @@
         sid (let [by-ident (into {} (map (fn [[e i]] [i (+ e shift)])) sys)]
               #(get by-ident %))
         recs [[t1 :db/txInstant #inst "2021-01-01" t1 true]
-              [1 :db/ident :person/name t1 true]
-              [1 :db/valueType (sid :db.type/string) t1 true]
-              [1 :db/cardinality (sid :db.cardinality/one) t1 true]
-              [2 :db/ident :person/friend t1 true]
-              [2 :db/valueType (sid :db.type/ref) t1 true]
-              [2 :db/cardinality (sid :db.cardinality/one) t1 true]
-              [5 :db/ident :person/kind t1 true]
-              [5 :db/valueType (sid :db.type/ref) t1 true]
-              [5 :db/cardinality (sid :db.cardinality/one) t1 true]
+              [10 :db/ident :person/name t1 true]
+              [10 :db/valueType (sid :db.type/string) t1 true]
+              [10 :db/cardinality (sid :db.cardinality/one) t1 true]
+              [20 :db/ident :person/friend t1 true]
+              [20 :db/valueType (sid :db.type/ref) t1 true]
+              [20 :db/cardinality (sid :db.cardinality/one) t1 true]
+              [23 :db/ident :person/kind t1 true]
+              [23 :db/valueType (sid :db.type/ref) t1 true]
+              [23 :db/cardinality (sid :db.cardinality/one) t1 true]
               [t2 :db/txInstant #inst "2021-02-01" t2 true]
-              [3 :person/name "Ann" t2 true]
-              [4 :person/name "Bob" t2 true]
-              [4 :person/friend 3 t2 true]
-              [4 :person/kind (mcbor/->SysRef :db.type/string) t2 true]]]
+              [21 :person/name "Ann" t2 true]
+              [22 :person/name "Bob" t2 true]
+              [22 :person/friend 21 t2 true]
+              [22 :person/kind (mcbor/->SysRef :db.type/string) t2 true]]]
     {:records recs
      :source-meta {:expected-count (count recs)
                    :system-idents (into {} (map (fn [[e i]] [(+ e shift) i])) sys)}}))
@@ -84,8 +83,9 @@
            (d/q '[:find ?i :where [?e :person/name "Bob"] [?e :person/kind ?k]
                   [?k :db/ident ?i]] db))
         "so does a user ref to a system entity")
-    (is (= :db/ident (:db/ident (d/pull db [:db/ident] 1)))
-        "the target's system entity 1 is untouched")))
+    (is (= [:db/ident :db.type/ref :db.type/keyword :db.type/long]
+           (map #(:db/ident (d/pull db [:db/ident] %)) [10 20 21 22]))
+        "the target's system entities are untouched")))
 
 (deftest a-renumbered-source-streams-into-fresh-ids
   (let [conn (fresh-conn)]
@@ -122,8 +122,9 @@
                   [?x :person/name ?f]] (d/history db)))
         "refs between user entities, all later retracted, in history")
     (is (= :db.type/keyword (get-in (d/schema db) [:person/tags :db/valueType])))
-    (is (= :db.valid/from (:db/ident (d/pull db [:db/ident] 39)))
-        "entity 39 — the source's first user entity — is still the target's own")))
+    (is (= [:db/valueType :db/cardinality :db/unique]
+           (map #(:db/ident (d/pull db [:db/ident] %)) [40 41 42]))
+        "entities 40-42, users in the source, are still the target's own")))
 
 (deftest a-pre-828-dump-imports
   (doseq [eids [:allocate :offset]]
@@ -173,7 +174,7 @@
               ;; the shifted source declared
               target-string (dbi/-ref-for @conn :db.type/string)
               records' (mapv (fn [[e a v :as r]]
-                               (if (and (= 1 e) (= :db/valueType a)) (assoc r 2 target-string) r))
+                               (if (and (= 10 e) (= :db/valueType a)) (assoc r 2 target-string) r))
                              records)]
           (is (not (contains? (:system-idents source-meta) target-string)) "precondition")
           (is (= :import/unknown-system-entity
@@ -193,7 +194,7 @@
   (let [conn (fresh-conn)]
     (try
       (let [{:keys [records source-meta]} (source @conn)
-            records' (conj records [4 :person/kind (mcbor/->SysRef :db.type/no-such) t2 true])
+            records' (conj records [22 :person/kind (mcbor/->SysRef :db.type/no-such) t2 true])
             report (m/import-source conn (m/records->chunk-src records' 4)
                                     {:source-meta source-meta :on-error :collect})]
         (is (= [:import/unknown-system-entity] (mapv :error (:errors report))))
@@ -214,4 +215,19 @@
           (is (= :db.type/string (get-in (d/schema @conn) [:probe/name :db/valueType])))
           (d/transact conn [{:probe/name "x"}])
           (is (= #{["x"]} (d/q '[:find ?n :where [_ :probe/name ?n]] @conn))))
+        (finally (teardown conn))))))
+
+(deftest a-source-without-a-numbering-cannot-name-a-type-by-id
+  (testing "0.8 stored `:db.type/instant` as 22, which is `:db.type/long` here"
+    (let [conn (fresh-conn)
+          records [[t1 :db/txInstant #inst "2021-01-01" t1 true]
+                   [3000 :db/ident :person/born t1 true]
+                   [3000 :db/valueType 22 t1 true]
+                   [3000 :db/cardinality 11 t1 true]]]
+      (try
+        (is (= :import/undeclared-system-entity
+               (try (m/import-source conn (m/records->chunk-src records 4) {})
+                    (catch clojure.lang.ExceptionInfo e
+                      (some (comp :error ex-data) (take-while some? (iterate ex-cause e)))))))
+        (is (not (contains? (:schema @conn) :person/born)))
         (finally (teardown conn))))))
