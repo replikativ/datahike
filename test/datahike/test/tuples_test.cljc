@@ -3,9 +3,11 @@
    #?(:cljs [cljs.test    :as t :refer-macros [is are deftest testing]]
       :clj  [clojure.test :as t :refer        [is are deftest testing]])
    [datahike.api :as d]
+   #?(:cljs [clojure.core.async])
+   [datahike.test.writer-fixture :as tx #?@(:cljs [:include-macros true])]
    [datahike.db :as db]
-   [datahike.db.utils :as dbu]
-   [datahike.test.utils :refer [get-time]])
+   [datahike.test.utils]
+   [datahike.db.utils :as dbu])
   #?(:clj
      (:import [clojure.lang ExceptionInfo])))
 
@@ -22,16 +24,8 @@
     (is (db/empty-db  {:db/tupleAttrs {:db/valueType :db.type/tuple
                                        :db/tupleType :db.type/keyword}}))))
 
-(defn connect
-  []
-  (let [config {:schema-flexibility :write
-                :store              {:backend :memory :id (random-uuid)}}]
-    (d/delete-database config)
-    (d/create-database config)
-    (d/connect config)))
-
-(deftest implicit-tuple-schema-attributes
-  (let [conn (connect)]
+(tx/deftest implicit-tuple-schema-attributes
+  (let [conn (tx/connect {:schema-flexibility :write})]
     (try
       (let [db (d/db conn)]
         (testing "Datomic tuple metaschema attributes are tuple-valued"
@@ -41,7 +35,7 @@
           (is (dbu/tuple? db :db.secondary/attrs)))
         (testing "a one-attribute secondary declaration remains valid"
           (let [{:keys [db-after tempids]}
-                (d/transact conn [[:db/add -1 :db.secondary/attrs [:person/name]]])
+                (tx/transact conn [[:db/add -1 :db.secondary/attrs [:person/name]]])
                 eid (get tempids -1)]
             (is (= [[:person/name]]
                    (mapv :v (d/datoms db-after {:index :eavt
@@ -49,8 +43,8 @@
       (finally
         (d/release conn)))))
 
-(deftest retract-tuple-schema-entities
-  (let [conn (connect)
+(tx/deftest retract-tuple-schema-entities
+  (let [conn (tx/connect {:schema-flexibility :write})
         attrs [:schema/a :schema/b :schema/c]
         components (mapv (fn [ident]
                            {:db/ident ident
@@ -58,16 +52,16 @@
                             :db/cardinality :db.cardinality/one})
                          attrs)]
     (try
-      (d/transact conn
-                  (into components
-                        [{:db/ident :schema/composite
-                          :db/valueType :db.type/tuple
-                          :db/tupleAttrs attrs
-                          :db/cardinality :db.cardinality/one}
-                         {:db/ident :schema/heterogeneous
-                          :db/valueType :db.type/tuple
-                          :db/tupleTypes [:db.type/keyword :db.type/long :db.type/string]
-                          :db/cardinality :db.cardinality/one}]))
+      (tx/transact conn
+                   (into components
+                         [{:db/ident :schema/composite
+                           :db/valueType :db.type/tuple
+                           :db/tupleAttrs attrs
+                           :db/cardinality :db.cardinality/one}
+                          {:db/ident :schema/heterogeneous
+                           :db/valueType :db.type/tuple
+                           :db/tupleTypes [:db.type/keyword :db.type/long :db.type/string]
+                           :db/cardinality :db.cardinality/one}]))
       (doseq [[ident schema-attr value]
               [[:schema/composite :db/tupleAttrs attrs]
                [:schema/heterogeneous :db/tupleTypes
@@ -79,15 +73,15 @@
                    (mapv :v (d/datoms db {:index :eavt
                                           :components [eid schema-attr value]})))))
           (testing (str "retractEntity for " ident)
-            (is (d/transact conn [[:db/retractEntity eid]]))
+            (is (tx/transact conn [[:db/retractEntity eid]]))
             (is (nil? (d/q '[:find ?e . :in $ ?ident
                              :where [?e :db/ident ?ident]]
                            (d/db conn) ident))))))
       (finally
         (d/release conn)))))
 
-(deftest tuple-schema-metadata-follows-datomic-shape
-  (let [conn (connect)
+(tx/deftest tuple-schema-metadata-follows-datomic-shape
+  (let [conn (tx/connect {:schema-flexibility :write})
         component {:db/ident :shape/a
                    :db/valueType :db.type/keyword
                    :db/cardinality :db.cardinality/one}
@@ -95,7 +89,7 @@
                  {:db/ident ident :db/valueType :db.type/tuple
                   attr value :db/cardinality :db.cardinality/one})]
     (try
-      (d/transact conn [component])
+      (tx/transact conn [component])
       (testing "malformed vector metadata can still be retracted for cleanup"
         (let [eid (:db/id (d/entity (d/db conn) :shape/a))]
           (doseq [value [[]
@@ -103,10 +97,10 @@
                          [:shape/a "not-an-ident"]
                          [:shape/a :shape/b :shape/c :shape/d :shape/e
                           :shape/f :shape/g :shape/h :shape/i]]]
-            (is (d/transact conn [[:db/retract eid :db/tupleAttrs value]])))))
+            (is (tx/transact conn [[:db/retract eid :db/tupleAttrs value]])))))
       (testing "scalar tuple metadata raises a transaction syntax error"
         (let [error (try
-                      (d/transact conn [(schema :shape/scalar :db/tupleAttrs :shape/a)])
+                      (tx/transact conn [(schema :shape/scalar :db/tupleAttrs :shape/a)])
                       nil
                       (catch #?(:clj ExceptionInfo :cljs js/Error) e e))]
           (is (= :transact/syntax (:error (ex-data error))))
@@ -119,47 +113,47 @@
                    (schema :shape/types-short :db/tupleTypes [:db.type/keyword])
                    (schema :shape/types-wrong :db/tupleTypes
                            [:db.type/keyword "not-a-type"])]]
-        (is (thrown? ExceptionInfo (d/transact conn [bad]))))
+        (is (thrown? ExceptionInfo (tx/transact conn [bad]))))
       (finally
         (d/release conn)))))
 
-(deftest test-transaction
+(tx/deftest test-transaction
   (testing "homogeneous tuple"
-    (let [conn (connect)]
-      (d/transact conn [{:db/ident       :prices
-                         :db/valueType   :db.type/tuple
-                         :db/tupleType   :db.type/number
-                         :db/cardinality :db.cardinality/one}])
+    (let [conn (tx/connect {:schema-flexibility :write})]
+      (tx/transact conn [{:db/ident       :prices
+                          :db/valueType   :db.type/tuple
+                          :db/tupleType   :db.type/number
+                          :db/cardinality :db.cardinality/one}])
       (testing "of less than 9 values"
-        (is (d/transact conn [{:prices [1 2 3 4 5 6 7 8]}]))
+        (is (tx/transact conn [{:prices [1 2 3 4 5 6 7 8]}]))
         (testing "are of different types"
           (is (thrown-with-msg? ExceptionInfo #".*Cannot store homogeneous tuple with values of different type.*"
-                                (d/transact conn [{:prices [1 2 3 4 5 6 "fdsfdsf"]}]))))
+                                (tx/transact conn [{:prices [1 2 3 4 5 6 "fdsfdsf"]}]))))
         (testing "are of wrong type"
           (is (thrown-with-msg? ExceptionInfo #".*Cannot store homogeneous tuple. Values are of wrong type.*"
-                                (d/transact conn [{:prices ["a" "b" "fdsfdsf"]}])))))
+                                (tx/transact conn [{:prices ["a" "b" "fdsfdsf"]}])))))
       (testing "of more than 8 values"
         (is (thrown-with-msg? ExceptionInfo #".*Cannot store more than 8 values .*"
-                              (d/transact conn [{:prices [1 2 3 4 5 6 7 8 9]}]))))
+                              (tx/transact conn [{:prices [1 2 3 4 5 6 7 8 9]}]))))
       (d/release conn)))
 
   (testing "heterogeneous tuple"
-    (let [conn (connect)]
-      (d/transact conn [{:db/ident       :coord
-                         :db/valueType   :db.type/tuple
-                         :db/tupleTypes  [:db.type/long :db.type/keyword]
-                         :db/cardinality :db.cardinality/one}])
-      (is (d/transact conn [{:coord [100 :coord/west]}]))
+    (let [conn (tx/connect {:schema-flexibility :write})]
+      (tx/transact conn [{:db/ident       :coord
+                          :db/valueType   :db.type/tuple
+                          :db/tupleTypes  [:db.type/long :db.type/keyword]
+                          :db/cardinality :db.cardinality/one}])
+      (is (tx/transact conn [{:coord [100 :coord/west]}]))
       (testing "with wrong number of values"
         (is (thrown-with-msg? ExceptionInfo #".*Cannot store heterogeneous tuple: expecting 2 values, got 3.*"
-                              (d/transact conn [{:coord [100 :coord/west 9]}]))))
+                              (tx/transact conn [{:coord [100 :coord/west 9]}]))))
       (testing "with type mismatch"
         (is (thrown-with-msg? ExceptionInfo #".*Cannot store heterogeneous tuple: there is a mismatch between values.* and their types.*"
-                              (d/transact conn [{:coord [100 9]}]))))
+                              (tx/transact conn [{:coord [100 9]}]))))
       (d/release conn)))
 
   (testing "composite tuple"
-    (let [conn (connect)
+    (let [conn (tx/connect {:schema-flexibility :write})
           reg-schema [{:db/ident       :reg/course
                        :db/valueType   :db.type/string
                        :db/cardinality :db.cardinality/one}
@@ -169,18 +163,18 @@
                       {:db/ident       :reg/student
                        :db/valueType   :db.type/string
                        :db/cardinality :db.cardinality/one}]]
-      (d/transact conn reg-schema)
-      (is (d/transact conn [{:db/ident       :reg/semester+course+student
-                             :db/valueType   :db.type/tuple
-                             :db/tupleAttrs  [:reg/course :reg/semester :reg/student]
-                             :db/cardinality :db.cardinality/one}]))
-      (is (d/transact conn [{:reg/course   "BIO-101"
-                             :reg/semester "2018-fall"
-                             :reg/student  "johndoe@university.edu"}]))
+      (tx/transact conn reg-schema)
+      (is (tx/transact conn [{:db/ident       :reg/semester+course+student
+                              :db/valueType   :db.type/tuple
+                              :db/tupleAttrs  [:reg/course :reg/semester :reg/student]
+                              :db/cardinality :db.cardinality/one}]))
+      (is (tx/transact conn [{:reg/course   "BIO-101"
+                              :reg/semester "2018-fall"
+                              :reg/student  "johndoe@university.edu"}]))
       (d/release conn)))
 
   (testing "composite tuple with :db/ident last (issue #754)"
-    (let [conn (connect)
+    (let [conn (tx/connect {:schema-flexibility :write})
           reg-schema [{:db/ident       :reg/course
                        :db/valueType   :db.type/string
                        :db/cardinality :db.cardinality/one}
@@ -190,44 +184,44 @@
                       {:db/ident       :reg/student
                        :db/valueType   :db.type/string
                        :db/cardinality :db.cardinality/one}]]
-      (d/transact conn reg-schema)
+      (tx/transact conn reg-schema)
       ;; Same schema as above but with :db/ident LAST to test attribute ordering
-      (is (d/transact conn [{:db/valueType   :db.type/tuple
-                             :db/tupleAttrs  [:reg/course :reg/semester :reg/student]
-                             :db/cardinality :db.cardinality/one
-                             :db/ident       :reg/semester+course+student-2}]))
-      (is (d/transact conn [{:reg/course   "MATH-201"
-                             :reg/semester "2019-spring"
-                             :reg/student  "janedoe@university.edu"}]))
+      (is (tx/transact conn [{:db/valueType   :db.type/tuple
+                              :db/tupleAttrs  [:reg/course :reg/semester :reg/student]
+                              :db/cardinality :db.cardinality/one
+                              :db/ident       :reg/semester+course+student-2}]))
+      (is (tx/transact conn [{:reg/course   "MATH-201"
+                              :reg/semester "2019-spring"
+                              :reg/student  "janedoe@university.edu"}]))
       (d/release conn))))
 
-(deftest test-transact-and-query-non-composite
+(tx/deftest test-transact-and-query-non-composite
   (testing "heterogeneous"
-    (let [conn (connect)]
-      (d/transact conn [{:db/ident       :coord
-                         :db/valueType   :db.type/tuple
-                         :db/tupleTypes  [:db.type/long :db.type/keyword]
-                         :db/cardinality :db.cardinality/one}])
-      (d/transact conn [[:db/add 100 :coord [100 :coord/west]]])
+    (let [conn (tx/connect {:schema-flexibility :write})]
+      (tx/transact conn [{:db/ident       :coord
+                          :db/valueType   :db.type/tuple
+                          :db/tupleTypes  [:db.type/long :db.type/keyword]
+                          :db/cardinality :db.cardinality/one}])
+      (tx/transact conn [[:db/add 100 :coord [100 :coord/west]]])
       (is (= #{[[100 :coord/west]]}
              (d/q '[:find ?v
                     :where [_ :coord ?v]]
                   @conn)))
       (d/release conn)))
   (testing "homogeneous"
-    (let [conn (connect)]
-      (d/transact conn [{:db/ident       :coord
-                         :db/valueType   :db.type/tuple
-                         :db/tupleType   :db.type/long
-                         :db/cardinality :db.cardinality/one}])
-      (d/transact conn [[:db/add 100 :coord [100 200 300]]])
+    (let [conn (tx/connect {:schema-flexibility :write})]
+      (tx/transact conn [{:db/ident       :coord
+                          :db/valueType   :db.type/tuple
+                          :db/tupleType   :db.type/long
+                          :db/cardinality :db.cardinality/one}])
+      (tx/transact conn [[:db/add 100 :coord [100 200 300]]])
       (is (= #{[[100 200 300]]}
              (d/q '[:find ?v
                     :where [_ :coord ?v]]
                   @conn)))
       (d/release conn))))
 
-(deftest test-retract-vector-value-of-untyped-attribute
+(tx/deftest test-retract-vector-value-of-untyped-attribute
   ;; Beside the #774 tuple tests: both exercise the vector clause of
   ;; datahike.db.search/validate-pattern.
   (testing "schema-on-read: retract a vector value of any length"
@@ -235,45 +229,44 @@
       (let [cfg {:store {:backend :memory :id (random-uuid)}
                  :schema-flexibility :read
                  :keep-history? true}
-            _ (d/create-database cfg)
-            conn (d/connect cfg)]
-        (d/transact conn [[:db/add 100 :untyped/v v]])
+            conn (tx/connect cfg)]
+        (tx/transact conn [[:db/add 100 :untyped/v v]])
         (is (= #{[v]} (d/q '[:find ?v :where [100 :untyped/v ?v]] @conn)))
         (testing (str ":db/retract " (pr-str v))
-          (is (d/transact conn [[:db/retract 100 :untyped/v v]]))
+          (is (tx/transact conn [[:db/retract 100 :untyped/v v]]))
           (is (= #{} (d/q '[:find ?v :where [100 :untyped/v ?v]] @conn))))
-        (d/transact conn [[:db/add 100 :untyped/v v]])
+        (tx/transact conn [[:db/add 100 :untyped/v v]])
         (testing (str ":db.fn/retractAttribute " (pr-str v))
-          (is (d/transact conn [[:db.fn/retractAttribute 100 :untyped/v]]))
+          (is (tx/transact conn [[:db.fn/retractAttribute 100 :untyped/v]]))
           (is (= #{} (d/q '[:find ?v :where [100 :untyped/v ?v]] @conn))))
-        (d/transact conn [[:db/add 100 :untyped/v v]])
+        (tx/transact conn [[:db/add 100 :untyped/v v]])
         (testing (str ":db.fn/retractEntity " (pr-str v))
-          (is (d/transact conn [[:db.fn/retractEntity 100]]))
+          (is (tx/transact conn [[:db.fn/retractEntity 100]]))
           (is (= #{} (d/q '[:find ?v :where [100 :untyped/v ?v]] @conn))))
         (d/release conn)
-        (d/delete-database cfg)))))
+        #?(:clj (d/delete-database cfg) :cljs (clojure.core.async/<! (d/delete-database cfg)))))))
 
-(deftest test-retract-entity-with-tuples
+(tx/deftest test-retract-entity-with-tuples
   (testing "retractEntity with homogeneous tuple (3+ elements)"
-    (let [conn (connect)]
-      (d/transact conn [{:db/ident       :taglist
-                         :db/valueType   :db.type/tuple
-                         :db/tupleType   :db.type/string
-                         :db/cardinality :db.cardinality/one}
-                        {:db/ident       :expense/id
-                         :db/valueType   :db.type/string
-                         :db/unique      :db.unique/identity
-                         :db/cardinality :db.cardinality/one}])
+    (let [conn (tx/connect {:schema-flexibility :write})]
+      (tx/transact conn [{:db/ident       :taglist
+                          :db/valueType   :db.type/tuple
+                          :db/tupleType   :db.type/string
+                          :db/cardinality :db.cardinality/one}
+                         {:db/ident       :expense/id
+                          :db/valueType   :db.type/string
+                          :db/unique      :db.unique/identity
+                          :db/cardinality :db.cardinality/one}])
       ;; Add entity with 3-element tuple
-      (d/transact conn [{:expense/id "exp-123"
-                         :taglist ["" "tag139878778372080000" "tag139879675144920000"]}])
+      (tx/transact conn [{:expense/id "exp-123"
+                          :taglist ["" "tag139878778372080000" "tag139879675144920000"]}])
       ;; Verify it was added
       (is (= #{[["" "tag139878778372080000" "tag139879675144920000"]]}
              (d/q '[:find ?v
                     :where [_ :taglist ?v]]
                   @conn)))
       ;; Retract the entity - this previously failed with validation error
-      (is (d/transact conn [[:db.fn/retractEntity [:expense/id "exp-123"]]]))
+      (is (tx/transact conn [[:db.fn/retractEntity [:expense/id "exp-123"]]]))
       ;; Verify it was retracted
       (is (= #{}
              (d/q '[:find ?v
@@ -282,27 +275,27 @@
       (d/release conn)))
 
   (testing "retractEntity with heterogeneous tuple (3 elements)"
-    (let [conn (connect)]
-      (d/transact conn [{:db/ident       :driver/live-location
-                         :db/valueType   :db.type/tuple
-                         :db/tupleTypes  [:db.type/instant :db.type/float :db.type/float]
-                         :db/cardinality :db.cardinality/one}
-                        {:db/ident       :driver/uuid
-                         :db/valueType   :db.type/uuid
-                         :db/unique      :db.unique/identity
-                         :db/cardinality :db.cardinality/one}])
+    (let [conn (tx/connect {:schema-flexibility :write})]
+      (tx/transact conn [{:db/ident       :driver/live-location
+                          :db/valueType   :db.type/tuple
+                          :db/tupleTypes  [:db.type/instant :db.type/float :db.type/float]
+                          :db/cardinality :db.cardinality/one}
+                         {:db/ident       :driver/uuid
+                          :db/valueType   :db.type/uuid
+                          :db/unique      :db.unique/identity
+                          :db/cardinality :db.cardinality/one}])
       ;; Add entity with heterogeneous tuple
-      (let [uuid (java.util.UUID/fromString "1530d376-2df8-4318-a51d-8db173c03876")
+      (let [uuid #uuid "1530d376-2df8-4318-a51d-8db173c03876"
             timestamp #inst "2025-12-15T05:39:53.898-00:00"]
-        (d/transact conn [{:driver/uuid uuid
-                           :driver/live-location [timestamp 15.6683 73.7185]}])
+        (tx/transact conn [{:driver/uuid uuid
+                            :driver/live-location [timestamp 15.6683 73.7185]}])
         ;; Verify it was added
         (is (= #{[[timestamp 15.6683 73.7185]]}
                (d/q '[:find ?v
                       :where [_ :driver/live-location ?v]]
                     @conn)))
         ;; Retract the entity
-        (is (d/transact conn [[:db.fn/retractEntity [:driver/uuid uuid]]]))
+        (is (tx/transact conn [[:db.fn/retractEntity [:driver/uuid uuid]]]))
         ;; Verify it was retracted
         (is (= #{}
                (d/q '[:find ?v
@@ -311,15 +304,15 @@
       (d/release conn)))
 
   (testing "retract specific tuple value"
-    (let [conn (connect)]
-      (d/transact conn [{:db/ident       :coords
-                         :db/valueType   :db.type/tuple
-                         :db/tupleTypes  [:db.type/float :db.type/float :db.type/float]
-                         :db/cardinality :db.cardinality/one}])
+    (let [conn (tx/connect {:schema-flexibility :write})]
+      (tx/transact conn [{:db/ident       :coords
+                          :db/valueType   :db.type/tuple
+                          :db/tupleTypes  [:db.type/float :db.type/float :db.type/float]
+                          :db/cardinality :db.cardinality/one}])
       ;; Add entity
-      (d/transact conn [[:db/add 100 :coords [1.0 2.0 3.0]]])
+      (tx/transact conn [[:db/add 100 :coords [1.0 2.0 3.0]]])
       ;; Retract specific tuple value - this previously failed
-      (is (d/transact conn [[:db/retract 100 :coords [1.0 2.0 3.0]]]))
+      (is (tx/transact conn [[:db/retract 100 :coords [1.0 2.0 3.0]]]))
       ;; Verify it was retracted
       (is (= #{}
              (d/q '[:find ?v
@@ -327,16 +320,16 @@
                   @conn)))
       (d/release conn))))
 
-(deftest test-transact-and-query-composite
-  (let [conn (connect)]
-    (d/transact conn [{:db/ident       :a
-                       :db/valueType   :db.type/long
-                       :db/cardinality :db.cardinality/one}
-                      {:db/ident       :a+b+c
-                       :db/valueType   :db.type/tuple
-                       :db/tupleAttrs  [:a :b :c]
-                       :db/cardinality :db.cardinality/one}])
-    (is (d/transact conn [[:db/add 100 :a 123]]))
+(tx/deftest test-transact-and-query-composite
+  (let [conn (tx/connect {:schema-flexibility :write})]
+    (tx/transact conn [{:db/ident       :a
+                        :db/valueType   :db.type/long
+                        :db/cardinality :db.cardinality/one}
+                       {:db/ident       :a+b+c
+                        :db/valueType   :db.type/tuple
+                        :db/tupleAttrs  [:a :b :c]
+                        :db/cardinality :db.cardinality/one}])
+    (is (tx/transact conn [[:db/add 100 :a 123]]))
     (is (= #{[123]}
            (d/q '[:find ?v
                   :where [100 :a ?v]]
@@ -355,30 +348,30 @@
   [db es]
   (into #{} (map (juxt :e :a :v)) (mapcat #(d/datoms db {:index :eavt :components [%]}) es)))
 
-(deftest test-more-composite-transaction
-  (let [conn (connect)
+(tx/deftest test-more-composite-transaction
+  (let [conn (tx/connect {:schema-flexibility :write})
         e    100]
-    (d/transact conn [{:db/ident :a
-                       :db/valueType :db.type/string
-                       :db/cardinality :db.cardinality/one}
-                      {:db/ident :b
-                       :db/valueType :db.type/string
-                       :db/cardinality :db.cardinality/one}
-                      {:db/ident :c
-                       :db/valueType :db.type/string
-                       :db/cardinality :db.cardinality/one}
-                      {:db/ident :d
-                       :db/valueType :db.type/string
-                       :db/cardinality :db.cardinality/one}
-                      {:db/ident :a+b
-                       :db/valueType :db.type/tuple
-                       :db/tupleAttrs [:a :b]
-                       :db/cardinality :db.cardinality/one}
-                      {:db/ident :a+c+d
-                       :db/valueType :db.type/tuple
-                       :db/tupleAttrs [:a :c :d]
-                       :db/cardinality :db.cardinality/one}])
-    (are [tx datoms] (= datoms (some-datoms (:db-after (d/transact conn tx)) [e]))
+    (tx/transact conn [{:db/ident :a
+                        :db/valueType :db.type/string
+                        :db/cardinality :db.cardinality/one}
+                       {:db/ident :b
+                        :db/valueType :db.type/string
+                        :db/cardinality :db.cardinality/one}
+                       {:db/ident :c
+                        :db/valueType :db.type/string
+                        :db/cardinality :db.cardinality/one}
+                       {:db/ident :d
+                        :db/valueType :db.type/string
+                        :db/cardinality :db.cardinality/one}
+                       {:db/ident :a+b
+                        :db/valueType :db.type/tuple
+                        :db/tupleAttrs [:a :b]
+                        :db/cardinality :db.cardinality/one}
+                       {:db/ident :a+c+d
+                        :db/valueType :db.type/tuple
+                        :db/tupleAttrs [:a :c :d]
+                        :db/cardinality :db.cardinality/one}])
+    (are [tx datoms] (= datoms (some-datoms (:db-after (tx/transact conn tx)) [e]))
       [[:db/add e :a "a"]]
       #{[e :a     "a"]
         [e :a+b   ["a" nil]]
@@ -437,27 +430,27 @@
         [e :a+c+d [nil "C" "D"]]})
 
     (is (thrown-with-msg? ExceptionInfo #"Can’t modify tuple attrs directly:.*"
-                          (d/transact conn [{:db/id 100 :a+b ["A" "B"]}])))
+                          (tx/transact conn [{:db/id 100 :a+b ["A" "B"]}])))
     (d/release conn)))
 
-(deftest test-queries
-  (let [conn (connect)]
-    (d/transact conn [{:db/ident :a
-                       :db/valueType :db.type/string
-                       :db/cardinality :db.cardinality/one}
-                      {:db/ident :b
-                       :db/valueType :db.type/string
-                       :db/cardinality :db.cardinality/one}
-                      {:db/ident :a+b
-                       :db/valueType :db.type/tuple
-                       :db/tupleAttrs [:a :b]
-                       :db/cardinality :db.cardinality/one
-                       :db/unique :db.unique/value}])
+(tx/deftest test-queries
+  (let [conn (tx/connect {:schema-flexibility :write})]
+    (tx/transact conn [{:db/ident :a
+                        :db/valueType :db.type/string
+                        :db/cardinality :db.cardinality/one}
+                       {:db/ident :b
+                        :db/valueType :db.type/string
+                        :db/cardinality :db.cardinality/one}
+                       {:db/ident :a+b
+                        :db/valueType :db.type/tuple
+                        :db/tupleAttrs [:a :b]
+                        :db/cardinality :db.cardinality/one
+                        :db/unique :db.unique/value}])
 
-    (d/transact conn [{:db/id 1 :a "A" :b "B"}
-                      {:db/id 2 :a "A" :b "b"}
-                      {:db/id 3 :a "a" :b "B"}
-                      {:db/id 4 :a "a" :b "b"}])
+    (tx/transact conn [{:db/id 1 :a "A" :b "B"}
+                       {:db/id 2 :a "A" :b "b"}
+                       {:db/id 3 :a "a" :b "B"}
+                       {:db/id 4 :a "a" :b "b"}])
 
     (is (= #{[3]}
            (d/q '[:find ?e
@@ -479,34 +472,34 @@
                   [(untuple ?a+b) [?a ?b]]] @conn)))
     (d/release conn)))
 
-(deftest test-lookup-refs
-  (let [conn (connect)]
-    (d/transact conn [{:db/ident :a
-                       :db/valueType :db.type/string
-                       :db/cardinality :db.cardinality/one}
-                      {:db/ident :b
-                       :db/valueType :db.type/string
-                       :db/cardinality :db.cardinality/one}
-                      {:db/ident :c
-                       :db/valueType :db.type/string
-                       :db/cardinality :db.cardinality/one
-                       :db/unique :db.unique/identity}
-                      {:db/ident :d
-                       :db/valueType :db.type/string
-                       :db/cardinality :db.cardinality/one
-                       :db/unique :db.unique/identity}
-                      {:db/ident :a+b
-                       :db/valueType :db.type/tuple
-                       :db/tupleAttrs [:a :b]
-                       :db/cardinality :db.cardinality/one
-                       :db/unique :db.unique/identity}])
+(tx/deftest test-lookup-refs
+  (let [conn (tx/connect {:schema-flexibility :write})]
+    (tx/transact conn [{:db/ident :a
+                        :db/valueType :db.type/string
+                        :db/cardinality :db.cardinality/one}
+                       {:db/ident :b
+                        :db/valueType :db.type/string
+                        :db/cardinality :db.cardinality/one}
+                       {:db/ident :c
+                        :db/valueType :db.type/string
+                        :db/cardinality :db.cardinality/one
+                        :db/unique :db.unique/identity}
+                       {:db/ident :d
+                        :db/valueType :db.type/string
+                        :db/cardinality :db.cardinality/one
+                        :db/unique :db.unique/identity}
+                       {:db/ident :a+b
+                        :db/valueType :db.type/tuple
+                        :db/tupleAttrs [:a :b]
+                        :db/cardinality :db.cardinality/one
+                        :db/unique :db.unique/identity}])
 
-    (d/transact conn
-                [{:db/id 100 :a "A" :b "B"}
-                 {:db/id 200 :a "a" :b "b"}])
+    (tx/transact conn
+                 [{:db/id 100 :a "A" :b "B"}
+                  {:db/id 200 :a "a" :b "b"}])
 
-    (d/transact conn [[:db/add [:a+b ["A" "B"]] :c "C"]
-                      {:db/id [:a+b ["a" "b"]] :c "c"}])
+    (tx/transact conn [[:db/add [:a+b ["A" "B"]] :c "C"]
+                       {:db/id [:a+b ["a" "b"]] :c "c"}])
 
     (is (= #{[100 :a "A"]
              [100 :b "B"]
@@ -519,16 +512,16 @@
            (some-datoms (d/db conn) [100 200])))
 
     (is (thrown-with-msg? ExceptionInfo #"Cannot add .* because of unique constraint: .*"
-                          (d/transact conn [[:db/add [:a+b ["A" "B"]] :c "c"]])))
+                          (tx/transact conn [[:db/add [:a+b ["A" "B"]] :c "c"]])))
 
     (is (thrown-with-msg? ExceptionInfo #".*Conflicting upsert: \[\:c \"c\"] .*"
-                          (d/transact conn [{:db/id [:a+b ["A" "B"]] :c "c"}])))
+                          (tx/transact conn [{:db/id [:a+b ["A" "B"]] :c "c"}])))
 
     ;; change tuple + upsert
-    (d/transact conn
-                [{:db/id [:a+b ["A" "B"]]
-                  :b "b"
-                  :d "D"}])
+    (tx/transact conn
+                 [{:db/id [:a+b ["A" "B"]]
+                   :b "b"
+                   :d "D"}])
 
     (is (= #{[100 :a "A"]
              [100 :b "b"]
@@ -550,32 +543,32 @@
 
     (d/release conn)))
 
-(deftest test-upsert-insert
-  (let [conn (connect)]
-    (d/transact conn [{:db/ident :a
-                       :db/valueType :db.type/string
-                       :db/cardinality :db.cardinality/one}
-                      {:db/ident :b
-                       :db/valueType :db.type/string
-                       :db/cardinality :db.cardinality/one}
-                      {:db/ident :c
-                       :db/valueType :db.type/string
-                       :db/cardinality :db.cardinality/one}
-                      {:db/ident :a+b
-                       :db/valueType :db.type/tuple
-                       :db/tupleAttrs [:a :b]
-                       :db/cardinality :db.cardinality/one
-                       :db/unique :db.unique/identity}])
+(tx/deftest test-upsert-insert
+  (let [conn (tx/connect {:schema-flexibility :write})]
+    (tx/transact conn [{:db/ident :a
+                        :db/valueType :db.type/string
+                        :db/cardinality :db.cardinality/one}
+                       {:db/ident :b
+                        :db/valueType :db.type/string
+                        :db/cardinality :db.cardinality/one}
+                       {:db/ident :c
+                        :db/valueType :db.type/string
+                        :db/cardinality :db.cardinality/one}
+                       {:db/ident :a+b
+                        :db/valueType :db.type/tuple
+                        :db/tupleAttrs [:a :b]
+                        :db/cardinality :db.cardinality/one
+                        :db/unique :db.unique/identity}])
 
     ;; insert side of upsert:
-    (d/transact conn
-                [{:a "x" :b "y"}])
+    (tx/transact conn
+                 [{:a "x" :b "y"}])
 
-    (d/transact conn
-                [{:a "x" :b "y"}])
+    (tx/transact conn
+                 [{:a "x" :b "y"}])
 
-    (d/transact conn
-                [{:a "x" :b "y" :c "xyz"}])
+    (tx/transact conn
+                 [{:a "x" :b "y" :c "xyz"}])
 
     (is (=
          #{[:a "x"]
@@ -592,28 +585,28 @@
 
     (d/release conn)))
 
-(deftest test-unique
-  (let [conn (connect)]
-    (d/transact conn [{:db/ident :a
-                       :db/valueType :db.type/string
-                       :db/cardinality :db.cardinality/one}
-                      {:db/ident :b
-                       :db/valueType :db.type/string
-                       :db/cardinality :db.cardinality/one}
-                      {:db/ident :a+b
-                       :db/valueType :db.type/tuple
-                       :db/tupleAttrs [:a :b]
-                       :db/cardinality :db.cardinality/one
-                       :db/unique :db.unique/identity}])
+(tx/deftest test-unique
+  (let [conn (tx/connect {:schema-flexibility :write})]
+    (tx/transact conn [{:db/ident :a
+                        :db/valueType :db.type/string
+                        :db/cardinality :db.cardinality/one}
+                       {:db/ident :b
+                        :db/valueType :db.type/string
+                        :db/cardinality :db.cardinality/one}
+                       {:db/ident :a+b
+                        :db/valueType :db.type/tuple
+                        :db/tupleAttrs [:a :b]
+                        :db/cardinality :db.cardinality/one
+                        :db/unique :db.unique/identity}])
 
-    (d/transact conn [[:db/add 100 :a "a"]])
-    (d/transact conn [[:db/add 200 :a "A"]])
+    (tx/transact conn [[:db/add 100 :a "a"]])
+    (tx/transact conn [[:db/add 200 :a "A"]])
     (is (thrown-with-msg? ExceptionInfo #"Cannot add .* because of unique constraint: .*"
-                          (d/transact conn [[:db/add 100 :a "A"]])))
+                          (tx/transact conn [[:db/add 100 :a "A"]])))
 
-    (d/transact conn [[:db/add 100 :b "b"]
-                      [:db/add 200 :b "b"]
-                      {:db/id 300 :a "a" :b "B"}])
+    (tx/transact conn [[:db/add 100 :b "b"]
+                       [:db/add 200 :b "b"]
+                       {:db/id 300 :a "a" :b "B"}])
 
     (is (= #{[100 :a "a"]
              [100 :b "b"]
@@ -627,21 +620,21 @@
            (some-datoms (d/db conn) [100 200 300])))
 
     (is (thrown-with-msg? ExceptionInfo #"Cannot add .* because of unique constraint: .*"
-                          (d/transact conn [[:db/add 100 :a "A"]])))
+                          (tx/transact conn [[:db/add 100 :a "A"]])))
     (is (thrown-with-msg? ExceptionInfo #"Cannot add .* because of unique constraint: .*"
-                          (d/transact conn [[:db/add 100 :b "B"]])))
+                          (tx/transact conn [[:db/add 100 :b "B"]])))
     (is (thrown-with-msg? ExceptionInfo #"Cannot add .* because of unique constraint: .*"
-                          (d/transact conn [[:db/add 100 :a "A"]
-                                            [:db/add 100 :b "B"]])))
+                          (tx/transact conn [[:db/add 100 :a "A"]
+                                             [:db/add 100 :b "B"]])))
 
     (testing "multiple tuple updates"
       ;; changing both tuple components in a single operation
-      (d/transact conn [{:db/id 100 :a "A" :b "B"}])
+      (tx/transact conn [{:db/id 100 :a "A" :b "B"}])
       (is (= {:db/id 100 :a "A" :b "B" :a+b ["A" "B"]}
              (d/pull (d/db conn) '[*] 100)))
 
       ;; adding entity with two tuple components in a single operation
-      (d/transact conn [{:db/id 4 :a "a" :b "c"}])
+      (tx/transact conn [{:db/id 4 :a "a" :b "c"}])
       (is (= {:db/id 4 :a "a" :b "c" :a+b ["a" "c"]}
              (d/pull (d/db conn) '[*] 4))))
     (d/release conn)))
@@ -696,3 +689,22 @@
       (is (= [10001] (mapv :e (d/datoms after :avet :xy [1 2]))))
       (let [changed (d/db-with src (conj ops [:db/add [:xy [1 2]] :y 3]))]
         (is (= [[1 3]] (mapv :v (d/datoms changed :eavt 10001 :xy))))))))
+
+(deftest recorded-composite-datoms-replay
+  (doseq [refs? [false true]]
+    (let [empty (d/db-with (db/empty-db nil {:schema-flexibility :write :attribute-refs? refs? :keep-history? true})
+                           [{:db/ident :x :db/valueType :db.type/long :db/cardinality :db.cardinality/one}
+                            {:db/ident :y :db/valueType :db.type/long :db/cardinality :db.cardinality/one}
+                            {:db/ident :xy :db/valueType :db.type/tuple :db/tupleAttrs [:x :y]
+                             :db/unique :db.unique/identity :db/cardinality :db.cardinality/one}])
+          user (fn [db] (filterv #(<= 10001 (:e %) 10002) (d/datoms db :eavt)))
+          eav (fn [db] (mapv (juxt :e :a :v) (user db)))
+          src (d/db-with empty [{:db/id 10001 :x 1 :y 2} {:db/id 10002 :x 3}])
+          copy (d/db-with empty (user src))
+          change (d/with src [[:db/add 10001 :y 5] [:db/retract 10002 :x 3]])
+          replayed (d/db-with copy (filterv #(<= 10001 (:e %) 10002) (:tx-data change)))]
+      (is (= (eav src) (eav copy)))
+      (is (= (eav (:db-after change)) (eav replayed)))
+      (is (= [10001] (mapv :e (d/datoms replayed :avet :xy [1 5]))))
+      (is (thrown-with-msg? ExceptionInfo #"Can’t modify tuple attrs directly"
+                            (d/db-with copy [[:db/add 10001 :xy [9 9]]]))))))

@@ -95,13 +95,16 @@
            (dc/release conn)))
        config)
      :cljs
-     (go
-       (let [config (<! (apply dw/create-database args))]
-         (when-let [txs (:initial-tx config)]
-           (let [conn (<! (dc/connect config {:sync? false}))]
-             (<! (transact! conn txs))
-             (dc/release conn)))
-         config))))
+     (go-try-
+      (let [config (dt/delivered! (<?- (apply dw/create-database args)) {:op :create-database})]
+        (when-let [txs (:initial-tx config)]
+          (let [conn (dt/delivered! (<?- (dc/connect config {:sync? false})) {:op :connect})]
+            ;; Creation and initialization are separate commits. Report a
+            ;; failed initial transaction without deleting a published head.
+            (try
+              (dt/delivered! (<?- (transact! conn txs)) {:op :initial-tx})
+              (finally (dc/release conn)))))
+        config))))
 
 (defn delete-database [& args]
   #?(:clj @(apply dw/delete-database args)

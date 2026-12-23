@@ -10,11 +10,14 @@
             [datahike.audit :as audit]
             [datahike.online-gc :as online-gc]
             [datahike.writing :as dw]
+            [datahike.tx-preds :as txp]
+            [datahike.writer :as writer]
+            [datahike.test.async :refer-macros [deftest-async]]
             [taoensso.trove :as trove]
             [konserve.core :as k]
             [fress.impl.bigdec :as fbd] ;; cljs BigDecimal — :db.type/bigdec value type
             [konserve.node-filestore :as nfs] ;; Register :file backend for Node.js
-            [cljs.core.async :refer [go <!] :include-macros true]
+            [clojure.core.async :refer [go <!] :include-macros true]
             [cljs.nodejs :as nodejs]
             ;; Sibling test namespaces — included so `bb node-cljs-test`
             ;; covers them too.
@@ -65,6 +68,14 @@
             [datahike.test.async-storage-test]
             [datahike.test.async-index-test]
             [datahike.test.async-query-test]
+            [datahike.test.async-transaction-test]
+            [datahike.test.model-test]
+            [datahike.test.tx-fn-test]
+            [datahike.test.tx-callback-test]
+            [datahike.test.writer-release-test]
+            [datahike.test.split-batch-test]
+            [datahike.test.transaction-invariants-test]
+            [datahike.test.commit-ack-test]
             [datahike.test.query-stats-test]
             [datahike.test.read-parity-test]
             ;; konserve-sync reachability walker — follows store-ref values so a
@@ -92,9 +103,6 @@
             ;; and an async enforcement test below.
             [datahike.test.attr-preds-test]
             [datahike.test.tx-preds-test]
-            ;; Shared transaction rules and installed function arguments.
-            [datahike.test.transaction-invariants-test]
-            [datahike.test.tx-fn-test]
             [datahike.test.listener-ack-test]
             ;; Dump digests. A dump written on the JVM is verified here, so the
             ;; SHA-256 and the xor64+sum64 semantic digest must come out
@@ -127,25 +135,19 @@
             ;; export/import ON NODE — the point of the whole conversion.
             [datahike.test.migrate-node-test]
             [datahike.test.migrate-fault-node-test]
-            ;; Portable .cljc suites (DataScript-style, storeless `db-with`
-            ;; databases). Their connection-based tests are wrapped in
-            ;; `#?(:clj ...)`: they use the synchronous API, while on cljs
-            ;; create-database returns a channel and d/transact throws.
+            ;; Portable .cljc suites include storeless db-with tests as well
+            ;; as connection tests that await the default CLJS writer.
             ;; Not registered, and why:
             ;;  - all or nearly all tests use the synchronous connection API
             ;;    (needs a deftest-async port): api, as-of-resolution,
             ;;    attribute-refs.{datoms,db,differences,temporal-search,
-            ;;    transact,tuples}, audit-verify, cache, db-equality-symmetry,
+            ;;    tuples}, audit-verify, cache, db-equality-symmetry,
             ;;    db-hash, delete-database, entity-spec, insert, listen,
             ;;    net-effect, online-gc, prepared-execution, query-cache,
             ;;    query-cartesian, query-cyclic-join, query-ident-input,
             ;;    query-merge-slot, query-nonground-value, query-scoped-input,
             ;;    redundant-assertion, schema-ident-rename, schema,
-            ;;    store, stress, temporal-insert, tuples, versioning
-            ;;    (attribute-refs.differences, attribute-refs.transact and
-            ;;    tuples each hold a few storeless tests that do pass here:
-            ;;    test-with, test-retract-fns, test-read-schema,
-            ;;    test-schema-declaration, test-validation, test-indexes)
+            ;;    store, stress, temporal-insert, versioning
             ;;  - JVM-only: gc (blocking <??, java.util.Date), json (jsonista),
             ;;    upsert-impl (hitchhiker-tree internals)
             ;;  - cljs bug: unstructured (datahike.experimental.unstructured
@@ -160,6 +162,7 @@
             [datahike.test.attribute-refs.query-pull-test]
             [datahike.test.attribute-refs.query-rules-test]
             [datahike.test.attribute-refs.query-test]
+            [datahike.test.attribute-refs.transact-test]
             [datahike.test.components-test]
             [datahike.test.config-test]
             [datahike.test.core-test]
@@ -181,6 +184,7 @@
             [datahike.test.secondary-vt-test]
             [datahike.test.specification-test]
             [datahike.test.transact-test]
+            [datahike.test.tuples-test]
             [datahike.test.upsert-test]
             [datahike.test.validation-test]))
 
@@ -209,6 +213,30 @@
    both. Only the ROOT stops being assumed to be a POSIX `/tmp`."
   [nm]
   (path.join (os.tmpdir) nm))
+
+(deftest initial-transaction-errors-reach-the-creator
+  (async done
+         (go
+           (let [cfg {:store {:backend :memory :id (random-uuid)}
+                      :schema-flexibility :write}]
+             (try
+               (let [result (<! (d/create-database
+                                 (assoc cfg :initial-tx [[:db/add 17 :undeclared 1]])))]
+                 (is (instance? js/Error result))
+                 (is (= :transact/schema (:error (ex-data result))))
+                 (is (= :undeclared (:attribute (ex-data result)))))
+               ;; Creation succeeded. Reopen and install the missing schema.
+               (let [conn (<! (d/connect cfg {:sync? false}))]
+                 (try
+                   (is (empty? (d/datoms @conn :eavt 17)))
+                   (is (map? (<! (d/transact! conn [{:db/ident :undeclared
+                                                     :db/valueType :db.type/long
+                                                     :db/cardinality :db.cardinality/one}]))))
+                   (finally (d/release conn))))
+               (catch :default e (is false (str e)))
+               (finally
+                 (<! (d/delete-database cfg))
+                 (done)))))))
 
 (deftest transaction-backfill-option-is-local-in-cljs
   (async done
@@ -644,119 +672,65 @@
                    (<! (d/delete-database cfg))
                    (done))))))))
 
-(deftest online-gc-basic-test
-  (async done
-         (go
-           (try
-             (let [dir (tmp-dir)
-                   cfg-no-gc {:store {:backend :file :path dir :id (random-uuid)}
-                              :online-gc {:enabled? false}
-                              ;; online GC skips databases with commit records
-                              :commit-graph? false
-                              :crypto-hash? false
-                              :keep-history? false
-                              :schema-flexibility :write}]
+;; Reference adapter for the same rules used by synchronous db-with.
+(defn- resident-mode? []
+  (some #{"--resident-transactor"} (array-seq (.-argv js/process))))
 
-               ;; Create database without online GC initially
-               (<! (d/create-database cfg-no-gc))
-               (let [conn (d/connect cfg-no-gc)]
+(deftest-async default-writer-uses-selected-evaluator
+  ;; Both evaluators return channels. Use different callback bodies to
+  ;; prove which one actually ran, without overriding the writer.
+  (let [cfg {:store {:backend :memory :id (random-uuid)} :schema-flexibility :read}
+        marker (d/async-tx-fn
+                (fn [_] [[:db/add 101 :path :resident]])
+                (fn [_] (fn [resolve _]
+                          (js/setTimeout #(resolve [[:db/add 101 :path :async]]) 0))))]
+    (<! (d/create-database cfg))
+    (let [conn (d/connect cfg)]
+      (try
+        (let [report (<! (d/transact! conn [[:db.fn/call marker]]))]
+          (is (some? (:db-after report)) (when-not (:db-after report) (str report)))
+          (is (= (if (resident-mode?) :resident :async)
+                 (:path (d/entity @conn 101)))))
+        (finally
+          (d/release conn)
+          (<! (d/delete-database cfg)))))))
 
-                 ;; Add schema
-                 (<! (d/transact! conn [{:db/ident :name
-                                         :db/valueType :db.type/string
-                                         :db/cardinality :db.cardinality/one}]))
+(defn- resident-transact [old args]
+  (txp/check-report (dw/transact! old args)))
 
-                 ;; Add data to create freed addresses
-                 (<! (d/transact! conn [{:name "Alice"}]))
-                 (<! (d/transact! conn [{:name "Bob"}]))
-
-                 ;; Get freed count (should have freed addresses from schema + data txs)
-                 (let [freed-atom (-> @conn :store :storage :freed-addresses)
-                       initial-freed (count @freed-atom)]
-                   (is (> initial-freed 0) "Should have freed addresses with GC disabled"))
-
-                 ;; Run online GC explicitly
-                 (let [gc-result (<! (online-gc/online-gc! (:store @conn)
-                                                           {:enabled? true
-                                                            :grace-period-ms 0
-                                                            :sync? false}))]
-                   (is (number? gc-result) "GC returned a count"))
-
-                 ;; Check that freed addresses were cleared
-                 (let [freed-atom (-> @conn :store :storage :freed-addresses)
-                       final-freed (count @freed-atom)]
-                   (is (= 0 final-freed) "Freed addresses should be cleared after GC"))
-
-                 (d/release conn))
-
-               ;; Cleanup
-               (<! (d/delete-database cfg-no-gc)))
-
-             (catch js/Error e
-               (is false (str "Error in online-gc-basic-test: " (.-message e))))
-             (finally
-               (done))))))
-
-(deftest online-gc-multi-branch-safety-test
-  (async done
-         (go
-           (try
-             (let [dir (tmp-dir)
-                   cfg-no-gc {:store {:backend :file :path dir :id (random-uuid)}
-                              :online-gc {:enabled? false}
-                              ;; online GC skips databases with commit records
-                              :commit-graph? false
-                              :crypto-hash? false
-                              :keep-history? false
-                              :schema-flexibility :write}]
-
-               ;; Create database without online GC initially
-               (<! (d/create-database cfg-no-gc))
-               (let [conn (d/connect cfg-no-gc)]
-
-                 ;; Add schema and data
-                 (<! (d/transact! conn [{:db/ident :name
-                                         :db/valueType :db.type/string
-                                         :db/cardinality :db.cardinality/one}]))
-                 (<! (d/transact! conn [{:name "Alice"}]))
-
-                 ;; Simulate multi-branch scenario by adding a second branch
-                 (<! (k/assoc (:store @conn) :branches #{:db :branch-a}))
-
-                 ;; Verify multi-branch state
-                 (let [branches (<! (k/get (:store @conn) :branches))]
-                   (is (= 2 (count branches)) "Should have two branches"))
-
-                 ;; Add more data to generate freed addresses
-                 (<! (d/transact! conn [{:name "Bob"}]))
-
-                 (let [freed-before (count @(-> @conn :store :storage :freed-addresses))]
-                   (is (> freed-before 0) "Should have freed addresses with GC disabled"))
-
-                 ;; Run online GC - should detect multi-branch and SKIP entirely
-                 (let [gc-result (<! (online-gc/online-gc! (:store @conn)
-                                                           {:enabled? true
-                                                            :grace-period-ms 0
-                                                            :sync? false}))]
-                   (is (= 0 gc-result) "Multi-branch GC should be skipped (return 0)"))
-
-                 ;; Freed addresses should remain (not deleted, re-marked for offline GC)
-                 (let [freed-after (count @(-> @conn :store :storage :freed-addresses))]
-                   (is (> freed-after 0) "Multi-branch GC should leave freed addresses for offline GC"))
-
-                 ;; Verify database is still functional
-                 (let [result (d/q '[:find ?e ?n :where [?e :name ?n]] @conn)]
-                   (is (= 2 (count result)) "Both Alice and Bob should still exist"))
-
-                 (d/release conn))
-
-               ;; Cleanup
-               (<! (d/delete-database cfg-no-gc)))
-
-             (catch js/Error e
-               (is false (str "Error in online-gc-multi-branch-safety-test: " (.-message e))))
-             (finally
-               (done))))))
+(deftest-async legacy-online-gc
+  ;; Only the resident evaluator records reclamation hints on the store.
+  ;; Exercise the deprecated collector explicitly until its removal.
+  (doseq [branched? [false true]]
+    (let [cfg {:store {:backend :file :path (tmp-dir) :id (random-uuid)}
+               :writer {:backend :self :write-fn-map {'transact! resident-transact}}
+               :online-gc {:enabled? false}
+               :commit-graph? false :fuse-index-roots? false
+               :crypto-hash? false :keep-history? false :schema-flexibility :write}]
+      (try
+        (is (map? (<! (d/create-database cfg))))
+        (let [conn (d/connect cfg)]
+          (try
+            (is (some? (:db-after (<! (d/transact! conn [{:db/ident :name
+                                                          :db/valueType :db.type/string
+                                                          :db/cardinality :db.cardinality/one}])))))
+            (is (some? (:db-after (<! (d/transact! conn [{:name "Alice"}])))))
+            (let [store (:store @conn)
+                  freed (get-in store [:storage :freed-addresses])]
+              (when branched?
+                (<! (k/assoc store :branches #{:db :branch-a}))
+                (is (= #{:db :branch-a} (<! (k/get store :branches)))))
+              (is (some? (:db-after (<! (d/transact! conn [{:name "Bob"}])))))
+              (let [before @freed
+                    result (<! (online-gc/online-gc! store {:enabled? true :grace-period-ms 0 :sync? false}))]
+                (is (seq before))
+                (is (number? result))
+                (if branched?
+                  (do (is (= 0 result)) (is (= before @freed)))
+                  (is (empty? @freed)))
+                (is (= #{"Alice" "Bob"} (set (d/q '[:find [?n ...] :where [_ :name ?n]] @conn))))))
+            (finally (d/release conn true))))
+        (finally (<! (d/delete-database cfg)))))))
 
 ;; diff-buf phase-1 gate: read a JVM-written diff-buf store from cljs and verify the
 ;; buffered-leaf projection (Branch.child) reconstructs identical datoms cross-host.
@@ -1074,6 +1048,15 @@
     (is (not (str/includes? (pr-str [cfg uri]) value)))))
 
 (defn -main []
+  ;; A parked take alone cannot keep Node alive. Only :end-run-tests
+  ;; may exit successfully, even if a writer fails to deliver a reply.
+  (set! (.-exitCode js/process) 1)
+  ;; One evaluator per Node process. Override only the test runner's default,
+  ;; keeping per-writer operation overrides and the production API intact.
+  (when (resident-mode?)
+    (println "Testing the resident local transactor")
+    (set! writer/default-write-fn-map
+          (assoc writer/default-write-fn-map 'transact! resident-transact)))
   ;; Most test namespaces use the Clojure API directly, so the npm wrapper's
   ;; normal logging initializer is not loaded. Trove otherwise defaults to
   ;; TRACE on ClojureScript and a single property test emits megabytes. The
@@ -1130,6 +1113,14 @@
                'datahike.test.async-storage-test
                'datahike.test.async-index-test
                'datahike.test.async-query-test
+               'datahike.test.async-transaction-test
+               'datahike.test.model-test
+               'datahike.test.tx-fn-test
+               'datahike.test.tx-callback-test
+               'datahike.test.writer-release-test
+               'datahike.test.split-batch-test
+               'datahike.test.transaction-invariants-test
+               'datahike.test.commit-ack-test
                'datahike.test.query-stats-test
                'datahike.test.read-parity-test
                'datahike.kabel.walker-test
@@ -1141,8 +1132,6 @@
                'datahike.test.lru-weighted-property-test
                'datahike.test.attr-preds-test
                'datahike.test.tx-preds-test
-               'datahike.test.transaction-invariants-test
-               'datahike.test.tx-fn-test
                'datahike.test.listener-ack-test
                'datahike.test.attribute-refs.entity-test
                'datahike.test.attribute-refs.pull-api-test
@@ -1154,6 +1143,7 @@
                'datahike.test.attribute-refs.query-pull-test
                'datahike.test.attribute-refs.query-rules-test
                'datahike.test.attribute-refs.query-test
+               'datahike.test.attribute-refs.transact-test
                'datahike.test.components-test
                'datahike.test.config-test
                'datahike.test.core-test
@@ -1175,5 +1165,6 @@
                'datahike.test.secondary-vt-test
                'datahike.test.specification-test
                'datahike.test.transact-test
+               'datahike.test.tuples-test
                'datahike.test.upsert-test
                'datahike.test.validation-test))

@@ -206,7 +206,14 @@
    {:pre [(db? db)]}
    (if (numeric-entid? eid)
      eid
-     (lookup-entid db eid error-code nil))))
+     (lookup-entid db eid error-code nil)))
+  #?(:cljs
+     ([db eid error-code opts]
+      (async+sync
+       (not (false? (:sync? opts)))
+       (if (numeric-entid? eid)
+         eid
+         (pa/await (lookup-entid db eid error-code opts)))))))
 
 (defn entid-strict
   ([db eid] (entid-strict db eid nil))
@@ -214,12 +221,9 @@
    (require-entid eid (entid db eid error-code) error-code))
   #?(:cljs
      ([db eid error-code opts]
-      (if (false? (:sync? opts))
-        (pa/async
-         (if (numeric-entid? eid)
-           eid
-           (require-entid eid (pa/await (lookup-entid db eid error-code opts)) error-code)))
-        (entid-strict db eid error-code)))))
+      (async+sync
+       (not (false? (:sync? opts)))
+       (require-entid eid (pa/await (entid db eid error-code opts)) error-code)))))
 
 (defn entid-some [db eid]
   (when eid
