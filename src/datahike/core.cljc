@@ -131,6 +131,9 @@
 
 ; Changing DB
 
+(defn ^:no-doc initial-report [db tx-meta]
+  (db/map->TxReport {:db-before db :db-after db :tx-data [] :tempids {} :tx-meta tx-meta}))
+
 (defn- with* [db tx-data tx-meta tx-options prepared]
   {:pre [(dbu/db? db)]}
   (if (is-filtered db)
@@ -139,12 +142,7 @@
           report (binding [sec/*secondary-transient-tracker* tracker]
                    (try
                      (dbt/transact-tx-data-internal
-                      (db/map->TxReport
-                       {:db-before db
-                        :db-after  db
-                        :tx-data   []
-                        :tempids   {}
-                        :tx-meta   tx-meta})
+                      (initial-report db tx-meta)
                       tx-data tx-options prepared)
                      (catch #?(:clj Throwable :cljs js/Error) failure
                        (sec/abort-tracked-secondary-transients!)
@@ -272,6 +270,11 @@
      :db-before         database before the batch's first transaction
      :db-after          exact durable database snapshot that was committed
      :tx-reports        ordered finalized transaction reports in the batch
+
+   A fast-forward moves the head to an existing commit without a transaction.
+   Its event has `:fast-forward? true`, `:tx-count` 0 and no `:tx-reports`; a
+   listener that maintains something derived from the data must compare
+   `:db-before` with `:db-after`.
 
    Every report in `:tx-reports` has the same durable `:db-after` and commit ID
    delivered to its transaction caller, while retaining its own `:db-before`,

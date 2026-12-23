@@ -3,11 +3,13 @@
    #?(:cljs [cljs.test    :as t :refer-macros [is are deftest testing]]
       :clj  [clojure.test :as t :refer        [is are deftest testing]])
    [datahike.api :as d]
+   #?(:cljs [clojure.core.async])
+   [datahike.test.writer-fixture :as tx #?@(:cljs [:include-macros true])]
    [datahike.db :as db]
    [datahike.datom :as dd]
    [datahike.constants :as const]
    [datahike.tools :as tools]
-   [datahike.test.utils :as du]
+   [datahike.test.utils]
    [datahike.test.core-test]
    [clojure.spec.alpha :as s]
    [clojure.spec.gen.alpha :as gen]))
@@ -288,97 +290,88 @@
         (is (= (names db)
                #{:house1 :kitchen :bath :house2 :office :attic}))))))
 
-;; JVM-only: written against the synchronous API. On cljs create-database
-;; returns a channel (and d/transact throws), so this needs an async port.
-#?(:clj
-   (deftest test-transact!
-     (let [conn (du/setup-db {:initial-tx [{:db/ident :aka :db/cardinality :db.cardinality/many}]})]
-       (d/transact conn [[:db/add 1 :name "Ivan"]])
-       (d/transact conn [[:db/add 1 :name "Petr"]])
-       (d/transact conn [[:db/add 1 :aka  "Devil"]])
-       (d/transact conn [[:db/add 1 :aka  "Tupen"]])
+(tx/deftest test-transact!
+  (let [conn (tx/connect {:initial-tx [{:db/ident :aka :db/cardinality :db.cardinality/many}]})]
+    (tx/transact conn [[:db/add 1 :name "Ivan"]])
+    (tx/transact conn [[:db/add 1 :name "Petr"]])
+    (tx/transact conn [[:db/add 1 :aka  "Devil"]])
+    (tx/transact conn [[:db/add 1 :aka  "Tupen"]])
 
-       (is (= (d/q '[:find ?v
-                     :where [1 :name ?v]] @conn)
-              #{["Petr"]}))
-       (is (= (d/q '[:find ?v
-                     :where [1 :aka ?v]] @conn)
-              #{["Devil"] ["Tupen"]}))
-       (d/release conn))))
+    (is (= (d/q '[:find ?v
+                  :where [1 :name ?v]] @conn)
+           #{["Petr"]}))
+    (is (= (d/q '[:find ?v
+                  :where [1 :aka ?v]] @conn)
+           #{["Devil"] ["Tupen"]}))
+    (d/release conn)))
 
-;; JVM-only: written against the synchronous API. On cljs create-database
-;; returns a channel (and d/transact throws), so this needs an async port.
-#?(:clj
-   (deftest test-db-fn-cas
-     (let [conn (du/setup-db)]
-       (d/transact conn {:tx-data [[:db/cas 1 :weight nil 100]]})
-       (is (= (:weight (d/entity @conn 1)) 100))
-       (d/transact conn {:tx-data [[:db/add 1 :weight 200]]})
-       (d/transact conn {:tx-data [[:db.fn/cas 1 :weight 200 300]]})
-       (is (= (:weight (d/entity @conn 1)) 300))
-       (d/transact conn {:tx-data [[:db/cas 1 :weight 300 400]]})
-       (is (= (:weight (d/entity @conn 1)) 400))
-       (is (thrown-with-msg? Throwable #":db.fn/cas failed on datom \[1 :weight 400\], expected 200"
-                             (d/transact conn {:tx-data [[:db.fn/cas 1 :weight 200 210]]})))
-       (d/release conn))
+(tx/deftest test-db-fn-cas
+  (let [conn (tx/connect)]
+    (tx/transact conn {:tx-data [[:db/cas 1 :weight nil 100]]})
+    (is (= (:weight (d/entity @conn 1)) 100))
+    (tx/transact conn {:tx-data [[:db/add 1 :weight 200]]})
+    (tx/transact conn {:tx-data [[:db.fn/cas 1 :weight 200 300]]})
+    (is (= (:weight (d/entity @conn 1)) 300))
+    (tx/transact conn {:tx-data [[:db/cas 1 :weight 300 400]]})
+    (is (= (:weight (d/entity @conn 1)) 400))
+    (is (thrown-with-msg? Throwable #":db.fn/cas failed on datom \[1 :weight 400\], expected 200"
+                          (tx/transact conn {:tx-data [[:db.fn/cas 1 :weight 200 210]]})))
+    (d/release conn))
 
-     (let [conn  (du/setup-db {:initial-tx [{:db/ident :label :db/cardinality :db.cardinality/many}]})]
-       (d/transact conn {:tx-data [[:db/add 1 :label :x]]})
-       (d/transact conn {:tx-data [[:db/add 1 :label :y]]})
-       (d/transact conn {:tx-data [[:db.fn/cas 1 :label :y :z]]})
-       (is (= (:label (d/entity @conn 1)) #{:x :y :z}))
-       (is (thrown-with-msg? Throwable #":db.fn/cas failed on datom \[1 :label \(:x :y :z\)\], expected :s"
-                             (d/transact conn {:tx-data [[:db.fn/cas 1 :label :s :t]]})))
-       (d/release conn))
+  (let [conn  (tx/connect {:initial-tx [{:db/ident :label :db/cardinality :db.cardinality/many}]})]
+    (tx/transact conn {:tx-data [[:db/add 1 :label :x]]})
+    (tx/transact conn {:tx-data [[:db/add 1 :label :y]]})
+    (tx/transact conn {:tx-data [[:db.fn/cas 1 :label :y :z]]})
+    (is (= (:label (d/entity @conn 1)) #{:x :y :z}))
+    (is (thrown-with-msg? Throwable #":db.fn/cas failed on datom \[1 :label \(:x :y :z\)\], expected :s"
+                          (tx/transact conn {:tx-data [[:db.fn/cas 1 :label :s :t]]})))
+    (d/release conn))
 
-     (let [conn (du/setup-db)]
-       (d/transact conn {:tx-data [[:db/add 1 :name "Ivan"]]})
-       (d/transact conn {:tx-data [[:db.fn/cas 1 :age nil 42]]})
-       (is (= (:age (d/entity @conn 1)) 42))
-       (is (thrown-with-msg? Throwable #":db.fn/cas failed on datom \[1 :age 42\], expected nil"
-                             (d/transact conn {:tx-data [[:db.fn/cas 1 :age nil 4711]]})))
-       (d/release conn))
+  (let [conn (tx/connect)]
+    (tx/transact conn {:tx-data [[:db/add 1 :name "Ivan"]]})
+    (tx/transact conn {:tx-data [[:db.fn/cas 1 :age nil 42]]})
+    (is (= (:age (d/entity @conn 1)) 42))
+    (is (thrown-with-msg? Throwable #":db.fn/cas failed on datom \[1 :age 42\], expected nil"
+                          (tx/transact conn {:tx-data [[:db.fn/cas 1 :age nil 4711]]})))
+    (d/release conn))
 
-     (let [conn (du/setup-db)]
-       (is (thrown-with-msg? Throwable #"Can't use tempid in '\[:db.fn/cas -1 :attr nil :val\]'. Tempids are allowed in :db/add only"
-                             (d/transact conn {:tx-data [[:db/add    -1 :name "Ivan"]
-                                                         [:db.fn/cas -1 :attr nil :val]]})))
-       (d/release conn))))
+  (let [conn (tx/connect)]
+    (is (thrown-with-msg? Throwable #"Can't use tempid in '\[:db.fn/cas -1 :attr nil :val\]'. Tempids are allowed in :db/add only"
+                          (tx/transact conn {:tx-data [[:db/add    -1 :name "Ivan"]
+                                                       [:db.fn/cas -1 :attr nil :val]]})))
+    (d/release conn)))
 
-;; JVM-only: written against the synchronous API. On cljs create-database
-;; returns a channel (and d/transact throws), so this needs an async port.
-#?(:clj
-   (deftest test-db-fn
-     (let [conn (du/setup-db {:initial-tx [{:db/ident :aka :db/cardinality :db.cardinality/many}]})
-           inc-age (fn [db name]
-                     (if-let [[eid age] (first (d/q '{:find [?e ?age]
-                                                      :in [$ ?name]
-                                                      :where [[?e :name ?name]
-                                                              [?e :age ?age]]}
-                                                    db name))]
-                       [{:db/id eid :age (inc age)} [:db/add eid :had-birthday true]]
-                       (throw (ex-info (str "No entity with name: " name) {}))))]
-       (d/transact conn {:tx-data [{:db/id 1 :name "Ivan" :age 31}]})
-       (d/transact conn {:tx-data [[:db/add 1 :name "Petr"]]})
-       (d/transact conn {:tx-data [[:db/add 1 :aka  "Devil"]]})
-       (d/transact conn {:tx-data [[:db/add 1 :aka  "Tupen"]]})
-       (is (= (d/q '[:find ?v ?a
-                     :where [?e :name ?v]
-                     [?e :age ?a]] @conn)
-              #{["Petr" 31]}))
-       (is (= (d/q '[:find ?v
-                     :where [?e :aka ?v]] @conn)
-              #{["Devil"] ["Tupen"]}))
-       (is (thrown-with-msg? Throwable #"No entity with name: Bob"
-                             (d/transact conn {:tx-data [[:db.fn/call inc-age "Bob"]]})))
-       (let [{:keys [db-after]} (d/transact conn {:tx-data [[:db.fn/call inc-age "Petr"]]})
-             e (d/entity db-after 1)]
-         (is (= (:age e) 32))
-         (is (:had-birthday e)))
-       (d/release conn))))
+(tx/deftest test-db-fn
+  (let [conn (tx/connect {:initial-tx [{:db/ident :aka :db/cardinality :db.cardinality/many}]})
+        inc-age (fn [db name]
+                  (if-let [[eid age] (first (d/q '{:find [?e ?age]
+                                                   :in [$ ?name]
+                                                   :where [[?e :name ?name]
+                                                           [?e :age ?age]]}
+                                                 db name))]
+                    [{:db/id eid :age (inc age)} [:db/add eid :had-birthday true]]
+                    (throw (ex-info (str "No entity with name: " name) {}))))]
+    (tx/transact conn {:tx-data [{:db/id 1 :name "Ivan" :age 31}]})
+    (tx/transact conn {:tx-data [[:db/add 1 :name "Petr"]]})
+    (tx/transact conn {:tx-data [[:db/add 1 :aka  "Devil"]]})
+    (tx/transact conn {:tx-data [[:db/add 1 :aka  "Tupen"]]})
+    (is (= (d/q '[:find ?v ?a
+                  :where [?e :name ?v]
+                  [?e :age ?a]] @conn)
+           #{["Petr" 31]}))
+    (is (= (d/q '[:find ?v
+                  :where [?e :aka ?v]] @conn)
+           #{["Devil"] ["Tupen"]}))
+    (is (thrown-with-msg? Throwable #"No entity with name: Bob"
+                          (tx/transact conn {:tx-data [[:db.fn/call inc-age "Bob"]]})))
+    (let [{:keys [db-after]} (tx/transact conn {:tx-data [[:db.fn/call inc-age "Petr"]]})
+          e (d/entity db-after 1)]
+      (is (= (:age e) 32))
+      (is (:had-birthday e)))
+    (d/release conn)))
 
 #_(deftest test-db-ident-fn ;; TODO: check for :db/ident support within hhtree
-    (let [conn    (du/setup-db {:initial-tx [{:name {:db/unique :db.unique/identity}}]})
+    (let [conn    (datahike.test.utils/setup-db {:initial-tx [{:name {:db/unique :db.unique/identity}}]})
           inc-age (fn [db name]
                     (if-some [ent (d/entity db [:name name])]
                       [{:db/id (:db/id ent)
@@ -402,237 +395,225 @@
         (is (= (:age e) 32))
         (is (:had-birthday e)))))
 
-;; JVM-only: written against the synchronous API. On cljs create-database
-;; returns a channel (and d/transact throws), so this needs an async port.
-#?(:clj
-   (deftest test-resolve-eid
-     (let [conn (du/setup-db)
-           t1   (d/transact conn {:tx-data [[:db/add -1 :name "Ivan"]
-                                            [:db/add -1 :age 19]
-                                            [:db/add -2 :name "Petr"]
-                                            [:db/add -2 :age 22]]})
-           t2   (d/transact conn {:tx-data [[:db/add "Serg" :name "Sergey"]
-                                            [:db/add "Serg" :age 30]]})]
-       (is (= (:tempids t1) {-1 1, -2 2, :db/current-tx (+ const/tx0 1)}))
-       (is (= (:tempids t2) {"Serg" 3, :db/current-tx (+ const/tx0 2)}))
-       (is (= #{[1 "Ivan" 19   (+ const/tx0 1)]
-                [2 "Petr" 22   (+ const/tx0 1)]
-                [3 "Sergey" 30 (+ const/tx0 2)]}
-              (d/q '[:find  ?e ?n ?a ?t
-                     :where [?e :name ?n ?t]
-                     [?e :age ?a]] @conn)))
-       (d/release conn))))
+(tx/deftest test-resolve-eid
+  (let [conn (tx/connect)
+        t1   (tx/transact conn {:tx-data [[:db/add -1 :name "Ivan"]
+                                          [:db/add -1 :age 19]
+                                          [:db/add -2 :name "Petr"]
+                                          [:db/add -2 :age 22]]})
+        t2   (tx/transact conn {:tx-data [[:db/add "Serg" :name "Sergey"]
+                                          [:db/add "Serg" :age 30]]})]
+    (is (= (:tempids t1) {-1 1, -2 2, :db/current-tx (+ const/tx0 1)}))
+    (is (= (:tempids t2) {"Serg" 3, :db/current-tx (+ const/tx0 2)}))
+    (is (= #{[1 "Ivan" 19   (+ const/tx0 1)]
+             [2 "Petr" 22   (+ const/tx0 1)]
+             [3 "Sergey" 30 (+ const/tx0 2)]}
+           (d/q '[:find  ?e ?n ?a ?t
+                  :where [?e :name ?n ?t]
+                  [?e :age ?a]] @conn)))
+    (d/release conn)))
 
-;; JVM-only: written against the synchronous API. On cljs create-database
-;; returns a channel (and d/transact throws), so this needs an async port.
-#?(:clj
-   (deftest test-resolve-eid-refs
-     (let [conn (du/setup-db {:initial-tx [{:db/ident :friend
-                                            :db/valueType :db.type/ref
-                                            :db/cardinality :db.cardinality/many}]})
-           tx   (d/transact conn {:tx-data [{:name "Sergey"
-                                             :friend [-1 -2]}
-                                            [:db/add -1  :name "Ivan"]
-                                            [:db/add -2  :name "Petr"]
-                                            [:db/add "B" :name "Boris"]
-                                            [:db/add "B" :friend -3]
-                                            [:db/add -3  :name "Oleg"]
-                                            [:db/add -3  :friend "B"]]})
-           q '[:find ?fn
-               :in $ ?n
-               :where [?e :name ?n]
-               [?e :friend ?fe]
-               [?fe :name ?fn]]]
-       (is (= (:tempids tx) {-1 3, -2 4, "B" 5, -3 6, :db/current-tx (+ const/tx0 2)}))
-       (is (= (d/q {:query q :args [@conn "Sergey"]}) #{["Ivan"] ["Petr"]}))
-       (is (= (d/q {:query q :args [@conn "Boris"]}) #{["Oleg"]}))
-       (is (= (d/q {:query q :args [@conn "Oleg"]}) #{["Boris"]}))
-       (d/release conn))
+(tx/deftest test-resolve-eid-refs
+  (let [conn (tx/connect {:initial-tx [{:db/ident :friend
+                                        :db/valueType :db.type/ref
+                                        :db/cardinality :db.cardinality/many}]})
+        tx   (tx/transact conn {:tx-data [{:name "Sergey"
+                                           :friend [-1 -2]}
+                                          [:db/add -1  :name "Ivan"]
+                                          [:db/add -2  :name "Petr"]
+                                          [:db/add "B" :name "Boris"]
+                                          [:db/add "B" :friend -3]
+                                          [:db/add -3  :name "Oleg"]
+                                          [:db/add -3  :friend "B"]]})
+        q '[:find ?fn
+            :in $ ?n
+            :where [?e :name ?n]
+            [?e :friend ?fe]
+            [?fe :name ?fn]]]
+    (is (= (:tempids tx) {-1 3, -2 4, "B" 5, -3 6, :db/current-tx (+ const/tx0 2)}))
+    (is (= (d/q {:query q :args [@conn "Sergey"]}) #{["Ivan"] ["Petr"]}))
+    (is (= (d/q {:query q :args [@conn "Boris"]}) #{["Oleg"]}))
+    (is (= (d/q {:query q :args [@conn "Oleg"]}) #{["Boris"]}))
+    (d/release conn))
 
-     (testing "Resolve eid for unique attributes with temporary reference value"
-       (let [cfg {:initial-tx [{:db/ident       :foo/match
-                                :db/valueType   :db.type/ref
-                                :db/cardinality :db.cardinality/one
-                                :db/unique      :db.unique/identity}]}
-             query '[:find ?e ?a ?v
-                     :where [?e ?a ?v]
-                     [(= ?a :foo/match)]]]
-         (testing "with maps"
-           (testing "temp-eid first"
-             (let [conn (du/setup-db cfg)
-                   report (d/transact conn [{:db/id 16
-                                             :foo/match -1000001}
-                                            {:db/id -1000001
-                                             :foo/match 16}])
-                   id (get-in report [:tempids -1000001])]
-               (is (= (d/q query (:db-after report))
-                      #{[16 :foo/match id] [id :foo/match 16]}))
-               (d/release conn)))
-           (testing "temp-vid first"
-             (let [conn (du/setup-db cfg)
-                   report (d/transact conn [{:db/id -1000001
-                                             :foo/match 16}
-                                            {:db/id 16
-                                             :foo/match -1000001}])
-                   id (get-in report [:tempids -1000001])]
-               (is (= (d/q query (:db-after report))
-                      #{[16 :foo/match id] [id :foo/match 16]}))
-               (d/release conn))))
-         (testing "with vectors"
-           (testing "temp-eid first"
-             (let [conn (du/setup-db cfg)
-                   report (d/transact conn [[:db/add 16 :foo/match -1000001]
-                                            [:db/add -1000001 :foo/match 16]])
-                   id (get-in report [:tempids -1000001])]
-               (is (= (d/q query (:db-after report))
-                      #{[16 :foo/match id] [id :foo/match 16]}))
-               (d/release conn)))
-           (testing "temp-vid first"
-             (let [conn (du/setup-db cfg)
-                   report (d/transact conn [[:db/add -1000001 :foo/match 16]
-                                            [:db/add 16 :foo/match -1000001]])
-                   id (get-in report [:tempids -1000001])]
-               (is (= (d/q query (:db-after report))
-                      #{[16 :foo/match id] [id :foo/match 16]}))
-               (d/release conn))))))))
+  (testing "Resolve eid for unique attributes with temporary reference value"
+    (let [cfg {:initial-tx [{:db/ident       :foo/match
+                             :db/valueType   :db.type/ref
+                             :db/cardinality :db.cardinality/one
+                             :db/unique      :db.unique/identity}]}
+          query '[:find ?e ?a ?v
+                  :where [?e ?a ?v]
+                  [(= ?a :foo/match)]]]
+      (testing "with maps"
+        (testing "temp-eid first"
+          (let [conn (tx/connect cfg)
+                report (tx/transact conn [{:db/id 16
+                                           :foo/match -1000001}
+                                          {:db/id -1000001
+                                           :foo/match 16}])
+                id (get-in report [:tempids -1000001])]
+            (is (= (d/q query (:db-after report))
+                   #{[16 :foo/match id] [id :foo/match 16]}))
+            (d/release conn)))
+        (testing "temp-vid first"
+          (let [conn (tx/connect cfg)
+                report (tx/transact conn [{:db/id -1000001
+                                           :foo/match 16}
+                                          {:db/id 16
+                                           :foo/match -1000001}])
+                id (get-in report [:tempids -1000001])]
+            (is (= (d/q query (:db-after report))
+                   #{[16 :foo/match id] [id :foo/match 16]}))
+            (d/release conn))))
+      (testing "with vectors"
+        (testing "temp-eid first"
+          (let [conn (tx/connect cfg)
+                report (tx/transact conn [[:db/add 16 :foo/match -1000001]
+                                          [:db/add -1000001 :foo/match 16]])
+                id (get-in report [:tempids -1000001])]
+            (is (= (d/q query (:db-after report))
+                   #{[16 :foo/match id] [id :foo/match 16]}))
+            (d/release conn)))
+        (testing "temp-vid first"
+          (let [conn (tx/connect cfg)
+                report (tx/transact conn [[:db/add -1000001 :foo/match 16]
+                                          [:db/add 16 :foo/match -1000001]])
+                id (get-in report [:tempids -1000001])]
+            (is (= (d/q query (:db-after report))
+                   #{[16 :foo/match id] [id :foo/match 16]}))
+            (d/release conn)))))))
 
-;; JVM-only: written against the synchronous API. On cljs create-database
-;; returns a channel (and d/transact throws), so this needs an async port.
-#?(:clj
-   (deftest test-resolve-current-tx
-     (doseq [tx-tempid [:db/current-tx "datomic.tx" "datahike.tx"]]
-       (testing tx-tempid
-         (let [conn (du/setup-db {:keep-history? false})
-               tx1  (d/transact conn {:tx-data [{:db/ident :created-at :db/valueType :db.type/ref}
-                                                {:name "X", :created-at tx-tempid}
-                                                {:db/id tx-tempid, :prop1 "prop1"}
-                                                [:db/add tx-tempid :prop2 "prop2"]
-                                                [:db/add -1 :name "Y"]
-                                                [:db/add -1 :created-at tx-tempid]]})]
-           (is (= #{[1 :db/ident :created-at]
-                    [1 :db/valueType :db.type/ref]
-                    [2 :name "X"]
-                    [2 :created-at (+ const/tx0 1)]
-                    [(+ const/tx0 1) :prop1 "prop1"]
-                    [(+ const/tx0 1) :prop2 "prop2"]
-                    [3 :name "Y"]
-                    [3 :created-at (+ const/tx0 1)]}
-                  (d/q '[:find ?e ?a ?v :where [?e ?a ?v]] @conn)))
-           (is (= (assoc {-1 3, :db/current-tx (+ const/tx0 1)}
-                         tx-tempid (+ const/tx0 1))
-                  (:tempids tx1)))
-           (let [tx2   (d/transact conn {:tx-data [[:db/add tx-tempid :prop3 "prop3"]]})
-                 tx-id (get-in tx2 [:tempids tx-tempid])]
-             (is (= (into {} (d/entity @conn tx-id))
-                    {:prop3 "prop3"})))
-           (let [tx3   (d/transact conn {:tx-data [{:db/id tx-tempid, :prop4 "prop4"}]})
-                 tx-id (get-in tx3 [:tempids tx-tempid])]
-             (is (= tx-id (+ const/tx0 3)))
-             (is (= (into {} (d/entity @conn tx-id))
-                    {:prop4 "prop4"})))
-           (d/release conn))))))
+(tx/deftest test-resolve-current-tx
+  (doseq [tx-tempid [:db/current-tx "datomic.tx" "datahike.tx"]]
+    (testing tx-tempid
+      (let [conn (tx/connect {:keep-history? false})
+            tx1  (tx/transact conn {:tx-data [{:db/ident :created-at :db/valueType :db.type/ref}
+                                              {:name "X", :created-at tx-tempid}
+                                              {:db/id tx-tempid, :prop1 "prop1"}
+                                              [:db/add tx-tempid :prop2 "prop2"]
+                                              [:db/add -1 :name "Y"]
+                                              [:db/add -1 :created-at tx-tempid]]})]
+        (is (= #{[1 :db/ident :created-at]
+                 [1 :db/valueType :db.type/ref]
+                 [2 :name "X"]
+                 [2 :created-at (+ const/tx0 1)]
+                 [(+ const/tx0 1) :prop1 "prop1"]
+                 [(+ const/tx0 1) :prop2 "prop2"]
+                 [3 :name "Y"]
+                 [3 :created-at (+ const/tx0 1)]}
+               (d/q '[:find ?e ?a ?v :where [?e ?a ?v]] @conn)))
+        (is (= (assoc {-1 3, :db/current-tx (+ const/tx0 1)}
+                      tx-tempid (+ const/tx0 1))
+               (:tempids tx1)))
+        (let [tx2   (tx/transact conn {:tx-data [[:db/add tx-tempid :prop3 "prop3"]]})
+              tx-id (get-in tx2 [:tempids tx-tempid])]
+          (is (= (into {} (d/entity @conn tx-id))
+                 {:prop3 "prop3"})))
+        (let [tx3   (tx/transact conn {:tx-data [{:db/id tx-tempid, :prop4 "prop4"}]})
+              tx-id (get-in tx3 [:tempids tx-tempid])]
+          (is (= tx-id (+ const/tx0 3)))
+          (is (= (into {} (d/entity @conn tx-id))
+                 {:prop4 "prop4"})))
+        (d/release conn)))))
 
-;; JVM-only: written against the synchronous API. On cljs create-database
-;; returns a channel (and d/transact throws), so this needs an async port.
-#?(:clj
-   (deftest test-tx-meta
-     (testing "simple test"
-       (let [conn (du/setup-db)
-             tx   (d/transact conn {:tx-data [{:name "Sergey"
-                                               :age  5}]
-                                    :tx-meta {:foo "bar"}})]
-         (is (= (dissoc (:tx-meta tx) :db/txInstant :db/commitId)
-                {:foo "bar"}))
-         (d/release conn)))
-     (testing "generative test"
-       (let [conn (du/setup-db)
-             Metadata (s/map-of keyword? (s/or :int int?
-                                               :str string?
-                                               :inst inst?
-                                               :kw keyword?
-                                               :sym symbol?))
-             generated (gen/generate (s/gen Metadata))
-             tx-report (d/transact conn {:tx-data [{:name "Sergey"
-                                                    :age  5}]
-                                         :tx-meta generated})]
-         (is (= (dissoc (:tx-meta tx-report) :db/txInstant :db/commitId)
-                generated))
-         (d/release conn)))
-     (testing "manual txInstant is the same as auto-generated"
-       (let [conn (du/setup-db)
-             date (tools/get-date)
-             _    (d/transact conn {:tx-data [{:name "Sergey"
-                                               :age  5}]
-                                    :tx-meta {:db/txInstant date}})]
-         (is (= [[1 :age 5 536870913 true]
-                 [1 :name "Sergey" 536870913 true]
-                 [536870913
-                  :db/txInstant
-                  date
-                  536870913
-                  true]]
-                (mapv (comp #(into [] %) seq)
-                      (d/datoms @conn :eavt))))
-         (d/release conn)))
-     (testing "missing schema definition"
-       (let [schema [{:db/ident       :name
-                      :db/cardinality :db.cardinality/one
-                      :db/index       true
-                      :db/unique      :db.unique/identity
-                      :db/valueType   :db.type/string}
-                     {:db/ident       :age
-                      :db/cardinality :db.cardinality/one
-                      :db/valueType   :db.type/long}]
-             conn (du/setup-db {:initial-tx schema
-                                :schema-flexibility :write})]
-         (is (thrown-with-msg? Throwable #"Bad entity attribute :foo at \[:db/add 536870914 :foo :bar 536870914\], not defined in current schema"
-                               (d/transact conn {:tx-data [{:name "Sergey"
-                                                            :age  5}]
-                                                 :tx-meta {:foo :bar}})))
-         (d/release conn)))
-     (testing "meta-data is available on the indices"
-       (let [conn (du/setup-db)
-             _    (d/transact conn {:tx-data [{:name "Sergey"
-                                               :age  5}]
-                                    :tx-meta {:foo :bar}})]
-         (is (= #{[536870913 :bar]}
-                (d/q '[:find ?e ?v
-                       :where [?e :foo ?v]]
-                     @conn)))
-         (d/release conn)))
-     (testing "retracting metadata"
-       (let [conn (du/setup-db)
-             _    (d/transact conn {:tx-data [{:name "Sergey"
-                                               :age  5}]
-                                    :tx-meta {:foo :bar}})
-             _    (d/transact conn {:tx-data [[:db/retract 536870913 :foo :bar]]})]
-         (is (= #{}
-                (d/q '[:find ?e ?v
-                       :where [?e :foo ?v]]
-                     @conn)))
-         (d/release conn)))
-     (testing "overwrite metadata"
-       (let [conn (du/setup-db)
-             _    (d/transact conn {:tx-data [{:name "Sergey"
-                                               :age  5}]
-                                    :tx-meta {:foo :bar}})
-             _    (d/transact conn {:tx-data [{:db/id 536870913 :foo :baz}]})]
-         (is (= #{[536870913 :baz]}
-                (d/q '[:find ?e ?v
-                       :where [?e :foo ?v]]
-                     @conn)))
-         (d/release conn)))
-     (testing "metadata has txInstant"
-       (let [conn (du/setup-db)
-             {:keys [tempids]} (d/transact conn {:tx-data [{:name "Sergey"
-                                                            :age  5}]
-                                                 :tx-meta {:foo :bar}})]
-         (is (-> (d/pull @conn
-                         '[:db/txInstant]
-                         (:db/current-tx tempids))
-                 :db/txInstant
-                 inst?))
-         (d/release conn)))))
+(tx/deftest test-tx-meta
+  (testing "simple test"
+    (let [conn (tx/connect)
+          tx   (tx/transact conn {:tx-data [{:name "Sergey"
+                                             :age  5}]
+                                  :tx-meta {:foo "bar"}})]
+      (is (= (dissoc (:tx-meta tx) :db/txInstant :db/commitId)
+             {:foo "bar"}))
+      (d/release conn)))
+  (testing "generative test"
+    (let [conn (tx/connect)
+          Metadata (s/map-of keyword? (s/or :int int?
+                                            :str string?
+                                            :inst inst?
+                                            :kw keyword?
+                                            :sym symbol?))
+          generated (gen/generate (s/gen Metadata))
+          tx-report (tx/transact conn {:tx-data [{:name "Sergey"
+                                                  :age  5}]
+                                       :tx-meta generated})]
+      (is (= (dissoc (:tx-meta tx-report) :db/txInstant :db/commitId)
+             generated))
+      (d/release conn)))
+  (testing "manual txInstant is the same as auto-generated"
+    (let [conn (tx/connect)
+          date (tools/get-date)
+          _    (tx/transact conn {:tx-data [{:name "Sergey"
+                                             :age  5}]
+                                  :tx-meta {:db/txInstant date}})]
+      (is (= [[1 :age 5 536870913 true]
+              [1 :name "Sergey" 536870913 true]
+              [536870913
+               :db/txInstant
+               date
+               536870913
+               true]]
+             (mapv (comp #(into [] %) seq)
+                   (d/datoms @conn :eavt))))
+      (d/release conn)))
+  (testing "missing schema definition"
+    (let [schema [{:db/ident       :name
+                   :db/cardinality :db.cardinality/one
+                   :db/index       true
+                   :db/unique      :db.unique/identity
+                   :db/valueType   :db.type/string}
+                  {:db/ident       :age
+                   :db/cardinality :db.cardinality/one
+                   :db/valueType   :db.type/long}]
+          conn (tx/connect {:initial-tx schema
+                            :schema-flexibility :write})]
+      (is (thrown-with-msg? Throwable #"Bad entity attribute :foo at \[:db/add 536870914 :foo :bar 536870914\], not defined in current schema"
+                            (tx/transact conn {:tx-data [{:name "Sergey"
+                                                          :age  5}]
+                                               :tx-meta {:foo :bar}})))
+      (d/release conn)))
+  (testing "meta-data is available on the indices"
+    (let [conn (tx/connect)
+          _    (tx/transact conn {:tx-data [{:name "Sergey"
+                                             :age  5}]
+                                  :tx-meta {:foo :bar}})]
+      (is (= #{[536870913 :bar]}
+             (d/q '[:find ?e ?v
+                    :where [?e :foo ?v]]
+                  @conn)))
+      (d/release conn)))
+  (testing "retracting metadata"
+    (let [conn (tx/connect)
+          _    (tx/transact conn {:tx-data [{:name "Sergey"
+                                             :age  5}]
+                                  :tx-meta {:foo :bar}})
+          _    (tx/transact conn {:tx-data [[:db/retract 536870913 :foo :bar]]})]
+      (is (= #{}
+             (d/q '[:find ?e ?v
+                    :where [?e :foo ?v]]
+                  @conn)))
+      (d/release conn)))
+  (testing "overwrite metadata"
+    (let [conn (tx/connect)
+          _    (tx/transact conn {:tx-data [{:name "Sergey"
+                                             :age  5}]
+                                  :tx-meta {:foo :bar}})
+          _    (tx/transact conn {:tx-data [{:db/id 536870913 :foo :baz}]})]
+      (is (= #{[536870913 :baz]}
+             (d/q '[:find ?e ?v
+                    :where [?e :foo ?v]]
+                  @conn)))
+      (d/release conn)))
+  (testing "metadata has txInstant"
+    (let [conn (tx/connect)
+          {:keys [tempids]} (tx/transact conn {:tx-data [{:name "Sergey"
+                                                          :age  5}]
+                                               :tx-meta {:foo :bar}})]
+      (is (-> (d/pull @conn
+                      '[:db/txInstant]
+                      (:db/current-tx tempids))
+              :db/txInstant
+              inst?))
+      (d/release conn))))
 
 (deftest test-db-id-ident-keyword
   (testing "Using :db/ident keyword directly in :db/id (Datomic compatibility)"
@@ -652,31 +633,27 @@
 ;; out of the database — a value reconstructed from the wire, a file, or
 ;; another process failed the compare-and-swap with nothing wrong.
 
-;; JVM-only: written against the synchronous API. On cljs create-database
-;; returns a channel (and d/transact throws), so this needs an async port.
-#?(:clj
-   (deftest test-cas-on-array-values
-     (let [cfg {:store {:backend :memory :id (random-uuid)}
-                :schema-flexibility :write}
-           _ (d/create-database cfg)
-           conn (d/connect cfg)]
-       (d/transact conn [{:db/ident :ba :db/valueType :db.type/bytes
-                          :db/cardinality :db.cardinality/one}
-                         {:db/ident :bam :db/valueType :db.type/bytes
-                          :db/cardinality :db.cardinality/many}])
-       (d/transact conn [{:db/id 1
-                          :ba #?(:clj (byte-array [1 2 3]) :cljs (js/Int8Array. #js [1 2 3]))
-                          :bam [#?(:clj (byte-array [1 2 3]) :cljs (js/Int8Array. #js [1 2 3]))]}])
-       (testing "a RECONSTRUCTED expected value compares by content, not identity"
-         (is (some? (d/transact conn [[:db.fn/cas 1 :ba
-                                       #?(:clj (byte-array [1 2 3]) :cljs (js/Int8Array. #js [1 2 3]))
-                                       #?(:clj (byte-array [9]) :cljs (js/Int8Array. #js [9]))]])))
-         (is (some? (d/transact conn [[:db.fn/cas 1 :bam
-                                       #?(:clj (byte-array [1 2 3]) :cljs (js/Int8Array. #js [1 2 3]))
-                                       #?(:clj (byte-array [8]) :cljs (js/Int8Array. #js [8]))]]))))
-       (testing "and a genuinely wrong expected value still fails"
-         (is (thrown? #?(:clj Exception :cljs js/Error)
-                      (d/transact conn [[:db.fn/cas 1 :ba
-                                         #?(:clj (byte-array [7 7]) :cljs (js/Int8Array. #js [7 7]))
-                                         #?(:clj (byte-array [1]) :cljs (js/Int8Array. #js [1]))]]))))
-       (d/release conn))))
+(tx/deftest test-cas-on-array-values
+  (let [cfg {:store {:backend :memory :id (random-uuid)}
+             :schema-flexibility :write}
+        conn (tx/connect cfg)]
+    (tx/transact conn [{:db/ident :ba :db/valueType :db.type/bytes
+                        :db/cardinality :db.cardinality/one}
+                       {:db/ident :bam :db/valueType :db.type/bytes
+                        :db/cardinality :db.cardinality/many}])
+    (tx/transact conn [{:db/id 1
+                        :ba #?(:clj (byte-array [1 2 3]) :cljs (js/Int8Array. #js [1 2 3]))
+                        :bam [#?(:clj (byte-array [1 2 3]) :cljs (js/Int8Array. #js [1 2 3]))]}])
+    (testing "a RECONSTRUCTED expected value compares by content, not identity"
+      (is (some? (tx/transact conn [[:db.fn/cas 1 :ba
+                                     #?(:clj (byte-array [1 2 3]) :cljs (js/Int8Array. #js [1 2 3]))
+                                     #?(:clj (byte-array [9]) :cljs (js/Int8Array. #js [9]))]])))
+      (is (some? (tx/transact conn [[:db.fn/cas 1 :bam
+                                     #?(:clj (byte-array [1 2 3]) :cljs (js/Int8Array. #js [1 2 3]))
+                                     #?(:clj (byte-array [8]) :cljs (js/Int8Array. #js [8]))]]))))
+    (testing "and a genuinely wrong expected value still fails"
+      (is (thrown? #?(:clj Exception :cljs js/Error)
+                   (tx/transact conn [[:db.fn/cas 1 :ba
+                                       #?(:clj (byte-array [7 7]) :cljs (js/Int8Array. #js [7 7]))
+                                       #?(:clj (byte-array [1]) :cljs (js/Int8Array. #js [1]))]]))))
+    (d/release conn)))

@@ -116,3 +116,28 @@
       (is (nil? (a/poll! first-result)))
       (finally (a/close! gate)))
     (is (= {:value (mapv row (range 1 76)) :inline? false} (<! first-result)))))
+
+(deftest-async mutation-parity
+  (doseq [order [:eavt :aevt :avet]]
+    (let [tree (fixture order)
+          snapshot (cold/snapshot! tree)
+          old (row 37)
+          replacement (dd/datom 37 :score 201 (+ tx0 2))
+          lo (dd/datom nil nil nil tx0)
+          hi (dd/datom nil nil nil datahike.constants/txmax)]
+      (doseq [[label change]
+              [[:insert #(di/-insert %1 (row 150) order 0 %2)]
+               [:duplicate #(di/-insert %1 old order 0 %2)]
+               [:remove #(di/-remove %1 old order 0 %2)]
+               [:overwrite #(di/-upsert %1 replacement order 0 old %2)]
+               [:history #(di/-temporal-upsert %1 replacement order 0 old %2)]
+               [:history-insert #(di/-temporal-insert %1 (row 150) order 0 %2)]]]
+        (testing (str order " " label)
+          (let [expected (cold/facts (change tree {:sync? true}))
+                result (<! (cold/run (change (cold/restore snapshot) suspendable)))]
+            (is (false? (:inline? result)))
+            (is (nil? (:error result)))
+            (is (some? (:value result)))
+            (when-let [index (:value result)]
+              (is (= expected
+                     (cold/facts (:value (<! (cold/run (scan (di/-slice index lo hi order suspendable) identity))))))))))))))

@@ -8,7 +8,9 @@
    committed write to a governed store — `{:db-before :db-after :tx-data
    :datahike/tx-ops …}` with real eids and added/retracted datoms. This qualified
    key is an internal predicate input; it is removed before the report crosses a
-   public API boundary. The predicate returns anything on success; a thrown
+   public API boundary. Return an immediate value on success (including nil).
+   The CLJS writer also awaits callbacks marked by async-tx-fn. Unmarked
+   deferred results are errors. A thrown
    Exception (NOT an Error/AssertionError — an Error crashes the writer) makes the
    writer reject the transaction: the error is delivered to the caller, the chain
    does not advance, nothing is persisted.
@@ -20,7 +22,8 @@
    by the transactor, including operations expanded from transaction functions.
    It is distinct from the datom delta: a history purge may leave no retraction
    datom, so a predicate can use it to decide when a broader before/after audit
-   is required. From the report a consumer can reconstruct the four invariant
+   is required. A fast-forward to an existing commit has empty `:tx-data` and the
+   operation `:db/fast-forward`. From the report a consumer can reconstruct the four invariant
    sources it needs ($before/$after/$empty+txs/$txs), post-resolution.
 
    Referenced OUT OF BAND — keyed by store-id in a process-local registry, never
@@ -31,7 +34,9 @@
 
    Predicates are registered by name so independent consumers can govern the
    same store without replacing one another. The two-argument registration API
-   retains the original unnamed/default slot for compatibility.")
+   retains the original unnamed/default slot for compatibility."
+  (:require #?(:cljs [datahike.tx-fn :as txf])
+            [is.simm.partial-cps.async :as pa #?@(:clj [:refer [async+sync]] :cljs [:refer-macros [async+sync]])]))
 
 (defonce ^:private registry (atom {}))
 
@@ -91,19 +96,30 @@
   [store-id]
   (get @registry store-id {}))
 
+#?(:cljs
+   (defn delta-predicate
+     "Declare a synchronous predicate over transaction data alone. It gets
+      no DB handles, so it can run on a writer with nonresident indexes."
+     [f]
+     (fn [report]
+       (f (select-keys report [:tx-data :tx-meta :tempids :datahike/tx-ops])))))
+
 (defn check-report
   "Run the store's tx-pred (if any) on `tx-report`. Throws to reject; returns the
    public report on pass. store-id is read from the report's db-after config,
    so it applies to both local and remote (kabel) writers. The provenance set is
    bounded by the small operation vocabulary; an ungoverned store still pays
    only that collection plus a single registry lookup."
-  [tx-report]
-  (doseq [[_ f] (sort-by (comp pr-str key)
-                         (tx-preds-for
-                          (get-in tx-report [:db-after :config :store :id])))]
-    (f tx-report))
-  ;; Operation provenance is a writer-side governance aid, not part of the
-  ;; Datomic-shaped transaction report contract. Strip it once, after the
-  ;; predicate has inspected the fully resolved report and before callbacks,
-  ;; listeners, remote transports, or callers can observe it.
-  (dissoc tx-report :datahike/tx-ops))
+  #?(:cljs ([tx-report] (check-report tx-report false)))
+  ([tx-report #?@(:cljs [suspend?])]
+   (async+sync
+    #?(:clj true :cljs (not suspend?))
+    (loop [remaining (seq (sort-by (comp pr-str key)
+                                   (tx-preds-for (get-in tx-report [:db-after :config :store :id]))))]
+      (if-let [[_ f] (first remaining)]
+        (do
+          #?(:clj (f tx-report)
+             :cljs (pa/await (txf/invoke f [tx-report] suspend?)))
+          (recur (next remaining)))
+        ;; Only predicates may see the operation provenance.
+        (dissoc tx-report :datahike/tx-ops))))))

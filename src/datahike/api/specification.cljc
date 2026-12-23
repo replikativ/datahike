@@ -193,9 +193,11 @@
      :stability :stable
      :supports-remote? true
      :referentially-transparent? false
-     :doc "Releases a database connection. Returns nil. Kabel replicas retire resources asynchronously; use datahike.kabel.connector/await-release! after the final release to join cleanup before reconnecting."
+     :doc "Releases a database connection. Returns nil, without waiting. With a local writer, transactions submitted before are still committed and answered, and a later connect to the same branch in this process waits for them. To wait here, pass {:sync? true}, or {:sync? false} for a channel that yields true when the connection has closed, or an exception; after 60 seconds, or if called from one of the transactions waited for, that is one of :type :datahike/connection-closing. There is nothing to wait for while others hold the connection. The second argument can also be true, or {:release-all? true}, to release it for all holders. Kabel replicas retire resources asynchronously; use datahike.kabel.connector/await-release! after the final release to join cleanup before reconnecting."
      :examples [{:desc "Release connection"
-                 :code "(release conn)"}]
+                 :code "(release conn)"}
+                {:desc "Release and wait until everything submitted is committed"
+                 :code "(release conn {:sync? true})"}]
      :impl datahike.connector/release}
 
     ;; =========================================================================
@@ -813,6 +815,20 @@
      :examples [{:desc "Async merge"
                  :code "@(d/merge-db! conn #{:feature} [{:name \"merged\"}])"}]
      :impl datahike.api.impl/merge-db!}
+
+    fast-forward!
+    {:args [:=> [:cat :datahike/SConnection :any] :any]
+     :ret :any
+     :categories [:versioning :write :async]
+     :stability :experimental
+     :supports-remote? true
+     :referentially-transparent? false
+     :doc "Make an existing commit, given by commit id or branch, the head of the connection's branch, like git merge --ff-only. The current head must be an ancestor of it, otherwise nothing changes. The commit keeps its id and no new commit is written. Returns a report with :db-before, :db-after and empty :tx-data (a channel in ClojureScript)."
+     :examples [{:desc "Bring main up to a branch that is only ahead"
+                 :code "(fast-forward! conn :feature)"}
+                {:desc "Move to a specific commit"
+                 :code "(fast-forward! conn #uuid \"...\")"}]
+     :impl datahike.api.impl/fast-forward!}
 
     commit-id
     {:args [:=> [:cat :datahike/SDB] [:maybe :uuid]]

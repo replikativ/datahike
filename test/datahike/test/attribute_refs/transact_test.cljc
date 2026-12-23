@@ -3,8 +3,11 @@
    #?(:cljs [cljs.test    :as t :refer-macros [is deftest testing]]
       :clj  [clojure.test :as t :refer        [is deftest testing]])
    [datahike.api :as d]
+   #?(:cljs [clojure.core.async])
+   [datahike.test.writer-fixture :as tx #?@(:cljs [:include-macros true])]
+   [datahike.test.utils]
    [datahike.test.attribute-refs.utils :refer [ref-db ref-e0
-                                               setup-new-connection
+                                               ref-config test-schema
                                                wrap-direct-datoms]]))
 
 #?(:cljs (def Throwable js/Error))
@@ -118,48 +121,51 @@
                   db2 (+ ref-e0 2))
              #{[:name "Petr"] [:age 37]})))))
 
-(deftest test-db-fn-cas
-  (let [conn (setup-new-connection)
+(defn- config []
+  (assoc (dissoc ref-config :store) :initial-tx test-schema))
+
+(tx/deftest test-db-fn-cas
+  (let [conn (tx/connect (config))
         e0 (:max-eid @conn)
         weight-ref (get-in @conn [:ident-ref-map :weight])]
-    (d/transact conn [[:db/cas (+ e0 1) weight-ref nil 100]])
+    (tx/transact conn [[:db/cas (+ e0 1) weight-ref nil 100]])
     (is (= (:weight (d/entity @conn (+ e0 1))) 100))
-    (d/transact conn [[:db/add (+ e0 1) weight-ref 200]])
-    (d/transact conn [[:db.fn/cas (+ e0 1) weight-ref 200 300]])
+    (tx/transact conn [[:db/add (+ e0 1) weight-ref 200]])
+    (tx/transact conn [[:db.fn/cas (+ e0 1) weight-ref 200 300]])
     (is (= (:weight (d/entity @conn (+ e0 1))) 300))
-    (d/transact conn [[:db/cas (+ e0 1) weight-ref 300 400]])
+    (tx/transact conn [[:db/cas (+ e0 1) weight-ref 300 400]])
     (is (= (:weight (d/entity @conn (+ e0 1))) 400))
     (is (thrown-with-msg? Throwable
                           (re-pattern (str ":db\\.fn/cas failed on datom \\[" (+ ref-e0 1) " " weight-ref " 400\\], expected 200"))
-                          (d/transact conn [[:db.fn/cas (+ ref-e0 1) weight-ref 200 210]])))
+                          (tx/transact conn [[:db.fn/cas (+ ref-e0 1) weight-ref 200 210]])))
     (d/release conn))
 
-  (let [conn (setup-new-connection)
+  (let [conn (tx/connect (config))
         e0 (:max-eid @conn)
         label-ref (get-in @conn [:ident-ref-map :label])]
-    (d/transact conn [[:db/add (+ e0 1) label-ref :x]])
-    (d/transact conn [[:db/add (+ e0 1) label-ref :y]])
-    (d/transact conn [[:db.fn/cas (+ e0 1) label-ref :y :z]])
+    (tx/transact conn [[:db/add (+ e0 1) label-ref :x]])
+    (tx/transact conn [[:db/add (+ e0 1) label-ref :y]])
+    (tx/transact conn [[:db.fn/cas (+ e0 1) label-ref :y :z]])
     (is (= (:label (d/entity @conn (+ e0 1))) #{:x :y :z}))
     (is (thrown-with-msg? Throwable
                           (re-pattern (str ":db\\.fn/cas failed on datom \\[" (+ ref-e0 1) " " label-ref " \\(:x :y :z\\)\\], expected :s"))
-                          (d/transact conn [[:db.fn/cas (+ ref-e0 1) label-ref :s :t]])))
+                          (tx/transact conn [[:db.fn/cas (+ ref-e0 1) label-ref :s :t]])))
     (d/release conn))
 
-  (let [conn (setup-new-connection)
+  (let [conn (tx/connect (config))
         e0 (:max-eid @conn)
         name-ref (get-in @conn [:ident-ref-map :name])
         age-ref (get-in @conn [:ident-ref-map :age])]
-    (d/transact conn [[:db.fn/retractEntity (+ e0 1)]])
-    (d/transact conn [[:db/add (+ e0 1) name-ref "Ivan"]])
-    (d/transact conn [[:db.fn/cas (+ e0 1) age-ref nil 42]])
+    (tx/transact conn [[:db.fn/retractEntity (+ e0 1)]])
+    (tx/transact conn [[:db/add (+ e0 1) name-ref "Ivan"]])
+    (tx/transact conn [[:db.fn/cas (+ e0 1) age-ref nil 42]])
     (is (= (:age (d/entity @conn (+ e0 1))) 42))
     (is (thrown-with-msg? Throwable (re-pattern (str ":db\\.fn/cas failed on datom \\[" (+ ref-e0 1) " " age-ref " 42\\], expected nil"))
-                          (d/transact conn [[:db.fn/cas (+ ref-e0 1) age-ref nil 4711]])))
+                          (tx/transact conn [[:db.fn/cas (+ ref-e0 1) age-ref nil 4711]])))
     (d/release conn)))
 
-(deftest test-db-fn
-  (let [conn (setup-new-connection)
+(tx/deftest test-db-fn
+  (let [conn (tx/connect (config))
         e0 (:max-eid @conn)
         had-birthday-ref (get-in @conn [:ident-ref-map :had-birthday])
         inc-age (fn [db name]
@@ -170,10 +176,10 @@
                                                  db name))]
                     [{:db/id eid :age (inc age)} [:db/add eid had-birthday-ref true]]
                     (throw (ex-info (str "No entity with name: " name) {}))))]
-    (d/transact conn [{:db/id (+ e0 1) :name "Ivan" :age 31}
-                      {:db/id (+ e0 1) :name "Petr"}
-                      {:db/id (+ e0 1) :aka "Devil"}
-                      {:db/id (+ e0 1) :aka "Tupen"}])
+    (tx/transact conn [{:db/id (+ e0 1) :name "Ivan" :age 31}
+                       {:db/id (+ e0 1) :name "Petr"}
+                       {:db/id (+ e0 1) :aka "Devil"}
+                       {:db/id (+ e0 1) :aka "Tupen"}])
 
     (is (= (d/q '[:find ?v ?a
                   :where [?e :name ?v]
@@ -183,36 +189,36 @@
                   :where [?e :aka ?v]] @conn)
            #{["Devil"] ["Tupen"]}))
     (is (thrown-with-msg? Throwable #"No entity with name: Bob"
-                          (d/transact conn [[:db.fn/call inc-age "Bob"]])))
-    (let [{:keys [db-after]} (d/transact conn [[:db.fn/call inc-age "Petr"]])
+                          (tx/transact conn [[:db.fn/call inc-age "Bob"]])))
+    (let [{:keys [db-after]} (tx/transact conn [[:db.fn/call inc-age "Petr"]])
           e (d/entity db-after (+ e0 1))]
       (is (= (:age e) 32))
       (is (:had-birthday e)))
     (d/release conn)))
 
-(deftest transact-with-ident-attrs
-  (let [conn (setup-new-connection)
+(tx/deftest transact-with-ident-attrs
+  (let [conn (tx/connect (config))
         e0 (:max-eid @conn)
         i (inc e0)]
-    (d/transact conn [[:db/add i :aka "Devil"]])
-    (d/transact conn [[:db/add i :aka "Tupen"]])
+    (tx/transact conn [[:db/add i :aka "Devil"]])
+    (tx/transact conn [[:db/add i :aka "Tupen"]])
     (is (= #{["Devil"] ["Tupen"]}
            (d/q `[:find ?v
                   :where [~i :aka ?v]] @conn)))
-    (d/transact conn [[:db/retract i :aka  "Tupen"]])
+    (tx/transact conn [[:db/retract i :aka  "Tupen"]])
     (is (= #{["Devil"]}
            (d/q `[:find ?v
                   :where [~i :aka ?v]] @conn)))
     (d/release conn)))
 
-(deftest test-tuples
-  (let [conn (setup-new-connection)]
-    (d/transact conn [#:db{:ident :mapping/attributes,
-                           :valueType :db.type/tuple,
-                           :tupleTypes
-                           [:db.type/keyword :db.type/keyword :db.type/keyword],
-                           :cardinality :db.cardinality/many}])
-    (d/transact conn [{:mapping/attributes [[:mapping :mapped-id :remote-id]]}])
+(tx/deftest test-tuples
+  (let [conn (tx/connect (config))]
+    (tx/transact conn [#:db{:ident :mapping/attributes,
+                            :valueType :db.type/tuple,
+                            :tupleTypes
+                            [:db.type/keyword :db.type/keyword :db.type/keyword],
+                            :cardinality :db.cardinality/many}])
+    (tx/transact conn [{:mapping/attributes [[:mapping :mapped-id :remote-id]]}])
     (is (= #{[[:mapping :mapped-id :remote-id]]}
            (d/q '[:find ?v
                   :where [?e :mapping/attributes ?v]]

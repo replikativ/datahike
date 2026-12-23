@@ -129,6 +129,14 @@ export function entityDb(...args: unknown[]): Promise<any> {
 }
 
 /**
+ * Make an existing commit, given by commit id or branch, the head of the connection's branch, like git merge --ff-only. The current head must be an ancestor of it, otherwise nothing changes. The commit keeps its id and no new commit is written. Returns a report with :db-before, :db-after and empty :tx-data (a channel in ClojureScript).
+ */
+export function fastForward(conn: Connection, target: VersionRef): Promise<TransactionReport>;
+export function fastForward(...args: unknown[]): Promise<any> {
+  return request("fast-forward", false, args, false);
+}
+
+/**
  * Invokes garbage collection on connection's store. Removes old snapshots before given time point. `:min-age-ms` spares anything written more recently than that, which is what makes collecting from outside the writer process possible — it must exceed the longest values-then-pointer window any writer can have. When omitted it defaults to 0 under an exclusive local writer (`:writer {:backend :self :writer-ownership :exclusive}`) and to 15 minutes under a shared or remote writer, where another process's commit in flight is invisible to this collector. The default is a bound on one awaited request, not a guarantee: size an explicit value above your longest in-flight window plus the largest clock difference between your processes (the stamps it compares against are each writer's own). Pass `{:min-age-ms 0}` explicitly to sweep without a floor.
  */
 export function gcStorage(conn: Connection, removeBefore: number | Date, options: GcOptions): Promise<unknown[]>;
@@ -253,7 +261,7 @@ export function queryStats(...args: unknown[]): Promise<any> {
 }
 
 /**
- * Releases a database connection. Returns nil. Kabel replicas retire resources asynchronously; use datahike.kabel.connector/await-release! after the final release to join cleanup before reconnecting.
+ * Releases a database connection. Returns nil, without waiting. With a local writer, transactions submitted before are still committed and answered, and a later connect to the same branch in this process waits for them. To wait here, pass {:sync? true}, or {:sync? false} for a channel that yields true when the connection has closed, or an exception; after 60 seconds, or if called from one of the transactions waited for, that is one of :type :datahike/connection-closing. There is nothing to wait for while others hold the connection. The second argument can also be true, or {:release-all? true}, to release it for all holders. Kabel replicas retire resources asynchronously; use datahike.kabel.connector/await-release! after the final release to join cleanup before reconnecting.
  */
 export function release(conn: Connection): Promise<null>;
 export function release(conn: Connection, releaseAll: any): Promise<null>;

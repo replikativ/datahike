@@ -28,7 +28,8 @@
    (defn- step-state
      "Linear congruential generator step function."
      [s]
-     (mod (+ (* s 1103515245) 12345) (js/Math.pow 2 31))))
+     ;; Preserve all low 31 bits even when the product exceeds 2^53.
+     (bit-and (+ (js/Math.imul s 1103515245) 12345) 0x7fffffff)))
 
 #?(:cljs
    (defn create
@@ -39,8 +40,9 @@
            (/ (double (swap! state step-state)) (js/Math.pow 2 31)))
          (next-long [_]
            (swap! state step-state))
-         (next-int [_ bound]
-           (mod (swap! state step-state) bound))
+         (next-int [this bound]
+           ;; A modulo draw on a power of two would use only the weakest bits.
+           (js/Math.floor (* bound (next-double this))))
          (next-boolean [_]
            (even? (swap! state step-state)))
          (fork [_]

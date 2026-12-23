@@ -74,7 +74,7 @@
           :browser-ci
           {:target :karma
            :output-to "target/browser-ci.js"
-           :ns-regexp "^datahike[.](kabel[.]browser-integration-test|test[.](indexeddb-read-test|read-parity-test|query-merge-eq-test))$"
+           :ns-regexp "^datahike[.](kabel[.]browser-integration-test|test[.](indexeddb-read-test|indexeddb-writer-test|read-parity-test|query-merge-eq-test))$"
            :compiler-options {:optimizations :advanced
                               :infer-externs :auto
                               :elide-asserts false

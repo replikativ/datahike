@@ -831,6 +831,42 @@
           (finally (d/release conn))))
       (finally (teardown cfg)))))
 
+(deftest fast-forward-publishes-only-the-headers-settings
+  ;; A fast-forward makes an existing record the head without `commit!`, so it
+  ;; checks the record itself.
+  (let [cfg (mem-cfg)]
+    (try
+      (d/create-database cfg)
+      (let [conn (d/connect cfg)]
+        (try
+          (d/transact conn schema)
+          (d/branch! conn :db :feature)
+          (let [feature (d/connect (assoc cfg :branch :feature))]
+            (try (d/transact feature [{:name "b"}])
+                 (finally (d/release feature))))
+          (let [store (:store @(:wrapped-atom conn))
+                intact (k/get store :feature nil {:sync? true})
+                before (k/get store :db nil {:sync? true})]
+            (testing "a target with other create-time settings is refused, and the head stays"
+              (doseq [[k v] {:keep-history? false :commit-graph? false}]
+                (k/assoc store :feature (assoc-in intact [:config k] v) {:sync? true})
+                (is (= :datahike.store/header-settings-mismatch
+                       (:error (thrown-data #(d/fast-forward! conn :feature)))))
+                (is (= (get-in before [:meta :datahike/commit-id])
+                       (get-in (k/get store :db nil {:sync? true}) [:meta :datahike/commit-id])
+                       (d/commit-id @conn)))))
+            (testing "a store key that is not a branch is refused as a target"
+              (is (= :datahike.store/invalid-branch-name
+                     (:error (thrown-data #(d/fast-forward! conn :branches))))))
+            (testing "a target lacking a setting is published with the header's"
+              (k/assoc store :feature (update intact :config dissoc :commit-graph? :max-string-length)
+                       {:sync? true})
+              (d/fast-forward! conn :feature)
+              (is (= (get-in intact [:meta :datahike/commit-id]) (d/commit-id @conn)))
+              (is (= (:settings (header-of conn)) (stored-settings conn :db)))))
+          (finally (d/release conn))))
+      (finally (teardown cfg)))))
+
 (defn- copy-store-files!
   "Replace the files of the store at `to` with those of the store at `from`:
    another process replacing the database under the same store."

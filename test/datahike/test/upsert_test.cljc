@@ -3,6 +3,9 @@
    #?(:cljs [cljs.test    :as t :refer-macros [is are deftest testing]]
       :clj  [clojure.test :as t :refer        [is are deftest testing]])
    [datahike.api :as d]
+   #?(:cljs [clojure.core.async])
+   [datahike.test.writer-fixture :as tx #?@(:cljs [:include-macros true])]
+   [datahike.test.utils]
    [datahike.migrate.fs :as fs]
    [datahike.db :as db]
    [datahike.impl.entity :as de]
@@ -192,6 +195,38 @@
                                       [:db/add -1 :age 35]
                                       [:db/add -1 :name "Oleg"]
                                       [:db/add -1 :age 36]])))))
+
+(tx/deftest writer-upsert-retry-and-history
+  (doseq [refs? [false true]]
+    (testing (str "attribute-refs? " refs?)
+      (let [conn (tx/connect {:attribute-refs? refs? :schema-flexibility :write
+                              :keep-history? true})]
+        (try
+          (tx/transact conn [{:db/ident :name :db/valueType :db.type/string
+                              :db/unique :db.unique/identity :db/cardinality :db.cardinality/one}
+                             {:db/ident :age :db/valueType :db.type/long
+                              :db/cardinality :db.cardinality/one}])
+          (let [insert (tx/transact conn [{:db/id "a" :name "Alice" :age 25}
+                                          {:name "Bob" :age 30}])
+                eid (get-in insert [:tempids "a"])
+                ages (fn [] (d/datoms (d/history @conn) :eavt eid :age))]
+            (tx/transact conn [{:db/id [:name "Alice"] :age 25}])
+            (is (= 1 (count (ages))))
+            ;; The first assertion allocates a tempid before the identity
+            ;; forces a retry. A conflicting retry must publish nothing.
+            (let [before (:max-tx @conn)]
+              (is (thrown-with-msg? Throwable #"Conflicting upsert"
+                                    (tx/transact conn [[:db/add -1 :age 99]
+                                                       [:db/add -1 :name "Alice"]
+                                                       [:db/add -1 :name "Bob"]])))
+              (is (= before (:max-tx @conn)))
+              (is (= 25 (:age (d/entity @conn eid)))))
+            (let [change (tx/transact conn [[:db/add -1 :age 26]
+                                            [:db/add -1 :name "Alice"]])]
+              (is (= eid (get-in change [:tempids -1])))
+              (is (= 26 (:age (d/entity @conn eid))))
+              (is (= #{[25 true] [25 false] [26 true]} (set (map (juxt :v :added) (ages)))))))
+          (finally (d/release conn)))))))
 
 (defn temporal-history-test [cfg]
   (let [schema [{:db/ident       :name
