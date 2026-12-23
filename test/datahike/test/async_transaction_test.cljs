@@ -25,24 +25,8 @@
              (mapv (fn [i] {:db/id i :score i :tag [i] :code (str "key-" i)})
                    (range 1 129))))
 
-(defn- header [report]
-  [(cold/facts (:tx-data report)) (:tempids report) (:tx-meta report)
-   (:datahike/tx-ops report)
-   (select-keys (:db-after report) [:max-tx :max-eid :op-count :hash])])
-
 (defn- request [ops]
   {:tx-data ops :tx-meta {:db/txInstant (js/Date. 2000000000000)}})
-
-(defn- compare-indexes [expected value history?]
-  (a/go
-    (try
-      (doseq [order [:eavt :aevt :avet]
-              view (if history? [identity d/history] [identity])]
-        (let [want (dbi/datoms (view expected) order [])
-              actual (<! (cold/run (dbi/datoms (view value) order [] {:sync? false})))]
-          (is (nil? (:error actual)) (str order " " (:error actual)))
-          (is (= (cold/facts want) (cold/facts (:value actual))))))
-      (catch :default e (is false (str "Index comparison failed " e))))))
 
 (deftest-async cold-transaction-parity
   (doseq [history? [false true]]
@@ -74,8 +58,8 @@
             (is (some? value))
             (when value
               (is (identical? db (:db-before value)))
-              (is (= (header expected) (header value)))
-              (<! (compare-indexes (:db-after expected) (:db-after value) history?))
+              (is (= (cold/report-header expected) (cold/report-header value)))
+              (<! (cold/compare-indexes (:db-after expected) (:db-after value)))
               (is (= 17 (:value (<! (cold/run (d/q {:query '[:find ?s . :where [17 :score ?s]]
                                                     :args [db] :sync? false})))))))))))))
 
@@ -89,7 +73,7 @@
         {:keys [db]} (cold/restore-db (cold/snapshot-db! src))
         {:keys [value error]} (<! (cold/run (w/transact-async db args)))]
     (is (nil? error) (str error))
-    (is (= (header (w/transact! src args)) (header value)))))
+    (is (= (cold/report-header (w/transact! src args)) (cold/report-header value)))))
 
 (deftest-async rewritten-roots-can-still-have-cold-siblings
   (let [src (fixture false)
@@ -100,16 +84,16 @@
         left (request [[:db/add 1 :score 301]])
         right (request [[:db/add 128 :score 302]])
         first-result (<! (cold/run (w/transact-async db left)))]
-    (is (nil? (:error first-result)) (str (:error first-result)))
+    (is (some? (get-in first-result [:value :db-after])) (str (:error first-result)))
     (when-let [after (get-in first-result [:value :db-after])]
       (is (nil? (.-address (:eavt after))))
       (reset! reads [])
       (let [{:keys [value error]} (<! (cold/run (w/transact-async after right)))]
-        (is (nil? error) (str error))
+        (is (some? (:db-after value)) (str error))
         (is (seq @reads))
-        (when value
+        (when (:db-after value)
           (let [expected (w/transact! (:db-after (w/transact! src left)) right)]
-            (<! (compare-indexes (:db-after expected) (:db-after value) false))))))))
+            (<! (cold/compare-indexes (:db-after expected) (:db-after value)))))))))
 
 (deftest-async suspended-failure-aborts
   (let [snapshot (cold/snapshot-db! (fixture true))
@@ -240,8 +224,7 @@
 (defn- compare-transaction [src snapshot args expected-error]
   (a/go
     (try
-      (let [history? (dbi/-keep-history? src)
-            expected (try (w/transact! src args) (catch :default e e))
+      (let [expected (try (w/transact! src args) (catch :default e e))
             {:keys [db reads]} (cold/restore-db snapshot)
             {:keys [value error]} (<! (cold/run (w/transact-async db args)))]
         (is (seq @reads))
@@ -252,16 +235,14 @@
             (is (= expected-error (:error (ex-data error))) (str error))
             (is (= (select-keys (ex-data expected) [:attribute :entity-id :value :tx-eid :db.valid/from :db.valid/to])
                    (select-keys (ex-data error) [:attribute :entity-id :value :tx-eid :db.valid/from :db.valid/to])))
-            (<! (compare-indexes src db history?)))
+            (<! (cold/compare-indexes src db)))
           (do
             (is (nil? error) (str error))
             (is (some? value))
             (is (map? expected))
             (when (and value (map? expected))
-              (is (= (header expected) (header value)))
-              (doseq [k [:schema :rschema :ident-ref-map :ref-ident-map]]
-                (is (= (get (:db-after expected) k) (get (:db-after value) k)) (name k)))
-              (<! (compare-indexes (:db-after expected) (:db-after value) history?))))))
+              (is (= (cold/report-header expected) (cold/report-header value)))
+              (<! (cold/compare-indexes (:db-after expected) (:db-after value)))))))
       (catch :default e (is false (str "Transaction comparison failed " e))))))
 
 (deftest-async cold-upsert-retries
@@ -282,7 +263,7 @@
           snapshot (cold/snapshot-db! src)
           id #(get (:ident-ref-map src) %)
           enable [:db/add (id :amount) :db/index true]]
-      (<! (compare-indexes src (:db (cold/restore-db snapshot)) history?))
+      (<! (cold/compare-indexes src (:db (cold/restore-db snapshot))))
       (doseq [[expected-error ops] (schema-cases id enable refs? history?)]
         (testing (pr-str [refs? history? ops])
           (<! (compare-transaction src snapshot
@@ -314,11 +295,11 @@
     (is @failed?)
     (is (= ::history-page (:error (ex-data (:error failure)))))
     (is (nil? (:value failure)))
-    (<! (compare-indexes src db true))
+    (<! (cold/compare-indexes src db))
     (let [retry (<! (cold/run (w/transact-async db args)))]
       (is (nil? (:error retry)) (str (:error retry)))
-      (is (= (header (:value result)) (header (:value retry))))
-      (<! (compare-indexes (:db-after (w/transact! src args)) (:db-after (:value retry)) true)))))
+      (is (= (cold/report-header (:value result)) (cold/report-header (:value retry))))
+      (<! (cold/compare-indexes (:db-after (w/transact! src args)) (:db-after (:value retry)))))))
 
 (deftest-async cold-valid-time
   (doseq [refs? [false true]]
@@ -450,24 +431,6 @@
     (doseq [added? [false true]]
       (<! (compare-transaction src snapshot
                                (request [(dd/datom 17 :tag (if added? 99 17) tx added?)]) nil)))))
-
-(deftest-async cold-reference-identities-and-entity-checks
-  (doseq [refs? [false true]]
-    (let [src (-> (schema-fixture refs? true)
-                  (d/db-with [(attribute :uid {:db/unique :db.unique/identity})
-                              (attribute :target {:db/valueType :db.type/ref :db/unique :db.unique/identity})
-                              (attribute :flag {:db/valueType :db.type/boolean :db/unique :db.unique/identity})])
-                  (d/db-with [{:db/id 10003 :uid 3}
-                              {:db/id 10001 :target 10003 :flag false}]))
-          snapshot (cold/snapshot-db! src)]
-      (doseq [ops [[{:flag false :amount 77}]
-                   [{:target [:uid 3] :amount 77}]
-                   [[:db/add -1 :target [:uid 3]] [:db/add -1 :amount 77]]
-                   [[:db.ensure/attrs [:target [:uid 3]] :required [:amount :flag]]
-                    [:db/add 10001 :amount 77]]]]
-        (let [args (request ops)]
-          (is (some #(and (= 10001 (:e %)) (= 77 (:v %))) (:tx-data (w/transact! src args))))
-          (<! (compare-transaction src snapshot args nil)))))))
 
 (defrecord LocalIndex [events]
   sec/ISecondaryIndex

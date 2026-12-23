@@ -137,6 +137,7 @@
                 result (<! (cold/run (change (cold/restore snapshot) suspendable)))]
             (is (false? (:inline? result)))
             (is (nil? (:error result)))
+            (is (some? (:value result)))
             (when-let [index (:value result)]
               (is (= expected
                      (cold/facts (:value (<! (cold/run (scan (di/-slice index lo hi order suspendable) identity))))))))))))))

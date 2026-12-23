@@ -11,7 +11,6 @@
                       [clojure.test.check.properties :as prop]]
                 :cljs [[clojure.core.async :refer [<!]]
                        [datahike.db :as db]
-                       [datahike.db.interface :as dbi]
                        [datahike.test.async :refer-macros [deftest-async]]
                        [datahike.test.cold-index :as cold]
                        [datahike.writing :as writing]])
@@ -130,14 +129,8 @@
                (is (= {:valid? true} (inv/check-all checks after left)) (pr-str evidence))
                (is (some? right) (pr-str [evidence error]))
                (when right
-                 (is (= (cold/facts (:tx-data expected)) (cold/facts (:tx-data value))) (pr-str evidence))
-                 (doseq [view (if history? [identity d/history] [identity])
-                         index [:eavt :aevt :avet]]
-                   (let [rows (<! (cold/run (dbi/datoms (view right) index [] {:sync? false})))]
-                     (is (nil? (:error rows)) (pr-str [evidence index (:error rows)]))
-                     (is (= (cold/facts (dbi/datoms (view left) index []))
-                            (cold/facts (:value rows)))
-                         (pr-str [evidence index]))))
+                 (is (= (cold/report-header expected) (cold/report-header value)) (pr-str evidence))
+                 (<! (cold/compare-indexes left right evidence))
                  (recur (inc step) after left right)))))
          (is (seq @reads) "The sequence must fetch cold nodes")))))
 

@@ -48,29 +48,39 @@
 
 (defn- identity-db [refs?]
   (-> (db/empty-db nil {:attribute-refs? refs? :keep-history? true
-                        :schema-flexibility :write})
+                        :schema-flexibility :write :search-cache-size 0}
+                   {:datahike/branching-factor 8})
       (d/db-with [(attribute :amount)
                   (attribute :uid {:db/unique :db.unique/identity})
                   (attribute :target {:db/valueType :db.type/ref :db/unique :db.unique/identity})
                   (attribute :flag {:db/valueType :db.type/boolean :db/unique :db.unique/identity})])
+      (d/db-with (mapv #(hash-map :db/id % :amount %) (range 10002 10026)))
       (d/db-with [{:db/id 10003 :uid 3}
                   {:db/id 10001 :target 10003 :flag false}])))
 
-(def ^:private identity-cases
-  (for [refs? [false true] mode modes
-        ops [[{:flag false :amount 77}]
-             [{:target [:uid 3] :amount 77}]
-             [[:db/add -1 :target [:uid 3]] [:db/add -1 :amount 77]]
-             [[:db.ensure/attrs [:target [:uid 3]] :required [:amount :flag]]
-              [:db/add 10001 :amount 77]]]]
-    [refs? mode ops]))
-
 (deftest-async false-and-reference-identities-resolve-the-existing-entity
-  (doseq [[refs? mode ops] identity-cases]
-    (testing (pr-str [refs? mode ops])
-      (let [{:keys [value error]} (<! (attempt mode (identity-db refs?) {:tx-data ops}))]
-        (is (nil? error) (str error))
-        (is (some #(and (= 10001 (:e %)) (= 77 (:v %))) (:tx-data value)))))))
+  (doseq [refs? [false true]
+          ;; Storing a snapshot stamps shared nodes in place. Do this once,
+          ;; before deriving any resident results from the same roots.
+          :let [src (identity-db refs?)
+                #?@(:cljs [snapshot (cold/snapshot-db! src)])]
+          ops [[{:flag false :amount 77}]
+               [{:target [:uid 3] :amount 77}]
+               [[:db/add -1 :target [:uid 3]] [:db/add -1 :amount 77]]
+               [[:db.ensure/attrs [:target [:uid 3]] :required [:amount :flag]]
+                [:db/add 10001 :amount 77]]]]
+    (testing (pr-str [refs? ops])
+      (let [args {:tx-data ops :tx-meta {:db/txInstant #inst "2033-01-01"}}
+            expected (w/transact! src args)]
+        (is (some #(and (= 10001 (:e %)) (= 77 (:v %))) (:tx-data expected)))
+        #?(:cljs
+           (let [{:keys [db reads]} (cold/restore-db snapshot)
+                 {:keys [value error]} (<! (cold/run (w/transact-async db args)))]
+             (is (seq @reads))
+             (is (some? (:db-after value)) (str error))
+             (when (:db-after value)
+               (is (= (cold/report-header expected) (cold/report-header value)))
+               (<! (cold/compare-indexes (:db-after expected) (:db-after value))))))))))
 
 (deftest-async history-cutoff-removes-both-signs-of-a-same-transaction-pair
   (doseq [refs? [false true] mode modes]

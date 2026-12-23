@@ -1,7 +1,10 @@
 (ns datahike.test.cold-index
   "Cold reads against the actual PSS and Datahike node cache. Only the
    backing Konserve reads are simulated. Each restore owns its cache."
-  (:require [clojure.core.async :as a]
+  (:require [cljs.test :refer-macros [is]]
+            [clojure.core.async :as a :refer [<!]]
+            [datahike.api :as d]
+            [datahike.db.interface :as dbi]
             [datahike.db :as db]
             [datahike.index.interface :as di]
             [datahike.index.persistent-set :as dip]
@@ -101,3 +104,24 @@
   "Datom equality alone ignores transaction and polarity."
   [rows]
   (mapv (juxt :e :a :v :tx :added) rows))
+
+(defn report-header [report]
+  [(facts (:tx-data report)) (:tempids report) (:tx-meta report)
+   (:datahike/tx-ops report)
+   (select-keys (:db-after report) [:max-tx :max-eid :op-count :hash
+                                    :schema :rschema :ident-ref-map :ref-ident-map])])
+
+(defn compare-indexes
+  "Check a cold database against a resident one, including order and history."
+  [expected actual & [context]]
+  (a/go
+    (try
+      (doseq [index [:eavt :aevt :avet]
+              history? (if (dbi/-keep-history? expected) [false true] [false])]
+        (let [view (if history? d/history identity)
+              want (dbi/datoms (view expected) index [])
+              {:keys [value error]} (<! (run (dbi/datoms (view actual) index [] {:sync? false})))
+              evidence [context index history?]]
+          (is (nil? error) (pr-str [evidence error]))
+          (is (= (facts want) (facts value)) (pr-str evidence))))
+      (catch :default e (is false (pr-str [context e]))))))
