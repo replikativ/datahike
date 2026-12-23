@@ -2022,6 +2022,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1286]: https://github.com/replikativ/datahike/pull/1286
 [#1303]: https://github.com/replikativ/datahike/pull/1303
 [#1304]: https://github.com/replikativ/datahike/pull/1304
+[#1310]: https://github.com/replikativ/datahike/pull/1310
 [#1299]: https://github.com/replikativ/datahike/pull/1299
 [#1298]: https://github.com/replikativ/datahike/pull/1298
 [#1291]: https://github.com/replikativ/datahike/pull/1291
