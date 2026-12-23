@@ -61,7 +61,7 @@ Both rely on the same persistent data structures, but serve different purposes.
 
 The versioning API provides the following operations:
 
-- `branch!` - Create a new branch from an existing branch
+- `branch!` - Create a new branch from an existing branch or commit id. From the id of an older commit it is refused while a garbage collection with a cutoff runs (`:type :branch/gc-running`)
 - `merge!` - Merge changes from one or more branches
 - `fast-forward!` - Move a branch to an existing commit that descends from its head
 - `force-branch!` - Create a branch from any in-memory DB value
