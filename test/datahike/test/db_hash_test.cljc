@@ -33,6 +33,7 @@
    unnoticed since 2020 (`e9d55972`)."
   (:require [clojure.test :refer [deftest testing is]]
             [datahike.api :as d]
+            [datahike.datom :as datom]
             [datahike.db.interface :as dbi]
             [datahike.writing :as writing]
             [datahike.test.utils :as utils]))
@@ -147,6 +148,23 @@
             (is (= before (:hash @conn))
                 (str "keep-history? " keep-history?
                      ": re-asserting the same value moved the sum"))))))))
+
+(deftest a-datom-dated-ahead-is-not-the-next-transactions-own
+  (testing "a database that replays another's datoms can hold one dated to its
+            own next transaction. Overwriting it there drops nothing from the sum"
+    (with-conn true
+      (fn [conn]
+        (d/transact conn [{:name "a" :score 0}])
+        (let [e (:db/id (d/entity @conn [:name "a"]))
+              ahead (+ 2 (:max-tx @conn))
+              _ (d/transact conn [(datom/datom e :score 1 ahead true)])
+              before (:hash @conn)
+              {:keys [db-after]} (d/transact conn [[:db/add e :score 2]])
+              added (filter #(and (= e (:e %)) (= 2 (:v %))) (d/datoms db-after :eavt))
+              tx-datoms (d/datoms db-after :eavt (:max-tx db-after))]
+          (is (= ahead (:max-tx db-after)))
+          (is (= (:hash db-after)
+                 (reduce + before (map hash (concat added tx-datoms))))))))))
 
 (deftest the-sum-does-not-depend-on-insertion-order
   (testing "`hash-datom` ignores tx and `+` is commutative, so the same datoms

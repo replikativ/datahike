@@ -620,7 +620,44 @@
               exported (->> (manifest/export-datoms (d/db conn) true)
                             (filter #(and (= bob (:e %)) (= :emp/salary (:a %))))
                             (mapv (juxt :tx :added)))]
-          (is (= [[t1 true] [t true]] exported)))))))
+          (is (= [[t1 true] [t true]] exported))))))
+  (testing "unless that transaction ended with another value"
+    (with-bob
+      (fn [conn bob t1]
+        (d/transact conn [{:emp/name "Eve" :emp/salary 1}])
+        (d/transact conn [(dd/datom bob :emp/salary 50000 (inc t1) false)
+                          (dd/datom bob :emp/salary 50000 (inc t1) true)
+                          (dd/datom bob :emp/salary 60000 (inc t1) true)])
+        (let [t (salary-at! conn bob 50000 #inst "2099-01-01")
+              exported (->> (manifest/export-datoms (d/db conn) true)
+                            (filter #(and (= bob (:e %)) (= :emp/salary (:a %))))
+                            (map (juxt :v :tx :added)))]
+          (is (= #{[50000 t1 true] [50000 (inc t1) false] [60000 (inc t1) true]
+                   [60000 t false] [50000 t true]}
+                 (set exported))))))))
+
+(deftest a-cardinality-many-value-replaced-by-itself
+  (let [conn (pss-conn)
+        target (pss-conn)
+        dump (str (fs/temp-store-path! "datahike-restated-value-"))]
+    (try
+      (d/transact conn [{:db/ident :name :db/valueType :db.type/string
+                         :db/cardinality :db.cardinality/one :db/unique :db.unique/identity}
+                        {:db/ident :tag :db/valueType :db.type/long
+                         :db/cardinality :db.cardinality/many}
+                        {:db/ident :idx/tags :db.secondary/type :stratum
+                         :db.secondary/attrs [:tag]
+                         :db.secondary/config {:valid-time true}
+                         :db.secondary/status :ready}])
+      (d/transact conn {:tx-data [{:name "a" :tag 5}]
+                        :tx-meta {:db.valid/from #inst "2024-01-01"}})
+      (d/transact conn {:tx-data [[:db/retract [:name "a"] :tag 5] [:db/add [:name "a"] :tag 5]]
+                        :tx-meta {:db.valid/from #inst "2024-07-01"}})
+      (is (= (:hash @conn) (every-assertion-once @conn)))
+      (m/export-db @conn dump {:history? true})
+      (is (m/import-db target dump) "the dump holds what its import stores")
+      (is (= [5] (d/q '[:find [?t ...] :where [?e :name "a"] [?e :tag ?t]] @target)))
+      (finally (d/release conn) (d/release target)))))
 
 (deftest a-recorded-retraction-stays
   (testing "datoms that carry another transaction's id are stored as given"

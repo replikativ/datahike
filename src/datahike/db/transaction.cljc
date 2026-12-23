@@ -987,8 +987,10 @@
 
    A removal of a datom that carries this transaction's id is the second write
    to a key this transaction asserted: a new one, or a value of a valid-time
-   attribute written again. The assertion added its own term to `:hash`, except
-   where it replaced the earlier datom because no history is kept (`hist?`)."
+   attribute written again. The assertion added its own term to `:hash`, and
+   without history (`hist?`) took away that of the datom it replaced. A datom
+   that `db-before` holds with this very id came from another transaction, which
+   dated it ahead."
   [report ^Datom k hash-delta hist? #?@(:cljs [opts])]
   (async+sync
    #?(:clj true :cljs (nil? opts))
@@ -1000,14 +1002,18 @@
        (assoc report ::rewritten true
               ::touched (assoc touched k (-> entry (update :hd + hash-delta) (assoc :net? true))))
 
-       (= (datom-tx k) (current-tx report))
-       (let [before (pa/await (current-datom db-before (.-e k) (.-a k) (.-v k) #?@(:cljs [opts])))
-             asserted (if (or hist? (nil? before)) (hash k) 0)]
-         (assoc report ::rewritten true
-                ::touched (assoc touched k {:before before :hd (+ asserted hash-delta) :net? true})))
-
        :else
-       (assoc report ::touched (assoc touched k {:before k :hd hash-delta :net? false}))))))
+       (let [own? (= (datom-tx k) (current-tx report))
+             before (if own?
+                      (pa/await (current-datom db-before (.-e k) (.-a k) (.-v k) #?@(:cljs [opts])))
+                      k)]
+         (if (or (nil? before) (not= (datom-tx before) (datom-tx k)))
+           (assoc report ::rewritten true
+                  ::touched (assoc touched k {:before before
+                                              :hd (- (+ (hash k) hash-delta)
+                                                     (if (and before (not hist?)) (hash before) 0))
+                                              :net? true}))
+           (assoc report ::touched (assoc touched k {:before k :hd hash-delta :net? false}))))))))
 
 (defn- track-assertion
   "Note that this transaction asserted `k`. Only a key it removed before is of
@@ -1513,9 +1519,9 @@
   "Bring what the transaction left for one re-written key `k` to its net effect.
    Returns `[db net]`, the second being what `:tx-data` reports for the key:
    the datom now current, the retraction of the one that was, or nil when the
-   key ends as it began. A valid-time attribute's value that was there before and
-   is there again was asserted anew (see `dbu/vt-mode-attr?`): it is reported and
-   kept as that assertion."
+   key ends as it began. A cardinality-one valid-time value that was there before
+   and is there again was asserted anew (see `dbu/vt-mode-attr?`): it is reported
+   and kept as that assertion."
   [db db-before a-ident ^Datom k {:keys [^Datom before hd]} tx #?@(:cljs [opts])]
   (async+sync
    #?(:clj true :cljs (nil? opts))
@@ -1527,8 +1533,10 @@
          created? (and (nil? before) (some? after))
          removed? (and (some? before) (nil? after))
          kept? (and (some? before) (some? after))
-        ;; a valid-time value written again is a new assertion, which stays
-         restated? (and kept? (not= (datom-tx before) (datom-tx after))
+        ;; a valid-time value written again is a new assertion, which stays.
+        ;; Not for cardinality many, whose indexes hold one open assertion per
+        ;; value: `-insert` keeps the first, here as in an import.
+         restated? (and kept? (not multi?) (not= (datom-tx before) (datom-tx after))
                         (dbu/vt-mode-attr? db a-ident))
         ;; any other value that is current again keeps the transaction it came from.
         ;; Two op-counts: the hitchhiker tree orders buffered operations by
@@ -1549,7 +1557,7 @@
          db (if hist?
               (cond-> db
                 true (as-> tree (pa/await (set-temporal-entry tree db-before a-ident (dd/datom e a v tx true)
-                                                              (and (or created? restated?) (not multi?))
+                                                              (or restated? (and created? (not multi?)))
                                                               indexing? #?@(:cljs [opts]))))
                 true (as-> tree (pa/await (set-temporal-entry tree db-before a-ident (dd/datom e a v tx false)
                                                               removed? indexing? #?@(:cljs [opts]))))
