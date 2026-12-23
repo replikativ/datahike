@@ -60,7 +60,8 @@
    namespace treats `:datahike/gc-roots` and every root record as garbage — the
    same fate the objects they protect already had under such a collector — and
    the loss is detected at the holder's next renewal."
-  (:require [datahike.gc-guard :as guard]
+  (:require [datahike.constants :as c]
+            [datahike.gc-guard :as guard]
             [datahike.store :as ds]
             [konserve.core :as k]
             [replikativ.logging :as log]
@@ -208,7 +209,7 @@
                (go-try-
                 (let [store (:store db)
                       cid (get-in db [:meta :datahike/commit-id])
-                      branch (get-in db [:config :branch] :db)]
+                      branch (get-in db [:config :branch] c/main-branch)]
                   (when cid
                     (or (<?- (k/get store cid nil opts))
                         (let [head (<?- (k/get store branch nil opts))]

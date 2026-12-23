@@ -40,6 +40,8 @@
   {:store {:backend :file
            :path (path (str "primary-" (name kind)))
            :id (primary-ids kind)}
+   ;; 0.8's name for the main branch, which 0.9 does not default to
+   :branch :db
    :writer {:backend :self :writer-ownership :exclusive}
    :schema-flexibility :write
    :keep-history? true

@@ -208,7 +208,7 @@ export interface DatahikeUuid {
 /** UUID values returned by the JavaScript boundary are ordinary strings. */
 export type UuidValue = string;
 
-/** A named branch (for example `':db'` or `':feature'`). */
+/** A named branch (for example `':main'` or `':feature'`). */
 export type BranchName = Keyword;
 /** A branch name or an input UUID created with uuid(). */
 export type VersionRef = BranchName | DatahikeUuid;

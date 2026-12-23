@@ -301,7 +301,7 @@
       (when pss
         (let [conn (d/connect cfg)
               datoms (vec (d/datoms @conn :eavt))]
-          (dv/branch! conn :db :side)
+          (dv/branch! conn :main :side)
           (is (pos? (unknown (recount/recount! conn))))
           (d/release conn)
           (with-warnings warnings
@@ -314,7 +314,7 @@
               (recount/recount! side)
               (d/transact side [{:k 77777 :v "side"}])
               (d/release side)))
-          (doseq [b [:db :side]]
+          (doseq [b [:main :side]]
             (let [conn (d/connect (assoc cfg :branch b))
                   c (recount/census conn)]
               (is (:complete? c) (str b))

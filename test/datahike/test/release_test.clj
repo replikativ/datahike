@@ -116,7 +116,7 @@
       (d/create-database config)
       (let [conn (d/connect config)]
         (d/transact conn [{:name "a"}])
-        (d/branch! conn :db :feature)
+        (d/branch! conn :main :feature)
         (let [feature (d/connect (assoc config :branch :feature))]
           (d/transact feature [{:name "b"}])
           (let [ff (v/fast-forward! conn :feature {:sync? false})]
@@ -153,7 +153,7 @@
               (is (identical? conn third-lease))
               (d/release third-lease))))
         (testing "another branch"
-          (d/branch! conn :db :other)
+          (d/branch! conn :main :other)
           (d/release conn)
           (let [other (answer (future (d/connect (assoc config :branch :other))) 5000)]
             (is (= #{"first"} (names @other)))

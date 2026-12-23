@@ -34,7 +34,7 @@
                          (let [data (mapv #(hash-map :db/id % :amount %) (range 100 140))
                                db (:db-after (<! (d/transact! conn data)))]
                            (is (some? db))
-                           (:schema-meta-key (<! (k/get (:backend-store (:store db)) :db nil opts))))
+                           (:schema-meta-key (<! (k/get (:backend-store (:store db)) :main nil opts))))
                          (finally (<! (d/release conn opts))))
             ;; These transactions keep the same schema. Its process-wide cache
             ;; survives deletion of the memory frontend.

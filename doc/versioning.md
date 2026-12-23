@@ -31,7 +31,7 @@ When you create a branch, you get:
 
 ## How Branches Work with Distributed Index Space
 
-Branches are implemented as **different root pointers** in the same storage backend. Each branch name (`:db`, `:staging`, `:experimental`) points to a different commit, but all branches share the underlying persistent indices.
+Branches are implemented as **different root pointers** in the same storage backend. Each branch name (`:main`, `:staging`, `:experimental`) points to a different commit, but all branches share the underlying persistent indices.
 
 This means:
 - Multiple readers can access different branches simultaneously via [DIS](distributed.md)
@@ -87,7 +87,7 @@ All operations work with the connection's configured storage backend—no specia
       conn (d/connect cfg)]
 
   ;; Create migration test branch
-  (branch! conn :db :migration-test)
+  (branch! conn :main :migration-test)
   (let [test-conn (d/connect (assoc cfg :branch :migration-test))]
 
     ;; Try new schema
@@ -115,7 +115,7 @@ All operations work with the connection's configured storage backend—no specia
       prod-conn (d/connect cfg)]
 
   ;; Editor creates staging branch
-  (branch! prod-conn :db :staging)
+  (branch! prod-conn :main :staging)
   (let [staging-conn (d/connect (assoc cfg :branch :staging))]
 
     ;; Make draft changes
@@ -141,7 +141,7 @@ All operations work with the connection's configured storage backend—no specia
       conn (d/connect cfg)]
 
   ;; Create experimental branch
-  (branch! conn :db :experiment-new-algo)
+  (branch! conn :main :experiment-new-algo)
   (let [exp-conn (d/connect (assoc cfg :branch :experiment-new-algo))]
 
     ;; Load experimental algorithm results
@@ -180,16 +180,16 @@ The following example demonstrates the full versioning API:
                :db/valueType   :db.type/long}]
       _      (d/transact conn schema)
       store  (:store @conn)]
-  (branch! conn :db :foo) ;; new branch :foo, does not create new commit, just copies
+  (branch! conn :main :foo) ;; new branch :foo, does not create new commit, just copies
   (let [foo-conn (d/connect (assoc cfg :branch :foo))] ;; connect to it
     (d/transact foo-conn [{:age 42}]) ;; transact some data
     ;; extracted data from foo by query
     ;; ...
-    ;; and decide to merge it into :db
+    ;; and decide to merge it into :main
     (merge! conn #{:foo} [{:age 42}]))
-  (count (parent-commit-ids @conn)) ;; => 2, as :db got merged from :foo and :db
+  (count (parent-commit-ids @conn)) ;; => 2, as :main got merged from :foo and :main
   ;; check that the commit stored is the same db as conn
-  (= (commit-as-db store (commit-id @conn)) (branch-as-db store :db) @conn) ;; => true
+  (= (commit-as-db store (commit-id @conn)) (branch-as-db store :main) @conn) ;; => true
   (count (<?? S (branch-history conn))) ;; => 4 commits now on both branches
   (force-branch! @conn :foo2 #{:foo}) ;; put whatever DB value you have created in memory
   (delete-branch! conn :foo))
@@ -217,7 +217,7 @@ If a branch has only moved ahead of another, there is nothing to merge. The othe
 branch can take over its commit, like `git merge --ff-only`:
 
 ```clojure
-(d/branch! conn :db :feature)
+(d/branch! conn :main :feature)
 (d/transact feature-conn [...])
 
 (d/fast-forward! conn :feature)          ;; or a commit id
@@ -229,7 +229,7 @@ No new commit is written, so both branches are at the same commit afterwards.
 `merge-db` always creates a new one, which the other branch then has to merge in
 turn.
 
-- If `:db` has a commit that `:feature` does not contain, nothing changes and the
+- If `:main` has a commit that `:feature` does not contain, nothing changes and the
   call fails with `:type :fast-forward/diverged`. Merge instead.
 - The call is ordered with the transactions of the connection. If another process
   moves the branch meanwhile, it fails with `:type :datahike/head-conflict`. As for
@@ -289,13 +289,13 @@ Branches integrate seamlessly with Datahike's connection model:
 ;; Connect to specific branch by name
 (def staging-conn (d/connect {:store {...} :branch :staging}))
 
-;; Default branch is :db
-(def main-conn (d/connect {:store {...}})) ;; same as :branch :db
+;; Default branch is :main
+(def main-conn (d/connect {:store {...}})) ;; same as :branch :main
 
 ;; Each connection operates independently
 (d/transact staging-conn [...])  ;; doesn't affect main-conn
 @staging-conn  ;; DB snapshot of :staging branch
-@main-conn     ;; DB snapshot of :db branch
+@main-conn     ;; DB snapshot of :main branch
 ```
 
 Branches work with all storage backends (file, S3, JDBC, etc.) and participate in [Distributed Index Space](distributed.md)—multiple processes can read different branches concurrently.

@@ -15,7 +15,7 @@
 
 (def idb-store (ds/add-cache-and-handlers idb-store cfg ))
 
-(go (prn (<! (k/get idb-store :db nil {:sync? false}))))
+(go (prn (<! (k/get idb-store :main nil {:sync? false}))))
 
 (def store (:store @(:wrapped-atom conn)))
 
@@ -23,14 +23,14 @@
 
 (:backend-store store)
 
-(def eavt-address (.-address (:eavt-key (k/get store :db nil {:sync? true}))))
+(def eavt-address (.-address (:eavt-key (k/get store :main nil {:sync? true}))))
 
 (def first-address (first (.-addresses (k/get store eavt-address nil {:sync? true}))))
 
 (.-keys (k/get store (last (.-addresses (k/get store first-address nil {:sync? true}))) nil {:sync? true}))
 
 
-(pss/slice (:eavt-key (k/get store :db nil {:sync? true})) nil nil)
+(pss/slice (:eavt-key (k/get store :main nil {:sync? true})) nil nil)
 
 
 (uuid [1 2 3])

@@ -348,11 +348,11 @@
         store (:store @conn)]
     (<! (d/transact! conn schema))
     (let [blob (<! (put-blob! conn (str->bytes "walked payload") {:issue/title "sync me"}))]
-      (is (contains? (<! (gc/record-store-refs store (<! (k/get store :db {:sync? false})))) blob)
+      (is (contains? (<! (gc/record-store-refs store (<! (k/get store :main {:sync? false})))) blob)
           "the head's store-refs include a referenced blob — what a walker must ship")
       (let [eid (d/q '[:find ?e . :where [?e :issue/title "sync me"]] @conn)]
         (<! (d/transact! conn [[:db/retractEntity eid]])))
-      (is (not (contains? (<! (gc/record-store-refs store (<! (k/get store :db {:sync? false})))) blob))
+      (is (not (contains? (<! (gc/record-store-refs store (<! (k/get store :main {:sync? false})))) blob))
           "retracted (no history) — the head no longer names it, nothing to ship"))
     (<! (cleanup conn cfg))))
 

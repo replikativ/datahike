@@ -52,7 +52,7 @@
 
 (deftest prometheus-exposition-is-protected-plain-text
   (let [store-id    #uuid "5dcf9ca4-a6b8-4e16-a159-a6c05930be82"
-        connections (atom {[store-id :db] {:conn ::connection :count 3}})
+        connections (atom {[store-id :main] {:conn ::connection :count 3}})
         handler     (server/app {:token token} connections)]
     (is (= 401 (:status (get-metrics handler {})))
         "metrics disclose database ids and traffic shape, so authentication is the default")
@@ -65,7 +65,7 @@
       (is (str/includes? body "datahike_query_sample_every 256"))
       (is (str/includes? body "jvm_memory_used_bytes"))
       (is (str/includes? body
-                         (str "datahike_connections{branch=\"db\",database=\"" store-id "\"} 3")))
+                         (str "datahike_connections{branch=\"main\",database=\"" store-id "\"} 3")))
       (is (= 1 (:count (series-value :datahike_http_request_seconds
                                      {:op "metrics" :status "200"})))))))
 

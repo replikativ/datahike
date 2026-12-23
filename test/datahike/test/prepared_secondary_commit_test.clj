@@ -179,10 +179,10 @@
                     :db.secondary/attrs [:item/name]}])
       (is (= :ready (await-ready connection :idx/prepared-branch)))
       (let [store (:store @connection)
-            source-key-map (get-in (k/get store :db nil {:sync? true})
+            source-key-map (get-in (k/get store :main nil {:sync? true})
                                    [:secondary-index-keys :idx/prepared-branch])]
         (reset! prepared-branch-events [])
-        (dv/branch! connection :db :prepared-feature)
+        (dv/branch! connection :main :prepared-feature)
         (is (empty? @prepared-branch-events)
             "branching invokes no adapter lifecycle or native publication")
         (is (= source-key-map
@@ -484,12 +484,12 @@
         outcome {:status :unknown
                  :attempt-id attempt-id
                  :store store
-                 :branch :db
+                 :branch :main
                  :primary-commit-id expected-cid
                  :secondary-index-keys key-maps}]
     (async/<!! (writing/release-secondary-generations! preparations outcome))
     (try
-      (k/assoc store :db
+      (k/assoc store :main
                {:meta {:datahike/commit-id wrong-cid}
                 :secondary-index-keys later-key-maps}
                {:sync? true})
@@ -512,7 +512,7 @@
                        :datahike/parents #{expected-cid}}
                 :secondary-index-keys later-key-maps}
                {:sync? true})
-      (k/assoc store :db
+      (k/assoc store :main
                {:meta {:datahike/commit-id later-cid
                        :datahike/parents #{expected-cid}}
                 :secondary-index-keys later-key-maps}
@@ -540,7 +540,7 @@
                                                                :aborted)}
         outcome {:status :aborted
                  :attempt-id attempt-id
-                 :branch :db}]
+                 :branch :main}]
     (is (= #{:idx/retry}
            (set (keys
                  (:failures

@@ -231,7 +231,7 @@
           (let [result (<?? S (remote/invoke
                                peer server-id 'datahike.kabel/dispatch
                                {:store-id store-id
-                                :branch :db
+                                :branch :main
                                 :request-id (random-uuid)
                                 :arg-map {:op 'transact!
                                           :args [[{:source "kabel"}]]}}))
@@ -267,7 +267,7 @@
           (let [result (<?? S (remote/invoke
                                peer server-id 'datahike.kabel/dispatch
                                {:store-id store-id
-                                :branch :db
+                                :branch :main
                                 :request-id (random-uuid)
                                 :arg-map {:op 'transact!
                                           :args [[{:source "after-late-release"}]]}}))]
@@ -277,7 +277,7 @@
           (let [error (next-report
                        (remote/invoke peer server-id 'datahike.kabel/dispatch
                                       {:store-id store-id
-                                       :branch :db
+                                       :branch :main
                                        :request-id (random-uuid)
                                        :arg-map {:op 'transact!
                                                  :args [[{:source "after-http-delete"}]]}}))]
@@ -306,7 +306,7 @@
         url (str "ws://127.0.0.1:" port)
         dispatch (fn [peer store-id]
                    (remote/invoke peer server-id 'datahike.kabel/dispatch
-                                  {:store-id store-id :branch :db :request-id (random-uuid)
+                                  {:store-id store-id :branch :main :request-id (random-uuid)
                                    :arg-map {:op 'transact :args []}}))]
     (try
       (testing "bob is authenticated but not authorized"
@@ -411,9 +411,9 @@
                                   :kabel {:port port :jwt {:alg :HS256 :secret secret}
                                           :store {:backend :file :path root}}})]
       (try
-        (is (some? (handlers/get-connection-for-store store-id :db))
+        (is (some? (handlers/get-connection-for-store store-id :main))
             "a database from an earlier run is served again")
-        (let [conn (handlers/get-connection-for-store backfill-id :db)]
+        (let [conn (handlers/get-connection-for-store backfill-id :main)]
           (is (some? conn) "so is one whose stored config has keys outside the header")
           (is (true? (some-> conn deref :config :allow-index-backfill?))))
         (finally

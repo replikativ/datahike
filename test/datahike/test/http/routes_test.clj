@@ -88,12 +88,12 @@
                           (d/create-database cfg)
                           (d/connect cfg))
               api-conn  (client/connect (assoc cfg :remote-peer peer))]
-          (is (identical? host-conn (get-in @connections [[store-id :db] :conn])))
+          (is (identical? host-conn (get-in @connections [[store-id :main] :conn])))
           (client/transact api-conn [{:name "Grace"}])
           (is (= #{["Grace"]} (d/q '[:find ?n :where [?e :name ?n]] @host-conn))
               "what the client wrote through the API, the host reads on its own connection")
           (is (= 1 (count (filter #(= store-id (ffirst %)) @connections))))
-          (is (nil? (get @connections/*connections* [store-id :db]))
+          (is (nil? (get @connections/*connections* [store-id :main]))
               "the process-wide registry was never touched")
           (client/release api-conn)
           (binding [connections/*connections* connections]
@@ -107,7 +107,7 @@
               conn     (do (d/create-database cfg) (d/connect cfg))]
           (dotimes [i 3] (d/transact conn [{:name (str "Grace-" i)}]))
           (is (= 3 (count (d/q '[:find ?n :where [?e :name ?n]] @conn))))
-          (is (= 1 (get-in @connections [[store-id :db] :count]))
+          (is (= 1 (get-in @connections [[store-id :main] :count]))
               "three transactions, one lease — the count is not per request")
           (let [report (client/request-cbor :post "transact!-writer" peer [(dissoc cfg :writer) [{:name "Ada"}]])]
             (is (= peer (remote/remote-peer (:db-after report)))
@@ -147,7 +147,7 @@
       (let [cfg  {:store {:backend :memory :id (random-uuid)} :schema-flexibility :read}
             conn (do (d/create-database cfg) (d/connect cfg))
             db   @conn
-            id   {:store-id (get-in cfg [:store :id]) :branch :db}]
+            id   {:store-id (get-in cfg [:store :id]) :branch :main}]
         (try
           (is (= [id] (routes/databases [[db]])))
           (is (= [id] (routes/databases [{:query '[:find ?e :in $ :where [?e]] :args [db]}])))
@@ -157,7 +157,7 @@
           (is (= [id] (routes/databases [{:conn conn :tx-data [{:db db}]}])))
           (let [cfg2  {:store {:backend :memory :id (random-uuid)} :schema-flexibility :read}
                 conn2 (do (d/create-database cfg2) (d/connect cfg2))
-                id2   {:store-id (get-in cfg2 [:store :id]) :branch :db}]
+                id2   {:store-id (get-in cfg2 [:store :id]) :branch :main}]
             (try
               (is (= #{id id2} (set (routes/databases [conn [[:db.fn/call :installed-fn conn2]]])))
                   "a handle for another database inside transaction data is part of the call")
@@ -251,12 +251,12 @@
           (deliver go true)
           (is (every? some? (map (comp :db-after deref) fs)))
           (is (= 16 (count (d/q '[:find ?n :where [?e :name ?n]] @conn))))
-          (is (= 1 (get-in @connections [[store-id :db] :count])))))
+          (is (= 1 (get-in @connections [[store-id :main] :count])))))
       (testing "decoding a database handle takes no lease"
         (let [api-conn (client/connect (assoc (dissoc cfg :writer) :remote-peer peer))
-              before   (get-in @connections [[store-id :db] :count])]
+              before   (get-in @connections [[store-id :main] :count])]
           (dotimes [_ 5] (client/q '[:find ?n :where [?e :name ?n]] @api-conn))
-          (is (= before (get-in @connections [[store-id :db] :count])))
+          (is (= before (get-in @connections [[store-id :main] :count])))
           (client/release api-conn)))
       (testing "two releases racing on one granted lease give back one"
         (let [api-conn (client/connect (assoc (dissoc cfg :writer) :remote-peer peer))]
@@ -264,7 +264,7 @@
             (client/connect (assoc (dissoc cfg :writer) :remote-peer peer))
             (let [fs (doall (repeatedly 2 #(future (client/release api-conn))))]
               (run! deref fs))
-            (is (= 1 (get-in @connections [[store-id :db] :count]))))
+            (is (= 1 (get-in @connections [[store-id :main] :count]))))
           (client/release api-conn)))
       (testing "deleting a database whose config names this server as its writer does not deadlock"
         (let [cfg2 (assoc (file-config (random-uuid))
@@ -280,10 +280,10 @@
       (testing "a client's releases never close the shared connection"
         (let [api-conn (client/connect (assoc (dissoc cfg :writer) :remote-peer peer))]
           (client/release api-conn true)
-          (is (some? (get-in @connections [[store-id :db] :conn]))
+          (is (some? (get-in @connections [[store-id :main] :conn]))
               "release-all? from a client is ignored: the base lease stays")
           (dotimes [_ 5] (client/release api-conn))
-          (is (= 1 (get-in @connections [[store-id :db] :count]))
+          (is (= 1 (get-in @connections [[store-id :main] :count]))
               "releasing more often than connecting gives back nothing the caller was not granted")))
       (testing "release-all! empties the registry it is given, handler or atom"
         (routes/release-all! h)

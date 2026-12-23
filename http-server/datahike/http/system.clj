@@ -7,6 +7,7 @@
    [clojure.string :as str]
    [clojure.edn :as edn]
    [datahike.api :as d]
+   [datahike.constants :as c]
    [datahike.credentials :as credentials]
    [datahike.http.routes :as routes]
    [datahike.store :as store]
@@ -274,7 +275,7 @@
   (if-let [authorize (:authorize config)]
     (authorize {:op :read
                 :principal principal
-                :db {:store-id (parse-uuid store-id) :branch :db}
+                :db {:store-id (parse-uuid store-id) :branch c/main-branch}
                 :payload nil})
     true))
 

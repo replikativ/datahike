@@ -20,7 +20,7 @@
    :writer {:backend :self}
    :crypto-hash? false
    :schema-flexibility :read
-   :branch :db})
+   :branch :main})
 
 (defn reset-db-fixture [f]
   ;; Clean up before test

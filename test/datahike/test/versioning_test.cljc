@@ -28,13 +28,13 @@
           _ (d/transact conn schema)
           store (:store @conn)]
       (testing "Test branching."
-        (branch! conn :db :foo)
+        (branch! conn :main :foo)
         (is (= (k/get store :branches nil {:sync? true})
-               #{:db :foo})))
+               #{:main :foo})))
       (testing "Test merging."
         (let [foo-conn (d/connect (assoc cfg :branch :foo))]
           (d/transact foo-conn [{:age 42}])
-          ;; extracted data from foo and decide to merge it into :db
+          ;; extracted data from foo and decide to merge it into :main
           (merge! conn #{:foo} [{:age 42}])
           (d/release foo-conn))
         (is (= 4 (count (<?? S (branch-history conn)))))
@@ -44,7 +44,7 @@
         (is (db? (branch-as-db store :foo2))))
       (testing "Load different references on current db."
         (is (= (commit-as-db store (commit-id @conn))
-               (branch-as-db store :db)
+               (branch-as-db store :main)
                @conn)))
       (testing "Check branch history."
         (let [conn-foo2 (d/connect (assoc cfg :branch :foo2))]
@@ -53,5 +53,5 @@
       (testing "Delete branch."
         (delete-branch! conn :foo)
         (is (= (k/get store :branches nil {:sync? true})
-               #{:db :foo2})))
+               #{:main :foo2})))
       (d/release conn))))

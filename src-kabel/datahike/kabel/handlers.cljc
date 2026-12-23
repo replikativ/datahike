@@ -22,6 +22,7 @@
    ```"
   (:require [datahike.credentials :as credentials]
             [datahike.api :as d]
+            [datahike.constants :as c]
             #?(:cljs [datahike.db :refer [TxReport]])
             [datahike.store :as ds]
             [datahike.store-header :as sh]
@@ -55,10 +56,10 @@
 (defonce store-registry (atom {}))
 
 (defn- registry-key [store-id branch]
-  [store-id (or branch :db)])
+  [store-id (or branch c/main-branch)])
 
 (defn- connection-branch [conn]
-  (or (some-> conn :wrapped-atom deref :config :branch) :db))
+  (or (some-> conn :wrapped-atom deref :config :branch) c/main-branch))
 
 (defn register-connection-for-store!
   "Register a connection for a store-id and branch.
@@ -86,13 +87,13 @@
 
 (defn get-connection-for-store
   "Get the connection for a store-id and branch, or nil if not registered."
-  ([store-id] (get-connection-for-store store-id :db))
+  ([store-id] (get-connection-for-store store-id c/main-branch))
   ([store-id branch]
    (get-in @store-registry [(registry-key store-id branch) :conn])))
 
 (defn get-peer-for-store
   "Get the peer for a store-id and branch, or nil if not registered."
-  ([store-id] (get-peer-for-store store-id :db))
+  ([store-id] (get-peer-for-store store-id c/main-branch))
   ([store-id branch]
    (get-in @store-registry [(registry-key store-id branch) :peer])))
 
@@ -107,7 +108,7 @@
 
 (defn- dispatch-handler
   [{:keys [store-id branch arg-map request-id]
-    :or {branch :db}}
+    :or {branch c/main-branch}}
    on-report]
   #_{:clj-kondo/ignore [:unresolved-symbol]}
   (go-try S
@@ -157,7 +158,7 @@
 
 (defn global-dispatch-handler
   "Route a writer operation by store and branch. Old clients that omit branch
-   address `:db`; the optional report callback is installed at registration."
+   address the main branch; the optional report callback is installed at registration."
   [arg-map]
   (dispatch-handler arg-map nil))
 

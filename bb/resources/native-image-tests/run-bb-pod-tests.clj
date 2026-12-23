@@ -21,7 +21,7 @@
              :writer {:backend :self},
              :crypto-hash? false,
              :schema-flexibility :read,
-             :branch :db})
+             :branch :main})
 
 (deftest pod-workflow
 
@@ -42,7 +42,7 @@
             :writer {:backend :self :writer-ownership :shared}
             :crypto-hash? false
             :schema-flexibility :read
-            :branch :db}
+            :branch :main}
            (d/create-database config))))
 
   (testing "database-exists?"

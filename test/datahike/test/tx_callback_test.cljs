@@ -158,7 +158,7 @@
       (let [conn (d/connect cfg)
             initial (d/commit-id @conn)]
         (try
-          (<! (d/branch! conn :db :feature))
+          (<! (d/branch! conn :main :feature))
           (let [feature (d/connect (assoc cfg :branch :feature))
                 target (try
                          (d/commit-id (:db-after (<! (d/transact! feature [[:db/add 101 :amount 1]]))))

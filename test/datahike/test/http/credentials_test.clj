@@ -117,7 +117,7 @@
         cfg #(credentials/resolve-store resolver {:id id})
         first-store (cfg)
         conn (atom {:config {:store first-store}})
-        state (#'routes/new-state (atom {[id :db] {:conn conn}}))
+        state (#'routes/new-state (atom {[id :main] {:conn conn}}))
         server {:resolve-store resolver
                 :datahike.http.system/stored-store (constantly {:backend :file :id id :path "/old"})}
         check #(do (#'routes/check-destination! server state {:store (cfg)} :reuse? true) :ok)]
@@ -222,7 +222,7 @@
                        :password (secret/ref {:env "NEVER_SENT"})}}]
     (is (= remote (credentials/remote-config {:store {:id id}})))
     (is (= remote (credentials/remote-config (assoc local :writer {:token password}))))
-    (is (= [{:store-id id :branch :db}] (routes/databases [remote])))
+    (is (= [{:store-id id :branch :main}] (routes/databases [remote])))
     (testing "the pg listener resolves a managed catalog entry locally"
       (is (= {:backend :memory :id id}
              (:store (#'pg/effective-config {:resolve-store (constantly {:backend :memory})}
@@ -415,7 +415,7 @@
                                          :kabel {:host "127.0.0.1" :port port :store-ids #{id}
                                                  :jwt {:alg :HS256 :secret "kabel-test-signing-key"}}})]
         (try
-          (is (some? (handlers/get-connection-for-store id :db)))
+          (is (some? (handlers/get-connection-for-store id :main)))
           (finally (http-kabel/stop! resource))))
       (finally
         (handlers/unregister-connection-for-store! id)

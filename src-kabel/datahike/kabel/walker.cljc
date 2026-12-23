@@ -2,7 +2,7 @@
   "konserve-sync reachability walker for datahike stores — the set of konserve keys
    a subscriber must receive to hold a datahike replica.
 
-   It discovers every BTSet index-node address reachable from a branch's `:db` root
+   It discovers every BTSet index-node address reachable from a branch's head
    (so sync ships only the reachable index, not ALL keys) AND the blob keys named by
    `:db.type/store-ref` datom VALUES (`datahike.gc/record-store-refs`). The latter is
    the point of this living in datahike: a plain index-tree walk never looks inside a
@@ -19,7 +19,8 @@
    Usage:
    - Server: pass `datahike-walk-fn` to `konserve-sync`'s `register-store!` `:walk-fn`.
    - Client: pass it (or `make-tiered-walk-fn`) to `perform-walk-sync`."
-  (:require [datahike.gc :as gc]
+  (:require [datahike.constants :as c]
+            [datahike.gc :as gc]
             [datahike.store-header :as sh]
             [konserve.core :as k]
             [org.replikativ.persistent-sorted-set.arrays :as arrays]
@@ -178,8 +179,8 @@
          set (forks included). Heavier initial sync, but a subscriber can
          `branch-as-db` any branch locally — instant branch-switch. This is
          what fork-centric peers (dvergr distributed context) want.
-       • `:trunk` — only `:db`. Lean sync of the trunk replica.
-       • a branch keyword (e.g. `:db-foo`) or a coll of them — only those
+       • `:trunk` — only the main branch. Lean sync of the trunk replica.
+       • a branch keyword (e.g. `:foo`) or a coll of them — only those
          (intersected with the store's actual branches). A lean replica of the
          active branch; switching to an un-synced branch needs a fetch.
 
@@ -204,13 +205,13 @@
    - `:branches` (the set of branch names) — so a subscriber knows every branch
      EXISTS via `(d/branches conn)` even when it didn't sync that branch's nodes.
    And for each IN-SCOPE branch:
-   - the branch HEAD key (e.g. `:db`, `:db-foo` …),
+   - the branch HEAD key (e.g. `:main`, `:foo` …),
    - all BTSet node addresses reachable from its eavt/aevt/avet indices
      (live + temporal), its `:schema-meta-key`, and the blob keys named by any
      `:db.type/store-ref` datom values (so referenced objects replicate too).
 
    Note on scoping: walking ALL branches was added so `(d/branch-as-db conn
-   :db-foo)` resolves locally on a subscriber. Scoping narrows that back to the
+   :foo)` resolves locally on a subscriber. Scoping narrows that back to the
    chosen branches on purpose — an out-of-scope branch's HEAD/nodes are not
    shipped, so `branch-as-db` on it returns nil until fetched. Use `:all` to
    keep every fork local; scope it when the subscriber only views one branch.
@@ -221,7 +222,7 @@
      {:walk-fn (fn [store opts] (datahike-walk-fn store (assoc opts :branches :trunk)))}
 
    Usage with perform-walk-sync (client):
-     (tiered/perform-walk-sync frontend backend [:db]
+     (tiered/perform-walk-sync frontend backend [:main]
        (fn [store root-values opts]
          (datahike-walk-fn store opts))
        opts)"
@@ -237,15 +238,17 @@
              (when (and (<?- (sh/legacy-store? store nil {:sync? false}))
                         (not (sh/legacy-store-allowed?)))
                (throw (sh/legacy-store-error nil))))
-         ;; Read the branch set, falling back to {:db} if absent so a
+         ;; A 0.8 store calls its main branch :db.
+         main (if header c/main-branch c/legacy-main-branch)
+         ;; Read the branch set, falling back to the main branch if absent so a
          ;; fresh store still walks trunk before `:branches` has ever
          ;; been initialized.
          all-branches (or (<?- (k/get store :branches))
-                          #{:db})
+                          #{main})
          scope (:branches opts)
          branches (cond
                     (or (nil? scope) (= :all scope)) all-branches
-                    (= :trunk scope)                 #{:db}
+                    (= :trunk scope)                 #{main}
                     (keyword? scope)                 (filter (set all-branches) #{scope})
                     (coll? scope)                    (filter (set all-branches) scope)
                     :else                            all-branches)
@@ -282,11 +285,11 @@
    This wrapper adapts datahike-walk-fn to that signature.
 
    Usage:
-     (tiered/perform-walk-sync frontend backend [:db]
+     (tiered/perform-walk-sync frontend backend [:main]
        (walkers/make-tiered-walk-fn)
        {:sync? false})"
   []
   (fn [backend-store _root-values opts]
-    ;; root-values already has :db, but we re-fetch to ensure we walk
+    ;; root-values already has the head, but we re-fetch to ensure we walk
     ;; the BTSet structure stored in backend
     (datahike-walk-fn backend-store opts)))

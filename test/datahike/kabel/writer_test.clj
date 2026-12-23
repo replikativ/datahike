@@ -39,7 +39,7 @@
 
 (deftest standalone-writer-does-not-retire-a-replacement-or-unregister-sibling-storage
   (let [config {:id (random-uuid)} replacement (Object.)
-        w (kw/kabel-writer test-peer-id :local-peer (:id config) :db config)]
+        w (kw/kabel-writer test-peer-id :local-peer (:id config) :main config)]
     (cbor/register-store! config replacement)
     (try
       (with-redefs [pubsub/unsubscribe! (fn [& _] (throw (AssertionError. "Writer has no ownership of today's topic")))]
@@ -74,7 +74,7 @@
       (is (instance? datahike.kabel.writer.KabelWriter w))
       (is (= test-peer-id (:peer-id w)))
       (is (= test-store-id (:store-id w)))
-      (is (= :db (:branch w)))
+      (is (= :main (:branch w)))
       (is (= {} @(:pending-txs w)))
       (is (= 0 @(:current-max-tx w)))
       (is (= #{} @(:listeners w))))))
@@ -88,25 +88,25 @@
       (is (instance? datahike.kabel.writer.KabelWriter w))
       (is (= test-peer-id (:peer-id w)))
       (is (= test-store-id (:store-id w)))
-      (is (= :db (:branch w))))))
+      (is (= :main (:branch w))))))
 
 (deftest branch-aware-store-registry
   (let [original @handlers/store-registry
-        main-conn {:wrapped-atom (atom {:config {:branch :db}})}
+        main-conn {:wrapped-atom (atom {:config {:branch :main}})}
         fork-conn {:wrapped-atom (atom {:config {:branch :fork}})}]
     (try
       (reset! handlers/store-registry {})
       (handlers/register-connection-for-store! test-store-id main-conn :main-peer)
       (handlers/register-connection-for-store! test-store-id fork-conn :fork-peer)
       (is (identical? main-conn
-                      (handlers/get-connection-for-store test-store-id :db)))
+                      (handlers/get-connection-for-store test-store-id :main)))
       (is (identical? fork-conn
                       (handlers/get-connection-for-store test-store-id :fork)))
       (is (= :fork-peer (handlers/get-peer-for-store test-store-id :fork)))
       (handlers/unregister-connection-for-store! test-store-id :fork)
       (is (nil? (handlers/get-connection-for-store test-store-id :fork)))
       (is (identical? main-conn
-                      (handlers/get-connection-for-store test-store-id :db)))
+                      (handlers/get-connection-for-store test-store-id :main)))
       (finally
         (reset! handlers/store-registry original)))))
 
@@ -126,7 +126,7 @@
     (try
       (reset! handlers/store-registry {})
       (handlers/register-connection-for-store!
-       test-store-id (make-conn :db) nil)
+       test-store-id (make-conn :main) nil)
       (handlers/register-connection-for-store!
        test-store-id (make-conn :fork) nil)
       (is (= {:branch :fork}
@@ -140,7 +140,7 @@
                          :branch :missing
                          :arg-map {:op 'test-op}}))]
         (is (= :missing (:branch (ex-data error))))
-        (is (= #{:db :fork} (:registered-branches (ex-data error)))))
+        (is (= #{:main :fork} (:registered-branches (ex-data error)))))
       (finally
         (reset! handlers/store-registry original)))))
 
@@ -318,20 +318,20 @@
           feature-branch (atom :connected)
           other-store    (atom :connected)
           other-store-id #uuid "22000000-0000-0000-0000-000000000022"
-          registry (atom {[delete-store-id :db]      {:conn db-branch :count 1}
+          registry (atom {[delete-store-id :main]      {:conn db-branch :count 1}
                           [delete-store-id :feature] {:conn feature-branch :count 1}
-                          [other-store-id :db]       {:conn other-store :count 1}})]
+                          [other-store-id :main]       {:conn other-store :count 1}})]
       (binding [connections/*connections* registry]
         (with-redefs [remote/invoke (fn [& _] (go {:success true}))]
           (is (= {:success true} @(writer/delete-database delete-config)))))
       (is (= :released @db-branch))
       (is (= :released @feature-branch))
-      (is (= {[other-store-id :db] {:conn other-store :count 1}} @registry)))))
+      (is (= {[other-store-id :main] {:conn other-store :count 1}} @registry)))))
 
 (deftest failed-remote-delete-preserves-local-store-connections
   (testing "a failed delete must leave the connection usable"
     (let [conn     (atom :connected)
-          registry (atom {[delete-store-id :db] {:conn conn :count 1}})]
+          registry (atom {[delete-store-id :main] {:conn conn :count 1}})]
       (binding [connections/*connections* registry]
         ;; `throwable-promise` RETHROWS on deref, so the failure surfaces as a
         ;; throw here rather than as a returned value.
@@ -339,4 +339,4 @@
           (is (thrown-with-msg? Exception #"remote delete failed"
                                 @(writer/delete-database delete-config)))))
       (is (= :connected @conn))
-      (is (= conn (get-in @registry [[delete-store-id :db] :conn]))))))
+      (is (= conn (get-in @registry [[delete-store-id :main] :conn]))))))

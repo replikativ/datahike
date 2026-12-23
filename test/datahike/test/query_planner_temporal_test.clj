@@ -540,7 +540,7 @@
                :writer {:backend :self}
                :crypto-hash? false
                :schema-flexibility :read
-               :branch :db}
+               :branch :main}
           q '[:find ?e ?n ?a
               :where
               [?e :name ?n]

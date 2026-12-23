@@ -39,7 +39,7 @@
         ;; parent chain stays correct without the read
         (let [db @conn
               store (:store db)
-              head (k/get store :db nil {:sync? true})
+              head (k/get store :main nil {:sync? true})
               parent (first (get-in head [:meta :datahike/parents]))
               parent-rec (k/get store parent nil {:sync? true})]
           (is (some? parent-rec) "parent cid recorded from memory resolves in the commit graph")

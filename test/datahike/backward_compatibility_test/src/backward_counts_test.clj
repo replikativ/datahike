@@ -12,6 +12,8 @@
                                  (System/getProperty "java.io.tmpdir"))
                              "/datahike-backward-counts")
                   :id #uuid "550e8400-e29b-41d4-a716-446655441108"}
+          ;; 0.8's name for the main branch, which 0.9 does not default to
+          :branch :db
           :keep-history? true
           :schema-flexibility :write
           ;; small nodes, so that a few thousand datoms make trees three levels

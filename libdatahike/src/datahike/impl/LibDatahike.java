@@ -518,7 +518,7 @@ public final class LibDatahike extends LibDatahikeBase {
    * 
    * Examples:
    *   Branch from main:
-   *     (branch! conn :db :experiment)
+   *     (branch! conn :main :experiment)
    *   Branch from specific commit:
    *     (branch! conn #uuid "..." :hotfix)
      */

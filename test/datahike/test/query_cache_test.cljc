@@ -319,9 +319,9 @@
          (d/transact conn label-schema)
          (d/transact conn [{:c/id "t1"}])
          (let [db @conn]
-           (v/force-branch! (d/db-with db [{:c/id "t1" :c/note "Aa"} fixed-tx-instant]) :x #{:db})
+           (v/force-branch! (d/db-with db [{:c/id "t1" :c/note "Aa"} fixed-tx-instant]) :x #{:main})
            (is (= #{["Aa"]} (on-x)))
-           (v/force-branch! (d/db-with db [{:c/id "t1" :c/note "BB"} fixed-tx-instant]) :x #{:db})
+           (v/force-branch! (d/db-with db [{:c/id "t1" :c/note "BB"} fixed-tx-instant]) :x #{:main})
            (is (= #{["BB"]} (on-x))))
          (finally (d/release conn) (d/delete-database cfg))))))
 
