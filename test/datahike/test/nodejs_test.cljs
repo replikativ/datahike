@@ -549,9 +549,18 @@
                          main-name-set (set (map first main-names))]
                      (is (not (contains? main-name-set "Charlie")) "Main does not have Charlie yet"))
 
+                   ;; A parent that does not exist fails that merge only
+                   (is (= :parent-does-not-exist-in-store
+                          (:type (ex-data (<! (d/merge-db! conn #{:nope} [{:name "Nobody"}])))))
+                       "Unknown merge parent is refused")
+
                    ;; Merge feature into main
-                   (let [merge-report (<! (d/merge-db! conn #{:feature} [{:name "Charlie"}]))]
-                     (is (:db-after merge-report) "Merge produced db-after"))
+                   (let [main-head (d/commit-id @conn)
+                         merge-report (<! (d/merge-db! conn #{:feature} [{:name "Charlie"}]))]
+                     (is (:db-after merge-report) "Merge produced db-after")
+                     (is (= #{(d/commit-id @feat-conn)}
+                            (disj (d/parent-commit-ids @conn) main-head))
+                         "Merge commit has both heads as parents"))
 
                    ;; Main should now have Charlie
                    (let [main-names (d/q '[:find ?n :where [_ :name ?n]] @conn)

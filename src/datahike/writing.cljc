@@ -2339,20 +2339,46 @@
              :tx-data []
              :tx-meta {:db/txInstant (get-in old [:meta :datahike/updated-at])}}))))
 
+(defn- merge-report
+  "Apply the transaction data of a merge. The report carries the parents for the
+   commit loop, not the database: later transactions build on `:db-after`, and
+   their commits are no merges."
+  [old parents {:keys [tx-data tx-meta]}]
+  (assoc (complete-db-update
+          old
+          (binding [sec/*durable-secondary-write-context* :commit]
+            (core/with old tx-data tx-meta)))
+         :datahike/merge-parents parents))
+
 (defn merge-writer!
-  "Writer operation for merge. Applies tx-data and records merge parents
-   on the db meta so the commit loop creates a multi-parent merge commit."
-  [old {:keys [parents tx-data tx-meta]}]
+  "Writer operation for merge. Applies tx-data and hands the merge parents to
+   the commit loop, which creates a multi-parent merge commit.
+
+   Branches are resolved here, to the commits they name now. A parent that does
+   not exist is the caller's mistake and refuses this merge only; found during
+   the commit it would shut the writer down."
+  [old {:keys [parents tx-data] :as args}]
   (log/trace :datahike/merge {:parent-count (count parents) :tx-count (count tx-data)})
-  (let [tx-report (complete-db-update
-                   old
-                   (binding [sec/*durable-secondary-write-context* :commit]
-                     (core/with old tx-data tx-meta)))
-        ;; Add merge parents to db meta — commit loop picks these up
-        branch (get-in old [:config :branch])
-        all-parents (conj (set parents) branch)]
-    (update tx-report :db-after
-            assoc-in [:meta :datahike/merge-parents] all-parents)))
+  (let [branch (get-in old [:config :branch])
+        store (:store old)
+        ;; The commit loop knows the head of the branch it writes. A head from
+        ;; before commit ids has none and stays a branch name.
+        resolved (fn [parent cids] (or (first cids) parent))]
+    #?(:clj
+       (merge-report old
+                     (into #{branch}
+                           (map #(resolved % (branch-heads-as-commits store [%])))
+                           (disj (set parents) branch))
+                     args)
+       :cljs
+       (pa/async
+        (loop [remaining (seq (disj (set parents) branch))
+               parents #{branch}]
+          (if remaining
+            (let [parent (first remaining)
+                  cids (pa/await (dip/chan->async-expr (resolve-parents store [parent] {})))]
+              (recur (next remaining) (conj parents (resolved parent cids))))
+            (merge-report old parents args)))))))
 
 (defn- read-current
   "Yields `[value revision]` of a mutable `key` as the store itself holds it. A

@@ -973,12 +973,10 @@
                             last-cid (if fresh? (nth tx 2) last-cid)
                             head-rev (when shared? (if fresh? (nth tx 3) last-rev))
                             db (:db-after (first (peek txs)))
-                            ;; Check for merge parents (set by merge-writer!)
-                            merge-parents (get-in db [:meta :datahike/merge-parents])
-                            ;; Clear merge-parents from db meta before persisting
-                            db (if merge-parents
-                                 (update db :meta dissoc :datahike/merge-parents)
-                                 db)
+                            ;; Set by merge-writer! on the reports of merges.
+                            ;; This one commit stands for the whole group.
+                            merge-parents (not-empty
+                                           (into #{} (mapcat (comp :datahike/merge-parents first)) txs))
                             build-cleanup-complete? (atom false)
                             ;; Set once `commit!` has returned. From then on the
                             ;; group is durable, and no failure below may be
@@ -1008,7 +1006,8 @@
                                 finalized-txs
                                 (mapv (fn [[tx-report callback]]
                                         [(-> tx-report
-                                             (dissoc :datahike.backfill.capture/retired ::avet-install-token ::avet-generation)
+                                             (dissoc :datahike.backfill.capture/retired ::avet-install-token ::avet-generation
+                                                     :datahike/merge-parents)
                                              (assoc-in [:tx-meta :db/commitId] commit-id)
                                              (assoc :db-after commit-db))
                                          callback])
@@ -1253,6 +1252,11 @@
      ;; Ordinary channel-returning operations still run in the background.
      (with-meta w/transact-async {::suspendable true})))
 
+#?(:cljs
+   (def ^:no-doc suspendable-merge
+     ;; Reads the heads of the branches it merges before it is applied.
+     (with-meta w/merge-writer! {::suspendable true})))
+
 ;; public API to internal mapping
 (def default-write-fn-map {'transact!     #?(:clj (with-tx-pred w/transact!) :cljs suspendable-transact)
                            'load-entities (with-tx-pred w/load-entities)
@@ -1272,7 +1276,7 @@
                                      'reset-secondary-index-build-boundary!
                                      w/reset-secondary-index-build-boundary!])
                            ;; merge with multi-parent commit tracking
-                           'merge! (with-tx-pred w/merge-writer!)
+                           'merge! #?(:clj (with-tx-pred w/merge-writer!) :cljs suspendable-merge)
                            ;; runs the tx-preds itself, before it writes the head
                            'fast-forward! w/fast-forward!
                            ;; bulk import: indexes built outside, substituted here.
