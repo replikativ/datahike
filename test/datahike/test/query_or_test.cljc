@@ -319,7 +319,13 @@
       #{[0 0] [0 1] [0 2] [0 3] [0 4] [1 0] [1 2] [1 4] [2 1] [2 2] [4 3] [4 4]}
 
       '[(edge ?a ?b) (or-join [?a] (edge ?a ?a))]
-      #{[0 0] [0 1] [2 0] [2 2] [4 0] [4 4]})))
+      #{[0 0] [0 1] [2 0] [2 2] [4 0] [4 4]}
+
+      ;; a `not` with a variable of its own in the branch
+      '[(edge ?a ?b)
+        (or-join [?a ?b] (and (not (step ?k ?b) (back ?b ?k)) (edge ?b ?a) (step ?b ?a)))
+        (edge ?b ?z)]
+      #{[1 3]})))
 
 (deftest test-errors
   (is (thrown-with-msg? Throwable #"Join variable not declared inside clauses"

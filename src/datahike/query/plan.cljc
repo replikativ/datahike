@@ -1824,19 +1824,29 @@
    Each op must find its inputs bound by `bound` or by an op before it, and so
    must the ops of nested branches and negation bodies.
 
-   Readiness is `op-required-vars`, except for a recursive rule without declared
-   inputs: its required vars are an ordering hint only, because it computes its
-   own relation and is correct as a pure producer."
+   Readiness is `op-required-vars`, with two exceptions:
+   - A recursive rule without declared inputs. Its required vars are an ordering
+     hint only, because it computes its own relation and is correct as a pure
+     producer.
+   - A plain `not`. Its required vars include those local to it, which nothing
+     binds. It has to wait only for the vars that `ops` can bind."
   [ops bound]
-  (loop [ops (seq ops)
-         bound (set bound)]
-    (if-let [op (first ops)]
-      (when (and (or (and (= :recursive-rule (:op op)) (empty? (:required-rule-vars op)))
-                     (inputs-ready? (op-required-vars op) bound))
-                 (every? #(runs-in-order? (:ops %) (visible-bound-vars op bound))
-                         (nested-plans op)))
-        (recur (next ops) (into bound (branch-produced-vars {:ops [op]}))))
-      true)))
+  (let [bindable (branch-produced-vars {:ops ops})
+        ready? (fn [op bound]
+                 (case (:op op)
+                   :recursive-rule (or (empty? (:required-rule-vars op))
+                                       (inputs-ready? (op-required-vars op) bound))
+                   :not (every? #(or (contains? bound %) (not (contains? bindable %)))
+                                (first (op-required-vars op)))
+                   (inputs-ready? (op-required-vars op) bound)))]
+    (loop [ops (seq ops)
+           bound (set bound)]
+      (if-let [op (first ops)]
+        (when (and (ready? op bound)
+                   (every? #(runs-in-order? (:ops %) (visible-bound-vars op bound))
+                           (nested-plans op)))
+          (recur (next ops) (into bound (branch-produced-vars {:ops [op]}))))
+        true))))
 
 (defn- settle-nested-plan
   "Order `sub-plan` again when it can't run in its planned order with only
