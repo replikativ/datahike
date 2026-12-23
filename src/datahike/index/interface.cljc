@@ -34,19 +34,25 @@
   (atom (cache/lru-cache-factory {} :threshold threshold)))
 
 (defprotocol IIndex
-  "Index reads are synchronous by default. In CLJS the options arity
+  "Index reads and mutations are synchronous by default. In CLJS the options arity
    accepts {:sync? false} to return a partial-cps expression. A slice
    then resolves to a PAsyncSeq or nil. Seeking and advancing the cursor
    may suspend independently. Bounds and comparators are identical in
-   both modes. An index without suspendable reads must reject this mode."
+   both modes. Mutations resolve to the updated index. An index without
+   suspendable operations must reject this mode."
   (-all [index] "Returns a sequence of all datoms in the index")
   (-seq [index] "Returns a sequence of all datoms in the index")
   (-count [index] "Returns the number of datoms in the index")
-  (-insert [index datom index-type op-count] "Inserts a datom into the index")
-  (-temporal-insert [index datom index-type op-count] "Inserts a datom in a history index")
-  (-upsert [index datom index-type op-count old-datom] "Inserts or updates a datom into the index")
-  (-temporal-upsert [index datom index-type op-count old-datom] "Inserts or updates a datom in a history index")
-  (-remove [index datom index-type op-count] "Removes a datom from the index")
+  (-insert [index datom index-type op-count] #?@(:cljs [[index datom index-type op-count opts]])
+    "Inserts a datom into the index")
+  (-temporal-insert [index datom index-type op-count] #?@(:cljs [[index datom index-type op-count opts]])
+    "Inserts a datom in a history index")
+  (-upsert [index datom index-type op-count old-datom] #?@(:cljs [[index datom index-type op-count old-datom opts]])
+    "Inserts or updates a datom into the index")
+  (-temporal-upsert [index datom index-type op-count old-datom] #?@(:cljs [[index datom index-type op-count old-datom opts]])
+    "Inserts or updates a datom in a history index")
+  (-remove [index datom index-type op-count] #?@(:cljs [[index datom index-type op-count opts]])
+    "Removes a datom from the index")
   (-slice [index from to index-type] #?@(:cljs [[index from to index-type opts]])
     "Return a forward slice from the lower through the upper bound.")
   (-rslice [index from to index-type] #?@(:cljs [[index from to index-type opts]])
@@ -61,7 +67,8 @@
   (-count-slice [index from to cmp] #?@(:cljs [[index from to cmp opts]])
     "Count elements in [from, to] with the given comparator. O(log n) with subtree counts.")
   (-has-subtree-counts? [index] "Returns true if count-slice is O(log n). False means counts are missing and count-slice would degrade to O(n).")
-  (-flush [index backend] "Saves the changes to the index to the given konserve backend")
+  (-flush [index backend] #?@(:cljs [[index backend opts]])
+    "Flush and return the index. Resolving buffered changes can require cold reads.")
   (-transient [index] "Returns a transient version of the index")
   (-persistent! [index] "Returns a persistent version of the index")
   (-mark [index] "Return konserve addresses that should be whitelisted for mark and sweep gc.")

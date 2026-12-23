@@ -1,6 +1,7 @@
 (ns datahike.writing
   "Manage all state changes and access to state of durable store."
-  (:require [datahike.connections :refer [invalidate-store-connections! closing]]
+  (:require #?(:cljs [is.simm.partial-cps.async :as pa :include-macros true])
+            [datahike.connections :refer [invalidate-store-connections! closing]]
             [datahike.db :as db]
             [datahike.dependency-tracking :as tracking]
             [datahike.gc-guard :as guard]
@@ -19,6 +20,7 @@
             [datahike.index.secondary :as sec]
             [datahike.store :as ds]
             [datahike.tools :as dt]
+            #?(:cljs [datahike.tx-fn :as txf])
             [datahike.core :as core]
             [datahike.query :as dq]
             [datahike.config :as dc]
@@ -26,6 +28,7 @@
             [datahike.tx-preds :as txp]
             [datahike.online-gc :as online-gc]
             [konserve.core :as k]
+            #?(:cljs [konserve.memory :refer [MemoryStore]])
             [konserve.protocols :as kp]
             [konserve.store :as ks]
             [replikativ.logging :as log]
@@ -318,7 +321,7 @@
 (defn- db->stored*
   "Maps memory db to storage layout. Durable secondary key-maps must already
    have been prepared; serialization never invokes an adapter."
-  [db flush? prepared-secondary-index-keys]
+  [db flush? prepared-secondary-index-keys #?@(:cljs [primary-flushed?])]
   (when-not (dbu/db? db)
     (log/raise "Argument is not a database."
                {:type     :argument-is-not-a-db
@@ -334,7 +337,7 @@
         schema-meta-key (uuid schema-meta)
         backend                                           (di/konserve-backend (:index config) store)
         not-in-memory?                                    (not= :memory (-> config :store :backend))
-        flush! (and flush? not-in-memory?)
+        flush! (and flush? not-in-memory? #?@(:cljs [(not primary-flushed?)]))
         ;; Prepare schema meta KV pair for writing, but don't write it here —
         ;; and do NOT record it as written here either. This function is called
         ;; on paths that never write at all (`datahike.cbor` projects a db onto
@@ -471,7 +474,7 @@
           ;; verifies the inlined root (walk-pss-node!) before recursing into
           ;; its separately-stored children. PSS-only (the protocol methods
           ;; are implemented for the persistent-set index).
-          fuse? (and flush!
+          fuse? (and #?(:clj flush! :cljs (and flush? not-in-memory?))
                      (:fuse-index-roots? config)
                      (= (:index config) :datahike.index/persistent-set))
           fused-roots (when fuse?
@@ -508,9 +511,9 @@
 
 (defn db->stored
   "Maps memory db to storage layout. Index flushes add [k v] pairs to pending-writes."
-  ([db flush?] (db->stored* db flush? nil))
+  ([db flush?] (db->stored* db flush? nil #?@(:cljs [false])))
   ([db flush? prepared-secondary-index-keys]
-   (db->stored* db flush? prepared-secondary-index-keys)))
+   (db->stored* db flush? prepared-secondary-index-keys #?@(:cljs [false]))))
 
 (def ^:dynamic *on-secondary-restore-failure*
   "What to do when a secondary index that EXISTS in storage cannot be restored.
@@ -642,14 +645,14 @@
       {} schema)
      :cljs {}))
 
-(defn- read-schema-meta [store stored-db sync?]
-  ;; Inline legacy schema needs no lookup. A missing named schema is an
-  ;; error. Reading historical metadata must never mark a head durable.
+(defn- read-schema-meta [store stored-db {:keys [sync?] :as opts}]
+  ;; A snapshot holds the schema itself. Only head hydration needs to wait
+  ;; for a tiered cache fill on a miss. Neither read proves durability.
   (async+sync sync? *default-sync-translation*
               (go-try-
                (when-let [key (:schema-meta-key stored-db)]
                  (or (sc/cache-lookup key)
-                     (if-let [value (<?- (k/get store key nil {:sync? sync?}))]
+                     (if-let [value (<?- (k/get store key nil opts))]
                        (do (sc/cache-miss key value) value)
                        (log/raise "Schema metadata missing from store. The commit names a schema-meta key that no value is stored under, so its schema cannot be reconstructed."
                                   {:type :schema-meta-missing
@@ -767,12 +770,20 @@
 (defn stored->db
   "Constructs in-memory db instance from stored map value."
   [stored-db store]
-  (materialize-db stored-db store (read-schema-meta store stored-db true)))
+  (materialize-db stored-db store (read-schema-meta store stored-db {:sync? true})))
+
+#?(:cljs
+   (defn load-stored-db
+     "Await schema metadata before materializing a writable snapshot."
+     [stored-db store sync?]
+     (async+sync sync? *default-sync-translation*
+                 (go-try-
+                  (materialize-db stored-db store (<?- (read-schema-meta store stored-db {:sync? sync?})))))))
 
 (defn- read-only-snapshot [stored-db store sync?]
   (async+sync sync? *default-sync-translation*
               (go-try-
-               (let [schema-meta (<?- (read-schema-meta store stored-db sync?))]
+               (let [schema-meta (<?- (read-schema-meta store stored-db {:sync? sync?}))]
                  (binding [*on-secondary-restore-failure* :drop]
                    (materialize-db stored-db store schema-meta))))))
 
@@ -853,23 +864,15 @@
 (defn- hydrate-moved-head
   "Materialize a moved persistent-set head without enumerating the store.
 
-   Schema metadata is fetched explicitly because `stored->db` is synchronous.
-   Each primary index is then walked against the connection's old root. Shared
-   subtrees are pruned by persistent-sorted-set; reads of the remaining frontier
-   use Konserve's awaited read-through so a nested S3 -> IndexedDB -> memory
-   store is complete from the deepest tier outward before this returns."
+   Wait for tiered read-through on schema and index misses so synchronous
+   readers can use the changed index pages immediately. Shared subtrees
+   are pruned by persistent-sorted-set."
   [old stored store sync?]
   (async+sync sync? *default-sync-translation*
               (go-try-
-               (when-let [schema-key (:schema-meta-key stored)]
-                 (when-not (sc/cache-has? schema-key)
-                   (when-let [schema-meta
-                              (<?- (k/get store schema-key nil
-                                          {:sync? sync?
-                                           :await-read-through? true}))]
-                     (sc/cache-miss schema-key schema-meta))))
-               (let [new-db (stored->db (assoc stored :config (:config old)) store)
-                     walk-opts {:sync? sync? :await-read-through? true}]
+               (let [walk-opts {:sync? sync? :await-read-through? true}
+                     schema-meta (<?- (read-schema-meta store stored walk-opts))
+                     new-db (materialize-db (assoc stored :config (:config old)) store schema-meta)]
                  #?(:clj
                     (doseq [index-key primary-index-keys]
                       (let [old-index (get old index-key)
@@ -910,7 +913,8 @@
                      ;; demand, like every other miss.
                      (when (ds/tiered-populate-on-connect? (get-in old [:config :store]))
                        (<?- (ds/refresh-tiered-frontend store {:sync? sync?})))
-                     (stored->db (assoc stored :config (:config old)) store)))))))
+                     #?(:clj (stored->db (assoc stored :config (:config old)) store)
+                        :cljs (<?- (load-stored-db (assoc stored :config (:config old)) store sync?)))))))))
 
 (defn reload-branch-head
   "Re-read `old`'s branch head from storage and rebuild an in-memory db from it
@@ -973,6 +977,9 @@
                                   :stored-db       stored-lineage})))
                   (let [moved? (not= (get-in stored [:meta :datahike/commit-id])
                                      (get-in old [:meta :datahike/commit-id]))
+                        #?@(:cljs [moved? (or moved?
+                                              (and (nil? (get-in stored [:meta :datahike/commit-id]))
+                                                   (not= (stored-head-identity stored) (::stored-head-identity old))))])
                         materialized (when moved?
                                        (<?- (materialize-head old stored store sync?)))]
                     (reload-head old stored store revision materialized)))))))
@@ -1006,6 +1013,28 @@
                                               {:type   :parent-does-not-exist-in-store
                                                :parent p}))
                                  commit-id)))))))))
+
+#?(:cljs
+   (defn resolve-parents
+     "Await only unknown branch heads. The ordinary single-parent commit
+      already has the revision it needs, so it performs no storage read."
+     [store parents known-heads]
+     (go-try-
+      (loop [remaining (seq parents) resolved #{}]
+        (if remaining
+          (let [p (first remaining)]
+            (when (nil? p)
+              (log/raise "Parent cannot be nil." {:type :parent-cannot-be-nil :parent p}))
+            (let [cid (if (keyword? p)
+                        (or (get known-heads p)
+                            (let [head (<?- (k/get store p nil {:sync? false}))]
+                              (when-not head
+                                (log/raise "Parent does not exist in store."
+                                           {:type :parent-does-not-exist-in-store :parent p}))
+                              (get-in head [:meta :datahike/commit-id])))
+                        p)]
+              (recur (next remaining) (conj resolved cid))))
+          resolved)))))
 
 (defn- audit-grade?
   "Audit-grade cids require :crypto-hash? on a persistent backend,
@@ -1086,7 +1115,11 @@
                       (if-let [op (first ops)]
                         (let [r (async/<! op)]
                           (recur (rest ops)
-                                 (or err (when (instance? #?(:clj Throwable :cljs js/Error) r) r))))
+                                 (or err (when (instance? #?(:clj Throwable :cljs js/Error) r) r)
+                                     ;; Keep draining launched writes even after a missing ack.
+                                     #?(:cljs (when (nil? r)
+                                                (ex-info "Index write closed without an acknowledgement"
+                                                         {:error :async/no-result :op :commit/node}))))))
                         err))]
          ;; an Error rethrown by hand is not caught by `go-try-`: the block
          ;; would die and its channel close empty, which reads as success
@@ -1206,6 +1239,59 @@
   [db]
   (boolean (get-in db [:config :writer :require-fencing])))
 
+#?(:cljs
+   (defn- bind-primary-storage [db storage]
+     (reduce (fn [db k]
+               (if-let [tree (get db k)]
+                 (assoc db k (di/with-storage :datahike.index/persistent-set tree storage))
+                 db))
+             db primary-index-keys)))
+
+#?(:cljs
+   (defn- attempt-storage [storage]
+     (assoc storage :pending-writes (atom []) :freed-addresses (atom [])
+            :freed-set (atom #{}))))
+
+#?(:cljs
+   (defn ^:no-doc buffered-flush? [db]
+     ;; A branch merge can exceed the buffer budget and restore an
+     ;; unchanged child during store. This setting is fixed at creation.
+     (let [{:keys [config store]} db]
+       (and (= :datahike.index/persistent-set (:index config))
+            (not= :memory (get-in config [:store :backend]))
+            (not (get-in config [:online-gc :enabled?]))
+            (or (pos? (get-in config [:index-config :diff-buf-size] 0))
+                (pos? (:datahike/diff-buf-size store 0)))))))
+
+#?(:cljs
+   (defn- flush-buffered [db]
+     ;; Do not expose partial flushes to the connection's pending queue.
+     ;; Rebind the addressed roots before returning them to the writer.
+     (pa/async
+      (let [store (:store db)
+            storage (:storage store)
+            attempt (attempt-storage storage)
+            backend (di/konserve-backend (:index (:config db)) store)
+            staged (bind-primary-storage db attempt)]
+        (loop [ks (seq primary-index-keys)]
+          (when-let [k (first ks)]
+            (when-let [index (get staged k)]
+              (pa/await (di/-flush index backend {:sync? false})))
+            (recur (next ks))))
+        [(bind-primary-storage staged storage) @(:pending-writes attempt)]))))
+
+#?(:cljs
+   (defn- acknowledged-head-revision [result fenced?]
+     ;; A missing response can mean the head landed. Never retry it as a
+     ;; conflict or let the next commit inherit a pre-write revision.
+     (dt/delivered! result {:op :commit/head})
+     (when fenced?
+       ;; :with-revision? returns [[old new] revision]. A store returning
+       ;; plain [old new] would otherwise make the new DB itself the fence.
+       (dt/delivered! (when (and (vector? result) (vector? (first result)))
+                        (second result))
+                      {:op :commit/head-revision}))))
+
 (defn commit!
   ([db parents]
    (commit! db parents true))
@@ -1299,14 +1385,22 @@
                                             {(get config :branch) known-head-cid}
                                             {})
                             parents       (or parents #{(get config :branch)})
-                            parents       (branch-heads-as-commits store parents known-heads)
+                            parents       #?(:clj (branch-heads-as-commits store parents known-heads)
+                                             :cljs (if (or sync? (seq known-heads))
+                                                     (branch-heads-as-commits store parents known-heads)
+                                                     (<?- (resolve-parents store parents known-heads))))
                       ;; Stamp parents BEFORE flushing so they're in the
                       ;; stored form the cid will be derived from.
                             db            (assoc-in db [:meta :datahike/parents] parents)
                       ;; Flush first → cid sees post-flush storage
                       ;; addresses (true merkle leaves under crypto-hash?).
+                            #?@(:cljs [buffered? (and (not sync?) (buffered-flush? db))
+                                       [db staged-kvs] (if buffered?
+                                                         (<?- (dt/pcps->chan (flush-buffered db) :commit/flush))
+                                                         [db nil])])
                             [schema-meta-kv-to-write db-to-store-pre]
-                            (db->stored db true key-maps)
+                            #?(:clj (db->stored db true key-maps)
+                               :cljs (db->stored* db true key-maps buffered?))
                             cid           (create-commit-id db db-to-store-pre)
                             _             (reset! primary-commit-id* cid)
                             _             (reset! secondary-index-keys* key-maps)
@@ -1319,7 +1413,9 @@
                       ;; Root fusion: roots are inlined in db-to-store, so drop
                       ;; them from the separate-object writes.
                             fused-addrs   (fused-root-addresses config db-to-store)
-                            pending-kvs   (cond->> (get-and-clear-pending-kvs! store)
+                            pending-kvs   (cond->> #?(:clj (get-and-clear-pending-kvs! store)
+                                                      :cljs (cond-> (get-and-clear-pending-kvs! store)
+                                                              buffered? (into staged-kvs)))
                                             (seq fused-addrs)
                                             (remove (fn [[k _]] (contains? fused-addrs k))))
                         ;; Commit graph (opt-out): the immutable cid record is
@@ -1377,7 +1473,9 @@
                             (when (seq writes)
                               (when-not head-revision
                                 (reset! head-write-issued? true))
-                              (<?- (k/multi-assoc store writes metas {:sync? sync?}))
+                              #?(:clj (<?- (k/multi-assoc store writes metas {:sync? sync?}))
+                                 :cljs (dt/delivered! (<?- (k/multi-assoc store writes metas {:sync? sync?}))
+                                                      {:op :commit/batch}))
                               ;; AWAITED, so the blob is durable: now the proof is
                               ;; earned. Recording it before the write is what let a
                               ;; failed commit strand every later commit on a key
@@ -1401,7 +1499,9 @@
                                                     {:sync? sync?
                                                      :expected-revision head-revision
                                                      :with-revision? true}))]
-                                (reset! new-head-revision (second r)))))
+                                (reset! new-head-revision
+                                        #?(:clj (second r)
+                                           :cljs (acknowledged-head-revision r true))))))
                     ;; Then write schema-meta, commit-log, branch
                           (let [[meta-key meta-val] schema-meta-kv-to-write
                                 schema-meta-written (when schema-meta-kv-to-write
@@ -1410,7 +1510,8 @@
 
                           ;; Make sure all pointed to values are written before the commit log and branch
                                 _ (when schema-meta-kv-to-write
-                                    (<?- schema-meta-written)
+                                    #?(:clj (<?- schema-meta-written)
+                                       :cljs (dt/delivered! (<?- schema-meta-written) {:op :commit/schema}))
                                 ;; AWAITED, so the blob is durable: now the proof
                                 ;; is earned. See the multi-key path above.
                                     (sc/mark-schema-meta-durable! store meta-key))
@@ -1426,7 +1527,8 @@
                             ;; a crash in between truncates branch-history. (Under
                             ;; :sync? true k/assoc blocks, so the order already holds.)
                                 _                  (when (and commit-log-written (not sync?))
-                                                     (<?- commit-log-written))
+                                                     #?(:clj (<?- commit-log-written)
+                                                        :cljs (dt/delivered! (<?- commit-log-written) {:op :commit/record})))
                             ;; THE FENCE. `head-revision` is the konserve revision
                             ;; the head was at when this transaction was applied to
                             ;; it; the write is rejected if anything has written
@@ -1441,7 +1543,8 @@
                                                                      :with-revision? true)))]
                             (reset! new-head-revision
                                     (let [r (if sync? branch-written (<?- branch-written))]
-                                      (when head-revision (second r))))))
+                                      #?(:clj (when head-revision (second r))
+                                         :cljs (acknowledged-head-revision r head-revision))))))
 
                       ;; Everything before this point is preparation.  Both
                       ;; storage paths return only after the mutable primary
@@ -2281,7 +2384,9 @@
                (try
                  (let [;; The stored status: loading shows an index that is not
                        ;; stored as :building although its build has finished.
-                       schema-meta (<?- (read-schema-meta store stored false))
+                       ;; This first read can satisfy materialize-head from the
+                       ;; schema cache, so await any tiered fill here too.
+                       schema-meta (<?- (read-schema-meta store stored {:sync? false :await-read-through? true}))
                        _ (check-no-index-build! (:avet-build stored)
                                                 (or (:schema schema-meta) (:schema stored))
                                                 target-cid)
@@ -2290,8 +2395,10 @@
                                  :writer (:writer old))
                        ;; There are no datoms to judge. The operation's name tells
                        ;; a predicate to compare the two databases if it needs to.
-                       result (txp/check-report
-                               (assoc (report db) :datahike/tx-ops #{:db/fast-forward}))
+                       candidate (assoc (report db) :datahike/tx-ops #{:db/fast-forward})
+                       result #?(:clj (txp/check-report candidate)
+                                 :cljs (<?- (dt/pcps->chan (txp/check-report candidate true)
+                                                           :fast-forward/predicate)))
                        ;; As in force-branch!: the branch may stop naming its
                        ;; schema record, which can then be collected.
                        _ (sc/forget-schema-meta-durable! store)
@@ -2346,6 +2453,51 @@
            :idx-ident (first new-building)
            :idx-idents (set new-building)
            :writer writer-config})))))
+
+#?(:cljs
+   (defn ^:no-doc transact-async
+     "Evaluate one local writer attempt. Only the commit loop may publish it.
+      Superseded nodes are speculative until publication. On this path leave
+      their reclamation to offline GC, including after a fencing conflict."
+     [old {:keys [tx-meta tx-options] :as args}]
+     (pa/async
+      (let [config (:config old)]
+        (when-let [unsupported
+                   (cond
+                     (not= :datahike.index/persistent-set (:index config)) :index
+                     (get-in config [:online-gc :enabled?]) :online-gc
+                     ;; Immutable local adapters can participate in a speculative db.
+                     ;; A transient adapter or durable generation needs an owner
+                     ;; that can roll back after suspension and predicate rejection.
+                     (or (seq (:secondary-index-keys old))
+                         (some (fn [ids]
+                                 (some #(= :building (get-in old [:schema % :db.secondary/status])) ids))
+                               (vals (get-in old [:rschema :db.secondary/index])))
+                         (some #(or (sec/durable-secondary? %)
+                                    (satisfies? sec/ITransientSecondaryIndex %))
+                               (vals (:secondary-indices old)))) :secondary-index)]
+          (throw (ex-info "Operation needs a resident transaction evaluator"
+                          {:error :transact/unsupported-async :operation unsupported}))))
+      (let [storage (get-in old [:store :storage])
+            attempt (when storage (attempt-storage storage))
+            tx-data (if-let [prepare (:datahike.writer/prepare-tx-data args)]
+                      (pa/await (txf/invoke prepare [old] true))
+                      (:tx-data args))
+            initial (cond-> (core/initial-report old tx-meta)
+                      attempt (update :db-after bind-primary-storage attempt))
+            ;; A mutated root loses its address even if siblings are still
+            ;; cold. Check the actual reader bound to the attempt. Only the
+            ;; native memory store guarantees synchronous reads here.
+            resident? (and (= :memory (get-in old [:config :store :backend]))
+                           (instance? MemoryStore (:store storage)))
+            report (pa/await (dbtx/transact-tx-data-internal
+                              initial tx-data tx-options nil (cond-> {:sync? false}
+                                                               resident? (assoc ::dbtx/resident? true))))]
+        (when (and attempt (seq @(:pending-writes attempt)))
+          (throw (ex-info "Unexpected index flush during evaluation"
+                          {:error :transact/premature-flush})))
+        (complete-db-update old (cond-> report
+                                  attempt (update :db-after bind-primary-storage storage)))))))
 
 (defn transact! [old {:keys [tx-data tx-meta tx-options] :as args}]
   (let [tx-data (if-let [prepare (:datahike.writer/prepare-tx-data args)]

@@ -102,6 +102,31 @@ When something is added, it's typically marked *Experimental*. When the API cont
   applying the query limit.
   (0.8.NNNN, [#1285])
 
+- **Embedded CLJS transactions (experimental, compatibility change)** —
+  The local writer now waits for cold index pages during evaluation and
+  publication. The channel and Promise APIs are unchanged. Failed initial
+  transactions and missing storage acknowledgements now reach callers.
+  If reading the branch head fails, `connect` closes its store handle so
+  it won’t block IndexedDB deletion.
+  Final release drains accepted writes. An asynchronous reconnect waits for
+  the drain, while a synchronous reconnect during it raises `:writer-draining`.
+  Local functions and full-report predicates can use `d/def-tx-fn` or
+  `d/async-tx-fn` to await reads. Ordinary synchronous callbacks still need
+  resident data or synchronous storage. See [local transactions](doc/cljs-support.md#local-transactions-experimental)
+  and [CLJS limitations](doc/cljs-support.md#limitations). (0.8.NNNN, [#1289])
+
+- **Transaction correctness** — A shared writer now rejects or retries all
+  dependent commit groups after a head conflict. A history cutoff preserves
+  live children moved between parents. Transactions validate explicit
+  current-transaction time windows and tuple replacements, derive the first
+  composite in its declaring transaction and resolve false-valued identities.
+  Partial purges remove derived tuple history, rebuild surviving identities
+  and adjust the database hash for removed historical assertions. A purge
+  fails if the resulting composite violates uniqueness. When replaying datoms,
+  keep each transaction report together and in source order. Installed
+  transaction functions receive their arguments without tempid rewriting.
+  (0.8.NNNN, [#1289])
+
 - **Resumable streaming import** — *Experimental.* `import-db`,
   `import-source` and `import-from-datomic!` take `:resume? true`: each batch
   commits a small cursor in the same commit as its datoms, compare-and-set
@@ -1737,6 +1762,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 - generalize interface to indices
 - integration factui/reactive?
 
+[#1289]: https://github.com/replikativ/datahike/pull/1289
 [#1272]: https://github.com/replikativ/datahike/pull/1272
 [#1270]: https://github.com/replikativ/datahike/pull/1270
 [#1268]: https://github.com/replikativ/datahike/pull/1268

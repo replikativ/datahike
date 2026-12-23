@@ -100,7 +100,7 @@
        {:conn conn :db @conn :e0 max-eid})
      ;; cljs: create-database returns a channel, so the database cannot be
      ;; created synchronously at load time. Build the same attribute-refs db
-     ;; storelessly; the connection-based tests are JVM-only.
+     ;; storelessly. Writer tests create their own connections at run time.
      :cljs
      (let [db (d/db-with (db/empty-db nil (dissoc ref-config :store :writer))
                          test-schema)]

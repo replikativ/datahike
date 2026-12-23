@@ -130,7 +130,7 @@
             [datahike.migrate.history :as mh]
             [datahike.migrate.sort :as msort]
             [datahike.schema :as ds]
-            [clojure.core.async :as async]
+            #?(:cljs [datahike.tools :as dt])
             #?(:clj  [konserve.utils :refer [async+sync *default-sync-translation*]]
                :cljs [konserve.utils :refer [*default-sync-translation*]
                       :refer-macros [async+sync]])
@@ -197,30 +197,6 @@
      records run-size tmp-dir
      (fn [a b] (cmp (record->datom a) (record->datom b))))))
 
-#?(:cljs
-   (defn- pcps->chan
-     "A partial-cps expression `(fn [resolve reject])` as a core.async channel.
-
-      The REVERSE adapter of `datahike.writing/as-awaitable`, and that function's
-      docstring is the explanation for both: two async worlds meet at this seam.
-      Everything in datahike's write path is core.async, while
-      persistent-sorted-set's ClojureScript builder is partial-cps — so a flush
-      handed INTO the builder has to become a continuation (`as-awaitable`), and
-      the builder's result handed BACK OUT has to become a channel (this), or the
-      `go` block driving the import has nothing it can park on.
-
-      Errors are delivered as VALUES on the channel rather than thrown, which is
-      what `<?-` expects and what konserve does everywhere else. A non-Error
-      rejection is wrapped, because `<?-` recognises failure by type."
-     [pcps]
-     (let [ch (async/promise-chan)]
-       (pcps (fn [v] (async/put! ch v))
-             (fn [e] (async/put! ch (if (instance? js/Error e)
-                                      e
-                                      (ex-info (str "Bulk index build failed: " (pr-str e))
-                                               {:error :init/build-failed :cause e})))))
-       ch)))
-
 (defn- build-index!
   "One `di/init-index-sorted`, in the shape `async+sync` expects: the set itself
    in sync mode, a channel of it otherwise.
@@ -252,7 +228,7 @@
    (go-try-
     (let [res (di/init-index-sorted index-name store records index-type 0 index-config)]
       #?(:clj res
-         :cljs (if (:sync? index-config) res (<?- (pcps->chan res))))))))
+         :cljs (if (:sync? index-config) res (<?- (dt/pcps->chan res :init/build-failed))))))))
 
 (defn build-family!
   "Build the `[current temporal]` trees for one index family from a sorted file.
