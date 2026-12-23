@@ -786,6 +786,8 @@
 (defn- current-datom-for-ea [db e a]
   (first-eav db e a nil #?@(:cljs [nil])))
 
+(declare vt-mode-attr? temporal-entry)
+
 (defn- with-datom-upsert
   "`old-datom` is the current `[e a]` datom. `transact-add` has already looked it
    up to decide whether this assertion is redundant or a supersession, so it is
@@ -811,7 +813,15 @@
           secondary-only? (dbu/secondary-only? db a-ident)
         ;; primary indexes hold the content hash for :db.secondary/only attrs;
         ;; the full value goes only to the secondary index (`datom` below).
-          prim ^Datom (project-primary secondary-only? datom)]
+          prim ^Datom (project-primary secondary-only? datom)
+        ;; Whether history already holds this very assertion: the transaction
+        ;; made it before, perhaps with other writes to the attribute since.
+        ;; For all but valid-time attributes `net-transaction` accounts for those.
+          stored? (and keep-history?
+                       (or (and has-secondary? (vt-mode-attr? db a-ident))
+                           (and old-datom (= (datom-tx old-datom) (datom-tx prim))
+                                (zero? (dd/compare-value (.-v ^Datom old-datom) (.-v prim)))))
+                       (some? (pa/await (temporal-entry db prim true #?@(:cljs [opts])))))]
       (when (and secondary-only? (not has-secondary?))
         (log/raise "Attribute " a-ident " is :db.secondary/only but no secondary index covers it — its value would be lost"
                    {:error :transact/secondary-only-uncovered :attribute a-ident :datom datom}))
@@ -839,28 +849,10 @@
 
         true    (update :op-count inc)
         true    (advance-max-eid (.-e datom))
-      ;; Drop the superseded value's term only when it survives NOWHERE. With
-      ;; history kept it moves into the temporal index and stays counted — the
-      ;; sum is over everything the database knows about, not over the current
-      ;; index alone. Without history it is gone, and leaving it counted made
-      ;; the sum name a value present in no index and in no dump.
-      ;;
-      ;; The equal-value case subtracts under both settings. No index gained a
-      ;; new [e a v]: `temporal-upsert` stores nothing when the value is
-      ;; unchanged, and `-upsert` REPLACES the existing datom rather than adding
-      ;; one — so the `+` below has to be cancelled.
-      ;;
-      ;; Note the replacement does move the datom's `tx`, which the sum cannot
-      ;; see because `hash-datom` covers [e a v] only. That leaves the current
-      ;; index dating the fact to the later transaction while the temporal index
-      ;; still dates it to the original — an inconsistency in its own right, and
-      ;; one the cardinality-many path does not have. It is out of scope here:
-      ;; this clause is about the sum, not about whether a re-assertion that
-      ;; changes no value should be a transaction at all.
-        (and old-datom (or (not keep-history?)
-                           (= (hash old-datom) (hash prim))))
-        (update :hash - (hash old-datom))
-        true    (update :hash + (hash prim))
+      ;; `:hash` counts every assertion the current and history indexes hold,
+      ;; once. Without history the old datom survives nowhere, so its term goes.
+        (and old-datom (not keep-history?)) (update :hash - (hash old-datom))
+        (not stored?) (update :hash + (hash prim))
         schema? (apply-schema-datom datom update-schema))))))
 
 (defn- vt-mode-attr?
@@ -1107,10 +1099,6 @@
                            (not= :db/txInstant a-ident)
                            (not (vt-mode-attr? db a-ident)))
               hist?   (and (or track? supersedes?) (history-kept? db a-ident))
-             ;; an unequal value whose stored form hashes like the one it
-             ;; supersedes: the upsert takes it for a restatement and drops
-             ;; the old term
-              collision? (and supersedes? hist? (= (hash old) (hash prim)))
              ;; attributes that describe the schema or a secondary index all
              ;; live in a `db` namespace; asking the spec is for those only
               db-attr? (and (not as-given?) (keyword? a-ident)
@@ -1150,7 +1138,6 @@
                         (and db-attr? (#{:db/noHistory :db/cardinality} a-ident))
                         (as-> r (let [followed (pa/await (follow-history-setting (:db-after r) db (.-e datom) #?@(:cljs [opts])))]
                                   (assoc r :db-after (pa/await (drop-history-setting followed db (.-e datom) #?@(:cljs [opts]))))))
-                        collision? (update-in [:db-after :hash] + (hash old))
                         true (update-in [:tx-data] conj datom))]
          ;; ONE resolving lookup, not a resolving predicate plus a raw lookup.
          ;; `tuple-source?` resolved `a` ref→ident and answered yes; the `get` that
@@ -1395,6 +1382,26 @@
              (and (= :db.secondary/status ident) (= :building v))
              (dbu/secondary-only? db ident)) (unsupported! :secondary-index)))))
 
+(declare set-temporal-entry)
+
+(defn- drop-own-retraction
+  "A transaction that retracts a valid-time value and then asserts it again ends
+   with the value current. `net-transaction` leaves valid-time attributes as
+   written, and history cannot say which of the two came last, so the retraction
+   goes and the assertion `d` stands."
+  [{:keys [db-before db-after] :as report} a-ident ^Datom d #?@(:cljs [opts])]
+  (async+sync
+   #?(:clj true :cljs (nil? opts))
+   (if (and (vt-mode-attr? db-after a-ident)
+            (history-kept? db-after a-ident)
+            ;; a write dated to another transaction replays recorded data
+            (= (datom-tx d) (current-tx report)))
+     (assoc report :db-after
+            (pa/await (set-temporal-entry db-after db-before a-ident
+                                          (dd/datom (.-e d) (.-a d) (.-v d) (datom-tx d) false)
+                                          false (dbu/indexing? db-after a-ident) #?@(:cljs [opts]))))
+     report)))
+
 (defn- transact-add #?(:cljs ([report ent] (transact-add report ent nil)))
   ([{:keys [db-after] :as report} [_ e a v tx :as ent] #?@(:cljs [opts])]
    (async+sync
@@ -1466,10 +1473,17 @@
         ;; routing it through `with-datom` instead, as DataScript does having no
         ;; history to keep, drops the new value's own temporal record.
           (and upsert? (some? old))
-          (pa/await (transact-report (update report :tx-data conj (datom (.-e old) (.-a old) (.-v old) tx false))
-                                     new-datom upsert? old #?@(:cljs [opts])))
+          (-> (update report :tx-data conj (datom (.-e old) (.-a old) (.-v old) tx false))
+              (transact-report new-datom upsert? old #?@(:cljs [opts]))
+              pa/await
+              (drop-own-retraction a-ident prim #?@(:cljs [opts]))
+              pa/await)
 
-          :else (pa/await (transact-report report new-datom upsert? old #?@(:cljs [opts])))))))))
+          :else
+          (let [report (pa/await (transact-report report new-datom upsert? old #?@(:cljs [opts])))]
+            (if upsert?
+              (pa/await (drop-own-retraction report a-ident prim #?@(:cljs [opts])))
+              report))))))))
 
 (defn- transact-retract-datom [report ^Datom d keep-tx-id #?@(:cljs [opts])]
   #?(:cljs (when opts (check-suspendable-attr! (:db-after report) (:a d) (:v d))))

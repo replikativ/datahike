@@ -6,6 +6,15 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **Repeated valid-time values are kept in history** — writing an unchanged
+  value again, for an attribute of a secondary index with `:valid-time true`,
+  moved the current value to the new transaction but did not record it in
+  history. After a `:db.history.purge/before` between the two writes, the value
+  was still current but missing from `d/history`, and an export with
+  `:history? true` left it out. Now history holds both writes. Existing
+  databases are not repaired, but writing the value once more records it. The
+  deprecated hitchhiker-tree index still does not record it. (0.8.NNNN, [#TODO])
+
 - **Compiles next to `replikativ/logging` 0.1.5** — since 0.8.2041, loading
   Datahike in an application that brings that version failed with `Method code
   too large!`. The writer's loops now stay well below the JVM's limit, and

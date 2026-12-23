@@ -19,19 +19,24 @@
    `build-secondary-index!` dispatch fires — eliminating the race
    between the async backfill and subsequent user writes."
   (:require [clojure.test :as t :refer [is deftest testing]]
+            [datahike.datom :as dd]
             [datahike.api :as d]
             [datahike.index.secondary :as sec]
             [datahike.index.secondary.stratum]
+            [datahike.migrate :as m]
             [datahike.migrate.fs :as fs]
             [datahike.versioning :as dv]
             [stratum.api :as st]))
 
-(defn- fresh-conn []
-  (let [cfg {:store {:backend :memory :id (random-uuid)}
-             :schema-flexibility :write
-             :keep-history? true}]
-    (d/create-database cfg)
-    (d/connect cfg)))
+(defn- fresh-conn
+  ([] (fresh-conn {}))
+  ([config]
+   (let [cfg (merge {:store {:backend :memory :id (random-uuid)}
+                     :schema-flexibility :write
+                     :keep-history? true}
+                    config)]
+     (d/create-database cfg)
+     (d/connect cfg))))
 
 (defn- index-dataset [conn idx-ident]
   (.-dataset ^datahike.index.secondary.stratum.StratumIndex
@@ -452,3 +457,140 @@
                   (sec/search-with-vt
                    (d/valid-at (d/db conn) #inst "2024-09-01")
                    idx {:where [[:= :salary 110000]]} nil))))))))
+
+;; ============================================================================
+;; A restated value in the history indexes
+;;
+;; A valid-time attribute writes an unchanged value again under the later
+;; transaction. That is an assertion of its own, so history holds it too. The
+;; deprecated hitchhiker tree does not record it, hence the explicit index.
+
+(defn- pss-conn []
+  (fresh-conn {:index :datahike.index/persistent-set}))
+
+(defn- salary-history [db bob]
+  (mapv (juxt :v :tx :added) (d/datoms (d/history db) :eavt bob :emp/salary)))
+
+(defn- every-assertion-once
+  "What `:hash` counts: each assertion the current and history indexes hold."
+  [db]
+  (->> (concat (d/datoms db :eavt)
+               (filter :added (d/datoms (d/history db) :eavt)))
+       (into #{} (map (juxt :e :a :v :tx)))
+       (transduce (map (fn [[e a v]] (hash (dd/datom e a v)))) + 0)))
+
+(defn- salary-at! [conn bob salary from]
+  (-> (d/transact conn {:tx-data [{:db/id bob :emp/salary salary}]
+                        :tx-meta {:db.valid/from from}})
+      :db-after :max-tx))
+
+(defn- with-bob
+  "`f` gets the connection, Bob's id and the transaction that gave him 50000."
+  [f]
+  (let [conn (pss-conn)]
+    (try
+      (register-vt-index! conn)
+      (let [t (-> (d/transact conn {:tx-data [{:emp/name "Bob" :emp/salary 50000}]
+                                    :tx-meta {:db.valid/from #inst "2024-01-01"}})
+                  :db-after :max-tx)]
+        (f conn (:db/id (d/entity (d/db conn) [:emp/name "Bob"])) t))
+      (finally (d/release conn)))))
+
+(deftest a-restated-value-is-in-history
+  (with-bob
+    (fn [conn bob t1]
+      (let [t2 (salary-at! conn bob 50000 #inst "2024-07-01")
+            db (d/db conn)]
+        (is (= [[50000 t1 true] [50000 t2 true]] (salary-history db bob))
+            "both assertions, and no retraction: the value never changed")
+        (is (= (:hash db) (every-assertion-once db)))
+        (testing "each time finds the assertion that was current then"
+          (is (= [[50000 t1]] (mapv (juxt :v :tx) (d/datoms (d/as-of db t1) :eavt bob :emp/salary))))
+          (is (= [[50000 t2]] (mapv (juxt :v :tx) (d/datoms (d/as-of db t2) :eavt bob :emp/salary)))))
+        (let [t3 (salary-at! conn bob 60000 #inst "2024-10-01")
+              db (d/db conn)]
+          (is (= [[50000 t1 true] [50000 t2 true] [50000 t3 false] [60000 t3 true]]
+                 (sort-by (juxt second first) (salary-history db bob)))
+              "a later change retracts it once")
+          (is (= [60000] (mapv :v (d/datoms (d/as-of db t3) :eavt bob :emp/salary))))
+          (is (= (:hash db) (every-assertion-once db))))))))
+
+;; What several writes of one transaction leave of a value held before it. The
+;; value is one assertion however often it is written, and it is retracted only
+;; if the transaction ends without it.
+(deftest a-value-written-repeatedly-in-one-transaction
+  (doseq [[label writes current history]
+          [["twice" [[:db/add 50000] [:db/add 50000]]
+            50000 #{[50000 :before true] [50000 :tx true]}]
+           ["retracted, then asserted" [[:db/retract 50000] [:db/add 50000]]
+            50000 #{[50000 :before true] [50000 :tx true]}]
+           ["asserted, retracted, asserted" [[:db/add 50000] [:db/retract 50000] [:db/add 50000]]
+            50000 #{[50000 :before true] [50000 :tx true]}]
+           ["changed and changed back" [[:db/add 50000] [:db/add 60000] [:db/add 50000]]
+            50000 #{[50000 :before true] [50000 :tx true] [60000 :tx true] [60000 :tx false]}]
+           ["asserted, then retracted" [[:db/add 50000] [:db/retract 50000]]
+            nil #{[50000 :before true] [50000 :tx true] [50000 :tx false]}]]]
+    (testing label
+      (with-bob
+        (fn [conn bob t1]
+          (let [db (:db-after (d/transact conn {:tx-data (mapv (fn [[op v]] [op bob :emp/salary v]) writes)
+                                                :tx-meta {:db.valid/from #inst "2024-07-01"}}))
+                t2 (:max-tx db)
+                value (fn [db] (:v (first (d/datoms db :eavt bob :emp/salary))))]
+            (is (= current (value db)))
+            (is (= history (set (map (fn [[v tx added]] [v ({t1 :before t2 :tx} tx) added])
+                                     (salary-history db bob)))))
+            (is (= (:hash db) (every-assertion-once db)))
+            (testing "stays so after later writes, also through a dump"
+              (let [t3 (salary-at! conn bob 50000 #inst "2024-08-01")
+                    _ (salary-at! conn bob 70000 #inst "2024-09-01")
+                    db (d/db conn)
+                    dump (str (fs/temp-store-path! "datahike-restated-value-"))
+                    target (pss-conn)]
+                (is (= (:hash db) (every-assertion-once db)))
+                (is (= [50000 current 50000 70000] (mapv #(value (d/as-of db %)) [t1 t2 t3 (inc t3)])))
+                (try
+                  (m/export-db db dump {:history? true})
+                  (m/import-db target dump)
+                  (let [db (d/db target)
+                        bob (:db/id (d/entity db [:emp/name "Bob"]))
+                        txs (sort (map second (filter last (salary-history db bob))))]
+                    (is (= (if current [50000 50000 50000 70000] [50000 50000 70000])
+                           (mapv #(value (d/as-of db %)) txs))
+                        "at each transaction that wrote a salary"))
+                  (finally (d/release target)))))))))))
+
+(deftest a-recorded-retraction-stays
+  (testing "datoms that carry another transaction's id are stored as given"
+    (with-bob
+      (fn [conn bob t1]
+        (d/transact conn [{:emp/name "Eve" :emp/salary 1}])
+        (let [tx (inc t1)
+              db (:db-after (d/transact conn [(dd/datom bob :emp/salary 50000 tx false)
+                                              (dd/datom bob :emp/salary 50000 tx true)]))]
+          (is (contains? (set (salary-history db bob)) [50000 tx false])))))))
+
+(deftest a-history-cutoff-keeps-the-restated-value
+  (testing "the cutoff removes the first assertion; the second is the current
+            value and has to stay in history, or an export with history
+            leaves the value out"
+    (with-bob
+      (fn [conn bob _]
+        (Thread/sleep 20)
+        (let [cutoff (java.util.Date.)
+              _ (Thread/sleep 20)
+              t2 (salary-at! conn bob 50000 #inst "2024-07-01")
+              _ (d/transact conn [[:db.history.purge/before cutoff]])
+              db (d/db conn)
+              dump (str (fs/temp-store-path! "datahike-restated-value-"))
+              target (pss-conn)]
+          (is (= [50000] (mapv :v (d/datoms db :eavt bob :emp/salary))))
+          (is (= [[50000 t2 true]] (salary-history db bob)))
+          (is (= (:hash db) (every-assertion-once db)))
+          (try
+            (m/export-db db dump {:history? true})
+            (m/import-db target dump)
+            (is (= #{["Bob" 50000]}
+                   (d/q '[:find ?n ?s :where [?e :emp/name ?n] [?e :emp/salary ?s]]
+                        (d/db target))))
+            (finally (d/release target))))))))
