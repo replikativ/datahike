@@ -20,6 +20,17 @@ When something is added, it's typically marked *Experimental*. When the API cont
   are not repaired, but writing the value once more records it.
   (0.8.NNNN, [#1310])
 
+- **Purge erases values from every row of a Stratum index** — a purge ended the
+  current row of a `:valid-time` index as a retraction does, so the purged value
+  stayed in that row and in the rows of past windows, and queries over past
+  windows still returned it. The purge of a value that was no longer current did
+  not reach the index at all. Now the value is gone from all rows of the entity
+  and from the dictionary of a string column. Values purged by an earlier version
+  stay in existing indexes. Other index types can implement the optional protocol
+  `ISecondaryPurge`; see
+  [Purge propagation](doc/secondary-indices.md#purge-propagation).
+  (0.8.NNNN, [#PURGEPR])
+
 - **Compiles next to `replikativ/logging` 0.1.5** — since 0.8.2041, loading
   Datahike in an application that brings that version failed with `Method code
   too large!`. The writer's loops now stay well below the JVM's limit, and
