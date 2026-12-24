@@ -6,6 +6,64 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **Full-text search finds the parts of identifiers** — a Scriptum index declared
+  with `:analyzer :identifiers` in its `:db.secondary/config` finds `timeout_sec`
+  and `setTimeout` for `timeout`. Other indexes are unchanged. The Scriptum adapter
+  now also works in a GraalVM native image, with Scriptum 0.1.34 or later. See
+  [Scriptum Config](doc/secondary-indices.md#scriptum-config).
+  (0.8.NNNN, [#1314])
+
+- **An open database with `:fuse-index-roots?` keeps its index roots** — such a
+  root is only in the commit record, not in the store under its own address, but
+  an open database held it by a soft reference after a commit. When the garbage
+  collector took it and the node cache no longer had it, reads and transactions
+  failed with "Node not found in storage" until the database was opened again.
+  Nothing was lost in the store. Large transactions with a small
+  `:store-cache-size` made this likely, and native images more so.
+  (0.8.NNNN, [#1313])
+
+- **Repeated valid-time values are kept in history** — writing an unchanged
+  value again, for a cardinality-one attribute of a secondary index with
+  `:valid-time true`, moved the current value to the new transaction but did not
+  record it in history. After a `:db.history.purge/before` between the two
+  writes, the value was still current but missing from `d/history`, and an
+  export with `:history? true` left it out. Now history holds both writes, and
+  `:tx-data` reports the new one without a retraction. `d/as-of` returns the
+  value with its latest write, so `d/valid-at` on top of it uses that write's
+  window; see [Valid time](doc/valid_time.md#querying-at-a-valid-time) for
+  querying all of them. Several writes of such an attribute in one transaction
+  are recorded as their net effect, as for other attributes. Existing databases
+  are not repaired, but writing the value once more records it.
+  (0.8.NNNN, [#1310])
+
+- **Purge erases text from the files of a Scriptum index** — a purged value was no
+  longer found by a search, but its text stayed in a Lucene segment that the
+  current index still used, so `d/gc-storage` could not remove it. Now a
+  transaction with a purge rewrites the segments that hold deleted documents,
+  which can take a while on a large index; other transactions are unchanged. Text
+  left by earlier purges goes with the next one. Needs Scriptum 0.1.33. A vector in
+  a Proximum index still stays in its files after a purge; the documentation now
+  says so. See [Purge propagation](doc/secondary-indices.md#purge-propagation).
+  (0.8.NNNN, [#1312])
+
+- **Purge erases values from every row of a Stratum index** — a purge ended the
+  current row of a `:valid-time` index as a retraction does, so the purged value
+  stayed in that row and in the rows of past windows, and queries over past
+  windows still returned it. The purge of a value that was no longer current did
+  not reach the index at all. Now the value is gone from all rows of the entity
+  and from the dictionary of a string column. Values purged by an earlier version
+  stay in existing indexes. Other index types can implement the optional protocol
+  `ISecondaryPurge`; see
+  [Purge propagation](doc/secondary-indices.md#purge-propagation).
+  (0.8.NNNN, [#1311])
+
+- **Stratum 0.3.90** — use at least this version for a `:valid-time` index.
+  Before, each update of an entity also repeated its rows that were already
+  superseded, so that the index grew quickly and a query on it could return an
+  entity several times. The cost of a write also grew with the square of the
+  number of rows when the index covers a string attribute; now it grows linearly.
+  Indexes that already hold repeated rows are not repaired. (0.8.NNNN, [#1311])
+
 - **A rule or `or-join` with a filter keeps its condition wherever it runs** —
   the planner put the steps of a rule body or an `or` branch in order as if the
   clauses written before it had already run, and could then run it before them.
@@ -2025,6 +2083,11 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1303]: https://github.com/replikativ/datahike/pull/1303
 [#1304]: https://github.com/replikativ/datahike/pull/1304
 [#1307]: https://github.com/replikativ/datahike/pull/1307
+[#1310]: https://github.com/replikativ/datahike/pull/1310
+[#1311]: https://github.com/replikativ/datahike/pull/1311
+[#1312]: https://github.com/replikativ/datahike/pull/1312
+[#1313]: https://github.com/replikativ/datahike/pull/1313
+[#1314]: https://github.com/replikativ/datahike/pull/1314
 [#1299]: https://github.com/replikativ/datahike/pull/1299
 [#1298]: https://github.com/replikativ/datahike/pull/1298
 [#1291]: https://github.com/replikativ/datahike/pull/1291

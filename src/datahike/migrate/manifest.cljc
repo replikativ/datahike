@@ -454,6 +454,18 @@
 ;; ---------------------------------------------------------------------------
 ;; same-transaction pairs
 
+(defn- leaves-another-value?
+  "Does transaction `tx` assert another value for the entity and attribute of
+   `k` and not take it back?"
+  [db ^datahike.datom.Datom k tx]
+  (let [same?  (fn [^datahike.datom.Datom x ^datahike.datom.Datom y]
+                 (zero? (d/compare-value (.-v x) (.-v y))))
+        others (filter #(and (= tx (d/datom-tx %)) (not (same? k %)))
+                       (dbu/temporal-datoms db :eavt [(.-e k) (.-a k)]))
+        gone   (remove d/datom-added others)]
+    (boolean (some (fn [x] (not-any? #(same? x %) gone))
+                   (filter d/datom-added others)))))
+
 (defn- net-run
   "One `[e a v]`'s history records, in transaction order, with every
    same-transaction pair replaced by its net effect and every retraction of an
@@ -464,7 +476,14 @@
   ;; transaction order, independent of the physical index comparator.
   (let [events (partition-by d/datom-tx (sort-by d/datom-tx run))
         pair?  (fn [event] (and (some d/datom-added event) (some (complement d/datom-added) event)))
-        ^datahike.datom.Datom k (first run)]
+        ^datahike.datom.Datom k (first run)
+        ;; Can the value have been there after `event` and be asserted again? Only
+        ;; for a cardinality-one valid-time attribute not left with another value.
+        restatable? (fn [event]
+                      (and db
+                           (dbu/vt-mode-attr? db (.-a k))
+                           (not (dbu/multival? db (.-a k)))
+                           (not (leaves-another-value? db k (d/datom-tx (first event))))))]
     (loop [events events, present? false, out []]
       (if-let [event (first events)]
         (if (pair? event)
@@ -475,8 +494,10 @@
                                     (some (fn [^datahike.datom.Datom c]
                                             (zero? (d/compare-value (.-v k) (.-v c))))
                                           (dbi/search db [(.-e k) (.-a k) (.-v k)])))
-                        ;; another pair: nothing settles it, taken as unchanged
-                        (pair? nxt) present?
+                        ;; another pair, or an assertion that may repeat the
+                        ;; value: nothing settles it, taken as unchanged
+                        (or (pair? nxt)
+                            (and (d/datom-added (first nxt)) (restatable? event))) present?
                         ;; a lone retraction needs the value there, a lone
                         ;; assertion needs it gone
                         :else (not (d/datom-added (first nxt))))]
@@ -516,8 +537,10 @@
    absent), or, when nothing follows, whether the current index holds it. So
    the dump is written without pairs: one assertion, one retraction, or nothing.
 
-   Only a pair followed directly by another pair is a guess, taken as having
-   left the value as it found it.
+   Two cases are a guess, taken as having left the value as it found it: a pair
+   followed directly by another pair, and, for a cardinality-one valid-time
+   attribute, one followed by an assertion, which may repeat a value that is
+   still there. (Not if the transaction left the attribute with another value.)
 
    A retraction of a value that is absent at that point is left out too. A
    history can hold one without the assertion before it: an attribute narrowed

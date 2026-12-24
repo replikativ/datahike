@@ -5,6 +5,7 @@
    the immutable Scriptum snapshot address stored in the Datahike root."
   (:require
    [clojure.core.async :as async]
+   [datahike.datom]
    [datahike.index.audit :as audit]
    [datahike.index.entity-set :as es]
    [datahike.index.secondary :as sec]
@@ -12,7 +13,47 @@
    [datahike.migrate.fs :as fs]
    [konserve.memory :refer [new-mem-store]]
    [replikativ.logging :as log]
-   [scriptum.core :as sc]))
+   [scriptum.core :as sc])
+  (:import
+   [datahike.datom Datom]
+   [org.apache.lucene.analysis Analyzer Analyzer$TokenStreamComponents LowerCaseFilter TokenStream]
+   [org.apache.lucene.analysis.core FlattenGraphFilter]
+   [org.apache.lucene.analysis.miscellaneous WordDelimiterGraphFilter]
+   [org.apache.lucene.analysis.standard StandardAnalyzer StandardTokenizer]))
+
+(def ^:private word-parts
+  (bit-or WordDelimiterGraphFilter/GENERATE_WORD_PARTS
+          WordDelimiterGraphFilter/GENERATE_NUMBER_PARTS
+          WordDelimiterGraphFilter/SPLIT_ON_CASE_CHANGE
+          WordDelimiterGraphFilter/SPLIT_ON_NUMERICS
+          WordDelimiterGraphFilter/PRESERVE_ORIGINAL))
+
+(defn- identifier-analyzer
+  "Lucene's standard words, and the parts of those that are identifiers: `timeout`
+   and `sec` for `timeout_sec` or `timeoutSec`. An index stores no token graphs,
+   so they are flattened for it, but not for a query."
+  ^Analyzer [index?]
+  (proxy [Analyzer] []
+    (createComponents [_field]
+      (let [tokenizer (StandardTokenizer.)
+            parts (WordDelimiterGraphFilter. ^TokenStream tokenizer (int word-parts) nil)
+            ^TokenStream parts (if index? (FlattenGraphFilter. parts) parts)]
+        (Analyzer$TokenStreamComponents. tokenizer (LowerCaseFilter. parts))))))
+
+(def ^:private analyzers
+  "The ways to split text into words, by their name in `:db.secondary/config`."
+  {:standard {:index (StandardAnalyzer.) :query (StandardAnalyzer.)}
+   :identifiers {:index (identifier-analyzer true) :query (identifier-analyzer false)}})
+
+(defn- analyzer ^Analyzer [config use]
+  (get-in analyzers [(:analyzer config :standard) use]))
+
+(defn- validate-analyzer! [{:keys [analyzer] :or {analyzer :standard}}]
+  (when-not (contains? analyzers analyzer)
+    (throw (ex-info (str "Unknown :analyzer for a Scriptum index: " (pr-str analyzer))
+                    {:type :secondary/unknown-scriptum-analyzer
+                     :analyzer analyzer
+                     :expected (set (keys analyzers))}))))
 
 (defn- scriptum-key-map-failure-reason [key-map]
   (cond
@@ -52,17 +93,17 @@
 (defn- doc-key [eid a value-hash]
   (str eid "|" (attr-name a) "|" value-hash))
 
-(defn- query->lucene [{:keys [query field fields] :as query-spec}]
+(defn- query->lucene [config {:keys [query field fields] :as query-spec}]
   (cond
     (instance? org.apache.lucene.search.Query query) query
     (= :all query) :all
-    (and field (string? query)) (sc/text-query field query)
+    (and field (string? query)) (sc/text-query field query (analyzer config :query))
     (and (seq fields) (string? query))
-    (sc/multi-field-query (map attr-name fields) query)
+    (sc/multi-field-query (map attr-name fields) query (analyzer config :query))
     :else (throw (ex-info "Invalid scriptum query-spec" {:spec query-spec}))))
 
-(defn- filtered-lucene-query [query-spec entity-filter]
-  (let [query (query->lucene query-spec)]
+(defn- filtered-lucene-query [config query-spec entity-filter]
+  (let [query (query->lucene config query-spec)]
     (if entity-filter
       (let [eids (vec (es/entity-bitset-seq entity-filter))]
         {:query (sc/bool-query
@@ -102,11 +143,11 @@
 
 (defn- reduce-matching-results
   "Reduce one logical, pre-filtered candidate stream without materializing it."
-  [snapshot attrs query-spec entity-filter limit rf init]
+  [snapshot config attrs query-spec entity-filter limit rf init]
   (if-not snapshot
     init
     (let [{:keys [query query-id]}
-          (filtered-lucene-query query-spec entity-filter)]
+          (filtered-lucene-query config query-spec entity-filter)]
       (if-let [limit (or limit (:limit query-spec))]
         (reduce-result-candidates
          attrs rf init
@@ -127,9 +168,9 @@
               acc
               (recur (:continuation page) acc))))))))
 
-(defn- matching-results [snapshot attrs query-spec entity-filter limit]
+(defn- matching-results [snapshot config attrs query-spec entity-filter limit]
   (persistent!
-   (reduce-matching-results snapshot attrs query-spec entity-filter limit
+   (reduce-matching-results snapshot config attrs query-spec entity-filter limit
                             conj! (transient []))))
 
 (declare make-scriptum-index)
@@ -163,6 +204,7 @@
             (sc/begin-generation
              store cache base-address
              {:store-id store-id
+              :analyzer (analyzer config :index)
               :logical-name (str (or (::sec/index-ident config) :scriptum))
               :workspace-id (str (when-let [attempt (::sec/build-attempt config)]
                                    (str attempt "-"))
@@ -173,12 +215,12 @@
         generation)))
 
 (defrecord TransientScriptumIndex [generation* source-index attrs config store
-                                   cache store-id dirty? frozen?
+                                   cache store-id dirty? purged? frozen?
                                    source-reserved?]
   sec/ISecondaryIndex
   (-search [_ query-spec entity-filter]
     (if-let [generation @generation*]
-      (let [{:keys [query]} (filtered-lucene-query query-spec entity-filter)
+      (let [{:keys [query]} (filtered-lucene-query config query-spec entity-filter)
             results (sc/search generation query
                                {:limit (or (:limit query-spec) 1000)})
             bitset (es/entity-bitset)]
@@ -194,7 +236,7 @@
   (-can-order? [_ _ direction] (= :desc direction))
   (-slice-ordered [_ query-spec entity-filter _ _ limit]
     (if-let [generation @generation*]
-      (let [{:keys [query]} (filtered-lucene-query query-spec entity-filter)
+      (let [{:keys [query]} (filtered-lucene-query config query-spec entity-filter)
             results (sc/search generation query
                                {:limit (or limit 1000)})]
         (into []
@@ -211,9 +253,9 @@
   sec/ITransientSecondaryIndex
   (-as-transient [this] this)
   (-transact! [_ {:keys [datom added? value-hash secondary-only?]}]
-    (let [eid (.-e datom)
-          attr (.-a datom)
-          value (.-v datom)
+    (let [eid (.-e ^Datom datom)
+          attr (.-a ^Datom datom)
+          value (.-v ^Datom datom)
           value-hash (or value-hash (sec/secondary-only-hash value))
           key (doc-key eid attr value-hash)
           _ (when (and added? secondary-only? (not (string? value)))
@@ -239,6 +281,8 @@
       (if-not @dirty?
         source-index
         (let [generation @generation*]
+          (when @purged?
+            (sc/expunge-deletes! generation))
           (let [[address snapshot hold]
                 (seal-generation-view! generation store cache
                                        "datahike-secondary-generation")
@@ -270,6 +314,13 @@
       (finally
         (when source-reserved?
           (publication/-release-derivation! source-index)))))
+
+  sec/ISecondaryPurge
+  (-purge! [this tx-report]
+    ;; A delete only marks the document. A value replaced earlier is in no
+    ;; document any more, but as a marked one possibly still in a segment.
+    (sec/-transact! this (assoc tx-report :added? false))
+    (reset! purged? true))
 
   sec/ISecondaryHashAddressable
   (-sec-value-by-hash [_ attr eid value-hash]
@@ -325,19 +376,19 @@
       sec/ISecondaryIndex
       (-search [_ query-spec entity-filter]
         (reduce-matching-results
-         snapshot attrs query-spec entity-filter nil
+         snapshot config attrs query-spec entity-filter nil
          (fn [bitset {:keys [entity-id]}]
            (es/entity-bitset-add! bitset entity-id)
            bitset)
          (es/entity-bitset)))
       (-estimate [_ query-spec]
         (if snapshot
-          (sc/count-store-snapshot snapshot (query->lucene query-spec))
+          (sc/count-store-snapshot snapshot (query->lucene config query-spec))
           0))
       (-can-order? [_ _ direction] (= :desc direction))
       (-slice-ordered [_ query-spec entity-filter _ _ limit]
         (mapv #(select-keys % [:entity-id :score])
-              (matching-results snapshot attrs query-spec entity-filter
+              (matching-results snapshot config attrs query-spec entity-filter
                                 (or limit 1000))))
       (-indexed-attrs [_] attrs)
       (-transact [this tx-report]
@@ -354,7 +405,7 @@
           (try
             (->TransientScriptumIndex
              (atom nil) this attrs config store cache store-id (atom false)
-             (atom false) reserved?)
+             (atom false) (atom false) reserved?)
             (catch Throwable failure
               (when reserved? (publication/-release-derivation! this))
               (throw failure)))))
@@ -369,7 +420,7 @@
           {:candidates [] :precision :recheck :recall :complete
            :ordering :none :exhausted? true :continuation nil
            :stop-reason :source-exhausted}
-          (let [{:keys [query query-id]} (filtered-lucene-query query-spec entity-filter)
+          (let [{:keys [query query-id]} (filtered-lucene-query config query-spec entity-filter)
                 ;; Scriptum owns native option semantics. Datahike owns paging,
                 ;; filter identity and the stored fields needed for rechecks.
                 opts (merge {:order :doc-id}
@@ -501,6 +552,7 @@
  :scriptum
  {:create
   (fn [config _db]
+    (validate-analyzer! config)
     (let [provided-store (::sec/store config)
           store (or provided-store (new-mem-store (atom {}) {:sync? true}))
           store-id (or (::sec/store-id config) (random-uuid))
