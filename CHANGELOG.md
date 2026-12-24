@@ -6,6 +6,10 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **`d/datoms`, `d/seek-datoms`, `d/rseek-datoms` and `d/index-range` keep index
+  order on `d/as-of` and `d/since`** — they returned the right datoms in arbitrary
+  order. The current database and `d/history` were not affected. (0.8.NNNN, [#TODO])
+
 - **An entity in a Stratum index need not have every indexed attribute** — after the
   first batch, a transaction failed with `append! requires values for all columns` if
   one of its new entities lacked an attribute of the index. Fixed in Stratum 0.3.91.

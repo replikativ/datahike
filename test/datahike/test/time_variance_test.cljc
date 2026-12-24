@@ -523,6 +523,40 @@
                           (d/as-of @conn 42)))
     (d/release conn)))
 
+(deftest-async a-view-is-read-in-index-order
+  ;; Assembling an as-of or since view lost the order of the index.
+  (let [cfg (-> cfg-template
+                (assoc-in [:store :id] #uuid "71000000-0000-0000-0000-000000000008")
+                (assoc :initial-tx [{:db/ident :n :db/valueType :db.type/long :db/index true
+                                     :db/cardinality :db.cardinality/one}
+                                    {:db/ident :m :db/valueType :db.type/long :db/index true
+                                     :db/cardinality :db.cardinality/many}]))
+        conn (<! (du/setup-db-async cfg))
+        t0 (:max-tx @conn)
+        _ (<! (d/transact! conn (vec (for [i (range 12)]
+                                       {:db/id (+ 100 i) :n (mod (* 7 i) 12) :m [i (- i) 50]}))))
+        then @conn
+        _ (<! (d/transact! conn (vec (for [i (range 0 12 2)] {:db/id (+ 100 i) :n (+ 20 i)}))))
+        _ (<! (d/transact! conn [[:db/retract 103 :m 50]]))
+        as-of (d/as-of @conn (:max-tx then))
+        since (d/since @conn t0)
+        fields (fn [datoms] (mapv (juxt :e :a :v :tx) datoms))
+        reads {"datoms, eavt"       #(d/datoms % :eavt)
+               "datoms, aevt"       #(d/datoms % :aevt :n)
+               "datoms, avet"       #(d/datoms % :avet :m)
+               "seek-datoms, eavt"  #(d/seek-datoms % :eavt 103)
+               "seek-datoms, avet"  #(d/seek-datoms % :avet :n 5)
+               "rseek-datoms, eavt" #(d/rseek-datoms % :eavt 108)
+               "rseek-datoms, aevt" #(d/rseek-datoms % :aevt :n 105)
+               "rseek-datoms, avet" #(d/rseek-datoms % :avet :n 5)
+               "index-range"        #(d/index-range % {:attrid :n :start 2 :end 30})}
+        ours (fn [datoms] (filterv #(<= 100 (first %) 111) (fields datoms)))]
+    (doseq [[name read] reads]
+      (testing name
+        (is (= (fields (read then)) (fields (read as-of))) "as-of: like the database at that time")
+        (is (= (ours (read @conn)) (ours (read since))) "since the first transaction: like the current one")))
+    (d/release conn)))
+
 (deftest-async a-lookup-by-transaction-in-a-view
   ;; An as-of or since view is assembled from all datoms of an attribute. The
   ;; lookup took only those of the given transaction, so it missed that a later
