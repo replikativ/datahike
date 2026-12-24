@@ -13,8 +13,8 @@ When something is added, it's typically marked *Experimental*. When the API cont
   on several entities, a value of an attribute outside the index, an attribute that
   some entities lack, keywords in `:find`, and integers, which could come back as
   doubles. The index now answers only what it can answer, and the ordinary path
-  takes the rest, which can be slower. It needs declared value types, and a value in
-  every indexed entity for each indexed attribute of the query. (0.8.NNNN, [#1317])
+  takes the rest, which can be slower. Every attribute of the query must be in the
+  index, have a declared value type, and have a value in every indexed entity. (0.8.NNNN, [#1317])
 
 - **A Stratum index holds no value where an entity has none** — a missing number in
   the first batch of an index was stored as 0. Queries through `d/q` no longer

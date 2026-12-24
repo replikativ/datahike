@@ -205,16 +205,17 @@
                                 (fn [& args] (swap! calls inc) (apply f args))]
                     (is (= (set (o/q query db)) (planner query db)) (pr-str query)))
                   (pos? @calls)))]
-    (testing "covered, with a predicate or a value, and with filters the index does not hold"
+    (testing "every attribute is in the index"
       (doseq [query '[[:find (min ?x) :where [?e :sal ?x]]
                       [:find ?d (max ?x) :where [?e :sal ?x] [?e :dept ?d]]
                       [:find ?e (sum ?x) :where [?e :sal ?x] [?e :dept "x"]]
-                      [:find (min ?x) :where [?e :sal ?x] [?e :kind :a]]
-                      [:find (min ?x) :where [?e :sal ?x] [?e :nm _]]
+                      [:find (min ?x) :where [?e :sal ?x] [?e :kind :a]]]]
+        (is (used? query complete) (pr-str query))))
+    (testing "an attribute outside the index, or that some row lacks; a second entity; a keyword as the answer"
+      (doseq [query '[[:find (min ?x) :where [?e :sal ?x] [?e :nm _]]
                       [:find (min ?x) :where [?e :sal ?x] [?e :nm "1"]]
                       [:find (max ?x) :where [?e :sal ?x] [?e :tag 1]]]]
-        (is (used? query complete) (pr-str query))))
-    (testing "an attribute that some row lacks, a second entity, a keyword as the answer"
+        (is (not (used? query complete)) (pr-str query)))
       (is (not (used? '[:find (min ?l) :where [?e :lvl ?l]] sparse)))
       (is (not (used? '[:find (min ?x) :where [?e :sal ?x] [?f :lvl 11]] complete)))
       (is (not (used? '[:find ?k (min ?x) :where [?e :sal ?x] [?e :kind ?k]] complete))))))

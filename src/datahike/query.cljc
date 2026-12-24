@@ -6395,24 +6395,6 @@
       'clojure.core/<= :<=, 'clojure.core/= :=, 'clojure.core/not= :!=}))
 
 #?(:clj
-   (defn- execute-filter-pattern-via-pss
-     "The entities that match a pattern on an attribute the secondary index does
-      not hold, as a bitset: those with the value `:v-ground`, or with any value
-      if there is none."
-     [db sub-op]
-     (let [attr (or (:attr sub-op) (get-in sub-op [:schema-info :attr]))
-           v-ground (:v-ground sub-op)
-           datoms (di/-slice (get db :aevt)
-                             (dbu/components->pattern db :aevt [attr] const/e0 const/tx0)
-                             (dbu/components->pattern db :aevt [attr] const/emax const/txmax)
-                             :aevt)
-           bs (es/entity-bitset)]
-       (doseq [^datahike.datom.Datom d datoms]
-         (when (or (nil? v-ground) (a= v-ground (.-v d)))
-           (es/entity-bitset-add! bs (.-e d))))
-       bs)))
-
-#?(:clj
    (defn- resolve-stratum-fn
      "Lazily resolve a var from datahike.index.secondary.stratum and deref it.
       Returns the value (fn or data) or nil if stratum is not on the classpath."
@@ -6484,9 +6466,9 @@
                          (assoc types (attr-col-key attr) type)
                          (reduced nil))
 
-                       ;; an ident or lookup ref is resolved elsewhere
-                       (and (= :db.type/ref type) (some? v) (not (integer? v))) (reduced nil)
-                       :else types)))
+                       ;; An attribute the index does not hold takes a scan of the
+                       ;; primary index, and the ordinary path makes better use of it.
+                       :else (reduced nil))))
                  {:eid :db.type/ref}
                  sub-ops)))))
 
@@ -6542,9 +6524,8 @@
 #?(:clj
    (defn- try-secondary-index-aggregate
      "Path 1: Push aggregate directly to a secondary index (e.g. stratum).
-      Supports partial coverage: uncovered filter patterns are resolved via PSS
-      to produce a RoaringBitmap entity-filter. Predicates on covered columns are
-      translated to stratum WHERE clauses.
+      The index must hold every attribute of the query. Predicates on its
+      columns are translated to stratum WHERE clauses.
       Returns result tuples or nil if not applicable."
      [db plan find-elements]
      (try
@@ -6666,34 +6647,10 @@
                      types (when (and all-find-attrs-covered? dup-safe?)
                              (index-column-types
                               db plan sub-ops indexed-attrs resolve-attr attr-col-key
-                              #(:count (first (col-agg-fn best-idx {:agg [[:count]]} nil)))))]
+                              ;; a columnar index has its row count at hand
+                              #(sec/-estimate best-idx nil)))]
                  (when (and types (index-aggregates-answerable? find-elements var->col types))
-                   ;; Split sub-ops: covered (in index) vs uncovered (need PSS)
-                   (let [covered-ops (filterv (fn [sub-op]
-                                                (let [a (resolve-attr (or (:attr sub-op) (get-in sub-op [:schema-info :attr])))]
-                                                  (or (nil? a) (contains? indexed-attrs a))))
-                                              sub-ops)
-                         uncovered-filter-ops (filterv (fn [sub-op]
-                                                         (let [a (resolve-attr (or (:attr sub-op) (get-in sub-op [:schema-info :attr])))]
-                                                           ;; with a value or without: a pattern
-                                                           ;; also asks that the entity has one
-                                                           (and a (not (contains? indexed-attrs a)))))
-                                                       sub-ops)
-                         ;; Execute uncovered filter patterns via PSS → RoaringBitmap
-                         entity-filter (when (seq uncovered-filter-ops)
-                                         (reduce (fn [acc sub-op]
-                                                   ;; One full attribute scan per
-                                                   ;; uncovered op, and this whole
-                                                   ;; path ran with no way to
-                                                   ;; interrupt it.
-                                                   (qcancel/check!)
-                                                   (let [bs (execute-filter-pattern-via-pss db sub-op)]
-                                                     (if acc
-                                                       (es/entity-bitset-and acc bs)
-                                                       bs)))
-                                                 nil
-                                                 uncovered-filter-ops))
-                         group-keys (vec (keep (fn [fe]
+                   (let [group-keys (vec (keep (fn [fe]
                                                  (when-not (instance? Aggregate fe)
                                                    (get var->col (.-symbol ^Variable fe))))
                                                find-elements))
@@ -6712,7 +6669,7 @@
                          ;; Convert keyword ground values to strings to match stratum's
                          ;; dict-encoded column storage (keywords stored via str)
                          where-equality (vec (keep (fn [sub-op]
-                                                     ;; `some?`, not truthiness — see uncovered-filter-ops
+                                                     ;; `some?`: a ground `false` is a value
                                                      (when-some [v-ground (:v-ground sub-op)]
                                                        (let [a (resolve-attr (or (:attr sub-op) (get-in sub-op [:schema-info :attr])))]
                                                          (when (contains? indexed-attrs a)
@@ -6779,7 +6736,7 @@
                          query-spec (cond-> {:agg stratum-aggs}
                                       (seq group-keys) (assoc :group group-keys)
                                       (seq where-constraints) (assoc :where where-constraints))
-                         result-maps (col-agg-fn best-idx query-spec entity-filter)
+                         result-maps (col-agg-fn best-idx query-spec nil)
                          col-agg-adapter (resolve-stratum-fn 'columnar-aggregate-from-maps)
                          ;; without a group the index answers for no rows too;
                          ;; a grouped count-distinct has no row count
