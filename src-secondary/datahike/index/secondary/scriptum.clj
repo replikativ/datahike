@@ -173,7 +173,7 @@
         generation)))
 
 (defrecord TransientScriptumIndex [generation* source-index attrs config store
-                                   cache store-id dirty? frozen?
+                                   cache store-id dirty? purged? frozen?
                                    source-reserved?]
   sec/ISecondaryIndex
   (-search [_ query-spec entity-filter]
@@ -239,6 +239,8 @@
       (if-not @dirty?
         source-index
         (let [generation @generation*]
+          (when @purged?
+            (sc/expunge-deletes! generation))
           (let [[address snapshot hold]
                 (seal-generation-view! generation store cache
                                        "datahike-secondary-generation")
@@ -270,6 +272,13 @@
       (finally
         (when source-reserved?
           (publication/-release-derivation! source-index)))))
+
+  sec/ISecondaryPurge
+  (-purge! [this tx-report]
+    ;; A delete only marks the document. A value replaced earlier is in no
+    ;; document any more, but as a marked one possibly still in a segment.
+    (sec/-transact! this (assoc tx-report :added? false))
+    (reset! purged? true))
 
   sec/ISecondaryHashAddressable
   (-sec-value-by-hash [_ attr eid value-hash]
@@ -354,7 +363,7 @@
           (try
             (->TransientScriptumIndex
              (atom nil) this attrs config store cache store-id (atom false)
-             (atom false) reserved?)
+             (atom false) (atom false) reserved?)
             (catch Throwable failure
               (when reserved? (publication/-release-derivation! this))
               (throw failure)))))
