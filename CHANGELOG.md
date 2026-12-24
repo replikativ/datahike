@@ -6,6 +6,13 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **Full-text search finds the parts of identifiers** — a Scriptum index declared
+  with `:analyzer :identifiers` in its `:db.secondary/config` finds `timeout_sec`
+  and `setTimeout` for `timeout`. Other indexes are unchanged. The Scriptum adapter
+  now also works in a GraalVM native image, with Scriptum 0.1.34 or later. See
+  [Scriptum Config](doc/secondary-indices.md#scriptum-config).
+  (0.8.NNNN, [#1314])
+
 - **An open database with `:fuse-index-roots?` keeps its index roots** — such a
   root is only in the commit record, not in the store under its own address, but
   an open database held it by a soft reference after a commit. When the garbage
@@ -2068,6 +2075,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1311]: https://github.com/replikativ/datahike/pull/1311
 [#1312]: https://github.com/replikativ/datahike/pull/1312
 [#1313]: https://github.com/replikativ/datahike/pull/1313
+[#1314]: https://github.com/replikativ/datahike/pull/1314
 [#1299]: https://github.com/replikativ/datahike/pull/1299
 [#1298]: https://github.com/replikativ/datahike/pull/1298
 [#1291]: https://github.com/replikativ/datahike/pull/1291
