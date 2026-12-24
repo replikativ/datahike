@@ -984,3 +984,102 @@
                                 "  query:   " (pr-str query) "\n"
                                 "  engines: " (pr-str base) "\n"
                                 "  oracle:  " (pr-str oracle))))))))
+;; ---------------------------------------------------------------------------
+;; Axis: WHICH SLOT JOINS TWO ENTITY GROUPS.
+;;
+;; Every join above goes through an entity or a value. A pattern has five slots,
+;; and a variable shared by two groups may stand in any of them, as the driving
+;; pattern of its group or as a further one: `[?p :content _ ?tx]` beside
+;; `[?r :pub ?c ?tx]`, or an attribute or `added` variable. The clause order and
+;; the :find vector decide which group produces the join values and whether its
+;; tuples are kept, so both vary independently of the patterns.
+
+(defonce ^:private test-dbs-slots
+  (delay
+    (let [cfg {:store {:backend :memory :id (random-uuid)}
+               :schema-flexibility :write :keep-history? true}
+          _ (d/create-database cfg)
+          conn (d/connect cfg)
+          tx! (fn [tx-data] (:max-tx (:db-after (d/transact conn tx-data))))
+          _ (tx! [{:db/ident :k :db/valueType :db.type/string :db/cardinality :db.cardinality/one
+                   :db/unique :db.unique/identity}
+                  {:db/ident :i :db/valueType :db.type/long :db/cardinality :db.cardinality/one :db/index true}
+                  {:db/ident :s :db/valueType :db.type/long :db/cardinality :db.cardinality/one}
+                  {:db/ident :m :db/valueType :db.type/long :db/cardinality :db.cardinality/many}
+                  {:db/ident :r :db/valueType :db.type/ref :db/cardinality :db.cardinality/one}
+                  ;; points at transactions, so ?tx can also be a value
+                  {:db/ident :at :db/valueType :db.type/ref :db/cardinality :db.cardinality/one}
+                  {:db/ident :b :db/valueType :db.type/boolean :db/cardinality :db.cardinality/one}])
+          t1 (tx! [{:k "a" :i 1 :s 1 :m [1 2] :b true} {:k "b" :i 2 :s 1 :b false}])
+          t2 (tx! [{:k "c" :i 1 :s 3 :m [2 3] :r [:k "a"] :at t1 :b true} {:k "a" :s 2}])
+          t3 (tx! [{:k "d" :i 3 :r [:k "b"] :at t2} [:db/retract [:k "a"] :m 1]
+                   {:k "b" :r [:k "c"] :s 3}])
+          _ (tx! [{:k "e" :i 2 :s 2 :m [1] :at t3} {:k "c" :s 1 :at t2 :b false} {:k "a" :r [:k "e"]}])
+          db @conn]
+      {:txs [t1 t2 t3]
+       :current db
+       :history (d/history db)
+       :as-of (d/as-of db t3)
+       :since (d/since db t1)})))
+
+(defn- all-slots?
+  "Whether a generated query on `view` may have a ?tx input and an attribute
+   variable. Not on as-of and since: both lead to a lookup with a bound
+   transaction in the temporal indices, and there it answers with a value that a
+   later transaction inside the view has replaced. That fault is below the
+   planner, and the relational engine shares it."
+  [view]
+  (contains? #{:current :history} view))
+
+(def ^:private gen-slot-query
+  (gen/let [view (gen/elements [:current :current :history :as-of :since])
+            entities (gen/elements '[[?a ?b] [?a ?b ?c]])
+            patterns (apply gen/tuple
+                            (for [e entities]
+                              (gen/vector
+                               (gen/let [a (gen/frequency [[9 (gen/elements [:k :i :s :m :r :at :b])]
+                                                           [1 (gen/return (if (all-slots? view) '?at :i))]])
+                                         v (gen/frequency [[4 (gen/return '_)]
+                                                           [2 (gen/return (symbol (str e "v")))]
+                                                           [2 (gen/return '?x)]
+                                                           [2 (gen/return (case a :r '?a :at '?tx :b '?op '?x))]])
+                                         tx (gen/frequency [[2 (gen/return '_)]
+                                                            [3 (gen/return '?tx)]
+                                                            [1 (gen/return (symbol (str e "t")))]])
+                                         added (gen/frequency [[5 (gen/return '_)]
+                                                               [2 (gen/return '?op)]])]
+                                 [e a v tx added])
+                               1 2)))
+            clauses (gen/shuffle (vec (distinct (apply concat patterns))))
+            vars (gen/shuffle (vec (distinct (filter #(= \? (first (name %))) (apply concat clauses)))))
+            n-find (gen/choose 1 2)
+            input (gen/elements [nil nil nil :scalar :coll])]
+    {:find (vec (take n-find vars)) :clauses clauses :view view
+     :input (when (and (all-slots? view) (some #{'?tx} vars)) input)}))
+
+(defspec groups-join-through-any-slot
+  {:num-tests (max 200 (quot num-cases 2)) :seed 1721160000042}
+  (prop/for-all [{:keys [find clauses view input]} gen-slot-query]
+                (let [{:keys [txs] :as dbs} @test-dbs-slots
+                      db (get dbs view)
+                      query (vec (concat [:find] find
+                                         (case input :scalar '[:in $ ?tx] :coll '[:in $ [?tx ...]] nil)
+                                         [:where] clauses))
+                      args (case input :scalar [(first txs)] :coll [(subvec txs 0 2)] [])
+                      oracle (run-oracle query db args)
+                      planner (run-engine false query db args {})
+                      ;; The oracle is the reference. The relational engine has
+                      ;; faults of its own on the views: the one in `all-slots?`, and in
+                      ;; a history two entries that differ only in `added`.
+                      base (when (= :current view)
+                             (run-engine true query db args {}))]
+                  (and (is (set? oracle) (str "the oracle has no answer for " (pr-str query)))
+                       (is (= oracle planner)
+                           (str "the planner is wrong on " (pr-str query) " args " (pr-str args)
+                                " view " view
+                                "\n  oracle:  " (pr-str oracle)
+                                "\n  planner: " (pr-str planner)))
+                       (or (nil? base)
+                           (is (= oracle base)
+                               (str "the relational engine is wrong on " (pr-str query)
+                                    " args " (pr-str args) " view " view)))))))

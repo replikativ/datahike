@@ -6,6 +6,25 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **Joins between entities return all rows, and only those that match** — the
+  query planner answered several kinds of queries wrongly, without an error. The
+  relational engine (`*disable-planner*`) was already correct:
+  - Two entities joined only by a transaction or `added` variable gave no rows
+    when that variable stood in a further pattern of the first entity, as in
+    `[:find ?c :where [?p :path "a"] [?p :content _ ?tx] [?r :pub ?c ?tx]]`. It
+    depended on the clause order and on `:find`.
+  - Two or more entities joined to the same variable of another one gave the rows
+    that matched any of them instead of all, as in
+    `[:find ?a :where [?a :age _] [?b :likes ?a] [?c :follows ?a]]`.
+  - On `d/history`, an entity with several patterns lost rows when it was read by
+    a range of an indexed value, as in `[?e :age ?a] [?e :name ?n] [(>= ?a 18)]`,
+    or by the values of another entity.
+  - Two patterns that share an attribute variable could give no rows when a
+    predicate compares the two, as in `[?a ?attr ?x] [?b ?attr ?y] [(not= ?x ?y)]`.
+    It depended on the names of the variables.
+
+  (0.8.NNNN, [#TODO])
+
 - **Full-text search finds the parts of identifiers** — a Scriptum index declared
   with `:analyzer :identifiers` in its `:db.secondary/config` finds `timeout_sec`
   and `setTimeout` for `timeout`. Other indexes are unchanged. The Scriptum adapter

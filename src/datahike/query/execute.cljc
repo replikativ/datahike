@@ -25,7 +25,7 @@
    #?(:cljs [org.replikativ.persistent-sorted-set.btset :refer [BTSet]])
    [datahike.db :as db #?@(:cljs [:refer [AsOfDB SinceDB HistoricalDB FilteredDB]])]
    [replikativ.logging :as log])
-  #?(:cljs (:require-macros [datahike.query.execute :refer [scan-filter scan-filter-temporal emit-tuple check-cancel!]]))
+  #?(:cljs (:require-macros [datahike.query.execute :refer [datom-slot scan-filter scan-filter-temporal emit-tuple check-cancel!]]))
   #?(:clj (:import [datahike.datom Datom]
                    [datahike.db AsOfDB SinceDB HistoricalDB FilteredDB]
                    [org.replikativ.persistent_sorted_set
@@ -977,6 +977,22 @@
 ;; Macros for filter/emit to avoid duplication across loop branches.
 ;; These expand inline, so the JIT sees them as part of the same method.
 
+;; They read a join value through `datom-slot` alone. A slot number is a position
+;; in the pattern, and every position can carry the shared variable of two
+;; groups, so a reader that knows only some of them joins on the wrong field.
+
+(defmacro ^:private datom-slot
+  "The field of datom `d` for pattern position `slot`: 0 e, 1 a, 2 v, 3 tx,
+   4 added. Any other position throws."
+  [d slot]
+  (let [d (with-meta d {:tag 'datahike.datom.Datom})]
+    `(case (int ~slot)
+       0 (.-e ~d)
+       1 (.-a ~d)
+       2 (.-v ~d)
+       3 (datom/datom-tx ~d)
+       4 (datom/datom-added ~d))))
+
 (defmacro ^:private scan-filter
   "Expand inline filter checks for a scan datom. Yields true if the datom
    passes all filters (ground, strict, probe). All filter vars must be in
@@ -986,11 +1002,7 @@
     `(and (or (nil? ~ground-filter) (~ground-filter ~d))
           (or (nil? ~strict-filter) (~strict-filter ~d))
           (or (nil? ~probe-set)
-              (probe-set-contains? ~probe-set
-                                   (case (int ~probe-datom-field)
-                                     0 (.-e ~d) 1 (.-a ~d)
-                                     2 (.-v ~d) 3 (.-tx ~d)
-                                     (.-v ~d)))))))
+              (probe-set-contains? ~probe-set (datom-slot ~scan-d ~probe-datom-field))))))
 
 (defmacro ^:private scan-filter-temporal
   "Like scan-filter but with additional temporal-tx-filter check."
@@ -1000,11 +1012,7 @@
           (or (nil? ~ground-filter) (~ground-filter ~d))
           (or (nil? ~strict-filter) (~strict-filter ~d))
           (or (nil? ~probe-set)
-              (probe-set-contains? ~probe-set
-                                   (case (int ~probe-datom-field)
-                                     0 (.-e ~d) 1 (.-a ~d)
-                                     2 (.-v ~d) 3 (datom/datom-tx ~d)
-                                     (.-v ~d)))))))
+              (probe-set-contains? ~probe-set (datom-slot ~scan-d ~probe-datom-field))))))
 
 (defmacro ^:private emit-tuple
   "Expand inline result emission for a scan datom. All projection vars
@@ -1016,11 +1024,9 @@
     `(do
        (when ~collect-set
          (let [val# (if (neg? ~collect-merge-idx)
-                      (case (int ~collect-datom-field)
-                        0 (.-e ~d) 1 (.-a ~d)
-                        2 (.-v ~d) 3 (datom/datom-tx ~d) (.-v ~d))
+                      (datom-slot ~scan-d ~collect-datom-field)
                       (let [~md (aget ~merge-datoms ~collect-merge-idx)]
-                        (.-v ~md)))]
+                        (datom-slot ~md ~collect-datom-field)))]
            (probe-set-add ~collect-set val#)))
        (when (pos? ~n-find)
          (let [out# #?(:clj (object-array ~n-find) :cljs (make-array ~n-find))]
@@ -2575,6 +2581,21 @@
                  op))
              merge-ops)])))
 
+#?(:clj
+   (defn- in-entity-order
+     "The datoms of `slice`, ordered by entity. Those of one entity keep the
+      order they had."
+     [^Iterable slice]
+     (when slice
+       (let [out (java.util.ArrayList.)
+             iter (.iterator slice)]
+         (while (.hasNext iter)
+           (.add out (.next iter)))
+         (.sort out (reify java.util.Comparator
+                      (compare [_ a b]
+                        (Long/compare (.-e ^Datom a) (.-e ^Datom b)))))
+         out))))
+
 (defn- execute-group-direct
   "Execute an entity-group (or single pattern-scan) fused, writing results
    directly into a result list. Computes shared setup, then dispatches to
@@ -2678,7 +2699,7 @@
                                        cache)
                                 :cljs nil))
 
-        ;; Non-temporal pipeline annotation
+        ;; Pipeline annotation
         _ (when-not temporal (assert pipeline "Plans must have :pipeline annotation"))
         use-cursors? (when pipeline (:use-cursors? pipeline))
         attr-refs? (when pipeline (:attr-refs? pipeline))
@@ -2806,6 +2827,13 @@
                   (build-scan-slice db db-index from-datom to-datom index
                                     temporal index-db resolved-a)
                   (di/-slice db-index from-datom to-datom index)))
+        ;; The history merge walks the temporal tree with the same kind of cursor
+        ;; and has no use for the scan's own order, so bring a scan in value
+        ;; order into entity order instead of giving up the cursor.
+        slice #?(:clj (if (and temporal-cursors (not use-cursors?))
+                        (in-entity-order slice)
+                        slice)
+                 :cljs slice)
         ;; When probe-driven, filtering is baked into the seeks — nil out probe-set
         probe-set (if use-probe-driven? nil probe-set)
         ;; ... but the slice bounds are not: the seeks never see `from-datom` /
@@ -4140,9 +4168,10 @@
                   ;; A producer may have MULTIPLE downstream consumers probing
                   ;; on different vars (e.g. an edge entity-group with both src
                   ;; and tgt refs feeding two vertex consumers, one keyed on
-                  ;; ?v1 = :src, the other on ?v2 = :tgt). Build one probe
-                  ;; collection per unique consumer probe-var, all keyed by
-                  ;; [producer-idx probe-var] in the threaded state.
+                  ;; ?v1 = :src, the other on ?v2 = :tgt), or several on
+                  ;; the same var. A single consumer instead gets a probe
+                  ;; collection, keyed by [producer-idx probe-var] in the
+                  ;; threaded state.
                     (let [downstream-consumers
                           (vec
                            (keep (fn [[consumer-gi info]]
@@ -4155,23 +4184,10 @@
                                           :pinfo       pinfo
                                           :consumer-g  consumer-g}))))
                                  group-joins))
-                          ;; Deduplicate by the probe-var (a single producer/var
-                          ;; combination only needs one probe collection even
-                          ;; if multiple consumers share it).
-                          unique-probes
-                          (vec (vals
-                                (reduce (fn [m d]
-                                          (let [pv (get-in d [:pinfo :probe-var])]
-                                            (cond-> m
-                                              (not (contains? m pv)) (assoc pv d))))
-                                        {}
-                                        downstream-consumers)))
                           ;; producer-has-find-vars? if ANY downstream consumer
                           ;; is missing a find-var the producer supplies — we
                           ;; need to keep the producer's tuples to combine
-                          ;; them in. If multiple probe-vars feed different
-                          ;; consumers we also need the producer tuples
-                          ;; retained to build each probe-map.
+                          ;; them in.
                           producer-has-find-vars?
                           (and (seq downstream-consumers)
                                (some (fn [{c-g :consumer-g}]
@@ -4195,14 +4211,21 @@
                               (and has-post-ops? (seq downstream-consumers)))]
 
                       (cond
-                        ;; MULTI-CONSUMER PATH: a single producer has two-or-more
-                        ;; distinct probe-vars flowing to downstream consumers.
+                        ;; MULTI-CONSUMER PATH: two or more consumers probe this
+                        ;; producer, on the same variable or on different ones.
+                        ;; Each is a constraint of its own, so the consumers must
+                        ;; not append their tuples to result-list one after the
+                        ;; other: that is their union, not the join. The find-vars
+                        ;; all come from the producer or a const here, since
+                        ;; can-direct-fuse? wants each of them from EVERY consumer
+                        ;; or the producer, and what two consumers share is only
+                        ;; the producer's variable.
                         ;; We materialize the producer's wide tuples once,
                         ;; compute each consumer's accepted probe-value set, then
                         ;; filter the producer tuples by ALL constraints
                         ;; simultaneously. Marking the consumer-gis as consumed
                         ;; makes their main-loop iterations no-ops.
-                        (> (count unique-probes) 1)
+                        (> (count downstream-consumers) 1)
                         (let [p-all-vars (vec (or (:output-vars g) (:vars g)))
                               p-attached (:attached-preds g)
                               ;; 1. Producer wide tuples.
@@ -4214,15 +4237,15 @@
                               _ (when (seq p-attached)
                                   (post-filter-preds result-list (vec p-attached) p-var-index outer-ctx))
                               n-producer (result-list-size result-list)
-                              ;; 2. For each unique probe-var: run the consumer scan
+                              ;; 2. For each consumer: run the consumer scan
                               ;; against the producer's probe-set to get accepted
                               ;; values. We do this by reusing the producer's
                               ;; probe-set as the filter for the consumer scan.
                               ;; The accepted set is the set of values the
                               ;; consumer's scan emits for the probe-var.
-                              probe-info-by-var
-                              (reduce
-                               (fn [acc {:keys [pinfo consumer-g consumer-gi]}]
+                              probe-checks
+                              (mapv
+                               (fn [{:keys [pinfo consumer-g consumer-gi]}]
                                  (let [probe-var (:probe-var pinfo)
                                        probe-idx (int (get p-var-index probe-var))
                                        producer-set (let [s (make-probe-set 64)]
@@ -4255,16 +4278,13 @@
                                      (dotimes [i (result-list-size c-list)]
                                        (let [^objects ct (result-list-get c-list i)]
                                          (probe-set-add accepted (aget ct c-probe-idx))))
-                                     (assoc acc probe-var
-                                            {:probe-idx probe-idx
-                                             :accepted  accepted}))))
-                               {}
-                               unique-probes)
+                                     {:probe-idx probe-idx
+                                      :accepted  accepted})))
+                               downstream-consumers)
                               ;; 3. Filter producer tuples: keep only those whose
-                              ;; values at each probe-var are in the corresponding
+                              ;; values at each probe-var are in every consumer's
                               ;; accepted set. Then project to emit-vars.
                               filtered (make-result-list n-producer)
-                              probe-checks (vec (vals probe-info-by-var))
                               target-vars  (if has-post-ops? all-group-vars find-vars)
                               n-target     (count target-vars)
                               combo-plan   (mapv (fn [tv]
@@ -4313,7 +4333,7 @@
                             (let [var-idx (into {} (map-indexed (fn [i v] [v i])) p-all-vars)]
                               (post-filter-preds result-list (vec p-attached) var-idx outer-ctx)))
                           (let [p-var-index (into {} (map-indexed (fn [i v] [v i])) p-all-vars)
-                                {:keys [pinfo]} (first unique-probes)
+                                {:keys [pinfo]} (first downstream-consumers)
                                 probe-var (:probe-var pinfo)
                                 probe-idx (int (get p-var-index probe-var))
                                 n-producer (result-list-size result-list)
