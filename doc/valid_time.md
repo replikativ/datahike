@@ -143,6 +143,11 @@ at that time, take its history, and match added datoms only (see below):
 (d/valid-at (d/history (d/as-of @conn audit-system-time)) audit-valid-time)
 ```
 
+Writing a value an attribute already has changes nothing, so its new window is
+not recorded either. The exception is a cardinality-one attribute covered by a
+secondary index with `:valid-time true`, where every such write is an assertion
+of its own.
+
 ## Back-Corrections
 
 The point of a second time axis: when you learn that yesterday's
