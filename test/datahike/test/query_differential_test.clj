@@ -1071,6 +1071,51 @@
                                 " args " (pr-str args) " view " view))))))
 
 ;; ---------------------------------------------------------------------------
+;; Axis: A PREDICATE ON A JOIN VALUE, WITH THE VALUE OPTIONALLY FROM :in.
+;;
+;; A predicate on an indexed value changes the index and the bounds of the scan,
+;; and an input takes the place of the variable the predicate is on. Neither
+;; happens in the queries of `groups-join-through-any-slot`.
+
+(def ^:private gen-slot-predicate
+  (gen/let [{:keys [clauses view]} gen-slot-query
+            driver (gen/elements '[[?a :i ?x _ _] [?a :i ?av _ _] [?b :i ?x _ _]])
+            clauses (gen/shuffle (vec (distinct (cons driver clauses))))
+            ops (gen/vector (gen/tuple (gen/elements '[> >= < <= = not=]) (gen/choose 0 4) gen/boolean) 1 2)
+            input (gen/frequency [[2 (gen/return nil)] [2 (gen/choose 0 4)] [1 (gen/return [1 2 9])]])
+            pick (gen/shuffle '[?a ?b ?c ?tx ?av ?bv ?x])
+            n-find (gen/choose 1 2)]
+    (let [v (nth driver 2)
+          find (vec (take n-find (filter (set (mapcat identity clauses)) pick)))]
+      {:query (vec (concat [:find] find
+                           (cond (vector? input) [:in '$ [v '...]] input [:in '$ v])
+                           [:where] clauses
+                           (for [[op n flip?] ops] [(if flip? (list op n v) (list op v n))])))
+       :args (if input [input] [])
+       ;; a slot of another type holds the same variable: comparing it raises,
+       ;; and which rows reach the predicate depends on the plan
+       :typed? (every? (fn [[e a value tx added]]
+                         (and (not-any? #{v} [e a tx added])
+                              (or (not= v value) (contains? #{:i :s :m :r :at} a))))
+                       clauses)
+       :view view})))
+
+(defspec predicates-and-inputs-on-a-join-value
+  {:num-tests (max 200 (quot num-cases 2)) :seed 1721160000042}
+  (prop/for-all [{:keys [query args view]} (gen/such-that :typed? gen-slot-predicate 100)]
+                (let [db (get @test-dbs-slots view)
+                      oracle (run-oracle query db args)]
+                  (and (is (set? oracle) (str "the oracle has no answer for " (pr-str query)))
+                       (every? (fn [[engine base?]]
+                                 (let [answer (run-engine base? query db args {})]
+                                   (is (= oracle answer)
+                                       (str engine " is wrong on " (pr-str query) " args " (pr-str args)
+                                            " view " view
+                                            "\n  oracle: " (pr-str oracle)
+                                            "\n  answer: " (pr-str answer)))))
+                               {"the planner" false "the relational engine" true})))))
+
+;; ---------------------------------------------------------------------------
 ;; Axis: AN AGGREGATE OVER PATTERNS THAT :find DOES NOT SHOW.
 ;;
 ;; An aggregate is over the distinct rows of the :find variables. The patterns

@@ -215,16 +215,22 @@
      "Raw probe values as an array in INDEX order — `compare-value` is what the
       *-quick datom comparators use, so a ForwardCursor seeking these never
       moves backwards. Never the members: an ArrayKey is not the stored value
-      and is not Comparable."
-     ^objects [^ProbeSet s]
-     ;; Every copy below holds exactly N raw references: vec, sort's array and
-     ;; the returned array. Admit their known size before constructing any one.
-     (let [n (probe-set-size s)
-           _ (resource/check-size! :probe-seek-copy n)
-           vs (sort datom/compare-value (vec (probe-set-seek-vals s)))]
-       (assert (not-any? da/array-key? vs)
-               "a wrapped key reached an index seek")
-       (object-array vs))))
+      and is not Comparable. For a seek by entity only the values that can be an
+      entity id: `(long v)` threw for a string and took 1.5 for entity 1."
+     (^objects [s] (probe-set-sorted-seek-array s false))
+     (^objects [^ProbeSet s by-entity?]
+      ;; Every copy below holds exactly N raw references: vec, sort's array and
+      ;; the returned array. Admit their known size before constructing any one.
+      (let [n (probe-set-size s)
+            _ (resource/check-size! :probe-seek-copy n)
+            vs (vec (probe-set-seek-vals s))
+            vs (if by-entity?
+                 (filterv #(and (integer? %) (<= Long/MIN_VALUE % Long/MAX_VALUE)) vs)
+                 vs)
+            vs (sort datom/compare-value vs)]
+        (assert (not-any? da/array-key? vs)
+                "a wrapped key reached an index seek")
+        (object-array vs)))))
 
 ;; Probe-map: HashMap<probe-value → ArrayList<Object[]>> for producer find-var propagation.
 ;; Each key is a probe-value (join-var), each value is a list of producer find-var tuples.
@@ -293,9 +299,9 @@
       probe-field: 0 = entity position (seeks EAVT), 2 = value position (seeks AVET).
       Caller should pass nil for probe-set since filtering is baked into the seeks."
      ^Iterable [^PersistentSortedSet pss resolved-a ^ProbeSet probe-set probe-field]
-     (let [^objects val-arr (probe-set-sorted-seek-array probe-set)
-           n-vals (alength val-arr)
-           by-entity? (== (int probe-field) 0)]
+     (let [by-entity? (== (int probe-field) 0)
+           ^objects val-arr (probe-set-sorted-seek-array probe-set by-entity?)
+           n-vals (alength val-arr)]
        (reify Iterable
          (iterator [_]
            (let [cursor (.forwardCursor pss)
@@ -617,11 +623,26 @@
    per-key sub-slices) never applies those bounds: it returns whatever the bound
    entities or values lead to. Such a scan must check all of them here, or
    `[?e :score ?s] [(<= ?s 10)]` with `?e` bound returns scores above 10."
+  [pushdown-preds]
+  (build-strict-filter pushdown-preds 2))
+
+(defn- scan-pushdown-bounds
+  "`plan/pushdown-to-bounds` for the scan of `clause`. The predicates are on the
+   variable of its value slot. A call can put an input's value there, and that
+   value is then the bound: a predicate has nothing to narrow and is checked on
+   the rows. Taking its bound instead of the value answered
+   `:in $ ?x … [?a :i ?x] [(>= ?x 1)]` with every value from 1 to `?x`."
   [clause pushdown-preds]
   (when (seq pushdown-preds)
-    (when-let [pushdown-var (first (keep :var pushdown-preds))]
-      (when-let [idx (get (rel/var-mapping clause (range)) pushdown-var)]
-        (build-strict-filter pushdown-preds idx)))))
+    (let [v (nth clause 2 nil)]
+      (if (or (nil? v) (symbol? v))
+        (let [{:keys [from-v to-v] :as bounds} (plan/pushdown-to-bounds pushdown-preds)]
+          (if (and (some? from-v) (some? to-v) (pos? (datom/compare-value from-v to-v)))
+            ;; No value is in the range, and an index refuses such a slice. Read
+            ;; one point of it; the predicates reject what is there.
+            {:from-v from-v :to-v from-v :strict-preds (vec pushdown-preds)}
+            bounds))
+        {:from-v nil :to-v nil :strict-preds (vec pushdown-preds)}))))
 
 (defn- compute-slice-bounds
   "Compute [from-datom to-datom] for an index slice given clause, index, and pushdown."
@@ -786,7 +807,7 @@
   (let [[e a v] clause
         resolved-a (when (and (some? a) (not (symbol? a))) (resolve-attr db a))
         resolved-e (when (and (some? e) (not (symbol? e)) (number? e)) #?(:clj (long e) :cljs e))
-        pushdown-bounds (when (seq pushdown-preds) (plan/pushdown-to-bounds pushdown-preds))
+        pushdown-bounds (scan-pushdown-bounds clause pushdown-preds)
         [from to] (compute-slice-bounds clause index pushdown-bounds resolved-a resolved-e)
         #?@(:clj [db-index (get db index)
                   scan-n (long (or scan-n (di/estimated-count (:index (dbi/-config db)) db-index)))
@@ -797,7 +818,7 @@
         ;; whichever index its bound key needs, so `build-ground-filter` is asked
         ;; for no index at all and checks both.
                   bounded (fn [datoms]
-                            (let [pf (build-pushdown-filter clause pushdown-preds)
+                            (let [pf (build-pushdown-filter pushdown-preds)
                                   gf (build-ground-filter clause nil)]
                               (cond->> datoms
                                 gf (filter gf)
@@ -849,12 +870,9 @@
              (aset t 4 (datom/datom-added d))
              t)))
 
-(defn- scan-xf [{:keys [clause index pushdown-preds] :as op} var-map cancel]
-  (let [bounds (when (seq pushdown-preds) (plan/pushdown-to-bounds pushdown-preds))
-        ground (build-ground-filter clause index)
-        strict (when-let [preds (:strict-preds bounds)]
-                 (when-let [v (first (keep :var pushdown-preds))]
-                   (build-strict-filter preds (get var-map v))))
+(defn- scan-xf [{:keys [clause index pushdown-preds] :as op} cancel]
+  (let [ground (build-ground-filter clause index)
+        strict (build-strict-filter (:strict-preds (scan-pushdown-bounds clause pushdown-preds)) 2)
         account (or #?(:cljs (::rule-account op)) (resource/account :pattern-scan-output))]
     (comp (if ground (filter ground) identity)
           (if strict (filter strict) identity)
@@ -912,7 +930,7 @@
      (let [sync? (nil? read-opts)
            index (if probes :eavt (:index op))
            attrs (rel/var-mapping clause (range))
-           xf (cond-> (scan-xf (assoc op :index index) attrs (when sync? cancel))
+           xf (cond-> (scan-xf (assoc op :index index) (when sync? cancel))
                 demand (comp (take demand)))
            account (when (and (not sync?) resource/*max-intermediate-slots*
                               (dbi/context-temporal? (dbi/-search-context db)))
@@ -940,7 +958,7 @@
      (let [{:keys [clause index pushdown-preds estimated-card]} op
            datoms (scan-datoms db clause index pushdown-preds rels estimated-card)
            var-map (rel/var-mapping clause (range))]
-       (rel/->Relation var-map (into [] (scan-xf op var-map cancel) datoms)))
+       (rel/->Relation var-map (into [] (scan-xf op cancel) datoms)))
      :cljs (cljs-pattern-scan db op cancel (scan-probes db op rels nil) nil nil)))
 
 #?(:cljs
@@ -2619,15 +2637,11 @@
         index-db (or origin-db db)
         resolved-a (when (and (some? a) (not (symbol? a))) (resolve-attr index-db a))
         resolved-e (when (and (some? e) (not (symbol? e)) (number? e)) #?(:clj (long e) :cljs e))
-        pushdown-bounds (when (seq pushdown-preds) (plan/pushdown-to-bounds pushdown-preds))
+        pushdown-bounds (scan-pushdown-bounds clause pushdown-preds)
         [from-datom to-datom] (compute-slice-bounds clause index pushdown-bounds resolved-a resolved-e)
         db-index (get index-db index)
         ground-filter (build-ground-filter clause index)
-        strict-filter (when-let [strict (:strict-preds pushdown-bounds)]
-                        (let [scan-var-map (rel/var-mapping clause (range))
-                              pushdown-var (first (keep :var pushdown-preds))]
-                          (when pushdown-var
-                            (build-strict-filter strict (get scan-var-map pushdown-var)))))
+        strict-filter (build-strict-filter (:strict-preds pushdown-bounds) 2)
 
         ;; Temporal-specific setup
         temporal-type (when temporal (:type temporal))
@@ -2795,7 +2809,7 @@
                   #?(:clj
                      (let [pf (int probe-datom-field)
                            ;; index order — see probe-set-sorted-seek-array
-                           sorted-vals (seq (probe-set-sorted-seek-array probe-set))
+                           sorted-vals (seq (probe-set-sorted-seek-array probe-set (== pf 0)))
                            result (java.util.ArrayList.)]
                        (doseq [v sorted-vals]
                          (let [[from to] (if (== pf 0)
@@ -2804,9 +2818,12 @@
                                            [(datom e0 resolved-a v tx0)
                                             (datom emax resolved-a v txmax)])
                                sub-slice (build-scan-slice db
-                                                           (if (== pf 2) (:avet index-db) db-index)
+                                                           ;; the index of the seek, not the planned one:
+                                                           ;; under AVET an entity is no prefix, and each
+                                                           ;; seek returned the whole attribute
+                                                           (if (== pf 2) (:avet index-db) (:eavt index-db))
                                                            from to
-                                                           (if (== pf 2) :avet index)
+                                                           (if (== pf 2) :avet :eavt)
                                                            temporal index-db resolved-a)]
                            (when sub-slice
                              (let [iter (.iterator ^Iterable sub-slice)]
@@ -2840,7 +2857,7 @@
         ;; `to-datom`, so the inclusive pushed-down predicates those bounds would
         ;; have enforced are checked per datom; see `build-pushdown-filter`.
         strict-filter (if use-probe-driven?
-                        (build-pushdown-filter clause pushdown-preds)
+                        (build-pushdown-filter pushdown-preds)
                         strict-filter)
         ;; Likewise the ground value or entity that the planned index would have
         ;; enforced by position: the seeks go through EAVT or AVET by the probed
@@ -4808,14 +4825,12 @@
         [e a v tx] clause
         resolved-a (when (and (some? a) (not (symbol? a))) (resolve-attr db a))
         resolved-e (when (and (some? e) (not (symbol? e)) (number? e)) #?(:clj (long e) :cljs e))
-        pushdown-bounds (when (seq pushdown-preds) (plan/pushdown-to-bounds pushdown-preds))
+        pushdown-bounds (scan-pushdown-bounds clause pushdown-preds)
         [from-datom to-datom] (compute-slice-bounds clause index pushdown-bounds resolved-a resolved-e)
         db-index (get db index)
         ground-filter (build-ground-filter clause index)
         scan-var-map (rel/var-mapping clause (range))
-        strict-filter (when-let [strict (:strict-preds pushdown-bounds)]
-                        (let [pv (first (keep :var pushdown-preds))]
-                          (when pv (build-strict-filter strict (get scan-var-map pv)))))
+        strict-filter (build-strict-filter (:strict-preds pushdown-bounds) 2)
         eavt-pss (:eavt db)
         n-merges (count merge-ops)
         merge-attrs (to-array (mapv (fn [op] (let [ma (second (:clause op))]

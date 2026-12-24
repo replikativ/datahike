@@ -33,6 +33,21 @@ When something is added, it's typically marked *Experimental*. When the API cont
   with a transaction component. On `d/history`, a lookup of one entity, attribute,
   value and transaction left out a retraction. (0.8.NNNN, [#TODO])
 
+- **Predicates and joins on an indexed value** — the query planner answered these
+  wrongly or raised; the relational engine (`*disable-planner*`) was right:
+  - A predicate on an input that is also the value of an indexed attribute, as in
+    `[:find ?a :in $ ?x :where [?a :i ?x] [(>= ?x 1)]]`, returned entities with
+    other values than `?x`, or raised a `NullPointerException`.
+  - On `d/history`, `d/as-of` and `d/since`, a join on an entity that is read by a
+    range of an indexed value was ignored, as in
+    `[?a :i ?x] [(> ?x 0)] [?c :r ?a]`.
+  - A range without any value in it, as in `[(> ?x 5)] [(< ?x 1)]`, raised an
+    `AssertionError`. It matches nothing.
+  - A string or boolean joined to an entity raised a `ClassCastException`.
+    It matches nothing.
+
+  (0.8.NNNN, [#TODO])
+
 - **An aggregate counts an entity once for a blank value** —
   `[:find (count ?a) :where [?a :i ?x] [?a :m _]]` counted `?a` once for every
   value of a cardinality-many `:m`, and `sum` added it as often. An attribute
