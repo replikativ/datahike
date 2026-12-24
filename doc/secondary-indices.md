@@ -606,6 +606,16 @@ Secondary indices are declared via schema transactions:
 | `:path` | Disposable local Lucene cache/workspace | a fresh directory under the system temp dir (`java.io.tmpdir`) |
 | `:max-merged-segment-mb` | Optional Lucene merge-size tuning | Scriptum default |
 | `:ram-buffer-mb` | Optional Lucene writer buffer tuning | Scriptum default |
+| `:analyzer` | How text is split into words, `:standard` or `:identifiers` (below) | `:standard` |
+
+With `:analyzer :identifiers`, the parts of an identifier are words as well. A
+search for `timeout` then also finds `timeout_sec` and `setTimeout`, which helps
+with source code. Parts end at punctuation, at numbers and where upper case
+follows lower case, so `HttpServer` has two and `HTTPServer` one. Queries given as
+text are split the same way. The index grows somewhat.
+
+Choose it when you declare the index. Text that is already indexed keeps its words
+if the option changes later; declare a new index for that.
 
 ### Proximum Config
 
