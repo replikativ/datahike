@@ -6,6 +6,10 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **`d/datoms`, `d/seek-datoms`, `d/rseek-datoms` and `d/index-range` keep index
+  order on `d/as-of` and `d/since`** — they returned the right datoms in arbitrary
+  order. The current database and `d/history` were not affected. (0.8.NNNN, [#1319])
+
 - **An entity in a Stratum index need not have every indexed attribute** — after the
   first batch, a transaction failed with `append! requires values for all columns` if
   one of its new entities lacked an attribute of the index. Fixed in Stratum 0.3.91.
@@ -2143,6 +2147,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1313]: https://github.com/replikativ/datahike/pull/1313
 [#1314]: https://github.com/replikativ/datahike/pull/1314
 [#1315]: https://github.com/replikativ/datahike/pull/1315
+[#1319]: https://github.com/replikativ/datahike/pull/1319
 [#1316]: https://github.com/replikativ/datahike/pull/1316
 [#1318]: https://github.com/replikativ/datahike/pull/1318
 [#1317]: https://github.com/replikativ/datahike/pull/1317
