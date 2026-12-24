@@ -495,11 +495,11 @@ pauses reclamation, not transactions or the backfill.
 
 ## Purge propagation
 
-`:db/purge` / `:db.purge/entity` / `:db.purge/attribute` / `:db.history.purge/before` route a retraction event (`-transact` with `:added? false`) to every secondary index covering an affected attribute, the same way `:db/retract` does. After purge:
+`:db/purge` / `:db.purge/entity` / `:db.purge/attribute` / `:db.history.purge/before` reach every secondary index covering an affected attribute. An index that represents the current state only gets the purge of a current value as a retraction event (`-transact` with `:added? false`), the same way `:db/retract` does. An index that keeps values after they were replaced implements `ISecondaryPurge`, and erases the value once the primary indexes hold no assertion of it any more. After purge:
 
 - **Scriptum** no longer returns the purged datom from full-text search.
 - **Proximum** skips it on KNN queries (HNSW mark-delete).
-- **Stratum** excludes it from columnar aggregates (columnar rewrite).
+- **Stratum** holds it in no row of the entity, including the rows of past windows that `d/valid-at` and a temporal query read, and not in the dictionary of a string column unless another row has the same string. The windows of the rows stay as they are, and a row left without any value is dropped.
 
 Two storage-layer cases matter:
 
