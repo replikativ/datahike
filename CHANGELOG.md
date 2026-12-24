@@ -6,6 +6,11 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **An entity in a Stratum index need not have every indexed attribute** — after the
+  first batch, a transaction failed with `append! requires values for all columns` if
+  one of its new entities lacked an attribute of the index. Fixed in Stratum 0.3.91.
+  (0.8.NNNN, [#TODO])
+
 - **Joins between entities return all rows, and only those that match** — the
   query planner answered several kinds of queries wrongly, without an error. The
   relational engine (`*disable-planner*`) was already correct:
