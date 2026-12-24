@@ -25,6 +25,19 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
   (0.8.NNNN, [#1315])
 
+- **A lookup by transaction answers with what the view holds** — on `d/as-of` and
+  `d/since`, a lookup with a given transaction, as in
+  `[:find ?e :in $ ?tx :where [?e :s _ ?tx]]`, could return a value that a later
+  transaction inside the view had replaced. This affected the relational engine,
+  the planner where it uses the same lookup, and `d/datoms` and `d/rseek-datoms`
+  with a transaction component. On `d/history`, a lookup of one entity, attribute,
+  value and transaction left out a retraction. (0.8.NNNN, [#TODO])
+
+- **An aggregate counts an entity once for a blank value** —
+  `[:find (count ?a) :where [?a :i ?x] [?a :m _]]` counted `?a` once for every
+  value of a cardinality-many `:m`, and `sum` added it as often. An attribute
+  variable had the same effect. (0.8.NNNN, [#TODO])
+
 - **Full-text search finds the parts of identifiers** — a Scriptum index declared
   with `:analyzer :identifiers` in its `:db.secondary/config` finds `timeout_sec`
   and `setTimeout` for `timeout`. Other indexes are unchanged. The Scriptum adapter

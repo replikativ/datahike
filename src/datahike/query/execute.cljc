@@ -7341,14 +7341,23 @@
                      projected-vars (into #{} (concat (map :var group-cols)
                                                       (keep :var agg-cols)))
                      scan-clause (:clause scan-op)
-                     card-many-vals (into []
-                                          (keep (fn [op]
-                                                  (when-not (get-in op [:schema-info :card-one?] true)
-                                                    (let [v (nth (:clause op) 2 nil)]
-                                                      (when (and (symbol? v) (analyze/free-var? v)) v)))))
-                                          (cons scan-op merge-ops))
+                  ;; Whether the entity and the projected vars fix the one datom
+                  ;; that `op` matched. A slot the projection cannot see may hold
+                  ;; several: the blank value of a card-many attribute, or an
+                  ;; attribute variable. An anti-merge only excludes rows.
+                     one-datom? (fn [op]
+                                  (let [[_ a v] (:clause op)
+                                        fixed? (fn [slot]
+                                                 (and (some? slot)
+                                                      (or (not (symbol? slot))
+                                                          (contains? projected-vars slot))))]
+                                    (or (:anti? op)
+                                        (if (symbol? a)
+                                          (and (fixed? a) (fixed? v))
+                                          (or (get-in op [:schema-info :card-one?] true)
+                                              (fixed? v))))))
                      dupes-impossible? (and (contains? projected-vars (first scan-clause))
-                                            (every? projected-vars card-many-vals))
+                                            (every? one-datom? (cons scan-op merge-ops)))
                      ;; Slow path only: projected row arrays, deduped by content
                      ;; (Arrays/asList views hash/compare by content, no copy).
                      ^java.util.ArrayList rows
