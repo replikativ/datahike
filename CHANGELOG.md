@@ -14,12 +14,12 @@ When something is added, it's typically marked *Experimental*. When the API cont
   some entities lack, keywords in `:find`, and integers, which could come back as
   doubles. The index now answers only what it can answer, and the ordinary path
   takes the rest, which can be slower. It needs declared value types, and a value in
-  every indexed entity for each indexed attribute of the query. (0.8.NNNN, [#TODO])
+  every indexed entity for each indexed attribute of the query. (0.8.NNNN, [#1317])
 
 - **A Stratum index holds no value where an entity has none** — a missing number in
   the first batch of an index was stored as 0. Queries through `d/q` no longer
   depend on it; a query spec run directly on an older index still sees the 0 until
-  the index is rebuilt. (0.8.NNNN, [#TODO])
+  the index is rebuilt. (0.8.NNNN, [#1317])
 
 - **Joins between entities return all rows, and only those that match** — the
   query planner answered several kinds of queries wrongly, without an error. The
@@ -2140,6 +2140,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1314]: https://github.com/replikativ/datahike/pull/1314
 [#1315]: https://github.com/replikativ/datahike/pull/1315
 [#1316]: https://github.com/replikativ/datahike/pull/1316
+[#1317]: https://github.com/replikativ/datahike/pull/1317
 [#1299]: https://github.com/replikativ/datahike/pull/1299
 [#1298]: https://github.com/replikativ/datahike/pull/1298
 [#1291]: https://github.com/replikativ/datahike/pull/1291
