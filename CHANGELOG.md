@@ -6,6 +6,15 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **An open database with `:fuse-index-roots?` keeps its index roots** — such a
+  root is only in the commit record, not in the store under its own address, but
+  an open database held it by a soft reference after a commit. When the garbage
+  collector took it and the node cache no longer had it, reads and transactions
+  failed with "Node not found in storage" until the database was opened again.
+  Nothing was lost in the store. Large transactions with a small
+  `:store-cache-size` made this likely, and native images more so.
+  (0.8.NNNN, [#1313])
+
 - **Repeated valid-time values are kept in history** — writing an unchanged
   value again, for a cardinality-one attribute of a secondary index with
   `:valid-time true`, moved the current value to the new transaction but did not
@@ -2058,6 +2067,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1310]: https://github.com/replikativ/datahike/pull/1310
 [#1311]: https://github.com/replikativ/datahike/pull/1311
 [#1312]: https://github.com/replikativ/datahike/pull/1312
+[#1313]: https://github.com/replikativ/datahike/pull/1313
 [#1299]: https://github.com/replikativ/datahike/pull/1299
 [#1298]: https://github.com/replikativ/datahike/pull/1298
 [#1291]: https://github.com/replikativ/datahike/pull/1291

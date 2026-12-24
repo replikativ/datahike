@@ -7,9 +7,12 @@
   (:require [datahike.api :as d]
             [datahike.audit :as audit]
             [datahike.gc :as gc]
+            [datahike.index.interface :as di]
             [konserve.core :as k]
             [superv.async :refer [<?? S]]
-            [clojure.test :refer [deftest is testing]]))
+            [clojure.test :refer [deftest is testing]])
+  (:import [java.lang.ref Reference]
+           [org.replikativ.persistent_sorted_set PersistentSortedSet]))
 
 (defn- mk-cfg [label extra]
   (merge {:store {:backend :file
@@ -100,3 +103,39 @@
         (is (= 2 (d/q '[:find (count ?e) . :where [?e :n _]] @conn)))
         (d/release conn))
       (d/delete-database cfg))))
+
+(defn- forget-nodes!
+  "Do to the indexes of `db` what the garbage collector may do at any time when
+   memory is short, and empty the node cache."
+  [db]
+  (doseq [k [:eavt :aevt :avet :temporal-eavt :temporal-aevt :temporal-avet]
+          :let [root (.-_root ^PersistentSortedSet (get db k))]
+          :when (instance? Reference root)]
+    (.clear ^Reference root))
+  (reset! (-> db :store :storage :cache) @(di/make-node-cache 10)))
+
+(deftest fused-roots-outlive-the-node-cache
+  ;; A fused root is no object of its own in the store: the database that is open
+  ;; has to hold on to it.
+  (doseq [index-config [{} {:diff-buf-size 256}]]
+    (testing (pr-str index-config)
+      (let [cfg (mk-cfg "evicted" {:fuse-index-roots? true :index-config index-config})]
+        (d/create-database cfg)
+        (let [conn (d/connect cfg)]
+          (build! conn)
+          (forget-nodes! @conn)
+          (is (check-data @conn) "reads after a commit")
+          (forget-nodes! @conn)
+          (d/transact conn [{:db/id 1 :n 1000}])
+          (forget-nodes! @conn)
+          (is (check-data @conn) "after a commit that leaves some indexes as they were")
+          (d/release conn))
+        (let [conn (d/connect cfg)]
+          (dotimes [_ 2]
+            (is (check-data @conn) "reads after connecting")
+            (forget-nodes! @conn))
+          (d/transact conn [{:db/id 1 :n 0}])
+          (forget-nodes! @conn)
+          (is (= 0 (:n (d/entity @conn 1))) "commits after connecting")
+          (d/release conn))
+        (d/delete-database cfg)))))
