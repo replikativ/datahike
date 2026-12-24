@@ -9,7 +9,7 @@ When something is added, it's typically marked *Experimental*. When the API cont
 - **An entity in a Stratum index need not have every indexed attribute** — after the
   first batch, a transaction failed with `append! requires values for all columns` if
   one of its new entities lacked an attribute of the index. Fixed in Stratum 0.3.91.
-  (0.8.NNNN, [#TODO])
+  (0.8.NNNN, [#1318])
 
 - **Joins between entities return all rows, and only those that match** — the
   query planner answered several kinds of queries wrongly, without an error. The
@@ -2130,6 +2130,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1314]: https://github.com/replikativ/datahike/pull/1314
 [#1315]: https://github.com/replikativ/datahike/pull/1315
 [#1316]: https://github.com/replikativ/datahike/pull/1316
+[#1318]: https://github.com/replikativ/datahike/pull/1318
 [#1299]: https://github.com/replikativ/datahike/pull/1299
 [#1298]: https://github.com/replikativ/datahike/pull/1298
 [#1291]: https://github.com/replikativ/datahike/pull/1291
