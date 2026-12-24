@@ -825,3 +825,27 @@
       (is (= #{} (cells conn :age)))
       (is (= #{"Eve"} (cells conn :name) (dictionary conn :name)))
       (finally (d/release conn)))))
+
+(deftest purging-a-string-that-other-rows-share
+  (let [conn (pss-conn)
+        id #(:db/id (d/entity @conn [:emp/name %]))
+        write (fn [& maps] (d/transact conn {:tx-data (vec maps) :tx-meta {:db.valid/from #inst "2024-01-01"}}))]
+    (try
+      (d/transact conn [{:db/ident :emp/name :db/valueType :db.type/string
+                         :db/cardinality :db.cardinality/one :db/unique :db.unique/identity}
+                        {:db/ident :emp/city :db/valueType :db.type/string :db/cardinality :db.cardinality/one}
+                        {:db/ident :idx/employees :db.secondary/type :stratum
+                         :db.secondary/attrs [:emp/name :emp/city]
+                         :db.secondary/config {:valid-time true}
+                         :db.secondary/status :ready}])
+      (write {:emp/name "Bob" :emp/city "Oslo"} {:emp/name "Eve" :emp/city "Oslo"} {:emp/name "Kim" :emp/city "Rome"})
+      (testing "clears the entity's cells and keeps the string for the others"
+        (d/transact conn [[:db/purge (id "Bob") :emp/city "Oslo"]])
+        (is (= #{} (of-entity conn (id "Bob") :city)))
+        (is (= #{"Oslo"} (of-entity conn (id "Eve") :city)))
+        (is (= #{"Oslo" "Rome"} (dictionary conn :city))))
+      (testing "the last one takes the string out of the dictionary"
+        (d/transact conn [[:db/purge (id "Eve") :emp/city "Oslo"]])
+        (is (= #{"Rome"} (cells conn :city) (dictionary conn :city)))
+        (is (= #{"Bob" "Eve" "Kim"} (cells conn :name))))
+      (finally (d/release conn)))))
