@@ -241,15 +241,16 @@
   ([pset ^Datom datom index-type {old-val :v} #?@(:cljs [opts])]
    (async+sync
     #?(:clj true :cljs (not (false? (:sync? opts))))
-    (let [{:keys [e a v tx added]} datom]
-      (if (and added (some? old-val) (= v old-val))
-        pset
-        (let [pset (if (some? old-val)
-                     (pa/await (temporal-insert pset (dd/datom e a old-val tx false) index-type #?@(:cljs [opts])))
-                     pset)]
-          (if added
-            (pa/await (temporal-insert pset datom index-type #?@(:cljs [opts])))
-            pset)))))))
+    (let [{:keys [e a v tx added]} datom
+          ;; The same value again retracts nothing, but it is an assertion of its
+          ;; own: the current index holds it under this tx, so history does too.
+          restated? (and added (some? old-val) (zero? (dd/compare-value old-val v)))
+          pset (if (and (some? old-val) (not restated?))
+                 (pa/await (temporal-insert pset (dd/datom e a old-val tx false) index-type #?@(:cljs [opts])))
+                 pset)]
+      (if added
+        (pa/await (temporal-insert pset datom index-type #?@(:cljs [opts])))
+        pset)))))
 
 (declare durable-store)
 
