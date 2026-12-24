@@ -495,11 +495,11 @@ pauses reclamation, not transactions or the backfill.
 
 ## Purge propagation
 
-`:db/purge` / `:db.purge/entity` / `:db.purge/attribute` / `:db.history.purge/before` route a retraction event (`-transact` with `:added? false`) to every secondary index covering an affected attribute, the same way `:db/retract` does. After purge:
+`:db/purge` / `:db.purge/entity` / `:db.purge/attribute` / `:db.history.purge/before` reach every secondary index covering an affected attribute. An index that represents the current state only gets the purge of a current value as a retraction event (`-transact` with `:added? false`), the same way `:db/retract` does. An index that keeps values after they were replaced, or in its files after they were deleted, implements `ISecondaryPurge`, and erases the value once the primary indexes hold no assertion of it any more. After purge:
 
-- **Scriptum** no longer returns the purged datom from full-text search.
-- **Proximum** skips it on KNN queries (HNSW mark-delete).
-- **Stratum** excludes it from columnar aggregates (columnar rewrite).
+- **Scriptum** no longer returns the purged datom from full-text search, and the new generation holds no segment with its text. Lucene only marks a deleted document, so the transaction rewrites every segment that holds one; on a large index that can take a while.
+- **Proximum** skips it on KNN queries (HNSW mark-delete), but the vector **stays in its files**; see [External generations](#external-generations-proximum).
+- **Stratum** holds it in no row of the entity, including the rows of past windows that `d/valid-at` and a temporal query read, and not in the dictionary of a string column unless another row has the same string. The windows of the rows stay as they are, and a row left without any value is dropped.
 
 Two storage-layer cases matter:
 
@@ -510,7 +510,8 @@ Datahike's konserve. `d/gc-storage` obtains their exact marks from every retaine
 Datahike branch/commit root. A divergent branch therefore keeps its older
 generation alive, while a generation no retained root names is reclaimed after
 the normal cutoff. Scriptum's `:path` cache is disposable and may be cleaned
-independently.
+independently. `d/gc-storage` does not clean it, so after a purge delete the
+directory on each machine that has one, while no connection uses it.
 
 Datahike must be the sole mark/sweep authority for that shared store. Do not
 also publish independent native Scriptum, Stratum, or other application roots
@@ -520,11 +521,12 @@ roots. A future store-wide root-provider registry can support that topology;
 today use separate stores or make every root reachable from a Datahike key-map,
 store-ref, or durable GC root.
 
-Lucene deletion is still tombstone-and-merge within a generation. In addition,
-old immutable Datahike roots deliberately preserve the older generation. Full
-physical erasure therefore requires removing every branch/history/GC root that
-retains the value, then running the ordinary collector; it is not correct to
-delete a segment still named by an old branch.
+An ordinary retraction is still tombstone-and-merge within a Scriptum generation;
+only a purge rewrites the segments. Old immutable Datahike roots deliberately
+preserve the older generation. Full physical erasure therefore requires a purge,
+removing every branch/history/GC root that retains the value, then running the
+ordinary collector; it is not correct to delete a segment still named by an old
+branch.
 
 ### External generations (Proximum)
 
@@ -534,6 +536,11 @@ given the complete set of generation IDs retained by Datahike. `d/gc-storage`
 does not yet coordinate that external sweep automatically. Until a coordinator
 collects roots across all branches, commits, and durable GC pins, collect only
 the primary/Datahike store and retain Proximum generations.
+
+A purge therefore does not physically erase a vector: the current generation
+keeps it as a deleted node, and older generations keep it as it was. Until the
+collection above exists, there is no supported way to erase a single vector from
+an existing Proximum store.
 
 `datahike.gc/reachable-external-secondary-roots` performs that complete
 retained-root discovery and groups each generation with the durable external
@@ -599,6 +606,16 @@ Secondary indices are declared via schema transactions:
 | `:path` | Disposable local Lucene cache/workspace | a fresh directory under the system temp dir (`java.io.tmpdir`) |
 | `:max-merged-segment-mb` | Optional Lucene merge-size tuning | Scriptum default |
 | `:ram-buffer-mb` | Optional Lucene writer buffer tuning | Scriptum default |
+| `:analyzer` | How text is split into words, `:standard` or `:identifiers` (below) | `:standard` |
+
+With `:analyzer :identifiers`, the parts of an identifier are words as well. A
+search for `timeout` then also finds `timeout_sec` and `setTimeout`, which helps
+with source code. Parts end at punctuation, at numbers and where upper case
+follows lower case, so `HttpServer` has two and `HTTPServer` one. Queries given as
+text are split the same way. The index grows somewhat.
+
+Choose it when you declare the index. Text that is already indexed keeps its words
+if the option changes later; declare a new index for that.
 
 ### Proximum Config
 
