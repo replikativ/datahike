@@ -29,6 +29,7 @@
    [clojure.test.check.properties :as prop]
    [datahike.api :as d]
    [datahike.oracle :as o]
+   [datahike.test.query-differential-test :as differential]
    [datahike.index.secondary :as sec]
    [datahike.query :as q]
    ;; loading the integration namespace is what registers the :stratum
@@ -188,7 +189,7 @@
         rows))
 
 (defspec secondary-index-aggregates-match-the-oracle
-  {:num-tests 1500 :seed 1721160000042}
+  {:num-tests (max 200 (quot differential/num-cases 2)) :seed differential/seed}
   (prop/for-all [query gen-aggregate
                  data (gen/elements [:complete :sparse])]
                 (let [db (get @staff-dbs data)

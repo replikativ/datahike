@@ -26,12 +26,21 @@
    [datahike.oracle :as o]
    [datahike.query :as q]))
 
-(def ^:private num-cases
+(def num-cases
   ;; 3000: the fixed JVM/db setup dominates the cost (100 cases ≈ 8.7s,
   ;; 3000 ≈ 23s — ~5ms marginal per case once warm), and every distinct
   ;; divergence the 30k-seed hunts found surfaced within the first ~2600
   ;; seeds — 3000 encloses the observed discovery zone with margin.
   (or (some-> (System/getenv "DATAHIKE_DIFF_CASES") parse-long) 3000))
+
+(def seed
+  "Fixed, so that a run is repeatable. DATAHIKE_DIFF_SEED gives another one, or
+   \"random\" for one per run, which is printed to repeat a failure with."
+  (let [given (System/getenv "DATAHIKE_DIFF_SEED")]
+    (if (= "random" given)
+      (doto (System/currentTimeMillis)
+        (->> (println "Generated queries: repeat this run with DATAHIKE_DIFF_SEED =")))
+      (or (some-> given parse-long) 1721160000042))))
 
 ;; One shared db for all cases — content exercises card-one/card-many, refs,
 ;; missing attributes (for get-else), keyword values (for or-branches) and a
@@ -222,7 +231,10 @@
    :shuffle-seed (gen/choose 0 1000)
    :shuffle?  gen/boolean
    :temporal  (gen/frequency [[6 (gen/return :none)]
-                              [2 (gen/return :as-of)]
+                              [1 (gen/return :as-of)]
+                              ;; views that leave something out
+                              [1 (gen/return :as-of-earlier)]
+                              [1 (gen/return :since)]
                               [1 (gen/return :history)]])
    :in-coll?  gen/boolean                                    ;; bind ?e via :in [?e ...]
    ;; ---------------------------------------------------------------------
@@ -575,6 +587,8 @@
   (case temporal
     :none db
     :as-of (d/as-of db (:max-tx db))
+    :as-of-earlier (d/as-of db (dec (:max-tx db)))
+    :since (d/since db (dec (:max-tx db)))
     :history (d/history db)))
 
 ;; ---------------------------------------------------------------------------
@@ -642,6 +656,17 @@
 
 (def ^:private oracle-known (atom {}))
 
+(defn- rounded
+  "`answer` with doubles to 12 digits. The oracle sums and divides naively, so an
+   average of it may miss the last digit that the engines have right."
+  [answer]
+  (clojure.walk/postwalk
+   (fn [x]
+     (if (and (double? x) (not (Double/isNaN x)) (not (Double/isInfinite x)))
+       (.doubleValue (.round (bigdec x) (java.math.MathContext. 12)))
+       x))
+   answer))
+
 (defn- check-oracle!
   "Compare the oracle against the engines' agreed answer. Returns true unless
    strict mode has found a real disagreement."
@@ -654,7 +679,7 @@
           (not= base planner))
     (do (swap! oracle-stats update :skipped inc) true)
     (let [_ (swap! oracle-stats update :checked inc)
-          agree? (= base oracle)
+          agree? (or (= base oracle) (= (rounded base) (rounded oracle)))
           ;; `:kind` restricts what an allowlist entry is allowed to excuse. An
           ;; entry that documents a RAISE cannot also explain a wrong shared
           ;; ANSWER: here both engines returned values and agreed, so the
@@ -686,9 +711,12 @@
           true)))))
 
 (defspec base-and-planner-agree-on-generated-queries
-  {:num-tests num-cases :seed 1721160000042}
+  {:num-tests num-cases :seed seed}
   (prop/for-all [spec gen-spec]
-                (let [[query0 args opts0] (build-query spec)
+                (let [;; The since view has no :uid, so a lookup ref names nothing:
+                      ;; both engines raise, where the oracle finds no rows.
+                      spec (cond-> spec (= :since (:temporal spec)) (assoc :in-lookup? false))
+                      [query0 args opts0] (build-query spec)
                       ;; The two axes must not overlap. Rebinding is a KNOWN
                       ;; broken class whose wrong answer is itself hash-order
                       ;; dependent (an overwrite's winner depends on var order),
@@ -960,7 +988,7 @@
                             [(q [(quote ?e) a (quote ?v)] [(quote ?e) b (quote ?v)]) []]))))
 
 (defspec array-values-are-values
-  {:num-tests (max 200 (quot num-cases 6)) :seed 1721160000042}
+  {:num-tests (max 200 (quot num-cases 6)) :seed seed}
   (prop/for-all [spec gen-array-spec]
                 (let [[query args] (build-array-query spec)
                       db @test-db-arrays
@@ -1049,7 +1077,7 @@
      :input (when (some #{'?tx} vars) input)}))
 
 (defspec groups-join-through-any-slot
-  {:num-tests (max 200 (quot num-cases 2)) :seed 1721160000042}
+  {:num-tests (max 200 (quot num-cases 2)) :seed seed}
   (prop/for-all [{:keys [find clauses view input]} gen-slot-query]
                 (let [{:keys [txs] :as dbs} @test-dbs-slots
                       db (get dbs view)
@@ -1101,7 +1129,7 @@
        :view view})))
 
 (defspec predicates-and-inputs-on-a-join-value
-  {:num-tests (max 200 (quot num-cases 2)) :seed 1721160000042}
+  {:num-tests (max 200 (quot num-cases 2)) :seed seed}
   (prop/for-all [{:keys [query args view]} (gen/such-that :typed? gen-slot-predicate 100)]
                 (let [db (get @test-dbs-slots view)
                       oracle (run-oracle query db args)]
@@ -1143,7 +1171,7 @@
        :view view})))
 
 (defspec aggregates-are-over-the-answer-set
-  {:num-tests (max 200 (quot num-cases 2)) :seed 1721160000042}
+  {:num-tests (max 200 (quot num-cases 2)) :seed seed}
   (prop/for-all [{:keys [query view]} gen-slot-aggregate]
                 (let [db (get @test-dbs-slots view)
                       rows #(if (coll? %) (set %) %)
