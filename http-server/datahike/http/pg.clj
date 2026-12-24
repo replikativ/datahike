@@ -5,85 +5,11 @@
    receives the same connections under catalog names and remains responsible
    only for the PostgreSQL protocol surface."
   (:require
-   [datahike.api :as d]
-   [datahike.connections :as connections]
    [datahike.credentials :as credentials]
-   [datahike.http.stores :as stores]
+   [datahike.http.catalog :as catalog]
    [datahike.http.system :as system]
    [datahike.pg.server :as pg]
-   [datahike.store :as store]
    [replikativ.logging :as log]))
-
-(defn- deep-merge [left right]
-  (merge-with (fn [a b]
-                (if (and (map? a) (map? b))
-                  (deep-merge a b)
-                  b))
-              left right))
-
-(defn- redacted-paths
-  ([value] (redacted-paths [] value))
-  ([path value]
-   (cond
-     (map? value)
-     (mapcat (fn [[key child]] (redacted-paths (conj path key) child)) value)
-
-     (coll? value)
-     (mapcat (fn [[index child]] (redacted-paths (conj path index) child))
-             (map-indexed vector value))
-
-     (= "REDACTED" value) [path]
-     :else [])))
-
-(defn- store-id [config]
-  (some-> config :store store/store-identity str))
-
-(defn- effective-config [{:keys [database-overrides create-database resolve-store]} entry]
-  (let [base (:config entry)
-        access-required? (and (not resolve-store) (::system/store-access-required? base))
-        base (dissoc base ::system/store-access-required?)
-        base (cond
-               resolve-store
-               (let [id (if-let [sid (:store-id entry)]
-                          (parse-uuid (str sid))
-                          (get-in base [:store :id]))]
-                 (assoc base :store (credentials/resolve-store resolve-store {:id id})))
-
-               (credentials/managed? (:store base))
-               (update base :store #(credentials/resolve-store nil %))
-
-               (and (not access-required?)
-                    (= :file (get-in base [:store :backend]))
-                    (= :file (get-in create-database [:store :backend]))
-                    (nil? (get-in base [:store :path])))
-               (stores/assign (select-keys create-database [:store]) base)
-
-               :else base)
-        override (or (get database-overrides (:name entry))
-                     (get database-overrides (:store-id entry))
-                     (when-let [name (:name entry)]
-                       (get database-overrides (keyword name)))
-                     {})
-        config   (deep-merge base (cond-> override resolve-store (dissoc :store :backend)))
-        unresolved (vec (redacted-paths config))]
-    (when (or (seq unresolved)
-              (and access-required? (not (seq (:store override)))))
-      (throw (ex-info
-              (str "Database " (pr-str (:name entry))
-                   " needs deployment-side secret overrides before pg-datahike can connect")
-              {:type :datahike.http/unresolved-database-secrets
-               :database (:name entry)
-               :store-id (:store-id entry)
-               :paths unresolved})))
-    config))
-
-(defn- connect! [connections config]
-  (binding [connections/*connections* connections]
-    (d/connect config)))
-
-(defn- release! [connections conn]
-  (binding [connections/*connections* connections]
-    (d/release conn)))
 
 (defn- active-entries [config]
   (filter #(= :active (:state %))
@@ -133,8 +59,8 @@
                          (validate-name! entry)
                          (if-let [existing (get @opened name)]
                            (:conn existing)
-                           (let [config (effective-config policy entry)
-                                 conn   (connect! connections config)]
+                           (let [config (catalog/effective-config policy entry)
+                                 conn   (catalog/connect! connections config)]
                              (try
                                (when-let [server @runtime]
                                  (pg/add-database! server name conn))
@@ -143,11 +69,11 @@
                                                          :store-id id})
                                conn
                                (catch Throwable e
-                                 (release! connections conn)
+                                 (catalog/release! connections conn)
                                  (throw e))))))))
           remove!  (fn [config]
                      (locking opened
-                       (let [id (store-id config)
+                       (let [id (catalog/store-id config)
                              [name {:keys [conn]}]
                              (some (fn [[name entry]]
                                      (when (= id (:store-id entry))
@@ -157,13 +83,13 @@
                            (when-let [server @runtime]
                              (pg/remove-database! server name))
                            (swap! opened dissoc name)
-                           (release! connections conn)))))
+                           (catalog/release! connections conn)))))
           ;; A failed lookup cannot be repeated to reconstruct the config.
           sanitizing-config (fn [entry]
                               (if (:resolve-store policy)
                                 (assoc (:config entry) ::system/store-access-required? true)
                                 (try
-                                  (effective-config policy entry)
+                                  (catalog/effective-config policy entry)
                                   (catch Throwable _
                                     (assoc (:config entry) ::system/store-access-required? true)))))
           add-event! (fn [entry event]
@@ -185,20 +111,20 @@
                        :creating
                        (locking opened
                          (validate-name!
-                          {:name (or (:name config) (store-id config))
-                           :store-id (store-id config)}))
+                          {:name (or (:name config) (catalog/store-id config))
+                           :store-id (catalog/store-id config)}))
 
                        :created
-                       (add-event! {:name (or (:name config) (store-id config))
-                                    :store-id (store-id config)
+                       (add-event! {:name (or (:name config) (catalog/store-id config))
+                                    :store-id (catalog/store-id config)
                                     :config config}
                                    event)
 
                        :deleting (remove! config)
 
                        :delete-cancelled
-                       (add-event! {:name (or (:name config) (store-id config))
-                                    :store-id (store-id config)
+                       (add-event! {:name (or (:name config) (catalog/store-id config))
+                                    :store-id (catalog/store-id config)
                                     :config config}
                                    event)
 
@@ -229,7 +155,7 @@
               (pg/stop-server server)
               (catch Throwable _)))
           (doseq [[_ {:keys [conn]}] @opened]
-            (release! connections conn))
+            (catalog/release! connections conn))
           (throw e))))))
 
 (defn stop! [{:keys [server subscription config opened connections]}]
@@ -241,5 +167,5 @@
     (finally
       (when opened
         (doseq [[_ {:keys [conn]}] @opened]
-          (release! connections conn)))))
+          (catalog/release! connections conn)))))
   nil)

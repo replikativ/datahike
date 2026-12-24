@@ -270,6 +270,14 @@
   [conn]
   (mapv #(pull-entry conn %) (entry-refs conn)))
 
+(defn active-entry
+  "The active catalog entry with this name, or nil."
+  [conn name]
+  (some->> (entry-refs conn)
+           (filter #(and (= :active (:state %)) (= name (:name %))))
+           first
+           (pull-entry conn)))
+
 (defn- visible? [config principal {:keys [store-id]}]
   (if-let [authorize (:authorize config)]
     (authorize {:op :read
