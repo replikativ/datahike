@@ -6395,22 +6395,6 @@
       'clojure.core/<= :<=, 'clojure.core/= :=, 'clojure.core/not= :!=}))
 
 #?(:clj
-   (defn- execute-filter-pattern-via-pss
-     "Execute a filter pattern (with v-ground) via PSS to collect entity IDs.
-      Returns a RoaringBitmap of matching entity IDs."
-     [db sub-op]
-     (let [attr (or (:attr sub-op) (get-in sub-op [:schema-info :attr]))
-           v-ground (:v-ground sub-op)
-           datoms (di/-slice (get db :aevt)
-                             (dbu/components->pattern db :aevt [attr v-ground] const/e0 const/tx0)
-                             (dbu/components->pattern db :aevt [attr v-ground] const/emax const/txmax)
-                             :aevt)
-           bs (es/entity-bitset)]
-       (doseq [^datahike.datom.Datom d datoms]
-         (es/entity-bitset-add! bs (.-e d)))
-       bs)))
-
-#?(:clj
    (defn- resolve-stratum-fn
      "Lazily resolve a var from datahike.index.secondary.stratum and deref it.
       Returns the value (fn or data) or nil if stratum is not on the classpath."
@@ -6421,11 +6405,127 @@
        (catch Exception _ nil))))
 
 #?(:clj
+   (def ^:private max-exact-double
+     "Up to here a double holds every integer. The index aggregates longs as
+      doubles, so a larger one may already have lost its last digits."
+     9007199254740992))
+
+#?(:clj
+   (defn- index-column-types
+     "What the columns of a columnar index hold for a query, as
+      `{col-key type}`, or nil if the index cannot answer it.
+
+      The index has one row per entity with a cell per attribute, so it answers a
+      single entity group whose attributes have one value each. A cell without a
+      value is no proof of absence: older indexes hold 0 there.
+      Each covered attribute of the query must therefore have a value in every
+      row, which the counts tell. An undeclared attribute may hold anything, so
+      its type is unknown."
+     [db plan sub-ops indexed-attrs resolve-attr attr-col-key row-count]
+     (let [sub-ops (remove #(= :predicate (:op %)) sub-ops)
+           clauses (map :clause sub-ops)
+           free? (fn [x] (and (symbol? x) (analyze/free-var? x)))
+           value-vars (filter free? (map #(nth % 2 nil) clauses))
+           attr-of (fn [op] (resolve-attr (or (:attr op) (get-in op [:schema-info :attr]))))
+           declared (fn [attr] (get-in (dbi/-schema db) [attr :db/valueType]))
+           holds? (fn [type v]
+                    (case type
+                      (:db.type/long :db.type/ref) (and (integer? v) (<= (- max-exact-double) v max-exact-double))
+                      :db.type/double (double? v)
+                      :db.type/string (string? v)
+                      :db.type/keyword (keyword? v)
+                      false))
+           rows (delay (row-count))
+           in-every-row? (fn [attr]
+                           (= @rows
+                              (di/-count-slice (get db :aevt)
+                                               (dbu/components->pattern db :aevt [attr] const/e0 const/tx0)
+                                               (dbu/components->pattern db :aevt [attr] const/emax const/txmax)
+                                               estimate/cmp-attr-only)))]
+       (when (and (= 1 (count (remove #(= :predicate (:op %)) (:ops plan))))
+                  (every? #(and (vector? %) (some? (second %)) (not (symbol? (second %)))) clauses)
+                  (free? (ffirst clauses))
+                  ;; a variable twice is an equality the index does not check
+                  (apply distinct? (ffirst clauses) value-vars)
+                  ;; two attributes of one name share a column
+                  (apply distinct? (map attr-col-key indexed-attrs)))
+         (reduce (fn [types op]
+                   (let [attr (attr-of op)
+                         type (declared attr)
+                         v (:v-ground op)]
+                     (cond
+                       (nil? attr) (reduced nil)
+
+                       (contains? indexed-attrs attr)
+                       (if (and (get-in op [:schema-info :card-one?])
+                                (if (some? v)
+                                  (holds? type v)
+                                  (contains? #{:db.type/long :db.type/ref :db.type/double
+                                               :db.type/string :db.type/keyword} type))
+                                (in-every-row? attr))
+                         (assoc types (attr-col-key attr) type)
+                         (reduced nil))
+
+                       ;; An attribute the index does not hold takes a scan of the
+                       ;; primary index, and the ordinary path makes better use of it.
+                       :else (reduced nil))))
+                 {:eid :db.type/ref}
+                 sub-ops)))))
+
+#?(:clj
+   (defn- index-predicate?
+     "Whether a predicate on a column of `type` means the same to the index."
+     [type stratum-op const]
+     (case type
+       (:db.type/long :db.type/ref) (and (integer? const) (<= (- max-exact-double) const max-exact-double))
+       :db.type/double (and (double? const) (not (Double/isNaN const)))
+       :db.type/string (and (string? const) (contains? #{:= :!=} stratum-op))
+       false)))
+
+#?(:clj
+   (defn- index-aggregates-answerable?
+     "Whether the index computes the :find elements to datahike's contract over
+      columns of these types. It has a keyword as its string, and min, max and
+      the statistics over a column that is not numeric are row numbers."
+     [find-elements var->col types]
+     (every? (fn [fe]
+               (let [aggregate? (instance? Aggregate fe)
+                     x (if aggregate? (last (.-args ^Aggregate fe)) fe)
+                     type (when (instance? Variable x)
+                            (get types (get var->col (.-symbol ^Variable x))))
+                     op (when aggregate? (keyword (name (.-symbol ^PlainSymbol (.-fn ^Aggregate fe)))))]
+                 (cond
+                   (nil? type) false
+                   (#{:count :count-distinct} op) true
+                   aggregate? (contains? #{:db.type/long :db.type/ref :db.type/double} type)
+                   :else (not= :db.type/keyword type))))
+             find-elements)))
+
+#?(:clj
+   (defn- exact-index-row
+     "A row of the index with the integers of integer columns as such, or nil if
+      one is too large to have survived as a double."
+     [row find-elements var->col types]
+     (reduce (fn [out [x fe]]
+               (let [aggregate? (instance? Aggregate fe)
+                     v (if aggregate? (last (.-args ^Aggregate fe)) fe)
+                     op (when aggregate? (keyword (name (.-symbol ^PlainSymbol (.-fn ^Aggregate fe)))))
+                     integers? (and (or (not aggregate?) (#{:min :max :sum} op))
+                                    (contains? #{:db.type/long :db.type/ref}
+                                               (get types (get var->col (.-symbol ^Variable v)))))]
+                 (cond
+                   (nil? x) (reduced nil)
+                   (not integers?) (conj out x)
+                   (and aggregate? (<= max-exact-double (Math/abs (double x)))) (reduced nil)
+                   :else (conj out (long x)))))
+             []
+             (map vector row find-elements))))
+
+#?(:clj
    (defn- try-secondary-index-aggregate
      "Path 1: Push aggregate directly to a secondary index (e.g. stratum).
-      Supports partial coverage: uncovered filter patterns are resolved via PSS
-      to produce a RoaringBitmap entity-filter. Predicates on covered columns are
-      translated to stratum WHERE clauses.
+      The index must hold every attribute of the query. Predicates on its
+      columns are translated to stratum WHERE clauses.
       Returns result tuples or nil if not applicable."
      [db plan find-elements]
      (try
@@ -6544,51 +6644,13 @@
                                                 find-plain-vars)
                      dup-safe? (or projection-distinct?
                                    (every? (fn [op] (dup-insensitive? (first op))) agg-ops))
-                     ;; STILL OPEN: a value aggregate over a non-numeric column
-                     ;; comes back as argmin-style ROW INDICES — `(min ?x)` over
-                     ;; "b","a","c" answers 0 — and over an untyped column
-                     ;; holding fractions it truncates (1.5 -> 1). The fused
-                     ;; columnar path guards this with `type-safe?`, which tests
-                     ;; the EXTRACTED array's type; this path never materializes
-                     ;; the column, so it has nothing to test. Gating on a
-                     ;; declared `:db/valueType` instead does not work: the
-                     ;; `empty-db` schema shorthand does not accept one, so that
-                     ;; would disable the fast path for most real usage rather
-                     ;; than for the unsafe cases. The fix is to ask the delegate
-                     ;; for its column type.
-                     ]
-                 (when (and all-find-attrs-covered? dup-safe?)
-                   ;; Split sub-ops: covered (in index) vs uncovered (need PSS)
-                   (let [covered-ops (filterv (fn [sub-op]
-                                                (let [a (resolve-attr (or (:attr sub-op) (get-in sub-op [:schema-info :attr])))]
-                                                  (or (nil? a) (contains? indexed-attrs a))))
-                                              sub-ops)
-                         uncovered-filter-ops (filterv (fn [sub-op]
-                                                         (let [a (resolve-attr (or (:attr sub-op) (get-in sub-op [:schema-info :attr])))]
-                                                           (and a
-                                                                (not (contains? indexed-attrs a))
-                                                                ;; `some?`: `:v-ground` holds the ground
-                                                                ;; VALUE and is nil when there is none, so
-                                                                ;; truthiness reads a ground `false` as "not
-                                                                ;; ground" and drops the filter — the
-                                                                ;; aggregate then covers rows it excludes.
-                                                                (some? (:v-ground sub-op)))))
-                                                       sub-ops)
-                         ;; Execute uncovered filter patterns via PSS → RoaringBitmap
-                         entity-filter (when (seq uncovered-filter-ops)
-                                         (reduce (fn [acc sub-op]
-                                                   ;; One full attribute scan per
-                                                   ;; uncovered op, and this whole
-                                                   ;; path ran with no way to
-                                                   ;; interrupt it.
-                                                   (qcancel/check!)
-                                                   (let [bs (execute-filter-pattern-via-pss db sub-op)]
-                                                     (if acc
-                                                       (es/entity-bitset-and acc bs)
-                                                       bs)))
-                                                 nil
-                                                 uncovered-filter-ops))
-                         group-keys (vec (keep (fn [fe]
+                     types (when (and all-find-attrs-covered? dup-safe?)
+                             (index-column-types
+                              db plan sub-ops indexed-attrs resolve-attr attr-col-key
+                              ;; a columnar index has its row count at hand
+                              #(sec/-estimate best-idx nil)))]
+                 (when (and types (index-aggregates-answerable? find-elements var->col types))
+                   (let [group-keys (vec (keep (fn [fe]
                                                  (when-not (instance? Aggregate fe)
                                                    (get var->col (.-symbol ^Variable fe))))
                                                find-elements))
@@ -6607,7 +6669,7 @@
                          ;; Convert keyword ground values to strings to match stratum's
                          ;; dict-encoded column storage (keywords stored via str)
                          where-equality (vec (keep (fn [sub-op]
-                                                     ;; `some?`, not truthiness — see uncovered-filter-ops
+                                                     ;; `some?`: a ground `false` is a value
                                                      (when-some [v-ground (:v-ground sub-op)]
                                                        (let [a (resolve-attr (or (:attr sub-op) (get-in sub-op [:schema-info :attr])))]
                                                          (when (contains? indexed-attrs a)
@@ -6659,7 +6721,10 @@
                                                                      [flipped (get var->col b) a])
 
                                                                    :else nil)]
-                                                             result))))
+                                                             (when (and result
+                                                                        (index-predicate? (get types (nth result 1))
+                                                                                          (nth result 0) (nth result 2)))
+                                                               result)))))
                                                      pred-ops))
                          ;; Guard: if any predicate couldn't be translated, bail out
                          ;; (otherwise the predicate is silently dropped → wrong results)
@@ -6671,9 +6736,16 @@
                          query-spec (cond-> {:agg stratum-aggs}
                                       (seq group-keys) (assoc :group group-keys)
                                       (seq where-constraints) (assoc :where where-constraints))
-                         result-maps (col-agg-fn best-idx query-spec entity-filter)
-                         col-agg-adapter (resolve-stratum-fn 'columnar-aggregate-from-maps)]
-                     (col-agg-adapter result-maps group-keys stratum-aggs find-elements))))))))
+                         result-maps (col-agg-fn best-idx query-spec nil)
+                         col-agg-adapter (resolve-stratum-fn 'columnar-aggregate-from-maps)
+                         ;; without a group the index answers for no rows too;
+                         ;; a grouped count-distinct has no row count
+                         result-maps (if (empty? group-keys)
+                                       (remove #(= 0 (:_count %)) result-maps)
+                                       result-maps)
+                         rows (mapv #(exact-index-row % find-elements var->col types)
+                                    (col-agg-adapter result-maps group-keys stratum-aggs find-elements))]
+                     (when (every? some? rows) rows))))))))
        (catch Exception e
          (when (or (cancellation? e) (resource/limit-exceeded? e)) (throw e))
          (log/warn "secondary-idx-agg not applicable:" (.getMessage e) (pr-str (type e)))

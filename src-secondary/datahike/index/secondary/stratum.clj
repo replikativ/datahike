@@ -1025,7 +1025,8 @@
 (defn- row->col-map
   "Pivot a row-vector of maps to a column map of arrays. Type per column
    is inferred from the first non-nil value seen — matches how stratum's
-   encode-column auto-types raw arrays."
+   encode-column auto-types raw arrays. A missing number is stratum's null
+   marker: a fresh array holds 0 there, which reads as a value."
   [rows col-keys]
   (let [n (count rows)]
     (into {}
@@ -1040,12 +1041,12 @@
                            (double? sample) :double
                            :else :long)]
                    [k (case t
-                        :long   (let [arr (long-array n)]
+                        :long   (let [arr (long-array n Long/MIN_VALUE)]
                                   (dotimes [i n]
                                     (when-let [v (get (nth rows i) k)]
                                       (aset arr i (long v))))
                                   arr)
-                        :double (let [arr (double-array n)]
+                        :double (let [arr (double-array n Double/NaN)]
                                   (dotimes [i n]
                                     (when-let [v (get (nth rows i) k)]
                                       (aset arr i (double v))))
