@@ -29,7 +29,7 @@ When something is added, it's typically marked *Experimental*. When the API cont
   stay in existing indexes. Other index types can implement the optional protocol
   `ISecondaryPurge`; see
   [Purge propagation](doc/secondary-indices.md#purge-propagation).
-  (0.8.NNNN, [#PURGEPR])
+  (0.8.NNNN, [#1311])
 
 - **Compiles next to `replikativ/logging` 0.1.5** — since 0.8.2041, loading
   Datahike in an application that brings that version failed with `Method code
@@ -2039,6 +2039,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1303]: https://github.com/replikativ/datahike/pull/1303
 [#1304]: https://github.com/replikativ/datahike/pull/1304
 [#1310]: https://github.com/replikativ/datahike/pull/1310
+[#1311]: https://github.com/replikativ/datahike/pull/1311
 [#1299]: https://github.com/replikativ/datahike/pull/1299
 [#1298]: https://github.com/replikativ/datahike/pull/1298
 [#1291]: https://github.com/replikativ/datahike/pull/1291
