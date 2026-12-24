@@ -163,7 +163,7 @@
                                 a (gen/elements [:sal :dept :lvl :kind :nm :tag :boss])
                                 v (gen/elements (case a
                                                   :sal '[_ ?x ?l 14] :dept '[_ ?d "x"] :lvl '[_ ?l ?x 11]
-                                                  :kind '[_ ?k :a] :nm '[_ ?n "1"] :tag '[?t 1] :boss '[_ ?f ?e]))]
+                                                  :kind '[_ ?k :a] :nm '[_ ?n "1"] :tag '[_ ?t 1] :boss '[_ ?f ?e]))]
                         [e a v])
                       0 3)
             pred (gen/frequency [[3 (gen/return nil)]
