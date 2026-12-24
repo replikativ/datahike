@@ -117,6 +117,18 @@
           (is (= Long/MAX_VALUE    (:_valid_to   tx2)))
           (is (= "Bob" (:name tx2))))))))
 
+(deftest repeated-updates-leave-one-current-row
+  (let [conn (fresh-conn)]
+    (register-vt-index! conn)
+    (dotimes [i 5]
+      (d/transact conn {:tx-data [{:emp/name "Bob" :emp/salary i}]
+                        :tx-meta {:db.valid/from (java.util.Date. (+ 1700000000000 (* i 86400000)))}}))
+    (let [rows (st/q {:from (index-dataset conn :idx/employees)
+                      :select [:salary :_valid_from :_valid_to]
+                      :where [[:= :_system_to Long/MAX_VALUE]]})]
+      (is (= [0 1 2 3 4] (sort (map :salary rows))) "one row per window")
+      (is (= [4] (map :salary (filter #(= Long/MAX_VALUE (:_valid_to %)) rows)))))))
+
 ;; ============================================================================
 ;; IValidTimeAware — search-at-vt
 
