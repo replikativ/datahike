@@ -2517,6 +2517,23 @@
               "the index's own aggregate entry point stops throwing"))
         (finally (d/release conn))))))
 
+(deftest stratum-indexes-a-later-entity-that-lacks-an-attribute
+  (doseq [vt? [false true]]
+    (testing (str "a new entity need not have every indexed attribute, valid time " vt?)
+      (let [conn (stratum-conn vt?)
+            add! (fn [entity] (get-in (d/transact conn [(assoc entity :db/id -1)]) [:tempids -1]))
+            value (fn [attr eid] (sec/-sec-value (get (:secondary-indices @conn) :idx/an) attr eid))]
+        (try
+          (add! {:p/dept "eng" :p/salary 50000})
+          (let [no-salary (add! {:p/dept "ops"})
+                no-dept   (add! {:p/salary 70000})]
+            (is (= ["ops" nil] [(value :p/dept no-salary) (value :p/salary no-salary)]))
+            (is (= [nil 70000] [(value :p/dept no-dept) (value :p/salary no-dept)]))
+            (d/transact conn [{:db/id no-salary :p/salary 60000}])
+            (is (= ["ops" 60000] [(value :p/dept no-salary) (value :p/salary no-salary)])
+                "the attribute can follow later"))
+          (finally (d/release conn)))))))
+
 (deftest stratum-retraction-clears-one-cell
   (let [conn (stratum-conn false)]
     (try
