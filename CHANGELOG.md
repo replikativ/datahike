@@ -28,7 +28,7 @@ When something is added, it's typically marked *Experimental*. When the API cont
   left by earlier purges goes with the next one. Needs Scriptum 0.1.33. A vector in
   a Proximum index still stays in its files after a purge; the documentation now
   says so. See [Purge propagation](doc/secondary-indices.md#purge-propagation).
-  (0.8.NNNN, [#PURGESCR])
+  (0.8.NNNN, [#1312])
 
 - **Purge erases values from every row of a Stratum index** — a purge ended the
   current row of a `:valid-time` index as a retraction does, so the purged value
@@ -2057,6 +2057,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1304]: https://github.com/replikativ/datahike/pull/1304
 [#1310]: https://github.com/replikativ/datahike/pull/1310
 [#1311]: https://github.com/replikativ/datahike/pull/1311
+[#1312]: https://github.com/replikativ/datahike/pull/1312
 [#1299]: https://github.com/replikativ/datahike/pull/1299
 [#1298]: https://github.com/replikativ/datahike/pull/1298
 [#1291]: https://github.com/replikativ/datahike/pull/1291
