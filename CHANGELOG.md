@@ -20,6 +20,16 @@ When something is added, it's typically marked *Experimental*. When the API cont
   are not repaired, but writing the value once more records it.
   (0.8.NNNN, [#1310])
 
+- **Purge erases text from the files of a Scriptum index** — a purged value was no
+  longer found by a search, but its text stayed in a Lucene segment that the
+  current index still used, so `d/gc-storage` could not remove it. Now a
+  transaction with a purge rewrites the segments that hold deleted documents,
+  which can take a while on a large index; other transactions are unchanged. Text
+  left by earlier purges goes with the next one. Needs Scriptum 0.1.33. A vector in
+  a Proximum index still stays in its files after a purge; the documentation now
+  says so. See [Purge propagation](doc/secondary-indices.md#purge-propagation).
+  (0.8.NNNN, [#PURGESCR])
+
 - **Purge erases values from every row of a Stratum index** — a purge ended the
   current row of a `:valid-time` index as a retraction does, so the purged value
   stayed in that row and in the rows of past windows, and queries over past
