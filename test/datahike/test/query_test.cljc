@@ -66,6 +66,28 @@
       '[:find ?x ?y :where [?a ?attr ?x] [?b ?attr ?y] [(not= ?x ?y)] [?a :age 15] [?b :mail "o"]]
       #{["Ivan" "Oleg"] ["i" "o"]})))
 
+(deftest test-predicates-and-joins-on-an-indexed-value
+  (let [db (-> (db/empty-db {:age {:db/index true} :boss {:db/valueType :db.type/ref}}
+                            {:keep-history? true})
+               (d/db-with [{:db/id 1 :age 1 :size 1 :flag true} {:db/id 2 :age 2 :size 9}
+                           {:db/id 3 :age 3 :size 3 :boss 1}]))]
+    (doseq [[label view] [["current" db] ["history" (d/history db)]]
+            [q args res]
+            [;; the input is the value, the predicate only admits or rejects it
+             ['[:find ?e :in $ ?x :where [?e :age ?x] [(>= ?x 1)]] [2] #{[2]}]
+             ['[:find ?e :in $ ?x :where [?e :age ?x] [(<= ?x 3)]] [2] #{[2]}]
+             ['[:find ?e :in $ ?x :where [?e :age ?x] [(>= ?x 5)]] [2] #{}]
+             ['[:find ?e :in $ ?x :where [?e :age ?x] [?e :size ?s] [(not= ?x 5)]] [2] #{[2]}]
+             ;; an entity bound by another pattern, read by a range of values
+             ['[:find ?e :where [?e :age ?x] [(> ?x 0)] [?c :boss ?e]] [] #{[1]}]
+             ;; a range with nothing in it
+             ['[:find ?e :where [?e :age ?x] [(> ?x 5)] [(< ?x 1)]] [] #{}]
+             ;; a value that is no entity
+             ['[:find ?e :where [?e :flag ?f] [?f :size ?v]] [] #{}]]
+            disable? [false true]]
+      (is (= res (binding [dq/*disable-planner* disable?] (set (apply d/q q view args))))
+          (str label " " (pr-str q) " planner off: " disable?)))))
+
 (deftest test-mixed-age-types
   (let [db (-> (db/empty-db)
                (d/db-with [{:db/id 1, :name  "Ivan", :age   15}

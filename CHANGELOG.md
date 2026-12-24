@@ -25,6 +25,34 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
   (0.8.NNNN, [#1315])
 
+- **A lookup by transaction answers with what the view holds** — on `d/as-of` and
+  `d/since`, a lookup with a given transaction, as in
+  `[:find ?e :in $ ?tx :where [?e :s _ ?tx]]`, could return a value that a later
+  transaction inside the view had replaced. This affected the relational engine,
+  the planner where it uses the same lookup, and `d/datoms` and `d/rseek-datoms`
+  with a transaction component. On `d/history`, a lookup of one entity, attribute,
+  value and transaction left out a retraction. (0.8.NNNN, [#1316])
+
+- **Predicates and joins on an indexed value** — the query planner answered these
+  wrongly or raised; the relational engine (`*disable-planner*`) was right:
+  - A predicate on an input that is also the value of an indexed attribute, as in
+    `[:find ?a :in $ ?x :where [?a :i ?x] [(>= ?x 1)]]`, returned entities with
+    other values than `?x`, or raised a `NullPointerException`.
+  - On `d/history`, `d/as-of` and `d/since`, a join on an entity that is read by a
+    range of an indexed value was ignored, as in
+    `[?a :i ?x] [(> ?x 0)] [?c :r ?a]`.
+  - A range without any value in it, as in `[(> ?x 5)] [(< ?x 1)]`, raised an
+    `AssertionError`. It matches nothing.
+  - A string or boolean joined to an entity raised a `ClassCastException`.
+    It matches nothing.
+
+  (0.8.NNNN, [#1316])
+
+- **An aggregate counts an entity once for a blank value** —
+  `[:find (count ?a) :where [?a :i ?x] [?a :m _]]` counted `?a` once for every
+  value of a cardinality-many `:m`, and `sum` added it as often. An attribute
+  variable had the same effect. (0.8.NNNN, [#1316])
+
 - **Full-text search finds the parts of identifiers** — a Scriptum index declared
   with `:analyzer :identifiers` in its `:db.secondary/config` finds `timeout_sec`
   and `setTimeout` for `timeout`. Other indexes are unchanged. The Scriptum adapter
@@ -2096,6 +2124,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1313]: https://github.com/replikativ/datahike/pull/1313
 [#1314]: https://github.com/replikativ/datahike/pull/1314
 [#1315]: https://github.com/replikativ/datahike/pull/1315
+[#1316]: https://github.com/replikativ/datahike/pull/1316
 [#1299]: https://github.com/replikativ/datahike/pull/1299
 [#1298]: https://github.com/replikativ/datahike/pull/1298
 [#1291]: https://github.com/replikativ/datahike/pull/1291

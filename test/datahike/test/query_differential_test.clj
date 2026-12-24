@@ -1022,15 +1022,6 @@
        :as-of (d/as-of db t3)
        :since (d/since db t1)})))
 
-(defn- all-slots?
-  "Whether a generated query on `view` may have a ?tx input and an attribute
-   variable. Not on as-of and since: both lead to a lookup with a bound
-   transaction in the temporal indices, and there it answers with a value that a
-   later transaction inside the view has replaced. That fault is below the
-   planner, and the relational engine shares it."
-  [view]
-  (contains? #{:current :history} view))
-
 (def ^:private gen-slot-query
   (gen/let [view (gen/elements [:current :current :history :as-of :since])
             entities (gen/elements '[[?a ?b] [?a ?b ?c]])
@@ -1038,7 +1029,7 @@
                             (for [e entities]
                               (gen/vector
                                (gen/let [a (gen/frequency [[9 (gen/elements [:k :i :s :m :r :at :b])]
-                                                           [1 (gen/return (if (all-slots? view) '?at :i))]])
+                                                           [1 (gen/return '?at)]])
                                          v (gen/frequency [[4 (gen/return '_)]
                                                            [2 (gen/return (symbol (str e "v")))]
                                                            [2 (gen/return '?x)]
@@ -1055,7 +1046,7 @@
             n-find (gen/choose 1 2)
             input (gen/elements [nil nil nil :scalar :coll])]
     {:find (vec (take n-find vars)) :clauses clauses :view view
-     :input (when (and (all-slots? view) (some #{'?tx} vars)) input)}))
+     :input (when (some #{'?tx} vars) input)}))
 
 (defspec groups-join-through-any-slot
   {:num-tests (max 200 (quot num-cases 2)) :seed 1721160000042}
@@ -1068,18 +1059,98 @@
                       args (case input :scalar [(first txs)] :coll [(subvec txs 0 2)] [])
                       oracle (run-oracle query db args)
                       planner (run-engine false query db args {})
-                      ;; The oracle is the reference. The relational engine has
-                      ;; faults of its own on the views: the one in `all-slots?`, and in
-                      ;; a history two entries that differ only in `added`.
-                      base (when (= :current view)
-                             (run-engine true query db args {}))]
+                      base (run-engine true query db args {})]
                   (and (is (set? oracle) (str "the oracle has no answer for " (pr-str query)))
                        (is (= oracle planner)
                            (str "the planner is wrong on " (pr-str query) " args " (pr-str args)
                                 " view " view
                                 "\n  oracle:  " (pr-str oracle)
                                 "\n  planner: " (pr-str planner)))
-                       (or (nil? base)
-                           (is (= oracle base)
-                               (str "the relational engine is wrong on " (pr-str query)
-                                    " args " (pr-str args) " view " view)))))))
+                       (is (= oracle base)
+                           (str "the relational engine is wrong on " (pr-str query)
+                                " args " (pr-str args) " view " view))))))
+
+;; ---------------------------------------------------------------------------
+;; Axis: A PREDICATE ON A JOIN VALUE, WITH THE VALUE OPTIONALLY FROM :in.
+;;
+;; A predicate on an indexed value changes the index and the bounds of the scan,
+;; and an input takes the place of the variable the predicate is on. Neither
+;; happens in the queries of `groups-join-through-any-slot`.
+
+(def ^:private gen-slot-predicate
+  (gen/let [{:keys [clauses view]} gen-slot-query
+            driver (gen/elements '[[?a :i ?x _ _] [?a :i ?av _ _] [?b :i ?x _ _]])
+            clauses (gen/shuffle (vec (distinct (cons driver clauses))))
+            ops (gen/vector (gen/tuple (gen/elements '[> >= < <= = not=]) (gen/choose 0 4) gen/boolean) 1 2)
+            input (gen/frequency [[2 (gen/return nil)] [2 (gen/choose 0 4)] [1 (gen/return [1 2 9])]])
+            pick (gen/shuffle '[?a ?b ?c ?tx ?av ?bv ?x])
+            n-find (gen/choose 1 2)]
+    (let [v (nth driver 2)
+          find (vec (take n-find (filter (set (mapcat identity clauses)) pick)))]
+      {:query (vec (concat [:find] find
+                           (cond (vector? input) [:in '$ [v '...]] input [:in '$ v])
+                           [:where] clauses
+                           (for [[op n flip?] ops] [(if flip? (list op n v) (list op v n))])))
+       :args (if input [input] [])
+       ;; a slot of another type holds the same variable: comparing it raises,
+       ;; and which rows reach the predicate depends on the plan
+       :typed? (every? (fn [[e a value tx added]]
+                         (and (not-any? #{v} [e a tx added])
+                              (or (not= v value) (contains? #{:i :s :m :r :at} a))))
+                       clauses)
+       :view view})))
+
+(defspec predicates-and-inputs-on-a-join-value
+  {:num-tests (max 200 (quot num-cases 2)) :seed 1721160000042}
+  (prop/for-all [{:keys [query args view]} (gen/such-that :typed? gen-slot-predicate 100)]
+                (let [db (get @test-dbs-slots view)
+                      oracle (run-oracle query db args)]
+                  (and (is (set? oracle) (str "the oracle has no answer for " (pr-str query)))
+                       (every? (fn [[engine base?]]
+                                 (let [answer (run-engine base? query db args {})]
+                                   (is (= oracle answer)
+                                       (str engine " is wrong on " (pr-str query) " args " (pr-str args)
+                                            " view " view
+                                            "\n  oracle: " (pr-str oracle)
+                                            "\n  answer: " (pr-str answer)))))
+                               {"the planner" false "the relational engine" true})))))
+
+;; ---------------------------------------------------------------------------
+;; Axis: AN AGGREGATE OVER PATTERNS THAT :find DOES NOT SHOW.
+;;
+;; An aggregate is over the distinct rows of the :find variables. The patterns
+;; may match more often than that: a blank or unused value of a cardinality-many
+;; attribute, an attribute variable, a transaction. The generator above never
+;; aggregates, and the aggregates elsewhere are over patterns whose variables
+;; are all in :find.
+
+(def ^:private gen-slot-aggregate
+  (gen/let [{:keys [clauses view]} gen-slot-query
+            op (gen/elements '[count count-distinct sum min max])
+            pick (gen/shuffle '[?a ?b ?c ?x ?av ?bv ?tx])
+            n-group (gen/choose 0 2)]
+    (let [used (set (mapcat identity clauses))
+          ;; compared and added up, so numbers only
+          number? (fn [v] (or (contains? '#{?a ?b ?c ?tx} v)
+                              (every? (fn [[_ a value]] (or (not= v value) (contains? #{:i :s :m :r :at} a)))
+                                      clauses)))
+          [over & more] (filter used pick)
+          over (if (and (contains? '#{sum min max} op) (not (number? over)))
+                 (first (filter used '[?a ?b ?c]))
+                 over)]
+      {:query (vec (concat [:find] (take n-group (remove #{over} more)) [(list op over)]
+                           [:where] clauses))
+       :view view})))
+
+(defspec aggregates-are-over-the-answer-set
+  {:num-tests (max 200 (quot num-cases 2)) :seed 1721160000042}
+  (prop/for-all [{:keys [query view]} gen-slot-aggregate]
+                (let [db (get @test-dbs-slots view)
+                      rows #(if (coll? %) (set %) %)
+                      oracle (run-oracle query db [])
+                      planner (run-engine false query db [] {})]
+                  (and (is (coll? oracle) (str "the oracle has no answer for " (pr-str query)))
+                       (is (= (rows oracle) (rows planner))
+                           (str "the planner is wrong on " (pr-str query) " view " view
+                                "\n  oracle:  " (pr-str oracle)
+                                "\n  planner: " (pr-str planner)))))))
