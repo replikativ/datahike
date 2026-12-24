@@ -1797,10 +1797,19 @@
    other op emitted with its inputs unbound raises at execute time. Without
    the preference the choice fell to the iteration order of a hash set, so
    `(reach ?e ?f) [(identity ?e) ?f]` with nothing bound answered in one run
-   and raised \"Cannot resolve any more clauses\" in another."
+   and raised \"Cannot resolve any more clauses\" in another.
+
+   A scan deferred by `mark-correlated-var-attr-scans` comes next: waiting for
+   its attribute and value is a hint too, and the scan is correct as a producer.
+   Two of them that share the attribute variable wait for each other, so in
+   `[?a ?at ?x] [?b ?at ?y] [(not= ?x ?y)]` nothing is runnable. Emitting the
+   predicate there drops every row."
   [scored]
   (first (sort-by (fn [[op cost]]
-                    [cost (if (and (= :recursive-rule (:op op)) (empty? (:required-rule-vars op))) 0 1)])
+                    [cost (cond
+                            (and (= :recursive-rule (:op op)) (empty? (:required-rule-vars op))) 0
+                            (and (seq (:requires-bound op)) (not (:optional? op)))               1
+                            :else                                                                2)])
                   scored)))
 
 (defn order-plan-ops
