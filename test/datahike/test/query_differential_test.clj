@@ -660,11 +660,12 @@
   "`answer` with doubles to 12 digits. The oracle sums and divides naively, so an
    average of it may miss the last digit that the engines have right."
   [answer]
-  (clojure.walk/postwalk (fn [x]
-                   (if (and (double? x) (not (Double/isNaN x)) (not (Double/isInfinite x)))
-                     (.doubleValue (.round (bigdec x) (java.math.MathContext. 12)))
-                     x))
-                 answer))
+  (clojure.walk/postwalk
+   (fn [x]
+     (if (and (double? x) (not (Double/isNaN x)) (not (Double/isInfinite x)))
+       (.doubleValue (.round (bigdec x) (java.math.MathContext. 12)))
+       x))
+   answer))
 
 (defn- check-oracle!
   "Compare the oracle against the engines' agreed answer. Returns true unless
