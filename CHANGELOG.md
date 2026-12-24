@@ -10,6 +10,20 @@ When something is added, it's typically marked *Experimental*. When the API cont
   first batch, a transaction failed with `append! requires values for all columns` if
   one of its new entities lacked an attribute of the index. Fixed in Stratum 0.3.91.
   (0.8.NNNN, [#1318])
+- **Aggregates with a Stratum index are right, or do not use it** — an aggregate
+  that a Stratum index could answer ignored conditions the index does not hold. For
+  example, `[:find (min ?x) :where [?e :salary ?x] [?e :name _]]` also counted
+  entities without a `:name` if only `:salary` was indexed. Also wrong were patterns
+  on several entities, a value of an attribute outside the index, an attribute that
+  some entities lack, keywords in `:find`, and integers, which could come back as
+  doubles. The index now answers only what it can answer, and the ordinary path
+  takes the rest, which can be slower. Every attribute of the query must be in the
+  index, have a declared value type, and have a value in every indexed entity. (0.8.NNNN, [#1317])
+
+- **A Stratum index holds no value where an entity has none** — a missing number in
+  the first batch of an index was stored as 0. Queries through `d/q` no longer
+  depend on it; a query spec run directly on an older index still sees the 0 until
+  the index is rebuilt. (0.8.NNNN, [#1317])
 
 - **Joins between entities return all rows, and only those that match** — the
   query planner answered several kinds of queries wrongly, without an error. The
@@ -2131,6 +2145,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1315]: https://github.com/replikativ/datahike/pull/1315
 [#1316]: https://github.com/replikativ/datahike/pull/1316
 [#1318]: https://github.com/replikativ/datahike/pull/1318
+[#1317]: https://github.com/replikativ/datahike/pull/1317
 [#1299]: https://github.com/replikativ/datahike/pull/1299
 [#1298]: https://github.com/replikativ/datahike/pull/1298
 [#1291]: https://github.com/replikativ/datahike/pull/1291
