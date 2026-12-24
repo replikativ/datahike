@@ -23,7 +23,7 @@ When something is added, it's typically marked *Experimental*. When the API cont
     predicate compares the two, as in `[?a ?attr ?x] [?b ?attr ?y] [(not= ?x ?y)]`.
     It depended on the names of the variables.
 
-  (0.8.NNNN, [#TODO])
+  (0.8.NNNN, [#1315])
 
 - **Full-text search finds the parts of identifiers** — a Scriptum index declared
   with `:analyzer :identifiers` in its `:db.secondary/config` finds `timeout_sec`
@@ -2095,6 +2095,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1312]: https://github.com/replikativ/datahike/pull/1312
 [#1313]: https://github.com/replikativ/datahike/pull/1313
 [#1314]: https://github.com/replikativ/datahike/pull/1314
+[#1315]: https://github.com/replikativ/datahike/pull/1315
 [#1299]: https://github.com/replikativ/datahike/pull/1299
 [#1298]: https://github.com/replikativ/datahike/pull/1298
 [#1291]: https://github.com/replikativ/datahike/pull/1291
