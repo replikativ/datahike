@@ -907,6 +907,21 @@
 ;; ---------------------------------------------------------------------------
 ;; Transient stratum index — mutable batch mode
 
+(defn- stored-value
+  "`v` as a column holds it: a keyword is kept as its string."
+  [v]
+  (if (keyword? v) (str v) v))
+
+(defn- purged-value-pred
+  "Whether a cell holds the value that `tx-report` purges. The primary indexes
+   know a `:db.secondary/only` value by its hash alone."
+  [{:keys [^Datom datom secondary-only? value-hash]}]
+  (let [v (stored-value (.-v datom))]
+    (cond
+      secondary-only? #(= value-hash (sec/secondary-only-hash %))
+      (number? v)     #(and (number? %) (== v %))
+      :else           #(= v %))))
+
 (deftype TransientStratumIndex [^:unsynchronized-mutable dataset
                                 attrs          ;; set of keyword idents
                                 attr-refs      ;; set of numeric refs (or nil when not attr-refs mode)
@@ -916,6 +931,8 @@
                                 ;; eid -> #{col-key}: a retraction names an
                                 ;; ATTRIBUTE of an entity, not the entity.
                                 ^java.util.HashMap pending-retracts
+                                ;; eid -> {col-key [pred]}: values to erase
+                                ^java.util.HashMap pending-purges
                                 ^"[Ljava.lang.Object;" tx-meta-ref] ;; 1-slot mutable cell
   sec/ITransientSecondaryIndex
   (-as-transient [this] this)
@@ -953,8 +970,23 @@
 
   (-persistent! [this]
     (persist-transient-stratum-index dataset attrs attr-refs config
-                                     pending-adds pending-retracts
+                                     pending-adds pending-retracts pending-purges
                                      (aget tx-meta-ref 0)))
+
+  sec/ISecondaryPurge
+  (-purge! [_ {:keys [^Datom datom] :as tx-report}]
+    (let [eid     (.-e datom)
+          a       (.-a datom)
+          col-key (if (and ref->col-key (number? a)) (get ref->col-key a) (attr-col-key a))
+          purged? (purged-value-pred tx-report)
+          adds    (.get pending-adds eid)]
+      ;; written earlier in this very transaction
+      (when (and (contains? adds col-key) (purged? (stored-value (get adds col-key))))
+        (if-let [others (not-empty (dissoc adds col-key))]
+          (.put pending-adds eid others)
+          (.remove pending-adds eid)))
+      (.put pending-purges eid
+            (update (or (.get pending-purges eid) {}) col-key (fnil conj []) purged?))))
 
   sec/IDurableSecondaryTransient
   (-durable-persistent-result? [_] true))
@@ -970,9 +1002,8 @@
     (TransientStratumIndex. dataset attrs attr-refs ref->col-key config
                             (java.util.HashMap.)
                             (java.util.HashMap.)
+                            (java.util.HashMap.)
                             (object-array 1))))
-
-(declare persist-transient-stratum-index)
 
 (defn- row->col-map
   "Pivot a row-vector of maps to a column map of arrays. Type per column
@@ -1088,6 +1119,61 @@
         (-> ds transient (sd/retract! {:by :eid :keys empties}) persistent!)
         ds))))
 
+(defn- cell-reader
+  "A function of a row number to the value `col` holds there, nil for none."
+  [ds col]
+  (let [{:keys [index dict]} (get (sd/columns ds) col)
+        data (sidx/idx-materialize-to-array index)]
+    (cond
+      dict
+      (fn [i] (let [code (aget ^longs data i)]
+                (when-not (= Long/MIN_VALUE code) (nth dict code))))
+      (= :float64 (sidx/idx-datatype index))
+      (fn [i] (let [v (aget ^doubles data i)] (when-not (Double/isNaN v) v)))
+      :else
+      (fn [i] (let [v (aget ^longs data i)] (when-not (= Long/MIN_VALUE v) v))))))
+
+(defn- purge-cells
+  "Erase values from `ds`. `purges` is `{eid {col-key [pred]}}`: a cell of the
+   entity's rows is cleared when a predicate accepts it, in the rows of past
+   windows too. The windows stay as they are, since a purge is not a change of
+   what was true. A row left without any value goes.
+
+   A string column is written anew: its dictionary keeps every string the column
+   ever held, and is stored with it."
+  [ds attrs purges]
+  (let [n         (long (st/row-count ds))
+        attr-cols (mapv attr-col-key attrs)
+        read-cell (into {} (map (juxt identity #(cell-reader ds %))) attr-cols)
+        eids      ^longs (sidx/idx-materialize-to-array (:index (get (sd/columns ds) :eid)))
+        rows      (filterv #(contains? purges (aget eids %)) (range n))
+        cleared   (into #{}
+                        (for [i rows
+                              [col preds] (get purges (aget eids i))
+                              :let [v ((read-cell col) i)]
+                              :when (and (some? v) (some #(% v) preds))]
+                          [col i]))
+        empty-row? (fn [i] (every? #(or (contains? cleared [% i]) (nil? ((read-cell %) i))) attr-cols))
+        dropped   (into [] (comp (map second) (distinct) (filter empty-row?)) cleared)
+        string-cols (for [col (into #{} (mapcat keys) (vals purges))
+                          :let [dict (:dict (get (sd/columns ds) col))]
+                          :when (some (fn [s] (some #(% s) (mapcat #(get % col) (vals purges)))) dict)]
+                      col)
+        rewritten (reduce (fn [ds col]
+                            (let [arr ^"[Ljava.lang.String;" (make-array String n)]
+                              (dotimes [i n]
+                                (when-not (contains? cleared [col i])
+                                  (aset arr i ^String ((read-cell col) i))))
+                              (sd/add-column ds col arr)))
+                          ds string-cols)
+        numeric   (remove (comp (set string-cols) first) cleared)]
+    (if (and (empty? cleared) (empty? string-cols))
+      ds
+      (let [tds (transient (sd/ensure-indexed rewritten))]
+        (doseq [[col i] numeric] (sd/set-at! tds col i nil))
+        (when (seq dropped) (sd/ds-delete-rows! tds dropped))
+        (persistent! tds)))))
+
 (defn- persist-transient-stratum-index
   "Apply one transaction's pending cells to the dataset.
 
@@ -1102,8 +1188,12 @@
    row, so N entities would mean N passes over the index. Keyed, the whole
    batch is one pass (stratum 0.3.78, replikativ/stratum#36)."
   [dataset attrs attr-refs config ^java.util.HashMap pending-adds
-   ^java.util.HashMap pending-retracts tx-meta]
-  (let [specs (pending->specs pending-adds pending-retracts)]
+   ^java.util.HashMap pending-retracts ^java.util.HashMap pending-purges tx-meta]
+  (let [specs (pending->specs pending-adds pending-retracts)
+        ;; first, so that what is written next does not carry a purged value on
+        dataset (if (or (nil? dataset) (.isEmpty pending-purges))
+                  dataset
+                  (purge-cells dataset attrs (into {} pending-purges)))]
     (if (empty? specs)
       (StratumIndex. dataset attrs attr-refs config (random-uuid))
       (let [;; An EMPTY dataset is built too, not upserted into. `build-initial-dataset`

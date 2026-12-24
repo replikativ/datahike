@@ -27,7 +27,8 @@
             [datahike.migrate.fs :as fs]
             [datahike.migrate.manifest :as manifest]
             [datahike.versioning :as dv]
-            [stratum.api :as st]))
+            [stratum.api :as st]
+            [stratum.dataset :as sd]))
 
 (defn- fresh-conn
   ([] (fresh-conn {}))
@@ -693,3 +694,134 @@
                    (d/q '[:find ?n ?s :where [?e :emp/name ?n] [?e :emp/salary ?s]]
                         (d/db target))))
             (finally (d/release target))))))))
+
+;; ============================================================================
+;; Purge
+;;
+;; The index keeps rows of past windows, so a purge has to erase the value from
+;; all of them, and not end it at some date as a retraction does.
+
+(defn- cells
+  "Every distinct value a column of the index holds, in current and past rows."
+  [conn col]
+  (into #{} (keep col) (st/q {:from (index-dataset conn :idx/employees) :select [:eid col]})))
+
+(defn- dictionary [conn col]
+  (set (:dict (get (sd/columns (index-dataset conn :idx/employees)) col))))
+
+(defn- salaries [db]
+  (set (d/q '[:find [?s ...] :where [?e :emp/salary ?s]] db)))
+
+(defn- with-three-salaries
+  "Bob earned 1, 1 again and 2, each from its own date; Eve earned 1."
+  [f]
+  (let [conn (pss-conn)
+        write #(d/transact conn {:tx-data [%] :tx-meta {:db.valid/from %2}})]
+    (try
+      (register-vt-index! conn)
+      (write {:emp/name "Eve" :emp/salary 1} #inst "2024-01-01")
+      (write {:emp/name "Bob" :emp/salary 1} #inst "2024-01-01")
+      (write {:emp/name "Bob" :emp/salary 1} #inst "2024-03-01")
+      (write {:emp/name "Bob" :emp/salary 2} #inst "2024-05-01")
+      (f conn (:db/id (d/entity @conn [:emp/name "Bob"])))
+      (finally (d/release conn)))))
+
+(defn- of-entity [conn eid col]
+  (into #{} (comp (filter #(= eid (:eid %))) (keep col))
+        (st/q {:from (index-dataset conn :idx/employees) :select [:eid col]})))
+
+(deftest purge-erases-a-value-from-every-window
+  (testing "a past value"
+    (with-three-salaries
+      (fn [conn bob]
+        (d/transact conn [[:db/purge bob :emp/salary 1]])
+        (is (= #{2} (of-entity conn bob :salary)))
+        (is (= #{"Bob"} (of-entity conn bob :name)))
+        (is (= #{1 2} (salaries @conn)) "Eve's equal salary stays")
+        (is (= #{1 2} (cells conn :salary))))))
+  (testing "the current value"
+    (with-three-salaries
+      (fn [conn bob]
+        (d/transact conn [[:db/purge bob :emp/salary 2]])
+        (is (= #{1} (of-entity conn bob :salary)))
+        (is (= #{1} (salaries @conn))))))
+  (testing "every value of an attribute"
+    (with-three-salaries
+      (fn [conn bob]
+        (d/transact conn [[:db.purge/attribute bob :emp/salary]])
+        (is (= #{} (of-entity conn bob :salary)))
+        (is (= #{"Bob"} (of-entity conn bob :name)))
+        (testing "and the next write starts from there"
+          (d/transact conn {:tx-data [{:db/id bob :emp/salary 3}]
+                            :tx-meta {:db.valid/from #inst "2024-07-01"}})
+          (is (= #{3} (of-entity conn bob :salary)))
+          (is (= #{1 3} (salaries @conn)))))))
+  (testing "an entity"
+    (with-three-salaries
+      (fn [conn bob]
+        (is (= #{"Bob" "Eve"} (dictionary conn :name)))
+        (d/transact conn [[:db.purge/entity bob]])
+        (is (empty? (filter #(= bob (:eid %)) (vt-rows conn :idx/employees)))
+            "no row is left")
+        (is (= #{"Eve"} (cells conn :name)))
+        (is (= #{"Eve"} (dictionary conn :name)) "nor its name in the column's dictionary")
+        (testing "and the name can be used again"
+          (d/transact conn {:tx-data [{:emp/name "Bob" :emp/salary 4}]
+                            :tx-meta {:db.valid/from #inst "2024-07-01"}})
+          (is (= #{"Bob" "Eve"} (cells conn :name)))
+          (is (= #{1 4} (salaries @conn))))))))
+
+(deftest purge-and-write-in-one-transaction
+  (with-three-salaries
+    (fn [conn bob]
+      (d/transact conn {:tx-data [[:db.purge/attribute bob :emp/salary]
+                                  [:db/add bob :emp/salary 5]]
+                        :tx-meta {:db.valid/from #inst "2024-07-01"}})
+      (is (= #{1 5} (salaries @conn)))
+      (is (= #{5} (of-entity conn bob :salary)))))
+  (with-three-salaries
+    (fn [conn bob]
+      (d/transact conn {:tx-data [[:db/add bob :emp/salary 5]
+                                  [:db/purge bob :emp/salary 5]]
+                        :tx-meta {:db.valid/from #inst "2024-07-01"}})
+      (is (not (contains? (of-entity conn bob :salary) 5))))))
+
+(deftest a-history-cutoff-erases-what-history-no-longer-holds
+  (let [conn (pss-conn)
+        pause #(Thread/sleep 20)
+        write #(d/transact conn {:tx-data [%] :tx-meta {:db.valid/from %2}})]
+    (try
+      (register-vt-index! conn)
+      (write {:emp/name "Bob" :emp/salary 1} #inst "2024-01-01")
+      (pause)
+      (write {:emp/name "Bob" :emp/salary 2} #inst "2024-03-01")
+      (pause)
+      (let [cutoff (java.util.Date.)
+            bob (:db/id (d/entity @conn [:emp/name "Bob"]))]
+        (pause)
+        (write {:emp/name "Bob" :emp/salary 3} #inst "2024-05-01")
+        (write {:emp/name "Bob" :emp/salary 4} #inst "2024-07-01")
+        (d/transact conn [[:db.history.purge/before cutoff]])
+        (is (= #{3 4}
+               (set (d/q '[:find [?s ...] :in $ ?e :where [?e :emp/salary ?s _ true]] (d/history @conn) bob))
+               (of-entity conn bob :salary)))
+        (is (= #{"Bob"} (of-entity conn bob :name))))
+      (finally (d/release conn)))))
+
+(deftest a-purge-reaches-an-index-without-valid-time
+  (let [conn (pss-conn)]
+    (try
+      (d/transact conn [{:db/ident :name :db/valueType :db.type/string
+                         :db/cardinality :db.cardinality/one :db/unique :db.unique/identity}
+                        {:db/ident :age :db/valueType :db.type/double :db/cardinality :db.cardinality/one}
+                        {:db/ident :idx/employees :db.secondary/type :stratum
+                         :db.secondary/attrs [:name :age] :db.secondary/config {}
+                         :db.secondary/status :ready}])
+      (d/transact conn [{:name "Bob" :age 1.5} {:name "Eve" :age 2.5}])
+      (d/transact conn [{:name "Bob" :age 3.5}])
+      (d/transact conn [[:db/purge [:name "Eve"] :age 2.5]])
+      (is (= #{3.5} (cells conn :age)))
+      (d/transact conn [[:db.purge/entity [:name "Bob"]]])
+      (is (= #{} (cells conn :age)))
+      (is (= #{"Eve"} (cells conn :name) (dictionary conn :name)))
+      (finally (d/release conn)))))

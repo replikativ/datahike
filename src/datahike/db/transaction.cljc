@@ -511,12 +511,15 @@
    the tx's valid-time window alongside their content keys.
 
    `idx-pred`, when given, restricts delivery to the covering indices it
-   accepts — see `notify-vt-aware-indices`."
+   accepts — see `notify-vt-aware-indices`. With `purge?` the value is erased
+   (`sec/ISecondaryPurge`) where the index can tell that from a retraction."
   ([db a-ident ^Datom datom added?]
    (update-secondary-indices db a-ident datom added? nil any?))
   ([db a-ident ^Datom datom added? tx-meta]
    (update-secondary-indices db a-ident datom added? tx-meta any?))
   ([db a-ident ^Datom datom added? tx-meta idx-pred]
+   (update-secondary-indices db a-ident datom added? tx-meta idx-pred false))
+  ([db a-ident ^Datom datom added? tx-meta idx-pred purge?]
    (let [sec-idx-map (get-in db [:rschema :db.secondary/index a-ident])]
      (if (seq sec-idx-map)
        (let [secondary-only? (dbu/secondary-only? db a-ident)
@@ -559,6 +562,8 @@
                              {:type :secondary/durable-db-with-unsupported
                               :index-ident idx-ident
                               :attribute a-ident}))
+                           (and purge? (satisfies? sec/ISecondaryPurge idx))
+                           (do (sec/-purge! idx tx-report) db')
                            (satisfies? sec/ITransientSecondaryIndex idx)
                            (do (sec/-transact! idx tx-report) db')
                            :else (assoc-in db' [:secondary-indices idx-ident]
@@ -1448,6 +1453,26 @@
      (some (fn [^Datom x] (when (zero? (dd/cmp-temporal-datoms-eavt-quick probe x)) x))
            (pa/await (exact-slice (:temporal-eavt db) d d #?@(:cljs [opts])))))))
 
+(defn- purge-from-secondaries
+  "Tell the secondary indices covering `a-ident` that `datom`, an assertion, was
+   purged. An index that keeps past values erases this one once `db` holds no
+   assertion of it any more. The others represent current state only: they get a
+   retraction if the datom was current, and never saw it otherwise."
+  [db a-ident ^Datom datom current? #?@(:cljs [opts])]
+  (async+sync
+   #?(:clj true :cljs (nil? opts))
+   (let [keeps-past? #(satisfies? sec/ISecondaryPurge %)
+         held? (or (some? (pa/await (current-datom db (.-e datom) (.-a datom) (.-v datom) #?@(:cljs [opts]))))
+                   (boolean
+                    (some datom-added
+                          (pa/await (exact-slice (:temporal-eavt db)
+                                                 (dd/datom (.-e datom) (.-a datom) (.-v datom) tx0)
+                                                 (dd/datom (.-e datom) (.-a datom) (.-v datom) txmax)
+                                                 #?@(:cljs [opts]))))))]
+     (cond-> db
+       current?    (update-secondary-indices a-ident datom false nil (complement keeps-past?))
+       (not held?) (update-secondary-indices a-ident datom false nil keeps-past? true)))))
+
 (defn- with-temporal-datom
   "Purge `datom` from history and, when `purge-current?`, the current datom
    for that exact assertion."
@@ -1475,10 +1500,6 @@
        ;; once, including a superseded value, never a retraction.
        (or current? (and history? (datom-added history-datom)))
        (update :hash - (hash datom))
-      ;; Secondary indices represent current state only; emit a retraction
-      ;; event so they drop the purged datom. Skip when the datom was only
-      ;; in history (already retracted earlier — never reached the secondary).
-       (and current? has-secondary?) (update-secondary-indices a-ident current-datom false)
        (and current? schema?) (apply-schema-datom datom remove-schema)
        history? (write-index :temporal-eavt di/-remove opts history-datom :eavt op-count)
        (and history? (effects/enabled? db)) (effects/emit a-ident :temporal :remove history-datom nil)
@@ -1486,7 +1507,10 @@
       ;; Disabling an index retains its historical AVET slice. Purge must also
       ;; remove those old entries, even though new writes are no longer indexed.
        history? (write-index :temporal-avet di/-remove opts history-datom :avet op-count)
-       (or current? history?) (update :op-count inc)))))
+       (or current? history?) (update :op-count inc)
+       (and has-secondary? (datom-added datom) (or current? history?))
+       (as-> purged (pa/await (purge-from-secondaries purged a-ident (if current? current-datom history-datom)
+                                                      current? #?@(:cljs [opts]))))))))
 
 (defn- set-temporal-entry
   "Make the three history indexes hold `d` or not. An entry the database held
