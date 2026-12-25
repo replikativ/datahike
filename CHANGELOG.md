@@ -6,6 +6,12 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **`d/warm-datoms` warms the whole range when components are left out** — with
+  `[:item/id]` on `:avet` it fetched the path to the first datom of the
+  attribute instead of all of them, and with `:unbounded? true` it could throw.
+  It also left the last leaf cold when a range ended exactly with one. Now the
+  matching `d/datoms` or `d/seek-datoms` finds every node in the cache, as long
+  as the budget allows. (0.8.NNNN, [#1327])
 - **Recursive rules read and derive only what a call asks for** — a new engine
   evaluates them in the planner, on the JVM and in ClojureScript. Before, a rule was
   computed for all its arguments and filtered at the end, except for a few simple
@@ -2240,6 +2246,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1324]: https://github.com/replikativ/datahike/pull/1324
 [#1325]: https://github.com/replikativ/datahike/pull/1325
 [#1326]: https://github.com/replikativ/datahike/pull/1326
+[#1327]: https://github.com/replikativ/datahike/pull/1327
 [#1299]: https://github.com/replikativ/datahike/pull/1299
 [#1298]: https://github.com/replikativ/datahike/pull/1298
 [#1291]: https://github.com/replikativ/datahike/pull/1291
