@@ -6,6 +6,14 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **A `not` waits for a variable that a later clause binds, in the relational
+  engine too** — in `(edge ?k ?a) (not (edge ?a ?q)) (link ?a ?q)` the `?q` in
+  the `not` is the one from `link`. With `*disable-planner*`, or for a query
+  that the planner leaves to the relational engine, the `not` ran first and
+  treated `?q` as its own, which returned silently wrong rows. The planner was
+  already correct. A variable that occurs only inside the `not` stays local to
+  it. (0.8.NNNN, [#TODO])
+
 - **`d/datoms`, `d/seek-datoms`, `d/rseek-datoms` and `d/index-range` keep index
   order on `d/as-of` and `d/since`** — they returned the right datoms in arbitrary
   order. The current database and `d/history` were not affected. (0.8.NNNN, [#1319])

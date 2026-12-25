@@ -491,6 +491,49 @@
         (is (thrown-with-msg? Throwable #"Cannot resolve any more clauses|Insufficient bindings"
                               (answer planner? '[(edge ?a ?b) (not (edge ?k ?k))])))))))
 
+(deftest test-not-before-a-clause-that-binds-its-variable
+  ;; `?q` is not local to the `not` here, because another clause of the same
+  ;; conjunction binds it. The relational engine ran the `not` before that
+  ;; clause and treated `?q` as local.
+  (let [db (d/db-with (db/empty-db)
+                      (map-indexed (fn [i [from to]] {:db/id (inc i) :from from :to to})
+                                   [[4 3] [3 1] [1 2] [2 9] [2 3]]))
+        rules '[[(edge ?a ?b) [?e :from ?a] [?e :to ?b]]
+                [(late ?a) (edge ?k ?a) (not (edge ?a ?m)) [(inc ?k) ?m]]
+                [(later ?a) (edge ?k ?a) (not (edge ?a ?q) (edge ?q ?a)) (edge ?a ?q)]]
+        q (fn [disable? where]
+            (binding [dq/*disable-planner* disable?
+                      dq/*query-result-cache?* false]
+              (set (d/q {:find '[[?a ...]] :in '[$ %] :where where} db rules))))]
+    (are [where res] (= {:planner res :base res}
+                        {:planner (q false where) :base (q true where)})
+      '[(edge ?k ?a) (not [?e :from ?a] [?e :to ?q]) [(inc ?a) ?m] [(inc ?m) ?q]]
+      #{1 2 3 9}
+
+      '[($ not [?e :from ?a] [?e :to ?q]) (edge ?k ?a) [(inc ?a) ?m] [(inc ?m) ?q]]
+      #{1 2 3 9}
+
+      '[(edge ?k ?a) (not (edge ?a ?q)) (or-join [?a ?q] (edge ?a ?q) (edge ?q ?a))]
+      #{1 2 3 9}
+
+      ;; the variable is inside a second `not`
+      '[(edge ?k ?a) (not (edge ?a ?x) (not (edge ?x ?y))) (edge ?a ?y)]
+      #{}
+
+      ;; with a repeated variable (#1309)
+      '[(edge ?k ?a) (not (edge ?a ?q) (edge ?q ?q)) (edge ?a ?q)]
+      #{1 2 3}
+
+      ;; in a rule, where the clause that binds it comes in a later step
+      '[(late ?a)] #{1 2 3 9}
+      '[(later ?a)] #{1 2 3}
+
+      ;; nothing else binds it, or only locally: it stays local
+      '[(edge ?k ?a) (not (edge ?a ?q))]
+      #{9}
+      '[(edge ?k ?a) (not (edge ?a ?q)) (or-join [?a] (edge ?a ?q))]
+      #{})))
+
 (deftest test-insufficient-bindings
   ;; Both engines now accept NOT before its binder — the legacy engine's
   ;; iterative resolver defers an unresolvable NOT and retries it after
