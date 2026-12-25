@@ -407,6 +407,27 @@
       '[(same ?b) (edge 2 ?b)]
       #{[3] [4]})))
 
+(deftest test-or-join-waits-for-an-open-variable
+  ;; The relational engine ran these before the clause that binds ?q or ?b.
+  (let [db (d/db-with (db/empty-db)
+                      (map-indexed (fn [i [from to]] {:db/id (inc i) :from from :to to})
+                                   [[1 2] [2 1] [2 3] [3 3]]))
+        rules '[[(edge ?a ?b) [?e :from ?a] [?e :to ?b]]]]
+    (are [where res] (= {:planner res :base res}
+                        (into {}
+                              (map (fn [[engine disable?]]
+                                     [engine (binding [dq/*disable-planner* disable?
+                                                       dq/*query-result-cache?* false]
+                                               (set (d/q {:find '[?q ?b] :in '[$ %] :where where} db rules)))]))
+                              {:planner false :base true}))
+      '[(edge ?b ?x) (or-join [?b ?q] (not (edge ?b ?q))) (edge ?q ?b)]
+      #{[2 3]}
+      '[(edge ?b ?x) (or-join [?b ?q] (and (not (edge ?b ?q)) (edge ?b 3))) (edge ?q ?b)]
+      #{[2 3]}
+      ;; the second branch leaves ?q open
+      '[(or-join [?b ?q] (edge ?b ?q) (edge ?b 3)) (edge ?q ?b)]
+      #{[1 2] [2 1] [2 3] [3 3]})))
+
 (deftest test-errors
   (is (thrown-with-msg? Throwable #"Join variable not declared inside clauses"
                         (d/q '[:find ?e

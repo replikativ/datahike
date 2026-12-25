@@ -2730,7 +2730,9 @@
                                         (collect prefix-context final-attrs)
                                         (-collect prefix-context final-attrs))]
                            (sum-rel rel (rel/->Relation final-attrs-map tuples))))
-        finish (fn [rel] (update context :rels collapse-rels rel))
+        ;; Rows that differ only in variables local to the rule are now equal.
+        ;; Kept, they would multiply at each join that follows.
+        finish (fn [rel] (update context :rels collapse-rels (rel/distinct-rel rel)))
         #?@(:cljs [within (or (:within (::scope context)) (fn [f & args] (apply f args)))])]
     (async+sync
      #?(:clj true :cljs (nil? (::scope context)))
