@@ -40,6 +40,54 @@
              [3 3 "Ivan"]
              [3 2 "Petr"]}))))
 
+(deftest test-joins-between-entities-on-any-slot
+  ;; query-merge-slot-test has many more, but does not run on Node.
+  (let [db (-> (db/empty-db {:likes {:db/valueType :db.type/ref}
+                             :follows {:db/valueType :db.type/ref}})
+               (d/db-with [{:db/id 1 :name "Ivan" :age 15} {:db/id 2 :name "Petr" :likes 1}])
+               (d/db-with [{:db/id 1 :mail "i"} {:db/id 3 :name "Oleg" :mail "o" :follows 1 :likes 2}])
+               ;; 1 and 2 are both liked, but only 1 is followed as well
+               (d/db-with [{:db/id 2 :age 37}
+                           {:db/id 4 :likes 2 :follows 1} {:db/id 5 :likes 2 :follows 1}]))]
+    (are [q res] (= [res res]
+                    (mapv #(binding [dq/*disable-planner* %] (d/q q db)) [false true]))
+      ;; a transaction, in the second pattern of ?p
+      '[:find ?m :where [?p :name "Ivan"] [?p :mail _ ?tx] [?r :mail ?m ?tx]]
+      #{["i"] ["o"]}
+      '[:find ?n :where [?p :name "Ivan"] [?p :mail _ ?tx] [?r :name ?n ?tx]]
+      #{["Oleg"]}
+      ;; an added variable
+      '[:find ?n :where [?p :name "Ivan"] [?p :mail _ _ ?op] [?r :name ?n _ ?op]]
+      #{["Ivan"] ["Petr"] ["Oleg"]}
+      ;; two entities joined to the same one
+      '[:find ?a :where [?a :age _] [?b :likes ?a] [?c :follows ?a]]
+      #{[1]}
+      ;; a shared attribute variable
+      '[:find ?x ?y :where [?a ?attr ?x] [?b ?attr ?y] [(not= ?x ?y)] [?a :age 15] [?b :mail "o"]]
+      #{["Ivan" "Oleg"] ["i" "o"]})))
+
+(deftest test-predicates-and-joins-on-an-indexed-value
+  (let [db (-> (db/empty-db {:age {:db/index true} :boss {:db/valueType :db.type/ref}}
+                            {:keep-history? true})
+               (d/db-with [{:db/id 1 :age 1 :size 1 :flag true} {:db/id 2 :age 2 :size 9}
+                           {:db/id 3 :age 3 :size 3 :boss 1}]))]
+    (doseq [[label view] [["current" db] ["history" (d/history db)]]
+            [q args res]
+            [;; the input is the value, the predicate only admits or rejects it
+             ['[:find ?e :in $ ?x :where [?e :age ?x] [(>= ?x 1)]] [2] #{[2]}]
+             ['[:find ?e :in $ ?x :where [?e :age ?x] [(<= ?x 3)]] [2] #{[2]}]
+             ['[:find ?e :in $ ?x :where [?e :age ?x] [(>= ?x 5)]] [2] #{}]
+             ['[:find ?e :in $ ?x :where [?e :age ?x] [?e :size ?s] [(not= ?x 5)]] [2] #{[2]}]
+             ;; an entity bound by another pattern, read by a range of values
+             ['[:find ?e :where [?e :age ?x] [(> ?x 0)] [?c :boss ?e]] [] #{[1]}]
+             ;; a range with nothing in it
+             ['[:find ?e :where [?e :age ?x] [(> ?x 5)] [(< ?x 1)]] [] #{}]
+             ;; a value that is no entity
+             ['[:find ?e :where [?e :flag ?f] [?f :size ?v]] [] #{}]]
+            disable? [false true]]
+      (is (= res (binding [dq/*disable-planner* disable?] (set (apply d/q q view args))))
+          (str label " " (pr-str q) " planner off: " disable?)))))
+
 (deftest test-mixed-age-types
   (let [db (-> (db/empty-db)
                (d/db-with [{:db/id 1, :name  "Ivan", :age   15}

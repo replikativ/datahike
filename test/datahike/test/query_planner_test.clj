@@ -1251,26 +1251,18 @@
     (testing "the :in-bound form was already correct and stays on the direct path"
       (is (= #{[10] [14] [16] [19]} (set (d/q '[:find ?d :in $ ?ea ?eb :where [?d :m ?ea] [?d :m ?eb]] db 2 3)))))))
 
-(deftest grounded-closure-uses-the-rule-source-schema
+(deftest a-recursive-rule-uses-the-schema-of-its-source
   (let [ref-attr {:db/valueType :db.type/ref :db/cardinality :db.cardinality/one}
         primary (d/db-with (db/empty-db {:from ref-attr :to ref-attr})
                            [[:db/add 101 :from 1] [:db/add 101 :to 2]])
         other (d/db-with (db/empty-db {:from ref-attr})
                          [[:db/add 102 :from 1] [:db/add 102 :to 3]])
         rules '[[(r ?x ?y) [?e :from ?x] [?e :to ?y]]
-                [(r ?x ?y) [?e :from ?x] [?e :to ?m] (r ?m ?y)]]
-        execute #'ex/execute-ground-closure
-        original @execute]
+                [(r ?x ?y) [?e :from ?x] [?e :to ?m] (r ?m ?y)]]]
     (doseq [disable-planner? [false true]]
-      (let [sources (atom [])]
-        (binding [q/*disable-planner* disable-planner?
-                  q/*query-result-cache?* false]
-          (with-redefs-fn {execute (fn [db & args]
-                                     (swap! sources conj db)
-                                     (apply original db args))}
-            (fn []
-              (is (= #{[2 3]}
-                     (d/q '[:find ?a ?b :in $ $other %
-                            :where (r 1 ?a) ($other r 1 ?b)]
-                          primary other rules))))))
-        (is (= (if disable-planner? [] [primary]) @sources))))))
+      (binding [q/*disable-planner* disable-planner?
+                q/*query-result-cache?* false]
+        (is (= #{[2 3]}
+               (d/q '[:find ?a ?b :in $ $other %
+                      :where (r 1 ?a) ($other r 1 ?b)]
+                    primary other rules)))))))

@@ -20,6 +20,7 @@
    [datahike.index.interface :as di]
    [datahike.query.analyze :as analyze]
    [datahike.query.estimate :as estimate]
+   [datahike.query.fixpoint.program :as program]
    [datahike.query.ir :as ir]
    [datahike.query.logical :as logical]
    [datahike.query.plan :as plan]
@@ -28,8 +29,8 @@
 #?(:clj (set! *warn-on-reflection* true))
 
 (def ^:dynamic *expanding-rules*
-  "Calls currently being lowered. Supported recursive edges become LRuleLookup
-   nodes. Re-entering an LRuleCall here means expansion would never finish."
+  "Calls currently being lowered. Re-entering one here means that expansion
+   would never finish."
   #{})
 
 (def ^:dynamic *scalar-input-vars*
@@ -112,14 +113,6 @@
    :vars (.-vars rc)
    :e (.-rule_name rc)})
 
-(defn- rule-lookup->classified
-  "Convert an LRuleLookup to args for plan/plan-rule-lookup-op."
-  [^datahike.query.ir.LRuleLookup rl]
-  {:type :rule-call
-   :clause (.-clause rl)
-   :vars (.-vars rl)
-   :e (.-rule_name rl)})
-
 (defn- passthrough->classified
   "Convert an LPassthrough back to a classified clause map."
   [^datahike.query.ir.LPassthrough p]
@@ -147,19 +140,16 @@
    `bound-vars` may arrive as a Set (legacy interface) or a Map
    (`{var → cardinality}` — the form lower threads through as `bvc`).
    `build-logical-plan` wants a Set; lower itself accepts either."
-  ([db clauses bound-vars rules]
-   (plan-via-ir db clauses bound-vars rules nil))
-  ([db clauses bound-vars rules guarded-rules]
-   (let [bound-set (cond (map? bound-vars) (set (keys bound-vars))
-                         (set? bound-vars) bound-vars
-                         :else (set bound-vars))
-         logical-plan (logical/build-logical-plan db (vec clauses) bound-set
-                                                  rules guarded-rules)]
-     ;; Prepared-plan rebinding currently rewrites top-level ops only. Do not
-     ;; advertise a root scalar as a nested scan constant until rebinding can
-     ;; recursively and soundly rewrite OR/NOT/rule sub-plans as well.
-     (binding [*scalar-input-vars* #{}]
-       (lower logical-plan db rules)))))
+  [db clauses bound-vars rules]
+  (let [bound-set (cond (map? bound-vars) (set (keys bound-vars))
+                        (set? bound-vars) bound-vars
+                        :else (set bound-vars))
+        logical-plan (logical/build-logical-plan db (vec clauses) bound-set rules)]
+    ;; Prepared-plan rebinding currently rewrites top-level ops only. Do not
+    ;; advertise a root scalar as a nested scan constant until rebinding can
+    ;; recursively and soundly rewrite OR/NOT/rule sub-plans as well.
+    (binding [*scalar-input-vars* #{}]
+      (lower logical-plan db rules))))
 
 (defn- normalize-and-plan-branches
   "Normalize branch clauses and create sub-plans for each branch.
@@ -248,172 +238,6 @@
               :vars (:vars clause-info)
               :estimated-card nil}
        join-vars? (assoc :join-vars join-vars)))))
-
-(defn- canonical-body
-  "Body clauses as a comparable set: `subst` is applied first, head vars are
-   renumbered POSITIONALLY, every other variable is renumbered by first
-   appearance, and clause order is discarded.
-
-   Head vars go by position rather than by name because each branch declares its
-   own — `[(p ?a ?b) …]` and `[(p ?x ?y) …]` are the same rule, and comparing
-   them by name would reject an ordinary transitive closure written with
-   different variable names in its two branches.
-
-   Returns nil if the body contains a map or set literal: those are not
-   traversed, so their variables would keep raw names and two unrelated bodies
-   could collide. Refusing to answer is the safe direction."
-  [clauses head-vars subst]
-  (let [head-pos (into {} (map-indexed (fn [i v] [v (symbol (str "?__h" i))])) head-vars)
-        ren (volatile! {})
-        n (volatile! 0)
-        bail (volatile! false)
-        cv (fn cv [x]
-             (cond
-               (symbol? x)
-               (let [x (get subst x x)]
-                 (or (get head-pos x)
-                     (when-not (analyze/free-var? x) x)
-                     (get @ren x)
-                     (let [s (symbol (str "?__l" (vswap! n inc)))]
-                       (vswap! ren assoc x s)
-                       s)))
-               (or (map? x) (set? x)) (do (vreset! bail true) x)
-               (vector? x) (mapv cv x)
-               (seq? x) (apply list (map cv x))
-               :else x))
-        out (into #{} (map cv) clauses)]
-    (when-not @bail out)))
-
-(defn- recursive-link-body
-  "For a LINEAR recursive branch, the body that produces the recursive call's
-   own argument, rewritten as if it produced the head's output var — i.e. the
-   single \"step\" the recursion takes, stated in the base case's vocabulary.
-
-   `[?a :friend ?x] (reach ?x ?b)` -> `[?a :friend ?b]`, which is exactly the
-   base branch of a transitive closure. The propagated local is renamed to the
-   call's OTHER (threaded) argument, since both name the far end of one step.
-
-   nil when the shape cannot be identified, which the caller must read as
-   \"cannot prove anything\". That includes two conditions on the rename, without
-   which the result would not denote the step at all:
-     * the propagated local must OCCUR in the body — otherwise the branch takes
-       no step, and `[(p ?a ?b) [?a :e ?b] (p ?x ?b)]` (whose ?x is unconstrained)
-       would canonicalize to the base branch and claim to be a closure of it;
-     * the threaded arg must NOT occur in the body — otherwise the rename merges
-       two distinct live variables, as in
-       `[(p ?a ?b) [?a :e ?x] [?a :e ?b] (p ?x ?b)]`.
-   Both shapes are contrived, but both silently produced wrong answers."
-  [branch scc-call?]
-  (let [[head & body] branch
-        rule-args (analyze/rule-params head)
-        head-var? (set rule-args)
-        calls (filterv scc-call? body)]
-    (when (and (= 2 (count rule-args)) (= 1 (count calls)))
-      (let [args (vec (rest (first calls)))
-            locals (into [] (remove head-var?) args)
-            threaded (into [] (filter head-var?) args)
-            rest-body (remove scc-call? body)
-            body-vars (into #{} (filter analyze/free-var?) (tree-seq coll? seq rest-body))]
-        (when (and (= 1 (count locals))
-                   (= 1 (count threaded))
-                   ;; Swapping the carried endpoint relates two predecessors or
-                   ;; two successors; its step cannot be substituted by an edge.
-                   (some true? (map = rule-args args))
-                   (contains? body-vars (first locals))
-                   (not (contains? body-vars (first threaded))))
-          (canonical-body rest-body rule-args {(first locals) (first threaded)}))))))
-
-(defn- base-bodies
-  "Canonical forms of the rule's base branches — the relation the base case
-   derives between the head vars."
-  [base-branches]
-  (into #{}
-        (keep (fn [b]
-                (let [[head & body] b
-                      rule-args (analyze/rule-params head)]
-                  (when (= 2 (count rule-args))
-                    (canonical-body body rule-args {})))))
-        base-branches))
-
-;; Two recursive-rule fast paths assume the rule is a linear transitive closure,
-;; i.e. that the base case and the recursive step traverse the SAME relation.
-;; They need DIFFERENT strengths of that assumption, so they get one predicate
-;; each rather than sharing the stricter one:
-;;
-;;   demand-covered-by-base? — magic-set demand is harvested from the derived
-;;     head tuples at the head's other position. It only has to be a SUPERSET of
-;;     the demand the recursion actually needs: a superset costs work, a disjoint
-;;     set loses answers. So it suffices that the step's edges are among the base
-;;     case's edges, which syntactically means the base body's clauses are a
-;;     SUBSET of the step's (more constraints = fewer edges). That keeps the
-;;     common filtered traversal
-;;       [(p ?a ?b) [?a :e ?b]]
-;;       [(p ?a ?b) [?a :e ?x] [?x :active true] (p ?x ?b)]
-;;     on the fast path, where an equality test would needlessly reject it.
-;;
-;;   step-equals-base? — delta-driven expansion REPLACES the recursive step with
-;;     a reverse index scan of `base-scan-attr`, so here the step must be exactly
-;;     the base relation, not merely contained in it.
-;;
-;; Both require a single-rule SCC. Under mutual recursion the step is restated
-;; around a call to a DIFFERENT rule and compared against this rule's base
-;; branches, which says nothing at all; both consumers independently require a
-;; single-rule SCC today, so this only makes the flag honest on its own terms.
-
-(defn- demand-covered-by-base?
-  "May magic-set demand be harvested from the derived head tuples? See above."
-  [base-branches rec-branches scc-call? scc-rule-names]
-  (let [bases (base-bodies base-branches)]
-    (boolean
-     (and (= 1 (count scc-rule-names))
-          (seq bases)
-          (seq rec-branches)
-          (every? (fn [b]
-                    (when-let [link (recursive-link-body b scc-call?)]
-                      (some (fn [base] (every? link base)) bases)))
-                  rec-branches)))))
-
-(defn- step-equals-base?
-  "May the recursive step be replaced by a reverse scan of the base attribute?
-   See above."
-  [base-branches rec-branches scc-call? scc-rule-names]
-  (let [bases (base-bodies base-branches)]
-    (boolean
-     (and (= 1 (count scc-rule-names))
-          (seq bases)
-          (seq rec-branches)
-          (every? #(contains? bases (recursive-link-body % scc-call?))
-                  rec-branches)))))
-
-(defn- closure-domain [db base-branches rec-branches scc-call? exact-step?]
-  ;; Pushing the frontier through E+ in either direction requires a common
-  ;; equality domain. A scalar lookup-ref vector and the entity it names are
-  ;; distinguishable at a rule boundary even when a datom pattern joins them.
-  (when (and exact-step? (= 1 (count base-branches) (count rec-branches)))
-    (let [source-db (logical/source-db db logical/*implicit-source*)
-          [head & edges] (first base-branches)
-          [rec-head & body] (first rec-branches)
-          endpoints (set (analyze/rule-params head))
-          patterns (map analyze/classify-clause edges)]
-      (when (and (dbu/db? source-db)
-                 (= 2 (count endpoints) (count (set (analyze/rule-params rec-head))))
-                 (every? analyze/free-var? endpoints)
-                 (every? analyze/free-var? (analyze/rule-params rec-head))
-                 (every? #(= :pattern (:type %)) patterns)
-                 (every? analyze/data-pattern? (remove scc-call? body)))
-        (let [domains (into #{}
-                            (mapcat (fn [{:keys [e a v tx clause]}]
-                                      (cond-> []
-                                        (or (endpoints e) (endpoints tx)) (conj :entity)
-                                        (endpoints a) (conj :attribute)
-                                        (endpoints (nth clause 4 nil)) (conj :value)
-                                        (endpoints v) (conj (cond
-                                                              (or (nil? a) (symbol? a)) :unknown
-                                                              (rel/ref-slot? source-db a) :entity
-                                                              :else :value)))))
-                            patterns)]
-          (when (= 1 (count domains))
-            (some domains [:entity :value])))))))
 
 (defn- rename-branch-vars
   "Rename variables in a rule branch body, substituting rule-args with call-args.
@@ -511,357 +335,18 @@
       (plan/plan-passthrough-op clause-info)
       (let [{:keys [scc recursive?]} (get scc-info rule-name)]
         (if recursive?
-          ;; Recursive rule — pre-build branch plans with clause versions.
-          ;; IMPORTANT: We use the rule head vars (all free) for branch renaming,
-          ;; NOT the call-args (which may contain constants like 62).
-          ;; Constants are filtered AFTER the fixpoint completes.
-          ;; This ensures the recursive accumulator contains the full relation.
-          ;;
-          ;; For mutual recursion (SCC with multiple rules), we collect base/rec
-          ;; branches from ALL rules in the SCC. Each rule has its own accumulator.
-          (let [seqid (gensym "r")
-                scc-rule-names scc
-                is-scc-call? (fn [c]
-                               (and (sequential? c)
-                                    (symbol? (first c))
-                                    (contains? scc-rule-names (first c))))
-                ;; For each SCC rule, extract head vars and build branch plans
-                scc-rule-plans
-                (into {}
-                      (map (fn [rn]
-                             (let [rn-branches (get rules rn)
-                                   head-vars (vec (analyze/rule-params (ffirst rn-branches)))
-                                   free-call-args (mapv (fn [hv]
-                                                          (if (analyze/free-var? hv)
-                                                            hv
-                                                            (symbol (str "?" (name hv)))))
-                                                        head-vars)
-                                   is-base? (fn [branch]
-                                              (let [[_head & body] branch]
-                                                (not (some is-scc-call? body))))
-                                   base-bs (filterv is-base? rn-branches)
-                                   rec-bs (filterv (complement is-base?) rn-branches)
-                          ;; Head vars are NOT pre-bound at the start of either
-                          ;; base or recursive branch bodies:
-                          ;;
-                          ;;  - Base branch: head-vars are produced by the body
-                          ;;    (a pattern binds them, a function computes them).
-                          ;;  - Recursive branch: head-vars are produced by the
-                          ;;    branch's rule-lookup op (the accumulator scan),
-                          ;;    which is itself a regular op the planner orders.
-                          ;;    Rule-lookup's outputs propagate through the
-                          ;;    bindedness tracker like any other producer.
-                          ;;
-                          ;; Earlier code added head-vars to branch-bound with a
-                          ;; conservative card-1 placeholder, intending it as a
-                          ;; cardinality hint. Under the new op-required-vars
-                          ;; contract, however, any entry in bound-vars is
-                          ;; treated as runnability-bound — so :function ops
-                          ;; that reference a head-var (e.g. `[(str ?id "/")
-                          ;; ?path]`) would appear runnable from clause-zero,
-                          ;; get cost-ordered AHEAD of the pattern that
-                          ;; actually binds the var, and produce a relation
-                          ;; missing the function's output binding. The
-                          ;; downstream rel-dedup-into! then sees a head-var
-                          ;; missing from :attrs and NPEs.
-                          ;;
-                          ;; Fix: keep branch-bound = the OUTER scope's bound
-                          ;; vars only. Cardinality estimation for patterns
-                          ;; that reference head-vars now correctly treats them
-                          ;; as free (worst-case attribute-total estimate)
-                          ;; until the body's own producer op binds them with
-                          ;; a known card.
-                          ;;
-                          ;; …but the OUTER scope's bound vars are not the
-                          ;; branch's to assume either. A body is renamed so the
-                          ;; only names it can share with the caller are the head
-                          ;; vars, and on this path those are the RULE's own
-                          ;; declared ones (see `rename-branch-vars` below) — an
-                          ;; outer var spelled the same is a DIFFERENT variable.
-                          ;; Believing it bound put `[(str ?y) ?t]` ahead of the
-                          ;; pattern that binds ?y, which raised "Cannot resolve
-                          ;; any more clauses" at execute time once the branch
-                          ;; stopped inheriting the caller's relations (#911).
-                          ;; This is the plan-time half of that same capture.
-                          ;;
-                          ;; What the call site DOES supply is the pass-through
-                          ;; head vars (#897) — and those are known only after
-                          ;; planning, since they are the head vars the body
-                          ;; turns out not to produce. Hence two passes below:
-                          ;; plan once to learn them, then re-plan believing
-                          ;; exactly those (and nothing else) are bound. Only the
-                          ;; second plan is kept.
-                                   branch-bound bound-vars
-                                   ;; Rule branch bodies go through the
-                                   ;; shared IR-pipeline helper — same
-                                   ;; routing OR / NOT / AND sub-plans
-                                   ;; use, so kernel features that
-                                   ;; depend on logical recognition
-                                   ;; (most visibly `[(get-else $ ?e
-                                   ;; :attr default) ?v]` becoming an
-                                   ;; LOptionalScan that binds `?e`)
-                                   ;; apply uniformly inside rule
-                                   ;; bodies.
-                          ;; Pass-through head vars: head vars this branch's
-                          ;; body never binds. Range-restricted datalog forbids
-                          ;; them, but a rule that threads a caller-supplied
-                          ;; parameter through the recursion —
-                          ;;
-                          ;;   [(reachable ?anchor ?eps ?n) ...base, no ?eps...]
-                          ;;   [(reachable ?anchor ?eps ?o) ... [(contains? ?eps ?ep)]
-                          ;;                                (reachable ?anchor ?eps ?s)]
-                          ;;
-                          ;; — is accepted by the relational engine, which
-                          ;; renames head vars to the CALL args, so the caller's
-                          ;; binding simply flows into the body. The planner
-                          ;; renames to the rule's own head vars instead (so
-                          ;; constant call-args can be filtered after the
-                          ;; fixpoint rather than restricting the accumulator),
-                          ;; which cuts that path: nothing binds ?eps, the
-                          ;; branch relation comes back without it, and
-                          ;; `rel-dedup-into!` NPEs on the missing :attrs entry.
-                          ;; Record them per branch so `execute-recursive-rule`
-                          ;; can bind them from the call site (#897).
-                                   with-pass-through
-                                   (fn [p]
-                                     (let [produced (plan/branch-produced-vars p)
-                                           missing (into #{} (remove produced) free-call-args)
-                                           ;; A pass-through head var is bound from OUTSIDE the
-                                           ;; body, so the accumulator's column for it holds
-                                           ;; whatever the caller supplied — one value. If a
-                                           ;; self-call passes a DIFFERENT var at that position,
-                                           ;; the value it asks the accumulator for is not the
-                                           ;; value the accumulator was filled with, and the
-                                           ;; lookup matches nothing (#918). Record the call-arg
-                                           ;; vars at those positions so the fixpoint can treat
-                                           ;; them as DEMAND rather than as a fixed binding —
-                                           ;; they are precisely the input positions of a
-                                           ;; magic-set adornment.
-                                           ;; ALL input positions, because seeding a base
-                                           ;; branch needs the whole input tuple — not only the
-                                           ;; positions that change.
-                                           demand-of
-                                           (fn [call-args]
-                                             (into []
-                                                   (comp (map-indexed
-                                                          (fn [i a]
-                                                            (let [hv (nth free-call-args i nil)]
-                                                              (when (and hv (contains? missing hv))
-                                                                [i a hv]))))
-                                                         (remove nil?))
-                                                   call-args))
-                                           ;; Bottom-up demand only terminates if the
-                                           ;; CONSTRUCTED values are bounded. `(dec ?budget)`
-                                           ;; can fire for any budget, so without a comparison
-                                           ;; constraining that var the demand set is infinite
-                                           ;; — 8,7,6,… forever, long after the facts stop
-                                           ;; growing. Top-down evaluation escapes this because
-                                           ;; it is goal-directed: its proof tree is bounded by
-                                           ;; the data (each step needs a real edge), so the
-                                           ;; relational engine terminates where a magic-set
-                                           ;; fixpoint cannot. So take the demand path only with
-                                           ;; evidence of a bound, and otherwise leave the rule
-                                           ;; to the engine that can finish it.
-                                           bounded-var?
-                                           (fn [v]
-                                             (boolean
-                                              (some (fn [op]
-                                                      (and (= :predicate (:op op))
-                                                           (contains? '#{< > <= >= = == not= !=}
-                                                                      (:fn-sym op))
-                                                           (some #{v} (plan/args-free-vars (:args op)))))
-                                                    (:ops p))))
-                                           annotate-lookups
-                                           (fn [ops]
-                                             (mapv (fn [op]
-                                                     (if (= :rule-lookup (:op op))
-                                                       (let [d (demand-of (:call-args op))]
-                                                         (cond-> op
-                                                           (seq d)
-                                                           (assoc :demand-positions (mapv first d)
-                                                                  :demand-vars (mapv second d)
-                                                                  :demand-head-vars (mapv #(nth % 2) d)
-                                                                  ;; The unsoundness trigger: an input
-                                                                  ;; position whose argument is NOT the
-                                                                  ;; head var it fills. Passing the same
-                                                                  ;; var through is fine — the value the
-                                                                  ;; accumulator holds IS the value asked
-                                                                  ;; for.
-                                                                  :demand-transformed?
-                                                                  (boolean
-                                                                   (some (fn [[_ a hv]]
-                                                                           (and (not= a hv)
-                                                                                (bounded-var? hv)))
-                                                                         d))
-                                                                  ;; Transformed but with nothing
-                                                                  ;; bounding it: no bottom-up
-                                                                  ;; evaluation of this rule can
-                                                                  ;; terminate, and the fixpoint's
-                                                                  ;; answer would be a silent
-                                                                  ;; subset. Hand it to the
-                                                                  ;; goal-directed engine, whose
-                                                                  ;; proof tree the DATA bounds.
-                                                                  :demand-unbounded?
-                                                                  (boolean
-                                                                   (some (fn [[_ a hv]]
-                                                                           (and (not= a hv)
-                                                                                (not (bounded-var? hv))))
-                                                                         d)))))
-                                                       op))
-                                                   ops))]
-                                       (cond-> p
-                                         (seq missing) (assoc :pass-through-vars missing)
-                                         (seq missing) (update :ops annotate-lookups))))
-                                   plan-branch (fn plan-branch
-                                                 [branch-clauses guarded]
-                                                 ;; Pass 1 only to learn which head vars the body
-                                                 ;; produces itself; its plan is discarded unless
-                                                 ;; the bound set turns out to be right already.
-                                                 (let [p0 (plan-via-ir db branch-clauses branch-bound
-                                                                       rules guarded)
-                                                       produced (plan/branch-produced-vars p0)
-                                                       pass-through (into #{} (remove produced)
-                                                                          free-call-args)
-                                                       p (if (= pass-through (set branch-bound))
-                                                           p0
-                                                           (plan-via-ir db branch-clauses pass-through
-                                                                        rules guarded))]
-                                                   (merge (with-pass-through p)
-                                                          (plan/recursive-branch-contract
-                                                           (:ops p) (ffirst rn-branches) pass-through
-                                                           (:clause clause-info)))))
-                                   base-ps (mapv (fn [b]
-                                                   (let [renamed (rename-branch-vars b free-call-args seqid db)]
-                                                     (plan-branch (vec renamed) nil)))
-                                                 base-bs)
-                                   rec-cvs
-                                   (vec (mapcat
-                                         (fn [branch]
-                                           (let [renamed (rename-branch-vars branch free-call-args seqid db)
-                                                 scc-indices (keep-indexed
-                                                              (fn [i c] (when (is-scc-call? c) i))
-                                                              renamed)]
-                                             (map (fn [delta-idx]
-                                                    (let [versioned
-                                                          (vec (map-indexed
-                                                                (fn [i c]
-                                                                  (if (is-scc-call? c)
-                                                                    (with-meta (vec c)
-                                                                      {:rule-lookup-mode
-                                                                       (if (= i delta-idx) :delta :main)})
-                                                                    c))
-                                                                renamed))]
-                                                      (plan-branch versioned scc-rule-names)))
-                                                  scc-indices)))
-                                         rec-bs))
-                                   exact-step? (step-equals-base? base-bs rec-bs is-scc-call?
-                                                                  scc-rule-names)]
-                               [rn {:head-vars free-call-args
-                                    :base-plans base-ps
-                                    :rec-clause-versions rec-cvs
-                                    ;; Computed from the branch CLAUSES, before
-                                    ;; renaming: `canonical-body` renumbers head
-                                    ;; vars positionally and locals by first
-                                    ;; appearance, so the comparison does not
-                                    ;; depend on what either branch calls its
-                                    ;; variables.
-                                    :closure-domain (closure-domain db base-bs rec-bs is-scc-call? exact-step?)
-                                    :magic-demand-sound?
-                                    (demand-covered-by-base? base-bs rec-bs is-scc-call?
-                                                             scc-rule-names)
-                                    :delta-driven-sound? exact-step?}])))
-                      scc-rule-names)
-                ;; Note: an earlier `has-scanless-base?` guard nilled out
-                ;; `scc-rule-plans` whenever a base case lacked an
-                ;; `:entity-group` / `:pattern-scan` op (e.g. SQL
-                ;; `WITH RECURSIVE … (SELECT 1 …)` anchor lowering to
-                ;; `[(identity 1) ?n]`, or a `[(ground […]) [?v ...]]`
-                ;; collection seed), routing such rules to `legacy/solve-rule`.
-                ;; Legacy can't evaluate recursive bodies that bind head vars
-                ;; through `:function` ops and then filter them with predicates
-                ;; — those queries hung or failed.
-                ;;
-                ;; The fixpoint executor already handles function-only base
-                ;; cases: `execute-branch-plans` runs the base plan against
-                ;; an empty ctx, `legacy/bind-by-fn` produces a single-tuple
-                ;; Relation, and the recursive branch's `rule-lookup` ops feed
-                ;; off the accumulator as usual. Magic sets are silently
-                ;; skipped when `base-scan-attr` is nil (the
-                ;; `and magic-demand base-scan-attr …` check in
-                ;; `execute-recursive-rule`). The guard was redundant and
-                ;; introduced a real regression for scanless-base recursion.
-                ;; Extract base scan attribute for magic set optimization.
-                ;;
-                ;; magic-base-scan REPLACES the whole base case with single-attr
-                ;; EAVT point lookups from the demand entities, mapping each
-                ;; scanned datom's [entity value] onto the rule's two head vars.
-                ;; That is correct ONLY for a *linear single ref-edge* base —
-                ;; exactly one base branch, that branch a single scan op
-                ;; [?h0 attr ?h1] over the two head vars, with `attr` a ref so the
-                ;; propagated value is itself an entity (re-scanned next iteration).
-                ;;
-                ;; Anything else must leave base-scan-attr nil and fall back to the
-                ;; general fixpoint (execute-branch-plans runs every base branch):
-                ;;   - multiple base branches (only one attr would be scanned);
-                ;;   - a value-join base like [?a :id ?x][?c :id ?x] (?c is a
-                ;;     different entity sharing a value, not attr's value — the old
-                ;;     code grabbed :id off the first pattern and fed the string
-                ;;     value into the entity slot → ClassCastException);
-                ;;   - a non-ref attr (the head value is a scalar, not an entity).
-                base-scan-attr
-                (when scc-rule-plans
-                  (let [rule-plan  (get scc-rule-plans rule-name)
-                        base-plans (:base-plans rule-plan)
-                        head-vars  (:head-vars rule-plan)]
-                    (when (and (= 1 (count base-plans)) (= 2 (count head-vars)))
-                      (let [ops (:ops (first base-plans))]
-                        (when (= 1 (count ops))
-                          (let [op (first ops)
-                                [clause sinfo]
-                                (case (:op op)
-                                  :pattern-scan [(:clause op) (:schema-info op)]
-                                  :entity-group (when (empty? (:merge-ops op))
-                                                  [(:clause (:scan-op op))
-                                                   (:schema-info (:scan-op op))])
-                                  nil)
-                                [e a v] clause]
-                            ;; POSITIONAL, not set-equal. Both consumers of
-                            ;; :base-scan-attr (magic-base-scan and
-                            ;; delta-driven-expand) map a datom's [entity value]
-                            ;; onto [head-vars[0] head-vars[1]]. A set compare
-                            ;; also accepted the reversed base pattern
-                            ;; `[(rev ?a ?b) [?b :follows ?a]]`, and both then
-                            ;; swapped the columns — self-pairs and other
-                            ;; nonsense out of an otherwise ordinary rule.
-                            ;; Requiring head-vars[0] to BE the scanned entity is
-                            ;; also what makes the ground-argument-position test
-                            ;; at the seed site meaningful.
-                            (when (and clause
-                                       (nil? (:source op))
-                                       (:ref? sinfo)
-                                       (= [e v] (vec head-vars)))
-                              a)))))))]
+          ;; `datahike.query.fixpoint` evaluates it when the call runs, so the
+          ;; plan only says what other clauses have to bind first.
+          (let [{:keys [needed passed]} (program/required-arguments rules rule-name)
+                free (fn [positions] (into #{} (comp (map #(nth call-args % nil)) (filter analyze/free-var?)) positions))]
             {:op :recursive-rule
              :clause (:clause clause-info)
              :rule-name rule-name
+             :rules rules
              :call-args (vec call-args)
-             :head-vars (when scc-rule-plans (:head-vars (get scc-rule-plans rule-name)))
-             :required-rule-vars
-             (let [{:keys [head-vars base-plans rec-clause-versions]} (get scc-rule-plans rule-name)
-                   args (zipmap head-vars call-args)]
-               (into #{} (comp (mapcat :caller-inputs) (map args) (filter analyze/free-var?))
-                     (concat base-plans rec-clause-versions)))
-             :scc-rule-names scc-rule-names
-             :scc-rule-plans scc-rule-plans
-             :base-plans (when scc-rule-plans (:base-plans (get scc-rule-plans rule-name)))
-             :rec-clause-versions (when scc-rule-plans (:rec-clause-versions (get scc-rule-plans rule-name)))
-             :base-scan-attr base-scan-attr
-             ;; Whether demand may be harvested from the derived head tuples at
-             ;; all — see `demand-covered-by-base?`. Without it the fixpoint can
-             ;; terminate with answers still underived. `:delta-driven-sound?` is
-             ;; the stricter form the reverse-scan shortcut needs.
-             :magic-demand-sound? (:magic-demand-sound? (get scc-rule-plans rule-name))
-             :delta-driven-sound? (:delta-driven-sound? (get scc-rule-plans rule-name))
+             :required-rule-vars (free needed)
+             :passed-rule-vars (free passed)
+             :scc-rule-names scc
              :vars (:vars clause-info)
              :estimated-card nil})
           ;; Non-recursive — expand to OR
@@ -1120,15 +605,11 @@
 
 (defn- unsupported-op [op]
   ;; Children have already been lowered. Propagate the first concrete reason
-  ;; once at construction time, including every member of a recursive SCC.
+  ;; once at construction time.
   (case (:op op)
     :passthrough op
     (:or :or-join) (some :unsupported-op (:branches op))
     (:not :not-join) (:unsupported-op (:sub-plan op))
-    :recursive-rule (some (fn [{:keys [base-plans rec-clause-versions]}]
-                            (or (some :unsupported-op base-plans)
-                                (some :unsupported-op rec-clause-versions)))
-                          (vals (:scc-rule-plans op)))
     nil))
 
 (defn lower
@@ -1389,13 +870,6 @@
                                           rule-defs scc-info)))]
                  (update acc :ops conj (cond-> op source (assoc :source source)
                                                (seq required) (update :required-rule-vars (fnil into #{}) required))))
-
-             ;; LRuleLookup → rule lookup op
-               (instance? datahike.query.ir.LRuleLookup node)
-               (let [ci (rule-lookup->classified node)
-                     inputs (analyze/required-call-vars (get rules (:e ci)) (rest (:clause ci)))
-                     op (plan/plan-rule-lookup-op ci (.-mode ^datahike.query.ir.LRuleLookup node))]
-                 (update acc :ops conj (cond-> op (seq inputs) (assoc :lookup-input-vars inputs))))
 
              ;; LPassthrough → passthrough op
                (instance? datahike.query.ir.LPassthrough node)

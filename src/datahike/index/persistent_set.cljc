@@ -241,15 +241,16 @@
   ([pset ^Datom datom index-type {old-val :v} #?@(:cljs [opts])]
    (async+sync
     #?(:clj true :cljs (not (false? (:sync? opts))))
-    (let [{:keys [e a v tx added]} datom]
-      (if (and added (some? old-val) (= v old-val))
-        pset
-        (let [pset (if (some? old-val)
-                     (pa/await (temporal-insert pset (dd/datom e a old-val tx false) index-type #?@(:cljs [opts])))
-                     pset)]
-          (if added
-            (pa/await (temporal-insert pset datom index-type #?@(:cljs [opts])))
-            pset)))))))
+    (let [{:keys [e a v tx added]} datom
+          ;; The same value again retracts nothing, but it is an assertion of its
+          ;; own: the current index holds it under this tx, so history does too.
+          restated? (and added (some? old-val) (zero? (dd/compare-value old-val v)))
+          pset (if (and (some? old-val) (not restated?))
+                 (pa/await (temporal-insert pset (dd/datom e a old-val tx false) index-type #?@(:cljs [opts])))
+                 pset)]
+      (if added
+        (pa/await (temporal-insert pset datom index-type #?@(:cljs [opts])))
+        pset)))))
 
 (declare durable-store)
 
@@ -394,9 +395,12 @@
     (mark pset))
   (-warm! [^PersistentSortedSet pset opts]
     ;; EXPERIMENTAL. Breadth-first, budget-bounded prefetch — see
-    ;; datahike.index.persistent-set.warm for why this exists at all, and for
-    ;; the ClojureScript arm, which is a marked TODO rather than a rewrite.
-    (warm/warm! pset opts))
+    ;; datahike.index.persistent-set.warm for why this exists at all. A range is
+    ;; searched as `-slice` searches it: in the order of the tree, the nil of a
+    ;; component that is left out is a value, and `:to` would end the range early.
+    (warm/warm! pset (if-let [index-type (:index-type opts)]
+                       (assoc opts :cmp (slice-comparator-constructor index-type (:from opts) (:to opts)))
+                       opts)))
   (-root-node [^PersistentSortedSet pset]
     ;; In-memory top node; populated after -flush set the root/address.
     ;;

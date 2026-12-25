@@ -181,13 +181,61 @@ carries those input variables on the physical rule operation so ordering
 and execution can enforce the declaration. Rules with ordinary heads keep
 their existing scheduling heuristics.
 
-For recursive branches, the planner starts with the declared inputs and
-adds the outputs of each runnable operation until no further inputs become
-available. Two accumulator lookups cannot supply each other’s first input.
-A caller can also supply an optional head argument that a branch passes
-through. The planner checks which such arguments are necessary to run
-the lookups. If a branch needs an invocation-specific choice of seeds that
-the fixpoint cannot represent, it uses goal-directed relational evaluation.
+A recursive rule can also need an argument without declaring it: it computes
+with it, as in `[(dec ?budget) ?rest]`, or passes it on without ever finding a
+value for it. The planner infers such arguments from the rule bodies and runs
+the clauses that bind them first.
+
+### Aggregates in rule heads
+
+A parameter of a rule head can be an aggregate:
+
+```clojure
+[(callers ?f (count ?g)) [?g :calls ?f]]
+```
+
+The other parameters say what belongs together, so `(callers ?f ?n)` has one row for
+each `?f`. All branches of a rule aggregate the same parameter in the same way. The
+aggregates are `min`, `max`, `sum`, `count`, `count-distinct`, `avg`, `median`,
+`variance`, `stddev` and `distinct`.
+
+As in `:find`, an aggregate is over the distinct rows of the other parameters and
+its own variable, so two calls that both cost 3 count once in
+`(cost ?f (sum ?c))`. A rule head has no `:with` to keep them apart, so make such a sum
+in the `:find` of the query. There is no row for a group without rows: nobody has 0 callers.
+
+`min` and `max` also work inside of a recursion. This gives the shortest distances,
+also in a graph with circles:
+
+```clojure
+[(dist ?a ?b (min ?km)) [?r :from ?a] [?r :to ?b] [?r :km ?km]]
+[(dist ?a ?b (min ?km)) (dist ?a ?x ?so-far) [?r :from ?x] [?r :to ?b] [?r :km ?more]
+                        [(+ ?so-far ?more) ?km]]
+```
+
+Only the best row of a group is kept, and only an improvement leads to more work.
+Vectors of one length compare by their first element, then by the second. So a rule
+can carry along what belongs to the best row, such as the stop before the last:
+`(way ?a ?b (min ?t))` with `[(vector ?km ?x) ?t]`. The recursion takes the distance
+out again with `[(identity ?t) [?km _]]`, if all these vectors are made by `vector` with
+the same number of arguments: a shorter vector is less than any longer one.
+
+While the recursion runs, a value can still get better. What is made of it then has
+to get better as well, or the answer would keep what followed from the old value. So
+inside of its own recursion, the value may
+
+- go through `+`, `inc`, `dec`, `-` (as what is subtracted from), `*` and `/` with a
+  literal that is not negative, `quot`, `identity`, `vector`, `long` or `double`
+- be compared with `<` or `<=` for `min`, with `>` or `>=` for `max`
+- end in an aggregate of the same kind
+
+Anything else fails with `:query/unstratified-aggregate`, as does a recursion through
+`count` or another aggregate that needs all rows. Rules outside of the recursion
+can use the values in any way. An aggregate over rows that depend on their own negation,
+like the won positions of a game, fails with `:query/unstratified-negation`.
+
+A circle whose costs are negative has no shortest way, and the query does not end. Give
+it a `:timeout` if the data may have one.
 
 ### Ident bindings
 
@@ -257,8 +305,8 @@ index selection, and estimates, including when the scope contains no rule.
 A collection source has no database schema or index statistics. Physical
 operators keep source names so execution reads the supplied snapshots.
 The plan cache distinguishes source schemas, ident mappings and resolved rule bodies. An explicit qualifier on a nested rule applies to that call. The
-remaining clauses continue in the caller’s source. Recursive edges that the
-planner cannot lower to a fixpoint lookup use the relational evaluator.
+remaining clauses continue in the caller’s source. A recursive rule
+whose body calls rules of another source uses the relational evaluator.
 
 A literal rule argument retains its value in ordinary function calls. Planning traces each parameter through forwarded
 rule calls to the patterns that consume it. When those uses agree on both
@@ -333,7 +381,7 @@ Query Text
 │ logical.cljc: Build logical IR          │
 │   Group by entity-var → LEntityJoin     │
 │   Fold NOT → anti-scans                 │
-│   OR → LUnion, rules → LFixpoint        │
+│   OR → LUnion, rules → LRuleCall        │
 │   Output: unordered bag of IR nodes     │
 └─────────────────────┬───────────────────┘
                       │ LogicalPlan
@@ -356,7 +404,7 @@ Query Text
 │   Hash-probe value joins (multi-group)  │
 │   Adaptive fn placement, post-filter    │
 │   Project to find-vars                  │
-│   Semi-naive fixpoint (recursive rules) │
+│   fixpoint.cljc: recursive rules        │
 └─────────────────────────────────────────┘
 ```
 
@@ -414,7 +462,7 @@ The logical IR is an algebraic representation of what to compute, with no physic
 | `LBind` | `[(fn ?x) ?y]` | Function binding producing output variable(s) |
 | `LUnion` | `(or ...)` / `(or-join ...)` | OR branches, each a sub-plan |
 | `LAntiJoin` | `(not ...)` / `(not-join ...)` | Negation with optional explicit join-vars |
-| `LFixpoint` | Recursive rule call | Base cases + delta-clause versions for semi-naive evaluation |
+| `LRuleCall` | Rule call | Expanded to a union, or evaluated by `fixpoint.cljc` if the rule is recursive |
 | `LPassthrough` | Unsupported clause | Fallback to legacy engine |
 
 `build-logical-plan` in logical.cljc:
@@ -534,34 +582,91 @@ Whether a join *expands* or *reduces* a function's input is a matter of data cor
 
 The decision uses a single index probe to get the *exact* post-join cardinality, then reorders the remaining ops (a one-shot `:probed?` flag prevents re-probing). Together they place each expensive function on its minimal input — after reducing joins, before expanding ones. Worked examples are the cost oracles in `test/datahike/test/experimental/graph_cost_oracle.clj` (FILTER/EXPAND/JOINFN/SINK/MUTUAL), which assert the optimal invocation counts.
 
-### Recursive Rules (Semi-Naive Fixpoint)
+### Recursive rules (fixpoint.cljc)
 
-Recursive rules use a delta-clause strategy:
+A call of a recursive rule is evaluated bottom-up, driven by what the call asks
+for. It runs in two steps.
 
-1. Compute base cases (non-recursive branches)
-2. Loop: evaluate recursive branches using only **new** tuples from the previous iteration (delta)
-3. Stop when delta is empty (fixpoint reached)
+**The rules are rewritten for the call** (`fixpoint/program.cljc`):
 
-SCC detection identifies mutually recursive rule groups. Magic-set optimization restricts base-case scans when the caller provides bound variables.
+- A constant that the recursion passes on unchanged moves into the rules.
+  `(reach 10 ?y)` becomes a rule of one argument.
+- An argument that changes along the recursion gets a relation of the values
+  that were asked for, and the rule is evaluated for those only (magic sets).
+  The values can come from a constant, or from the rows that the query already
+  has for the variable. So `[?f :defines ?d] (reach ?f ?x)` starts from the `?f`
+  that define `?d`. Rules that a recursion calls are asked for what it has found,
+  if that started from a known value, but with one column of values only: pairs
+  can be more than the rows of the rule. Otherwise the rule is computed in full.
+- Where the recursion only changes the known argument, as in
+  `(reach ?x ?y) :- [?x :edge ?z] (reach ?z ?y)`, the values that were asked for
+  lead straight to the answers, and pairs of nodes in between are not derived.
 
-For a binary transitive closure with one fixed endpoint, the planner can keep a
-one-column delta. For example, to answer `(reach 10 ?y)`, it runs the edge plan
-from 10, then from each newly reached destination. A cycle adds 10 to the
-answers only if a nonempty path leads back to it. Fixing the other endpoint
-traverses the same edge relation in reverse.
+**The program runs to a fixpoint** (`fixpoint.cljc`): in every round a rule reads
+only what the round before has added (semi-naive evaluation). Values are
+numbered, so rows are integers. A large relation with few keys is kept as one bit
+set per key. The joins of a branch are ordered by the work of all their steps,
+and anew as the relations grow.
 
-This requires the base and recursive step to describe the same datom patterns
-and the recursive call to carry one endpoint in the same argument position.
-Both endpoints must use a common comparison domain in the rule's source.
-For example, an ordinary value slot can store a lookup-ref vector literally,
-while an entity slot can resolve that vector to an ID. Such mixed rules use
-the general fixpoint. Queries with an intermediate-slot budget also use the
-general fixpoint for resource accounting.
+A rule reads the database by key until that has cost as much as reading the whole
+attribute, and then reads the attribute. The total is at most about twice the
+better choice, without an estimate that has to be right. In the same way, a part
+of a rule body that does not change during the recursion gets a relation of its
+own, but only once the rule has read about as much as that costs.
+
+The body of a recursive rule can hold any clause: patterns with an open
+attribute, a transaction or another source, `or`, `not`, functions with one or
+several results, database functions such as `get-else`, and calls of rules on
+another source.
+
+**Negation.** A rule may negate a rule of its own recursion:
+
+```clojure
+[(win ?a) [?a :move ?b] (not (win ?b))]
+```
+
+The answer is the well-founded one. A position wins if it has a move to one that
+loses, and a circle is no problem as long as other moves decide it. If the facts
+leave an answer open, as for two positions whose only moves lead to each other,
+the query fails with `:query/unstratified-negation`.
+
+**Aggregates.** Within its recursion, a rule with `min` or `max` in the head keeps one
+value per group, and replaces it by a better one. The delta of a round is the groups
+that improved. For other aggregates, the rows of the body become a relation of their
+own, which is complete before the groups are made. The rewriting for known arguments
+stays the same, except that a value to compare the aggregate with is looked at last.
+
+**Limits.** A rule that computes new values, like `[(inc ?n) ?m]`, can go on
+forever. Give it a condition that ends it, or the query a `:timeout`.
+
+**Threads (JVM).** One call uses one thread. Binding
+`datahike.query.fixpoint/*threads*` to a higher number lets large recursions use
+more. It is *experimental* and pays off from some hundred thousand derived rows.
+
+ClojureScript runs the same code, with 32 bits instead of 64 in a word of a bit set
+and without threads. Where pages have to be read asynchronously, a rule notes the
+keys that it lacks, they are read together, and the rule runs again. The rows and
+the joins are in `fixpoint/kernel.cljc`, the arrays below them, where the platforms
+differ, in `fixpoint/arrays.cljc`.
 
 ### Recursive rules in the relational engine
 
-For a positive recursive group built from datom patterns and direct rule calls,
-the relational solver keeps a table for each requested rule and its bound
+The planner uses this path only for what the fixpoint does not support:
+
+- arguments that nothing binds, and symbols as arguments
+- arrays and NaN among the values
+- columns that hold equal values of different appearance, like `1.0M` and
+  `1.00M`, because an answer has to show each as it is (integers of different
+  classes, like `7` and `7N`, count as the same)
+- an ident or a lookup ref in a rule call that the rule uses both as an entity and
+  as a value, also in a predicate
+
+On circular data this path may not end for a rule that calls itself inside a
+`not`, or that computes new values. A rule that calls itself inside an `or` is
+written out to one branch per combination of alternatives, so many of them in one
+rule are slow here.
+
+For a recursive group whose rules call each other directly, the relational solver keeps a table for each requested rule and its bound
 arguments. A call starts the rule branches once and subscribes to their answers.
 For example, in `(reach ?x ?z) [?z :edge ?y]`, each new `?z` resumes the edge
 lookup. A branch can issue another call as soon as its required inputs are
@@ -580,9 +685,11 @@ and keeps one row per database fact it visits, identified by all five datom
 fields. Repeated scans can then rediscover an answer even when an index
 decodes fresh objects.
 
-This path accepts distinct variable formals with range-restricted outputs.
-Rules containing functions, negation, compound clauses, or source changes
-within a branch continue through the existing relational rule expander.
+The tables accept distinct variables in the head, all of them bound by the body.
+Besides the calls, a body can have patterns, predicates, `or` and `not`, as long as
+these do not lead back into the group. Rules with functions that compute new
+values, or with another source in a branch, go through the older relational rule
+expander.
 
 ## Query Plan Visualization
 
@@ -613,17 +720,13 @@ Use `d/explain` to see the query plan for any query:
                       [(follows ?e1 ?e2) [?e1 :follows ?t] (follows ?t ?e2)]]))
 ;; === Query Plan ===
 ;; find: [?n]
+;; bound: #{?start}
 ;; rules: [follows]
-;; consts: {?start 1}
-;; engine: compiled
+;; engine: planned
+;; path: relation — execute-plan over relations
 ;; ---
 ;; SCAN aevt [?e2 :name ?n] [card-one] (est. 3 rows)
-;; RECURSIVE-RULE follows ...
-;;   base-plans: 1
-;;     [0]: SCAN aevt [?e1 :follows ?e2] [card-one] (est. 2 rows)
-;;   clause-versions: 1
-;;     [0]: SCAN aevt [?e1 :follows ?t] ...
-;;          RULE-LOOKUP follows [?t ?e2] mode=delta
+;; RECURSIVE-RULE follows call-args=[?start ?e2]
 ```
 
 ## Supported Query Features
