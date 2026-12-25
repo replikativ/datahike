@@ -2828,7 +2828,11 @@
 
 (defn solve-rule [context clause]
   (if (tabled-rule? context clause)
-    (rule-table/solve context clause -resolve-clause collect)
+    (rule-table/solve context clause
+                      {:eval-clause (fn [context clause]
+                                      (when-not (awaiting? context clause) (-resolve-clause context clause)))
+                       :prepare-body mark-negations
+                       :collect collect})
     (expand-rule-stack context clause)))
 
 (defn- value-lookup? [source attr v]
@@ -2951,10 +2955,17 @@
     (when (or (seq attrs) (empty? (:tuples rel)))
       (assoc rel :attrs attrs))))
 
-(defn limit-context [context vars]
-  (assoc context
-         :rels (->> (:rels context)
-                    (keep #(limit-rel % vars)))))
+(defn limit-context
+  "`context` as a scope sees it that declares `vars`. A constant of another name
+   is hidden as well: in the scope, that name is a local variable. A function
+   from :in is called, not bound, and stays visible."
+  [context vars]
+  (let [declared (set vars)]
+    (assoc context
+           :rels (->> (:rels context)
+                      (keep #(limit-rel % vars)))
+           :consts (into {} (filter (fn [[v value]] (or (declared v) (fn? value))))
+                         (:consts context)))))
 
 (defn- union-branch-rels
   "Union the per-branch relations of an `or` / `or-join`.

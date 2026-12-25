@@ -25,52 +25,58 @@
             (recur (into (disj todo r) (remove seen) (called-rules rules (rules r))) seen)))
       false)))
 
-(defn- filter-clause?
-  "A clause that binds nothing: a predicate or a negation."
-  [clause]
-  (contains? #{:predicate :not :not-join} (:type (analyze/classify-clause clause))))
+(defn- form-vars [form]
+  (into #{} (filter analyze/free-var?) (tree-seq sequential? seq form)))
 
-(defn- clause-vars [clause]
-  (into #{} (filter analyze/free-var?) (tree-seq sequential? seq clause)))
+(defn- branch-body [branch]
+  (if (analyze/branch-group? branch) branch [branch]))
 
-(defn- binding-vars
-  "The variables that the clauses of `branch` bind, or its caller has to."
-  [rules [head & body]]
-  (into (set (analyze/required-rule-params head))
-        (comp (remove #(and (not (contains? rules (first %))) (filter-clause? %)))
-              cat
-              (filter analyze/free-var?))
-        body))
+(defn- output-vars
+  "The variables that `clause` can bind."
+  [rules clause]
+  (if (contains? rules (first clause))
+    (form-vars (rest clause))
+    (let [{:keys [type binding join-vars sub-clauses]} (analyze/classify-clause clause)]
+      (case type
+        (:predicate :not :not-join) #{}
+        :function (form-vars binding)
+        :or-join (form-vars join-vars)
+        :and (into #{} (mapcat #(output-vars rules %)) sub-clauses)
+        (form-vars clause)))))
 
-(defn- filter-inputs
-  "The variables a filter has to find bound. The others of a plain `not` are
-   local to it."
-  [bound clause]
-  (case (:type (analyze/classify-clause clause))
-    :predicate (clause-vars clause)
-    :not       (into #{} (filter bound) (clause-vars clause))
-    :not-join  (clause-vars (second clause))))
+(defn- stable-function?
+  "A function that hands on a value it was given. The tables tell values apart
+   by identity, so one that computes new values could fill them forever."
+  [{:keys [fn-sym args]}]
+  (and (contains? '#{identity ground} fn-sym) (not-any? seq? args)))
 
 (defn- tabled-branch?
-  "Can the tables evaluate `branch`? It may hold patterns, calls of `allowed`
-   rules, and filters. A negation may not reach back into `group`, whose
-   answers are still incomplete when it runs."
-  [rules group allowed [head & body :as branch]]
+  "Can the tables evaluate `branch`? Besides calls of its own `group` it may hold
+   what yields only stored values and filters. None of these may reach back
+   into `group`, whose answers are still incomplete when they run."
+  [rules group supported? [head & body]]
   (let [params (analyze/rule-params head)
-        bound (binding-vars rules branch)]
-    (and (every? analyze/free-var? params)
-         (= (count params) (count (set params)))
-         (every? bound params)
-         (every? (fn [clause]
-                   (cond
-                     (contains? rules (first clause)) (allowed (first clause))
-                     (filter-clause? clause) (let [inputs (filter-inputs bound clause)]
-                                               (and (seq inputs)
-                                                    (every? bound inputs)
-                                                    (not (reaches? rules group clause))))
-                     :else (and (analyze/data-pattern? clause)
-                                (= :pattern (:type (analyze/classify-clause clause))))))
-                 body))))
+        bound (into (set (analyze/required-rule-params head)) (mapcat #(output-vars rules %)) body)]
+    (letfn [(call? [clause] (contains? rules (first clause)))
+            (outside? [clause] (not (reaches? rules group clause)))
+            (yields-stored? [clause]
+              (if (call? clause)
+                (supported? (first clause))
+                (let [{:keys [type sub-clauses branches] :as ci} (analyze/classify-clause clause)]
+                  (case type
+                    :pattern (analyze/data-pattern? clause)
+                    (:predicate :not :not-join) true
+                    :function (stable-function? ci)
+                    :and (every? yields-stored? sub-clauses)
+                    (:or :or-join) (every? #(every? yields-stored? (branch-body %)) branches)
+                    false))))]
+      (and (every? analyze/free-var? params)
+           (= (count params) (count (set params)))
+           (every? bound params)
+           (every? #(if (call? %)
+                      (or (contains? group (first %)) (supported? (first %)))
+                      (and (outside? %) (yields-stored? %)))
+                   body)))))
 
 (defn tabled-rule-predicate
   "Analyze only rules reachable from an invoked rule. A recursive group and
@@ -78,26 +84,18 @@
    each visited group's decision for the lifetime of these query inputs."
   [rules]
   (let [decisions (volatile! {})]
-    (fn [root]
-      (when-not (contains? @decisions root)
-        (doseq [group (graph/components rules [root])]
-          (let [allowed #(or (contains? group %) (:supported? (get @decisions %)))
-                supported? (every? (fn [r] (every? (partial tabled-branch? rules group allowed) (rules r))) group)
-                decision {:supported? supported? :tabled? (and supported? (graph/recursive-group? rules group))}]
-            (vswap! decisions into (map #(vector % decision)) group))))
-      (:tabled? (get @decisions root)))))
-
-(defn- prepare-branch
-  "`[params body]`, where each clause notes the variables it has to wait for."
-  [rules [head & body :as branch]]
-  (let [bound (binding-vars rules branch)]
-    [(vec (analyze/rule-params head))
-     (mapv (fn [[r & args :as clause]]
-             (let [inputs (cond
-                            (contains? rules r) (analyze/required-call-vars (rules r) args)
-                            (filter-clause? clause) (filter-inputs bound clause))]
-               (cond-> clause (seq inputs) (vary-meta assoc ::inputs inputs))))
-           body)]))
+    (letfn [(decide [root]
+              (when-not (contains? @decisions root)
+                (doseq [group (graph/components rules [root])
+                        :when (not (contains? @decisions (first group)))]
+                  ;; A group met again below itself is not one the tables can take.
+                  (vswap! decisions into (map #(vector % {:supported? false :tabled? false})) group)
+                  (let [supported? (every? (fn [r] (every? #(tabled-branch? rules group (comp :supported? decide) %) (rules r)))
+                                           group)
+                        decision {:supported? supported? :tabled? (and supported? (graph/recursive-group? rules group))}]
+                    (vswap! decisions into (map #(vector % decision)) group))))
+              (get @decisions root))]
+      (comp boolean :tabled? decide))))
 
 (defn- binding-key-fn
   "Intern values by object identity. On JS, Map also handles primitives by
@@ -169,14 +167,19 @@
 (defn solve
   "Query-local demand tables for one implicit source. A new call starts its
    branches once. Subscribers consume both previously and subsequently
-   published answers. The work queue keeps recursive paths off the host stack."
-  [context [root & root-args] eval-pattern collect]
+   published answers. The work queue keeps recursive paths off the host stack.
+
+   `eval-clause` returns nil for a clause that has to wait for a variable;
+   `prepare-body` notes on the clauses of a branch what they wait for."
+  [context [root & root-args] {:keys [eval-clause prepare-body collect]}]
   (let [rules (:rules context)
         tables (volatile! {})
         prepared (volatile! {})
         branches (fn [rule]
                    (or (get @prepared rule)
-                       (let [bs (mapv #(prepare-branch rules %) (rules rule))]
+                       (let [bs (mapv (fn [[head & body]]
+                                        [(vec (analyze/rule-params head)) (prepare-body body)])
+                                      (rules rule))]
                          (vswap! prepared assoc rule bs)
                          bs)))
         work (volatile! [])
@@ -219,7 +222,7 @@
                           seeds (keep (fn [[param slot]] (when slot [param slot])) (map vector params slots))
                           bindings (into {} (map (fn [[param [_ value]]] [param value])) seeds)
                           kinds (into {} (map (fn [[param [kind]]] [param kind])) seeds)]
-                      (enqueue! #(advance! key params bindings kinds body)))))
+                      (enqueue! #(advance! key params bindings kinds body 0)))))
                 ;; All root demands are seeded before work runs. Equal root
                 ;; keys therefore already have the same output subscriber.
                 (when (or fresh? (not root-call?))
@@ -228,41 +231,44 @@
                   (doseq [answer (vals (get-in @tables [key :answers]))]
                     (tick)
                     (enqueue! #(resume answer))))))
-            (advance! [key params env kinds clauses]
-              (if (empty? clauses)
+            ;; `waiting` clauses at the end could not run with the bindings in `env`.
+            (advance! [key params env kinds clauses waiting]
+              (cond
+                (empty? clauses)
                 (publish! key (mapv env params))
-                (let [ready? (fn [clause]
-                               (every? #(contains? env %) (::inputs (meta clause))))
-                      [pending [clause & more]] (split-with (complement ready?) clauses)
-                      remaining (concat pending more)]
-                  (cond
-                    ;; The enclosing conjunction can still supply a required
-                    ;; argument. Discard partial answers for this attempt.
-                    (nil? clause) (vreset! deferred? true)
 
-                    (contains? rules (first clause))
+                ;; The enclosing conjunction can still supply a required
+                ;; argument. Discard partial answers for this attempt.
+                (= waiting (count clauses))
+                (vreset! deferred? true)
+
+                :else
+                (let [[clause & remaining] clauses
+                      postpone #(enqueue! (fn [] (advance! key params env kinds (concat remaining [clause]) (inc waiting))))]
+                  (if (contains? rules (first clause))
                     (let [[r & args] clause]
-                      (request! r args env kinds false
-                                (fn [answer]
-                                  (when-let [bindings (bind-answer env args answer)]
-                                    (advance! key params bindings kinds remaining)))))
-                    :else
+                      (if (every? #(contains? env %) (analyze/required-call-vars (rules r) args))
+                        (request! r args env kinds false
+                                  (fn [answer]
+                                    (when-let [bindings (bind-answer env args answer)]
+                                      (advance! key params bindings kinds remaining 0))))
+                        (postpone)))
                     (let [result (binding [rel/*implicit-source* source]
-                                   (eval-pattern (row-context base env kinds) clause))]
-                      #?(:clj (accept! key params kinds remaining result)
+                                   (eval-clause (row-context base env kinds) clause))]
+                      #?(:clj (accept! key params kinds remaining result postpone)
                          :cljs (if (pa/async-expr? result)
                                  (async
                                   (let [ctx (pa/await result)]
-                                    ((:within (:datahike.query/scope context)) accept! key params kinds remaining ctx)))
-                                 (accept! key params kinds remaining result))))))))
-            (accept! [key params kinds remaining result]
+                                    ((:within (:datahike.query/scope context)) accept! key params kinds remaining ctx postpone)))
+                                 (accept! key params kinds remaining result postpone))))))))
+            (accept! [key params kinds remaining result postpone]
               (if (nil? result)
-                (vreset! deferred? true)
+                (postpone)
                 (let [bound (vec (rel/context-bound-vars result))]
                   (when stats (vswap! stats into (:stats result)))
                   (reduce (fn [_ row]
                             (tick)
-                            (enqueue! #(advance! key params (zipmap bound row) kinds remaining)))
+                            (enqueue! #(advance! key params (zipmap bound row) kinds remaining 0)))
                           nil (collect result bound)))))
             (finish []
               (when-not @deferred?
@@ -281,7 +287,7 @@
                                     (resource/reserve! account (resource/rows-slots 2 (count tuple)))
                                     (vswap! outputs assoc key (to-array tuple)))))))))
               nil (collect context inputs))
-      ;; Every queued task consumes at most one pattern or filter. Resume the same
+      ;; Every queued task consumes at most one clause. Resume the same
       ;; demand table after that read, without replaying subscriptions.
       (let [within #?(:cljs (:within (:datahike.query/scope context)) :clj nil)]
         (async+sync
