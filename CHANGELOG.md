@@ -6,6 +6,13 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **`d/warm-datoms` warms the whole range when components are left out** — with
+  `[:item/id]` on `:avet` it fetched the path to the first datom of the
+  attribute instead of all of them, and with `:unbounded? true` it could throw.
+  It also left the last leaf cold when a range ended exactly with one. Now the
+  matching `d/datoms` or `d/seek-datoms` finds every node in the cache, as long
+  as the budget allows. (0.8.NNNN, [#PRNUM])
+
 - **A variable inside an `or-join` no longer mixes with an outer one of the
   same name** — a variable that an `or-join` does not declare is local to it.
   The planner took an outer variable of the same name for bound as soon as the
