@@ -11,7 +11,7 @@ When something is added, it's typically marked *Experimental*. When the API cont
   attribute instead of all of them, and with `:unbounded? true` it could throw.
   It also left the last leaf cold when a range ended exactly with one. Now the
   matching `d/datoms` or `d/seek-datoms` finds every node in the cache, as long
-  as the budget allows. (0.8.NNNN, [#PRNUM])
+  as the budget allows. (0.8.NNNN, [#1327])
 
 - **A variable inside an `or-join` no longer mixes with an outer one of the
   same name** — a variable that an `or-join` does not declare is local to it.
@@ -2234,6 +2234,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1323]: https://github.com/replikativ/datahike/pull/1323
 [#1324]: https://github.com/replikativ/datahike/pull/1324
 [#1326]: https://github.com/replikativ/datahike/pull/1326
+[#1327]: https://github.com/replikativ/datahike/pull/1327
 [#1299]: https://github.com/replikativ/datahike/pull/1299
 [#1298]: https://github.com/replikativ/datahike/pull/1298
 [#1291]: https://github.com/replikativ/datahike/pull/1291
