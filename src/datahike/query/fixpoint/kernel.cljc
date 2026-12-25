@@ -13,7 +13,7 @@
    the caller runs the rule again."
   (:refer-clojure :exclude [run!])
   (:require [datahike.query.fixpoint.arrays :refer [bits-in copy-ints copy-objects copy-words defclass do-bits fill-ints iget ints-of iset
-                                                    mix sort-ints spread word-shift words-of]]
+                                                    mix sort-ints spread word-shift word-start words-of]]
             #?(:cljs [is.simm.partial-cps.async :refer [await] :refer-macros [async]]))
   #?(:clj (:import [java.util HashMap]
                    [java.util.concurrent Callable CancellationException ExecutionException ExecutorService Executors Future ThreadFactory]
@@ -127,6 +127,8 @@
   (^longs words [_] w)
   (^long size [_] n)
   (^long bits [_] (count-bits w n))
+  ;; no element is as large
+  (^long limit [_] (if (zero? n) 0 (word-start (inc (if (nil? ix) (dec n) (aget ix (dec n)))))))
   (clear [_] (set! n 0))
   (^boolean has [_ ^long e]
                 (let [i (word-shift e) j (if (nil? ix) (if (< i n) i -1) (find-word ix 0 n i))]
@@ -267,6 +269,21 @@
          (iset len k (inc l))
          (set! entries (inc entries))
          nil))
+  ;; room for runs that will have the lengths `ns`, so that none is moved
+  (reserve [_ ^ints ns]
+           (set! off (ints-of (alength ns)))
+           (set! len (ints-of (alength ns)))
+           (dotimes [k (alength ns)]
+             (iset off k top)
+             (when (pos? (aget ns k)) (set! top (+ top (long (loop [size 2] (if (< size (aget ns k)) (recur (* 2 size)) size)))))))
+           (set! pool (ints-of (max 64 top))))
+  ;; an entry of a run that has room for it
+  (fill [_ ^long k ^long v]
+        (let [l (aget len k)]
+          (when (zero? l) (set! ks (inc ks)))
+          (iset pool (+ l (aget off k)) v)
+          (iset len k (inc l))
+          (set! entries (inc entries))))
   ;; the whole run of a key
   (put [this ^long k ^ints vs ^long n]
        (.room this (inc k))
@@ -470,10 +487,10 @@
 ;; that only passes that column on works on whole sets, a word of rows at a time.
 ;; One key column is its own number, several are numbered by the relation `ks`.
 ;; `cur` are the sets that rules see, `delta` what the last round added for the
-;; keys `dk`, `later` what this round adds for the keys `touched`. A thread that
-;; adds to `base` collects in sets of its own.
+;; keys `dk`, `later` what this round adds for the keys `touched`. `every` lists the
+;; keys that have a set. A thread that adds to `base` collects in sets of its own.
 (defclass Sets [^long k dicts ^long ec ^ints kcols ^Rows ks base ^objects ^:mutable cur ^objects ^:mutable delta ^objects ^:mutable later
-                ^Ints ^:mutable dk ^Ints ^:mutable touched ^long ^:mutable n ^long ^:mutable dn ^long ^:mutable nkeys ^Runs ^:mutable rev spare]
+                ^Ints ^:mutable dk ^Ints ^:mutable touched ^long ^:mutable n ^long ^:mutable dn ^Ints every ^Runs ^:mutable rev spare]
   (^long width [_] k)
   (^long column [_] ec)
   (^ints keyColumns [_] kcols)
@@ -481,7 +498,8 @@
   (numbering [_] dicts)
   (^long size [_] n)
   (^long fresh [_] dn)
-  (^long distinct [_] nkeys)
+  (^long distinct [_] (.size every))
+  (^Ints allKeys [_] every)
   (sets [_] cur)
   (freshSets [_] delta)
   (^Ints freshKeys [_] dk)
@@ -514,8 +532,13 @@
   ;; from an id in a set to the keys
   (^Runs reverse [this]
                  (when (nil? rev)
-                   (set! rev (runs 64))
-                   (dotimes [key (alength cur)] (let [b (aget cur key)] (when-not (nil? b) (.back this key b)))))
+                   ;; counted first: these can be many more entries than words in the sets
+                   (let [size (long (loop [key 0 m 0] (if (< key (alength cur)) (let [^Bits b (aget cur key)] (recur (inc key) (if (nil? b) m (max m (.limit b))))) m)))
+                         ns (ints-of size) x (runs 64)]
+                     (dotimes [key (alength cur)] (let [^Bits b (aget cur key)] (when-not (nil? b) (do-bits [e b] (iset ns e (inc (aget ns e)))))))
+                     (.reserve ^Runs x ns)
+                     (dotimes [key (alength cur)] (let [^Bits b (aget cur key)] (when-not (nil? b) (do-bits [e b] (.fill ^Runs x e key)))))
+                     (set! rev x)))
                  rev)
   (advance [this]
            (when ks (.advance ks))
@@ -531,7 +554,7 @@
              (let [key (aget (.items dk) j) ^Bits d (aget later key)]
                (aset later key nil)
                (aset delta key d)
-               (when (nil? (aget cur key)) (aset cur key (bits)) (set! nkeys (inc nkeys)))
+               (when (nil? (aget cur key)) (aset cur key (bits)) (.push every key))
                (let [^Bits c (aget cur key)] (.merge c d))
                (set! dn (+ dn (.bits d)))
                (when rev (.back this key d))))
@@ -541,7 +564,7 @@
 (defn- empty-sets [dicts ^long ec base]
   (let [k (count dicts) kcols (int-row (remove #{ec} (range k)))]
     (Sets. k dicts ec kcols (when (< 2 k) (rows (map #(nth dicts %) kcols) false nil)) base (object-array 64) (object-array 64) (object-array 64)
-           (int-list) (int-list) 0 0 0 nil #?(:clj nil :cljs #js []))))
+           (int-list) (int-list) 0 0 (int-list) nil #?(:clj nil :cljs #js []))))
 
 (defn- sets-of
   "The rows of `r` as sets of column `ec`. Its last round stays the delta."
@@ -632,8 +655,9 @@
 
 ;; Facts with two columns are kept by both of them, others as rows. `known` holds
 ;; per column the keys that were read. `asked` are those to fetch, as
-;; [column key], or :all.
-(defclass Facts [source dicts ^long k ^Rows rows ^Runs ^:mutable fwd ^Runs ^:mutable rev ^objects known
+;; [column key], or :all. `every` are the keys of the first column once all facts
+;; are there: they can be few among many ids.
+(defclass Facts [source dicts ^long k ^Rows rows ^Runs ^:mutable fwd ^Runs ^:mutable rev ^Ints every ^objects known
                  ^long ^:mutable n ^long ^:mutable spent ^:mutable full ^:mutable asked]
   (^long width [_] k)
   (^long size [_] n)
@@ -643,6 +667,7 @@
   (^Runs side [_ ^long col] (if (zero? col) fwd rev))
   (wanted [_] asked)
   (reader [_] (:read source))
+  (^Ints allKeys [_] every)
   (^long held [_] (cond (not (nil? rows)) (.size rows) full n :else (+ (.total fwd) (.total rev))))
   ;; Can the facts be looked up by one of the columns? By which, or -1.
   (^long path [_ cols] (or (some (:paths source) cols) -1))
@@ -657,7 +682,8 @@
             one? (.put (if (zero? col) fwd rev) key (.items a) m)
             (nil? rows) (let [^Ints b (aget lists 1)]
                           (set! fwd (runs-of (.items a) (.items b) m))
-                          (set! rev (runs-of (.items b) (.items a) m)))
+                          (set! rev (runs-of (.items b) (.items a) m))
+                          (dotimes [key (.keys fwd)] (when (pos? (.length fwd key)) (.push every key))))
             :else (let [row (ints-of k) regs (int-row (range k))]
                     (dotimes [i m]
                       (dotimes [j k] (let [^Ints l (aget lists j)] (iset row j (aget (.items l) i))))
@@ -690,7 +716,7 @@
    can only be read by `fetch!`."
   [dicts {:keys [estimate] :as source}]
   (let [k (count dicts)]
-    (Facts. source (vec dicts) k (when (not= 2 k) (relation dicts)) (runs 64) (runs 64) (object-array (repeatedly k bits)) (long (estimate)) 0 false nil)))
+    (Facts. source (vec dicts) k (when (not= 2 k) (relation dicts)) (runs 64) (runs 64) (int-list) (object-array (repeatedly k bits)) (long (estimate)) 0 false nil)))
 
 (defn wants "Keys that a rule could not read yet." [^Facts f] (.wanted f))
 
@@ -1089,30 +1115,30 @@
 
       (sets? r)
       (let [^Sets r r more (elements (.column r) plan whole? then)]
-        [(fn [] (if all? (alength ^objects (.sets r)) (let [^Ints ks (.freshKeys r)] (.size ks))))
+        [(fn [] (let [^Ints ks (if all? (.allKeys r) (.freshKeys r))] (.size ks)))
          (fn [^ints rs ^Context cx ^long from ^long to]
-           (let [^objects sets (if all? (.sets r) (.freshSets r)) ^Ints ks (.freshKeys r) keys (.items ks)]
+           (let [^objects sets (if all? (.sets r) (.freshSets r)) ^Ints ks (if all? (.allKeys r) (.freshKeys r)) keys (.items ks)]
              (loop [j from]
                (when (< j to)
                  (.tick cx 0)
-                 (let [key (if all? j (iget keys j)) s (aget sets key)]
+                 (let [key (iget keys j) s (aget sets key)]
                    (when (and (some? s) (take-key r key plan rs)) (more rs cx s)))
                  (recur (inc j))))))])
 
       (and (facts? r) (= 2 (arity r)))
       (let [^Facts r r]
-        [(fn [] (if (.ready r -1 0) (let [^Runs x (.side r 0)] (.keys x)) 0))
+        [(fn [] (if (.ready r -1 0) (let [^Ints ks (.allKeys r)] (.size ks)) 0))
          (fn [^ints rs ^Context cx ^long from ^long to]
-           (let [^Runs x (.side r 0) items (.items x) pair (ints-of 2)]
-             (loop [key from]
-               (when (< key to)
-                 (let [n (.length x key) at (.from x key)]
+           (let [^Runs x (.side r 0) items (.items x) pair (ints-of 2) ^Ints ks (.allKeys r) keys (.items ks)]
+             (loop [j from]
+               (when (< j to)
+                 (let [key (iget keys j) n (.length x key) at (.from x key)]
                    (.tick cx n)
                    (iset pair 0 key)
                    (dotimes [i n]
                      (iset pair 1 (aget items (+ at i)))
                      (when (take-row pair 0 plan rs) (then rs cx))))
-                 (recur (inc key))))))])
+                 (recur (inc j))))))])
 
       :else
       (let [^Facts f (when (facts? r) r) ^Rows rows (if f (.table f) r) k (.width rows) start (fn ^long [] (if (or f all?) 0 (.low rows)))]

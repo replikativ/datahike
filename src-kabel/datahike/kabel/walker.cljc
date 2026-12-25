@@ -168,6 +168,17 @@
        (swap! collected into (<?- (gc/record-store-refs store stored-db))))
      @collected)))
 
+(defn replicate-key?
+  "The `:filter-fn` for `register-store!`: whether a write is sent on to the
+   subscribers. Leaves out the vector and graph chunks of a Proximum index.
+   `datahike-walk-fn` sends no objects of secondary indexes, so a replica could
+   not use the chunks, and a transaction with a vector writes some megabytes of
+   them. The small nodes of an index have plain UUIDs as keys and are still sent."
+  [key _value]
+  (not (and (vector? key)
+            (= :chunk (second key))
+            (contains? #{:vectors :edges} (first key)))))
+
 (defn datahike-walk-fn
   "Walker function for konserve-sync that discovers the keys reachable from a
    Datahike store's branches.

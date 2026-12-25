@@ -47,7 +47,7 @@
             initial (k/get store :main nil {:sync? true})
             ancestor (random-uuid)
             walk (fn [] (#'gc/reachable-in-branch store :main (java.util.Date. 0)
-                                                  config (atom {}) {:sync? true}))
+                                                  config (#'gc/new-walk-state) {:sync? true}))
             sweeps (atom 0)]
         (k/assoc store :main (assoc initial :avet-build job) {:sync? true})
         (is (:building-secondary? (walk)))

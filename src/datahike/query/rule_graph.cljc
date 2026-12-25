@@ -18,22 +18,24 @@
             (recur (into (disj todo r) (remove seen) (called-rules rules (rules r))) seen)))
       false)))
 
-(defn- dependencies
-  "The rules that a rule calls, also inside `or` and `not`."
+(defn- calls
+  "The names of the rules that a rule calls, one for each call, also inside `or` and `not`."
   [rules rule tick]
-  (let [seen (volatile! #{})]
+  (let [found (volatile! [])]
     (loop [todo (into () (mapcat rest) (rules rule))]
       (tick)
       (when-let [clause (peek todo)]
         (let [todo (pop todo) head (when (sequential? clause) (first clause))]
-          (cond (contains? rules head) (do (vswap! seen conj head) (recur todo))
+          (cond (contains? rules head) (do (vswap! found conj head) (recur todo))
                 ('#{and or or-join not not-join} head) (recur (into todo (rest clause)))
                 ;; `($src or …)` and `($src rule …)`
                 (and (symbol? head) (= \$ (first (name head)))) (recur (conj todo (rest clause)))
                 ;; a branch that is a vector of clauses
                 (and (vector? clause) (analyze/branch-group? clause)) (recur (into todo clause))
                 :else (recur todo)))))
-    @seen))
+    @found))
+
+(defn- dependencies [rules rule tick] (set (calls rules rule tick)))
 
 (defn- postorder [neighbors roots seen tick]
   (loop [stack (mapv #(vector % false) roots), seen seen, order []]
@@ -72,6 +74,21 @@
   [rules group]
   (let [r (first group)]
     (or (> (count group) 1) (analyze/aggregates? (rules r)) (contains? (dependencies rules r (cancel/ticker)) r))))
+
+(defn repeating
+  "The rules that are not recursive but call the same recursion more than once,
+   also through other rules. In place of a call, their clauses would evaluate it
+   each time. `groups` are all `components`, dependencies first."
+  [rules groups]
+  (let [tick (cancel/ticker)
+        ;; {rule {first rule of a recursion: calls, 2 for many}}
+        reached (reduce (fn [reached group]
+                          (if (recursive-group? rules group)
+                            (into reached (map (fn [r] [r {(first group) 1}])) group)
+                            (let [r (first group)]
+                              (assoc reached r (transduce (map reached) (completing (partial merge-with #(min 2 (+ %1 %2)))) {} (calls rules r tick))))))
+                        {} groups)]
+    (into #{} (keep (fn [[r counts]] (when (some #{2} (vals counts)) r))) reached)))
 
 (defn with-aggregates
   "The rules that have an aggregate, and the recursive ones that use such a rule."

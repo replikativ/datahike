@@ -511,15 +511,16 @@
    the tx's valid-time window alongside their content keys.
 
    `idx-pred`, when given, restricts delivery to the covering indices it
-   accepts — see `notify-vt-aware-indices`. With `purge?` the value is erased
-   (`sec/ISecondaryPurge`) where the index can tell that from a retraction."
+   accepts — see `notify-vt-aware-indices`. With `purge`, a map of what
+   `sec/ISecondaryPurge` wants to know besides, the value is erased where the
+   index can tell that from a retraction."
   ([db a-ident ^Datom datom added?]
    (update-secondary-indices db a-ident datom added? nil any?))
   ([db a-ident ^Datom datom added? tx-meta]
    (update-secondary-indices db a-ident datom added? tx-meta any?))
   ([db a-ident ^Datom datom added? tx-meta idx-pred]
-   (update-secondary-indices db a-ident datom added? tx-meta idx-pred false))
-  ([db a-ident ^Datom datom added? tx-meta idx-pred purge?]
+   (update-secondary-indices db a-ident datom added? tx-meta idx-pred nil))
+  ([db a-ident ^Datom datom added? tx-meta idx-pred purge]
    (let [sec-idx-map (get-in db [:rschema :db.secondary/index a-ident])]
      (if (seq sec-idx-map)
        (let [secondary-only? (dbu/secondary-only? db a-ident)
@@ -535,9 +536,12 @@
                         ;; tx entity cannot work (its datoms are not searchable
                         ;; yet), and a second wall-clock read can collide or
                         ;; disagree with the primary commit timestamp.
-                        :tx-meta tx-meta}]
+                        :tx-meta tx-meta}
+             tx-report (if purge (merge tx-report purge {:purge? true}) tx-report)]
          (reduce (fn [db' idx-ident]
-                   (let [status (get-in db' [:schema idx-ident :db.secondary/status])]
+                   (let [status (get-in db' [:schema idx-ident :db.secondary/status])
+                         building (when (= :building status)
+                                    (get-in db' [:secondary-indices idx-ident]))]
                      (cond
                        ;; Disabled indices are no longer maintained.
                        (= :disabled status) db'
@@ -547,8 +551,10 @@
                        ;; the writer spools them only after predicates accept
                        ;; the report. Pure db-with keeps this collection local.
                        (= :building status)
-                       (update-in db' [:secondary-index-build-deltas idx-ident]
-                                  (fnil conj []) tx-report)
+                       (if (and building (not (idx-pred building)))
+                         db'
+                         (update-in db' [:secondary-index-build-deltas idx-ident]
+                                    (fnil conj []) tx-report))
 
                        :else
                        (if-let [idx (get-in db' [:secondary-indices idx-ident])]
@@ -562,10 +568,9 @@
                              {:type :secondary/durable-db-with-unsupported
                               :index-ident idx-ident
                               :attribute a-ident}))
-                           (and purge? (satisfies? sec/ISecondaryPurge idx))
-                           (do (sec/-purge! idx tx-report) db')
-                           (satisfies? sec/ITransientSecondaryIndex idx)
-                           (do (sec/-transact! idx tx-report) db')
+                           (or (satisfies? sec/ITransientSecondaryIndex idx)
+                               (and purge (satisfies? sec/ISecondaryPurge idx)))
+                           (do (sec/transact-or-purge! idx tx-report) db')
                            :else (assoc-in db' [:secondary-indices idx-ident]
                                            (sec/-transact idx tx-report)))
                          db'))))
@@ -1462,16 +1467,24 @@
   (async+sync
    #?(:clj true :cljs (nil? opts))
    (let [keeps-past? #(satisfies? sec/ISecondaryPurge %)
+         e (.-e datom)
+         a (.-a datom)
          held? (or (some? (pa/await (current-datom db (.-e datom) (.-a datom) (.-v datom) #?@(:cljs [opts]))))
                    (boolean
                     (some datom-added
                           (pa/await (exact-slice (:temporal-eavt db)
                                                  (dd/datom (.-e datom) (.-a datom) (.-v datom) tx0)
                                                  (dd/datom (.-e datom) (.-a datom) (.-v datom) txmax)
-                                                 #?@(:cljs [opts]))))))]
+                                                 #?@(:cljs [opts]))))))
+         other-value? (when-not held?
+                        (boolean (seq (pa/await (exact-slice (:eavt db)
+                                                             (dd/datom e a nil tx0)
+                                                             (dd/datom e a nil txmax)
+                                                             #?@(:cljs [opts]))))))]
      (cond-> db
        current?    (update-secondary-indices a-ident datom false nil (complement keeps-past?))
-       (not held?) (update-secondary-indices a-ident datom false nil keeps-past? true)))))
+       (not held?) (update-secondary-indices a-ident datom false nil keeps-past?
+                                             {:other-value? other-value?})))))
 
 (defn- with-temporal-datom
   "Purge `datom` from history and, when `purge-current?`, the current datom

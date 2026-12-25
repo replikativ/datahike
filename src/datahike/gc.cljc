@@ -125,7 +125,26 @@
                   :walked (count walked)}))
     walked))
 
-(defn- reachable-in-branch [store branch after-date config schema-cache opts]
+(defn- new-walk-state []
+  {;; The schema is content-addressed, so every commit that did not change it
+   ;; names the SAME object.
+   :schema-cache (atom {})
+   ;; The key-maps of the secondary generations that are marked already.
+   :marked-secondaries (atom #{})})
+
+(defn- mark-secondary!
+  "The keys of a secondary generation, or nil if this collection has marked it
+   before: most commits change no secondary index and name the generation of
+   their parent. `marked` is shared by all walks, whose results are united."
+  [key-map store marked]
+  (when-not (contains? @marked key-map)
+    (let [reachable (sec/mark-from-key-map key-map store)]
+      (swap! marked conj key-map)
+      reachable)))
+
+(defn- reachable-in-branch
+  "`walk-state` is what the walks of one collection share, see `new-walk-state`."
+  [store branch after-date config {:keys [schema-cache marked-secondaries]} opts]
   (async+sync
    (:sync? opts) *default-sync-translation*
    (go-try-
@@ -157,7 +176,7 @@
                 (let [sec-reachable (when (seq secondary-index-keys)
                                       (reduce-kv
                                        (fn [acc _idx-ident key-map]
-                                         (set/union acc (sec/mark-from-key-map key-map store)))
+                                         (set/union acc (mark-secondary! key-map store marked-secondaries)))
                                        #{} secondary-index-keys))
                       sec-external-roots
                       (when (seq secondary-index-keys)
@@ -590,9 +609,7 @@
                                                        (<? S (k/get store (first ks)))))))
                      _ (when (seq live-roots)
                          (log/trace :datahike/gc-retain-roots {:root-count (count live-roots)}))
-                 ;; shared across branches: the schema is content-addressed, so
-                 ;; every commit that did not change it names the SAME object
-                     schema-cache (atom {})
+                     walk-state (new-walk-state)
                  ;; `{:sync? false}` explicitly: `reachable-in-branch` is
                  ;; `async+sync` now, and `gc-storage!` is an async-only `go-try`,
                  ;; so it takes the channel branch. Passing opts is not optional —
@@ -602,11 +619,11 @@
                              (concat branches root-keys)
                              (->> (concat
                                    (map #(reachable-in-branch store % remove-before config
-                                                              schema-cache
+                                                              walk-state
                                                               {:sync? false :require-head? true})
                                         branches)
                                    (map #(reachable-in-branch store % remove-before config
-                                                              schema-cache {:sync? false})
+                                                              walk-state {:sync? false})
                                         root-keys))
                                   async/merge
                                   (<<? S)))
@@ -651,7 +668,7 @@
                                              stale-keys
                                              (->> stale-keys
                                                   (map #(reachable-in-branch store % remove-before config
-                                                                             schema-cache {:sync? false}))
+                                                                             walk-state {:sync? false}))
                                                   async/merge
                                                   (<<? S)))))
                                   :else
@@ -661,7 +678,7 @@
                                                     stale-keys
                                                     (->> stale-keys
                                                          (map #(reachable-in-branch store % remove-before config
-                                                                                    schema-cache {:sync? false}))
+                                                                                    walk-state {:sync? false}))
                                                          async/merge
                                                          (<<? S))))
                                              current
@@ -747,7 +764,7 @@
            ;; it, so the set the application sweeps its own storage against must
            ;; include it. Read-only here — reaping is the collector's job.
            root-keys (map roots/record-key (keys (<?- (roots/roots store opts))))
-           schema-cache (atom {})]
+           walk-state (new-walk-state)]
        (loop [bs (seq (concat branches root-keys)) acc #{}]
          (if (nil? bs)
            acc
@@ -760,7 +777,7 @@
                                 (keep identity
                                       [(<?- (reachable-in-branch
                                              store (first bs) remove-before
-                                             config schema-cache
+                                             config walk-state
                                              (cond-> opts
                                                (contains? (set branches) (first bs))
                                                (assoc :require-head? true))))])))))))))))))

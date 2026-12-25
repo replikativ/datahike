@@ -69,6 +69,15 @@
                   (decline "equal values that differ" v)))))
     i))
 
+(defn- same-form? [x y]
+  #?(:clj (or (identical? x y)
+              (and (= x y)
+                   (cond (map? x) (and (every? true? (map same-form? (keys x) (keys y))) (every? true? (map same-form? (vals x) (vals y))))
+                         (coll? x) (and (= (vector? x) (vector? y)) (every? true? (map same-form? x y)))
+                         (decimal? x) (= (.scale ^BigDecimal x) (.scale ^BigDecimal y))
+                         :else (= (class x) (class y)))))
+     :cljs true))
+
 (defn- stored
   "The database under a view. A view of the past counts as many datoms."
   [db]
@@ -83,16 +92,30 @@
   (when-not (or (string? x) (keyword? x))
     (fn [^Datom d] (= x (.-v d)))))
 
+(defn- ordered?
+  "Does an index have the values of `a` in the order that `<` has? With values of
+   several types it need not: it compares a number and a string by their classes."
+  [db a]
+  (and (= :write (:schema-flexibility (dbi/-config db)))
+       (contains? #{:db.type/long :db.type/double :db.type/float :db.type/bigint :db.type/bigdec :db.type/string}
+                  (:db/valueType (dbu/attr-schema db a)))))
+
 (defn- read-datoms
-  "The facts that a pattern can match in a database."
-  [db a n]
+  "The facts that a pattern can match in a database. Of an indexed attribute, those
+   outside of `range` can be left out."
+  [db a n range]
   (let [ref (when (some? a) (if (number? a) a (dbu/read-attribute db a)))
         refs? (:attribute-refs? (dbi/-config db))
         entity (fn [^Datom d] (.-e d))
         ;; the index takes no other numbers, and no fact has them
         entity-id? (fn [x] (and (integer? x) (pos? x)))
         attribute? (fn [x] (if refs? (entity-id? x) (or (keyword? x) (string? x))))
-        base (stored db)]
+        base (stored db)
+        {:keys [from to]} (when (and range (some? ref) (dbu/indexing? db a) (ordered? base a)) range)
+        range? (or (some? from) (some? to))
+        estimate (fn [] (binding #?(:clj [] :cljs [estimate/*metadata-only?* true])
+                          (let [n (estimate/estimate-pattern base {:e '?e :a (if (some? a) a '?a) :v '?v} {})]
+                            (if range? (estimate/estimate-range base ref from to n) n))))]
     (when (or (nil? a) (some? ref))
       {:parts (take n (concat [entity] (when (nil? a) [(fn [^Datom d] (.-a d))])
                               [(fn [^Datom d] (.-v d)) datom/datom-tx datom/datom-added]))
@@ -105,11 +128,13 @@
                  1 (fn [x] (when (attribute? x) [:aevt [x]]))})
        :everything (if (some? a) [:aevt [ref]] [:eavt []])
        :only (fn [i x] (when (and (some? a) (= 1 i)) (same-value x)))
-       :estimate (fn [] (binding #?(:clj [] :cljs [estimate/*metadata-only?* true])
-                          (estimate/estimate-pattern base {:e '?e :a (if (some? a) a '?a) :v '?v} {})))
-       :read (fn [[index components] opts]
-               #?(:clj (dbi/datoms db index components)
-                  :cljs (if opts (dbi/datoms db index components opts) (dbi/datoms db index components))))})))
+       :estimate estimate
+       :read (fn [[index components :as where] opts]
+               (cond (and range? (nil? opts) (= where [:aevt [ref]]))
+                     ;; an index refuses a slice that ends before it starts
+                     (if (and (some? from) (some? to) (pos? (datom/compare-value from to))) [] (dbi/index-range db a from to))
+                     #?@(:cljs [opts (dbi/datoms db index components opts)])
+                     :else (dbi/datoms db index components)))})))
 
 (defn- read-rows
   "The same for a source that is a collection of tuples."
@@ -123,10 +148,10 @@
   "The facts that a pattern can match, one column per argument. See `program`
    for what `attr` may be. With `later?` they are read by `k/fetch!`."
   [db sources attr dicts later? stop]
-  (let [[a n src] (if (vector? attr) attr [attr 2])
+  (let [[a n src range] (if (vector? attr) attr [attr 2])
         db (if src (get sources src) db)
         {:keys [parts paths everything only estimate read]}
-        (cond (dbu/db? db) (or (read-datoms db a n) (read-rows [] nil n))
+        (cond (dbu/db? db) (or (read-datoms db a n (when-not later? range)) (read-rows [] nil n))
               (or (coll? db) #?(:clj (or (instance? java.util.Collection db) (some-> ^Object db .getClass .isArray)) :cljs (array? db))) (read-rows db a n)
               :else (decline "source" src))]
     (k/facts
@@ -148,7 +173,11 @@
    that holds few values keeps its bitmaps short."
   [{:keys [rules goal splits]}]
   (let [parent (volatile! (transient {}))
-        find (fn [x] (loop [x x] (let [p (get @parent x)] (if (or (nil? p) (= p x)) x (recur p)))))
+        find (fn [x]
+               (let [root (loop [x x] (if-some [p (get @parent x)] (recur p) x))]
+                 ;; shorten the path for the next time
+                 (loop [x x] (when-some [p (get @parent x)] (when-not (identical? p root) (vswap! parent assoc! x root)) (recur p)))
+                 root))
         join (fn [x y] (let [a (find x) b (find y)] (when (not= a b) (vswap! parent assoc! a b))))
         dicts (volatile! {})
         column (fn [a i] (if (= :db (:op a)) [:db (:attr a) i] [:rule (:name a) i]))
@@ -178,6 +207,22 @@
            '<= (fn [^long a ^long b] (<= a b)) '>= (fn [^long a ^long b] (>= a b))}
      :cljs {}))
 
+;; Why a program is evaluated again: see `program/guarded?`.
+(defn- failed [e] (ex-info "A function failed" {::failed true} e))
+(defn- failed? [e] (::failed (ex-data e)))
+
+(defn- noting
+  "`f`, a function of a rule. Where it fails, the exception says so."
+  [f]
+  (let [note (fn [e] (throw (if (or (failed? e) (program/declined e) #?(:clj (or (instance? InterruptedException e) (instance? OutOfMemoryError e)))) e (failed e))))]
+    (fn ([x] (try (f x) (catch #?(:clj Throwable :cljs :default) e (note e))))
+      ([x y] (try (f x y) (catch #?(:clj Throwable :cljs :default) e (note e)))))))
+
+(defn- noting-rows
+  "`rows` that are computed as they are read."
+  [rows]
+  (lazy-seq (when-let [s ((noting seq) rows)] (cons (first s) (noting-rows (rest s))))))
+
 (defn- holds
   "A predicate that does not apply to a value does not hold for it."
   [sym test]
@@ -192,7 +237,7 @@
   "Whatever is ready to filter or compute comes first, then the atom that leaves the
    least work in all: a step that matches few rows is no good if each of them
    leads to many. `cost` tells how many rows an atom matches for one row, given
-   what is bound and if no other atom is left, and answers nil for an atom that
+   what is bound and which atoms are left, and answers nil for an atom that
    cannot run yet. Long bodies are ordered by the next step alone."
   [atoms bound cost]
   (let [exact? (<= (count (remove (comp #{:test :fn :not} :op) atoms)) ordered-exactly)
@@ -204,7 +249,7 @@
         plan (fn plan [todo bound]
                (if (empty? todo)
                  [0.0 nil]
-                 (let [ids (mapv first todo), cost #(cost % bound (nil? (next todo)))]
+                 (let [ids (mapv first todo), left (map second todo), cost #(cost % bound left)]
                    (or (@seen ids)
                        (let [without (fn [[i]] (filterv #(not= i (first %)) todo))
                              after (fn [[_ a :as x]] (plan (without x) (into bound (vars-of a))))
@@ -240,8 +285,10 @@
 (defn- compile-rule
   "One branch to a pipeline. `driver` is the index of the atom whose delta feeds
    it, or nil to choose where to begin."
-  [{:keys [sources rel-of resolve-fn dict-of]} [p n {:keys [head body]}] out driver]
-  (let [;; --- registers
+  [{:keys [sources rel-of resolve-fn dict-of as-written?]} [p n {:keys [head body]}] out driver]
+  (let [noting (if as-written? identity noting)
+        noting-rows (if as-written? identity noting-rows)
+        ;; --- registers
         regs (volatile! {}) init (volatile! [])
         ;; a constant is numbered like the column it is compared with
         reg (fn reg ([t] (if (variable? t) (reg t nil) (decline "constant without a column")))
@@ -273,15 +320,16 @@
         ;; --- order
         cols-bound (fn [a bound] (vec (keep-indexed (fn [i t] (when (or (not (variable? t)) (bound t)) i)) (:args a))))
         lonely (fn [bound v] (or (bound v) (= 1 (in-rule v))))
-        cost (fn [a bound last?]
-               (case (:op a)
+        cost (fn [a bound todo]
+               (case (if (and as-written? (program/guarded? a todo bound (constantly false))) :waits (:op a))
+                 :waits nil
                  :test (when (every? bound (vars-of a)) -2)
                  :fn (when (every? bound (filter variable? (:args a))) -1)
                  :not (when (every? (partial lonely bound) (vars-of a)) 0)
                  (let [r (rel-of a) cols (cols-bound a bound)]
                    (cond (carries? a) (k/keys-with r cols)
                          ;; a list that only fills a set waits for the others
-                         (and (not last?) passed (nil? carrier) (= 2 (count (:args a))) (= 1 (count cols)) (some #{passed} (:args a)) (not (bound passed))) nil
+                         (and (next todo) (not as-written?) passed (nil? carrier) (= 2 (count (:args a))) (= 1 (count cols)) (some #{passed} (:args a)) (not (bound passed))) nil
                          (empty? cols) (max 1.0 (double (k/size r)))
                          :else (k/fanout r cols)))))
         rest-of (if driver (into (subvec body 0 driver) (subvec body (inc (long driver)))) body)
@@ -300,6 +348,7 @@
         called (fn [f what] (case f
                               ::program/apply (fn [f & xs] (when f (apply f xs)))
                               ::program/yes (constantly true)
+                              ::program/same identity
                               (or (resolve-fn f) (decline what f))))
         step (fn [a bound later more]
                (case (:op a)
@@ -309,13 +358,13 @@
                      (let [d (dict-of p n (first (filter variable? args)))]
                        (k/same (reg (nth args 0) d) (reg (nth args 1) d) (= 'not= f) (more)))
                      (let [cmp (when (= 2 (count args)) (comparisons f)), f (called f "unknown predicate"), [g h :as gs] (mapv value args)]
-                       (k/where (holds (:f a) (if cmp
-                                                (fn [rs] (let [x (g rs) y (h rs)] (if (and (int? x) (int? y)) (cmp x y) (f x y))))
-                                                (fn [rs] (apply f (map #(% rs) gs)))))
+                       (k/where (noting (holds (:f a) (if cmp
+                                                        (fn [rs] (let [x (g rs) y (h rs)] (if (and (int? x) (int? y)) (cmp x y) (f x y))))
+                                                        (fn [rs] (apply f (map #(% rs) gs))))))
                                 (more)))))
                  :fn
                  (let [f (called (:f a) "unknown function"), [g :as gs] (mapv value (:args a)), {:keys [outs rows]} a
-                       call (if (= 1 (count gs)) (fn [rs] (f (g rs))) (fn [rs] (apply f (map #(% rs) gs))))]
+                       call (noting (if (= 1 (count gs)) (fn [rs] (f (g rs))) (fn [rs] (apply f (map #(% rs) gs)))))]
                    (if (nil? rows)
                      (let [out (first outs) d (dict-of p n out)]
                        (k/bind (fn [rs] (let [v (call rs)] (if (nil? v) 0 (id d v)))) (reg out) (bound out) (more)))
@@ -325,7 +374,7 @@
                                       (throw (ex-info "Not enough elements in a collection to bind a tuple" {:error :query/binding :value t :binding outs})))
                                     (k/int-row (map id ds t)))
                            [b c] (columns outs (range (count outs)) #(reg (nth outs %)) reg bound (constantly true))]
-                       (k/each (fn [rs] (map number (rows (call rs)))) b c (more)))))
+                       (k/each (fn [rs] (noting-rows (lazy-seq (map number (rows (call rs)))))) b c (more)))))
                  (let [not? (= :not (:op a)), x (if not? (:atom a) a), r (rel-of x), args (:args x), n (count args)
                        cols (cols-bound x bound), whole? (carries? a)]
                    (cond
@@ -399,8 +448,10 @@
 (defn- start
   "A run of the program: `:todo` holds the tasks left, `:attrs` the attributes
    in use, `:result` answers the goal's relation once no task is left."
-  [db {:keys [rules goal facts splits open best folds] :as prog} {:keys [resolve-fn sources stop dense? progress read-opts] :or {stop (fn []) dense? true}}]
-  (let [dict-of (numberings prog)
+  [db {:keys [rules goal facts splits open best folds] :as prog} {:keys [resolve-fn sources stop dense? progress read-opts most-slots as-written?] :or {stop (fn []) dense? true}}]
+
+  (let [noting (if as-written? identity noting)
+        dict-of (numberings prog)
         threads #?(:clj (long *threads*) :cljs 1)
         pool #?(:clj (k/pool threads) :cljs nil)
         parts (into {} (mapcat (comp :parts val)) splits)
@@ -409,7 +460,7 @@
                                                  (when (zero? n) (decline "rule without arguments"))
                                                  (let [dicts (mapv #(dict-of :rule p %) (range n))]
                                                    [p (if-let [{:keys [at f]} (get best p)]
-                                                        (k/best dicts at ({'min #(neg? (compare %1 %2)) 'max #(pos? (compare %1 %2))} f))
+                                                        (k/best dicts at (noting ({'min #(neg? (compare %1 %2)) 'max #(pos? (compare %1 %2))} f)))
                                                         (k/relation dicts))]))))
                               (distinct (concat (keys rules) (keys parts) (keys facts) (keys open)))))
         attrs (volatile! {})
@@ -420,16 +471,17 @@
                            r)))
         rel-of (fn [a] (case (:op a) :db (attr (:attr a)) (:rule :seed) (@rels (:name a)) :not (recur (:atom a))))
         limit resource/*max-intermediate-slots*
+        slots (fn [more] (transduce (map (fn [r] (* (k/held r) (inc (k/arity r))))) + more (concat (vals @rels) (vals @attrs))))
         stop (fn check
                ([] (check 0))
                ([more]
                 (stop)
+                (when most-slots (when (< most-slots (slots more)) (decline "too many rows")))
                 (when limit
                   ;; an asynchronous run continues outside the caller's bindings
                   (binding [resource/*max-intermediate-slots* limit]
-                    (resource/check-size! :recursive-rule
-                                          (transduce (map (fn [r] (* (k/held r) (inc (k/arity r))))) + more (concat (vals @rels) (vals @attrs))))))))
-        env {:sources sources :dict-of dict-of :rel-of rel-of :resolve-fn resolve-fn}
+                    (resource/check-size! :recursive-rule (slots more))))))
+        env {:sources sources :dict-of dict-of :rel-of rel-of :resolve-fn resolve-fn :as-written? as-written?}
         live? (fn [b] (every? (fn [a] (or (not= :rule (:op a)) (@rels (:name a)))) (:body b)))
         rounds (volatile! 0)
         changed-over (volatile! 0)
@@ -448,13 +500,15 @@
         next! (fn [& tasks] (vswap! todo into (reverse tasks)))
         run (fn [what compiled]
               (fn [] (let [t (when progress (k/now))]
-                       (k/run! (compiled) pool stop)
+                       ;; nothing comes of a rule that joins with an empty relation
+                       (when-not (some (fn [a] (and (= :rule (:op a)) (zero? (k/size (rel-of a))))) (:body (peek (first what))))
+                         (k/run! (compiled) pool stop))
                        (when progress (progress what (- (k/now) t))))))
         finish (fn [ps] (fn [] (stop) (doseq [p ps] (k/advance! (@rels p))) (run! settle ps)))
         ;; the values of a group, once all its rows are there
         fold (fn [p {:keys [f at rows]}]
                (fn []
-                 (let [from (@rels rows) to (@rels p) in (k/dict-at from at) out (k/dict-at to at) f (aggregate/functions f)]
+                 (let [from (@rels rows) to (@rels p) in (k/dict-at from at) out (k/dict-at to at) f (noting (aggregate/functions f))]
                    (k/fold! from to at (fn [ids] (id out (f (mapv (partial k/value in) ids)))) stop))))
         ;; a value cannot get better any more
         settled (fn [ps] (fn [] (doseq [p ps :when (k/best? (@rels p))] (vswap! rels update p k/settled))))
@@ -525,15 +579,21 @@
                                  (when (seq @variants) [round])
                                  [(settled scc)]))))]
     (doseq [[p rows] facts :let [r (@rels p)] :when r]
-      (let [dicts (vec (k/dicts r)) regs (k/int-row (range (count dicts)))]
-        (doseq [row rows] (k/add! r (k/int-row (map id dicts row)) regs))
+      (let [dicts (vec (k/dicts r)) regs (k/int-row (range (count dicts)))
+            ;; Answers show the arguments as they came in, so none can stand for another.
+            ;; Aggregates group by equality, and only this engine has them.
+            given (fn [d v] (let [i (id d v)] (when-not (or best folds (same-form? v (k/value d i))) (decline "equal values that differ" v)) i))]
+        (doseq [row rows] (k/add! r (k/int-row (map given dicts row)) regs))
         (when-not (contains? rules p) (k/advance! r))))
     (apply next! (for [scc (program/components rules) :when (some @rels scc)] #(stratum scc)))
     {:todo todo :attrs attrs
+     ;; how many facts there are to read
+     :facts (fn [] (transduce (comp (mapcat val) (mapcat :body) (map #(if (= :not (:op %)) (:atom %) %)) (filter #(= :db (:op %))) (map :attr) (distinct)
+                                    (map (comp k/size attr))) + 0 rules))
      :rows (fn [p] (tuples {:rel (@rels p) :goal {:args (mapv #(symbol (str "?" %)) (range (or (arity p) 0)))}}))
      :result (fn []
                (when *trace*
-                 (reset! *trace* {:rounds @rounds :split @changed-over
+                 (reset! *trace* {:as-written? (boolean as-written?) :rounds @rounds :split @changed-over
                                   :rows (update-vals @rels (fn [r] [(k/form r) (k/size r)]))
                                   :attributes (update-vals @attrs (fn [r] [(k/full? r) (k/size r)]))}))
                {:rel (@rels (:name goal)) :goal goal})}))
@@ -564,16 +624,76 @@
             (not= goal before-goal) (throw (ex-info "A rule depends on its own negation, and for these facts that has no definite answer"
                                                     {:error :query/unstratified-negation}))))))
 
-(defn evaluate [db prog opts]
-  (loop [prog prog]
-    (let [run (start db prog opts)]
-      (while (seq @(:todo run)) (advance-run run))
-      (if-let [again (negated-again prog run)] (recur again) ((:result run))))))
+(def ^:dynamic *full-after*
+  "What a run driven by questions may take before the full run starts as well, in
+   nanoseconds: at least, and for each fact there is." [5e7 1e3])
 
-(defn- program-for [db rules [name & args] {:keys [seeds sources]}]
+(def ^:private most-slots
+  "How many ids a full run may hold that nobody has asked for."
+  #?(:clj (quot (.maxMemory (Runtime/getRuntime)) 40) :cljs 2e7))
+
+(def ^:private paused (ex-info "The time of this run is over" {}))
+
+(defn- racer
+  "A run of `prog` that can be stopped after some time. `go!` answers how long it
+   ran: until `enough` nanoseconds are over and a task is done, but a task that takes
+   more than `most` ends early and is done again the next time. It may add the same
+   rows twice."
+  [db prog {:keys [stop] :as opts}]
+  (let [until (volatile! ##Inf)
+        {:keys [todo] :as run} (start db prog (assoc opts :stop (fn [] (when stop (stop)) (when (< (double @until) (double (k/now))) (throw paused)))))]
+    (assoc run :go! (fn [enough most]
+                      (let [begin (double (k/now)) spent (fn [] (- (double (k/now)) begin))]
+                        (vreset! until (+ begin (double most)))
+                        (loop []
+                          (if (or (empty? @todo) (<= (double enough) (double (spent))))
+                            (spent)
+                            (let [task (peek @todo)
+                                  paused? (try (advance-run run) false
+                                               (catch #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo) e
+                                                 (if (identical? paused e) true (throw e))))]
+                              (if paused?
+                                (do (vswap! todo conj task) (spent))
+                                (recur))))))))))
+
+(defn- race
+  "The first one that is done: `run`, or one of the program `full` that asks for
+   nothing. Each gets as much time as the other had, and twice that to finish a task.
+   Where the full run fails or gets too large, the first one goes on: only it knows
+   what a function will be called with."
+  [run full racer-of]
+  (let [[least per-fact] (map double *full-after*)
+        attempt (fn [f] (try (f) #?@(:clj [(catch InterruptedException e (throw e)) (catch Throwable _ nil)]
+                                     :cljs [(catch :default _ nil)])))
+        done? (fn [run] (empty? @(:todo run)))
+        go! (fn [run enough most] (double ((:go! run) enough most)))
+        ;; a program that reads all facts takes at least that long
+        spent (double (go! run least least))
+        other (when-not (done? run) (attempt #(some-> @full racer-of)))
+        from (if other (or (attempt #(* per-fact (double ((:facts other))))) ##Inf) ##Inf)
+        spent (if (and other (< spent from)) (+ spent (go! run (- from spent) (- from spent))) spent)]
+    (loop [spent spent other other other-spent 0.0]
+      (cond (done? run) run
+            (and other (done? other)) other
+            (nil? other) (do (go! run ##Inf ##Inf) run)
+            (<= other-spent spent) (if-let [t (attempt #(go! other (- spent other-spent) (- (* 2.0 (max spent 1e6)) other-spent)))]
+                                     (recur spent other (+ other-spent (max t 1.0)))
+                                     (recur spent nil 0.0))
+            :else (recur (+ spent (max 1.0 (go! run (- other-spent spent) (- (* 2.0 (max other-spent 1e6)) spent)))) other other-spent)))))
+
+(defn evaluate [db {:keys [full] :as prog} opts]
+  (if full
+    ((:result (race (racer db prog opts) full #(racer db % (assoc opts :most-slots most-slots)))))
+    (loop [prog prog]
+      (let [run (start db prog opts)]
+        (while (seq @(:todo run)) (advance-run run))
+        (if-let [again (negated-again prog run)] (recur again) ((:result run)))))))
+
+(defn- program-for [db rules [name & args] {:keys [seeds sources as-written?]}]
   (program/rewrite (if (map? rules) rules (group-by ffirst rules))
                    {:op :rule :name name :args (mapv program/term args)}
                    {:seeds seeds
+                    :as-written? as-written?
                     :entity? (fn [src place value]
                                (let [db (if src (get sources src) db)]
                                  (and (dbu/db? db)
@@ -605,7 +725,10 @@
   (try
     (if (some (comp empty? second) seeds)
       []
-      (tuples (evaluate db (program-for db rules call opts) opts)))
+      (let [run (fn [opts] (tuples (evaluate db (program-for db rules call opts) opts)))]
+        (try (run opts)
+             (catch #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo) e
+               (if (failed? e) (run (assoc opts :as-written? true)) (throw e))))))
     (catch #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo) e (declining e opts))))
 
 #?(:cljs
@@ -622,9 +745,9 @@
        (catch ExceptionInfo e (if (program/declined e) false (throw e))))))
 
 #?(:cljs
-   (defn solve-async
-     "`solve` on a database that is read asynchronously with `read-opts`."
-     [db rules call {:keys [seeds read-opts] :as opts}]
+   (defn- solve-once
+     "As `solve-async`, but answers ::failed if a function fails."
+     [db rules call {:keys [seeds read-opts as-written?] :as opts}]
      (async
       (try
         (if (some (comp empty? second) seeds)
@@ -639,4 +762,14 @@
                       (recur (next lacking))))
                   (recur)))
               (if-let [again (negated-again prog run)] (recur again) (tuples ((:result run)))))))
-        (catch ExceptionInfo e (declining e opts))))))
+        (catch ExceptionInfo e (if (and (failed? e) (not as-written?)) ::failed (declining e opts)))))))
+
+#?(:cljs
+   (defn solve-async
+     "`solve` on a database that is read asynchronously with `read-opts`."
+     [db rules call opts]
+     (async
+      (let [rows (await (solve-once db rules call opts))]
+        (if (= ::failed rows)
+          (await (solve-once db rules call (assoc opts :as-written? true)))
+          rows)))))
