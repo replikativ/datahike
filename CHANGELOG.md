@@ -6,6 +6,13 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **A recursion asks the rules it uses only for what it has found** — in
+  `[(affected ?f ?n) (uses ?f ?via) (offers ?user ?via) (affected ?user ?n)]`, rules
+  like `uses` and `offers` with several branches were computed for everything if
+  `?n` was known. "What does a change of this function affect" on the code of
+  Datahike derived 109,000 rows for some 100 answers and took 95 ms, and now
+  mostly takes 15 to 30 ms. (0.8.NNNN, [#PRNUM])
+
 - **`d/warm-datoms` warms the whole range when components are left out** — with
   `[:item/id]` on `:avet` it fetched the path to the first datom of the
   attribute instead of all of them, and with `:unbounded? true` it could throw.

@@ -302,6 +302,23 @@
         (testing "by key, not by loading the attributes"
           (is (every? (comp false? first val) (:attributes @fixpoint/*trace*)) (pr-str query @fixpoint/*trace*)))))))
 
+;; The recursion passes the known argument on, and reads through other rules that
+;; cannot be put in their place. Their order in the text must not matter.
+(deftest rules-within-a-recursion-are-asked-for-what-it-found
+  (let [db (chains 200 20)
+        helpers '[[(user ?f ?v) [?f :uses ?v]] [(user ?f ?v) [?f :mentions ?v]]
+                  [(maker ?f ?v) [?f :defines ?v]] [(maker ?f ?v) [?f :declares ?v]]]]
+    (doseq [step '[[(user ?f ?w) (maker ?m ?w) (reach ?v ?m)]
+                   [(maker ?m ?w) (user ?f ?w) (reach ?v ?m)]
+                   [(reach ?v ?m) (user ?f ?w) (maker ?m ?w)]]]
+      (binding [fixpoint/*trace* (atom nil) q/*query-result-cache?* false]
+        (is (= 15 (count (d/q '[:find ?f :in $ % ?v :where (reach ?v ?f)] db
+                              (conj helpers '[(reach ?v ?f) (user ?f ?v)] (into '[(reach ?v ?f)] step))
+                              "3/5"))))
+        (is (every? (fn [[_ n]] (<= n 20)) (vals (:rows @fixpoint/*trace*))) (pr-str step @fixpoint/*trace*))
+        (is (every? (fn [[all? n]] (or (not all?) (zero? n))) (vals (:attributes @fixpoint/*trace*)))
+            (pr-str step @fixpoint/*trace*))))))
+
 (deftest a-rule-that-counts-its-steps-ends
   (let [db (d/db-with (db/empty-db {:edge {:db/valueType :db.type/ref :db/cardinality :db.cardinality/many}})
                       (for [[a b] [[1 2] [2 3] [3 4] [4 5] [2 1]]] [:db/add a :edge b]))

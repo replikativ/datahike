@@ -481,8 +481,10 @@
 
 (defn- sideways
   "Order a body so that bindings flow from what is known. The order decides
-   which arguments a rule call receives, not how the joins are run."
-  [body bound supply]
+   which arguments a rule call receives, not how the joins are run. Where nothing
+   is known, a `recursive?` call comes first: every round starts from the rows
+   that the last one added to it."
+  [body bound supply recursive?]
   (loop [todo (vec body), bound bound, done []]
     (if (empty? todo)
       done
@@ -498,7 +500,7 @@
                         :seed -2
                         (:test :fn :not) -1
                         :db (cond all 0 (pos? n) 1 :else 4)
-                        :rule (cond all 0 (pos? n) 2 :else 3))))
+                        :rule (cond (and (empty? bound) (recursive? a)) -3 all 0 (pos? n) 2 :else 3))))
             ok (filterv ready? todo)
             _ (when (empty? ok) (decline "unbound argument" (mapv vars-of todo)))
             a (apply min-key score (rseq ok))]
@@ -514,10 +516,15 @@
   ([ad args] (pick true ad args))
   ([want ad args] (into [] (keep-indexed (fn [i x] (when (= want (nth ad i)) x))) args)))
 
+(defn components [rules]
+  (let [as-rules (into {} (map (fn [[n bs]] [n [(into [(list n)] (map (comp list :name)) (mapcat (comp calls :body) bs))]])) rules)]
+    (graph/components as-rules (keys rules))))
+
 (defn- magic
   "Rewrite for a goal: `{:rules {name branches} :facts {name rows} :goal atom}`."
   [prog goal {:keys [negated-full? full?]} full-preds]
   (let [supply (required prog true)
+        group (into {} (mapcat (fn [scc] (map #(vector % scc) scc))) (components prog))
         ;; not driven by what is known, except for what has to be
         undriven (fn [{:keys [name args]}] (mapv #(contains? (supply name) %) (range (count args))))
         out (volatile! {}) seen (volatile! {})
@@ -535,7 +542,7 @@
                   (doseq [{:keys [head body]} (prog p)]
                     (let [known (pick ad head)
                           start (when any? [{:op :rule :name (ask-of n) :args known}])]
-                      (loop [todo (sideways body (set known) supply), bound (set known), done (vec start)]
+                      (loop [todo (sideways body (set known) supply #(contains? (group p) (:name %))), bound (set known), done (vec start)]
                         (if-let [a (first todo)]
                           (let [inner (if (= :not (:op a)) (:atom a) a)]
                             (if (= :rule (:op inner))
@@ -562,10 +569,6 @@
         {:rules @out :goal (assoc goal :name n) :ask (ask-of n)
          :adorned (into {} (map (fn [[[p ad] n]] [n [p ad]])) @seen)
          :facts (if (some true? ad) {(ask-of n) [(mapv :value (pick ad (:args goal)))]} {})}))))
-
-(defn components [rules]
-  (let [as-rules (into {} (map (fn [[n bs]] [n [(into [(list n)] (map (comp list :name)) (mapcat (comp calls :body) bs))]])) rules)]
-    (graph/components as-rules (keys rules))))
 
 (defn- passes-through?
   "Is the branch either a base case, or one recursive call that takes the unknown
@@ -633,16 +636,17 @@
                  :goal (assoc goal :name ans :args (filterv variable? (:args goal)))))))))
 
 (defn- pointless
-  "Rules asked for values that no known value leads to. Following such demand
-   derives nearly everything, once per way of asking."
+  "Rules asked for values that no known value leads to, directly or through the
+   rows of other rules. Following such demand derives nearly everything, once per
+   way of asking."
   [{:keys [rules adorned]}]
   (let [asks (into {} (keep (fn [[n [p ad]]] (when (some true? ad) [(ask-of n) p]))) adorned)
         known? (fn [a] (or (= :seed (:op a)) (some #(constant? %) (:args (if (= :not (:op a)) (:atom a) a)))))
         wide (loop [wide #{}]
-               (let [more (into wide (for [[a _] asks, b (rules a)
-                                           :when (not-any? #(or (known? %) (and (asks (:name %)) (not (wide (:name %))))) (:body b))] a))]
+               (let [more (into wide (for [[p bs] rules, b bs
+                                           :when (not-any? #(or (known? %) (and (= :rule (:op %)) (not (wide (:name %))))) (:body b))] p))]
                  (if (= more wide) wide (recur more))))]
-    (into (set (map asks wide)) (keep (fn [[_ [p ad]]] (when (not-any? true? ad) p))) adorned)))
+    (into (into #{} (keep asks) wide) (keep (fn [[_ [p ad]]] (when (not-any? true? ad) p))) adorned)))
 
 (defn- follow-demand [prog goal opts]
   (loop [full #{}]
