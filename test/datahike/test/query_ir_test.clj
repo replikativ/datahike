@@ -375,11 +375,6 @@
              :input-vars-spec :all-bound
              :requires-entity-filter? true}))))
 
-  (testing ":rule-lookup is a producer (accumulator-driven, no pre-bound deps)"
-    (is (= [#{} :none] (plan/op-required-vars
-                        {:op :rule-lookup :rule-name 'some-rule
-                         :call-args ['?a '?b] :mode :main :vars #{'?a '?b}}))))
-
   (testing ":not / :not-join require the full set of join-vars / referenced vars"
     (is (= [#{'?e '?n} :all]
            (plan/op-required-vars {:op :not :vars #{'?e '?n}})))

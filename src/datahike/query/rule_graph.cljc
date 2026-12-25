@@ -1,8 +1,22 @@
 (ns ^:no-doc datahike.query.rule-graph
-  (:require [datahike.query.cancel :as cancel]))
+  (:require [datahike.query.analyze :as analyze]
+            [datahike.query.cancel :as cancel]))
 
-(defn- dependencies [rules rule]
-  (into #{} (comp (mapcat rest) (map first) (filter #(contains? rules %))) (rules rule)))
+(defn- dependencies
+  "The rules that a rule calls, also inside `or` and `not`."
+  [rules rule]
+  (let [seen (volatile! #{})]
+    (loop [todo (into () (mapcat rest) (rules rule))]
+      (when-let [clause (peek todo)]
+        (let [todo (pop todo) head (when (sequential? clause) (first clause))]
+          (cond (contains? rules head) (do (vswap! seen conj head) (recur todo))
+                ('#{and or or-join not not-join} head) (recur (into todo (rest clause)))
+                ;; `($src or …)` and `($src rule …)`
+                (and (symbol? head) (= \$ (first (name head)))) (recur (conj todo (rest clause)))
+                ;; a branch that is a vector of clauses
+                (and (vector? clause) (analyze/branch-group? clause)) (recur (into todo clause))
+                :else (recur todo)))))
+    @seen))
 
 (defn- postorder [neighbors roots seen tick]
   (loop [stack (mapv #(vector % false) roots), seen seen, order []]

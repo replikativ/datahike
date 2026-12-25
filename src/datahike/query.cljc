@@ -1063,39 +1063,11 @@
               (format-plan-ops (:ops (:sub-plan op)) (+ indent 1)))
 
          :recursive-rule
-         (let [{:keys [rule-name call-args head-vars scc-rule-names scc-rule-plans]} op
-               mutual? (> (count scc-rule-names) 1)]
+         (let [{:keys [rule-name call-args scc-rule-names]} op]
            (str pad "RECURSIVE-RULE " rule-name
                 " call-args=" (pr-str call-args)
-                (when head-vars (str " head-vars=" (pr-str head-vars)))
-                (when mutual? (str " [MUTUAL SCC: " (pr-str scc-rule-names) "]"))
-                "\n"
-                (clojure.string/join "\n"
-                                     (mapcat
-                                      (fn [rn]
-                                        (let [{:keys [head-vars base-plans rec-clause-versions]}
-                                              (get scc-rule-plans rn)]
-                                          (concat
-                                           [(str pad "  " rn " head-vars=" (pr-str head-vars))]
-                                           [(str pad "    base-plans: " (count base-plans))]
-                                           (map-indexed
-                                            (fn [i bp]
-                                              (str pad "      [" i "]:\n"
-                                                   (format-plan-ops (:ops bp) (+ indent 4))))
-                                            base-plans)
-                                           [(str pad "    clause-versions: " (count rec-clause-versions))]
-                                           (map-indexed
-                                            (fn [i cv]
-                                              (str pad "      [" i "]:\n"
-                                                   (format-plan-ops (:ops cv) (+ indent 4))))
-                                            rec-clause-versions))))
-                                      scc-rule-names))))
-
-         :rule-lookup
-         (str pad "RULE-LOOKUP " (:rule-name op)
-              " " (pr-str (:call-args op))
-              " mode=" (name (:mode op))
-              card)
+                (when (< 1 (count scc-rule-names)) (str " [MUTUAL SCC: " (pr-str scc-rule-names) "]"))
+                card))
 
          :passthrough
          (str pad "PASSTHROUGH (legacy) " (pr-str (:clause op)))
@@ -5717,9 +5689,7 @@
                      context-in clauses
                      (fn [source body]
                        (let [source-db (get (:sources context-in) source)]
-                         (or (when (some analyze/literal-function-binding? body)
-                               "a nested scope has runtime literal bindings")
-                             (when (dbu/db? source-db)
+                         (or (when (dbu/db? source-db)
                                (or (slot-requirement-reason (planner-slot-requirement source-db context-in source body))
                                    (when (binding-order-sensitive? source-db context-in body)
                                      "a nested binding's representation depends on clause order"))))))))

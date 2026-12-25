@@ -574,9 +574,8 @@
 
 (defn sub-context
   "The context a SUB-PLAN runs in: everything non-relational the caller had —
-   `:sources`, `:consts`, `:cancel`, `:settings`, `:rules`, the rule
-   accumulators and the rule demand sink — with exactly the relations the
-   caller chose to expose.
+   `:sources`, `:consts`, `:cancel`, `:settings`, `:rules` — with exactly the
+   relations the caller chose to expose.
 
    NOTE the key list is an ALLOW-LIST: a new non-relational context key is
    dropped from every sub-plan until it is added here, and dropping one fails
@@ -594,14 +593,7 @@
    the only way a sub-plan may be constructed."
   [context rels]
   (-> (select-keys context [:sources :consts :cancel :settings :rules :literal-values
-                            :rule-accumulators :entity-filters
-                            #?@(:cljs [:datahike.query.execute/rule-inputs])
-                            ;; The recursive fixpoint's demand sink: a
-                            ;; `:rule-lookup` inside a branch SUB-PLAN is where
-                            ;; demand is harvested, so dropping it here loses
-                            ;; every demand tuple and the fixpoint silently
-                            ;; stops after the base case (#918).
-                            :rule-demand-sink])
+                            :entity-filters])
       (assoc :rels (vec rels))))
 
 ;; ---------------------------------------------------------------------------

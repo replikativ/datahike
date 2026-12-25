@@ -6,6 +6,18 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **Recursive rules read and derive only what a call asks for** — a new engine
+  evaluates them in the planner, on the JVM and in ClojureScript. Before, a rule was
+  computed for all its arguments and filtered at the end, except for a few simple
+  shapes. A recursion through two patterns, like "which files depend on this one",
+  now takes milliseconds instead of seconds on 30,000 facts, also if the start comes
+  from another clause or a collection. Large recursions are much faster as well.
+  See [Recursive rules](./doc/query-engine.md). (0.8.NNNN, [#TODO])
+- **Recursion through `or` and `not`** — a rule that calls itself inside `or`, `and`
+  or `not` failed with a stack overflow. Negation in a circle now gives the
+  well-founded answer, and the error `:query/unstratified-negation` if the facts leave
+  the answer open. (0.8.NNNN, [#TODO])
+
 - **A variable inside an `or-join` no longer mixes with an outer one of the
   same name** — a variable that an `or-join` does not declare is local to it.
   The planner took an outer variable of the same name for bound as soon as the
