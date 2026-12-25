@@ -167,7 +167,7 @@ When something is added, it's typically marked *Experimental*. When the API cont
   over links that lead back to their start, the query ran forever or overflowed
   the stack, in the default configuration as well. Left recursion failed on any
   data. Each alternative is now treated as a branch of the rule.
-  (0.8.NNNN, [#TODO])
+  (0.8.NNNN, [#1326])
 
 - **A variable that occurs only inside a `not` stays local to it** — when a
   `not` repeated a variable in one clause, as in
@@ -2226,6 +2226,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1321]: https://github.com/replikativ/datahike/pull/1321
 [#1323]: https://github.com/replikativ/datahike/pull/1323
 [#1324]: https://github.com/replikativ/datahike/pull/1324
+[#1326]: https://github.com/replikativ/datahike/pull/1326
 [#1299]: https://github.com/replikativ/datahike/pull/1299
 [#1298]: https://github.com/replikativ/datahike/pull/1298
 [#1291]: https://github.com/replikativ/datahike/pull/1291
