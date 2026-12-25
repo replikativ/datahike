@@ -134,6 +134,17 @@ When something is added, it's typically marked *Experimental*. When the API cont
   number of rows when the index covers a string attribute; now it grows linearly.
   Indexes that already hold repeated rows are not repaired. (0.8.NNNN, [#1311])
 
+- **A rule or `or-join` with a filter keeps its condition wherever it runs** —
+  the planner put the steps of a rule body or an `or` branch in order as if the
+  clauses written before it had already run, and could then run it before them.
+  A filter such as `[(not= ?k ?b)]` was applied before `?k` had a value, so a
+  query like `(edge ?a ?b) (back ?b ?a)`, where `back` calls a rule with a
+  filter, returned silently wrong rows in the default configuration. Other
+  queries failed with `Cannot resolve any more clauses`. Which one happened
+  could depend on the names of the variables. The steps are now ordered again
+  when the rule or `or` runs earlier than its plan assumed; the relational
+  engine was already correct. (0.8.NNNN, [#1307])
+
 - **Compiles next to `replikativ/logging` 0.1.5** — since 0.8.2041, loading
   Datahike in an application that brings that version failed with `Method code
   too large!`. The writer's loops now stay well below the JVM's limit, and
@@ -2141,6 +2152,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1286]: https://github.com/replikativ/datahike/pull/1286
 [#1303]: https://github.com/replikativ/datahike/pull/1303
 [#1304]: https://github.com/replikativ/datahike/pull/1304
+[#1307]: https://github.com/replikativ/datahike/pull/1307
 [#1310]: https://github.com/replikativ/datahike/pull/1310
 [#1311]: https://github.com/replikativ/datahike/pull/1311
 [#1312]: https://github.com/replikativ/datahike/pull/1312

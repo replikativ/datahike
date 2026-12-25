@@ -3080,25 +3080,9 @@
    (r ?e ?f) [(identity ?e) ?f])` raised \"Cannot resolve any more clauses\"
    where the identity was ordered ahead of the rule call that binds `?e`.
    Join-var COVERAGE (checked by the caller) is not enough; the ORDER has to
-   bind each input before it is read.
-
-   Readiness follows `plan/op-cost`, except for a recursive rule, whose
-   required vars are an ordering hint only — it computes its own relation and
-   is correct as a pure producer."
+   bind each input before it is read."
   [sub-plan consts]
-  (loop [ops (seq (:ops sub-plan))
-         bound (into #{} (keys consts))]
-    (if-let [op (first ops)]
-      (let [[required policy] (plan/op-required-vars op)
-            ready? (or (and (= :recursive-rule (:op op)) (empty? (:required-rule-vars op)))
-                       (case policy
-                         :none true
-                         :all  (every? #(contains? bound %) required)
-                         :any  (some #(contains? bound %) required)
-                         false))]
-        (when ready?
-          (recur (next ops) (into bound (plan/branch-produced-vars {:ops [op]})))))
-      true)))
+  (plan/runs-in-order? (:ops sub-plan) (keys consts)))
 
 (defn direct-index?
   "The fused executor uses native PSS point lookups and forward cursors."
