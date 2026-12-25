@@ -669,11 +669,12 @@
   "Rules asked for values that no known value leads to. Following such demand
    derives nearly everything, once per way of asking.
 
-   What a recursion has found is worth asking for as well if it started from known
-   values. But it can be a lot, so only one column of it: pairs can be more than
-   the rows of the rule. And not where demand computes further values to ask for,
-   which need not end. `prog` has the rules as written."
-  [prog {:keys [rules adorned] :as asking}]
+   With `follow?`, what a recursion has found is worth asking for as well if it
+   started from known values. But it can be a lot, so only one column of it: pairs
+   can be more than the rows of the rule. And not where demand computes further
+   values to ask for, which need not end. Both also hold for what is asked for in
+   turn. `prog` has the rules as written."
+  [prog {:keys [rules adorned] :as asking} follow?]
   (let [asks (into {} (keep (fn [[n [p ad]]] (when (some true? ad) [(ask-of n) p]))) adorned)
         known? (fn [a] (or (= :seed (:op a)) (some #(constant? %) (:args (if (= :not (:op a)) (:atom a) a)))))
         ;; the rules with a branch where nothing is known. `found?` tells whether
@@ -685,26 +686,31 @@
                     (if (= more wide) wide (recur more)))))
         asked? (fn [_ q] (contains? asks q))
         wide (widen #{} (keys asks) asked?)
-        wide (if (empty? wide)
+        wide (if (or (empty? wide) (not follow?))
                wide
                (let [scc-of (into {} (for [scc (components prog), p scc] [p scc]))
                      called (update-vals prog #(into #{} (comp (mapcat (comp calls :body)) (map :name)) %))
+                     reached (fn [next from] (loop [seen #{} todo (set from)]
+                                               (if (empty? todo) seen (let [seen (into seen todo)] (recur seen (into #{} (comp (mapcat next) (remove seen)) todo))))))
                      computes? (fn [p] (and (some (scc-of p) (called p))
-                                            (some #(= :fn (:op %)) (mapcat :body (mapcat prog (scc-of p))))))
+                                            (some #(= :fn (:op %)) (mapcat :body (mapcat prog (reached called [p]))))))
                      fixed (fixed asking)
                      open (fn [ask] (count (remove #(fixed [ask %]) (range (count (:head (first (rules ask))))))))
+                     ;; what is asked for because of another question
+                     leads-to (reduce (fn [m [a q]] (update m q (fnil conj #{}) a)) {}
+                                      (for [a (keys asks), {:keys [body]} (rules a), {q :name} body :when (asks q)] [a q]))
                      ;; the recursions that call a rule
                      around (reduce-kv (fn [m p qs] (reduce #(update %1 %2 (fnil into #{}) (scc-of p)) m qs)) {} called)
                      ;; a rule may start from the rows of any other, a question only
                      ;; from those of the recursion that asks
                      found? (fn [n q]
                               (or (asked? n q) (not (asks n)) (contains? (around (asks n)) (first (adorned q)))))]
-                 (widen (into #{} (filter #(or (computes? (asks %)) (< 1 (open %)))) wide) (keys rules) found?)))]
+                 (widen (into #{} (filter (fn [a] (some #(or (computes? (asks %)) (< 1 (open %))) (reached leads-to [a])))) wide) (keys rules) found?)))]
     (into (into #{} (keep asks) wide) (keep (fn [[_ [p ad]]] (when (not-any? true? ad) p))) adorned)))
 
-(defn- follow-demand [prog goal opts]
+(defn- follow-demand [prog goal {:keys [follow?] :as opts}]
   (loop [full #{}]
-    (let [p (magic prog goal opts full) more (into full (pointless prog p))]
+    (let [p (magic prog goal opts full) more (into full (pointless prog p follow?))]
       (if (= more full) p (recur more)))))
 
 (defn- stratified? [{:keys [rules]}]
@@ -837,7 +843,9 @@
         prog (answerable prog)
         [prog goal facts] (if (seq seeds) (seeded prog goal seeds) [prog goal nil])
         with-facts #(update % :facts merge facts)
-        driven (first (filter stratified? (map #(follow-demand prog goal %) [{} {:negated-full? true} {:full? true}])))]
+        ;; what is asked for can make a rule depend on its own negation
+        driven (some (fn [opts] (let [p (follow-demand prog goal opts)] (when (stratified? p) p)))
+                     [{:follow? true} {} {:negated-full? true} {:full? true}])]
     (split (if driven
              (needed (linear (with-facts driven)))
              (alternate (needed (with-facts (follow-demand prog goal {:full? true}))))))))
