@@ -817,8 +817,7 @@
    `as-written?` follows all demand that ends."
   [prog {:keys [rules adorned] :as asking} {:keys [follow? as-written?]}]
   (let [asks (into {} (keep (fn [[n [p ad]]] (when (some true? ad) [(ask-of n) p]))) adorned)
-        known? (fn [a] (or (= :seed (:op a)) (range-of a) (::constant (meta (first (adorned (:name a)))))
-                           (some #(constant? %) (:args (if (= :not (:op a)) (:atom a) a)))))
+        known? (fn [a] (or (= :seed (:op a)) (range-of a) (some #(constant? %) (:args (if (= :not (:op a)) (:atom a) a)))))
         ;; the rules with a branch where nothing is known; one without a body
         ;; has only constants. `found?` tells whether
         ;; rows of another rule are.

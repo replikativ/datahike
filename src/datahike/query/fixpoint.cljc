@@ -500,7 +500,9 @@
         next! (fn [& tasks] (vswap! todo into (reverse tasks)))
         run (fn [what compiled]
               (fn [] (let [t (when progress (k/now))]
-                       (k/run! (compiled) pool stop)
+                       ;; nothing comes of a rule that joins with an empty relation
+                       (when-not (some (fn [a] (and (= :rule (:op a)) (zero? (k/size (rel-of a))))) (:body (peek (first what))))
+                         (k/run! (compiled) pool stop))
                        (when progress (progress what (- (k/now) t))))))
         finish (fn [ps] (fn [] (stop) (doseq [p ps] (k/advance! (@rels p))) (run! settle ps)))
         ;; the values of a group, once all its rows are there

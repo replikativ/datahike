@@ -13,7 +13,7 @@
    the caller runs the rule again."
   (:refer-clojure :exclude [run!])
   (:require [datahike.query.fixpoint.arrays :refer [bits-in copy-ints copy-objects copy-words defclass do-bits fill-ints iget ints-of iset
-                                                    mix sort-ints spread word-shift words-of]]
+                                                    mix sort-ints spread word-shift word-start words-of]]
             #?(:cljs [is.simm.partial-cps.async :refer [await] :refer-macros [async]]))
   #?(:clj (:import [java.util HashMap]
                    [java.util.concurrent Callable CancellationException ExecutionException ExecutorService Executors Future ThreadFactory]
@@ -127,6 +127,8 @@
   (^longs words [_] w)
   (^long size [_] n)
   (^long bits [_] (count-bits w n))
+  ;; no element is as large
+  (^long limit [_] (if (zero? n) 0 (word-start (inc (if (nil? ix) (dec n) (aget ix (dec n)))))))
   (clear [_] (set! n 0))
   (^boolean has [_ ^long e]
                 (let [i (word-shift e) j (if (nil? ix) (if (< i n) i -1) (find-word ix 0 n i))]
@@ -267,6 +269,21 @@
          (iset len k (inc l))
          (set! entries (inc entries))
          nil))
+  ;; room for runs that will have the lengths `ns`, so that none is moved
+  (reserve [_ ^ints ns]
+           (set! off (ints-of (alength ns)))
+           (set! len (ints-of (alength ns)))
+           (dotimes [k (alength ns)]
+             (iset off k top)
+             (when (pos? (aget ns k)) (set! top (+ top (long (loop [size 2] (if (< size (aget ns k)) (recur (* 2 size)) size)))))))
+           (set! pool (ints-of (max 64 top))))
+  ;; an entry of a run that has room for it
+  (fill [_ ^long k ^long v]
+        (let [l (aget len k)]
+          (when (zero? l) (set! ks (inc ks)))
+          (iset pool (+ l (aget off k)) v)
+          (iset len k (inc l))
+          (set! entries (inc entries))))
   ;; the whole run of a key
   (put [this ^long k ^ints vs ^long n]
        (.room this (inc k))
@@ -515,8 +532,13 @@
   ;; from an id in a set to the keys
   (^Runs reverse [this]
                  (when (nil? rev)
-                   (set! rev (runs 64))
-                   (dotimes [key (alength cur)] (let [b (aget cur key)] (when-not (nil? b) (.back this key b)))))
+                   ;; counted first: these can be many more entries than words in the sets
+                   (let [size (long (loop [key 0 m 0] (if (< key (alength cur)) (let [^Bits b (aget cur key)] (recur (inc key) (if (nil? b) m (max m (.limit b))))) m)))
+                         ns (ints-of size) x (runs 64)]
+                     (dotimes [key (alength cur)] (let [^Bits b (aget cur key)] (when-not (nil? b) (do-bits [e b] (iset ns e (inc (aget ns e)))))))
+                     (.reserve ^Runs x ns)
+                     (dotimes [key (alength cur)] (let [^Bits b (aget cur key)] (when-not (nil? b) (do-bits [e b] (.fill ^Runs x e key)))))
+                     (set! rev x)))
                  rev)
   (advance [this]
            (when ks (.advance ks))

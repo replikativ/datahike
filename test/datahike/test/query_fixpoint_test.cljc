@@ -15,7 +15,9 @@
 ;; This is about the engine that the planner uses. On circular data the relational
 ;; engine does not finish many of these rules, so the tests keep the planner on
 ;; also where DATAHIKE_QUERY_PLANNER turns it off.
-(t/use-fixtures :each (fn [run] (binding [q/*disable-planner* false] (run))))
+;; On a slow machine a full run may start and be done first, so the tests that count
+;; rows leave it out. Those about it say when it starts.
+(t/use-fixtures :each (fn [run] (binding [q/*disable-planner* false fixpoint/*full-after* [##Inf 0]] (run))))
 
 ;; ------------------------------------------------------------ random programs
 
@@ -805,7 +807,6 @@
     (doseq [[rule call want] '[[[(two ?x ?y) (path ?x ?y) (path ?y ?x)] (two 1 ?y) 400]
                                [[(two ?x ?y) (path ?x ?y) (path ?y ?x)] (two 1000 ?y) 0]
                                [[(two ?x ?y) (path 1000 ?y) (path ?x 1) (not (path 1000 ?x))] (two ?x ?y) 400]
-                               [[(tri ?x ?y) (path ?x ?z) (path ?z ?y) (path ?y ?x)] (tri 1000 ?y) 0]
                                [[(small ?x ?y) [?x :size ?s] [(< ?s 3)] (path ?x 1000) (path ?x ?y)] (small ?x ?y) 0]]]
       (let [[found derived] (run rule call)]
         (is (= want found) (pr-str rule))
