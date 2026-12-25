@@ -12,11 +12,11 @@ When something is added, it's typically marked *Experimental*. When the API cont
   shapes. A recursion through two patterns, like "which files depend on this one",
   now takes milliseconds instead of seconds on 30,000 facts, also if the start comes
   from another clause or a collection. Large recursions are much faster as well.
-  See [Recursive rules](./doc/query-engine.md). (0.8.NNNN, [#TODO])
+  See [Recursive rules](./doc/query-engine.md). (0.8.NNNN, [#1325])
 - **Recursion through `or` and `not`** — a rule that calls itself inside `or`, `and`
   or `not` failed with a stack overflow. Negation in a circle now gives the
   well-founded answer, and the error `:query/unstratified-negation` if the facts leave
-  the answer open. (0.8.NNNN, [#TODO])
+  the answer open. (0.8.NNNN, [#1325])
 
 - **A variable inside an `or-join` no longer mixes with an outer one of the
   same name** — a variable that an `or-join` does not declare is local to it.
@@ -2229,6 +2229,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1321]: https://github.com/replikativ/datahike/pull/1321
 [#1323]: https://github.com/replikativ/datahike/pull/1323
 [#1324]: https://github.com/replikativ/datahike/pull/1324
+[#1325]: https://github.com/replikativ/datahike/pull/1325
 [#1299]: https://github.com/replikativ/datahike/pull/1299
 [#1298]: https://github.com/replikativ/datahike/pull/1298
 [#1291]: https://github.com/replikativ/datahike/pull/1291
