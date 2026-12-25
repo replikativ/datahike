@@ -6,6 +6,44 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **The vectors of a Proximum index live in Datahike's own store** — `:store-config`
+  is now optional. Without it there is one store to configure, back up and delete,
+  and `d/gc-storage` also collects the generations of the index that no retained
+  commit names. In a store of its own they stay forever. Existing indexes keep their
+  `:store-config` and their store; older versions of Datahike cannot open a database
+  with the new kind. See
+  [Vector Similarity with Proximum](doc/secondary-indices.md#vector-similarity-with-proximum).
+  Needs Proximum 0.1.51. (0.8.NNNN, [#1331])
+- **Purge erases vectors from a Proximum index** — a purged vector was no longer
+  found, but stayed in the current index. Now a transaction with a purge rewrites the
+  chunks that hold deleted or replaced vectors, which can take a while on a large
+  index; other transactions are unchanged. Earlier commits keep the vector until
+  `d/gc-storage` removes them. See
+  [Purge propagation](doc/secondary-indices.md#purge-propagation).
+  (0.8.NNNN, [#1331])
+- **A purge while a secondary index is being built reaches it as a purge** — it was
+  recorded as an ordinary retraction. If an old value of an entity was purged during
+  the build, the finished index could lack its current one. (0.8.NNNN, [#1331])
+- **Programs of many rules that call each other** — a query for a rule that is not
+  recursive itself but calls the same recursion several times evaluated that
+  recursion once per call. Now the rule is evaluated together with it. On 65 rules
+  for the call graph of a Python package this ran out of memory and now takes 0.7 s.
+  A call with known arguments asked such rules in many ways, up to some 30 times
+  the work of computing them completely. It asks in fewer ways now, and if a call
+  still takes long, a complete evaluation runs in turns with it and the first one
+  that is done answers. (0.8.NNNN, [#1330])
+- **A parameter can come twice in a rule head** — `[(reach ?a ?a) [?a :kind :node]]`
+  is no longer left to the slower relational engine. (0.8.NNNN, [#1330])
+- **Small relations among many ids** — joining a few facts without a common
+  variable cost as much as there were ids in the query, for each row. (0.8.NNNN, [#1330])
+- **A constant in the call of a recursion inside of a rule** — in
+  `[(both ?x ?y) (reach ?x ?y) (reach ?y ?x)]`, `(both 1 ?y)` derived all pairs of
+  things reachable from 1. Now it follows only the way from 1 and the way to 1. (0.8.NNNN, [#1330])
+- **Functions in recursive rules** — a function could be called with a value that
+  another clause of the rules excludes, and if it threw, the query failed. (0.8.NNNN, [#1330])
+- **Comparisons in recursive rules use the index** — `[?e :ts ?t] [(< ?t 20)]` reads
+  that range of an attribute with an index and a number or string type. (0.8.NNNN, [#1330])
+
 - **Aggregates in rule heads** — `[(callers ?f (count ?g)) [?g :calls ?f]]` gives
   one row for each `?f`. `min` and `max` also work inside of a recursion, so
   `(dist ?a ?b (min ?km))` finds shortest distances, also in graphs with circles.
@@ -2264,6 +2302,8 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1327]: https://github.com/replikativ/datahike/pull/1327
 [#1328]: https://github.com/replikativ/datahike/pull/1328
 [#1329]: https://github.com/replikativ/datahike/pull/1329
+[#1331]: https://github.com/replikativ/datahike/pull/1331
+[#1330]: https://github.com/replikativ/datahike/pull/1330
 [#1299]: https://github.com/replikativ/datahike/pull/1299
 [#1298]: https://github.com/replikativ/datahike/pull/1298
 [#1291]: https://github.com/replikativ/datahike/pull/1291

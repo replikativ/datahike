@@ -514,7 +514,16 @@
   (-purge! [this tx-report]
     "Erase the value of the `:datom` in `tx-report` (see `-transact!`) from every
      row of its entity and attribute, past and current. Called when the primary
-     indexes hold no assertion of that value any more. Mutates a transient."))
+     indexes hold no assertion of that value any more. `:other-value?` in the
+     report says that the entity has another current value of the attribute,
+     which must stay. Mutates a transient."))
+
+(defn transact-or-purge!
+  "Apply `tx-report` to a transient index, as a purge if it is one."
+  [index tx-report]
+  (if (and (:purge? tx-report) (satisfies? ISecondaryPurge index))
+    (-purge! index tx-report)
+    (-transact! index tx-report)))
 
 (defprotocol IDurableSecondaryTransient
   "Internal capability of a transaction-local mutable view whose
@@ -851,6 +860,14 @@
 
 (defonce ^:private index-types (atom {}))
 
+(defn- storage-owners
+  "The set of storage owners an adapter descriptor allows, or nil."
+  [{:keys [storage-owner]}]
+  (cond
+    (nil? storage-owner) nil
+    (set? storage-owner) storage-owner
+    :else #{storage-owner}))
+
 (defn register-index-type!
   "EXPERIMENTAL. Register one secondary adapter descriptor.
 
@@ -860,13 +877,15 @@
      :validate-generation  validate and return one stored generation key-map
      :mark-generation      return primary-Konserve keys reachable from it
      :external-root        return its external-store root descriptor
-     :storage-owner        `:datahike` or `:external`
+     :storage-owner        `:datahike` or `:external`, or a set of both for an
+                           adapter whose generations can be in either place
 
    Keeping these operations beside creation makes storage ownership and GC
    participation properties of one adapter, rather than independent extension
    points an adapter can accidentally forget. `mark-generation` is mandatory
-   for every durable type (externally owned adapters return the empty set);
-   `external-root` is mandatory exactly when `:storage-owner` is `:external`.
+   for every durable type (it returns the empty set for an externally owned
+   generation); `external-root` is mandatory exactly when `:storage-owner` is or
+   contains `:external`.
 
    Passing a factory function remains shorthand for `{:create factory}` and is
    suitable for transient/rebuildable adapters. This integration surface has
@@ -886,6 +905,7 @@
   (let [descriptor (if (fn? descriptor) {:create descriptor} descriptor)
         operations [:create :validate-generation :mark-generation :external-root]
         storage-owner (:storage-owner descriptor)
+        owners (storage-owners descriptor)
         lifecycle-operations (select-keys descriptor
                                           [:validate-generation
                                            :mark-generation
@@ -903,8 +923,8 @@
                        :index-type type-keyword
                        :operation operation})))
     (when (and (seq lifecycle-operations)
-               (not (contains? #{:datahike :external} storage-owner)))
-      (throw (ex-info "A durable secondary adapter descriptor requires :storage-owner of :datahike or :external."
+               (not (and (seq owners) (every? #{:datahike :external} owners))))
+      (throw (ex-info "A durable secondary adapter descriptor requires :storage-owner of :datahike, :external or a set of both."
                       {:type :secondary/invalid-adapter-storage-owner
                        :index-type type-keyword
                        :storage-owner storage-owner})))
@@ -916,7 +936,7 @@
                            :index-type type-keyword
                            :storage-owner storage-owner
                            :missing-operation operation}))))
-      (when (and (= :external storage-owner)
+      (when (and (contains? owners :external)
                  (not (fn? (:external-root descriptor))))
         (throw (ex-info "An externally owned secondary adapter requires :external-root."
                         {:type :secondary/incomplete-durable-adapter
@@ -944,12 +964,12 @@
                  (if-let [validate (:validate-generation adapter)]
                    (validate key-map)
                    key-map))
-        expected-owner (:storage-owner adapter)]
-    (when (and expected-owner (not= expected-owner (:storage-owner key-map)))
+        owners (storage-owners adapter)]
+    (when (and owners (not (contains? owners (:storage-owner key-map))))
       (throw (ex-info "A secondary generation's storage owner does not match its registered adapter."
                       {:type :secondary/generation-storage-owner-mismatch
                        :key-map-type (:type key-map)
-                       :expected-storage-owner expected-owner
+                       :expected-storage-owner (:storage-owner adapter)
                        :actual-storage-owner (:storage-owner key-map)})))
     key-map))
 

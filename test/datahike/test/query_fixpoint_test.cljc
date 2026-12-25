@@ -9,12 +9,15 @@
    [datahike.query :as q]
    [datahike.query.execute :as execute]
    [datahike.query.fixpoint :as fixpoint]
+   [datahike.query.fixpoint.program :as program]
    [datahike.query.resource :as resource]))
 
 ;; This is about the engine that the planner uses. On circular data the relational
 ;; engine does not finish many of these rules, so the tests keep the planner on
 ;; also where DATAHIKE_QUERY_PLANNER turns it off.
-(t/use-fixtures :each (fn [run] (binding [q/*disable-planner* false] (run))))
+;; On a slow machine a full run may start and be done first, so the tests that count
+;; rows leave it out. Those about it say when it starts.
+(t/use-fixtures :each (fn [run] (binding [q/*disable-planner* false fixpoint/*full-after* [##Inf 0]] (run))))
 
 ;; ------------------------------------------------------------ random programs
 
@@ -248,9 +251,9 @@
           rels (all-answers facts program)]
       (dotimes [_ 2]
         (let [{:keys [goal seeds] :as call} (call r program) want (expected rels call)]
-          ;; as sets per key from the start, or never
-          (doseq [dense [0 1000000]]
-            (binding [fixpoint/*dense-from* dense]
+          ;; as sets per key from the start, or never, and with a full run beside
+          (doseq [[dense after] [[0 [1e18 0]] [1000000 [1e18 0]] [(* 1000000 (mod seed 2)) [0 0]]]]
+            (binding [fixpoint/*dense-from* dense fixpoint/*full-after* after]
               (let [got (fixpoint/solve db (:rules program) goal {:seeds seeds :resolve-fn functions})]
                 (when-not (= want (set (map vec got)))
                   (is (= want (set (map vec got))) (pr-str {:seed seed :rules (:rules program) :call call :facts facts})))
@@ -653,6 +656,205 @@
                           '(s ?y) 10)))))))
 
 ;; Values that demand computes need not end where the rows do.
+(def ^:private heap
+  "What is at a place, where objects have fields, as in a points-to analysis."
+  '[[(at ?n ?o) [?n :new ?o]]
+    [(at ?n ?o) [?n :assign ?m] (at ?m ?o)]
+    [(at ?n ?v) [?n :base ?b] [?n :field ?f] (at ?b ?o) (has ?o ?f ?v)]
+    [(has ?o ?f ?v) [?s :to ?b] [?s :name ?f] [?s :value ?n] (at ?b ?o) (at ?n ?v)]])
+
+(deftest questions-cost-no-more-than-all-answers
+  (testing "of more than two ways to ask, one that another one answers is left out"
+    (let [ways (fn [rules goal]
+                 (let [{:keys [adorned]} (program/rewrite (group-by ffirst rules) {:op :rule :name (first goal) :args (mapv program/term (rest goal))})]
+                   (into (sorted-set) (map (fn [[p known]] (symbol (str p "/" (apply str (map #(if % "b" "f") known)))))) (vals adorned))))
+          other '[[(same ?m ?n) (at ?m ?o) (at ?n ?o) [?n :kind ?k]] [(same ?m ?n) (same ?m ?x) [?x :next ?n]]]]
+      (is (= '#{at/bf at/bb has/bbf has/bbb} (ways heap '(at 1 2))))
+      (is (= '#{at/bf at/fb has/bbf has/ffb} (into #{} (remove #(re-find #"^same" (str %))) (ways (into other heap) '(same 1 ?n)))))))
+  (testing "a full run that is done first answers, or the questions do"
+    (let [db (d/db-with (db/empty-db) (for [i (range 1 2001)] (cond-> {:db/id i :new (+ 5000 i)} (not= 7 i) (assoc :assign (inc (mod i 2000))))))
+          asked? (fn [goal want]
+                   (binding [fixpoint/*trace* (atom nil) fixpoint/*full-after* [0 0]]
+                     (let [first? (fn [o] (if (= 5007 o) true (throw (ex-info "not asked for" {}))))]
+                       (is (= want (count (fixpoint/solve db (conj heap '[(first-at ?n ?o) (at ?n ?o) [(first? ?o)]]) goal {:resolve-fn {'first? first?}})))))
+                     (boolean (some #(re-find #"^ask-" (str %)) (keys (:rows @fixpoint/*trace*))))))]
+      (is (asked? '(at 7 ?o) 1) "one row, and all others are far away")
+      (is (asked? '(first-at 7 ?o) 1) "a full run that fails is of no use"))))
+
+(deftest a-full-run-does-not-get-in-the-way
+  ;; Two entities up and down a chain. The full run also pairs all of one kind,
+  ;; a single step of n * n rows.
+  (let [depth 300 n 6000
+        db (d/db-with (db/empty-db) (concat (for [i (range 1 depth)] {:db/id i :up (inc i) :down (inc i)}) [{:db/id depth :flat 7}]
+                                            (for [i (range n)] {:db/id (+ 100000 i) :kind "k"})))
+        rules '[[(sg ?x ?y) [?x :flat ?f] [?y :flat ?f]]
+                [(sg ?x ?y) [?x :up ?u] (sg ?u ?v) [?y :down ?v]]
+                [(sg ?x ?y) [?x :kind ?k] [?y :kind ?k]]]]
+    (doseq [after [[0 0] [1e6 0]]]
+      (binding [fixpoint/*full-after* after fixpoint/*trace* (atom nil)]
+        (is (= [[1]] (map vec (fixpoint/solve db rules '(sg 1 ?y) {}))))
+        (is (some #(re-find #"^ask-" (str %)) (keys (:rows @fixpoint/*trace*))) "the questions are done first")
+        (testing "nor does its size count"
+          (binding [resource/*max-intermediate-slots* 200000]
+            (is (= [[1]] (map vec (fixpoint/solve db rules '(sg 1 ?y) {})))))
+          (binding [resource/*max-intermediate-slots* 500]
+            (is (thrown? #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo) (fixpoint/solve db rules '(sg 1 ?y) {})))))
+        (testing "and both are stopped"
+          (let [left (atom 20)]
+            (is (thrown-with-msg? #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo) #"enough"
+                                  (fixpoint/solve db rules '(sg 1 ?y) {:stop #(when (neg? (swap! left dec)) (throw (ex-info "enough" {})))})))))))))
+
+(defn- next-number [v] (if (number? v) (inc v) (throw (ex-info "not a number" {:value v}))))
+
+(deftest a-function-gets-only-what-the-rules-let-through
+  (let [db (d/db-with (db/empty-db)
+                      (concat (for [i (range 1 60)] {:db/id i :kind "number" :value i :next (inc i)})
+                              (for [i (range 60 63)] {:db/id i :kind "text" :value "x"})))
+        reach '[[(reach ?x ?y) [?x :next ?y]] [(reach ?x ?y) [?x :next ?z] (reach ?z ?y)]]
+        solve (fn [rules call]
+                (binding [fixpoint/*trace* (atom nil)]
+                  [(count (fixpoint/solve db (into reach rules) call {:resolve-fn {'f next-number 'fs (fn [v] (map next-number [v v])) 'odd? odd?}}))
+                   (:as-written? @fixpoint/*trace*)]))]
+    (testing "clauses before the function"
+      (is (= [58 false] (solve '[[(p ?x ?y) (reach 1 ?x) [?x :kind "number"] [?x :value ?v] [(f ?v) ?y]]] '(p ?x ?y))))
+      (is (= 59 (first (solve '[[(p ?x ?y) [?x :next ?n] (reach ?x ?z) [?x :value ?v] [(f ?v) ?y]]] '(p ?x ?y))))))
+    (testing "what the rule is asked for"
+      (doseq [f '[[(f ?v) ?y] [(fs ?v) [?y ...]]]]
+        (is (= 10 (first (solve [['(p ?x ?y) '[?x :value ?v] f] '[(p ?x ?y) [?x :next ?z] [?z :kind "number"] (p ?z ?y)]] '(p 50 ?y)))))
+        (is (= [59 true] (solve [['(p ?x ?y) '[?x :value ?v] f] '[(p ?x ?y) [?x :none ?z] (p ?z ?y)] '[(q ?x ?y) [?x :next _] (p ?x ?y)]] '(q ?x ?y))))))
+    (testing "a test that ends the recursion is not held back"
+      (doseq [body '[[[(dec ?n) ?m] (p ?m ?q) [(f ?q) ?r] [(> ?n 0)]]
+                     [[(dec ?n) ?m] [(f ?q) ?r] [(> ?n 0)] (p ?m ?q)]
+                     [[(dec ?n) ?m] (p ?m ?q) [(f ?q) ?r] [(t/positive? ?n)]]
+                     [[(dec ?n) ?m] [(f ?q) ?r] [(t/positive? ?n)] (p ?m ?q)]]]
+        (let [steps (atom 0)]
+          (is (thrown-with-msg? #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo) #"not a number"
+                                (fixpoint/solve db [(into '[(p ?n ?r)] body) '[(p ?n ?r) [(= ?n 0)] [(identity "x") ?r]]] '(p 5 ?r)
+                                                {:resolve-fn {'f next-number 'dec dec '> > '= = 'identity identity 't/positive? pos?}
+                                                 :stop #(when (< 5000 (swap! steps inc)) (throw (ex-info "does not end" {})))}))))))
+    (testing "where no clause helps, the function's own exception comes out"
+      (is (= {:value "x"} (try (solve '[[(p ?x ?y) [?x :value ?v] [(f ?v) ?y]] [(p ?x ?y) [?x :next ?z] (p ?z ?y)]] '(p ?x ?y))
+                               (catch #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo) e (ex-data e))))))))
+
+(deftest a-range-is-read-from-the-index
+  (let [n 5000
+        db (d/db-with (db/empty-db [{:db/ident :ts :db/valueType :db.type/double :db/cardinality :db.cardinality/one :db/index true}
+                                    {:db/ident :plain :db/valueType :db.type/long :db/cardinality :db.cardinality/one}
+                                    {:db/ident :next :db/valueType :db.type/long :db/cardinality :db.cardinality/one}]
+                                   {:keep-history? true :schema-flexibility :write})
+                      (for [i (range 1 (inc n))] {:db/id i :ts (if (even? i) (double i) (+ i 0.5)) :plain i :next (inc i)}))
+        read (fn [db clauses]
+               (binding [fixpoint/*trace* (atom nil)]
+                 (let [rows (fixpoint/solve db [(into '[(p ?x)] clauses) '[(p ?y) (p ?x) [?x :none ?y]]] '(p ?x)
+                                            {:resolve-fn {'< < '<= <= '> > '>= >= 'neg? neg?}})]
+                   [(count rows) (reduce + (for [[a [_ size]] (:attributes @fixpoint/*trace*) :when (not= :none a)] size))])))]
+    (doseq [[clauses want] '{[[?x :ts ?t] [(< ?t 20)]] 19
+                             [[?x :ts ?t] [(> 20 ?t)]] 19
+                             [[?x :ts ?t] [(<= ?t 20)]] 20
+                             [[?x :ts ?t] [(< 4990.5 ?t)]] 10
+                             [[?x :ts ?t] [(> ?t 10)] [(<= ?t 20)]] 10
+                             [[?x :ts ?t] [(> ?t 20)] [(< ?t 10)]] 0
+                             [[?x :ts ?t] [(< 10 ?t 20)]] 9
+                             [[?x :ts ?t] [(>= 20 ?t 10)]] 11
+                             [[?x :ts ?t] [(= ?t 20.0)]] 1
+                             [[(< ?t 20)] [?x :ts ?t]] 19}]
+      (doseq [db [db (d/history db) (d/filter db (fn [_ d] (pos? (:e d))))]]
+        (let [[rows facts] (read db clauses)]
+          (is (= want rows) (pr-str clauses))
+          (is (> 200 facts) (pr-str clauses)))))
+    (testing "an attribute without an index, and one with two uses"
+      (is (= 19 (first (read db '[[?x :plain ?t] [(< ?t 20)]]))))
+      (is (= 19 (first (read db '[[?x :ts ?t] [(< ?t 20)] [?y :ts ?t] [(>= ?t 0)]])))))
+    (testing "an index of values of several types is not in the order of <"
+      (let [db (d/db-with (db/empty-db {:t {:db/index true}}) [{:db/id 1 :t "a"} {:db/id 2 :t 0.1} {:db/id 3 :t 0} {:db/id 4 :t 1}])]
+        (is (= #{[2] [3]} (d/q '[:find ?x :in $ % :where (p ?x)] db '[[(p ?x) [?x :t ?v] [(< ?v 1)]] [(p ?x) [?x :none ?y] (p ?y)]])))))))
+
+(deftest arguments-that-are-equal-but-differ
+  #?(:clj
+     (let [db (d/db-with (db/empty-db) (for [i (range 1 5)] {:db/id i :next (inc i) :price (if (= 3 i) 1.00M 1.0M)}))
+           reach '[[(reach ?x ?y) [?x :next ?y]] [(reach ?x ?y) [?x :next ?z] (reach ?z ?y)]]]
+       (is (= #{["2.0"] ["2.00"]}
+              (d/q '[:find ?q :in $ % [?p ...] :where (shown ?p ?q)] db
+                   (conj reach '[(shown ?p ?q) (reach 1 ?y) (reach ?y 5) [(str ?p) ?q]]) [2.0M 2.00M])))
+       (testing "a count is an Integer, and equal to a Long"
+         (is (= #{[3 4]}
+                (d/q '[:find ?x ?n :in $ % [?x ...] :where (last-of ?x ?n)] db
+                     (conj reach '[(last-of ?x (min ?y)) (reach ?x ?y)]) [3 (int 3)]))))
+       (testing "values that the engine does not take leave only the calls inside of the rule to it"
+         (is (= #{["1.0"] ["1.00"]}
+                (d/q '[:find ?q :in $ % :where (price 1 ?q)] db
+                     (conj reach '[(price ?x ?q) (reach ?x ?y) (reach ?y ?z) [?z :price ?p] [(str ?p) ?q]]))))))
+     :cljs (is true)))
+
+(deftest collections-that-are-equal-but-differ
+  #?(:clj
+     (let [db (d/db-with (db/empty-db) (for [i (range 1 5)] {:db/id i :next (inc i)}))
+           rules '[[(reach ?x ?y) [?x :next ?y]] [(reach ?x ?y) [?x :next ?z] (reach ?z ?y)]
+                   [(shown ?v ?r) (reach 1 ?y) (reach ?y 5) [(pr-str ?v) ?r]]]]
+       (doseq [vs [[[1 2] '(1 2)] [(array-map :a 1 :b 2) (array-map :b 2 :a 1)] [[1 [2.0M]] [1 [2.00M]]]]]
+         (is (= (set (map (comp vector pr-str) vs)) (d/q '[:find ?r :in $ % [?v ...] :where (shown ?v ?r)] db rules vs)))))
+     :cljs (is true)))
+
+(deftest a-call-with-a-constant-is-a-goal-of-its-own
+  ;; a circle with a way into it, and values beside it
+  (let [n 400
+        db (d/db-with (db/empty-db {:to {:db/cardinality :db.cardinality/many}}) (conj (for [i (range 1 (inc n))] {:db/id i :to (inc (mod i n)) :size i}) {:db/id 1000 :to 1}))
+        path '[[(path ?x ?y) [?x :to ?y]] [(path ?x ?y) [?x :to ?z] (path ?z ?y)]]
+        run (fn [rule call]
+              (binding [fixpoint/*trace* (atom nil)]
+                [(count (fixpoint/solve db (conj path rule) call {:resolve-fn {'< <}}))
+                 (reduce + (map second (vals (:rows @fixpoint/*trace*))))]))]
+    (doseq [[rule call want] '[[[(two ?x ?y) (path ?x ?y) (path ?y ?x)] (two 1 ?y) 400]
+                               [[(two ?x ?y) (path ?x ?y) (path ?y ?x)] (two 1000 ?y) 0]
+                               [[(two ?x ?y) (path 1000 ?y) (path ?x 1) (not (path 1000 ?x))] (two ?x ?y) 400]
+                               [[(small ?x ?y) [?x :size ?s] [(< ?s 3)] (path ?x 1000) (path ?x ?y)] (small ?x ?y) 0]]]
+      (let [[found derived] (run rule call)]
+        (is (= want found) (pr-str rule))
+        ;; all pairs are 160,000
+        (is (> 8000 derived) (pr-str rule))))
+    (testing "which needs another argument from the rule"
+      (is (= #{[1 3] [2 3]}
+             (set (map vec (fixpoint/solve db '[[(up ?x ?k ?y) [?x :to ?y] [(< ?k 3)]] [(up ?x ?k ?y) [?x :to ?z] [(< ?k 3)] (up ?z ?k ?y)]
+                                                [(r ?k ?y) [?k :size ?s] (up 1 ?s ?y) [?y :size 3]]]
+                                           '(r ?k ?y) {:resolve-fn {'< <}}))))))))
+
+(deftest a-scan-costs-what-it-finds
+  (let [n 20000
+        db (d/db-with (db/empty-db) (for [i (range 1 (inc n))] (cond-> {:db/id i :key i} (< (- n 3) i) (assoc :flag i))))
+        steps (atom 0)
+        rows (fixpoint/solve db '[[(r ?x ?k) [?x :key ?k]] [(r ?x ?k) (r _ ?k) [?x :flag _]]] '(r ?x ?k) {:stop #(swap! steps inc)})]
+    (is (= (- (* 4 n) 3) (count rows)))
+    ;; 3 entities have the flag, among 20,000 others; one call takes thousands of steps
+    (is (> 200 @steps))))
+
+(deftest a-recursion-that-a-rule-calls-twice
+  (let [db (d/db-with (db/empty-db {:parent {:db/cardinality :db.cardinality/many}}) (for [i (range 2 40)] {:db/id i :parent [(quot i 2)]}))
+        rules '[[(anc ?x ?y) [?x :parent ?y]] [(anc ?x ?y) [?x :parent ?z] (anc ?z ?y)]
+                [(related ?x ?y) (anc ?x ?z) (anc ?y ?z) [(not= ?x ?y)]]
+                [(either ?x ?y) (related ?x ?y)] [(either ?x ?y) (anc ?x ?y)]
+                [(leaf ?x) [?x :parent] (not [_ :parent ?x])]
+                [(top ?x ?y) (leaf ?x) (anc ?x ?y)]]]
+    (doseq [[goal want] '[[(related 4 ?y) 37] [(either 4 ?y) 38] [(top ?y 1) 20]]]
+      (let [runs (atom 0) trace (doto (atom nil) (add-watch ::runs (fn [& _] (swap! runs inc))))]
+        (binding [fixpoint/*trace* trace q/*query-result-cache?* false]
+          (is (= want (count (d/q (conj '[:find ?y :in $ % :where] goal) db rules))) (pr-str goal)))
+        (is (= 1 @runs) (pr-str goal))))))
+
+(deftest a-parameter-that-comes-twice
+  (let [db (d/db-with (db/empty-db {:edge {:db/cardinality :db.cardinality/many}}) (concat (for [i (range 1 500)] {:db/id i :edge [(inc i)]}) [{:db/id 500 :kind :node} {:db/id 3 :kind :node}]))
+        rules '[[(reach ?a ?a) [?a :kind :node]] [(reach ?a ?b) (reach ?a ?x) [?x :edge ?b]]
+                [(self ?a ?a ?a) [?a :edge _]] [(self ?a ?b ?b) (self ?b ?a ?a) [?a :kind :node]]]
+        solve (fn [goal] (set (map vec (fixpoint/solve db rules goal {}))))]
+    (is (= #{[3] [4]} (into #{} (filter (comp #(< % 5) first)) (solve '(reach 3 ?b)))))
+    (is (= #{[3]} (solve '(reach ?a 3)) (solve '(reach ?a 40))))
+    (is (= #{[]} (solve '(reach 3 3)) (solve '(self 4 4 4))))
+    (is (= #{} (solve '(self 4 5 5)) (solve '(self 4 4 5))))
+    (is (= #{[4 4]} (solve '(self 4 ?a ?b)) (solve '(self ?a 4 ?b)) (solve '(self ?a ?b 4))))
+    (testing "either one tells the other"
+      (binding [fixpoint/*trace* (atom nil)]
+        (solve '(self ?a ?b 4))
+        (is (= [[:edge false]] (filter (comp #{:edge} first) (update-vals (:attributes @fixpoint/*trace*) first))) "not read completely")))))
+
 (deftest demand-that-counts-is-not-followed
   (let [db (d/db-with (db/empty-db {}) [{:db/id 1 :kind :a :start 1} {:db/id 2 :kind :b :start 2}
                                         {:db/id 3 :v 1} {:db/id 4 :w 2} {:db/id 5 :last 3}])

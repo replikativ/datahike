@@ -530,10 +530,16 @@
                   :unsupported-format-version]
                  [{:type :proximum
                    :format-version 2
-                   :storage-owner :datahike
+                   :storage-owner :somebody
                    :external-store-id store-id
                    :generation-id (random-uuid)}
                   :wrong-storage-owner]
+                 [{:type :proximum
+                   :format-version 2
+                   :storage-owner :datahike
+                   :external-store-id store-id
+                   :generation-id (random-uuid)}
+                  :invalid-external-store-id]
                  [{:type :proximum
                    :format-version 2
                    :storage-owner :external
