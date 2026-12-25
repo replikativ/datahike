@@ -2550,12 +2550,56 @@
 
 #?(:cljs (declare resolve-async-clause read-async-pattern))
 
-(defn- resolve-conjunction [resolver context clauses]
+;; A plain `not` may run when one of its variables is bound; the others are
+;; local to it. A variable that another clause of the same conjunction binds is
+;; not local, however. The `not` has to wait for it, wherever it is written.
+
+(declare clause-output-vars all-bound? collect-vars)
+
+(defn- not-clause? [clause]
+  (and (sequential? clause)
+       (= 'not (if (source? (first clause)) (second clause) (first clause)))))
+
+(defn- mark-negations
+  "Note on each plain `not` which of its variables its siblings bind. The note
+   stays when the clauses are later run in parts, as in a rule body."
+  [clauses]
+  (if (some #(and (not-clause? %) (nil? (::awaits (meta %)))) clauses)
+    (let [bound (into #{} (comp (remove not-clause?) (mapcat clause-output-vars)) clauses)]
+      (mapv #(if (and (not-clause? %) (nil? (::awaits (meta %))))
+               (vary-meta % assoc ::awaits (into #{} (filter bound) (collect-vars %)))
+               %)
+            clauses))
+    clauses))
+
+(defn- awaiting?
+  "True for a `not` that another clause still has to bind a variable of."
+  [context clause]
+  (boolean (when-some [vars (not-empty (::awaits (meta clause)))]
+             (not (all-bound? context vars)))))
+
+(defn- release-negations
+  "The clauses without their notes if only `not`s are left, else nil. Nothing
+   can bind the awaited variables any more, so they are local after all."
+  [context clauses]
+  (when (and (seq clauses) (every? not-clause? clauses) (some #(awaiting? context %) clauses))
+    (mapv #(vary-meta % assoc ::awaits #{}) clauses)))
+
+(defn- resolve-marked [resolver context clauses]
   (let [[bindings body] (split-literal-bindings clauses)]
     (cond
       #?@(:cljs [(::scope context)
                  (dt/resolve-available resolve-async-clause context (if bindings (into bindings body) body) false)])
-      :else (dt/resolve-available resolver (reduce resolver context bindings) body))))
+      :else (dt/resolve-available (fn [context clause]
+                                    (when-not (awaiting? context clause) (resolver context clause)))
+                                  (reduce resolver context bindings) body))))
+
+(defn- resolve-conjunction [resolver context clauses]
+  (async+sync #?(:clj true :cljs (nil? (::scope context)))
+              (let [[result pending] (pa/await (resolve-marked resolver context (mark-negations clauses)))]
+                (if-some [released (release-negations result pending)]
+                  (pa/await (resolve-marked resolver result released))
+                  [result pending]))))
 
 ;;; RULES
 
@@ -2614,14 +2658,12 @@
     [(filter pred guards)
      (remove pred guards)]))
 
-(declare all-bound?)
-
 (defn- tabled-rule? [context clause]
   (when-let [eligible (::tabled-rules context)]
     (eligible (if (source? (first clause)) (second clause) (first clause)))))
 
 (defn- solve-rule-prefix [context clause clauses]
-  (let [run #(resolve-conjunction resolve-clause % clauses)]
+  (let [run #(resolve-marked resolve-clause % clauses)]
     (if (:stats context)
       (let [result (dqs/update-ctx-with-stats
                     context clause
@@ -2668,7 +2710,11 @@
            (if (nil? rule-clause)
 
             ;; no rules -> expand, collect, sum
-             (let [[prefix-context pending] (pa/await (solve-rule-prefix (:prefix-context frame) (:clause frame) clauses))]
+             (let [[prefix-context pending] (pa/await (solve-rule-prefix (:prefix-context frame) (:clause frame) clauses))
+                   released (release-negations prefix-context pending)
+                   [prefix-context pending] (if released
+                                              (pa/await (solve-rule-prefix prefix-context (:clause frame) released))
+                                              [prefix-context pending])]
                (when (empty? pending)
                  (let [result #?(:clj (collect-branch prefix-context rel)
                                  :cljs (within collect-branch prefix-context rel))
@@ -2724,7 +2770,8 @@
                                       ;; continuation already has the caller's scope.
                                        body (if source
                                               (mapv #(if (source? (first %)) % (cons source %)) body)
-                                              body)]
+                                              body)
+                                       body (mark-negations body)]
                                    {:prefix-clauses prefix-clauses
                                     :prefix-context (update prefix-context :consts merge rule-consts)
                                     :clauses (concatv body (if (seq pending) (concat pending next-clauses) next-clauses))
@@ -7477,7 +7524,8 @@
        (async
         (let [step (within (fn []
                              (binding [rel/*implicit-source* db]
-                               (resolve-clause local form))))
+                               (when-not (awaiting? ctx clause)
+                                 (resolve-clause local form)))))
               result (if (pa/async-expr? step) (await step) step)]
           (when result
             (cond-> result

@@ -135,6 +135,14 @@ When something is added, it's typically marked *Experimental*. When the API cont
   [Purge propagation](doc/secondary-indices.md#purge-propagation).
   (0.8.NNNN, [#1311])
 
+- **A `not` waits for a variable that a later clause binds, in the relational
+  engine too** — in `(edge ?k ?a) (not (edge ?a ?q)) (link ?a ?q)` the `?q` in
+  the `not` is the one from `link`. With `*disable-planner*`, or for a query
+  that the planner leaves to the relational engine, the `not` ran first and
+  treated `?q` as its own, which returned silently wrong rows. The planner was
+  already correct. A variable that occurs only inside the `not` stays local to
+  it. (0.8.NNNN, [#1322])
+
 - **A variable that occurs only inside a `not` stays local to it** — when a
   `not` repeated a variable in one clause, as in
   `(edge ?a ?b) (not (edge ?a ?k) (edge ?k ?k))`, the query failed with
@@ -2172,6 +2180,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1307]: https://github.com/replikativ/datahike/pull/1307
 [#1310]: https://github.com/replikativ/datahike/pull/1310
 [#1309]: https://github.com/replikativ/datahike/pull/1309
+[#1322]: https://github.com/replikativ/datahike/pull/1322
 [#1311]: https://github.com/replikativ/datahike/pull/1311
 [#1312]: https://github.com/replikativ/datahike/pull/1312
 [#1313]: https://github.com/replikativ/datahike/pull/1313
