@@ -755,6 +755,22 @@
 
 (defn- per-key [^Runs x] (if (zero? (.distinct x)) 0.0 (/ (double (.total x)) (.distinct x))))
 
+(defn- counted-per-key
+  "How many rows of `r` have the same ids in `cols`, by a look at up to 100,000 of
+   them: each marks a bit for its key, and few bits stay for few keys."
+  ^double [^Rows r cols]
+  (let [d (.data r) k (.width r) n (long (min 100000 (.size r))) cols (int-row cols)
+        words (long (loop [w 64] (if (< (* 32 w) (* 8 n)) (recur (* 2 w)) w))) m (dec (* 32 words)) marks (ints-of words)
+        free (long (loop [i 0 free (* 32 words)]
+                     (if (< i n)
+                       (let [h (bit-and (hash-at d (* i k) cols) m) w (unsigned-bit-shift-right h 5) b (bit-shift-left 1 (bit-and h 31)) x (aget marks w)]
+                         (if (zero? (bit-and x b)) (do (iset marks w (bit-or x b)) (recur (inc i) (dec free))) (recur (inc i) free)))
+                       free)))
+        bits (* 32.0 words)
+        ;; keys that share a bit are taken into account
+        keys (* -1.0 bits (#?(:clj Math/log :cljs js/Math.log) (/ (double (max 1 free)) bits)))]
+    (/ (double n) (max 1.0 keys))))
+
 (defn fanout
   "How many rows to expect when the columns `cols` are known."
   [r cols]
@@ -773,7 +789,8 @@
     :else (let [^Rows rows (if (facts? r) (.table ^Facts r) r) ^Index x (.knownIndex rows cols)]
             (cond (and x (< 0.0 (per-key (.found x)))) (per-key (.found x))
                   (facts? r) (min (size r) 4)
-                  :else (max 1.0 (#?(:clj Math/pow :cljs js/Math.pow) (size r) (- 1.0 (/ (double (count cols)) (arity r)))))))))
+                  (zero? (.size rows)) 1.0
+                  :else (counted-per-key rows cols)))))
 
 (defn seen-per-key
   "How many rows the keys of facts had so far, for each of two columns."
