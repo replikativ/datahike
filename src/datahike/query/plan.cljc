@@ -1674,6 +1674,19 @@
     bound
     (into #{} (filter (set (or (:join-vars op) (:vars op)))) bound)))
 
+(defn- reads-and-binds?
+  "Can `op`, or an op nested in its branches, have to wait for a var before it
+   binds another? Only then can a branch be stuck although each of its vars is
+   bound by one of its ops."
+  [op]
+  (case (:op op)
+    (:entity-group :pattern-scan) (boolean (or (:optional? op) (seq (:requires-bound op))))
+    (:predicate :not :not-join :rule-lookup) false
+    :recursive-rule (boolean (seq (:required-rule-vars op)))
+    (:or :or-join) (boolean (or (seq (:required-rule-vars op))
+                                (some #(some reads-and-binds? (:ops %)) (:branches op))))
+    true))
+
 (defn- op-ready?
   "Can `op` run when `bound` is bound? Its `op-required-vars` must be, and each
    branch of a disjunction must find an order in which its ops can run.
@@ -1687,6 +1700,7 @@
   [op bound]
   (and (inputs-ready? (op-required-vars op) bound)
        (or (not (#{:or :or-join} (:op op)))
+           (not (reads-and-binds? op))
            (let [visible (visible-bound-vars op bound)
                  advance (fn [bound op]
                            (when (case (:op op)
