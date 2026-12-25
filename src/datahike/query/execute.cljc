@@ -5219,8 +5219,9 @@
      :call (list* rule-name args)
      :seeds (into [] (keep (fn [{:keys [attrs tuples]}]
                              (when-let [vs (seq (filter #(contains? attrs %) vars))]
+                               ;; a set would take 1.0M and 1.00M for one row
                                (let [idx (mapv attrs vs)
-                                     rows (into #{} (map (fn [t] (mapv #(rel/tget t %) idx))) tuples)]
+                                     rows (mapv (fn [t] (mapv #(rel/tget t %) idx)) tuples)]
                                  (when (seed? vs rows) [(vec vs) rows])))))
                   rels)
      :resolve-fn resolve-pred-fn
@@ -5242,6 +5243,7 @@
 
 (defn- execute-recursive-rule [db op ctx]
   (or (solve-rule-call db op ctx)
+      (when-let [expanded (:expanded op)] (execute-or db expanded ctx))
       ;; The relational engine expands calls from the goal, which can answer
       ;; some rules that have no finite relation.
       (binding [rel/*implicit-source* db]
@@ -5757,7 +5759,7 @@
    (defn- prepare-rule-call [op sources reject!]
      (if (fixpoint/supported? (get sources (or (:source op) '$)) sources (:rules op) (list* (:rule-name op) (:call-args op)) (:required-rule-vars op) #(= :local (call-kind %)))
        op
-       (reject!))))
+       (or (:expanded op) (reject!)))))
 
 #?(:cljs
    (defn- join-slots [ctx db op]
@@ -5821,13 +5823,13 @@
            reject! #(throw (ex-info "Unsupported asynchronous plan"
                                     {:error :query/unsupported-async :ops (mapv :op ops)}))]
        (when (or (empty? ops) (:has-passthrough? plan)) (reject!))
-       (mapv (fn [op]
+       (mapv (fn step [op]
                (when (or (:optional? op) (:anti? op)
                          (and (:source op) (not (contains? sources (:source op)))))
                  (reject!))
                (case (:op op)
                  :pattern-scan op
-                 :recursive-rule (prepare-rule-call op sources reject!)
+                 :recursive-rule (let [prepared (prepare-rule-call op sources reject!)] (if (identical? op prepared) op (step prepared)))
                  (:function :predicate)
                  (case (call-kind (:fn-sym op))
                    :local op
