@@ -11,13 +11,20 @@ When something is added, it's typically marked *Experimental*. When the API cont
   recursion once per call. Now the rule is evaluated together with it. On 65 rules
   for the call graph of a Python package this ran out of memory and now takes 0.7 s.
   A call with known arguments asked such rules in many ways, up to some 30 times
-  the work of computing them completely. It asks in fewer ways now, and if that
+  the work of computing them completely. It asks in fewer ways now, and if a call
   still takes long, a complete evaluation runs in turns with it and the first one
   that is done answers. (0.8.NNNN, [#1330])
 - **A parameter can come twice in a rule head** — `[(reach ?a ?a) [?a :kind :node]]`
   is no longer left to the slower relational engine. (0.8.NNNN, [#1330])
 - **Small relations among many ids** — joining a few facts without a common
   variable cost as much as there were ids in the query, for each row. (0.8.NNNN, [#1330])
+- **A constant in the call of a recursion inside of a rule** — in
+  `[(both ?x ?y) (reach ?x ?y) (reach ?y ?x)]`, `(both 1 ?y)` derived all pairs of
+  things reachable from 1. Now it follows only the way from 1 and the way to 1. (0.8.NNNN, [#1330])
+- **Functions in recursive rules** — a function could be called with a value that
+  another clause of the rules excludes, and if it threw, the query failed. (0.8.NNNN, [#1330])
+- **Comparisons in recursive rules use the index** — `[?e :ts ?t] [(< ?t 20)]` reads
+  that range of an attribute with an index and a number or string type. (0.8.NNNN, [#1330])
 
 - **Aggregates in rule heads** — `[(callers ?f (count ?g)) [?g :calls ?f]]` gives
   one row for each `?f`. `min` and `max` also work inside of a recursion, so

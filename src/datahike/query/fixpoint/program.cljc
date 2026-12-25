@@ -28,7 +28,9 @@
 ;;   {:op :db   :attr a    :args [e v]}      a pattern
 ;;   {:op :db   :attr [a n src] :args [...]} any other pattern: of source `src`,
 ;;                                           with a transaction, or with an open
-;;                                           attribute (a is nil); n arguments
+;;                                           attribute (a is nil); n arguments.
+;;                                           [a 2 src {:from x :to y}] needs only
+;;                                           the values from x to y
 ;;   {:op :rule :name p    :args [...]}      a rule call
 ;;   {:op :not  :atom <db or rule atom>}     unbound variables are existential
 ;;   {:op :test :f sym     :args [...]}
@@ -374,7 +376,7 @@
                   (do (visit p) a)
                   (let [k [p (mapv #(vector % (:value (nth (:args a) %))) ks)]
                         n (or (get @made k)
-                              (let [n (gensym (str (name p) "-"))]
+                              (let [n (vary-meta (gensym (str (name p) "-")) assoc ::constant true)]
                                 (vswap! made assoc k n)
                                 (vswap! out assoc n [])
                                 (let [bs (mapv (fn [b]
@@ -484,6 +486,29 @@
         prog (update-vals prog (partial mapv #(update % :body (partial body (:head %)))))]
     (into prog @made)))
 
+(defn- range-of [{:keys [op attr]}] (when (and (= :db op) (vector? attr)) (get attr 3)))
+
+(defn- with-ranges
+  "Where a body compares the value of an attribute with a constant, its pattern says
+   so in `:attr`, as `{:from x :to y}`, and only that part of an index is read. The
+   comparison stays: the range may hold a bit more."
+  [prog]
+  (let [limit? (fn [t] (and (constant? t) (or (number? (:value t)) (string? (:value t)))))
+        bound (fn [t {:keys [op f args]}]
+                (when (and (= :test op) (some #{t} args))
+                  (let [[before after] (split-with #(not= t %) args)
+                        lower (last (filter limit? before)) higher (first (filter limit? after))
+                        [from to] (case f (< <=) [lower higher] (> >=) [higher lower] = (repeat 2 (or lower higher)) nil)]
+                    (cond-> nil from (assoc :from (:value from)) to (assoc :to (:value to))))))
+        body (fn [atoms]
+               (mapv (fn [{:keys [op attr args] :as a}]
+                       (let [[at n src] (if (vector? attr) attr [attr 2])
+                             range (when (and (= :db op) (some? at) (= 2 n) (variable? (args 1)))
+                                     (reduce (fn [m r] (merge r m)) nil (keep (partial bound (args 1)) atoms)))]
+                         (if (seq range) (assoc a :attr [at 2 src range]) a)))
+                     atoms))]
+    (update-vals prog (partial mapv #(update % :body body)))))
+
 (defn- needs
   "Positions of the head that a body cannot bind on its own. Without
    `passed?` only those that something computes with."
@@ -523,11 +548,46 @@
   [prog {:keys [name]} known]
   (if-let [i (folded (first (prog name)))] (assoc known i false) known))
 
+;; Usually a function is called as soon as its arguments are known, and rules may be
+;; computed for more than was asked. So a function can get a value that another
+;; atom of the body rules out, and fail. Then `solve` evaluates the program again
+;; `:as-written?`: only for what is asked, and with functions called last.
+
+(defn- may-fail?
+  "Comparisons and other predicates of Clojure do not hold for a value of another type."
+  [{:keys [op f] :as a}]
+  (case op
+    :fn (not (same-value? a))
+    :test (or (= ::apply f) (and (symbol? f) (some? (namespace f)) (not (str/starts-with? (namespace f) "clojure."))))
+    false))
+
+(defn guarded?
+  "Does `a` have to wait, because it calls a function, for one of the atoms `todo`
+   that are written before it? Not for those that need what it finds, and not for
+   calls that are `own?` and those that need what these find: a recursion may end
+   only because of `a`."
+  [a todo bound own?]
+  (when (may-fail? a)
+    (let [others (remove #(or (identical? a %) (own? %)) todo)
+          before (remove own? (take-while #(not (identical? a %)) todo))]
+      (when (seq before)
+        (let [free (fn [bound a] (remove bound (vars-of a)))
+              needing (loop [vs (set (free bound a))]
+                        (let [more (into vs (comp (map (partial free bound)) (filter (partial some vs)) cat) others)]
+                          (if (= more vs) vs (recur more))))
+              needs (fn [{:keys [op args] :as a}] (case op :fn (filter variable? args) (:test :not) (vars-of a) nil))
+              ;; what can be known without `own?`
+              known (loop [known (set bound)]
+                      (let [more (into known (comp (filter #(every? known (needs %))) (mapcat vars-of)) others)]
+                        (if (= more known) known (recur more))))
+              waits-for? (fn [b] (and (not-any? needing (free bound b)) (or (= :not (:op b)) (every? known (needs b)))))]
+          (some waits-for? before))))))
+
 (defn- sideways
   "Order a body so that bindings flow from what is known. The order decides
    which arguments a rule call receives, not how the joins are run. The atoms that
    are `first?` come first."
-  [body bound supply first?]
+  [body bound supply first? {:keys [as-written? own?]}]
   (loop [todo (vec body), bound bound, done []]
     (if (empty? todo)
       done
@@ -546,28 +606,29 @@
                       (case (:op a)
                         :seed -2
                         (:test :fn :not) -1
-                        :db (cond all 0 (pos? n) 1 :else 4)
-                        :rule (cond (first? a) -3 all 0 (pos? n) 2 :else 3))))
+                        :db (cond all 0 (pos? n) 1 (range-of a) 2.5 :else 4)
+                        :rule (cond (first? a) -3 all 0 (::constant (meta (:name a))) 1.5
+                                    (pos? n) 2 as-written? 5 :else 3))))
             ok (filterv ready? todo)
             _ (when (empty? ok) (decline "unbound argument" (mapv vars-of todo)))
-            a (apply min-key score (rseq ok))]
+            a (apply min-key score (rseq (or (when as-written? (not-empty (filterv #(not (guarded? % todo bound own?)) ok))) ok)))]
         (recur (filterv #(not (identical? a %)) todo) (into bound (vars-of a)) (conj done a))))))
 
 (defn- from-itself
   "The body of rule `p` in the order of `sideways`. If nothing is known, all rows
    of `p` are derived anyway, so calling it costs nothing: it comes first where
    that spares the body to call another rule for everything."
-  [p body known supply]
+  [p body known supply opts]
   (let [itself? #(and (= :rule (:op %)) (= p (:name %)))
         everything (fn [order]
                      (count (second (reduce (fn [[bound found] a]
                                               [(into bound (vars-of a))
                                                (cond-> found (and (= :rule (:op a)) (not (itself? a)) (not-any? true? (bound-in a bound))) (conj a))])
                                             [(set known) []] order))))
-        order (sideways body (set known) supply (constantly false))]
+        order (sideways body (set known) supply (constantly false) opts)]
     (if (or (seq known) (not-any? itself? body) (zero? (everything order)))
       order
-      (let [other (sideways body #{} supply itself?)]
+      (let [other (sideways body #{} supply itself? opts)]
         (if (< (everything other) (everything order)) other order)))))
 
 (defn- ask-of
@@ -588,7 +649,7 @@
   "Rewrite for a goal: `{:rules {name branches} :facts {name rows} :goal atom}`.
    `full-preds` are not asked for anything, and `weaker` tells for a rule and what is
    known of its arguments which of these to ask with."
-  [prog goal {:keys [negated-full? full?]} full-preds weaker]
+  [prog goal {:keys [negated-full? full?] :as opts} full-preds weaker]
   (let [supply (required prog true)
         ;; An aggregate that is computed in full needs only what it and the rules it
         ;; calls compute with, and not the inputs that they declare.
@@ -597,6 +658,9 @@
                  supply)
         ;; not driven by what is known, except for what has to be
         undriven (fn [{:keys [name args]}] (mapv #(contains? (supply name) %) (range (count args))))
+        ;; the calls of the recursion that `p` is part of
+        scc-of (when (:as-written? opts) (into {} (for [scc (components prog), p scc] [p scc])))
+        own (fn [p] (fn [a] (and (= :rule (:op a)) (contains? (scc-of p) (:name a)))))
         out (volatile! {}) seen (volatile! {})
         nm (fn [p ad] (or (get @seen [p ad])
                           (let [n (gensym (str (name p) "/" (apply str (map #(if % "b" "f") ad)) "-"))]
@@ -612,7 +676,7 @@
                   (doseq [{:keys [head body]} (prog p)]
                     (let [known (pick ad head)
                           start (when any? [{:op :rule :name (ask-of n) :args known}])]
-                      (loop [todo (from-itself p body known supply), bound (set known), done (vec start)]
+                      (loop [todo (from-itself p body known supply (assoc opts :own? (own p))), bound (set known), done (vec start)]
                         (if-let [a (first todo)]
                           (let [inner (if (= :not (:op a)) (:atom a) a)]
                             (if (= :rule (:op inner))
@@ -722,6 +786,24 @@
           less (into #{} (remove (fn [[a i]] (some (partial found i) (rules a)))) fixed)]
       (if (= less fixed) fixed (recur less)))))
 
+(defn- without-end
+  "The questions with an argument that functions compute and that no fact limits, so
+   that every answer may lead to another question."
+  [{:keys [rules]} asks]
+  (let [computed? (fn [known i {:keys [head body]}]
+                    (let [t (nth head i)]
+                      (and (variable? t)
+                           (every? (fn [{:keys [op name args]}]
+                                     (case op
+                                       (:db :seed) (not-any? #{t} args)
+                                       :rule (every? (fn [[j x]] (or (not= t x) (known [name j]))) (map-indexed vector args))
+                                       true))
+                                   body))))
+        known (loop [known #{}]
+                (let [more (into known (for [[p bs] rules, b bs, i (range (count (:head b))) :when (computed? known i b)] [p i]))]
+                  (if (= more known) known (recur more))))]
+    (into #{} (comp (map first) (filter asks)) known)))
+
 (defn- pointless
   "Rules asked for values that no known value leads to. Following such demand
    derives nearly everything, once per way of asking.
@@ -730,10 +812,13 @@
    started from known values. But it can be a lot, so only one column of it: pairs
    can be more than the rows of the rule. And not where demand computes further
    values to ask for, which need not end. Both also hold for what is asked for in
-   turn. `prog` has the rules as written."
-  [prog {:keys [rules adorned] :as asking} follow?]
+   turn. `prog` has the rules as written.
+
+   `as-written?` follows all demand that ends."
+  [prog {:keys [rules adorned] :as asking} {:keys [follow? as-written?]}]
   (let [asks (into {} (keep (fn [[n [p ad]]] (when (some true? ad) [(ask-of n) p]))) adorned)
-        known? (fn [a] (or (= :seed (:op a)) (some #(constant? %) (:args (if (= :not (:op a)) (:atom a) a)))))
+        known? (fn [a] (or (= :seed (:op a)) (range-of a) (::constant (meta (first (adorned (:name a)))))
+                           (some #(constant? %) (:args (if (= :not (:op a)) (:atom a) a)))))
         ;; the rules with a branch where nothing is known; one without a body
         ;; has only constants. `found?` tells whether
         ;; rows of another rule are.
@@ -744,15 +829,18 @@
                     (if (= more wide) wide (recur more)))))
         asked? (fn [_ q] (contains? asks q))
         wide (widen #{} (keys asks) asked?)
-        wide (if (or (empty? wide) (not follow?))
-               wide
-               (let [scc-of (into {} (for [scc (components prog), p scc] [p scc]))
-                     called (update-vals prog #(into #{} (comp (mapcat (comp calls :body)) (map :name)) %))
-                     reached (fn [next from] (loop [seen #{} todo (set from)]
-                                               (if (empty? todo) seen (let [seen (into seen todo)] (recur seen (into #{} (comp (mapcat next) (remove seen)) todo))))))
-                     computes? (fn [p] (and (some (scc-of p) (called p))
-                                            (some #(and (= :fn (:op %)) (not (:fold %)) (not (same-value? %))) (mapcat :body (mapcat prog (reached called [p]))))))
-                     fixed (fixed asking)
+        scc-of (into {} (for [scc (components prog), p scc] [p scc]))
+        called (update-vals prog #(into #{} (comp (mapcat (comp calls :body)) (map :name)) %))
+        reached (fn [next from] (loop [seen #{} todo (set from)]
+                                  (if (empty? todo) seen (let [seen (into seen todo)] (recur seen (into #{} (comp (mapcat next) (remove seen)) todo))))))
+        computes? (fn [p] (and (some (scc-of p) (called p))
+                               (some #(and (= :fn (:op %)) (not (:fold %)) (not (same-value? %))) (mapcat :body (mapcat prog (reached called [p]))))))
+        wide (cond
+               (empty? wide) wide
+               as-written? (into #{} (filter (without-end asking asks)) wide)
+               (not follow?) wide
+               :else
+               (let [fixed (fixed asking)
                      open (fn [ask] (count (remove #(fixed [ask %]) (range (count (:head (first (rules ask))))))))
                      ;; what is asked for because of another question
                      leads-to (reduce (fn [m [a q]] (update m q (fnil conj #{}) a)) {}
@@ -780,17 +868,21 @@
   "Rules that are asked in two ways where one knows only a part of what the other
    does. The answers to the first have those to the second, so ask only the first
    way: `{[rule known] known}`. Of several, the one that knows the leading arguments:
-   what a thing has are mostly fewer rows than what has a value."
+   what a thing has are mostly fewer rows than what has a value. That can also find
+   more than is needed, so a rule may be asked in two ways as they are."
   [{:keys [adorned]}]
   (let [part? (fn [a b] (and (not= a b) (some true? a) (every? true? (map #(or (not %1) %2) a b))))
         ways (update-vals (group-by first (vals adorned)) (partial map second))]
-    (into {} (for [[p ads] ways, ad ads :let [w (last (sort (filter #(part? % ad) ads)))] :when w] [[p ad] w]))))
+    (into {} (for [[p ads] ways :when (< 2 (count (filter #(some true? %) ads))), ad ads :let [w (last (sort (filter #(part? % ad) ads)))] :when w] [[p ad] w]))))
 
-(defn- follow-demand [prog goal {:keys [follow?] :as opts}]
-  (loop [full #{} weaker {}]
+(defn- follow-demand
+  "`magic`, but without the questions that are not worth asking. Nothing is asked of
+   the rules `apart`."
+  [prog goal {:keys [as-written? apart] :as opts}]
+  (loop [full (set apart) weaker {}]
     (let [p (magic prog goal opts full (fn [p ad] (if-let [w (weaker [p ad])] (recur p w) ad)))
-          more (-> full (into (pointless prog p follow?)) (into (asked-by-itself p)))
-          weak (into (weaker-ways p) weaker)]
+          more (-> full (into (pointless prog p opts)) (into (asked-by-itself p)))
+          weak (if as-written? weaker (into (weaker-ways p) weaker))]
       (if (and (= more full) (= weak weaker)) p (recur more weak)))))
 
 (defn- stratified? [{:keys [rules]}]
@@ -1041,33 +1133,68 @@
          {:needed needed :passed (set/difference ((required prog true) name) needed)})
        (catch #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo) e (when-not (declined e) (throw e)))))
 
+(defn- set-apart
+  "A call of a recursion with a constant, as `(reach 1 ?y)` in the body of another rule,
+   is a goal of its own: what is known does not depend on where it is called. So
+   `linear` can apply to it. Answers the program, where such calls name new rules, and
+   the names of these."
+  [prog]
+  (let [scc-of (into {} (for [scc (components prog), p scc] [p scc]))
+        recursive? (memoize (fn [p] (boolean (some #((scc-of p) (:name %)) (mapcat (comp calls :body) (prog p))))))
+        made (volatile! {}) out (volatile! {})
+        apart (fn [{:keys [name args]}]
+                (let [args (mapv #(if (constant? %) % (gensym "?_")) args)
+                      goal {:op :rule :name name :args args}
+                      asked (follow-demand prog goal {:follow? true})
+                      {:keys [goal rules facts] :as values} (linear asked)]
+                  (when-not (identical? asked values)
+                    (vswap! out into (reduce-kv (fn [m n rows] (if (contains? m n) (update m n into (map (fn [row] {:head (mapv ->C row) :body []})) rows) m))
+                                                (update-vals (:rules (needed values)) vec) facts))
+                    (vary-meta (:name goal) assoc ::constant true))))
+        call (fn call [p {:keys [op name args] :as a}]
+               (if (and (= :rule op) (some constant? args) (some variable? args) (recursive? name) (not ((scc-of name) p)))
+                 (let [k [name (mapv #(when (constant? %) %) args)]
+                       n (if (contains? @made k)
+                           (@made k)
+                           ;; it may need another argument from where it is called
+                           (let [n (try (apart a) (catch #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo) e (when-not (declined e) (throw e))))]
+                             (vswap! made assoc k n)
+                             n))]
+                   (if n (assoc a :name n :args (filterv variable? args)) a))
+                 (if (= :not op) (update a :atom (partial call p)) a)))
+        prog (into {} (map (fn [[p bs]] [p (mapv (fn [b] (update b :body (partial mapv (partial call p)))) bs)])) prog)]
+    [(into prog @out) (keys @out)]))
+
 (defn rewrite
   "`entity?` says if a literal at a place names an entity: `(entity? src place value)`
    with ::entity, ::attribute, ::any, or the attribute whose value it is. `:full` of
    the result is a delay of another program, or nil, that asks for nothing: it is the
-   better one if the questions lead nearly everywhere."
-  [rules goal & [{:keys [seeds entity?] :or {entity? (constantly false)}}]]
+   better one if the questions lead nearly everywhere. With `as-written?`, functions
+   are called with as little as possible that the rules rule out."
+  [rules goal & [{:keys [seeds entity? as-written?] :or {entity? (constantly false)}}]]
   (let [prog (parse rules [(:name goal) (count (:args goal))])
         goal (update goal :args rule-args)
         [prog goal] (names-to-entities prog goal entity?)
         [prog goal] ((specialise (without-tautologies (inline prog))) goal)
-        prog (answerable prog)
+        prog (with-ranges (answerable prog))
+        [prog apart] (if as-written? [prog nil] (set-apart prog))
         [prog goal facts] (if (seq seeds) (seeded prog goal seeds) [prog goal nil])
         with-facts #(update % :facts merge facts)
+        split (if as-written? #(assoc % :splits {}) split)
         fits? (fn [p] (and (stratified? p) (nil? (needs-complete p))))
         ;; what is asked for can make a rule depend on its own negation, or an
         ;; aggregate on itself
-        driven (some (fn [opts] (let [p (follow-demand prog goal opts)] (when (fits? p) p)))
+        driven (some (fn [opts] (let [p (follow-demand prog goal (assoc opts :as-written? as-written? :apart apart))] (when (fits? p) p)))
                      [{:follow? true} {} {:negated-full? true} {:full? true}])
-        full (delay (with-facts (follow-demand prog goal {:full? true})))]
+        full (delay (with-facts (follow-demand prog goal {:full? true :apart apart})))]
     (if driven
-      (let [driven (with-facts driven) values (linear driven)
+      (let [driven (with-facts driven) values (if as-written? driven (linear driven))
             {:keys [rules] :as result} (split (in-stages (needed values)))
             asks? (some #(contains? rules (ask-of %)) (keys (:adorned driven)))]
         ;; Collecting values reads no fact more often than a full run would. Other
         ;; questions can cost more than all answers.
         (cond-> result
-          (and asks? (identical? driven values)) (assoc :full (delay (when (fits? @full) (split (in-stages (needed @full))))))))
+          (and asks? (not as-written?) (identical? driven values)) (assoc :full (delay (when (fits? @full) (split (in-stages (needed @full))))))))
       (let [full (needed @full)
             fail! (fn [error why p f]
                     ;; the rule as the user knows it, if it is one

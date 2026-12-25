@@ -335,40 +335,45 @@
       (plan/plan-passthrough-op clause-info)
       (let [{:keys [scc recursive? repeating?]} (get scc-info rule-name)
             ;; nil for rules that `datahike.query.fixpoint` does not support
-            required (when (or recursive? repeating?) (program/required-arguments rules rule-name))]
+            required (when (or recursive? repeating?) (program/required-arguments rules rule-name))
+            ;; the clauses of the rule in place of the call
+            expanded
+            (fn []
+              (let [seqid (gensym "r")
+                    expanded (for [branch branches]
+                               (rename-branch-vars branch call-args seqid db))
+                    ;; Seed each branch with the outer scope. The argument
+                    ;; preamble produces its synthetic vars during execution.
+                    ;; Adding those vars to bound-vars would make dependent
+                    ;; predicates runnable before the binding. create-plan
+                    ;; propagates their cardinality from the preamble itself.
+                    sub-plans (mapv (fn [branch-clauses]
+                                      (plan-via-ir db branch-clauses bound-vars rules))
+                                    expanded)
+                    total-est (reduce + 0 (keep (fn [p] (some :estimated-card (:ops p))) sub-plans))]
+                {:op :or
+                 :clause (:clause clause-info)
+                 :branches sub-plans
+                 :vars (:vars clause-info)
+                 :estimated-card (max 1 total-est)}))]
         (if (or recursive? (and repeating? required))
           ;; `datahike.query.fixpoint` evaluates it when the call runs, so the
           ;; plan only says what other clauses have to bind first.
           (let [{:keys [needed passed]} required
                 free (fn [positions] (into #{} (comp (map #(nth call-args % nil)) (filter analyze/free-var?)) positions))]
-            {:op :recursive-rule
-             :clause (:clause clause-info)
-             :rule-name rule-name
-             :rules rules
-             :call-args (vec call-args)
-             :required-rule-vars (free needed)
-             :passed-rule-vars (free passed)
-             :scc-rule-names scc
-             :vars (:vars clause-info)
-             :estimated-card nil})
-          ;; Non-recursive — expand to OR
-          (let [seqid (gensym "r")
-                expanded (for [branch branches]
-                           (rename-branch-vars branch call-args seqid db))
-                ;; Seed each branch with the outer scope. The argument
-                ;; preamble produces its synthetic vars during execution.
-                ;; Adding those vars to bound-vars would make dependent
-                ;; predicates runnable before the binding. create-plan
-                ;; propagates their cardinality from the preamble itself.
-                sub-plans (mapv (fn [branch-clauses]
-                                  (plan-via-ir db branch-clauses bound-vars rules))
-                                expanded)
-                total-est (reduce + 0 (keep (fn [p] (some :estimated-card (:ops p))) sub-plans))]
-            {:op :or
-             :clause (:clause clause-info)
-             :branches sub-plans
-             :vars (:vars clause-info)
-             :estimated-card (max 1 total-est)}))))))
+            (cond-> {:op :recursive-rule
+                     :clause (:clause clause-info)
+                     :rule-name rule-name
+                     :rules rules
+                     :call-args (vec call-args)
+                     :required-rule-vars (free needed)
+                     :passed-rule-vars (free passed)
+                     :scc-rule-names scc
+                     :vars (:vars clause-info)
+                     :estimated-card nil}
+              ;; for values that `datahike.query.fixpoint` does not support
+              (not recursive?) (assoc :expanded (expanded))))
+          (expanded))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Collect all scans from logical plan (including from entity joins)

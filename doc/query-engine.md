@@ -600,7 +600,8 @@ for. It runs in two steps.
   can be more than the rows of the rule. Otherwise the rule is computed in full.
 - Where the recursion only changes the known argument, as in
   `(reach ?x ?y) :- [?x :edge ?z] (reach ?z ?y)`, the values that were asked for
-  lead straight to the answers, and pairs of nodes in between are not derived.
+  lead straight to the answers, and pairs of nodes in between are not derived. The same
+  goes for such a call with a constant in the body of another rule.
 
 **The program runs to a fixpoint** (`fixpoint.cljc`): in every round a rule reads
 only what the round before has added (semi-naive evaluation). Values are
@@ -612,17 +613,28 @@ A rule reads the database by key until that has cost as much as reading the whol
 attribute, and then reads the attribute. The total is at most about twice the
 better choice, without an estimate that has to be right. In the same way, a part
 of a rule body that does not change during the recursion gets a relation of its
-own, but only once the rule has read about as much as that costs.
+own, but only once the rule has read about as much as that costs. Where a body
+compares a value with a number or string, as in `[?e :ts ?t] [(< ?t 20)]`, only that
+range is read if the attribute has an index and its schema gives it a number or string
+type. An index of mixed types is not in the order of `<`.
+
+**Functions.** To do little work, the engine calls a function as soon as its arguments
+are known, and it may compute a rule for more than was asked. So a function can get a
+value that another clause excludes, as text for `inc` in
+`[?x :kind :number] [?x :value ?v] [(inc ?v) ?n]`. If a function throws, the call is
+evaluated again more carefully: only for what is asked, and with functions called after the
+clauses that are written before them. Only if that throws as well does the query fail.
 
 **Programs of many rules.** Where rules with several arguments call each other, a
 call with known arguments can reach a rule in many ways: by its first argument, by
-its second, by both. If one way already knows a part of what another knows, only that
-one is used. Even so, the questions can lead nearly everywhere, and then cost more
-than all answers. So once such a run has taken longer than it takes to read the facts,
-a run that asks for nothing starts and takes turns with it, and the first one that is
-done answers. The total is at most about three times the better choice. This does not
-happen for a database that is read asynchronously, because a complete run would load
-all its facts.
+its second, by both. If these are more than two, and one already knows a part of what
+another knows, only that one is used. Even so, the questions can lead nearly
+everywhere, and then cost more than all answers. So once such a run has taken longer
+than it takes to read the facts, a run that asks for nothing starts and takes turns with
+it, and the first one that is done answers. The total is at most about three times the
+better choice. The run that asks for nothing ends if it holds too many rows for the
+heap. It does not start for a database that is read asynchronously, because it would
+load all the facts.
 
 A rule that is not recursive but calls the same recursion more than once, directly or
 through others, is evaluated in the same way, so the recursion runs once.
