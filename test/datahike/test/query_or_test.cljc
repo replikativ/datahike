@@ -327,6 +327,38 @@
         (edge ?b ?z)]
       #{[1 3]})))
 
+(deftest test-or-join-local-var-with-an-outer-name
+  ;; A variable that an `or-join` does not declare is local to it. The planner
+  ;; took it for bound after the `or-join`, so a predicate on an outer variable
+  ;; of the same name could run before that one had a value, and passed
+  ;; everything. It depended on the names, hence the renaming.
+  (let [graph (fn [edges]
+                (d/db-with (db/empty-db)
+                           (map-indexed (fn [i [from to]] {:db/id (inc i) :from from :to to}) edges)))
+        rules '[[(edge ?a ?b) [?e :from ?a] [?e :to ?b]]]
+        rename (fn [i form]
+                 (walk/postwalk #(if (and (symbol? %) (= \? (first (name %)))) (symbol (str % i)) %) form))
+        answers (fn [planner? db find where]
+                  (binding [dq/*disable-planner* (not planner?)
+                            dq/*query-result-cache?* false]
+                    (into #{}
+                          (map (fn [i]
+                                 (d/q {:find (rename i find) :in '[$ %] :where (rename i where)} db rules)))
+                          (range 40))))]
+    (are [edges find where res] (= {:planner #{res} :base #{res}}
+                                   {:planner (answers true (graph edges) find where)
+                                    :base (answers false (graph edges) find where)})
+      [[4 1] [1 4] [3 1]] '[?x]
+      '[(or (edge ?z ?x)) [(< ?z ?n)] (edge ?x ?n) (or-join [?x ?n] (and (edge ?n ?z)))]
+      #{[1]}
+
+      ;; in a nested `or-join`
+      [[4 3] [3 1]] '[?n]
+      '[(edge ?n ?m) (edge ?m ?c)
+        (or-join [?n] (and (edge ?n ?c) (or-join [?c ?a] (edge ?a ?c))))
+        [(= ?a ?c)] (edge ?a ?c)]
+      #{})))
+
 (deftest test-errors
   (is (thrown-with-msg? Throwable #"Join variable not declared inside clauses"
                         (d/q '[:find ?e
