@@ -13,11 +13,11 @@ When something is added, it's typically marked *Experimental*. When the API cont
   A call with known arguments asked such rules in many ways, up to some 30 times
   the work of computing them completely. It asks in fewer ways now, and if that
   still takes long, a complete evaluation runs in turns with it and the first one
-  that is done answers. (0.8.NNNN)
+  that is done answers. (0.8.NNNN, [#1330])
 - **A parameter can come twice in a rule head** — `[(reach ?a ?a) [?a :kind :node]]`
-  is no longer left to the slower relational engine. (0.8.NNNN)
+  is no longer left to the slower relational engine. (0.8.NNNN, [#1330])
 - **Small relations among many ids** — joining a few facts without a common
-  variable cost as much as there were ids in the query, for each row. (0.8.NNNN)
+  variable cost as much as there were ids in the query, for each row. (0.8.NNNN, [#1330])
 
 - **Aggregates in rule heads** — `[(callers ?f (count ?g)) [?g :calls ?f]]` gives
   one row for each `?f`. `min` and `max` also work inside of a recursion, so
@@ -2277,6 +2277,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1327]: https://github.com/replikativ/datahike/pull/1327
 [#1328]: https://github.com/replikativ/datahike/pull/1328
 [#1329]: https://github.com/replikativ/datahike/pull/1329
+[#1330]: https://github.com/replikativ/datahike/pull/1330
 [#1299]: https://github.com/replikativ/datahike/pull/1299
 [#1298]: https://github.com/replikativ/datahike/pull/1298
 [#1291]: https://github.com/replikativ/datahike/pull/1291
