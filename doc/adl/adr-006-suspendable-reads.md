@@ -47,7 +47,7 @@ cursor loops where suspending them would add costs to resident queries.
   A nested query can choose its own plan under the same policy.
 
 For example, a recursive rule that follows ordinary edges can use the
-planned fixpoint. A rule that needs a database read inside a round can
+planned fixpoint. A rule that calls a database function such as `get-else` can
 instead require the relational resolver. Choose the route before running
 the physical operations. A failed storage read must propagate without
 retrying the whole query through a different evaluator.

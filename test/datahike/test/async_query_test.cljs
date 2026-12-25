@@ -646,7 +646,7 @@
                   (cold/run (run reader {})))
         cancel (atom false)
         paused (cold/restore-db snapshot (fn [_ node] (a/go (reset! cancel true) node)))]
-    (is (= :rule-inputs (-> (<! limited) :error ex-data :operator)))
+    (is (= :recursive-rule (-> (<! limited) :error ex-data :operator)))
     (is (true? (-> (<! (cold/run (run paused {:cancel cancel}))) :error ex-data :datahike/canceled)))
     (is (= 6 (count (:value (<! (cold/run (run reader {})))))))))
 
@@ -703,7 +703,7 @@
                                 (fn [request node]
                                   (a/go (if (and (eavt-leaf? snapshot request) (= 2 (swap! leaves inc)))
                                           (ex-info "late frontier" {:error ::late}) node))))]
-    (is (= :rule-inputs (-> (<! limited) :error ex-data :operator)))
+    (is (= :recursive-rule (-> (<! limited) :error ex-data :operator)))
     (is (= ::late (-> (<! (run failed)) :error ex-data :error)))
     (is (= 2 @leaves))
     (is (= #{:eavt} (set (map first @(:reads failed)))))))

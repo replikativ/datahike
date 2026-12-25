@@ -1249,3 +1249,19 @@
                             (and (edge ?a ?z) (or-join [?z ?b] (r ?z ?b) (edge ?z ?b))))]]
       '[[(r ?a ?b) (or-join [?a ?b] (edge ?a ?b) (s ?a ?b))]
         [(s ?a ?b) (or-join [?a ?b] (and (edge ?a ?z) (r ?z ?b)))]])))
+
+(deftest test-many-recursive-disjunctions
+  ;; Written out, the disjunctions of a rule stand for 2^n branches.
+  (let [links [[1 2] [2 3] [3 4] [4 1]]
+        on-cycle (set (for [a [1 2 3 4], b [1 2 3 4]] [a b]))
+        rules (fn [n edge]
+                [(into ['(r ?a ?b) (edge '?a '?z)] (repeat n (list 'or '(r ?z ?b) (edge '?z '?b))))])]
+    (is (= {:planner on-cycle :relational on-cycle}
+           (rule-answers links (rules 3 #(list 'edge %1 %2)) '[?a ?b] '[(r ?a ?b)])))
+    (binding [dq/*disable-planner* false
+              dq/*query-result-cache?* false]
+      (is (= on-cycle
+             (d/q {:query '{:find [?a ?b] :in [$ %] :where [(r ?a ?b)]}
+                   :timeout 20000
+                   :args [(d/db-with (db/empty-db) (for [[a b] links] {:db/id a :edge b}))
+                          (rules 24 #(vector %1 :edge %2))]}))))))

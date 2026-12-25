@@ -1440,7 +1440,7 @@
     :external-engine
     (into #{} (filter analyze/free-var?) (analyze/extract-vars (:binding op)))
 
-    (:rule-call :recursive-rule :rule-lookup)
+    (:rule-call :recursive-rule)
     (into #{} (filter analyze/free-var?) (:call-args op))
 
     (:or :or-join)
@@ -1460,13 +1460,11 @@
 (defn branch-produced-vars
   "Vars that an OR-JOIN branch's sub-plan produces internally — the
    union of `op-produced-vars` over the branch's :ops. Used to compute
-   the OR(-JOIN)'s required-from-outer set, and by `plan-rule-op` to find
-   a rule branch's pass-through head vars (the ones its body never binds,
-   so their value can only come from the caller)."
+   the OR(-JOIN)'s required-from-outer set."
   [sub-plan]
   (reduce (fn [acc op] (let [produced (op-produced-vars op)
-                             inputs (or (:required-rule-vars op) (:lookup-input-vars op))]
-                         (into acc (if inputs (remove inputs produced) produced))))
+                             inputs (into (set (:required-rule-vars op)) (:passed-rule-vars op))]
+                         (into acc (remove inputs) produced)))
           #{}
           (:ops sub-plan)))
 
@@ -1506,17 +1504,9 @@
        to :all on input-args — the safe default. An engine that can
        work backwards from any one column declares `:any-bound`.
 
-     :rule-lookup
-       Producer; reads from `:rule-accumulators` in ctx (populated by
-       the surrounding :recursive-rule fixpoint), so its dependency is
-       structural, not bound-vars-based.
-
      :recursive-rule
-       Currently strict: every var in :vars (= all free call-args)
-       must be bound. This prevents the rule from running as a
-       pure producer. Loosening would require knowing per-rule which
-       call-args are inputs vs outputs, which requires rule-body
-       analysis — left for follow-up. Documented here for reference.
+       The arguments that the rule cannot find values for. Without any, the
+       rule can run at any time, and a bound argument only makes it cheaper.
 
      :or, :or-join
        For an OR(-JOIN) to produce a sound rel, every branch's
@@ -1613,9 +1603,6 @@
         ;; assumption.
         [input-args :all]))
 
-    :rule-lookup
-    [#{} :none]
-
     :recursive-rule
     ;; A recursive rule's required-vars is an ORDERING hint, not a correctness
     ;; gate: execute-recursive-rule computes the rule's relation independently and
@@ -1631,7 +1618,10 @@
     ;; var is bound (covers a collection/tuple :in root, seeded from bound-vars).
     (let [free-args (filterv analyze/free-var? (:call-args op))]
       (cond
-        (seq (:required-rule-vars op)) [(:required-rule-vars op) :all]
+        ;; The rule computes with these, or passes them on without finding
+        ;; values for them, so whoever binds them runs first.
+        (or (seq (:required-rule-vars op)) (seq (:passed-rule-vars op)))
+        [(into (set (:required-rule-vars op)) (:passed-rule-vars op)) :all]
         (some #(not (analyze/free-var? %)) (:call-args op)) [#{} :none]
         (seq free-args)                                     [(set free-args) :any]
         :else                                               [#{} :none]))
@@ -1674,6 +1664,11 @@
     bound
     (into #{} (filter (set (or (:join-vars op) (:vars op)))) bound)))
 
+(defn- needs-arguments?
+  "Are there arguments that this recursive rule cannot find values for?"
+  [op]
+  (boolean (or (seq (:required-rule-vars op)) (seq (:passed-rule-vars op)))))
+
 (defn- reads-and-binds?
   "Can `op`, or an op nested in its branches, have to wait for a var before it
    binds another? Only then can a branch be stuck although each of its vars is
@@ -1681,8 +1676,8 @@
   [op]
   (case (:op op)
     (:entity-group :pattern-scan) (boolean (or (:optional? op) (seq (:requires-bound op))))
-    (:predicate :not :not-join :rule-lookup) false
-    :recursive-rule (boolean (seq (:required-rule-vars op)))
+    (:predicate :not :not-join) false
+    :recursive-rule (needs-arguments? op)
     (:or :or-join) (boolean (or (seq (:required-rule-vars op))
                                 (some #(some reads-and-binds? (:ops %)) (:branches op))))
     true))
@@ -1707,45 +1702,11 @@
                                    ;; binds nothing, so nothing waits for it
                                    (:not :not-join) true
                                    ;; without declared inputs only an ordering hint
-                                   :recursive-rule (or (empty? (:required-rule-vars op))
-                                                       (op-ready? op bound))
+                                   :recursive-rule (or (not (needs-arguments? op)) (op-ready? op bound))
                                    (op-ready? op bound))
                              (into bound (op-produced-vars op))))]
              (every? #(empty? (second (dt/resolve-available advance visible (:ops %))))
                      (:branches op))))))
-
-(defn- unresolved-lookups [ops seeds]
-  (let [advance (fn [bound op]
-                  (let [required (cond
-                                   (:lookup-input-vars op) [(:lookup-input-vars op) :all]
-                                   ;; An ordinary fixpoint's :any requirement is a cost hint.
-                                   (and (= :recursive-rule (:op op))
-                                        (empty? (:required-rule-vars op))) [#{} :none]
-                                   :else (op-required-vars op))]
-                    (when (inputs-ready? required bound)
-                      (into bound (op-produced-vars op)))))
-        [_ pending] (dt/resolve-available advance seeds ops)]
-    (seq (filter :lookup-input-vars pending))))
-
-(defn recursive-branch-contract
-  "The fixpoint can seed declared inputs and pass-through columns from the
-   caller. Infer a conjunctive input requirement only when those columns are
-   sufficient and independently necessary. Alternative modes or a seed inside
-   a dependency cycle require goal-directed evaluation of the concrete call."
-  [ops head pass-through clause]
-  (when (some :lookup-input-vars ops)
-    (let [declared (set (analyze/required-rule-params head))]
-      (when (unresolved-lookups ops declared)
-        (let [all-head (set (analyze/rule-params head))
-              seeds (into declared pass-through)]
-          (when-let [blocked (first (unresolved-lookups ops all-head))]
-            (throw (ex-info "Insufficient bindings in recursive rule"
-                            {:error :query/where :form (:clause blocked)})))
-          (let [necessary (into #{} (filter #(unresolved-lookups ops (disj seeds %)))
-                                (remove declared pass-through))]
-            (if (unresolved-lookups ops (into declared necessary))
-              {:unsupported-op {:type :caller-dependent-recursion :clause clause}}
-              {:caller-inputs necessary})))))))
 
 (defn- op-output-cards
   "The {var → cardinality} an op contributes once it runs. Used to keep a
@@ -2120,33 +2081,6 @@
             (let [entry {:scc group :recursive? (rule-graph/recursive-group? rules group)}]
               (reduce #(assoc %1 %2 entry) info group)))
           {} (rule-graph/components rules (keys rules))))
-
-(defn rule-call-checks
-  "The normalizer already rewrites blanks and repeated variables.
-   Compile literal constraints once, outside the fixpoint loop."
-  [args]
-  (into [] (keep-indexed (fn [i arg]
-                           (when-not (analyze/free-var? arg) [i arg]))) args))
-
-(defn plan-rule-lookup-op
-  "Create a plan op for a rule-call inside a recursive branch.
-   The :mode is :delta or :main, indicating which accumulator to read from."
-  [clause-info mode]
-  (let [[rule-name & args] (:clause clause-info)
-        call-args (vec args)]
-    {:op :rule-lookup
-     :clause (:clause clause-info)
-     :rule-name rule-name
-     :call-args call-args
-     ;; rel-dedup-into! stores every accumulator in head order. Rename
-     ;; those positions once, including gaps left by literal arguments.
-     :call-attrs (reduce-kv (fn [m i arg]
-                              (if (analyze/free-var? arg) (assoc m arg i) m))
-                            {} call-args)
-     :checks (rule-call-checks call-args)
-     :mode mode
-     :vars (:vars clause-info)
-     :estimated-card 100}))
 
 ;; ---------------------------------------------------------------------------
 ;; Public API

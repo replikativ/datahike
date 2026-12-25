@@ -154,7 +154,9 @@
   "Does this OR branch contain an implicit sequence of clauses? Prefer a
    datom pattern when lookup refs can fill its entity and attribute slots."
   [branch]
-  (and (vector? (first branch))
+  (and (or (vector? (first branch))
+           ;; a pattern of another source, as a list: `[($2 ?x :a 1) …]`
+           (and (vector? branch) (seq? (first branch)) (source? (ffirst branch))))
        (every? sequential? branch)
        (not (and (lookup-ref-form? (first branch))
                  (or (nil? (next branch)) (lookup-ref-form? (second branch)))))))

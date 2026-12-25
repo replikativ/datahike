@@ -18,8 +18,22 @@
             (recur (into (disj todo r) (remove seen) (called-rules rules (rules r))) seen)))
       false)))
 
-(defn- dependencies [rules rule]
-  (into #{} (comp (mapcat rest) (map first) (filter #(contains? rules %))) (rules rule)))
+(defn- dependencies
+  "The rules that a rule calls, also inside `or` and `not`."
+  [rules rule tick]
+  (let [seen (volatile! #{})]
+    (loop [todo (into () (mapcat rest) (rules rule))]
+      (tick)
+      (when-let [clause (peek todo)]
+        (let [todo (pop todo) head (when (sequential? clause) (first clause))]
+          (cond (contains? rules head) (do (vswap! seen conj head) (recur todo))
+                ('#{and or or-join not not-join} head) (recur (into todo (rest clause)))
+                ;; `($src or …)` and `($src rule …)`
+                (and (symbol? head) (= \$ (first (name head)))) (recur (conj todo (rest clause)))
+                ;; a branch that is a vector of clauses
+                (and (vector? clause) (analyze/branch-group? clause)) (recur (into todo clause))
+                :else (recur todo)))))
+    @seen))
 
 (defn- postorder [neighbors roots seen tick]
   (loop [stack (mapv #(vector % false) roots), seen seen, order []]
@@ -40,7 +54,7 @@
   (let [tick (cancel/ticker)
         callers (volatile! {})
         callees (fn [v]
-                  (let [deps (dependencies rules v)]
+                  (let [deps (dependencies rules v tick)]
                     (doseq [w deps] (vswap! callers update w (fnil conj []) v))
                     deps))
         [_ order] (postorder callees roots #{} tick)]
@@ -54,7 +68,7 @@
 
 (defn recursive-group? [rules group]
   (let [r (first group)]
-    (or (> (count group) 1) (contains? (dependencies rules r) r))))
+    (or (> (count group) 1) (contains? (dependencies rules r (cancel/ticker)) r))))
 
 (defn- branch-body [branch]
   (cond
@@ -80,8 +94,10 @@
   (let [nested? (fn [clause]
                   (and (seq? clause)
                        (contains? '#{and or or-join} (first clause))
-                       (reaches? rules #{rule} clause)))]
+                       (reaches? rules #{rule} clause)))
+        tick (cancel/ticker)]
     (loop [todo (list branch), done [], n 0]
+      (tick)
       (if-let [[head & body :as branch] (first todo)]
         (let [[before [clause & after]] (split-with (complement nested?) body)]
           (if clause
@@ -106,3 +122,9 @@
                  (assoc result rule (into [] (mapcat #(lift-branch rules rule %)) branches))
                  result))
              rules rules))
+
+(defn relational-rules
+  "The rules of `context` as the relational engine evaluates them, see
+   `lift-nested-recursion`. They are worked out when they are first needed."
+  [context]
+  (force (or (:relational-rules context) (:rules context))))
