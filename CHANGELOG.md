@@ -6,6 +6,14 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **A variable inside an `or-join` no longer mixes with an outer one of the
+  same name** — a variable that an `or-join` does not declare is local to it.
+  The planner took an outer variable of the same name for bound as soon as the
+  `or-join` had run. A predicate on it could then run too early and let
+  everything pass, so the query returned silently wrong rows in the default
+  configuration, for some variable names. The relational engine was already
+  correct. (0.8.NNNN, [#TODO])
+
 - **`d/datoms`, `d/seek-datoms`, `d/rseek-datoms` and `d/index-range` keep index
   order on `d/as-of` and `d/since`** — they returned the right datoms in arbitrary
   order. The current database and `d/history` were not affected. (0.8.NNNN, [#1319])
