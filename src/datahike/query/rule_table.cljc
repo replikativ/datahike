@@ -9,34 +9,95 @@
             [datahike.query.relation :as rel]
             [datahike.query.resource :as resource]))
 
-(defn- positive-branch? [rules allowed [head & body]]
+(defn- called-rules
+  "The rules that `form` calls at any depth."
+  [rules form]
+  (into #{} (comp (filter sequential?) (map first) (filter #(contains? rules %)))
+        (tree-seq sequential? seq form)))
+
+(defn- reaches?
+  "Can evaluating `form` call a rule of `group`?"
+  [rules group form]
+  (loop [todo (called-rules rules form), seen #{}]
+    (if-let [r (first todo)]
+      (or (contains? group r)
+          (let [seen (conj seen r)]
+            (recur (into (disj todo r) (remove seen) (called-rules rules (rules r))) seen)))
+      false)))
+
+(defn- filter-clause?
+  "A clause that binds nothing: a predicate or a negation."
+  [clause]
+  (contains? #{:predicate :not :not-join} (:type (analyze/classify-clause clause))))
+
+(defn- clause-vars [clause]
+  (into #{} (filter analyze/free-var?) (tree-seq sequential? seq clause)))
+
+(defn- binding-vars
+  "The variables that the clauses of `branch` bind, or its caller has to."
+  [rules [head & body]]
+  (into (set (analyze/required-rule-params head))
+        (comp (remove #(and (not (contains? rules (first %))) (filter-clause? %)))
+              cat
+              (filter analyze/free-var?))
+        body))
+
+(defn- filter-inputs
+  "The variables a filter has to find bound. The others of a plain `not` are
+   local to it."
+  [bound clause]
+  (case (:type (analyze/classify-clause clause))
+    :predicate (clause-vars clause)
+    :not       (into #{} (filter bound) (clause-vars clause))
+    :not-join  (clause-vars (second clause))))
+
+(defn- tabled-branch?
+  "Can the tables evaluate `branch`? It may hold patterns, calls of `allowed`
+   rules, and filters. A negation may not reach back into `group`, whose
+   answers are still incomplete when it runs."
+  [rules group allowed [head & body :as branch]]
   (let [params (analyze/rule-params head)
-        body-vars (into (set (analyze/required-rule-params head))
-                        (comp cat (filter analyze/free-var?)) body)]
+        bound (binding-vars rules branch)]
     (and (every? analyze/free-var? params)
          (= (count params) (count (set params)))
-         (every? body-vars params)
+         (every? bound params)
          (every? (fn [clause]
-                   (if (contains? rules (first clause))
-                     (allowed (first clause))
-                     (and (analyze/data-pattern? clause)
-                          (= :pattern (:type (analyze/classify-clause clause))))))
+                   (cond
+                     (contains? rules (first clause)) (allowed (first clause))
+                     (filter-clause? clause) (let [inputs (filter-inputs bound clause)]
+                                               (and (seq inputs)
+                                                    (every? bound inputs)
+                                                    (not (reaches? rules group clause))))
+                     :else (and (analyze/data-pattern? clause)
+                                (= :pattern (:type (analyze/classify-clause clause))))))
                  body))))
 
 (defn tabled-rule-predicate
   "Analyze only rules reachable from an invoked rule. A recursive group and
-   its dependencies must all use positive branches. Cache each visited group's
-   decision for the lifetime of these query inputs."
+   its dependencies must all use branches that the tables can evaluate. Cache
+   each visited group's decision for the lifetime of these query inputs."
   [rules]
   (let [decisions (volatile! {})]
     (fn [root]
       (when-not (contains? @decisions root)
         (doseq [group (graph/components rules [root])]
-          (let [allowed #(or (contains? group %) (:positive? (get @decisions %)))
-                positive? (every? (fn [r] (every? (partial positive-branch? rules allowed) (rules r))) group)
-                decision {:positive? positive? :tabled? (and positive? (graph/recursive-group? rules group))}]
+          (let [allowed #(or (contains? group %) (:supported? (get @decisions %)))
+                supported? (every? (fn [r] (every? (partial tabled-branch? rules group allowed) (rules r))) group)
+                decision {:supported? supported? :tabled? (and supported? (graph/recursive-group? rules group))}]
             (vswap! decisions into (map #(vector % decision)) group))))
       (:tabled? (get @decisions root)))))
+
+(defn- prepare-branch
+  "`[params body]`, where each clause notes the variables it has to wait for."
+  [rules [head & body :as branch]]
+  (let [bound (binding-vars rules branch)]
+    [(vec (analyze/rule-params head))
+     (mapv (fn [[r & args :as clause]]
+             (let [inputs (cond
+                            (contains? rules r) (analyze/required-call-vars (rules r) args)
+                            (filter-clause? clause) (filter-inputs bound clause))]
+               (cond-> clause (seq inputs) (vary-meta assoc ::inputs inputs))))
+           body)]))
 
 (defn- binding-key-fn
   "Intern values by object identity. On JS, Map also handles primitives by
@@ -112,6 +173,12 @@
   [context [root & root-args] eval-pattern collect]
   (let [rules (:rules context)
         tables (volatile! {})
+        prepared (volatile! {})
+        branches (fn [rule]
+                   (or (get @prepared rule)
+                       (let [bs (mapv #(prepare-branch rules %) (rules rule))]
+                         (vswap! prepared assoc rule bs)
+                         bs)))
         work (volatile! [])
         deferred? (volatile! false)
         account (resource/account :recursive-rule)
@@ -146,9 +213,8 @@
                 (when fresh?
                   (resource/reserve! account (resource/tuple-slots (count slots)))
                   (vswap! tables assoc key {:answers {} :subscribers []})
-                  (doseq [[head & body] (rules rule)]
-                    (let [params (vec (analyze/rule-params head))
-                          _ (when-not (= (count params) (count args))
+                  (doseq [[params body] (branches rule)]
+                    (let [_ (when-not (= (count params) (count args))
                               (throw (ex-info "Wrong number of rule arguments" {:error :query/rules :rule rule})))
                           seeds (keep (fn [[param slot]] (when slot [param slot])) (map vector params slots))
                           bindings (into {} (map (fn [[param [_ value]]] [param value])) seeds)
@@ -165,9 +231,8 @@
             (advance! [key params env kinds clauses]
               (if (empty? clauses)
                 (publish! key (mapv env params))
-                (let [ready? (fn [[r & args]]
-                               (every? #(contains? env %)
-                                       (analyze/required-call-vars (rules r) args)))
+                (let [ready? (fn [clause]
+                               (every? #(contains? env %) (::inputs (meta clause))))
                       [pending [clause & more]] (split-with (complement ready?) clauses)
                       remaining (concat pending more)]
                   (cond
@@ -191,12 +256,14 @@
                                     ((:within (:datahike.query/scope context)) accept! key params kinds remaining ctx)))
                                  (accept! key params kinds remaining result))))))))
             (accept! [key params kinds remaining result]
-              (let [bound (vec (rel/context-bound-vars result))]
-                (when stats (vswap! stats into (:stats result)))
-                (reduce (fn [_ row]
-                          (tick)
-                          (enqueue! #(advance! key params (zipmap bound row) kinds remaining)))
-                        nil (collect result bound))))
+              (if (nil? result)
+                (vreset! deferred? true)
+                (let [bound (vec (rel/context-bound-vars result))]
+                  (when stats (vswap! stats into (:stats result)))
+                  (reduce (fn [_ row]
+                            (tick)
+                            (enqueue! #(advance! key params (zipmap bound row) kinds remaining)))
+                          nil (collect result bound)))))
             (finish []
               (when-not @deferred?
                 (cond-> (update context :rels rel/collapse-rels
@@ -214,7 +281,7 @@
                                     (resource/reserve! account (resource/rows-slots 2 (count tuple)))
                                     (vswap! outputs assoc key (to-array tuple)))))))))
               nil (collect context inputs))
-      ;; Every queued task consumes at most one pattern. Resume the same
+      ;; Every queued task consumes at most one pattern or filter. Resume the same
       ;; demand table after that read, without replaying subscriptions.
       (let [within #?(:cljs (:within (:datahike.query/scope context)) :clj nil)]
         (async+sync
