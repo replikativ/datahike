@@ -12,7 +12,7 @@ When something is added, it's typically marked *Experimental*. When the API cont
   that the planner leaves to the relational engine, the `not` ran first and
   treated `?q` as its own, which returned silently wrong rows. The planner was
   already correct. A variable that occurs only inside the `not` stays local to
-  it. (0.8.NNNN, [#TODO])
+  it. (0.8.NNNN, [#1322])
 
 - **`d/datoms`, `d/seek-datoms`, `d/rseek-datoms` and `d/index-range` keep index
   order on `d/as-of` and `d/since`** — they returned the right datoms in arbitrary
@@ -2181,6 +2181,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1316]: https://github.com/replikativ/datahike/pull/1316
 [#1318]: https://github.com/replikativ/datahike/pull/1318
 [#1317]: https://github.com/replikativ/datahike/pull/1317
+[#1322]: https://github.com/replikativ/datahike/pull/1322
 [#1299]: https://github.com/replikativ/datahike/pull/1299
 [#1298]: https://github.com/replikativ/datahike/pull/1298
 [#1291]: https://github.com/replikativ/datahike/pull/1291
