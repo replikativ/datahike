@@ -479,14 +479,21 @@
           fuse? (and #?(:clj flush! :cljs (and flush? not-in-memory?))
                      (:fuse-index-roots? config)
                      (= (:index config) :datahike.index/persistent-set))
+          ;; Nothing else in the store has these nodes, and an index holds a
+          ;; stored root softly: once that is collected and out of the node
+          ;; cache, this open database could not read its index again.
+          fuse-root (fn [idx]
+                      (when-let [root (di/-root-node idx)]
+                        (di/-seed-root! idx root)
+                        root))
           fused-roots (when fuse?
-                        (cond-> {:eavt-root (di/-root-node eavt')
-                                 :aevt-root (di/-root-node aevt')
-                                 :avet-root (di/-root-node avet')}
+                        (cond-> {:eavt-root (fuse-root eavt')
+                                 :aevt-root (fuse-root aevt')
+                                 :avet-root (fuse-root avet')}
                           (:keep-history? config)
-                          (assoc :temporal-eavt-root (di/-root-node temporal-eavt')
-                                 :temporal-aevt-root (di/-root-node temporal-aevt')
-                                 :temporal-avet-root (di/-root-node temporal-avet'))))]
+                          (assoc :temporal-eavt-root (fuse-root temporal-eavt')
+                                 :temporal-aevt-root (fuse-root temporal-aevt')
+                                 :temporal-avet-root (fuse-root temporal-avet'))))]
       [schema-meta-kv-to-write
        (merge
         {:schema-meta-key  schema-meta-key

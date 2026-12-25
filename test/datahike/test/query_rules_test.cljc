@@ -1171,3 +1171,97 @@
              (d/q '[:find ?a :in $ % :where (r ?a)] source
                   '[[(r ?a) [1000 ?a _]]
                     [(r ?a) (r ?b) [1000 ?a _]]]))))))
+
+(defn- rule-answers
+  "The answers of both engines for `where` over a graph of `edges`."
+  [edges rules find where]
+  (let [db (d/db-with (db/empty-db)
+                      (map-indexed (fn [i [from to]] {:db/id (inc i) :from from :to to}) edges))
+        rules (into '[[(edge ?a ?b) [?e :from ?a] [?e :to ?b]]] rules)]
+    (into {}
+          (map (fn [[engine disable?]]
+                 [engine (binding [dq/*disable-planner* disable?
+                                   dq/*query-result-cache?* false]
+                           (set (d/q {:query {:find find :in '[$ %] :where where :timeout 20000}
+                                      :args [db rules]})))]))
+          {:planner false :relational true})))
+
+(deftest test-rule-that-calls-a-rule-twice
+  ;; The relational engine dropped a call that was equal to an earlier call in
+  ;; the same body, as if it were nested in that one. No recursion is needed.
+  (are [rules res] (= {:planner res :relational res}
+                      (rule-answers [[1 1] [1 2] [2 1]] rules '[?a ?b] '[(p ?a ?b)]))
+    '[[(p ?a ?b) (edge ?a ?b) (edge ?b ?a)]]
+    #{[1 1] [1 2] [2 1]}
+    '[[(p ?a ?b) (edge ?a ?z) (edge ?z ?b) (edge ?a ?b)]]
+    #{[1 1] [1 2] [2 1]}))
+
+(deftest test-recursive-rule-with-filters-on-a-cycle
+  ;; These did not finish in the relational engine.
+  (let [edges [[4 3] [3 1] [1 2] [2 9] [2 3]]
+        all (into (set (for [a [1 2 3 4], b [1 2 3 9]] [a b])))
+        base '[(r ?a ?b) (edge ?a ?b)]]
+    (are [branch res] (= {:planner res :relational res}
+                         (rule-answers edges [base branch] '[?a ?b] '[(r ?a ?b)]))
+      '[(r ?a ?b) (edge ?a ?z) (not [?z :blocked true]) (r ?z ?b)]
+      all
+      ;; left recursion
+      '[(r ?a ?b) (r ?a ?z) (edge ?z ?b) (not [?z :blocked true])]
+      all
+      ;; the `not` is written before the call that binds ?b
+      '[(r ?a ?b) (edge ?a ?z) (not (edge ?b ?z)) (r ?z ?b)]
+      #{[1 2] [1 3] [1 9] [2 1] [2 3] [2 9] [3 1] [3 2] [3 9] [4 1] [4 3] [4 9]}
+      '[(r ?a ?b) (edge ?a ?z) (r ?z ?b) (not-join [?b ?z] (edge ?b ?z))]
+      #{[1 2] [1 3] [1 9] [2 1] [2 3] [2 9] [3 1] [3 2] [3 9] [4 1] [4 3] [4 9]}
+      ;; a predicate, a repeated variable and a disjunction
+      '[(r ?a ?b) (edge ?a ?z) [(not= ?z 9)] (r ?z ?b)]
+      all
+      '[(r ?a ?b) (r ?a ?a) (edge ?a ?b)]
+      #{[1 2] [2 3] [2 9] [3 1] [4 3]}
+      '[(r ?a ?b) (or-join [?a ?z] (edge ?a ?z) (and [?e :from ?a] [?e :to ?z])) (r ?z ?b)]
+      all)))
+
+(deftest test-rule-called-with-a-constant
+  ;; The constant for ?b also replaced the ?b that is local to the `or-join`.
+  (is (= {:planner #{[1]} :relational #{[1]}}
+         (rule-answers [[0 1] [1 0]] '[[(p ?a ?b) (or-join [?a] (edge ?b ?a)) (edge ?a ?b)]]
+                       '[?x] '[(p ?x 0)]))))
+
+(deftest test-recursion-inside-a-disjunction
+  (let [on-cycle (set (for [a [1 2 3 4], b [1 2 3 9]] [a b]))
+        on-tree #{[4 3] [4 1] [4 9] [3 1] [3 9] [1 9]}]
+    (are [rules] (= [{:planner on-cycle :relational on-cycle}
+                     {:planner on-tree :relational on-tree}]
+                    (mapv #(rule-answers % rules '[?a ?b] '[(r ?a ?b)])
+                          [[[4 3] [3 1] [1 2] [2 9] [2 3]]
+                           [[4 3] [3 1] [1 9]]]))
+      '[[(r ?a ?b) (or-join [?a ?b] (edge ?a ?b) (and (edge ?a ?z) (r ?z ?b)))]]
+      ;; left recursion
+      '[[(r ?a ?b) (or-join [?a ?b] (edge ?a ?b) (and (r ?a ?z) (edge ?z ?b)))]]
+      ;; the ?z outside is another variable than the ?z inside
+      '[[(r ?a ?b) (edge ?a ?z) (or-join [?a ?b] (edge ?a ?b) (and (edge ?a ?z) (r ?z ?b)))]]
+      '[[(r ?a ?b) (edge ?a ?b)]
+        [(r ?a ?b) (edge ?a ?z) (or (and (edge ?z ?b) (edge ?a ?z)) (and (r ?z ?b) (edge ?a ?z)))]]
+      '[[(r ?a ?b) (edge ?a ?b)] [(r ?a ?b) (and (edge ?a ?z) (r ?z ?b))]]
+      ;; nested, and through another rule
+      '[[(r ?a ?b) (or-join [?a ?b]
+                            (edge ?a ?b)
+                            (and (edge ?a ?z) (or-join [?z ?b] (r ?z ?b) (edge ?z ?b))))]]
+      '[[(r ?a ?b) (or-join [?a ?b] (edge ?a ?b) (s ?a ?b))]
+        [(s ?a ?b) (or-join [?a ?b] (and (edge ?a ?z) (r ?z ?b)))]])))
+
+(deftest test-many-recursive-disjunctions
+  ;; Written out, the disjunctions of a rule stand for 2^n branches.
+  (let [links [[1 2] [2 3] [3 4] [4 1]]
+        on-cycle (set (for [a [1 2 3 4], b [1 2 3 4]] [a b]))
+        rules (fn [n edge]
+                [(into ['(r ?a ?b) (edge '?a '?z)] (repeat n (list 'or '(r ?z ?b) (edge '?z '?b))))])]
+    (is (= {:planner on-cycle :relational on-cycle}
+           (rule-answers links (rules 3 #(list 'edge %1 %2)) '[?a ?b] '[(r ?a ?b)])))
+    (binding [dq/*disable-planner* false
+              dq/*query-result-cache?* false]
+      (is (= on-cycle
+             (d/q {:query '{:find [?a ?b] :in [$ %] :where [(r ?a ?b)]}
+                   :timeout 20000
+                   :args [(d/db-with (db/empty-db) (for [[a b] links] {:db/id a :edge b}))
+                          (rules 24 #(vector %1 :edge %2))]}))))))

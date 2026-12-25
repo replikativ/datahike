@@ -17,6 +17,8 @@ The two compose for actual erasure:
 2. The **pre-purge commit** is now a live intermediate commit and still references the old nodes in storage. Until GC sweeps it, `(d/commit-as-db conn <pre-purge-uuid>)` still sees the purged data.
 3. `d/gc-storage` **with a grace-period cutoff** old enough to drop the pre-purge commit physically evicts those nodes from konserve.
 
+With shared writers, the default, step 3 spares everything written in the last 15 minutes whatever the cutoff, so run it later than that (see [`:min-age-ms`](#where-to-run-gc)).
+
 So the erasure recipe is **purge + cutoff-GC**, not purge alone. Plain `d/gc-storage` (no cutoff) only reclaims storage from deleted branches and leaves intermediate commits intact — useful as routine maintenance, but not as the eviction step for erasure.
 
 For multi-branch databases, purge on every branch that holds the datom; for how secondary indices participate, see [Secondary indices: purge propagation](./secondary-indices.md#purge-propagation).

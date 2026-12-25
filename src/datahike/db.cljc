@@ -249,30 +249,43 @@
               (contains? filtered-tx-ids
                          (datom-tx d))))))
 
-(defn- time-selected-datoms [db context datoms time-xform xform live?]
+(defn- index-order
+  "The order of the datoms of an index, in a view too. `descending?` reverses it."
+  [index-type descending?]
+  (let [cmp (dd/index-type->cmp-quick index-type false)]
+    (if descending? (fn [a b] (cmp b a)) cmp)))
+
+(defn- time-selected-datoms
+  "Assembling a view groups the datoms by [e a] and loses their order. `order`,
+   a comparator or nil if the caller needs none, restores it before `xform`,
+   which may stop at a limit."
+  [db context datoms time-xform xform live? order]
   (if (dbi/context-historical? context)
     (into [] (dbi/nil-comp time-xform xform) datoms)
-    (->> datoms
-         (transduce time-xform
-                    (group-by-step (fn [^Datom d] [(.-e d) (.-a d)])))
-         (into [] (dbi/nil-comp (assemble-datoms-xform db live?) xform)))))
+    (let [groups (transduce time-xform
+                            (group-by-step (fn [^Datom d] [(.-e d) (.-a d)]))
+                            datoms)
+          assemble (assemble-datoms-xform db live?)]
+      (if order
+        (into [] (or xform identity) (sort order (into [] assemble groups)))
+        (into [] (dbi/nil-comp assemble xform) groups)))))
 
 (defn post-process-datoms
-  "`added`, when given, keeps the datoms of an ASSEMBLED view (as-of, since)
-   whose flag equals it. It runs after assembly and before the context's own
-   transform, which may turn datoms into rows of the caller's choosing."
-  ([datoms db context] (post-process-datoms datoms db context nil))
-  ([datoms db context added]
-   (let [xform (dbi/context-xform context)
-         xform (if (some? added)
-                 (dbi/nil-comp (filter (fn [d] (= (boolean added) (boolean (datom-added d))))) xform)
-                 xform)
+  "`slot-xform`, when given, selects from the datoms of an ASSEMBLED view (as-of,
+   since), see `assembled-slots-xform`. It runs after assembly and before the
+   context's own transform, which may turn datoms into rows of the caller's
+   choosing. `order` is for a caller that promises the order of an index, see
+   `index-order`: without it the datoms of an assembled view come in any order."
+  ([datoms db context] (post-process-datoms datoms db context nil nil))
+  ([datoms db context slot-xform] (post-process-datoms datoms db context slot-xform nil))
+  ([datoms db context slot-xform order]
+   (let [xform (dbi/nil-comp slot-xform (dbi/context-xform context))
          time-pred (dbi/context-time-pred context)]
      (cond
 
        time-pred
        (time-selected-datoms db context datoms (temporal-datom-filter datoms time-pred db)
-                             xform live-now?)
+                             xform live-now? order)
 
        xform (into [] xform datoms)
 
@@ -351,30 +364,43 @@
     true dbs/temporal-search
     false dbs/search-current-indices))
 
-(defn- added-after-assembly?
+(defn- assembled-view?
   "An as-of or since view is ASSEMBLED from the temporal index: the datoms of
-   an entity's attribute are reduced to what the view holds. A pattern's
-   `added` slot has to be compared with that result. Filtering the raw datoms
-   first removed the retractions the assembly needs, so `[?e :a 9 _ true]`
-   answered with a value the view no longer contains."
-  [pattern context]
-  (and (boolean? (nth pattern 4 nil))
-       (some? (dbi/context-time-pred context))
+   an entity's attribute are reduced to what the view holds. The assembly needs
+   all of them. A lookup that takes only those of one transaction, or only the
+   assertions, hides the later retraction of a value, and the view then seems to
+   hold it still."
+  [context]
+  (and (some? (dbi/context-time-pred context))
        (not (dbi/context-historical? context))))
 
+(defn- assembled-slots-xform
+  "Select by the transaction and `added` slot of a pattern after the assembly.
+   A symbol in the transaction slot is a variable that the caller joins on."
+  [tx added]
+  (dbi/nil-comp
+   (when (and (some? tx) (not (symbol? tx)))
+     (filter (fn [d] (= tx (datom-tx d)))))
+   (when (boolean? added)
+     (filter (fn [d] (= added (boolean (datom-added d))))))))
+
+(defn- contextual-lookup
+  "Run `search` with `pattern`. For an assembled view its transaction and `added`
+   slots are left open in the search and applied to the result."
+  [db pattern context search]
+  (let [[_ _ _ tx added] pattern]
+    (if (and (assembled-view? context) (or tx (boolean? added)))
+      (post-process-datoms (search (assoc (vec pattern) 3 nil 4 (when-not (boolean? added) added)))
+                           db context (assembled-slots-xform tx added))
+      (post-process-datoms (search pattern) db context))))
+
 (defn contextual-search [db pattern context]
-  (if (added-after-assembly? pattern context)
-    (post-process-datoms ((contextual-search-fn context) db (assoc (vec pattern) 4 nil))
-                         db context (nth pattern 4))
-    (-> ((contextual-search-fn context) db pattern)
-        (post-process-datoms db context))))
+  (contextual-lookup db pattern context
+                     (fn [pattern] ((contextual-search-fn context) db pattern))))
 
 (defn contextual-batch-search [db pattern-mask batch-fn context]
-  (if (added-after-assembly? pattern-mask context)
-    (post-process-datoms ((contextual-search-fn context) db (assoc (vec pattern-mask) 4 nil) batch-fn)
-                         db context (nth pattern-mask 4))
-    (-> ((contextual-search-fn context) db pattern-mask batch-fn)
-        (post-process-datoms db context))))
+  (contextual-lookup db pattern-mask context
+                     (fn [mask] ((contextual-search-fn context) db mask batch-fn))))
 
 (defn- current-datoms [db index-type cs #?@(:cljs [opts])]
   (di/-slice (get db index-type)
@@ -424,7 +450,8 @@
                 live (delay (into {} (map (juxt identity datom-tx)) current))]
             (time-selected-datoms db context rows
                                   (comp check-xf (filter #(contains? txs (datom-tx %))))
-                                  xf (fn [_ d] (= (datom-tx d) (get @live d)))))
+                                  xf (fn [_ d] (= (datom-tx d) (get @live d)))
+                                  (index-order index false)))
           (into [] (dbi/nil-comp check-xf xf) rows))))))
 
 #?(:cljs
@@ -465,15 +492,30 @@
          :else (collect-slice (get db index) index from to opts
                               (dbi/nil-comp check-xf (dbi/context-xform context)))))))
 
+(defn- context-selecting
+  "`context` with `xform` run on the visible datoms, before what the caller does
+   with them: a limit counts only the datoms that pass."
+  [context xform]
+  (cond-> (update context :xform #(dbi/nil-comp xform %))
+    (::dbi/output-xf context) (update ::dbi/output-xf #(dbi/nil-comp xform %))))
+
+(defn- without-tx-component [cs]
+  (vec (take 3 cs)))
+
 (defn contextual-datoms [db index-type cs context]
-  (cond
-    #?@(:cljs [(::dbi/read-opts context) (read-slice db index-type cs context)])
-    :else
-    (post-process-datoms
-     (if (dbi/context-temporal? context)
-       (dbu/temporal-datoms db index-type cs)
-       (current-datoms db index-type cs #?@(:cljs [{:sync? true}])))
-     db context)))
+  (let [tx (when (assembled-view? context) (nth cs 3 nil))
+        context (if tx
+                  (context-selecting context (assembled-slots-xform (dbu/entid-some db tx) nil))
+                  context)
+        cs (if tx (without-tx-component cs) cs)]
+    (cond
+      #?@(:cljs [(::dbi/read-opts context) (read-slice db index-type cs context)])
+      :else
+      (post-process-datoms
+       (if (dbi/context-temporal? context)
+         (dbu/temporal-datoms db index-type cs)
+         (current-datoms db index-type cs #?@(:cljs [{:sync? true}])))
+       db context nil (index-order index-type false)))))
 
 (defn contextual-seek-datoms [db index-type cs context]
   (-> (case (dbi/context-temporal? context)
@@ -482,7 +524,7 @@
                          (dbu/components->pattern db index-type cs e0 tx0)
                          (datom emax nil nil txmax)
                          index-type))
-      (post-process-datoms db context)))
+      (post-process-datoms db context nil (index-order index-type false))))
 
 (defn contextual-rseek-datoms
   "Datoms <= the components pattern, DESCENDING to the beginning of the
@@ -492,13 +534,26 @@
    reversed a realized vector: wrong direction per its own docstring,
    and O(everything after cs) on lazy konserve-backed indexes."
   [db index-type cs context]
-  (-> (case (dbi/context-temporal? context)
-        true (dbs/temporal-rseek-datoms db index-type cs)
-        false (di/-rslice (get db index-type)
-                          (dbu/components->pattern db index-type cs emax txmax)
-                          (datom e0 nil nil tx0)
-                          index-type))
-      (post-process-datoms db context)))
+  (let [tx? (and (assembled-view? context) (some? (nth cs 3 nil)))
+        ^Datom start (when tx? (dbu/components->pattern db index-type cs emax txmax))
+        ;; the seek starts at a transaction, but a retraction after it decides
+        ;; whether the view holds the value
+        context (if tx?
+                  (context-selecting context
+                                     (remove (fn [^Datom d]
+                                               (and (= (.-e d) (.-e start))
+                                                    (= (.-a d) (.-a start))
+                                                    (= (.-v d) (.-v start))
+                                                    (> (datom-tx d) (datom-tx start))))))
+                  context)
+        cs (if tx? (without-tx-component cs) cs)]
+    (-> (case (dbi/context-temporal? context)
+          true (dbs/temporal-rseek-datoms db index-type cs)
+          false (di/-rslice (get db index-type)
+                            (dbu/components->pattern db index-type cs emax txmax)
+                            (datom e0 nil nil tx0)
+                            index-type))
+        (post-process-datoms db context nil (index-order index-type true)))))
 
 (defn contextual-index-range [db avet attr start end context]
   (let [temporal? (dbi/context-temporal? context)
@@ -517,7 +572,7 @@
                      (dbu/resolve-datom db nil attr start nil e0 tx0)
                      (dbu/resolve-datom db nil attr end nil emax txmax)
                      :avet)))
-        (post-process-datoms db context))))
+        (post-process-datoms db context nil (index-order :avet false)))))
 
 (defn deeper-index-range [origin-db db attr start end context]
   (dbi/-index-range origin-db

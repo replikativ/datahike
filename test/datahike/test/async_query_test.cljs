@@ -316,7 +316,11 @@
 (deftest-async physical-read-routes
   (let [db (graph)
         snapshot (cold/snapshot-db! db)
-        join '[:find ?n :where [?e :code "B"] [?e :name ?n]]]
+        join '[:find ?n :where [?e :code "B"] [?e :name ?n]]
+        friends-of-friends '[:find ?e ?n :in $ % :where [?e :code "A"] (steps ?e ?n)]
+        friend-counts '[[(far ?a ?b (min ?n)) [?a :friend ?b] [(identity 1) ?n]]
+                        [(far ?a ?b (min ?n)) (far ?a ?c ?m) [?c :friend ?b] [(inc ?m) ?n]]
+                        [(steps ?a (max ?n)) (far ?a _ ?n)]]]
     (doseq [[query args expected routes]
             [[join [] #{["Beth"]} [:planned]]
              [join [] #{["Beth"]} [:planner-disabled]]
@@ -326,6 +330,8 @@
                  [(reach ?a ?b) [?a :friend ?c] (reach ?c ?b)]]]
               #{[1] [2]} [:unsupported-plan]]
              ['[:find ?e :in $ % :where (reach 1 ?e)] [reach-rules] #{[1] [2] [3]} [:planned]]
+             [friends-of-friends [friend-counts] #{[1 2]} [:planned]]
+             [friends-of-friends [friend-counts] #{[1 2]} [:planner-disabled]]
              ['[:find ?n :where [?e :code "B"] [(q [:find ?x . :where [1 :name ?x]] $) ?n]] [] #{["Ada"]} [:relational :planned]]]
             cold? [false true]]
       (let [seen (atom [])
@@ -646,7 +652,7 @@
                   (cold/run (run reader {})))
         cancel (atom false)
         paused (cold/restore-db snapshot (fn [_ node] (a/go (reset! cancel true) node)))]
-    (is (= :rule-inputs (-> (<! limited) :error ex-data :operator)))
+    (is (= :recursive-rule (-> (<! limited) :error ex-data :operator)))
     (is (true? (-> (<! (cold/run (run paused {:cancel cancel}))) :error ex-data :datahike/canceled)))
     (is (= 6 (count (:value (<! (cold/run (run reader {})))))))))
 
@@ -703,7 +709,7 @@
                                 (fn [request node]
                                   (a/go (if (and (eavt-leaf? snapshot request) (= 2 (swap! leaves inc)))
                                           (ex-info "late frontier" {:error ::late}) node))))]
-    (is (= :rule-inputs (-> (<! limited) :error ex-data :operator)))
+    (is (= :recursive-rule (-> (<! limited) :error ex-data :operator)))
     (is (= ::late (-> (<! (run failed)) :error ex-data :error)))
     (is (= 2 @leaves))
     (is (= #{:eavt} (set (map first @(:reads failed)))))))
