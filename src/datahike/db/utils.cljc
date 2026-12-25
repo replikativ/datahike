@@ -26,6 +26,36 @@
     (dbi/ident-for db attr :error-on-missing)
     attr))
 
+(defn vt-mode-attr?
+  "True when a covering secondary index is in valid-time (SCD2) mode — i.e. keys
+   on more than `[e a v]`.
+
+   For such an attribute a re-assertion is NOT redundant: an `IValidTimeAware`
+   adapter stores SCD2 rows keyed by (entity, valid-time window), and
+   `update-secondary-indices` hands it the in-progress tx's `:tx-meta`. The same
+   `[e a v]` under a new `:db.valid/from` is a new version — the row it opens
+   has to carry every column, including the ones whose values did not change.
+
+   Reproducing that from the no-op path is not merely a matter of re-emitting
+   the events: the stratum adapter builds each new row solely from the
+   assertions it receives during the transaction (`pending-adds`, stratum.clj),
+   with no merge from the previous row, so a suppressed restatement leaves that
+   column nil. The full write runs for these attributes and is reported — which
+   is the same rule as everywhere else, since for them the write really happens.
+
+   The question is about how the index STORES, so it is answered from the
+   schema. `IValidTimeAware` is a different property — a query capability, and
+   an optional one: `secondary.cljc` says non-implementers stay correct via a
+   generic post-hoc filter, while `-native-valid-time?` lets a persistent
+   adapter instance opt into native query pushdown. Mid-transaction
+   `:secondary-indices` holds a `TransientStratumIndex`, which does not expose
+   that query protocol, so `sec/vt-aware?` would answer false exactly when this
+   storage-layout question is asked."
+  [db attr]
+  (boolean
+   (some #(get-in db [:schema % :db.secondary/config :valid-time])
+         (get-in db [:rschema :db.secondary/index (attr-ident db attr)]))))
+
 (defn #?@(:clj [^Boolean is-attr?]
           :cljs [^boolean is-attr?]) [db attr property]
   (contains? (dbi/-attrs-by db property) (attr-ident db attr)))
@@ -257,14 +287,13 @@
        (not (or (ds/meta-attr? a-ident) (ds/schema-attr? a-ident) (ds/entity-spec-attr? a-ident)
                 (ds/secondary-index-attr? a-ident) (ds/reference-attr? a-ident)))))
 
-#?(:cljs
-   (defn read-attribute
-     "A forward lookup of an undeclared attribute is a miss. Never pass
-      nil as a slice component, where it would mean every attribute."
-     [db ident]
-     (when (or (not (requires-declaration? db ident))
-               (contains? (:db/ident (dbi/-rschema db)) ident))
-       (attr-ref-or-ident db ident))))
+(defn read-attribute
+  "A forward lookup of an undeclared attribute is a miss. Never pass
+   nil as a slice component, where it would mean every attribute."
+  [db ident]
+  (when (or (not (requires-declaration? db ident))
+            (contains? (:db/ident (dbi/-rschema db)) ident))
+    (attr-ref-or-ident db ident)))
 
 (defn validate-attr-ident [a-ident at db]
   (when-not (ident-name? a-ident)
@@ -281,7 +310,12 @@
       (log/raise "No schema found in db."
                  {:error :transact/schema :attribute a-ident :context at}))))
 
-(defn resolve-datom [db e a v t default-e default-tx]
+(defn resolve-datom
+  "A bound of an index slice; `default-tx` is `tx0` for the lower one. A lower
+   bound with a given transaction is a retraction: a history sorts it before the
+   assertion of the same value in the same transaction, so an assertion as the
+   bound leaves it out."
+  [db e a v t default-e default-tx]
   (let [{a-ident :ident a-db :ref} (attr-info db a :allow-missing)]
     (when a-ident (validate-attr-ident a-ident (list 'resolve-datom 'db e a v t) db))
     (datom
@@ -290,7 +324,8 @@
      (if (and (some? v) (ref? db a-ident))                  ;; v
        (entid-strict db v)
        v)
-     (or (entid-some db t) default-tx))))                   ;; t
+     (or (entid-some db t) default-tx)                      ;; t
+     (or (nil? t) (not= tx0 default-tx)))))                 ;; added
 
 (defn components->pattern [db index [c0 c1 c2 c3] default-e default-tx]
   (case index

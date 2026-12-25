@@ -26,12 +26,21 @@
    [datahike.oracle :as o]
    [datahike.query :as q]))
 
-(def ^:private num-cases
+(def num-cases
   ;; 3000: the fixed JVM/db setup dominates the cost (100 cases ≈ 8.7s,
   ;; 3000 ≈ 23s — ~5ms marginal per case once warm), and every distinct
   ;; divergence the 30k-seed hunts found surfaced within the first ~2600
   ;; seeds — 3000 encloses the observed discovery zone with margin.
   (or (some-> (System/getenv "DATAHIKE_DIFF_CASES") parse-long) 3000))
+
+(def seed
+  "Fixed, so that a run is repeatable. DATAHIKE_DIFF_SEED gives another one, or
+   \"random\" for one per run, which is printed to repeat a failure with."
+  (let [given (System/getenv "DATAHIKE_DIFF_SEED")]
+    (if (= "random" given)
+      (doto (System/currentTimeMillis)
+        (->> (println "Generated queries: repeat this run with DATAHIKE_DIFF_SEED =")))
+      (or (some-> given parse-long) 1721160000042))))
 
 ;; One shared db for all cases — content exercises card-one/card-many, refs,
 ;; missing attributes (for get-else), keyword values (for or-branches) and a
@@ -222,7 +231,10 @@
    :shuffle-seed (gen/choose 0 1000)
    :shuffle?  gen/boolean
    :temporal  (gen/frequency [[6 (gen/return :none)]
-                              [2 (gen/return :as-of)]
+                              [1 (gen/return :as-of)]
+                              ;; views that leave something out
+                              [1 (gen/return :as-of-earlier)]
+                              [1 (gen/return :since)]
                               [1 (gen/return :history)]])
    :in-coll?  gen/boolean                                    ;; bind ?e via :in [?e ...]
    ;; ---------------------------------------------------------------------
@@ -575,6 +587,8 @@
   (case temporal
     :none db
     :as-of (d/as-of db (:max-tx db))
+    :as-of-earlier (d/as-of db (dec (:max-tx db)))
+    :since (d/since db (dec (:max-tx db)))
     :history (d/history db)))
 
 ;; ---------------------------------------------------------------------------
@@ -642,6 +656,17 @@
 
 (def ^:private oracle-known (atom {}))
 
+(defn- rounded
+  "`answer` with doubles to 12 digits. The oracle sums and divides naively, so an
+   average of it may miss the last digit that the engines have right."
+  [answer]
+  (clojure.walk/postwalk
+   (fn [x]
+     (if (and (double? x) (not (Double/isNaN x)) (not (Double/isInfinite x)))
+       (.doubleValue (.round (bigdec x) (java.math.MathContext. 12)))
+       x))
+   answer))
+
 (defn- check-oracle!
   "Compare the oracle against the engines' agreed answer. Returns true unless
    strict mode has found a real disagreement."
@@ -654,7 +679,7 @@
           (not= base planner))
     (do (swap! oracle-stats update :skipped inc) true)
     (let [_ (swap! oracle-stats update :checked inc)
-          agree? (= base oracle)
+          agree? (or (= base oracle) (= (rounded base) (rounded oracle)))
           ;; `:kind` restricts what an allowlist entry is allowed to excuse. An
           ;; entry that documents a RAISE cannot also explain a wrong shared
           ;; ANSWER: here both engines returned values and agreed, so the
@@ -686,9 +711,12 @@
           true)))))
 
 (defspec base-and-planner-agree-on-generated-queries
-  {:num-tests num-cases :seed 1721160000042}
+  {:num-tests num-cases :seed seed}
   (prop/for-all [spec gen-spec]
-                (let [[query0 args opts0] (build-query spec)
+                (let [;; The since view has no :uid, so a lookup ref names nothing:
+                      ;; both engines raise, where the oracle finds no rows.
+                      spec (cond-> spec (= :since (:temporal spec)) (assoc :in-lookup? false))
+                      [query0 args opts0] (build-query spec)
                       ;; The two axes must not overlap. Rebinding is a KNOWN
                       ;; broken class whose wrong answer is itself hash-order
                       ;; dependent (an overwrite's winner depends on var order),
@@ -960,7 +988,7 @@
                             [(q [(quote ?e) a (quote ?v)] [(quote ?e) b (quote ?v)]) []]))))
 
 (defspec array-values-are-values
-  {:num-tests (max 200 (quot num-cases 6)) :seed 1721160000042}
+  {:num-tests (max 200 (quot num-cases 6)) :seed seed}
   (prop/for-all [spec gen-array-spec]
                 (let [[query args] (build-array-query spec)
                       db @test-db-arrays
@@ -984,3 +1012,173 @@
                                 "  query:   " (pr-str query) "\n"
                                 "  engines: " (pr-str base) "\n"
                                 "  oracle:  " (pr-str oracle))))))))
+;; ---------------------------------------------------------------------------
+;; Axis: WHICH SLOT JOINS TWO ENTITY GROUPS.
+;;
+;; Every join above goes through an entity or a value. A pattern has five slots,
+;; and a variable shared by two groups may stand in any of them, as the driving
+;; pattern of its group or as a further one: `[?p :content _ ?tx]` beside
+;; `[?r :pub ?c ?tx]`, or an attribute or `added` variable. The clause order and
+;; the :find vector decide which group produces the join values and whether its
+;; tuples are kept, so both vary independently of the patterns.
+
+(defonce ^:private test-dbs-slots
+  (delay
+    (let [cfg {:store {:backend :memory :id (random-uuid)}
+               :schema-flexibility :write :keep-history? true}
+          _ (d/create-database cfg)
+          conn (d/connect cfg)
+          tx! (fn [tx-data] (:max-tx (:db-after (d/transact conn tx-data))))
+          _ (tx! [{:db/ident :k :db/valueType :db.type/string :db/cardinality :db.cardinality/one
+                   :db/unique :db.unique/identity}
+                  {:db/ident :i :db/valueType :db.type/long :db/cardinality :db.cardinality/one :db/index true}
+                  {:db/ident :s :db/valueType :db.type/long :db/cardinality :db.cardinality/one}
+                  {:db/ident :m :db/valueType :db.type/long :db/cardinality :db.cardinality/many}
+                  {:db/ident :r :db/valueType :db.type/ref :db/cardinality :db.cardinality/one}
+                  ;; points at transactions, so ?tx can also be a value
+                  {:db/ident :at :db/valueType :db.type/ref :db/cardinality :db.cardinality/one}
+                  {:db/ident :b :db/valueType :db.type/boolean :db/cardinality :db.cardinality/one}])
+          t1 (tx! [{:k "a" :i 1 :s 1 :m [1 2] :b true} {:k "b" :i 2 :s 1 :b false}])
+          t2 (tx! [{:k "c" :i 1 :s 3 :m [2 3] :r [:k "a"] :at t1 :b true} {:k "a" :s 2}])
+          t3 (tx! [{:k "d" :i 3 :r [:k "b"] :at t2} [:db/retract [:k "a"] :m 1]
+                   {:k "b" :r [:k "c"] :s 3}])
+          _ (tx! [{:k "e" :i 2 :s 2 :m [1] :at t3} {:k "c" :s 1 :at t2 :b false} {:k "a" :r [:k "e"]}])
+          db @conn]
+      {:txs [t1 t2 t3]
+       :current db
+       :history (d/history db)
+       :as-of (d/as-of db t3)
+       :since (d/since db t1)})))
+
+(def ^:private gen-slot-query
+  (gen/let [view (gen/elements [:current :current :history :as-of :since])
+            entities (gen/elements '[[?a ?b] [?a ?b ?c]])
+            patterns (apply gen/tuple
+                            (for [e entities]
+                              (gen/vector
+                               (gen/let [a (gen/frequency [[9 (gen/elements [:k :i :s :m :r :at :b])]
+                                                           [1 (gen/return '?at)]])
+                                         v (gen/frequency [[4 (gen/return '_)]
+                                                           [2 (gen/return (symbol (str e "v")))]
+                                                           [2 (gen/return '?x)]
+                                                           [2 (gen/return (case a :r '?a :at '?tx :b '?op '?x))]])
+                                         tx (gen/frequency [[2 (gen/return '_)]
+                                                            [3 (gen/return '?tx)]
+                                                            [1 (gen/return (symbol (str e "t")))]])
+                                         added (gen/frequency [[5 (gen/return '_)]
+                                                               [2 (gen/return '?op)]])]
+                                 [e a v tx added])
+                               1 2)))
+            clauses (gen/shuffle (vec (distinct (apply concat patterns))))
+            vars (gen/shuffle (vec (distinct (filter #(= \? (first (name %))) (apply concat clauses)))))
+            n-find (gen/choose 1 2)
+            input (gen/elements [nil nil nil :scalar :coll])]
+    {:find (vec (take n-find vars)) :clauses clauses :view view
+     :input (when (some #{'?tx} vars) input)}))
+
+(defspec groups-join-through-any-slot
+  {:num-tests (max 200 (quot num-cases 2)) :seed seed}
+  (prop/for-all [{:keys [find clauses view input]} gen-slot-query]
+                (let [{:keys [txs] :as dbs} @test-dbs-slots
+                      db (get dbs view)
+                      query (vec (concat [:find] find
+                                         (case input :scalar '[:in $ ?tx] :coll '[:in $ [?tx ...]] nil)
+                                         [:where] clauses))
+                      args (case input :scalar [(first txs)] :coll [(subvec txs 0 2)] [])
+                      oracle (run-oracle query db args)
+                      planner (run-engine false query db args {})
+                      base (run-engine true query db args {})]
+                  (and (is (set? oracle) (str "the oracle has no answer for " (pr-str query)))
+                       (is (= oracle planner)
+                           (str "the planner is wrong on " (pr-str query) " args " (pr-str args)
+                                " view " view
+                                "\n  oracle:  " (pr-str oracle)
+                                "\n  planner: " (pr-str planner)))
+                       (is (= oracle base)
+                           (str "the relational engine is wrong on " (pr-str query)
+                                " args " (pr-str args) " view " view))))))
+
+;; ---------------------------------------------------------------------------
+;; Axis: A PREDICATE ON A JOIN VALUE, WITH THE VALUE OPTIONALLY FROM :in.
+;;
+;; A predicate on an indexed value changes the index and the bounds of the scan,
+;; and an input takes the place of the variable the predicate is on. Neither
+;; happens in the queries of `groups-join-through-any-slot`.
+
+(def ^:private gen-slot-predicate
+  (gen/let [{:keys [clauses view]} gen-slot-query
+            driver (gen/elements '[[?a :i ?x _ _] [?a :i ?av _ _] [?b :i ?x _ _]])
+            clauses (gen/shuffle (vec (distinct (cons driver clauses))))
+            ops (gen/vector (gen/tuple (gen/elements '[> >= < <= = not=]) (gen/choose 0 4) gen/boolean) 1 2)
+            input (gen/frequency [[2 (gen/return nil)] [2 (gen/choose 0 4)] [1 (gen/return [1 2 9])]])
+            pick (gen/shuffle '[?a ?b ?c ?tx ?av ?bv ?x])
+            n-find (gen/choose 1 2)]
+    (let [v (nth driver 2)
+          find (vec (take n-find (filter (set (mapcat identity clauses)) pick)))]
+      {:query (vec (concat [:find] find
+                           (cond (vector? input) [:in '$ [v '...]] input [:in '$ v])
+                           [:where] clauses
+                           (for [[op n flip?] ops] [(if flip? (list op n v) (list op v n))])))
+       :args (if input [input] [])
+       ;; a slot of another type holds the same variable: comparing it raises,
+       ;; and which rows reach the predicate depends on the plan
+       :typed? (every? (fn [[e a value tx added]]
+                         (and (not-any? #{v} [e a tx added])
+                              (or (not= v value) (contains? #{:i :s :m :r :at} a))))
+                       clauses)
+       :view view})))
+
+(defspec predicates-and-inputs-on-a-join-value
+  {:num-tests (max 200 (quot num-cases 2)) :seed seed}
+  (prop/for-all [{:keys [query args view]} (gen/such-that :typed? gen-slot-predicate 100)]
+                (let [db (get @test-dbs-slots view)
+                      oracle (run-oracle query db args)]
+                  (and (is (set? oracle) (str "the oracle has no answer for " (pr-str query)))
+                       (every? (fn [[engine base?]]
+                                 (let [answer (run-engine base? query db args {})]
+                                   (is (= oracle answer)
+                                       (str engine " is wrong on " (pr-str query) " args " (pr-str args)
+                                            " view " view
+                                            "\n  oracle: " (pr-str oracle)
+                                            "\n  answer: " (pr-str answer)))))
+                               {"the planner" false "the relational engine" true})))))
+
+;; ---------------------------------------------------------------------------
+;; Axis: AN AGGREGATE OVER PATTERNS THAT :find DOES NOT SHOW.
+;;
+;; An aggregate is over the distinct rows of the :find variables. The patterns
+;; may match more often than that: a blank or unused value of a cardinality-many
+;; attribute, an attribute variable, a transaction. The generator above never
+;; aggregates, and the aggregates elsewhere are over patterns whose variables
+;; are all in :find.
+
+(def ^:private gen-slot-aggregate
+  (gen/let [{:keys [clauses view]} gen-slot-query
+            op (gen/elements '[count count-distinct sum min max])
+            pick (gen/shuffle '[?a ?b ?c ?x ?av ?bv ?tx])
+            n-group (gen/choose 0 2)]
+    (let [used (set (mapcat identity clauses))
+          ;; compared and added up, so numbers only
+          number? (fn [v] (or (contains? '#{?a ?b ?c ?tx} v)
+                              (every? (fn [[_ a value]] (or (not= v value) (contains? #{:i :s :m :r :at} a)))
+                                      clauses)))
+          [over & more] (filter used pick)
+          over (if (and (contains? '#{sum min max} op) (not (number? over)))
+                 (first (filter used '[?a ?b ?c]))
+                 over)]
+      {:query (vec (concat [:find] (take n-group (remove #{over} more)) [(list op over)]
+                           [:where] clauses))
+       :view view})))
+
+(defspec aggregates-are-over-the-answer-set
+  {:num-tests (max 200 (quot num-cases 2)) :seed seed}
+  (prop/for-all [{:keys [query view]} gen-slot-aggregate]
+                (let [db (get @test-dbs-slots view)
+                      rows #(if (coll? %) (set %) %)
+                      oracle (run-oracle query db [])
+                      planner (run-engine false query db [] {})]
+                  (and (is (coll? oracle) (str "the oracle has no answer for " (pr-str query)))
+                       (is (= (rows oracle) (rows planner))
+                           (str "the planner is wrong on " (pr-str query) " view " view
+                                "\n  oracle:  " (pr-str oracle)
+                                "\n  planner: " (pr-str planner)))))))

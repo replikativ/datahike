@@ -504,6 +504,18 @@
   (-persistent! [this]
     "Freeze the transient index back to a persistent/immutable instance."))
 
+(defprotocol ISecondaryPurge
+  "Optional protocol of an index, or its transient, that keeps a value after it
+   was retracted or replaced: rows of a past window, a dictionary of the values
+   a column held. A retraction ends a value there and does not erase it, so
+   erasing is an operation of its own. An index without this protocol gets a
+   purge of a current value as a retraction."
+
+  (-purge! [this tx-report]
+    "Erase the value of the `:datom` in `tx-report` (see `-transact!`) from every
+     row of its entity and attribute, past and current. Called when the primary
+     indexes hold no assertion of that value any more. Mutates a transient."))
+
 (defprotocol IDurableSecondaryTransient
   "Internal capability of a transaction-local mutable view whose
    `ITransientSecondaryIndex/-persistent!` result is a durable secondary.

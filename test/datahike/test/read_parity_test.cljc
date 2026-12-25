@@ -97,12 +97,11 @@
     (is (true? (<! (check-reads (fixture) cases))))
     #?(:cljs
        (let [snapshot (cold/snapshot-db! (fixture))]
-         (doseq [[[query expected rules] indexes] (map vector cases [#{:eavt} #{:eavt} #{:eavt}
-                                                                     #{:eavt :aevt} #{:eavt :aevt} #{:aevt :avet}])]
+         (doseq [[query expected rules] cases]
            (let [{:keys [db reads]} (cold/restore-db snapshot)
                  result (<! (cold/run (d/q {:query query :args [db rules] :sync? false})))]
              (is (= expected (:value result)) (pr-str [query result]))
-             (is (= indexes (set (map first @reads))) (pr-str [query indexes rules]))))))))
+             (is (= #{:eavt} (set (map first @reads))) (pr-str [query rules]))))))))
 
 (deftest-async dependent-scans
   (is (true? (<! (check-reads (graph)
