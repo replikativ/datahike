@@ -27,6 +27,7 @@
    [datahike.constants :as const]
    [datahike.query.cancel :as qcancel]
    [datahike.query.resource :as resource]
+   [datahike.query.rule-graph :as rule-graph]
    [datahike.query.rule-table :as rule-table]
    [datahike.query.relation :as rel]
    [datahike.query.ir :as ir]
@@ -2044,7 +2045,7 @@
          (instance? RulesVar (:variable binding)))
     ;; Merge user-supplied rules over the built-ins so consumers can
     ;; redefine `valid-at` etc. if they need to.
-    (let [rules (merge (:rules context) (parse-rules value))]
+    (let [rules (rule-graph/lift-nested-recursion (merge (:rules context) (parse-rules value)))]
       (assoc context :rules rules ::tabled-rules (rule-table/tabled-rule-predicate rules)))
     (and (instance? BindScalar binding)
          (instance? Variable (:variable binding)))

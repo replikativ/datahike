@@ -9,22 +9,6 @@
             [datahike.query.relation :as rel]
             [datahike.query.resource :as resource]))
 
-(defn- called-rules
-  "The rules that `form` calls at any depth."
-  [rules form]
-  (into #{} (comp (filter sequential?) (map first) (filter #(contains? rules %)))
-        (tree-seq sequential? seq form)))
-
-(defn- reaches?
-  "Can evaluating `form` call a rule of `group`?"
-  [rules group form]
-  (loop [todo (called-rules rules form), seen #{}]
-    (if-let [r (first todo)]
-      (or (contains? group r)
-          (let [seen (conj seen r)]
-            (recur (into (disj todo r) (remove seen) (called-rules rules (rules r))) seen)))
-      false)))
-
 (defn- form-vars [form]
   (into #{} (filter analyze/free-var?) (tree-seq sequential? seq form)))
 
@@ -58,7 +42,7 @@
   (let [params (analyze/rule-params head)
         bound (into (set (analyze/required-rule-params head)) (mapcat #(output-vars rules %)) body)]
     (letfn [(call? [clause] (contains? rules (first clause)))
-            (outside? [clause] (not (reaches? rules group clause)))
+            (outside? [clause] (not (graph/reaches? rules group clause)))
             (yields-stored? [clause]
               (if (call? clause)
                 (supported? (first clause))
