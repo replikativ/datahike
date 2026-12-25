@@ -13,17 +13,17 @@ When something is added, it's typically marked *Experimental*. When the API cont
   `:store-config` and their store; older versions of Datahike cannot open a database
   with the new kind. See
   [Vector Similarity with Proximum](doc/secondary-indices.md#vector-similarity-with-proximum).
-  Needs Proximum 0.1.51. (0.8.NNNN, [#TODO])
+  Needs Proximum 0.1.51. (0.8.NNNN, [#1331])
 - **Purge erases vectors from a Proximum index** — a purged vector was no longer
   found, but stayed in the current index. Now a transaction with a purge rewrites the
   chunks that hold deleted or replaced vectors, which can take a while on a large
   index; other transactions are unchanged. Earlier commits keep the vector until
   `d/gc-storage` removes them. See
   [Purge propagation](doc/secondary-indices.md#purge-propagation).
-  (0.8.NNNN, [#TODO])
+  (0.8.NNNN, [#1331])
 - **A purge while a secondary index is being built reaches it as a purge** — it was
   recorded as an ordinary retraction. If an old value of an entity was purged during
-  the build, the finished index could lack its current one. (0.8.NNNN, [#TODO])
+  the build, the finished index could lack its current one. (0.8.NNNN, [#1331])
 
 - **Aggregates in rule heads** — `[(callers ?f (count ?g)) [?g :calls ?f]]` gives
   one row for each `?f`. `min` and `max` also work inside of a recursion, so
@@ -2283,6 +2283,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1327]: https://github.com/replikativ/datahike/pull/1327
 [#1328]: https://github.com/replikativ/datahike/pull/1328
 [#1329]: https://github.com/replikativ/datahike/pull/1329
+[#1331]: https://github.com/replikativ/datahike/pull/1331
 [#1299]: https://github.com/replikativ/datahike/pull/1299
 [#1298]: https://github.com/replikativ/datahike/pull/1298
 [#1291]: https://github.com/replikativ/datahike/pull/1291
