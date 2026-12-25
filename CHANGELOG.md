@@ -11,7 +11,7 @@ When something is added, it's typically marked *Experimental*. When the API cont
   `(dist ?a ?b (min ?km))` finds shortest distances, also in graphs with circles.
   The error `:query/unstratified-aggregate` tells where a rule uses such a value in a way
   that needs its final value. See
-  [Aggregates in rule heads](./doc/query-engine.md#aggregates-in-rule-heads). (0.8.NNNN)
+  [Aggregates in rule heads](./doc/query-engine.md#aggregates-in-rule-heads). (0.8.NNNN, [#1329])
 
 - **A recursion asks the rules it uses only for what it has found** — in
   `[(affected ?f ?n) (uses ?f ?via) (offers ?user ?via) (affected ?user ?n)]`, rules
@@ -2263,6 +2263,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1326]: https://github.com/replikativ/datahike/pull/1326
 [#1327]: https://github.com/replikativ/datahike/pull/1327
 [#1328]: https://github.com/replikativ/datahike/pull/1328
+[#1329]: https://github.com/replikativ/datahike/pull/1329
 [#1299]: https://github.com/replikativ/datahike/pull/1299
 [#1298]: https://github.com/replikativ/datahike/pull/1298
 [#1291]: https://github.com/replikativ/datahike/pull/1291
