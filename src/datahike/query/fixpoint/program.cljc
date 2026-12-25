@@ -481,10 +481,9 @@
 
 (defn- sideways
   "Order a body so that bindings flow from what is known. The order decides
-   which arguments a rule call receives, not how the joins are run. Where nothing
-   is known, a `recursive?` call comes first: every round starts from the rows
-   that the last one added to it."
-  [body bound supply recursive?]
+   which arguments a rule call receives, not how the joins are run. The atoms that
+   are `first?` come first."
+  [body bound supply first?]
   (loop [todo (vec body), bound bound, done []]
     (if (empty? todo)
       done
@@ -500,11 +499,28 @@
                         :seed -2
                         (:test :fn :not) -1
                         :db (cond all 0 (pos? n) 1 :else 4)
-                        :rule (cond (and (empty? bound) (recursive? a)) -3 all 0 (pos? n) 2 :else 3))))
+                        :rule (cond (first? a) -3 all 0 (pos? n) 2 :else 3))))
             ok (filterv ready? todo)
             _ (when (empty? ok) (decline "unbound argument" (mapv vars-of todo)))
             a (apply min-key score (rseq ok))]
         (recur (filterv #(not (identical? a %)) todo) (into bound (vars-of a)) (conj done a))))))
+
+(defn- from-itself
+  "The body of rule `p` in the order of `sideways`. If nothing is known, all rows
+   of `p` are derived anyway, so calling it costs nothing: it comes first where
+   that spares the body to call another rule for everything."
+  [p body known supply]
+  (let [itself? #(and (= :rule (:op %)) (= p (:name %)))
+        everything (fn [order]
+                     (count (second (reduce (fn [[bound found] a]
+                                              [(into bound (vars-of a))
+                                               (cond-> found (and (= :rule (:op a)) (not (itself? a)) (not-any? true? (bound-in a bound))) (conj a))])
+                                            [(set known) []] order))))
+        order (sideways body (set known) supply (constantly false))]
+    (if (or (seq known) (not-any? itself? body) (zero? (everything order)))
+      order
+      (let [other (sideways body #{} supply itself?)]
+        (if (< (everything other) (everything order)) other order)))))
 
 (defn- ask-of
   "The relation of argument values that rule `p` was asked for."
@@ -524,7 +540,6 @@
   "Rewrite for a goal: `{:rules {name branches} :facts {name rows} :goal atom}`."
   [prog goal {:keys [negated-full? full?]} full-preds]
   (let [supply (required prog true)
-        group (into {} (mapcat (fn [scc] (map #(vector % scc) scc))) (components prog))
         ;; not driven by what is known, except for what has to be
         undriven (fn [{:keys [name args]}] (mapv #(contains? (supply name) %) (range (count args))))
         out (volatile! {}) seen (volatile! {})
@@ -542,7 +557,7 @@
                   (doseq [{:keys [head body]} (prog p)]
                     (let [known (pick ad head)
                           start (when any? [{:op :rule :name (ask-of n) :args known}])]
-                      (loop [todo (sideways body (set known) supply #(contains? (group p) (:name %))), bound (set known), done (vec start)]
+                      (loop [todo (from-itself p body known supply), bound (set known), done (vec start)]
                         (if-let [a (first todo)]
                           (let [inner (if (= :not (:op a)) (:atom a) a)]
                             (if (= :rule (:op inner))
@@ -635,22 +650,61 @@
           (assoc prog :rules rules
                  :goal (assoc goal :name ans :args (filterv variable? (:args goal)))))))))
 
-(defn- pointless
-  "Rules asked for values that no known value leads to, directly or through the
-   rows of other rules. Following such demand derives nearly everything, once per
-   way of asking."
+(defn- fixed
+  "The arguments that rules are asked with which come straight from the goal, as
+   `[ask position]`. They have few values, whatever the rules find."
   [{:keys [rules adorned]}]
+  (loop [fixed (set (for [[n [_ ad]] adorned, i (range (count (filter true? ad)))] [(ask-of n) i]))]
+    (let [given (fn [{:keys [op name args]}]
+                  (case op
+                    :seed args
+                    :rule (keep-indexed (fn [i t] (when (fixed [name i]) t)) args)
+                    nil))
+          found (fn [i {:keys [head body]}]
+                  (let [t (nth head i)] (and (variable? t) (not-any? #{t} (mapcat given body)))))
+          less (into #{} (remove (fn [[a i]] (some (partial found i) (rules a)))) fixed)]
+      (if (= less fixed) fixed (recur less)))))
+
+(defn- pointless
+  "Rules asked for values that no known value leads to. Following such demand
+   derives nearly everything, once per way of asking.
+
+   What a recursion has found is worth asking for as well if it started from known
+   values. But it can be a lot, so only one column of it: pairs can be more than
+   the rows of the rule. And not where demand computes further values to ask for,
+   which need not end. `prog` has the rules as written."
+  [prog {:keys [rules adorned] :as asking}]
   (let [asks (into {} (keep (fn [[n [p ad]]] (when (some true? ad) [(ask-of n) p]))) adorned)
         known? (fn [a] (or (= :seed (:op a)) (some #(constant? %) (:args (if (= :not (:op a)) (:atom a) a)))))
-        wide (loop [wide #{}]
-               (let [more (into wide (for [[p bs] rules, b bs
-                                           :when (not-any? #(or (known? %) (and (= :rule (:op %)) (not (wide (:name %))))) (:body b))] p))]
-                 (if (= more wide) wide (recur more))))]
+        ;; the rules with a branch where nothing is known. `found?` tells whether
+        ;; rows of another rule are.
+        widen (fn [wide candidates found?]
+                (loop [wide wide]
+                  (let [known? (fn [n a] (or (known? a) (and (= :rule (:op a)) (not (wide (:name a))) (found? n (:name a)))))
+                        more (into wide (for [n candidates, {:keys [body]} (rules n) :when (not-any? (partial known? n) body)] n))]
+                    (if (= more wide) wide (recur more)))))
+        asked? (fn [_ q] (contains? asks q))
+        wide (widen #{} (keys asks) asked?)
+        wide (if (empty? wide)
+               wide
+               (let [scc-of (into {} (for [scc (components prog), p scc] [p scc]))
+                     called (update-vals prog #(into #{} (comp (mapcat (comp calls :body)) (map :name)) %))
+                     computes? (fn [p] (and (some (scc-of p) (called p))
+                                            (some #(= :fn (:op %)) (mapcat :body (mapcat prog (scc-of p))))))
+                     fixed (fixed asking)
+                     open (fn [ask] (count (remove #(fixed [ask %]) (range (count (:head (first (rules ask))))))))
+                     ;; the recursions that call a rule
+                     around (reduce-kv (fn [m p qs] (reduce #(update %1 %2 (fnil into #{}) (scc-of p)) m qs)) {} called)
+                     ;; a rule may start from the rows of any other, a question only
+                     ;; from those of the recursion that asks
+                     found? (fn [n q]
+                              (or (asked? n q) (not (asks n)) (contains? (around (asks n)) (first (adorned q)))))]
+                 (widen (into #{} (filter #(or (computes? (asks %)) (< 1 (open %)))) wide) (keys rules) found?)))]
     (into (into #{} (keep asks) wide) (keep (fn [[_ [p ad]]] (when (not-any? true? ad) p))) adorned)))
 
 (defn- follow-demand [prog goal opts]
   (loop [full #{}]
-    (let [p (magic prog goal opts full) more (into full (pointless p))]
+    (let [p (magic prog goal opts full) more (into full (pointless prog p))]
       (if (= more full) p (recur more)))))
 
 (defn- stratified? [{:keys [rules]}]

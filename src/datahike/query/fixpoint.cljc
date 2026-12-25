@@ -190,9 +190,9 @@
 (defn- join-order
   "Whatever is ready to filter or compute comes first, then the atom that leaves the
    least work in all: a step that matches few rows is no good if each of them
-   leads to many. `cost` tells how many rows an atom matches for one row, and
-   answers nil for an atom that cannot run yet. Long bodies are ordered by the
-   next step alone."
+   leads to many. `cost` tells how many rows an atom matches for one row, given
+   what is bound and if no other atom is left, and answers nil for an atom that
+   cannot run yet. Long bodies are ordered by the next step alone."
   [atoms bound cost]
   (let [exact? (<= (count (remove (comp #{:test :fn :not} :op) atoms)) ordered-exactly)
         least (fn [f xs] (reduce (fn [[bc :as best] x]
@@ -203,16 +203,16 @@
         plan (fn plan [todo bound]
                (if (empty? todo)
                  [0.0 nil]
-                 (let [ids (mapv first todo)]
+                 (let [ids (mapv first todo), cost #(cost % bound (nil? (next todo)))]
                    (or (@seen ids)
                        (let [without (fn [[i]] (filterv #(not= i (first %)) todo))
                              after (fn [[_ a :as x]] (plan (without x) (into bound (vars-of a))))
-                             [c x] (least (fn [[_ a]] (cost a bound)) todo)
+                             [c x] (least (comp cost second) todo)
                              best (cond
                                     (nil? x) nil
                                     (not (pos? (double c))) (when-let [[w order] (after x)] [w (cons (second x) order)])
                                     exact? (second (least first (keep (fn [[_ a :as x]]
-                                                                        (when-let [c (cost a bound)]
+                                                                        (when-let [c (cost a)]
                                                                           (when-let [[w order] (after x)]
                                                                             [(+ 1.0 (* (double c) (+ 1.0 (double w)))) (cons a order)])))
                                                                       todo)))
@@ -272,15 +272,15 @@
         ;; --- order
         cols-bound (fn [a bound] (vec (keep-indexed (fn [i t] (when (or (not (variable? t)) (bound t)) i)) (:args a))))
         lonely (fn [bound v] (or (bound v) (= 1 (in-rule v))))
-        cost (fn [a bound]
+        cost (fn [a bound last?]
                (case (:op a)
                  :test (when (every? bound (vars-of a)) -2)
                  :fn (when (every? bound (filter variable? (:args a))) -1)
                  :not (when (every? (partial lonely bound) (vars-of a)) 0)
                  (let [r (rel-of a) cols (cols-bound a bound)]
                    (cond (carries? a) (k/keys-with r cols)
-                         ;; a list that only fills a set is read last
-                         (and passed (nil? carrier) (= 2 (count (:args a))) (= 1 (count cols)) (some #{passed} (:args a)) (not (bound passed))) 1e300
+                         ;; a list that only fills a set waits for the others
+                         (and (not last?) passed (nil? carrier) (= 2 (count (:args a))) (= 1 (count cols)) (some #{passed} (:args a)) (not (bound passed))) nil
                          (empty? cols) (max 1.0 (double (k/size r)))
                          :else (k/fanout r cols)))))
         rest-of (if driver (into (subvec body 0 driver) (subvec body (inc (long driver)))) body)

@@ -544,7 +544,9 @@ for. It runs in two steps.
   that were asked for, and the rule is evaluated for those only (magic sets).
   The values can come from a constant, or from the rows that the query already
   has for the variable. So `[?f :defines ?d] (reach ?f ?x)` starts from the `?f`
-  that define `?d`.
+  that define `?d`. Rules that a recursion calls are asked for what it has found,
+  if that started from a known value, but with one column of values only: pairs
+  can be more than the rows of the rule. Otherwise the rule is computed in full.
 - Where the recursion only changes the known argument, as in
   `(reach ?x ?y) :- [?x :edge ?z] (reach ?z ?y)`, the values that were asked for
   lead straight to the answers, and pairs of nodes in between are not derived.
@@ -552,7 +554,8 @@ for. It runs in two steps.
 **The program runs to a fixpoint** (`fixpoint.cljc`): in every round a rule reads
 only what the round before has added (semi-naive evaluation). Values are
 numbered, so rows are integers. A large relation with few keys is kept as one bit
-set per key. The order of the joins is chosen anew as the relations grow.
+set per key. The joins of a branch are ordered by the work of all their steps,
+and anew as the relations grow.
 
 A rule reads the database by key until that has cost as much as reading the whole
 attribute, and then reads the attribute. The total is at most about twice the
