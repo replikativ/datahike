@@ -2137,7 +2137,7 @@
                  _ (reset! transient-index t-idx)
                  replayed (capture/reduce-deltas old idx-ident (fn [idx tx-report]
                                                                  (if use-transient?
-                                                                   (do (sec/-transact! idx tx-report) idx)
+                                                                   (do (sec/transact-or-purge! idx tx-report) idx)
                                                                    (sec/-transact idx tx-report)))
                                                  t-idx)
                  final-idx (if use-transient? (sec/-persistent! replayed) replayed)

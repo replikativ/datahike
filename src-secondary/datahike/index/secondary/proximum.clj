@@ -7,8 +7,10 @@
    Then declare in schema:
      {:idx/embeddings {:db.secondary/type :proximum
                        :db.secondary/attrs [:person/embedding]
-                       :db.secondary/config {:dim 384 :distance :cosine
-                                             :store-config {...}}}}"
+                       :db.secondary/config {:dim 384 :distance :cosine}}}
+
+   The vectors live in Datahike's own store, unless the config names another one
+   with `:store-config`."
   (:require
    [proximum.warm :as prox-warm]
    [datahike.index.audit :as audit]
@@ -86,8 +88,9 @@
 
     (not= :proximum (:type key-map)) :wrong-type
     (not= 2 (:format-version key-map)) :unsupported-format-version
-    (not= :external (:storage-owner key-map)) :wrong-storage-owner
-    (nil? (:external-store-id key-map)) :invalid-external-store-id
+    (not (#{:datahike :external} (:storage-owner key-map))) :wrong-storage-owner
+    (not= (= :external (:storage-owner key-map))
+          (some? (:external-store-id key-map))) :invalid-external-store-id
     (not (uuid? (:generation-id key-map))) :invalid-generation-id
     :else nil))
 
@@ -98,12 +101,21 @@
             {:type :secondary/invalid-proximum-generation
              :reason reason
              :key-map key-map
-             :expected {:type :proximum
-                        :format-version 2
-                        :storage-owner :external
-                        :external-store-id :stable-konserve-store-id
-                        :generation-id :uuid}})))
+             :expected [{:type :proximum
+                         :format-version 2
+                         :storage-owner :datahike
+                         :generation-id :uuid}
+                        {:type :proximum
+                         :format-version 2
+                         :storage-owner :external
+                         :external-store-id :stable-konserve-store-id
+                         :generation-id :uuid}]})))
   key-map)
+
+(defn- external-store?
+  "Whether the generations live in a store of their own instead of Datahike's."
+  [config]
+  (or (contains? config :store-config) (contains? config :store)))
 
 (defn- ensure-builder! [builder* source-index generation-config]
   (or @builder*
@@ -158,7 +170,7 @@
         (throw failure)))))
 
 (defrecord TransientProximumIndex [builder* pending-inserts* source-index attrs
-                                   config generation-config dirty?
+                                   config generation-config dirty? purged?
                                    source-reserved?]
   sec/ISecondaryIndex
   (-search [_ query-spec entity-filter]
@@ -228,6 +240,10 @@
       (if-not @dirty?
         source-index
         (let [builder @builder*]
+          ;; A delete only marks a node. Its vector, and those of values
+          ;; replaced earlier, are still in the chunks.
+          (when @purged?
+            (gen/expunge-deleted! builder))
           (let [[view hold] (seal-builder-view! builder)
                 adopted-holds* (atom [hold])]
             (try
@@ -255,6 +271,16 @@
       (finally
         (when source-reserved?
           (publication/-release-derivation! source-index)))))
+
+  sec/ISecondaryPurge
+  (-purge! [this {:keys [other-value?] :as tx-report}]
+    ;; Nodes are found by entity, so a delete would take the vector the entity
+    ;; has now. One that was replaced is deleted already.
+    (when-not other-value?
+      (sec/-transact! this (assoc tx-report :added? false)))
+    (ensure-builder! builder* source-index generation-config)
+    (reset! dirty? true)
+    (reset! purged? true))
 
   sec/IDurableSecondaryTransient
   (-durable-persistent-result? [_] true)
@@ -402,7 +428,7 @@
       (try
         (->TransientProximumIndex
          (atom nil) (atom []) this attrs config generation-config (atom false)
-         reserved?)
+         (atom false) reserved?)
         (catch Throwable failure
           (when reserved? (publication/-release-derivation! this))
           (throw failure)))))
@@ -424,15 +450,16 @@
 
   sec/IDurableSecondaryIndex
   (-sec-generation-key-map [_]
-    {:type :proximum
-     :format-version 2
-     :storage-owner :external
-     ;; The connected store is authoritative. A supplied `:store` can differ
-     ;; from the advisory store-config, and publishing that alias would make an
-     ;; external collector mark the wrong store.
-     :external-store-id (or (some-> generation gen/generation-store-id)
-                            (get-in config [:store-config :id]))
-     :generation-id (some-> generation gen/generation-id)})
+    (cond-> {:type :proximum
+             :format-version 2
+             :storage-owner (if (external-store? config) :external :datahike)
+             :generation-id (some-> generation gen/generation-id)}
+      ;; The connected store is authoritative. A supplied `:store` can differ
+      ;; from the advisory store-config, and publishing that alias would make an
+      ;; external collector mark the wrong store.
+      (external-store? config)
+      (assoc :external-store-id (or (some-> generation gen/generation-store-id)
+                                    (get-in config [:store-config :id])))))
   (-sec-prepare [this _]
     (let [ch (async/promise-chan)]
       (try
@@ -490,10 +517,19 @@
           (async/put! ch failure)))
       ch))
   (-sec-restore [_ _ key-map]
-    (let [{:keys [generation-id external-store-id]}
+    (let [{:keys [generation-id external-store-id storage-owner]}
           (validate-proximum-generation-key-map key-map)
+          _ (when (not= (= :external storage-owner) (external-store? config))
+              (throw (ex-info
+                      (str "The index " (if (external-store? config) "names" "does not name")
+                           " a store of its own, but its stored generation is "
+                           (if (= :external storage-owner) "in one." "in Datahike's store."))
+                      {:type :secondary/proximum-storage-owner-mismatch
+                       :storage-owner storage-owner
+                       :generation-id generation-id})))
           restored (gen/open-generation generation-config generation-id)]
-      (if (= external-store-id (gen/generation-store-id restored))
+      (if (or (= :datahike storage-owner)
+              (= external-store-id (gen/generation-store-id restored)))
         (->ProximumIndex restored attrs config generation-config
                          (publication/publication-owner :proximum []))
         (do
@@ -561,47 +597,57 @@
      (throw (ex-info ":ingest-batch-size must be a positive integer."
                      {:error :secondary/proximum-invalid-ingest-batch-size
                       :ingest-batch-size (:ingest-batch-size config)})))
-   (when-not (get-in config [:store-config :id])
-     (throw (ex-info "A durable :proximum secondary requires a stable :store-config :id."
-                     {:error :secondary/proximum-store-id-required})))
-   (when (= (::sec/store-id config) (get-in config [:store-config :id]))
-     (throw
-      (ex-info
-       (str "A :proximum secondary must not use Datahike's primary Konserve store. "
-            "Its generation is externally owned and Datahike's collector marks no "
-            "objects in that store; sharing it would make live vector data collectable.")
-       {:type :secondary/proximum-primary-store
-        :store-id (::sec/store-id config)})))
+   (if (external-store? config)
+     (do
+       (when-not (get-in config [:store-config :id])
+         (throw (ex-info "The :store-config of a :proximum secondary requires a stable :id."
+                         {:error :secondary/proximum-store-id-required})))
+       (when (= (::sec/store-id config) (get-in config [:store-config :id]))
+         (throw
+          (ex-info
+           (str "The :store-config of a :proximum secondary names Datahike's own store. "
+                "Leave :store-config out to keep the vectors there. With it the "
+                "generations are externally owned, and Datahike's garbage collector "
+                "would delete them.")
+           {:type :secondary/proximum-primary-store
+            :store-id (::sec/store-id config)}))))
+     (when-not (::sec/store config)
+       (throw (ex-info
+               (str "A :proximum secondary of a database without a store requires "
+                    "a :store-config.")
+               {:error :secondary/proximum-store-required}))))
    (let [mmap-dir (or (:mmap-dir config)
                       (str (System/getProperty "java.io.tmpdir")
                            "/datahike-proximum-" (random-uuid)))
          generation-config
          (merge {:type :hnsw
-                 :mmap-dir mmap-dir
-                 ;; Proximum validates this against `kp/store-id` on the live
-                 ;; external Konserve store before it writes or restores a
-                 ;; generation. The config-id equality check above is only an
-                 ;; early diagnostic; aliases cannot bypass the live check.
-                 :forbidden-store-id (::sec/store-id config)}
+                 :mmap-dir mmap-dir}
+                (if (external-store? config)
+                  ;; Proximum validates this against `kp/store-id` on the live
+                  ;; external Konserve store before it writes or restores a
+                  ;; generation. The config-id equality check above is only an
+                  ;; early diagnostic; aliases cannot bypass the live check.
+                  {:forbidden-store-id (::sec/store-id config)}
+                  {:store (::sec/store config)})
                 (cond-> (select-keys config [:dim :distance :store :store-config :capacity
                                              :ef-construction :ef-search
                                              :crypto-hash?])
                   (:m config) (assoc :M (:m config))))]
      (make-proximum-index nil (:attrs config) config generation-config nil)))
-  :storage-owner :external
+  :storage-owner #{:datahike :external}
   :validate-generation validate-proximum-generation-key-map
-  ;; Proximum generations live in their own Konserve store, so there are no
-  ;; reachable objects to mark in Datahike's primary store.
-  :mark-generation (fn [_ _] #{})
+  ;; An external store has no objects to mark in Datahike's; it must retain the
+  ;; generation ids named by Datahike roots when its own collector is enabled.
+  :mark-generation
+  (fn [{:keys [storage-owner generation-id]} store]
+    (if (= :datahike storage-owner)
+      (gen/reachable-keys {:store store} generation-id)
+      #{}))
   :external-root
   (fn [key-map]
     {:secondary-type :proximum
      :external-store-id (:external-store-id key-map)
      :generation-id (:generation-id key-map)})})
-
-;; Proximum generations currently live in the adapter's own Konserve store.
-;; Datahike therefore marks no keys in its store; the external store must retain
-;; the generation ids named by Datahike roots when its own collector is enabled.
 
 ;; ---------------------------------------------------------------------------
 ;; KNN as a Datalog clause (external-engine)
