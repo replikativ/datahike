@@ -66,9 +66,24 @@
             (recur (next roots) seen (conj groups (set group)))))
         groups))))
 
-(defn recursive-group? [rules group]
+(defn recursive-group?
+  "Does the group have to be evaluated on its own? A rule that aggregates needs
+   all rows of its body, so it cannot be put in place of a call either."
+  [rules group]
   (let [r (first group)]
-    (or (> (count group) 1) (contains? (dependencies rules r (cancel/ticker)) r))))
+    (or (> (count group) 1) (analyze/aggregates? (rules r)) (contains? (dependencies rules r (cancel/ticker)) r))))
+
+(defn with-aggregates
+  "The rules that have an aggregate, and the recursive ones that use such a rule."
+  [rules]
+  (let [aggregates (into #{} (keep (fn [[r branches]] (when (analyze/aggregates? branches) r))) rules)]
+    (if (empty? aggregates)
+      #{}
+      (into aggregates
+            (comp (filter #(recursive-group? rules %))
+                  (filter (fn [group] (some #(reaches? rules aggregates (mapcat rest (rules %))) group)))
+                  cat)
+            (components rules (keys rules))))))
 
 (defn- branch-body [branch]
   (cond

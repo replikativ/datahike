@@ -7,6 +7,7 @@
    Anything outside the supported language raises an error that `declined`
    recognises."
   (:require [clojure.set :as set]
+            [clojure.string :as str]
             [datahike.query.analyze :as analyze]
             [datahike.query.cancel :as cancel]
             [datahike.query.rule-graph :as graph]))
@@ -36,6 +37,9 @@
 ;;                                           is bound, else what makes tuples of it
 ;;                                           f is ::apply if the first argument is
 ;;                                           the function, ::yes answers true
+;;                                           With :fold it is the aggregate of the
+;;                                           rule, whose head has the variable in
+;;                                           :outs instead of the one in :args
 ;; An argument is a variable or `(->C value)`.
 
 (defrecord C [value])
@@ -70,6 +74,19 @@
     :not (vars-of (:atom atom))
     :fn (into (filterv variable? (:args atom)) (filter variable?) (:outs atom))
     (filterv variable? (:args atom))))
+
+(defn- fold-of
+  "The aggregate among the atoms of a body."
+  [body]
+  (first (filter :fold body)))
+
+(defn- without-fold [body] (filterv (complement :fold) body))
+
+(defn- folded
+  "The position in the head that a branch aggregates, or nil."
+  [{:keys [head body]}]
+  (when-let [{[out] :outs} (fold-of body)]
+    (first (keep-indexed (fn [i t] (when (= t out) i)) head))))
 
 (defn- subst [m atom]
   (let [f #(get m % %)]
@@ -130,7 +147,7 @@
   [form]
   (let [flat? (fn [xs] (and (vector? xs) (seq xs) (every? #(or (= '_ %) (variable? %)) xs)))]
     (cond (flat? [form]) {:outs [(term form)]}
-          (flat? form) {:outs (mapv term form) :rows (fn [x] (when (some? x) [(elements form x)]))}
+          (flat? form) {:outs (mapv term form) :tuple? true :rows (fn [x] (when (some? x) [(elements form x)]))}
           (not (vector? form)) (decline "binding" form)
           (and (= 1 (count form)) (flat? (first form))) {:outs (mapv term (first form)) :rows (fn [x] (map (partial elements (first form)) (elements form x)))}
           :else {:outs (into [] (comp (remove coll?) (remove #{'...}) (map term)) (tree-seq coll? seq form))
@@ -263,10 +280,13 @@
         env {:rules rules :call! call!
              :helper! (fn [prefix bs] (let [n (gensym prefix)] (vswap! out assoc n (mapv with-column bs)) n))}
         branches (fn [src [head & body]]
-                   (let [ps (vec (analyze/rule-params head))]
+                   (let [params (vec (analyze/rule-params head))
+                         [at f] (analyze/rule-aggregate head)
+                         ps (if f (assoc params at (blank)) params)
+                         fold (when f {:op :fn :fold true :f f :args [(params at)] :outs [(ps at)]})]
                      (when-not (and (every? variable? ps) (= (count ps) (count (set ps)))) (decline "rule head" head))
-                     (for [atoms (parse-body (assoc (within env (set ps)) :src src) body)]
-                       (with-column {:head ps :body atoms :given (analyze/required-rule-params head)}))))]
+                     (for [atoms (parse-body (assoc (within env (into (set ps) params)) :src src) body)]
+                       (with-column {:head ps :body (cond-> atoms f (conj fold)) :given (analyze/required-rule-params head)}))))]
     (call! nil root width)
     (while (seq @todo)
       (let [[n src p] (peek @todo)]
@@ -298,7 +318,7 @@
   [prog]
   (let [one? (fn [p]
                (let [[{:keys [body given]} & more] (prog p)]
-                 (and body (nil? more) (empty? given) (empty? (calls body)) (<= (count body) 6))))
+                 (and body (nil? more) (empty? given) (empty? (calls body)) (not (fold-of body)) (<= (count body) 6))))
         ;; an output of the body cannot become a constant
         computed? (fn [m a] (and (= :fn (:op a)) (not-every? #(variable? (get m % %)) (:outs a))))
         open (fn [a]
@@ -326,12 +346,13 @@
         out (volatile! {})
         self? (fn [p a] (= p (:name a)))]
     (letfn [(kept [p]
-              ;; positions that every self-call passes on as they are
+              ;; positions that every self-call passes on as they are. What is
+              ;; aggregated is only known in the end.
               (let [bs (prog p)]
                 (filterv (fn [i] (every? (fn [{:keys [head body]}]
                                            (every? #(= (nth head i) (nth (:args %) i)) (filter (partial self? p) (calls body))))
                                          bs))
-                         (range (count (:head (first bs)))))))
+                         (remove #{(folded (first bs))} (range (count (:head (first bs))))))))
             (call [a]
               (let [p (:name a)
                     ks (filterv #(constant? (nth (:args a) %)) (kept p))
@@ -346,14 +367,16 @@
                                 (vswap! out assoc n [])
                                 (let [bs (mapv (fn [b]
                                                  (let [{:keys [head body given]} (fresh b)
-                                                       m (into {} (map #(vector (nth head %) (nth (:args a) %))) ks)]
-                                                   (when (some #(and (= :fn (:op %)) (some (partial contains? m) (:outs %))) body)
-                                                     (decline "constant for a computed argument"))
+                                                       known (map #(vector (nth head %) (nth (:args a) %)) ks)
+                                                       ;; what the body computes is compared instead
+                                                       computed (into #{} (comp (filter #(= :fn (:op %))) (mapcat :outs)) body)
+                                                       m (into {} (remove (comp computed first)) known)]
                                                    {:head (drop-at ks head) :given (remove m given)
-                                                    :body (mapv (fn [x]
-                                                                  (let [x (subst m x)]
-                                                                    (if (= p (:name x)) (assoc x :name n :args (drop-at ks (:args x)))
-                                                                        (atom* x)))) body)}))
+                                                    :body (into (mapv (fn [x]
+                                                                        (let [x (subst m x)]
+                                                                          (if (= p (:name x)) (assoc x :name n :args (drop-at ks (:args x)))
+                                                                              (atom* x)))) body)
+                                                                (for [[v c] known :when (computed v)] {:op :test :f '= :args [v c]}))}))
                                                (prog p))]
                                   (vswap! out assoc n bs))
                                 n))]
@@ -395,7 +418,10 @@
                    (let [more (reduce (fn [m [k places]] (update m k (fnil into #{}) places))
                                       uses (for [[p bs] prog, {:keys [head body]} bs, a (map inner body)
                                                  [i t] (map-indexed vector (:args a))
-                                                 [j h] (map-indexed vector head) :when (= t h)]
+                                                 [j h] (map-indexed vector head)
+                                                 ;; min and max answer one of the values
+                                                 :let [{:keys [f outs args]} (fold-of body) h (if (and ('#{min max} f) (= [h] outs)) (first args) h)]
+                                                 :when (= t h)]
                                              [[p j] (places uses a i)]))]
                      (if (= more uses) uses (recur more))))
             made (volatile! {})
@@ -479,6 +505,12 @@
 
 (defn- bound-in [atom bound] (mapv #(or (not (variable? %)) (contains? bound %)) (:args atom)))
 
+(defn- asked-with
+  "Which arguments of a call can be asked for: those known, but not the one that
+   the rule aggregates. That one is compared afterwards."
+  [prog {:keys [name]} known]
+  (if-let [i (folded (first (prog name)))] (assoc known i false) known))
+
 (defn- sideways
   "Order a body so that bindings flow from what is known. The order decides
    which arguments a rule call receives, not how the joins are run. The atoms that
@@ -540,6 +572,11 @@
   "Rewrite for a goal: `{:rules {name branches} :facts {name rows} :goal atom}`."
   [prog goal {:keys [negated-full? full?]} full-preds]
   (let [supply (required prog true)
+        ;; An aggregate that is computed in full needs only what it and the rules it
+        ;; calls compute with, and not the inputs that they declare.
+        supply (if (some #(folded (first (prog %))) full-preds)
+                 (required (update-vals prog (partial mapv #(dissoc % :given))) true)
+                 supply)
         ;; not driven by what is known, except for what has to be
         undriven (fn [{:keys [name args]}] (mapv #(contains? (supply name) %) (range (count args))))
         out (volatile! {}) seen (volatile! {})
@@ -562,11 +599,13 @@
                           (let [inner (if (= :not (:op a)) (:atom a) a)]
                             (if (= :rule (:op inner))
                               (let [full? (or full? (contains? full-preds (:name inner)) (and negated-full? (= :not (:op a))))
-                                    ad' (if full? (undriven inner) (bound-in inner bound))
+                                    ad' (if full? (undriven inner) (asked-with prog inner (bound-in inner bound)))
                                     n' (adorn (:name inner) ad')
-                                    args' (pick ad' (:args inner))]
-                                (when (and (some true? ad') (not (and (= n n') (= args' known))))
-                                  (add! (ask-of n') {:head args' :body done}))
+                                    args' (pick ad' (:args inner))
+                                    ;; the same question as that of an earlier atom
+                                    asked? (some (fn [a] (let [a (if (= :not (:op a)) (:atom a) a)] (and (= n' (:name a)) (= args' (pick ad' (:args a)))))) done)]
+                                (when (and (some true? ad') (not asked?) (not (and (= n n') (= args' known))))
+                                  (add! (ask-of n') {:head args' :body (without-fold done)}))
                                 (recur (rest todo) (if (= :not (:op a)) bound (into bound (vars-of a)))
                                        (conj done (if (= :not (:op a)) (assoc a :atom (assoc inner :name n')) (assoc a :name n')))))
                               (recur (rest todo) (if (= :not (:op a)) bound (into bound (vars-of a))) (conj done a))))
@@ -578,7 +617,7 @@
                                                (vec (remove #(= (ask-of n) (:name %)) done))
                                                done)}))))))
                   n)))]
-      (let [ad (if (or full? (contains? full-preds (:name goal))) (undriven goal) (mapv constant? (:args goal)))
+      (let [ad (if (or full? (contains? full-preds (:name goal))) (undriven goal) (asked-with prog goal (mapv constant? (:args goal))))
             _ (when-not (every? ad (supply (:name goal))) (decline "rule argument never bound" goal))
             n (adorn (:name goal) ad)]
         {:rules @out :goal (assoc goal :name n) :ask (ask-of n)
@@ -693,7 +732,7 @@
                      reached (fn [next from] (loop [seen #{} todo (set from)]
                                                (if (empty? todo) seen (let [seen (into seen todo)] (recur seen (into #{} (comp (mapcat next) (remove seen)) todo))))))
                      computes? (fn [p] (and (some (scc-of p) (called p))
-                                            (some #(= :fn (:op %)) (mapcat :body (mapcat prog (reached called [p]))))))
+                                            (some #(and (= :fn (:op %)) (not (:fold %))) (mapcat :body (mapcat prog (reached called [p]))))))
                      fixed (fixed asking)
                      open (fn [ask] (count (remove #(fixed [ask %]) (range (count (:head (first (rules ask))))))))
                      ;; what is asked for because of another question
@@ -708,9 +747,19 @@
                  (widen (into #{} (filter (fn [a] (some #(or (computes? (asks %)) (< 1 (open %))) (reached leads-to [a])))) wide) (keys rules) found?)))]
     (into (into #{} (keep asks) wide) (keep (fn [[_ [p ad]]] (when (not-any? true? ad) p))) adorned)))
 
+(defn- asked-by-itself
+  "Rules with an aggregate that needs all rows at once, and that are asked for
+   what comes from their own values. They are computed in full."
+  [{:keys [rules adorned]}]
+  (when (some #(some (comp fold-of :body) %) (vals rules))
+    (for [scc (components rules), p scc
+          :let [f (:f (fold-of (:body (first (rules p)))))]
+          :when (and f (not ('#{min max} f)) (scc (ask-of p)))]
+      (first (adorned p)))))
+
 (defn- follow-demand [prog goal {:keys [follow?] :as opts}]
   (loop [full #{}]
-    (let [p (magic prog goal opts full) more (into full (pointless prog p follow?))]
+    (let [p (magic prog goal opts full) more (-> full (into (pointless prog p follow?)) (into (asked-by-itself p)))]
       (if (= more full) p (recur more)))))
 
 (defn- stratified? [{:keys [rules]}]
@@ -719,18 +768,147 @@
                       (mapcat :body (mapcat rules scc))))
           (components rules)))
 
+;; An aggregate needs all of its rows, so what it reads has to be complete before.
+;; Only min and max may also take part in a recursion: a round can replace a value
+;; by a better one. What a rule has made of the value before must then be worse as
+;; well, and not better or just something else. So the value may only go through
+;; functions that keep the order, be compared so that a better one passes as well,
+;; and end in an aggregate of the same kind. Vectors compare by their lengths first:
+;; the first element of a better one is only known to be better too if all have the
+;; same length.
+
+(def ^:private keeps-order
+  "For functions, which arguments the result grows with, given all of them."
+  (let [all (constantly true)
+        numbers (fn [ok?] (fn [args i] (every? #(and (constant? %) (number? (:value %)) (ok? (:value %))) (concat (take i args) (drop (inc i) args)))))]
+    {'+ all 'inc all 'dec all 'identity all 'vector all 'long all 'double all
+     '- (fn [args i] (and (zero? i) (next args)))
+     '* (numbers #(<= 0 %))
+     '/ (fn [args i] (and (zero? i) (next args) ((numbers pos?) args i)))
+     'quot (fn [args i] (and (zero? i) ((numbers pos?) args i)))}))
+
+(defn- lengths
+  "How long the vectors are that rules of a recursion aggregate, for those where all
+   have one length: `{rule length}`. `position` tells which argument that is."
+  [rules position ps]
+  (let [of (fn of [known body t seen]
+             (if (constant? t)
+               #{(when (vector? (:value t)) (count (:value t)))}
+               (let [found (for [{:keys [op f args outs rows name] :as a} body
+                                 :let [lengths (cond (and (= :fn op) (= [t] outs) (nil? rows))
+                                                     (case f vector #{(count args)}, identity (when-not (seen t) (of known body (first args) (conj seen t))), nil)
+                                                     (and (= :rule op) (contains? known name) (= t (nth args (position name)))) (known name))]
+                                 :when lengths]
+                             lengths)]
+                 (or (first found) #{nil}))))
+        all (loop [known (zipmap ps (repeat #{}))]
+              (let [more (into {} (for [p ps]
+                                    [p (into #{} (mapcat (fn [{:keys [body]}] (of known body (first (:args (fold-of body))) #{}))) (rules p))]))]
+                (if (= more known) known (recur more))))]
+    (into {} (for [[p found] all :when (and (= 1 (count found)) (first found))] [p (first found)]))))
+
+(defn- unsettled
+  "What a branch does with an aggregate of its own recursion that needs the final
+   value, or nil. `kind` is `min` or `max` for a rule of the recursion."
+  [kind-of position length {:keys [head body]}]
+  (let [recursive (filter #(and (= :rule (:op %)) (kind-of (:name %))) body)
+        ;; values that may still change, and how
+        moving (into {} (keep (fn [a] (let [t (nth (:args a) (position (:name a)))] (when (variable? t) [t (kind-of (:name a))])))) recursive)
+        ;; vectors of a known length
+        even (into #{} (keep (fn [a] (when (length (:name a)) (nth (:args a) (position (:name a)))))) recursive)
+        moving (loop [moving moving]
+                 (let [more (reduce (fn [m {:keys [op f args outs rows tuple? fold]}]
+                                      (let [kinds (into #{} (keep m) args)]
+                                        (if (or (not= :fn op) fold (empty? kinds) (contains? m (first outs)))
+                                          m
+                                          (let [ok? (and (nil? (next kinds)) (not= ::lost (first kinds)) (contains? keeps-order f)
+                                                         (every? (fn [[i t]] (or (nil? (m t)) ((keeps-order f) args i))) (map-indexed vector args)))]
+                                            ;; the first element of a tuple decides its order
+                                            (into (assoc m (first outs) (if (and ok? (or (nil? rows) (and tuple? (= 'identity f) (even (first args))))) (first kinds) ::lost))
+                                                  (map #(vector % ::lost)) (rest outs))))))
+                                    moving body)]
+                   (if (= more moving) moving (recur more))))
+        source? (fn [a v] (and (= :rule (:op a)) (kind-of (:name a)) (= v (nth (:args a) (position (:name a)))) (= 1 (count (filter #{v} (:args a))))))
+        better? (fn [kind {:keys [f args]} v]
+                  (let [[x y & more] args other (if (= v x) y x)]
+                    (and (nil? more) (some? y) (not (moving other))
+                         (contains? (if (= (= kind 'min) (= v x)) '#{< <=} '#{> >=}) f))))
+        fine? (fn [kind v {:keys [op f fold] :as a}]
+                (cond (source? a v) true
+                      fold (= f kind)
+                      (= :fn op) true
+                      (= :test op) (better? kind a v)
+                      :else false))]
+    (or (first (for [a recursive :when (constant? (nth (:args a) (position (:name a))))] [:compared]))
+        (first (for [[v kind] moving
+                     :let [uses (filter #(some #{v} (:args (if (= :not (:op %)) (:atom %) %))) body)
+                           from (+ (count (filter #(source? % v) uses)) (count (filter #(some #{v} (:outs %)) body)))
+                           other (first (remove (partial fine? kind v) uses))]
+                     :when (or other (< 1 from) (some #{v} head))]
+                 [:used (:f other)])))))
+
+(defn- needs-complete
+  "Why the aggregates cannot be evaluated in the order of the components, or nil.
+   Asking for too much does no harm, so min and max may be asked for what comes
+   from their own values. The others are computed once, after all the asking."
+  [{:keys [rules adorned]}]
+  (let [ask? (into #{} (map ask-of) (keys adorned))]
+    (when (some #(some (comp fold-of :body) %) (vals rules))
+      (first (for [scc (components rules)
+                   :let [folds (into {} (keep (fn [p] (when-let [f (fold-of (:body (first (rules p))))] [p (:f f)]))) scc)
+                         position (memoize (fn [p] (folded (first (rules p)))))
+                         length (lengths rules position (keys folds))]
+                   :when (seq folds)
+                   p scc :when (not (ask? p))
+                   {:keys [body] :as b} (rules p)
+                   :let [inside (filter #(scc (:name %)) (calls body))
+                         own (remove #(ask? (:name %)) inside)
+                         why (or (when-let [f (and (seq inside) (not ('#{min max nil} (folds p))) (folds p))] [:incomplete f])
+                                 (when-let [a (first (filter #(and (folds (:name %)) (not ('#{min max} (folds (:name %))))) own))] [:incomplete (folds (:name a))])
+                                 (unsettled #(when (scc %) (folds %)) position length b))]
+                   :when why]
+               [p why])))))
+
+(defn- in-stages
+  "The program without the aggregates in its bodies: `:best` has the rules that
+   keep only the best row of a group, `:folds` those whose rows are made at once
+   from the rows of another rule."
+  [{:keys [rules] :as prog}]
+  (let [folding (into {} (keep (fn [[p bs]] (when-let [f (fold-of (:body (first bs)))] [p {:f (:f f) :at (folded (first bs))}]))) rules)
+        plain (fn [{:keys [head body]}]
+                (let [{[in] :args [out] :outs} (fold-of body)] {:head (mapv #(if (= out %) in %) head) :body (without-fold body)}))
+        best? (fn [p] ('#{min max} (:f (folding p))))
+        rows-of (into {} (comp (remove best?) (map (fn [p] [p (gensym (str p "-rows-"))]))) (keys folding))]
+    (if (empty? folding)
+      prog
+      (assoc prog
+             :best (select-keys folding (filter best? (keys folding)))
+             :folds (into {} (map (fn [[p n]] [p (assoc (folding p) :rows n)])) rows-of)
+             :rules (into {} (mapcat (fn [[p bs]]
+                                       (cond (best? p) [[p (mapv plain bs)]]
+                                             (rows-of p) (let [head (mapv (fn [_] (blank)) (:head (first bs)))]
+                                                           [[(rows-of p) (mapv plain bs)]
+                                                            [p [{:head head :body [{:op :rule :name (rows-of p) :args (assoc head (:at (folding p)) (blank))}]}]]])
+                                             :else [[p bs]])))
+                          rules)))))
+
+(defn- undecided
+  "The rules that depend on their own negation, and those that use them."
+  [{:keys [rules]}]
+  (let [scc-of (into {} (for [scc (components rules), p scc] [p scc]))
+        negates-itself? (fn [p] (some #(and (= :not (:op %)) ((scc-of p) (:name (:atom %)))) (mapcat :body (rules p))))]
+    (loop [found (into #{} (comp (filter negates-itself?) (mapcat scc-of)) (keys rules))]
+      (let [more (into found (filter (fn [p] (some #(found (:name %)) (mapcat (comp calls :body) (rules p)))))
+                       (keys rules))]
+        (if (= more found) found (recur more))))))
+
 (defn- alternate
   "Rules that depend on their own negation: read what they negate from a fact
    relation. `:open` maps its name to the rule, and the evaluation fills it. The
    same goes for rules that use such a rule: when they negate it, they need what
    it can at most have, and otherwise what it has for certain."
   [{:keys [rules] :as prog}]
-  (let [scc-of (into {} (for [scc (components rules), p scc] [p scc]))
-        negates-itself? (fn [p] (some #(and (= :not (:op %)) ((scc-of p) (:name (:atom %)))) (mapcat :body (rules p))))
-        undecided (loop [found (into #{} (comp (filter negates-itself?) (mapcat scc-of)) (keys rules))]
-                    (let [more (into found (filter (fn [p] (some #(found (:name %)) (mapcat (comp calls :body) (rules p)))))
-                                     (keys rules))]
-                      (if (= more found) found (recur more))))
+  (let [undecided (undecided prog)
         before (fn [q] (symbol (str "before-" q)))
         open? (fn [a] (and (= :not (:op a)) (undecided (:name (:atom a)))))]
     (assoc prog
@@ -843,9 +1021,24 @@
         prog (answerable prog)
         [prog goal facts] (if (seq seeds) (seeded prog goal seeds) [prog goal nil])
         with-facts #(update % :facts merge facts)
-        ;; what is asked for can make a rule depend on its own negation
-        driven (some (fn [opts] (let [p (follow-demand prog goal opts)] (when (stratified? p) p)))
+        ;; what is asked for can make a rule depend on its own negation, or an
+        ;; aggregate on itself
+        driven (some (fn [opts] (let [p (follow-demand prog goal opts)] (when (and (stratified? p) (nil? (needs-complete p))) p)))
                      [{:follow? true} {} {:negated-full? true} {:full? true}])]
-    (split (if driven
-             (needed (linear (with-facts driven)))
-             (alternate (needed (with-facts (follow-demand prog goal {:full? true}))))))))
+    (if driven
+      (split (in-stages (needed (linear (with-facts driven)))))
+      (let [full (needed (with-facts (follow-demand prog goal {:full? true})))
+            fail! (fn [error why p f]
+                    ;; the rule as the user knows it, if it is one
+                    (let [p (str (or (first (get-in full [:adorned p])) p))
+                          rule (some #(when (or (= p (str %)) (str/starts-with? p (str % "-"))) %) (reverse (sort-by (comp count str) (keys rules))))]
+                      (throw (ex-info (str why (when rule (str ": " rule (when f (str ", " f)))))
+                                      (cond-> {:error error} rule (assoc :rule rule))))))]
+        (when-let [[p [_ f]] (needs-complete full)]
+          ;; nothing is asked for here unless a rule cannot do without
+          (if-let [q (first (filter #(and (contains? (:rules full) (ask-of %)) (fold-of (:body (first ((:rules full) %))))) (keys (:adorned full))))]
+            (fail! :query/unstratified-aggregate "A rule needs a value for one of its arguments before it can aggregate, and gets it from a recursion that uses the result" q nil)
+            (fail! :query/unstratified-aggregate "A rule uses an aggregate in the recursion that computes it, in a way that needs its final value" p f)))
+        (when-let [p (first (filter #(fold-of (:body (first ((:rules full) %)))) (undecided full)))]
+          (fail! :query/unstratified-negation "An aggregate over rows that depend on their own negation is not supported" p nil))
+        (split (alternate (in-stages full)))))))

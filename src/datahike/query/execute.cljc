@@ -5212,7 +5212,7 @@
   "Call and options for `datahike.query.fixpoint`: the constants known here, and
    the rows that the query already has for the variables. `seed?` says which
    relations can be used as they are."
-  [{:keys [rule-name call-args]} {:keys [consts cancel rels sources]} seed?]
+  [{:keys [rule-name call-args unsupported!]} {:keys [consts cancel rels sources]} seed?]
   (let [args (mapv (fn [a] (if (and (analyze/free-var? a) (contains? consts a)) (get consts a) a)) call-args)
         vars (into [] (comp (filter analyze/free-var?) (distinct)) args)]
     {:vars vars
@@ -5225,12 +5225,13 @@
                   rels)
      :resolve-fn resolve-pred-fn
      :sources sources
+     :unsupported! unsupported!
      :stop (fn [] (check-cancel! cancel))}))
 
 (defn- rule-rows [{:keys [vars]} rows]
   (rel/->Relation (zipmap vars (range)) rows))
 
-(defn- solve-rule-call
+(defn solve-rule-call
   "Evaluate the call on its own, driven by its constants and by the rows the
    query already has for its variables. nil when the rules are outside what
    `datahike.query.fixpoint` supports."
@@ -5796,7 +5797,7 @@
           (await (join-rows ctx db slots rows)))))))
 
 #?(:cljs
-   (defn- run-rule [op ctx db]
+   (defn run-rule [op ctx db]
      (let [within (:within (:datahike.query/scope ctx))
            slots (rel/input-slots ((:datahike.query/rule-slots ctx) db (:clause op)) (::lookup-vars ctx))
            {:keys [call resolve-fn] :as opts}

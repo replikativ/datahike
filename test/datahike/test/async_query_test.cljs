@@ -316,7 +316,11 @@
 (deftest-async physical-read-routes
   (let [db (graph)
         snapshot (cold/snapshot-db! db)
-        join '[:find ?n :where [?e :code "B"] [?e :name ?n]]]
+        join '[:find ?n :where [?e :code "B"] [?e :name ?n]]
+        friends-of-friends '[:find ?e ?n :in $ % :where [?e :code "A"] (steps ?e ?n)]
+        friend-counts '[[(far ?a ?b (min ?n)) [?a :friend ?b] [(identity 1) ?n]]
+                        [(far ?a ?b (min ?n)) (far ?a ?c ?m) [?c :friend ?b] [(inc ?m) ?n]]
+                        [(steps ?a (max ?n)) (far ?a _ ?n)]]]
     (doseq [[query args expected routes]
             [[join [] #{["Beth"]} [:planned]]
              [join [] #{["Beth"]} [:planner-disabled]]
@@ -326,6 +330,8 @@
                  [(reach ?a ?b) [?a :friend ?c] (reach ?c ?b)]]]
               #{[1] [2]} [:unsupported-plan]]
              ['[:find ?e :in $ % :where (reach 1 ?e)] [reach-rules] #{[1] [2] [3]} [:planned]]
+             [friends-of-friends [friend-counts] #{[1 2]} [:planned]]
+             [friends-of-friends [friend-counts] #{[1 2]} [:planner-disabled]]
              ['[:find ?n :where [?e :code "B"] [(q [:find ?x . :where [1 :name ?x]] $) ?n]] [] #{["Ada"]} [:relational :planned]]]
             cold? [false true]]
       (let [seen (atom [])
