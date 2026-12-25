@@ -441,11 +441,19 @@
           (is (= #{} (d/q '[:find ?x :in $ % :where (top ?x [:db/ident :home]) (not [?x :x 1])] db rules)))))
       (testing "in a recursion that it does not depend on, also with declared inputs"
         (let [db (d/db-with (db/empty-db) (for [[c p] [[2 1] [3 1] [4 2] [5 2] [6 2] [7 3]]] {:db/id c :parent p}))]
-          (doseq [head '[(kids ?p (count ?c)) (kids [?p] (count ?c))]]
+          (doseq [[head child] '[[(kids ?p (count ?c)) (child ?p ?c)] [(kids [?p] (count ?c)) (child ?p ?c)] [(kids ?p (count ?c)) (child [?p] ?c)]]]
             (is (= #{[1 2] [2 3] [3 1]}
                    (d/q '[:find ?a ?n :in $ % :where (h ?a ?n)] db
-                        [[head '[?c :parent ?p]] '[(h ?a ?n) (kids 1 ?n) [(identity 1) ?a]] '[(h ?n ?m) (h ?a ?n) (kids ?n ?m)]]))
-                (pr-str head)))))
+                        [[child '[?c :parent ?p]] [head '(child ?p ?c)]
+                         '[(h ?a ?n) (kids 1 ?n) [(identity 1) ?a]] '[(h ?n ?m) (h ?a ?n) (kids ?n ?m)]]))
+                (pr-str head child)))))
+      (testing "with a constant for what a body computes"
+        (let [rules '[[(decades ?d (count ?p)) [?p :age ?age] [(quot ?age 10) ?d]] [(thirties ?n) (decades 3 ?n)]
+                      [(same ?a ?b (count ?p)) [?p :age ?age] [(quot ?age 10) ?a] [(quot ?age 10) ?b]]]
+              people [[1 :age 31] [2 :age 35] [3 :age 42]]]
+          (doseq [call '[(decades 3 ?n) (thirties ?n) (same 3 3 ?n)]]
+            (is (= #{[2]} (d/q (conj '[:find ?n :in $ % :where] call) people rules)) (pr-str call)))
+          (is (= #{} (d/q '[:find ?n :in $ % :where (same 3 4 ?n)] people rules)))))
       (testing "others over complete rows, also of another aggregate"
         (let [rules (into distances '[[(roads ?a (count ?b)) (road ?a ?b _)]
                                       [(length (sum ?km)) (road _ _ ?km)]

@@ -367,14 +367,16 @@
                                 (vswap! out assoc n [])
                                 (let [bs (mapv (fn [b]
                                                  (let [{:keys [head body given]} (fresh b)
-                                                       m (into {} (map #(vector (nth head %) (nth (:args a) %))) ks)]
-                                                   (when (some #(and (= :fn (:op %)) (some (partial contains? m) (:outs %))) body)
-                                                     (decline "constant for a computed argument"))
+                                                       known (map #(vector (nth head %) (nth (:args a) %)) ks)
+                                                       ;; what the body computes is compared instead
+                                                       computed (into #{} (comp (filter #(= :fn (:op %))) (mapcat :outs)) body)
+                                                       m (into {} (remove (comp computed first)) known)]
                                                    {:head (drop-at ks head) :given (remove m given)
-                                                    :body (mapv (fn [x]
-                                                                  (let [x (subst m x)]
-                                                                    (if (= p (:name x)) (assoc x :name n :args (drop-at ks (:args x)))
-                                                                        (atom* x)))) body)}))
+                                                    :body (into (mapv (fn [x]
+                                                                        (let [x (subst m x)]
+                                                                          (if (= p (:name x)) (assoc x :name n :args (drop-at ks (:args x)))
+                                                                              (atom* x)))) body)
+                                                                (for [[v c] known :when (computed v)] {:op :test :f '= :args [v c]}))}))
                                                (prog p))]
                                   (vswap! out assoc n bs))
                                 n))]
@@ -570,10 +572,11 @@
   "Rewrite for a goal: `{:rules {name branches} :facts {name rows} :goal atom}`."
   [prog goal {:keys [negated-full? full?]} full-preds]
   (let [supply (required prog true)
-        ;; An aggregate that is computed in full needs only what it computes with,
-        ;; and not the inputs that it declares.
-        least (delay (required (update-vals prog (partial mapv #(dissoc % :given))) true))
-        supply (fn [p] (if (and (full-preds p) (folded (first (prog p)))) (@least p) (supply p)))
+        ;; An aggregate that is computed in full needs only what it and the rules it
+        ;; calls compute with, and not the inputs that they declare.
+        supply (if (some #(folded (first (prog %))) full-preds)
+                 (required (update-vals prog (partial mapv #(dissoc % :given))) true)
+                 supply)
         ;; not driven by what is known, except for what has to be
         undriven (fn [{:keys [name args]}] (mapv #(contains? (supply name) %) (range (count args))))
         out (volatile! {}) seen (volatile! {})
@@ -1032,7 +1035,10 @@
                       (throw (ex-info (str why (when rule (str ": " rule (when f (str ", " f)))))
                                       (cond-> {:error error} rule (assoc :rule rule))))))]
         (when-let [[p [_ f]] (needs-complete full)]
-          (fail! :query/unstratified-aggregate "A rule uses an aggregate in the recursion that computes it, in a way that needs its final value" p f))
+          ;; nothing is asked for here unless a rule cannot do without
+          (if-let [q (first (filter #(and (contains? (:rules full) (ask-of %)) (fold-of (:body (first ((:rules full) %))))) (keys (:adorned full))))]
+            (fail! :query/unstratified-aggregate "A rule needs a value for one of its arguments before it can aggregate, and gets it from a recursion that uses the result" q nil)
+            (fail! :query/unstratified-aggregate "A rule uses an aggregate in the recursion that computes it, in a way that needs its final value" p f)))
         (when-let [p (first (filter #(fold-of (:body (first ((:rules full) %)))) (undecided full)))]
           (fail! :query/unstratified-negation "An aggregate over rows that depend on their own negation is not supported" p nil))
         (split (alternate (in-stages full)))))))
