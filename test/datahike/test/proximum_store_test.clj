@@ -9,6 +9,7 @@
             [datahike.gc-guard :as guard]
             [datahike.gc-roots :as roots]
             [datahike.index.secondary :as sec]
+            [datahike.query :as q]
             [datahike.store :as ds]
             [datahike.test.scratch :as scratch]
             [datahike.versioning :as dv]
@@ -334,10 +335,12 @@
         (collect! conn)
         (is (= (conj (disj (set (range 20)) 7) 50)
                (vectors-in-store (:store @conn) (range 60))))
-        (is (= #{[7]} (d/q '[:find ?n :in $ ?v
-                             :where [(datahike.index.secondary.proximum/knn :idx/vectors ?v 1) [?e ...]]
-                             [?e :doc/id ?n]]
-                           @conn (vector-of 50))))
+        ;; only the planner knows `knn` as a clause
+        (is (= #{[7]} (binding [q/*disable-planner* false]
+                        (d/q '[:find ?n :in $ ?v
+                               :where [(datahike.index.secondary.proximum/knn :idx/vectors ?v 1) [?e ...]]
+                               [?e :doc/id ?n]]
+                             @conn (vector-of 50)))))
         (is (= (conj (disj (set (range 20)) 7) 50) (nearest @conn (range 60)))))))
   (testing "one retracted earlier"
     (with-database
