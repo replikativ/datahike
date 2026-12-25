@@ -73,6 +73,18 @@
   (let [r (first group)]
     (or (> (count group) 1) (analyze/aggregates? (rules r)) (contains? (dependencies rules r (cancel/ticker)) r))))
 
+(defn with-aggregates
+  "The rules that have an aggregate, and the recursive ones that use such a rule."
+  [rules]
+  (let [aggregates (into #{} (keep (fn [[r branches]] (when (analyze/aggregates? branches) r))) rules)]
+    (if (empty? aggregates)
+      #{}
+      (into aggregates
+            (comp (filter #(recursive-group? rules %))
+                  (filter (fn [group] (some #(reaches? rules aggregates (mapcat rest (rules %))) group)))
+                  cat)
+            (components rules (keys rules))))))
+
 (defn- branch-body [branch]
   (cond
     (analyze/branch-group? branch) branch

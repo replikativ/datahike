@@ -586,9 +586,11 @@
 
 (defn- declining
   "What to answer for error `e`: nil if the rules are not supported here."
-  [e]
+  [e {:keys [unsupported!]}]
   (if-let [why (program/declined e)]
-    (do (when *trace* (reset! *trace* {:declined why :data (:data (ex-data e))})) nil)
+    (let [data (:data (ex-data e))]
+      (when *trace* (reset! *trace* {:declined why :data data}))
+      (when unsupported! (unsupported! why data)))
     (throw e)))
 
 (defn solve
@@ -597,13 +599,14 @@
    :seeds       [[vars rows] …], only answers that join with the rows
    :resolve-fn  the function for a symbol in a rule
    :sources     {symbol db}, for clauses that name another source
-   :stop        called often, throws to end the run"
+   :stop        called often, throws to end the run
+   :unsupported! called with the reason and its data instead of answering nil"
   [db rules call & [{:keys [seeds] :as opts}]]
   (try
     (if (some (comp empty? second) seeds)
       []
       (tuples (evaluate db (program-for db rules call opts) opts)))
-    (catch #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo) e (declining e))))
+    (catch #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo) e (declining e opts))))
 
 #?(:cljs
    (defn supported?
@@ -636,4 +639,4 @@
                       (recur (next lacking))))
                   (recur)))
               (if-let [again (negated-again prog run)] (recur again) (tuples ((:result run)))))))
-        (catch ExceptionInfo e (declining e))))))
+        (catch ExceptionInfo e (declining e opts))))))

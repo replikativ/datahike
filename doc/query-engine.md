@@ -214,9 +214,11 @@ also in a graph with circles:
 ```
 
 Only the best row of a group is kept, and only an improvement leads to more work.
-Vectors compare by their first element, then by the second. So a rule can carry
-along what belongs to the best row, such as the stop before the last:
-`(way ?a ?b (min ?t))` with `[(vector ?km ?x) ?t]`.
+Vectors of one length compare by their first element, then by the second. So a rule
+can carry along what belongs to the best row, such as the stop before the last:
+`(way ?a ?b (min ?t))` with `[(vector ?km ?x) ?t]`. The recursion takes the distance
+out again with `[(identity ?t) [?km _]]`, if all these vectors are made by `vector` with
+the same number of arguments: a shorter vector is less than any longer one.
 
 While the recursion runs, a value can still get better. What is made of it then has
 to get better as well, or the answer would keep what followed from the old value. So
@@ -229,9 +231,11 @@ inside of its own recursion, the value may
 
 Anything else fails with `:query/unstratified-aggregate`, as does a recursion through
 `count` or another aggregate that needs all rows. Rules outside of the recursion
-can use the values in any way.
+can use the values in any way. An aggregate over rows that depend on their own negation,
+like the won positions of a game, fails with `:query/unstratified-negation`.
 
-A circle whose costs are negative has no shortest way, and the query does not end.
+A circle whose costs are negative has no shortest way, and the query does not end. Give
+it a `:timeout` if the data may have one.
 
 ### Ident bindings
 

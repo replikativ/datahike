@@ -1890,7 +1890,8 @@
     (let [rules (merge (:rules context) (parse-rules value))
           relational (delay (rule-graph/lift-nested-recursion rules))
           tabled? (delay (rule-table/tabled-rule-predicate @relational))]
-      (assoc context :rules rules :relational-rules relational ::tabled-rules #(@tabled? %)))
+      (assoc context :rules rules :relational-rules relational ::tabled-rules #(@tabled? %)
+             ::with-aggregates (delay (rule-graph/with-aggregates rules))))
     (and (instance? BindScalar binding)
          (instance? Variable (:variable binding)))
     ;; A scalar input stays a binding: a one-row relation, the clauses keep the
@@ -2560,6 +2561,11 @@
   (when-let [eligible (::tabled-rules context)]
     (eligible (if (source? (first clause)) (second clause) (first clause)))))
 
+(defn- aggregate-rule?
+  "A call of a rule with an aggregate, or of a recursive one that uses such a rule."
+  [context clause]
+  (contains? (force (::with-aggregates context)) (if (source? (first clause)) (second clause) (first clause))))
+
 (defn- solve-rule-prefix [context clause clauses]
   (let [run #(resolve-marked resolve-clause % clauses)]
     (if (:stats context)
@@ -2604,7 +2610,7 @@
        (check-cancel! (:cancel context))
        (if-some [frame (first stack)]
          (let [[clauses [rule-clause & next-clauses]]
-               (split-with #(or (not (rule? context %)) (tabled-rule? context %)) (:clauses frame))]
+               (split-with #(or (not (rule? context %)) (tabled-rule? context %) (aggregate-rule? context %)) (:clauses frame))]
            (if (nil? rule-clause)
 
             ;; no rules -> expand, collect, sum
@@ -2693,18 +2699,20 @@
   "A rule that aggregates needs all rows of its body, so it is not expanded but
    evaluated on its own, by the engine for recursive rules."
   [context [rule & args :as clause]]
-  (let [op {:rule-name rule :call-args (vec args) :rules (:rules context) :clause clause}
-        db rel/*implicit-source*
-        checked #(or % (log/raise "The rules that " rule " needs use something that is not supported together with an aggregate"
-                                  {:error :query/rules :rule rule :form clause}))]
-    #?(:clj (checked ((requiring-resolve 'datahike.query.execute/solve-rule-call) db op context))
+  (let [op {:rule-name rule :call-args (vec args) :rules (:rules context) :clause clause
+            :unsupported! (fn [why data]
+                            (let [message (str "The rules that " rule " needs use something that is not supported together with an aggregate: " why
+                                               (when (seq data) (str ", " (clojure.string/join ", " (map pr-str data)))))]
+                              (log/raise message {:error :query/rules :rule rule :form clause})))}
+        db rel/*implicit-source*]
+    #?(:clj ((requiring-resolve 'datahike.query.execute/solve-rule-call) db op context)
        :cljs (if (::scope context)
                (execute/run-rule op context db)
-               (checked (execute/solve-rule-call db op context))))))
+               (execute/solve-rule-call db op context)))))
 
 (defn solve-rule [context clause]
   (cond
-    (analyze/aggregates? (get (:rules context) (first clause)))
+    (aggregate-rule? context clause)
     (solve-aggregate context clause)
 
     (tabled-rule? context clause)

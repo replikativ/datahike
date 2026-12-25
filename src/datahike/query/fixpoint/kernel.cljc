@@ -936,6 +936,8 @@
         there? (cond
                  (sets? r) (let [^Sets r r e (aget ks (.column r)) kregs (int-row (map #(aget ks %) (.keyColumns r)))]
                              (fn [^ints rs] (.has r rs kregs (aget rs e))))
+                 (best? r) (let [^Best r r v (aget ks (.column r)) kregs (int-row (map #(aget ks %) (.keyColumns r))) ^Rows keys (.keyRows r)]
+                             (fn [^ints rs] (== (aget rs v) (.at r (.find keys rs kregs)))))
                  (not (facts? r)) (fn [^ints rs] (<= 0 (.find ^Rows r rs ks)))
                  :else (let [^Facts r r path (.path r (range (.width r))) reg (iget ks (max 0 path)) ^Rows rows (.table r) other (if (nil? rows) (iget ks (- 1 (max 0 path))) 0)]
                          (fn [^ints rs]

@@ -366,6 +366,36 @@
     [(dist ?a ?b (min ?km)) (road ?a ?b ?km)]
     [(dist ?a ?b (min ?km)) (dist ?a ?x ?so-far) (road ?x ?b ?more) [(+ ?so-far ?more) ?km]]])
 
+;; In a query, by both engines: rules that call others, and the rest of the query.
+;; Found by such programs: a question with a value that is still being aggregated.
+(deftest a-minimum-that-questions-compare
+  (let [db (database {:a #{[1 2] [3 2] [4 1] [2 5] [5 5]} :b #{[2 3] [2 4] [5 1] [1 4] [6 2]}})
+        rules '[[(m (min ?w) ?x) [?x :b ?w] [?w :a ?y]]
+                [(p ?y ?x ?z) [?y :a ?x] (m ?z ?w) [?x :b ?w]]
+                [(p ?w ?x ?y) [(< ?y ?y)] [?x :a ?z] (m ?z ?w) [?y :b ?w]]
+                [(p ?w ?z ?y) [?y :a ?x] (p 6 ?x ?z) (m 2 ?w)]]
+        all (set (map vec (fixpoint/solve db rules '(p ?a ?b ?c) {:resolve-fn functions})))]
+    (doseq [seeds [[[5 5] [5 6] [4 4]] (for [c values, a values] [c a])]]
+      (is (= (set (for [[a b c] all :when (and (= a b) (some #{[c a]} seeds))] [a c]))
+             (set (map vec (fixpoint/solve db rules '(p ?a ?a ?c) {:seeds [['[?c ?a] seeds]] :resolve-fn functions}))))))))
+
+(deftest random-queries-with-aggregates
+  (doseq [seed (range 2000 #?(:clj 2080 :cljs 2030))]
+    (let [r (random seed) facts (facts r) {:keys [layers rules] :as program} (program r)
+          folds (aggregated r program)
+          rels (reduce (fn [rels layer]
+                         (-> (closure facts (filter #((set layer) (ffirst %)) rules) (merge (zipmap layer (repeat #{})) rels) nil)
+                             (fold-rows (select-keys folds layer))))
+                       {} layers)
+          db (database facts) rules (with-aggregates folds rules)]
+      (dotimes [_ 3]
+        (let [{:keys [goal vars] :as call} (dissoc (call r program) :seeds) want (expected rels call)]
+          (when (seq vars)
+            (doseq [relational? [false true]]
+              (binding [q/*disable-planner* relational? q/*query-result-cache?* false]
+                (let [got (set (map vec (d/q {:query (vec (concat [:find] vars [:in '$ '% :where] [goal])) :args [db rules]})))]
+                  (is (= want got) (pr-str {:seed seed :relational? relational? :rules rules :goal goal :facts facts})))))))))))
+
 (deftest a-count-that-is-asked-for-by-counts
   (let [db (d/db-with (db/empty-db {:a {:db/cardinality :db.cardinality/many} :b {:db/cardinality :db.cardinality/many}})
                       [{:db/id 1 :a [1]} {:db/id 2 :a [1] :b [2]} {:db/id 3 :a [1 2]} {:db/id 4 :a [7] :b [8 9]}])
@@ -396,6 +426,26 @@
                           '[(way ?a ?b (min ?t)) (road ?a ?b ?km) [(vector ?km ?a) ?t]]
                           '[(way ?a ?b (min ?t)) (way ?a ?x ?s) [(identity ?s) [?so-far _]] (road ?x ?b ?more)
                             [(+ ?so-far ?more) ?km] [(vector ?km ?x) ?t]])))))
+      (testing "a call from another rule, with rows of a collection, with statistics"
+        (let [rules '[[(targets ?a (count ?b)) [?a :to ?b]] [(h ?a ?n) (targets ?a ?n)]]
+              query '[:find ?a ?n :in $ % :where (h ?a ?n)]
+              db (d/db-with (db/empty-db {:to {:db/cardinality :db.cardinality/many}}) [{:db/id 1 :to [2 3]} {:db/id 2 :to [4]}])]
+          (is (= #{[1 2] [2 1]} (d/q query db rules)))
+          (is (= #{[1 2] [2 1]} (d/q query [[1 :to 2] [1 :to 3] [2 :to 4]] rules)))
+          (is (= #{[1 2] [2 1]} (:ret (d/q {:query query :args [db rules] :stats? true}))))))
+      (testing "names of entities where entities are aggregated"
+        (let [db (d/db-with (db/empty-db {:of {:db/valueType :db.type/ref}}) [{:db/id 1 :x 1} {:db/id 10 :db/ident :home :of 1} {:db/id 9 :of 1}])
+              rules '[[(top ?x (max ?e)) [?e :of ?x]] [(g ?x) (top ?x :home)] [(g ?x) (g ?x) [?x :x 1]]]]
+          (is (= #{[1]} (d/q '[:find ?x :in $ % :where (top ?x :home)] db rules)))
+          (is (= #{[1]} (d/q '[:find ?x :in $ % :where (g ?x)] db rules)))
+          (is (= #{} (d/q '[:find ?x :in $ % :where (top ?x [:db/ident :home]) (not [?x :x 1])] db rules)))))
+      (testing "in a recursion that it does not depend on, also with declared inputs"
+        (let [db (d/db-with (db/empty-db) (for [[c p] [[2 1] [3 1] [4 2] [5 2] [6 2] [7 3]]] {:db/id c :parent p}))]
+          (doseq [head '[(kids ?p (count ?c)) (kids [?p] (count ?c))]]
+            (is (= #{[1 2] [2 3] [3 1]}
+                   (d/q '[:find ?a ?n :in $ % :where (h ?a ?n)] db
+                        [[head '[?c :parent ?p]] '[(h ?a ?n) (kids 1 ?n) [(identity 1) ?a]] '[(h ?n ?m) (h ?a ?n) (kids ?n ?m)]]))
+                (pr-str head)))))
       (testing "others over complete rows, also of another aggregate"
         (let [rules (into distances '[[(roads ?a (count ?b)) (road ?a ?b _)]
                                       [(length (sum ?km)) (road _ _ ?km)]
@@ -424,8 +474,15 @@
                            [[(c ?x (min ?y)) (road ?x _ ?y)] [(c ?x (min ?y)) (c ?z 3) (road ?z ?x ?y)]]
                            ;; kept by a rule without the aggregate
                            [[(c ?x (min ?y)) (road ?x _ ?y)] [(c ?x (min ?y)) (h ?x ?y)] [(h ?x ?y) (c ?z ?y) (road ?z ?x _)]]
-                           ;; and what is only negated
-                           [[(c ?x (min ?y)) (road ?x _ ?y) (not (c ?y ?x))]]]
+                           ;; the first element of a better vector, if one may be shorter,
+                           ;; and all elements of any
+                           [[(w ?x (min ?t)) (road ?x _ ?y) [(vector ?y) ?t]] [(w ?x (min ?t)) (c ?z ?y) (road ?z ?x _) [(vector ?y ?z) ?t]]
+                            [(c ?x (min ?y)) (w ?x ?t) [(identity ?t) [?y]]]]
+                           [[(w ?x (min ?t)) (road ?x _ ?y) [(vector ?y 0) ?t]] [(w ?x (min ?t)) (c ?z ?y) (road ?z ?x _) [(vector ?y ?z) ?t]]
+                            [(c ?x (min ?y)) (w ?x ?t) [(identity ?t) [?y ...]]]]]
+                          :query/unstratified-negation
+                          [[[(c ?x (min ?y)) (road ?x _ ?y) (not (c ?y ?x))]]
+                           [[(win ?x) (road ?x ?y _) (not (win ?y))] [(c ?x (count ?y)) (road ?x ?y _) (win ?x)]]]
                           :query/rules
                           [[[(c ?x (biggest ?y)) (road ?x _ ?y)]]
                            [[(c (min ?x) (max ?y)) (road ?x _ ?y)]]
@@ -436,7 +493,24 @@
           rs rules]
     (is (= error (try (d/q '[:find ?x ?y :in $ % :where (c ?x ?y)] roads (into distances rs))
                       (catch #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo) e (:error (ex-data e)))))
-        (pr-str rs))))
+        (pr-str rs)))
+  (testing "the same with vectors of one length"
+    (is (= #{[1 1] [2 1] [3 1] [4 1]}
+           (d/q '[:find ?x ?y :in $ % :where (c ?x ?y)] roads
+                (into distances '[[(w ?x (min ?t)) (road ?x _ ?y) [(vector ?y 0) ?t]] [(w ?x (min ?t)) (c ?z ?y) (road ?z ?x _) [(vector ?y ?z) ?t]]
+                                  [(c ?x (min ?y)) (w ?x ?t) [(identity ?t) [?y _]]]])))))
+  (testing "beside rules that depend on their own negation"
+    (let [db (d/db-with (db/empty-db) [[:db/add 1 :move 2] [:db/add 2 :move 3] [:db/add 3 :move 4]])]
+      (is (= #{[1 1] [3 1]}
+             (d/q '[:find ?a ?n :in $ % :where (both ?a ?n)] db
+                  '[[(win ?a) [?a :move ?b] (not (win ?b))]
+                    [(moves ?a (count ?b)) [?a :move ?b]]
+                    [(both ?a ?n) (win ?a) (moves ?a ?n)]])))))
+  (testing "what cannot be evaluated is named"
+    (is (thrown-with-msg? #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo) #"equal values that differ.*1.00M"
+                          #?(:clj (d/q '[:find ?a ?n :in $ % :where (h ?a ?n)] (d/db-with (db/empty-db) [[:db/add 1 :v 1.0M] [:db/add 2 :v 1.00M]])
+                                       '[[(h ?a (max ?b)) [?a :v ?b]]])
+                             :cljs (throw (ex-info "equal values that differ, 1.00M" {})))))))
 
 ;; A better value replaces another one, so a rule reads each distance about once.
 (deftest a-recursion-keeps-only-the-best

@@ -5212,7 +5212,7 @@
   "Call and options for `datahike.query.fixpoint`: the constants known here, and
    the rows that the query already has for the variables. `seed?` says which
    relations can be used as they are."
-  [{:keys [rule-name call-args]} {:keys [consts cancel rels sources]} seed?]
+  [{:keys [rule-name call-args unsupported!]} {:keys [consts cancel rels sources]} seed?]
   (let [args (mapv (fn [a] (if (and (analyze/free-var? a) (contains? consts a)) (get consts a) a)) call-args)
         vars (into [] (comp (filter analyze/free-var?) (distinct)) args)]
     {:vars vars
@@ -5225,6 +5225,7 @@
                   rels)
      :resolve-fn resolve-pred-fn
      :sources sources
+     :unsupported! unsupported!
      :stop (fn [] (check-cancel! cancel))}))
 
 (defn- rule-rows [{:keys [vars]} rows]
