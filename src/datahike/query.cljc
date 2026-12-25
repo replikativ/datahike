@@ -2553,7 +2553,8 @@
 ;; A plain `not` may run when one of its variables is bound; the others are
 ;; local to it. A variable that another clause of the same conjunction binds is
 ;; not local, however. The `not` has to wait for it, wherever it is written. The
-;; same holds for a disjunction with such a `not` in a branch.
+;; same holds for a disjunction with such a `not` in a branch, and for one with
+;; a branch that leaves a variable open that another branch binds.
 
 (declare clause-output-vars all-bound? collect-vars branch-clauses)
 
@@ -2561,39 +2562,45 @@
   (and (sequential? clause)
        (= 'not (if (source? (first clause)) (second clause) (first clause)))))
 
-(declare unbound-negated-vars)
+(defn- outputs-of [clauses]
+  (into #{} (comp (remove not-clause?) (mapcat clause-output-vars)) clauses))
 
-(defn- negated-vars
-  "The variables of `clause` that a plain `not` in it reads, and that it does
-   not bind itself."
+(declare open-vars)
+
+(defn- clause-open-vars
+  "The variables that `clause` needs from its siblings, if they bind them: those
+   that a plain `not` in it reads and that it does not bind itself, and those
+   that only some branches of a disjunction bind."
   [clause]
-  (let [[head & body] (if (source? (first clause)) (rest clause) clause)]
+  (let [[head & body] (if (source? (first clause)) (rest clause) clause)
+        of-branches (fn [branches]
+                      (let [branches (mapv branch-clauses branches)
+                            outputs (mapv outputs-of branches)]
+                        (into (reduce disj (into #{} cat outputs) (reduce set/intersection outputs))
+                              (mapcat open-vars) branches)))]
     (case head
       not     (collect-vars body)
-      and     (unbound-negated-vars body)
-      or      (into #{} (mapcat #(unbound-negated-vars (branch-clauses %))) body)
-      or-join (into #{} (comp (mapcat #(unbound-negated-vars (branch-clauses %)))
-                              (filter (collect-vars (first body))))
-                    (rest body))
+      and     (open-vars body)
+      or      (of-branches body)
+      or-join (into #{} (filter (collect-vars (first body))) (of-branches (rest body)))
       nil)))
 
-(defn- unbound-negated-vars [clauses]
-  (when-some [vars (not-empty (into #{} (mapcat negated-vars) clauses))]
-    (reduce disj vars (into #{} (comp (remove not-clause?) (mapcat clause-output-vars)) clauses))))
+(defn- open-vars [clauses]
+  (when-some [vars (not-empty (into #{} (mapcat clause-open-vars) clauses))]
+    (reduce disj vars (outputs-of clauses))))
 
-(defn- mark-negations
-  "Note on each clause with a plain `not` which of the variables that the `not`
-   reads are bound by the siblings of the clause. The note stays when the
-   clauses are later run in parts, as in a rule body."
+(defn- mark-awaited
+  "Note on each clause which of its `clause-open-vars` its siblings bind. The
+   note stays when the clauses are later run in parts, as in a rule body."
   [clauses]
-  (let [negated (mapv #(when (nil? (::awaits (meta %))) (not-empty (negated-vars %))) clauses)]
-    (if (some some? negated)
+  (let [open (mapv #(when (nil? (::awaits (meta %))) (not-empty (clause-open-vars %))) clauses)]
+    (if (some some? open)
       (let [clauses (vec clauses)
             outputs (mapv #(if (not-clause? %) #{} (set (clause-output-vars %))) clauses)]
         (into []
               (map-indexed
                (fn [i clause]
-                 (if-some [vars (nth negated i)]
+                 (if-some [vars (nth open i)]
                    (let [siblings (into #{} cat (assoc outputs i #{}))]
                      (vary-meta clause assoc ::awaits (into #{} (filter siblings) vars)))
                    clause)))
@@ -2601,12 +2608,12 @@
       clauses)))
 
 (defn- awaiting?
-  "True for a clause with a `not` that a sibling still has to bind a variable of."
+  "True for a clause that a sibling still has to bind a variable for."
   [context clause]
   (boolean (when-some [vars (not-empty (::awaits (meta clause)))]
              (not (all-bound? context vars)))))
 
-(defn- release-negations
+(defn- release-awaiting
   "For clauses of which none can run: drop the notes that hold them up, or
    return nil if there are none. Disjunctions go first, since they may bind what
    a `not` awaits. With only `not`s left, nothing can bind the awaited variables
@@ -2629,9 +2636,9 @@
 
 (defn- resolve-conjunction [resolver context clauses]
   (async+sync #?(:clj true :cljs (nil? (::scope context)))
-              (loop [context context clauses (mark-negations clauses)]
+              (loop [context context clauses (mark-awaited clauses)]
                 (let [[result pending] (pa/await (resolve-marked resolver context clauses))]
-                  (if-some [released (release-negations result pending)]
+                  (if-some [released (release-awaiting result pending)]
                     (recur result released)
                     [result pending])))))
 
@@ -2746,7 +2753,7 @@
 
             ;; no rules -> expand, collect, sum
              (let [[prefix-context pending] (pa/await (solve-rule-prefix (:prefix-context frame) (:clause frame) clauses))
-                   released (release-negations prefix-context pending)]
+                   released (release-awaiting prefix-context pending)]
                (cond
                  released
                  (recur (cons (assoc frame :prefix-context prefix-context :clauses released) (next stack))
@@ -2814,7 +2821,7 @@
                                        body (mapv #(if (rule? context %)
                                                      (vary-meta % assoc ::enclosing-calls enclosing)
                                                      %)
-                                                  (mark-negations body))]
+                                                  (mark-awaited body))]
                                    {:prefix-context (update prefix-context :consts merge rule-consts)
                                     :clauses (concatv body (if (seq pending) (concat pending next-clauses) next-clauses))
                                     :pending-guards pending-gs
@@ -2831,7 +2838,7 @@
     (rule-table/solve context clause
                       {:eval-clause (fn [context clause]
                                       (when-not (awaiting? context clause) (-resolve-clause context clause)))
-                       :prepare-body mark-negations
+                       :prepare-body mark-awaited
                        :collect collect})
     (expand-rule-stack context clause)))
 
