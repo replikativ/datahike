@@ -158,7 +158,7 @@ When something is added, it's typically marked *Experimental*. When the API cont
     binds. An `or-join` waits likewise for a variable that only some of its
     branches bind, instead of failing with `Can't sum relations`.
 
-  The planner was already correct. (0.8.NNNN, [#TODO])
+  The planner was already correct. (0.8.NNNN, [#1324])
 
 - **A variable that occurs only inside a `not` stays local to it** — when a
   `not` repeated a variable in one clause, as in
@@ -2216,6 +2216,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1317]: https://github.com/replikativ/datahike/pull/1317
 [#1321]: https://github.com/replikativ/datahike/pull/1321
 [#1323]: https://github.com/replikativ/datahike/pull/1323
+[#1324]: https://github.com/replikativ/datahike/pull/1324
 [#1299]: https://github.com/replikativ/datahike/pull/1299
 [#1298]: https://github.com/replikativ/datahike/pull/1298
 [#1291]: https://github.com/replikativ/datahike/pull/1291
