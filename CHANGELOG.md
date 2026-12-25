@@ -160,6 +160,14 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
   The planner was already correct. (0.8.NNNN, [#1324])
 
+- **A rule may call itself inside an `or-join`, `or` or `and`** — such a
+  recursion was not recognized. On cyclic data, as in
+  `[(reach ?a ?b) (or-join [?a ?b] (link ?a ?b) (and (link ?a ?z) (reach ?z ?b)))]`
+  over links that lead back to their start, the query ran forever or overflowed
+  the stack, in the default configuration as well. Left recursion failed on any
+  data. Each alternative is now treated as a branch of the rule.
+  (0.8.NNNN, [#TODO])
+
 - **A variable that occurs only inside a `not` stays local to it** — when a
   `not` repeated a variable in one clause, as in
   `(edge ?a ?b) (not (edge ?a ?k) (edge ?k ?k))`, the query failed with
