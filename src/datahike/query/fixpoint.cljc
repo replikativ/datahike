@@ -304,6 +304,7 @@
         called (fn [f what] (case f
                               ::program/apply (fn [f & xs] (when f (apply f xs)))
                               ::program/yes (constantly true)
+                              ::program/same identity
                               (or (resolve-fn f) (decline what f))))
         step (fn [a bound later more]
                (case (:op a)
@@ -572,8 +573,8 @@
                                                     {:error :query/unstratified-negation}))))))
 
 (def ^:dynamic *full-after*
-  "Nanoseconds for each fact there is that a run driven by questions may take before
-   the full run starts as well." 1000)
+  "What a run driven by questions may take before the full run starts as well, in
+   nanoseconds: at least, and for each fact there is." [5e7 1e3])
 
 (defn- race
   "Finish `run`, or a run of the program `full` that asks for nothing, if that is
@@ -581,20 +582,20 @@
    needs. Only questions tell what a function will accept, so where the full run
    fails, the other one goes on."
   [run full start-run]
-  (let [timed (fn [run] (let [t (k/now)] (advance-run run) (- (k/now) t)))
+  (let [[least per-fact] (map double *full-after*)
+        timed (fn [run] (let [t (k/now)] (advance-run run) (double (- (k/now) t))))
         attempt (fn [f] (try (f) (catch #?(:clj Exception :cljs :default) _ nil)))
-        done? (fn [run] (empty? @(:todo run)))]
-    (loop [spent 0.0 other nil other-spent 0.0 from nil]
+        done? (fn [run] (empty? @(:todo run)))
+        start-other (fn [] (attempt #(when-let [other (some-> @full start-run)] [other (* per-fact (double ((:facts other))))])))]
+    ;; `other` starts to take turns once `run` has spent `from`
+    (loop [spent 0.0 from nil other nil other-spent 0.0]
       (cond (done? run) run
             (and other (done? other)) other
-            ;; it takes a while to rewrite the rules
-            (and (nil? from) (< 5e7 spent)) (let [other (attempt #(some-> @full start-run))
-                                                  facts (when other (attempt (:facts other)))]
-                                              (recur spent (when facts other) 0.0 (if facts (* (double *full-after*) (double facts)) ##Inf)))
+            (and (nil? from) (< least spent)) (let [[other from] (start-other)] (recur spent (or from ##Inf) other 0.0))
             (and other (< from spent) (< other-spent spent)) (if-let [t (attempt #(timed other))]
-                                                               (recur spent other (+ other-spent (double t)) from)
-                                                               (recur spent nil 0.0 ##Inf))
-            :else (recur (+ spent (double (timed run))) other other-spent from)))))
+                                                               (recur spent from other (+ other-spent t))
+                                                               (recur spent ##Inf nil 0.0))
+            :else (recur (+ spent (timed run)) from other other-spent)))))
 
 (defn evaluate [db {:keys [full] :as prog} opts]
   (loop [prog prog]

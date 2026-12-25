@@ -36,7 +36,8 @@
 ;;                                           :rows is nil when the result itself
 ;;                                           is bound, else what makes tuples of it
 ;;                                           f is ::apply if the first argument is
-;;                                           the function, ::yes answers true
+;;                                           the function, ::yes answers true, and
+;;                                           ::same its argument
 ;;                                           With :fold it is the aggregate of the
 ;;                                           rule, whose head has the variable in
 ;;                                           :outs instead of the one in :args
@@ -78,7 +79,7 @@
 (defn- same-value?
   "Is the atom `[(identity ?a) ?b]`?"
   [{:keys [op f args outs rows]}]
-  (and (= :fn op) (= 'identity f) (nil? rows) (= 1 (count args)) (variable? (args 0)) (variable? (outs 0))))
+  (and (= :fn op) (#{'identity ::same} f) (nil? rows) (= 1 (count args)) (variable? (args 0)) (variable? (outs 0))))
 
 (defn- fold-of
   "The aggregate among the atoms of a body."
@@ -293,7 +294,7 @@
                          ;; a parameter that comes twice is another one with the same value
                          [ps same] (reduce (fn [[ps same] v]
                                              (if (some #{v} ps)
-                                               (let [w (blank)] [(conj ps w) (conj same {:op :fn :f 'identity :args [v] :outs [w]})])
+                                               (let [w (blank)] [(conj ps w) (conj same {:op :fn :f ::same :args [v] :outs [w]})])
                                                [(conj ps v) same]))
                                            [[] []] ps)]
                      (for [atoms (parse-body (assoc (within env (into (set ps) params)) :src src) body)]
@@ -733,12 +734,13 @@
   [prog {:keys [rules adorned] :as asking} follow?]
   (let [asks (into {} (keep (fn [[n [p ad]]] (when (some true? ad) [(ask-of n) p]))) adorned)
         known? (fn [a] (or (= :seed (:op a)) (some #(constant? %) (:args (if (= :not (:op a)) (:atom a) a)))))
-        ;; the rules with a branch where nothing is known. `found?` tells whether
+        ;; the rules with a branch where nothing is known; one without a body
+        ;; has only constants. `found?` tells whether
         ;; rows of another rule are.
         widen (fn [wide candidates found?]
                 (loop [wide wide]
                   (let [known? (fn [n a] (or (known? a) (and (= :rule (:op a)) (not (wide (:name a))) (found? n (:name a)))))
-                        more (into wide (for [n candidates, {:keys [body]} (rules n) :when (not-any? (partial known? n) body)] n))]
+                        more (into wide (for [n candidates, {:keys [body]} (rules n) :when (and (seq body) (not-any? (partial known? n) body))] n))]
                     (if (= more wide) wide (recur more)))))
         asked? (fn [_ q] (contains? asks q))
         wide (widen #{} (keys asks) asked?)
