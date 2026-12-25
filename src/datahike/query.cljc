@@ -27,6 +27,7 @@
    [datahike.constants :as const]
    [datahike.query.cancel :as qcancel]
    [datahike.query.resource :as resource]
+   [datahike.query.rule-graph :as rule-graph]
    [datahike.query.rule-table :as rule-table]
    [datahike.query.relation :as rel]
    [datahike.query.ir :as ir]
@@ -2044,7 +2045,7 @@
          (instance? RulesVar (:variable binding)))
     ;; Merge user-supplied rules over the built-ins so consumers can
     ;; redefine `valid-at` etc. if they need to.
-    (let [rules (merge (:rules context) (parse-rules value))]
+    (let [rules (rule-graph/lift-nested-recursion (merge (:rules context) (parse-rules value)))]
       (assoc context :rules rules ::tabled-rules (rule-table/tabled-rule-predicate rules)))
     (and (instance? BindScalar binding)
          (instance? Variable (:variable binding)))
@@ -2585,26 +2586,35 @@
       or-join (into #{} (filter (collect-vars (first body))) (of-branches (rest body)))
       nil)))
 
+(defn- unmet-vars
+  "For each clause its `clause-open-vars`, split into those that its siblings
+   bind and the others: `[awaited open]`, or nil if it has none."
+  [clauses]
+  (let [open (mapv clause-open-vars clauses)]
+    (when (some not-empty open)
+      (let [outputs (mapv #(if (not-clause? %) #{} (set (clause-output-vars %))) clauses)]
+        (into []
+              (map-indexed (fn [i vars]
+                             (when (seq vars)
+                               ;; not its own outputs: it can't wait for itself
+                               (let [bound? (into #{} cat (assoc outputs i #{}))]
+                                 [(into #{} (filter bound?) vars) (into #{} (remove bound?) vars)]))))
+              open)))))
+
 (defn- open-vars [clauses]
-  (when-some [vars (not-empty (into #{} (mapcat clause-open-vars) clauses))]
-    (reduce disj vars (outputs-of clauses))))
+  (into #{} (mapcat second) (unmet-vars (vec clauses))))
 
 (defn- mark-awaited
   "Note on each clause which of its `clause-open-vars` its siblings bind. The
    note stays when the clauses are later run in parts, as in a rule body."
   [clauses]
-  (let [open (mapv #(when (nil? (::awaits (meta %))) (not-empty (clause-open-vars %))) clauses)]
-    (if (some some? open)
-      (let [clauses (vec clauses)
-            outputs (mapv #(if (not-clause? %) #{} (set (clause-output-vars %))) clauses)]
-        (into []
-              (map-indexed
-               (fn [i clause]
-                 (if-some [vars (nth open i)]
-                   (let [siblings (into #{} cat (assoc outputs i #{}))]
-                     (vary-meta clause assoc ::awaits (into #{} (filter siblings) vars)))
-                   clause)))
-              clauses))
+  (let [clauses (vec clauses)]
+    (if-some [unmet (unmet-vars clauses)]
+      (mapv (fn [clause [awaited :as vars]]
+              (if (and vars (nil? (::awaits (meta clause))))
+                (vary-meta clause assoc ::awaits awaited)
+                clause))
+            clauses unmet)
       clauses)))
 
 (defn- awaiting?
