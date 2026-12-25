@@ -6,6 +6,19 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **Programs of many rules that call each other** — a query for a rule that is not
+  recursive itself but calls the same recursion several times evaluated that
+  recursion once per call. Now the rule is evaluated together with it. On 65 rules
+  for the call graph of a Python package this ran out of memory and now takes 0.7 s.
+  A call with known arguments asked such rules in many ways, up to some 30 times
+  the work of computing them completely. It asks in fewer ways now, and if that
+  still takes long, a complete evaluation runs in turns with it and the first one
+  that is done answers. (0.8.NNNN)
+- **A parameter can come twice in a rule head** — `[(reach ?a ?a) [?a :kind :node]]`
+  is no longer left to the slower relational engine. (0.8.NNNN)
+- **Small relations among many ids** — joining a few facts without a common
+  variable cost as much as there were ids in the query, for each row. (0.8.NNNN)
+
 - **Aggregates in rule heads** — `[(callers ?f (count ?g)) [?g :calls ?f]]` gives
   one row for each `?f`. `min` and `max` also work inside of a recursion, so
   `(dist ?a ?b (min ?km))` finds shortest distances, also in graphs with circles.

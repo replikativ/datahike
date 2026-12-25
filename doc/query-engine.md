@@ -614,6 +614,19 @@ better choice, without an estimate that has to be right. In the same way, a part
 of a rule body that does not change during the recursion gets a relation of its
 own, but only once the rule has read about as much as that costs.
 
+**Programs of many rules.** Where rules with several arguments call each other, a
+call with known arguments can reach a rule in many ways: by its first argument, by
+its second, by both. If one way already knows a part of what another knows, only that
+one is used. Even so, the questions can lead nearly everywhere, and then cost more
+than all answers. So once such a run has taken longer than it takes to read the facts,
+a run that asks for nothing starts and takes turns with it, and the first one that is
+done answers. The total is at most about three times the better choice. This does not
+happen for a database that is read asynchronously, because a complete run would load
+all its facts.
+
+A rule that is not recursive but calls the same recursion more than once, directly or
+through others, is evaluated in the same way, so the recursion runs once.
+
 The body of a recursive rule can hold any clause: patterns with an open
 attribute, a transaction or another source, `or`, `not`, functions with one or
 several results, database functions such as `get-else`, and calls of rules on

@@ -675,6 +675,15 @@
       (is (asked? '(at 7 ?o) 1) "one row, and all others are far away")
       (is (asked? '(first-at 7 ?o) 1) "a full run that fails is of no use"))))
 
+(deftest a-scan-costs-what-it-finds
+  (let [n 20000
+        db (d/db-with (db/empty-db) (for [i (range 1 (inc n))] (cond-> {:db/id i :key i} (< (- n 3) i) (assoc :flag i))))
+        steps (atom 0)
+        rows (fixpoint/solve db '[[(r ?x ?k) [?x :key ?k]] [(r ?x ?k) (r _ ?k) [?x :flag _]]] '(r ?x ?k) {:stop #(swap! steps inc)})]
+    (is (= (- (* 4 n) 3) (count rows)))
+    ;; 3 entities have the flag, among 20,000 others; one call takes thousands of steps
+    (is (> 200 @steps))))
+
 (deftest a-recursion-that-a-rule-calls-twice
   (let [db (d/db-with (db/empty-db {:parent {:db/cardinality :db.cardinality/many}}) (for [i (range 2 40)] {:db/id i :parent [(quot i 2)]}))
         rules '[[(anc ?x ?y) [?x :parent ?y]] [(anc ?x ?y) [?x :parent ?z] (anc ?z ?y)]
