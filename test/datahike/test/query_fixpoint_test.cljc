@@ -319,6 +319,23 @@
         (is (every? (fn [[all? n]] (or (not all?) (zero? n))) (vals (:attributes @fixpoint/*trace*)))
             (pr-str step @fixpoint/*trace*))))))
 
+;; From one user of a name to the ref that it is at, or from the ref to all that
+;; is there. The first step alone favours the ref.
+(deftest joins-are-ordered-by-all-their-steps
+  (let [atoms '[{:op :db :a :ref :args [?file ?ref]} {:op :db :a :forms :args [?file ?form]}
+                {:op :db :a :uses :args [?form ?name]} {:op :test :f = :args [?file ?file]}]
+        rows {[:ref '#{?ref}] 700, [:ref '#{?file ?ref}] 0.5, [:forms '#{?file}] 20, [:forms '#{?form}] 1
+              [:forms '#{?file ?form}] 0.5, [:uses '#{?name}] 3000, [:uses '#{?form ?name}] 0.5}
+        order (fn [rows]
+                (map (some-fn :a :op)
+                     (#'fixpoint/join-order atoms '#{?name ?ref}
+                                            (fn [{:keys [op a args]} bound]
+                                              (if (= :test op)
+                                                (when (every? bound args) -2)
+                                                (rows [a (set (filter bound args))] 1000000))))))]
+    (is (= [:uses :forms :test :ref] (order rows)))
+    (is (= [:ref :test :forms :uses] (order (assoc rows [:uses '#{?name}] 300000))))))
+
 (deftest a-rule-that-counts-its-steps-ends
   (let [db (d/db-with (db/empty-db {:edge {:db/valueType :db.type/ref :db/cardinality :db.cardinality/many}})
                       (for [[a b] [[1 2] [2 3] [3 4] [4 5] [2 1]]] [:db/add a :edge b]))
