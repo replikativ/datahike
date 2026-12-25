@@ -366,6 +366,17 @@
     [(dist ?a ?b (min ?km)) (road ?a ?b ?km)]
     [(dist ?a ?b (min ?km)) (dist ?a ?x ?so-far) (road ?x ?b ?more) [(+ ?so-far ?more) ?km]]])
 
+(deftest a-count-that-is-asked-for-by-counts
+  (let [db (d/db-with (db/empty-db {:a {:db/cardinality :db.cardinality/many} :b {:db/cardinality :db.cardinality/many}})
+                      [{:db/id 1 :a [1]} {:db/id 2 :a [1] :b [2]} {:db/id 3 :a [1 2]} {:db/id 4 :a [7] :b [8 9]}])
+        solve (fn [rules goal] (set (map vec (fixpoint/solve db (into '[[(q ?w (count ?y)) [?w :a ?y]] [(q ?w (count ?y)) [?w :b ?y]]] rules) goal {}))))]
+    (testing "of the same group"
+      (is (= #{[1] [2]} (solve '[[(p ?y) [?w :b 2] (q ?w ?y) (q ?w ?x)] [(p ?z) (q ?z ?z)]] '(p ?g))))
+      (is (= 1 (count (solve '[[(p ?y) [?w :b 2] (q ?w ?y) (q ?w ?x)] [(p ?z) (q ?z ?z)]] '(p 2))))))
+    (testing "of another group"
+      (is (= #{[2]} (solve '[[(p ?x ?n) (q ?x ?m) (q ?m ?n)]] '(p 3 ?n))))
+      (is (= #{[1]} (solve '[[(p ?x ?n) (q ?x ?m) (q ?m ?n)]] '(p 1 ?n)))))))
+
 (deftest aggregates-in-rule-heads
   ;; the relational engine leaves these rules to the same evaluation
   (doseq [relational? [false true]]
@@ -534,7 +545,30 @@
                                [(reach ?x ?y) [?x :edge ?z] (reach ?z ?y)]
                                [(p ?x ?y) [?x :next ?y]]
                                [(p ?x ?y) [?x :kind :root] (reach ?x ?z) (p ?z ?y)]]
-                          '(p ?x ?y) 2)))))))
+                          '(p ?x ?y) 2)))))
+    (testing "pairs that an asked rule asks for in turn"
+      (let [db (d/db-with (db/empty-db (many :edge :calls))
+                          (for [i (range 1 300)] (cond-> {:db/id i :edge (inc i) :kind (if (even? i) :defn :macro)} (pos? (mod i 10)) (assoc :calls (inc i)))))]
+        (is (> 5000 (rows db '[[(reach ?x ?y) [?x :calls ?y]]
+                               [(reach ?x ?y) [?x :calls ?z] (reach ?z ?y)]
+                               [(p ?x ?y) [?y :kind :defn] (reach ?x ?y)]
+                               [(p ?x ?y) [?y :kind :macro] (reach ?x ?y)]
+                               [(s ?x ?y) [?x :edge ?y]]
+                               [(s ?x ?y) (s ?x ?z) [?z :edge ?y]]
+                               [(s ?x ?y) (s ?x ?z) (p ?z ?y)]]
+                          '(s 1 ?y) 299)))))
+    (testing "a circle through a negation"
+      (let [db (d/db-with (db/empty-db (many :edge :a :b))
+                          (concat (for [i (range 1 300)] {:db/id i :edge (inc i) :a (inc i)})
+                                  [{:db/id 3 :kind :x} {:db/id 290 :kind :root}]))]
+        (is (> 1000 (rows db '[[(reach ?x ?y) [?x :edge ?y]]
+                               [(reach ?x ?y) [?x :edge ?z] (reach ?z ?y)]
+                               [(p ?x ?y) [?x :a ?y]]
+                               [(p ?x ?y) [?x :b ?y]]
+                               [(q ?y) [?z :kind :x] (p ?z ?y)]
+                               [(s ?y) [?r :kind :root] (reach ?r ?y)]
+                               [(s ?y) (s ?z) (p ?z ?y) (not (q ?y))]]
+                          '(s ?y) 10)))))))
 
 ;; Values that demand computes need not end where the rows do.
 (deftest demand-that-counts-is-not-followed
@@ -554,7 +588,16 @@
               [(s ?x ?n) [?x :last ?n]]
               [(s ?x ?n) [(inc ?n) ?m] (s ?z ?m) (g ?x ?n)]
               [(t ?x) [?x :kind :a]]
-              [(t ?x) (t ?y) [?y :start ?n] (s ?x ?n)]])))))
+              [(t ?x) (t ?y) [?y :start ?n] (s ?x ?n)]])))
+    (testing "also when another rule computes them"
+      (is (= #{[1] [3]}
+             (solve
+              '[[(g ?x ?n) [?x :v ?n]] [(g ?x ?n) [?x :w ?n]]
+                [(next ?n ?m) [(inc ?n) ?m]] [(next ?n ?m) [(inc ?n) ?k] [(inc ?k) ?m]]
+                [(s ?x ?n) [?x :last ?n]]
+                [(s ?x ?n) (next ?n ?m) (s ?z ?m) (g ?x ?n)]
+                [(t ?x) [?x :kind :a]]
+                [(t ?x) (t ?y) [?y :start ?n] (s ?x ?n)]]))))))
 
 ;; The last atom fills a whole set, and must wait for its key instead of being
 ;; read completely for each row.

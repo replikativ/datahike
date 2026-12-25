@@ -590,8 +590,10 @@
                               (let [full? (or full? (contains? full-preds (:name inner)) (and negated-full? (= :not (:op a))))
                                     ad' (if full? (undriven inner) (asked-with prog inner (bound-in inner bound)))
                                     n' (adorn (:name inner) ad')
-                                    args' (pick ad' (:args inner))]
-                                (when (and (some true? ad') (not (and (= n n') (= args' known))))
+                                    args' (pick ad' (:args inner))
+                                    ;; the same question as that of an earlier atom
+                                    asked? (some (fn [a] (let [a (if (= :not (:op a)) (:atom a) a)] (and (= n' (:name a)) (= args' (pick ad' (:args a)))))) done)]
+                                (when (and (some true? ad') (not asked?) (not (and (= n n') (= args' known))))
                                   (add! (ask-of n') {:head args' :body (without-fold done)}))
                                 (recur (rest todo) (if (= :not (:op a)) bound (into bound (vars-of a)))
                                        (conj done (if (= :not (:op a)) (assoc a :atom (assoc inner :name n')) (assoc a :name n')))))
@@ -695,11 +697,12 @@
   "Rules asked for values that no known value leads to. Following such demand
    derives nearly everything, once per way of asking.
 
-   What a recursion has found is worth asking for as well if it started from known
-   values. But it can be a lot, so only one column of it: pairs can be more than
-   the rows of the rule. And not where demand computes further values to ask for,
-   which need not end. `prog` has the rules as written."
-  [prog {:keys [rules adorned] :as asking}]
+   With `follow?`, what a recursion has found is worth asking for as well if it
+   started from known values. But it can be a lot, so only one column of it: pairs
+   can be more than the rows of the rule. And not where demand computes further
+   values to ask for, which need not end. Both also hold for what is asked for in
+   turn. `prog` has the rules as written."
+  [prog {:keys [rules adorned] :as asking} follow?]
   (let [asks (into {} (keep (fn [[n [p ad]]] (when (some true? ad) [(ask-of n) p]))) adorned)
         known? (fn [a] (or (= :seed (:op a)) (some #(constant? %) (:args (if (= :not (:op a)) (:atom a) a)))))
         ;; the rules with a branch where nothing is known. `found?` tells whether
@@ -711,26 +714,41 @@
                     (if (= more wide) wide (recur more)))))
         asked? (fn [_ q] (contains? asks q))
         wide (widen #{} (keys asks) asked?)
-        wide (if (empty? wide)
+        wide (if (or (empty? wide) (not follow?))
                wide
                (let [scc-of (into {} (for [scc (components prog), p scc] [p scc]))
                      called (update-vals prog #(into #{} (comp (mapcat (comp calls :body)) (map :name)) %))
+                     reached (fn [next from] (loop [seen #{} todo (set from)]
+                                               (if (empty? todo) seen (let [seen (into seen todo)] (recur seen (into #{} (comp (mapcat next) (remove seen)) todo))))))
                      computes? (fn [p] (and (some (scc-of p) (called p))
-                                            (some #(and (= :fn (:op %)) (not (:fold %))) (mapcat :body (mapcat prog (scc-of p))))))
+                                            (some #(and (= :fn (:op %)) (not (:fold %))) (mapcat :body (mapcat prog (reached called [p]))))))
                      fixed (fixed asking)
                      open (fn [ask] (count (remove #(fixed [ask %]) (range (count (:head (first (rules ask))))))))
+                     ;; what is asked for because of another question
+                     leads-to (reduce (fn [m [a q]] (update m q (fnil conj #{}) a)) {}
+                                      (for [a (keys asks), {:keys [body]} (rules a), {q :name} body :when (asks q)] [a q]))
                      ;; the recursions that call a rule
                      around (reduce-kv (fn [m p qs] (reduce #(update %1 %2 (fnil into #{}) (scc-of p)) m qs)) {} called)
                      ;; a rule may start from the rows of any other, a question only
                      ;; from those of the recursion that asks
                      found? (fn [n q]
                               (or (asked? n q) (not (asks n)) (contains? (around (asks n)) (first (adorned q)))))]
-                 (widen (into #{} (filter #(or (computes? (asks %)) (< 1 (open %)))) wide) (keys rules) found?)))]
+                 (widen (into #{} (filter (fn [a] (some #(or (computes? (asks %)) (< 1 (open %))) (reached leads-to [a])))) wide) (keys rules) found?)))]
     (into (into #{} (keep asks) wide) (keep (fn [[_ [p ad]]] (when (not-any? true? ad) p))) adorned)))
 
-(defn- follow-demand [prog goal opts]
+(defn- asked-by-itself
+  "Rules with an aggregate that needs all rows at once, and that are asked for
+   what comes from their own values. They are computed in full."
+  [{:keys [rules adorned]}]
+  (when (some #(some (comp fold-of :body) %) (vals rules))
+    (for [scc (components rules), p scc
+          :let [f (:f (fold-of (:body (first (rules p)))))]
+          :when (and f (not ('#{min max} f)) (scc (ask-of p)))]
+      (first (adorned p)))))
+
+(defn- follow-demand [prog goal {:keys [follow?] :as opts}]
   (loop [full #{}]
-    (let [p (magic prog goal opts full) more (into full (pointless prog p))]
+    (let [p (magic prog goal opts full) more (-> full (into (pointless prog p follow?)) (into (asked-by-itself p)))]
       (if (= more full) p (recur more)))))
 
 (defn- stratified? [{:keys [rules]}]
@@ -796,7 +814,8 @@
 
 (defn- needs-complete
   "Why the aggregates cannot be evaluated in the order of the components, or nil.
-   Asking for too much does no harm, so what is asked for does not count."
+   Asking for too much does no harm, so min and max may be asked for what comes
+   from their own values. The others are computed once, after all the asking."
   [{:keys [rules adorned]}]
   (let [ask? (into #{} (map ask-of) (keys adorned))]
     (when (some #(some (comp fold-of :body) %) (vals rules))
@@ -806,8 +825,9 @@
                    :when (seq folds)
                    p scc :when (not (ask? p))
                    {:keys [body] :as b} (rules p)
-                   :let [own (filter #(and (scc (:name %)) (not (ask? (:name %)))) (calls body))
-                         why (or (when-let [f (and (seq own) (not ('#{min max nil} (folds p))) (folds p))] [:incomplete f])
+                   :let [inside (filter #(scc (:name %)) (calls body))
+                         own (remove #(ask? (:name %)) inside)
+                         why (or (when-let [f (and (seq inside) (not ('#{min max nil} (folds p))) (folds p))] [:incomplete f])
                                  (when-let [a (first (filter #(and (folds (:name %)) (not ('#{min max} (folds (:name %))))) own))] [:incomplete (folds (:name a))])
                                  (unsettled #(when (scc %) (folds %)) position b))]
                    :when why]
@@ -960,7 +980,9 @@
         prog (answerable prog)
         [prog goal facts] (if (seq seeds) (seeded prog goal seeds) [prog goal nil])
         with-facts #(update % :facts merge facts)
-        ways (map #(follow-demand prog goal %) [{} {:negated-full? true} {:full? true}])
+        ;; what is asked for can make a rule depend on its own negation, or an
+        ;; aggregate on itself
+        ways (map #(follow-demand prog goal %) [{:follow? true} {} {:negated-full? true} {:full? true}])
         driven (first (filter #(and (stratified? %) (nil? (needs-complete %))) ways))]
     (if driven
       (split (in-stages (needed (linear (with-facts driven)))))
