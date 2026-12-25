@@ -1417,7 +1417,9 @@
    - Predicate, NOT, NOT-JOIN produce nothing (pure filters).
    - OR / OR-JOIN: every branch must produce a var for it to be a
      produced var of the OR — recurse via `branch-produced-vars` and
-     intersect across branches.
+     intersect across branches. Only the vars that `execute-or` lets out
+     count: another var of a branch is local to it, also when a clause
+     outside uses the same name.
    - Rule calls produce free call-args (the rule body fills them in).
    - Rule-lookup produces its call-args (read from accumulator).
    - Anything unknown produces nothing — the safe assumption."
@@ -1445,9 +1447,10 @@
     ;; Vars EVERY branch produces. (See branch-produced-vars / OR-JOIN
     ;; required-vars docstring for the full reasoning.)
     (let [branches (:branches op)
-          per-branch (mapv branch-produced-vars branches)]
+          per-branch (mapv branch-produced-vars branches)
+          visible (set (if (= :or-join (:op op)) (:join-vars op) (:vars op)))]
       (if (seq per-branch)
-        (reduce clojure.set/intersection (map set per-branch))
+        (reduce clojure.set/intersection visible per-branch)
         #{}))
 
     ;; :predicate, :not, :not-join, :passthrough, :maybe-pred, anything
