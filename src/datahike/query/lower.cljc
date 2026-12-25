@@ -333,11 +333,13 @@
         branches (get rules rule-name)]
     (if (not branches)
       (plan/plan-passthrough-op clause-info)
-      (let [{:keys [scc recursive?]} (get scc-info rule-name)]
-        (if recursive?
+      (let [{:keys [scc recursive? repeating?]} (get scc-info rule-name)
+            ;; nil for rules that `datahike.query.fixpoint` does not support
+            required (when (or recursive? repeating?) (program/required-arguments rules rule-name))]
+        (if (or recursive? (and repeating? required))
           ;; `datahike.query.fixpoint` evaluates it when the call runs, so the
           ;; plan only says what other clauses have to bind first.
-          (let [{:keys [needed passed]} (program/required-arguments rules rule-name)
+          (let [{:keys [needed passed]} required
                 free (fn [positions] (into #{} (comp (map #(nth call-args % nil)) (filter analyze/free-var?)) positions))]
             {:op :recursive-rule
              :clause (:clause clause-info)

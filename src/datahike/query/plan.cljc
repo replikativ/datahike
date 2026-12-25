@@ -2075,12 +2075,15 @@
 ;; Rule SCC detection and expansion
 
 (defn compute-rule-sccs
-  "Map each rule to its strongly connected component and recursion flag."
+  "Map each rule to its strongly connected component and recursion flag, and to
+   whether it is `:repeating?` a recursion that it calls."
   [rules]
-  (reduce (fn [info group]
-            (let [entry {:scc group :recursive? (rule-graph/recursive-group? rules group)}]
-              (reduce #(assoc %1 %2 entry) info group)))
-          {} (rule-graph/components rules (keys rules))))
+  (let [groups (rule-graph/components rules (keys rules))
+        repeating (rule-graph/repeating rules groups)]
+    (reduce (fn [info group]
+              (let [recursive? (rule-graph/recursive-group? rules group)]
+                (reduce #(assoc %1 %2 {:scc group :recursive? recursive? :repeating? (contains? repeating %2)}) info group)))
+            {} groups)))
 
 ;; ---------------------------------------------------------------------------
 ;; Public API

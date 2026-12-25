@@ -148,7 +148,11 @@
    that holds few values keeps its bitmaps short."
   [{:keys [rules goal splits]}]
   (let [parent (volatile! (transient {}))
-        find (fn [x] (loop [x x] (let [p (get @parent x)] (if (or (nil? p) (= p x)) x (recur p)))))
+        find (fn [x]
+               (let [root (loop [x x] (if-some [p (get @parent x)] (recur p) x))]
+                 ;; shorten the path for the next time
+                 (loop [x x] (when-some [p (get @parent x)] (when-not (identical? p root) (vswap! parent assoc! x root)) (recur p)))
+                 root))
         join (fn [x y] (let [a (find x) b (find y)] (when (not= a b) (vswap! parent assoc! a b))))
         dicts (volatile! {})
         column (fn [a i] (if (= :db (:op a)) [:db (:attr a) i] [:rule (:name a) i]))
@@ -530,6 +534,9 @@
         (when-not (contains? rules p) (k/advance! r))))
     (apply next! (for [scc (program/components rules) :when (some @rels scc)] #(stratum scc)))
     {:todo todo :attrs attrs
+     ;; how many facts there are to read
+     :facts (fn [] (transduce (comp (mapcat val) (mapcat :body) (map #(if (= :not (:op %)) (:atom %) %)) (filter #(= :db (:op %))) (map :attr) (distinct)
+                                    (map (comp k/size attr))) + 0 rules))
      :rows (fn [p] (tuples {:rel (@rels p) :goal {:args (mapv #(symbol (str "?" %)) (range (or (arity p) 0)))}}))
      :result (fn []
                (when *trace*
@@ -564,11 +571,38 @@
             (not= goal before-goal) (throw (ex-info "A rule depends on its own negation, and for these facts that has no definite answer"
                                                     {:error :query/unstratified-negation}))))))
 
-(defn evaluate [db prog opts]
+(def ^:dynamic *full-after*
+  "Nanoseconds for each fact there is that a run driven by questions may take before
+   the full run starts as well." 1000)
+
+(defn- race
+  "Finish `run`, or a run of the program `full` that asks for nothing, if that is
+   done first. They take turns, so this costs at most about twice what the better one
+   needs. Only questions tell what a function will accept, so where the full run
+   fails, the other one goes on."
+  [run full start-run]
+  (let [timed (fn [run] (let [t (k/now)] (advance-run run) (- (k/now) t)))
+        attempt (fn [f] (try (f) (catch #?(:clj Exception :cljs :default) _ nil)))
+        done? (fn [run] (empty? @(:todo run)))]
+    (loop [spent 0.0 other nil other-spent 0.0 from nil]
+      (cond (done? run) run
+            (and other (done? other)) other
+            ;; it takes a while to rewrite the rules
+            (and (nil? from) (< 5e7 spent)) (let [other (attempt #(some-> @full start-run))
+                                                  facts (when other (attempt (:facts other)))]
+                                              (recur spent (when facts other) 0.0 (if facts (* (double *full-after*) (double facts)) ##Inf)))
+            (and other (< from spent) (< other-spent spent)) (if-let [t (attempt #(timed other))]
+                                                               (recur spent other (+ other-spent (double t)) from)
+                                                               (recur spent nil 0.0 ##Inf))
+            :else (recur (+ spent (double (timed run))) other other-spent from)))))
+
+(defn evaluate [db {:keys [full] :as prog} opts]
   (loop [prog prog]
     (let [run (start db prog opts)]
-      (while (seq @(:todo run)) (advance-run run))
-      (if-let [again (negated-again prog run)] (recur again) ((:result run))))))
+      (if full
+        ((:result (race run full #(start db % opts))))
+        (do (while (seq @(:todo run)) (advance-run run))
+            (if-let [again (negated-again prog run)] (recur again) ((:result run))))))))
 
 (defn- program-for [db rules [name & args] {:keys [seeds sources]}]
   (program/rewrite (if (map? rules) rules (group-by ffirst rules))

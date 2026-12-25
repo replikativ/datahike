@@ -75,6 +75,11 @@
     :fn (into (filterv variable? (:args atom)) (filter variable?) (:outs atom))
     (filterv variable? (:args atom))))
 
+(defn- same-value?
+  "Is the atom `[(identity ?a) ?b]`?"
+  [{:keys [op f args outs rows]}]
+  (and (= :fn op) (= 'identity f) (nil? rows) (= 1 (count args)) (variable? (args 0)) (variable? (outs 0))))
+
 (defn- fold-of
   "The aggregate among the atoms of a body."
   [body]
@@ -283,10 +288,16 @@
                    (let [params (vec (analyze/rule-params head))
                          [at f] (analyze/rule-aggregate head)
                          ps (if f (assoc params at (blank)) params)
-                         fold (when f {:op :fn :fold true :f f :args [(params at)] :outs [(ps at)]})]
-                     (when-not (and (every? variable? ps) (= (count ps) (count (set ps)))) (decline "rule head" head))
+                         fold (when f {:op :fn :fold true :f f :args [(params at)] :outs [(ps at)]})
+                         _ (when-not (every? variable? ps) (decline "rule head" head))
+                         ;; a parameter that comes twice is another one with the same value
+                         [ps same] (reduce (fn [[ps same] v]
+                                             (if (some #{v} ps)
+                                               (let [w (blank)] [(conj ps w) (conj same {:op :fn :f 'identity :args [v] :outs [w]})])
+                                               [(conj ps v) same]))
+                                           [[] []] ps)]
                      (for [atoms (parse-body (assoc (within env (into (set ps) params)) :src src) body)]
-                       (with-column {:head ps :body (cond-> atoms f (conj fold)) :given (analyze/required-rule-params head)}))))]
+                       (with-column {:head ps :body (cond-> (into atoms same) f (conj fold)) :given (analyze/required-rule-params head)}))))]
     (call! nil root width)
     (while (seq @todo)
       (let [[n src p] (peek @todo)]
@@ -517,7 +528,11 @@
   (loop [todo (vec body), bound bound, done []]
     (if (empty? todo)
       done
-      (let [ready? (fn [a] (case (:op a)
+      (let [;; two names for one value: the known one tells the other
+            todo (mapv (fn [{:keys [args outs] :as a}]
+                         (if (and (same-value? a) (bound (outs 0)) (not (bound (args 0)))) (assoc a :args outs :outs args) a))
+                       todo)
+            ready? (fn [a] (case (:op a)
                              :rule (every? #(let [x (nth (:args a) %)] (or (constant? x) (bound x))) (supply (:name a)))
                              :test (every? bound (vars-of a))
                              :fn (every? bound (filter variable? (:args a)))
@@ -567,8 +582,10 @@
     (graph/components as-rules (keys rules))))
 
 (defn- magic
-  "Rewrite for a goal: `{:rules {name branches} :facts {name rows} :goal atom}`."
-  [prog goal {:keys [negated-full? full?]} full-preds]
+  "Rewrite for a goal: `{:rules {name branches} :facts {name rows} :goal atom}`.
+   `full-preds` are not asked for anything, and `weaker` tells for a rule and what is
+   known of its arguments which of these to ask with."
+  [prog goal {:keys [negated-full? full?]} full-preds weaker]
   (let [supply (required prog true)
         ;; An aggregate that is computed in full needs only what it computes with,
         ;; and not the inputs that it declares.
@@ -596,7 +613,7 @@
                           (let [inner (if (= :not (:op a)) (:atom a) a)]
                             (if (= :rule (:op inner))
                               (let [full? (or full? (contains? full-preds (:name inner)) (and negated-full? (= :not (:op a))))
-                                    ad' (if full? (undriven inner) (asked-with prog inner (bound-in inner bound)))
+                                    ad' (if full? (undriven inner) (weaker (:name inner) (asked-with prog inner (bound-in inner bound))))
                                     n' (adorn (:name inner) ad')
                                     args' (pick ad' (:args inner))
                                     ;; the same question as that of an earlier atom
@@ -614,7 +631,7 @@
                                                (vec (remove #(= (ask-of n) (:name %)) done))
                                                done)}))))))
                   n)))]
-      (let [ad (if (or full? (contains? full-preds (:name goal))) (undriven goal) (asked-with prog goal (mapv constant? (:args goal))))
+      (let [ad (if (or full? (contains? full-preds (:name goal))) (undriven goal) (weaker (:name goal) (asked-with prog goal (mapv constant? (:args goal)))))
             _ (when-not (every? ad (supply (:name goal))) (decline "rule argument never bound" goal))
             n (adorn (:name goal) ad)]
         {:rules @out :goal (assoc goal :name n) :ask (ask-of n)
@@ -729,7 +746,7 @@
                      reached (fn [next from] (loop [seen #{} todo (set from)]
                                                (if (empty? todo) seen (let [seen (into seen todo)] (recur seen (into #{} (comp (mapcat next) (remove seen)) todo))))))
                      computes? (fn [p] (and (some (scc-of p) (called p))
-                                            (some #(and (= :fn (:op %)) (not (:fold %))) (mapcat :body (mapcat prog (reached called [p]))))))
+                                            (some #(and (= :fn (:op %)) (not (:fold %)) (not (same-value? %))) (mapcat :body (mapcat prog (reached called [p]))))))
                      fixed (fixed asking)
                      open (fn [ask] (count (remove #(fixed [ask %]) (range (count (:head (first (rules ask))))))))
                      ;; what is asked for because of another question
@@ -754,10 +771,22 @@
           :when (and f (not ('#{min max} f)) (scc (ask-of p)))]
       (first (adorned p)))))
 
+(defn- weaker-ways
+  "Rules that are asked in two ways where one knows only a part of what the other
+   does. The answers to the first have those to the second, so ask only the first
+   way: `{[rule known] known}`. Of several, the one that knows the leading arguments:
+   what a thing has are mostly fewer rows than what has a value."
+  [{:keys [adorned]}]
+  (let [part? (fn [a b] (and (not= a b) (some true? a) (every? true? (map #(or (not %1) %2) a b))))
+        ways (update-vals (group-by first (vals adorned)) (partial map second))]
+    (into {} (for [[p ads] ways, ad ads :let [w (last (sort (filter #(part? % ad) ads)))] :when w] [[p ad] w]))))
+
 (defn- follow-demand [prog goal {:keys [follow?] :as opts}]
-  (loop [full #{}]
-    (let [p (magic prog goal opts full) more (-> full (into (pointless prog p follow?)) (into (asked-by-itself p)))]
-      (if (= more full) p (recur more)))))
+  (loop [full #{} weaker {}]
+    (let [p (magic prog goal opts full (fn [p ad] (if-let [w (weaker [p ad])] (recur p w) ad)))
+          more (-> full (into (pointless prog p follow?)) (into (asked-by-itself p)))
+          weak (into (weaker-ways p) weaker)]
+      (if (and (= more full) (= weak weaker)) p (recur more weak)))))
 
 (defn- stratified? [{:keys [rules]}]
   (every? (fn [scc]
@@ -1009,7 +1038,9 @@
 
 (defn rewrite
   "`entity?` says if a literal at a place names an entity: `(entity? src place value)`
-   with ::entity, ::attribute, ::any, or the attribute whose value it is."
+   with ::entity, ::attribute, ::any, or the attribute whose value it is. `:full` of
+   the result is a delay of another program, or nil, that asks for nothing: it is the
+   better one if the questions lead nearly everywhere."
   [rules goal & [{:keys [seeds entity?] :or {entity? (constantly false)}}]]
   (let [prog (parse rules [(:name goal) (count (:args goal))])
         goal (update goal :args rule-args)
@@ -1018,13 +1049,21 @@
         prog (answerable prog)
         [prog goal facts] (if (seq seeds) (seeded prog goal seeds) [prog goal nil])
         with-facts #(update % :facts merge facts)
+        fits? (fn [p] (and (stratified? p) (nil? (needs-complete p))))
         ;; what is asked for can make a rule depend on its own negation, or an
         ;; aggregate on itself
-        driven (some (fn [opts] (let [p (follow-demand prog goal opts)] (when (and (stratified? p) (nil? (needs-complete p))) p)))
-                     [{:follow? true} {} {:negated-full? true} {:full? true}])]
+        driven (some (fn [opts] (let [p (follow-demand prog goal opts)] (when (fits? p) p)))
+                     [{:follow? true} {} {:negated-full? true} {:full? true}])
+        full (delay (with-facts (follow-demand prog goal {:full? true})))]
     (if driven
-      (split (in-stages (needed (linear (with-facts driven)))))
-      (let [full (needed (with-facts (follow-demand prog goal {:full? true})))
+      (let [driven (with-facts driven) values (linear driven)
+            {:keys [rules] :as result} (split (in-stages (needed values)))
+            asks? (some #(contains? rules (ask-of %)) (keys (:adorned driven)))]
+        ;; Collecting values reads no fact more often than a full run would. Other
+        ;; questions can cost more than all answers.
+        (cond-> result
+          (and asks? (identical? driven values)) (assoc :full (delay (when (fits? @full) (split (in-stages (needed @full))))))))
+      (let [full (needed @full)
             fail! (fn [error why p f]
                     ;; the rule as the user knows it, if it is one
                     (let [p (str (or (first (get-in full [:adorned p])) p))
