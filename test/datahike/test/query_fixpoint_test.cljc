@@ -11,6 +11,11 @@
    [datahike.query.fixpoint :as fixpoint]
    [datahike.query.resource :as resource]))
 
+;; This is about the engine that the planner uses. On circular data the relational
+;; engine does not finish many of these rules, so the tests keep the planner on
+;; also where DATAHIKE_QUERY_PLANNER turns it off.
+(t/use-fixtures :each (fn [run] (binding [q/*disable-planner* false] (run))))
+
 ;; ------------------------------------------------------------ random programs
 
 (defn- random

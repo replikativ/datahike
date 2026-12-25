@@ -601,8 +601,10 @@ The planner uses this path only for what the fixpoint does not support:
 - an ident or a lookup ref in a rule call that the rule uses both as an entity and
   as a value, also in a predicate
 
-On circular data this path may not end for a rule that calls itself inside `or`,
-`and` or `not`.
+On circular data this path may not end for a rule that calls itself inside a
+`not`, or that computes new values. A rule that calls itself inside an `or` is
+written out to one branch per combination of alternatives, so many of them in one
+rule are slow here.
 
 For a recursive group whose rules call each other directly, the relational solver keeps a table for each requested rule and its bound
 arguments. A call starts the rule branches once and subscribes to their answers.
