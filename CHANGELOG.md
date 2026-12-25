@@ -127,6 +127,15 @@ When something is added, it's typically marked *Experimental*. When the API cont
   [Purge propagation](doc/secondary-indices.md#purge-propagation).
   (0.8.NNNN, [#1311])
 
+- **A variable that occurs only inside a `not` stays local to it** — when a
+  `not` repeated a variable in one clause, as in
+  `(edge ?a ?b) (not (edge ?a ?k) (edge ?k ?k))`, the query failed with
+  `Cannot resolve any more clauses`: the `not` then also demanded a value for
+  its local `?k` from outside. With a second `not` inside it, the planner could
+  return silently wrong rows instead. Both engines now answer such a query.
+  A `not` that shares no variable with the rest of the query is still refused.
+  (0.8.NNNN, [#1309])
+
 - **Stratum 0.3.90** — use at least this version for a `:valid-time` index.
   Before, each update of an entity also repeated its rows that were already
   superseded, so that the index grew quickly and a query on it could return an
@@ -2154,6 +2163,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1304]: https://github.com/replikativ/datahike/pull/1304
 [#1307]: https://github.com/replikativ/datahike/pull/1307
 [#1310]: https://github.com/replikativ/datahike/pull/1310
+[#1309]: https://github.com/replikativ/datahike/pull/1309
 [#1311]: https://github.com/replikativ/datahike/pull/1311
 [#1312]: https://github.com/replikativ/datahike/pull/1312
 [#1313]: https://github.com/replikativ/datahike/pull/1313
