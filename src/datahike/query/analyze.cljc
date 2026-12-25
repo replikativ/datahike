@@ -20,18 +20,38 @@
   (and (symbol? x)
        (= \? (first (name x)))))
 
-(defn required-rule-params [head]
-  (when (vector? (second head)) (second head)))
+(defn aggregate-param
+  "`[f ?x]` if a parameter of a rule head is an aggregate, `(f ?x)`."
+  [x]
+  (when (and (sequential? x) (= 2 (count x)) (symbol? (first x)) (not (free-var? (first x))) (free-var? (second x)))
+    (vec x)))
 
-(defn rule-params
-  "Positional formals of a rule head, including the leading required inputs."
-  [head]
+(defn required-rule-params [head]
+  (when (and (vector? (second head)) (not (aggregate-param (second head)))) (second head)))
+
+(defn- raw-rule-params [head]
   (if-let [inputs (required-rule-params head)]
     (concat inputs (nnext head))
     (rest head)))
 
+(defn rule-params
+  "Positional formals of a rule head, including the leading required inputs. Of
+   an aggregate it is the variable."
+  [head]
+  (map #(or (second (aggregate-param %)) %) (raw-rule-params head)))
+
+(defn rule-aggregate
+  "`[position f]` if a rule head aggregates, as `(dist ?a ?b (min ?d))` does."
+  [head]
+  (first (keep-indexed (fn [i x] (when-let [[f] (aggregate-param x)] [i f])) (raw-rule-params head))))
+
+(defn aggregates?
+  "Does the rule with these `branches` aggregate?"
+  [branches]
+  (boolean (some (comp rule-aggregate first) branches)))
+
 (defn rule-signature [head]
-  [(count (rule-params head)) (count (required-rule-params head))])
+  [(count (rule-params head)) (count (required-rule-params head)) (rule-aggregate head)])
 
 (defn required-call-vars [branches args]
   (when-let [inputs (seq (required-rule-params (ffirst branches)))]

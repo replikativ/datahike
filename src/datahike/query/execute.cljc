@@ -5230,7 +5230,7 @@
 (defn- rule-rows [{:keys [vars]} rows]
   (rel/->Relation (zipmap vars (range)) rows))
 
-(defn- solve-rule-call
+(defn solve-rule-call
   "Evaluate the call on its own, driven by its constants and by the rows the
    query already has for its variables. nil when the rules are outside what
    `datahike.query.fixpoint` supports."
@@ -5796,7 +5796,7 @@
           (await (join-rows ctx db slots rows)))))))
 
 #?(:cljs
-   (defn- run-rule [op ctx db]
+   (defn run-rule [op ctx db]
      (let [within (:within (:datahike.query/scope ctx))
            slots (rel/input-slots ((:datahike.query/rule-slots ctx) db (:clause op)) (::lookup-vars ctx))
            {:keys [call resolve-fn] :as opts}

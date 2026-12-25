@@ -6,6 +6,13 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **Aggregates in rule heads** — `[(callers ?f (count ?g)) [?g :calls ?f]]` gives
+  one row for each `?f`. `min` and `max` also work inside of a recursion, so
+  `(dist ?a ?b (min ?km))` finds shortest distances, also in graphs with circles.
+  The error `:query/unstratified-aggregate` tells where a rule uses such a value in a way
+  that needs its final value. See
+  [Aggregates in rule heads](./doc/query-engine.md#aggregates-in-rule-heads). (0.8.NNNN)
+
 - **A recursion asks the rules it uses only for what it has found** — in
   `[(affected ?f ?n) (uses ?f ?via) (offers ?user ?via) (affected ?user ?n)]`, rules
   like `uses` and `offers` with several branches were computed for everything if

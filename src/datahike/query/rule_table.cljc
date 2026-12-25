@@ -55,6 +55,7 @@
                     (:or :or-join) (every? #(every? yields-stored? (branch-body %)) branches)
                     false))))]
       (and (every? analyze/free-var? params)
+           (not (analyze/rule-aggregate head))
            (= (count params) (count (set params)))
            (every? bound params)
            (every? #(if (call? %)

@@ -186,6 +186,53 @@ with it, as in `[(dec ?budget) ?rest]`, or passes it on without ever finding a
 value for it. The planner infers such arguments from the rule bodies and runs
 the clauses that bind them first.
 
+### Aggregates in rule heads
+
+A parameter of a rule head can be an aggregate:
+
+```clojure
+[(callers ?f (count ?g)) [?g :calls ?f]]
+```
+
+The other parameters say what belongs together, so `(callers ?f ?n)` has one row for
+each `?f`. All branches of a rule aggregate the same parameter in the same way. The
+aggregates are `min`, `max`, `sum`, `count`, `count-distinct`, `avg`, `median`,
+`variance`, `stddev` and `distinct`.
+
+As in `:find`, an aggregate is over the distinct rows of the other parameters and
+its own variable, so two calls that both cost 3 count once in
+`(cost ?f (sum ?c))`. A rule head has no `:with` to keep them apart, so make such a sum
+in the `:find` of the query. There is no row for a group without rows: nobody has 0 callers.
+
+`min` and `max` also work inside of a recursion. This gives the shortest distances,
+also in a graph with circles:
+
+```clojure
+[(dist ?a ?b (min ?km)) [?r :from ?a] [?r :to ?b] [?r :km ?km]]
+[(dist ?a ?b (min ?km)) (dist ?a ?x ?so-far) [?r :from ?x] [?r :to ?b] [?r :km ?more]
+                        [(+ ?so-far ?more) ?km]]
+```
+
+Only the best row of a group is kept, and only an improvement leads to more work.
+Vectors compare by their first element, then by the second. So a rule can carry
+along what belongs to the best row, such as the stop before the last:
+`(way ?a ?b (min ?t))` with `[(vector ?km ?x) ?t]`.
+
+While the recursion runs, a value can still get better. What is made of it then has
+to get better as well, or the answer would keep what followed from the old value. So
+inside of its own recursion, the value may
+
+- go through `+`, `inc`, `dec`, `-` (as what is subtracted from), `*` and `/` with a
+  literal that is not negative, `quot`, `identity`, `vector`, `long` or `double`
+- be compared with `<` or `<=` for `min`, with `>` or `>=` for `max`
+- end in an aggregate of the same kind
+
+Anything else fails with `:query/unstratified-aggregate`, as does a recursion through
+`count` or another aggregate that needs all rows. Rules outside of the recursion
+can use the values in any way.
+
+A circle whose costs are negative has no shortest way, and the query does not end.
+
 ### Ident bindings
 
 A query binding carries the value used by ordinary predicates and projection.
@@ -578,6 +625,12 @@ The answer is the well-founded one. A position wins if it has a move to one that
 loses, and a circle is no problem as long as other moves decide it. If the facts
 leave an answer open, as for two positions whose only moves lead to each other,
 the query fails with `:query/unstratified-negation`.
+
+**Aggregates.** Within its recursion, a rule with `min` or `max` in the head keeps one
+value per group, and replaces it by a better one. The delta of a round is the groups
+that improved. For other aggregates, the rows of the body become a relation of their
+own, which is complete before the groups are made. The rewriting for known arguments
+stays the same, except that a value to compare the aggregate with is looked at last.
 
 **Limits.** A rule that computes new values, like `[(inc ?n) ?m]`, can go on
 forever. Give it a condition that ends it, or the query a `:timeout`.

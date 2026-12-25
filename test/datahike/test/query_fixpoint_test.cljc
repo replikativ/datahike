@@ -112,7 +112,7 @@
                   :else (assoc env t x)))
           env (map vector terms row)))
 
-(def ^:private functions {'not= not= '= = '< < 'vector vector 'list list})
+(def ^:private functions {'not= not= '= = '< < '> > 'vector vector 'list list '+ + '- - 'inc inc 'dec dec 'identity identity})
 
 (defn- negates-rule? [clause] (and (= 'not (first clause)) (seq? (second clause))))
 
@@ -127,10 +127,10 @@
       (= 'not head) (remove #(holds? % (rest clause)) envs)
       (= 'not-join head) (remove #(holds? (select-keys % (second clause)) (nnext clause)) envs)
       (seq? head)
-      (let [out (second clause)]
+      (let [out (second clause) one? (symbol? out) out (if one? [out] out)]
         (for [env envs
               :let [x (apply (functions (first head)) (map #(get env % %) (rest head)))]
-              row (cond (nil? out) (when x [[]]) (= '... (peek out)) (map vector x) :else [x])
+              row (cond (nil? out) (when x [[]]) one? [[x]] (= '... (peek out)) (map vector x) :else [x])
               :let [e (unify env (vec (remove #{'...} out)) row)] :when e]
           e))
       :else (let [[terms rows] (if (vector? clause)
@@ -272,6 +272,169 @@
         (when-not outcome
           (is (= want got) (pr-str {:seed seed :rules (:rules program) :call call :facts facts})))))
     (is (= #{:answered :answered-in-part :undecided} @seen))))
+
+;; ------------------------------------------------------------- aggregates
+
+(defn- aggregated
+  "The program with aggregates in the heads of some rules that call no rule of
+   their own layer, as `{name [position f]}`."
+  [r {:keys [layers rules preds]}]
+  (let [calls-own? (fn [layer] (some (fn [[[p] & body]] (and ((set layer) p) (some #((set layer) %) (filter symbol? (flatten body))))) rules))]
+    (into {} (for [layer layers :when (not (calls-own? layer)), p layer :when (pos? (r 3))]
+               [p [(r (:arity (first (filter #(= p (:name %)) preds)))) (pick r '[min max count sum count-distinct])]]))))
+
+(defn- with-aggregates [folds rules]
+  (vec (for [[[p & head] & body] rules :let [[i f] (folds p)]]
+         (into [(list* p (if f (update (vec head) i #(list f %)) head))] body))))
+
+(defn- fold-rows [rels folds]
+  (reduce-kv (fn [rels p [i f]]
+               (let [f ({'min #(apply min %) 'max #(apply max %) 'sum #(reduce + %)} f count)]
+                 (update rels p (fn [rows] (set (for [[k rows] (group-by #(assoc % i nil) rows)] (assoc k i (f (map #(nth % i) rows)))))))))
+             rels folds))
+
+(defn- check-calls
+  "Calls of the program, each with the answers that `rels` has for it."
+  [r db {:keys [rules] :as program} rels info]
+  (dotimes [_ 3]
+    (let [{:keys [goal seeds] :as call} (call r program) want (expected rels call)]
+      (doseq [dense [0 1000000]]
+        (binding [fixpoint/*dense-from* dense]
+          (let [got (fixpoint/solve db rules goal {:seeds seeds :resolve-fn functions})]
+            (when-not (= want (set (map vec got)))
+              (is (= want (set (map vec got))) (pr-str (assoc info :rules rules :call call))))
+            (when (seq (:vars call)) (is (= (count want) (count got))))))))))
+
+(deftest random-programs-with-aggregates
+  (doseq [seed (range #?(:clj 250 :cljs 80))]
+    (let [r (random seed) facts (facts r) {:keys [layers rules] :as program} (program r)
+          folds (aggregated r program)
+          rels (reduce (fn [rels layer]
+                         (-> (closure facts (filter #((set layer) (ffirst %)) rules) (merge (zipmap layer (repeat #{})) rels) nil)
+                             (fold-rows (select-keys folds layer))))
+                       {} layers)]
+      (check-calls r (database facts) (update program :rules (partial with-aggregates folds)) rels {:seed seed :facts facts}))))
+
+(defn- program-with-costs
+  "Rules with a minimum, or a maximum, inside of their recursion. Costs only get
+   worse along it, and stop at a limit, so a naive evaluation of the rules without
+   the aggregate ends as well."
+  [r]
+  (let [f (pick r '[min max])
+        [plus step worse limit] (if (= 'min f) '[+ inc < 14] '[- dec > -14])
+        preds (vec (for [i (range (inc (r 2)))] {:name (symbol (str "m" i)) :arity (pick r [1 2 2 3]) :at (r 3)}))
+        preds (mapv (fn [p] (update p :at min (dec (:arity p)))) preds)
+        term (fn [] (if (zero? (r 12)) (pick r values) (pick r '[?x ?y ?z])))
+        fact (fn [] [(term) (pick r [:a :b]) (term)])
+        args (fn [{:keys [arity at]} groups cost] (vec (for [i (range arity)] (if (= i at) cost (groups i)))))
+        rule (fn [p first?]
+               (let [calls (if first? 0 (inc (r 2)))
+                     body (vec (concat (for [i (range calls) :let [q (pick r preds)]] (list* (:name q) (args q (fn [_] (term)) (symbol (str "?c" i)))))
+                                       (repeatedly (if first? (inc (r 2)) (r 3)) fact)))
+                     head (mixed r '[?x ?y ?z])
+                     cost (case (long calls)
+                            0 [['?x (pick r [:a :b]) '?w] '[(identity ?w) ?c]]
+                            1 (case (r 4)
+                                0 [[(list 'identity '?c0) '?c]]
+                                1 [[(list step '?c0) '?c]]
+                                2 [['?y (pick r [:a :b]) '?w] [(list plus '?c0 '?w) '?c]]
+                                3 [[(list step '?c0) '?d] [(list worse '?d 9)] [(list step '?d) '?c]])
+                            2 [(if (= 'min f) '[(+ ?c0 ?c1) ?c] '[(- ?c0 3) ?c])])
+                     body (into body (if (= 0 calls) cost (conj cost [(list worse '?c limit)])))
+                     body (if (and (= 2 calls) (= 'max f)) (vec (remove #(and (seq? %) (some #{'?c1} %)) body)) body)
+                     bound (set (mapcat clause-vars (remove #(seq? (first %)) body)))]
+                 (into [(list* (:name p) (args p head '?c))]
+                       (into body (for [v (disj (set (args p head '?c)) '?c) :when (not (bound v))] [v :a (pick r '[?x ?y ?z])])))))]
+    {:preds preds
+     :folds (into {} (map (fn [p] [(:name p) [(:at p) f]])) preds)
+     :rules (vec (for [p preds, i (range (+ 2 (r 2)))] (rule p (zero? i))))}))
+
+(deftest random-minima-in-a-recursion
+  (doseq [seed (range #?(:clj 150 :cljs 50))]
+    (let [r (random seed) facts (facts r) {:keys [preds folds rules] :as program} (program-with-costs r)
+          rels (fold-rows (closure facts rules (zipmap (map :name preds) (repeat #{})) nil) folds)]
+      (check-calls r (database facts)
+                   (update program :rules (fn [rules] (mapv (fn [[head & body]] (into [head] (mixed r body))) (with-aggregates folds rules))))
+                   rels {:seed seed :facts facts}))))
+
+(def ^:private roads
+  (d/db-with (db/empty-db {:to {:db/valueType :db.type/ref}})
+             (for [[a b w] [[1 2 7] [1 3 1] [3 2 2] [2 4 1] [4 1 1] [3 4 10]]] {:from a :to b :km w})))
+
+(def ^:private distances
+  '[[(road ?a ?b ?km) [?e :from ?a] [?e :to ?b] [?e :km ?km]]
+    [(dist ?a ?b (min ?km)) (road ?a ?b ?km)]
+    [(dist ?a ?b (min ?km)) (dist ?a ?x ?so-far) (road ?x ?b ?more) [(+ ?so-far ?more) ?km]]])
+
+(deftest aggregates-in-rule-heads
+  ;; the relational engine leaves these rules to the same evaluation
+  (doseq [relational? [false true]]
+    (binding [q/*disable-planner* relational? q/*query-result-cache?* false]
+      (testing "a minimum inside of the recursion"
+        (doseq [[query args want]
+                '[[[:find ?b ?km :in $ % :where (dist 1 ?b ?km)] [] #{[1 5] [2 3] [3 1] [4 4]}]
+                  [[:find ?a ?km :in $ % ?b :where (dist ?a ?b ?km)] [2] #{[1 3] [2 5] [3 2] [4 4]}]
+                  [[:find ?a ?b ?km :in $ % [?a ...] :where (dist ?a ?b ?km) [(< ?km 3)]] [[1 2]] #{[1 3 1] [2 4 1] [2 1 2]}]
+                  [[:find ?a ?b :in $ % :where (dist ?a ?b 2)] [] #{[2 1] [3 2] [4 3]}]
+                  [[:find ?a ?b :in $ % :where [?a :from] [?a :from ?x] (dist ?x ?b ?km) (not (dist ?x ?b 5)) [(< 4 ?km)]] [] #{}]]]
+          (is (= want (apply d/q query roads distances args)) (pr-str query))))
+      (testing "what a best row carries along"
+        (is (= #{[1 5 4] [2 3 3] [3 1 1] [4 4 2]}
+               (d/q '[:find ?b ?km ?before :in $ % :where (way 1 ?b ?t) [(identity ?t) [?km ?before]]] roads
+                    (conj (vec (take 1 distances))
+                          '[(way ?a ?b (min ?t)) (road ?a ?b ?km) [(vector ?km ?a) ?t]]
+                          '[(way ?a ?b (min ?t)) (way ?a ?x ?s) [(identity ?s) [?so-far _]] (road ?x ?b ?more)
+                            [(+ ?so-far ?more) ?km] [(vector ?km ?x) ?t]])))))
+      (testing "others over complete rows, also of another aggregate"
+        (let [rules (into distances '[[(roads ?a (count ?b)) (road ?a ?b _)]
+                                      [(length (sum ?km)) (road _ _ ?km)]
+                                      [(far ?a (max ?km)) (dist ?a _ ?km)]
+                                      [(ends ?a (distinct ?b)) (road ?a ?b _)] [(ends ?b (distinct ?a)) (road ?a ?b _)]
+                                      [(widest (max ?km)) (far _ ?km)]])]
+          (is (= #{[1 2] [2 1] [3 2] [4 1]} (d/q '[:find ?a ?n :in $ % :where (roads ?a ?n)] roads rules)))
+          (is (= #{[1 2]} (d/q '[:find ?a ?n :in $ % ?n :where (roads ?a ?n) (not (roads ?a 1)) [(< ?a 3)]] roads rules 2)))
+          (is (= #{[20]} (d/q '[:find ?n :in $ % :where (length ?n)] roads rules))
+              "a rule has each row once, and two roads have 1 km")
+          (is (= #{[1 #{2 3 4}]} (d/q '[:find ?a ?bs :in $ % ?a :where (ends ?a ?bs)] roads rules 1)))
+          (is (= #{[5]} (d/q '[:find ?km :in $ % :where (widest ?km)] roads rules))))))))
+
+(deftest aggregates-that-need-their-final-value
+  (doseq [[error rules] '{:query/unstratified-aggregate
+                          [[[(c ?x (count ?y)) (road ?x ?y _)] [(c ?x (count ?y)) (c ?y ?x)]]
+                           ;; what is subtracted from gets better as the value gets worse
+                           [[(c ?x (min ?y)) (road ?x _ ?y)] [(c ?x (min ?y)) (c ?z ?d) (road ?z ?x _) [(- 10 ?d) ?y]]]
+                           [[(c ?x (min ?y)) (road ?x _ ?y)] [(c ?x (min ?y)) (c ?z ?d) (road ?z ?x _) [(- ?d) ?y]]]
+                           [[(c ?x (min ?y)) (road ?x _ ?y)] [(c ?x (min ?y)) (c ?z ?d) (road ?z ?x _) [(* -1 ?d) ?y]]]
+                           ;; a test that a better value may fail, or another kind of aggregate
+                           [[(c ?x (min ?y)) (road ?x _ ?y)] [(c ?x (min ?y)) (c ?z ?y) (road ?z ?x _) [(< 3 ?y)]]]
+                           [[(c ?x (min ?y)) (road ?x _ ?y)] [(c ?x (min ?y)) (m ?x ?y)] [(m ?x (max ?y)) (c ?z ?y) (road ?z ?x _)]]
+                           ;; compared for equality
+                           [[(c ?x (min ?y)) (road ?x _ ?y)] [(c ?x (min ?y)) (c ?z ?y) (road ?z ?x ?y)]]
+                           [[(c ?x (min ?y)) (road ?x _ ?y)] [(c ?x (min ?y)) (c ?z 3) (road ?z ?x ?y)]]
+                           ;; kept by a rule without the aggregate
+                           [[(c ?x (min ?y)) (road ?x _ ?y)] [(c ?x (min ?y)) (h ?x ?y)] [(h ?x ?y) (c ?z ?y) (road ?z ?x _)]]
+                           ;; and what is only negated
+                           [[(c ?x (min ?y)) (road ?x _ ?y) (not (c ?y ?x))]]]
+                          :query/rules
+                          [[[(c ?x (biggest ?y)) (road ?x _ ?y)]]
+                           [[(c (min ?x) (max ?y)) (road ?x _ ?y)]]
+                           [[(c [?x (min ?y)]) (road ?x _ ?y)]]
+                           [[(c ?x (min 2 ?y)) (road ?x _ ?y)]]
+                           [[(c ?x (min ?y)) (road ?x _ ?y)] [(c ?x (max ?y)) (road _ ?x ?y)]]
+                           [[(c ?x (min ?y)) (road ?x _ ?y)] [(c ?x ?y) (road _ ?x ?y)]]]}
+          rs rules]
+    (is (= error (try (d/q '[:find ?x ?y :in $ % :where (c ?x ?y)] roads (into distances rs))
+                      (catch #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo) e (:error (ex-data e)))))
+        (pr-str rs))))
+
+;; A better value replaces another one, so a rule reads each distance about once.
+(deftest a-recursion-keeps-only-the-best
+  (let [n 60
+        db (d/db-with (db/empty-db {:to {:db/valueType :db.type/ref}})
+                      (for [i (range 1 n) j [1 2 3] :when (<= (+ i j) n)] {:from i :to (+ i j) :km (* j j)}))]
+    (binding [fixpoint/*trace* (atom nil) q/*query-result-cache?* false]
+      (is (= (dec n) (d/q '[:find ?km . :in $ % ?b :where (dist 1 ?b ?km)] db distances n)))
+      (is (every? (fn [[_ n]] (<= n 200)) (vals (:rows @fixpoint/*trace*))) (pr-str @fixpoint/*trace*)))))
 
 ;; ------------------------------------------------------------- through d/q
 

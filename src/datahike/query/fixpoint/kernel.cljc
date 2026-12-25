@@ -558,6 +558,62 @@
     (enter! (.low r) (.high r))
     s))
 
+;; ---------------------------------------------------------------------- best
+
+;; One value per key, the best that was found so far: column `vc`, the key being
+;; the other columns `kcols`, which `ks` numbers. `(better a b)` compares ids.
+;; `cur` are the values that rules see, by key, 0 for none, and `later` what this
+;; round found that is better. `dk` are the keys that the last round improved. The
+;; value that it replaced is gone, so a rule must not have made more of it than
+;; the new one does, see `program`.
+(defclass Best [^long k dicts ^long vc ^ints kcols ^Rows ks base better ^ints ^:mutable cur ^ints ^:mutable later
+                ^Ints ^:mutable dk ^Ints ^:mutable touched ^long ^:mutable n]
+  (^long width [_] k)
+  (^long column [_] vc)
+  (order [_] better)
+  (^ints keyColumns [_] kcols)
+  (^Rows keyRows [_] ks)
+  (numbering [_] dicts)
+  (^long size [_] n)
+  (^Ints freshKeys [_] dk)
+  (^Ints newKeys [_] touched)
+  ;; the value for a key, 0 for none
+  (^long at [_ ^long key] (if (and (<= 0 key) (< key (alength cur))) (iget cur key) 0))
+  (^long found [_ ^long key] (iget later key))
+  (^long before [this ^long key ^ints row ^ints regs]
+                (if (nil? base) (.at this key) (let [^Best b base ^Rows bs (.keyRows b)] (.at b (.find bs row regs)))))
+  (offer [this ^ints row ^ints regs ^long v]
+         (let [key (.put ks row regs)]
+           (when (<= (alength later) key)
+             (let [size (* 2 (inc key))] (set! cur (copy-ints cur size)) (set! later (copy-ints later size))))
+           (let [l (iget later key)]
+             (if (zero? l)
+               (let [c (.before this key row regs)]
+                 (when (or (zero? c) (better v c)) (iset later key v) (.push touched key)))
+               (when (better v l) (iset later key v))))
+           nil))
+  (advance [_]
+           (.advance ks)
+           (set! dk touched)
+           (set! touched (int-list))
+           (dotimes [j (.size dk)]
+             (let [key (aget (.items dk) j)]
+               (when (zero? (aget cur key)) (set! n (inc n)))
+               (iset cur key (aget later key))
+               (iset later key 0)))
+           nil))
+
+(defn- best-of [dicts ^long vc better base]
+  (let [k (count dicts) kcols (int-row (remove #{vc} (range k)))]
+    (Best. k (vec dicts) vc kcols (rows (map #(nth dicts %) kcols) false nil) base better (ints-of 64) (ints-of 64) (int-list) (int-list) 0)))
+
+(defn best
+  "A relation that keeps one row per key, with the value in column `vc` for which
+   `(better? value other)` holds."
+  [dicts vc better?]
+  (let [d (nth dicts vc)]
+    (best-of dicts vc (fn [a b] (and (not= a b) (better? (value d a) (value d b)))) nil)))
+
 ;; --------------------------------------------------------------------- facts
 
 (def ^:private ^:const seek-cost "One seek costs as much as scanning this many datoms." 60)
@@ -654,16 +710,17 @@
 
 (defn- facts? [r] (instance? Facts r))
 (defn- sets? [r] (instance? Sets r))
+(defn best? [r] (instance? Best r))
 
-(defn arity ^long [r] (cond (facts? r) (.width ^Facts r) (sets? r) (.width ^Sets r) :else (.width ^Rows r)))
-(defn dicts [r] (cond (facts? r) (.numbering ^Facts r) (sets? r) (.numbering ^Sets r) :else (.numbering ^Rows r)))
+(defn arity ^long [r] (cond (facts? r) (.width ^Facts r) (sets? r) (.width ^Sets r) (best? r) (.width ^Best r) :else (.width ^Rows r)))
+(defn dicts [r] (cond (facts? r) (.numbering ^Facts r) (sets? r) (.numbering ^Sets r) (best? r) (.numbering ^Best r) :else (.numbering ^Rows r)))
 (defn dict-at [r i] (nth (dicts r) i))
-(defn size ^long [r] (cond (facts? r) (.size ^Facts r) (sets? r) (.size ^Sets r) :else (.size ^Rows r)))
+(defn size ^long [r] (cond (facts? r) (.size ^Facts r) (sets? r) (.size ^Sets r) (best? r) (.size ^Best r) :else (.size ^Rows r)))
 (defn held "Rows in memory." ^long [r] (if (facts? r) (.held ^Facts r) (size r)))
-(defn delta ^long [r] (cond (facts? r) 0 (sets? r) (.fresh ^Sets r) :else (- (.high ^Rows r) (.low ^Rows r))))
-(defn advance! [r] (if (sets? r) (.advance ^Sets r) (.advance ^Rows r)))
+(defn delta ^long [r] (cond (facts? r) 0 (sets? r) (.fresh ^Sets r) (best? r) (let [^Ints ks (.freshKeys ^Best r)] (.size ks)) :else (- (.high ^Rows r) (.low ^Rows r))))
+(defn advance! [r] (cond (sets? r) (.advance ^Sets r) (best? r) (.advance ^Best r) :else (.advance ^Rows r)))
 (defn full? [^Facts r] (.complete r))
-(defn form [r] (cond (facts? r) "Facts" (sets? r) "Sets" :else "Rows"))
+(defn form [r] (cond (facts? r) "Facts" (sets? r) "Sets" (best? r) "Best" :else "Rows"))
 
 (defn- key-places
   "Of the columns `cols` those that are key columns, by their place in the key."
@@ -677,6 +734,10 @@
   [r cols]
   (cond
     (= (count cols) (arity r)) 0.5
+    (best? r) (let [^Best r r vc (.column r) places (into [] (comp (remove #{vc}) (map #(key-place % vc))) cols)]
+                (cond (empty? places) (double (.size r))
+                      (= (count places) (alength (.keyColumns r))) 0.9
+                      :else (fanout (.keyRows r) places)))
     (sets? r) (let [^Sets r r n (double (.size r)) ec (.column r) places (key-places r cols)
                     per (/ n (max 1 (.distinct r))) e? (boolean (some #{ec} cols))]
                 (cond (empty? places) (max 0.1 (/ n (max 1 (dict-size (dict-at r ec)))))
@@ -725,6 +786,40 @@
 
 (defn add! [^Rows r ^ints row ^ints regs] (.put r row regs))
 
+(defn settled
+  "The rows of `r`, a relation of best values, once no better one can follow."
+  [^Best r]
+  (let [k (.width r) vc (.column r) kcols (.keyColumns r) n (alength kcols) ^Rows ks (.keyRows r) d (.data ks)
+        out (relation (.numbering r)) row (ints-of k) regs (int-row (range k))]
+    (dotimes [key (.high ks)]
+      (let [v (.at r key)]
+        (when-not (zero? v)
+          (iset row vc v)
+          (dotimes [i n] (iset row (aget kcols i) (aget d (+ i (* n key)))))
+          (add! out row regs))))
+    (advance! out)
+    out))
+
+(defn fold!
+  "Add to `to` a row for each group of the rows of `r`: `(f ids)` gives the id of
+   its value from an array of the ids in column `vc`."
+  [r to vc f stop]
+  (let [k (arity r) cols (object-array (columns r)) n (alength ^ints (aget cols 0)) vc (long vc)
+        kcols (int-row (remove #{vc} (range k))) nk (alength kcols) regs (int-row (range nk)) key (ints-of nk)
+        ^Rows ks (rows (map #(dict-at r %) kcols) false nil) numbers (ints-of n)]
+    (dotimes [i n]
+      (dotimes [j nk] (let [^ints c (aget cols (aget kcols j))] (iset key j (aget c i))))
+      (.put ks key regs)
+      (iset numbers i (.find ks key regs)))
+    (let [^Runs groups (runs-of numbers (aget cols vc) n) row (ints-of k) all (int-row (range k)) ^ints items (.items groups) d (.data ks)]
+      (dotimes [g (.size ks)]
+        (when (zero? (bit-and g 1023)) (stop))
+        (let [m (.length groups g) ids (ints-of m) from (.from groups g)]
+          (dotimes [i m] (iset ids i (aget items (+ from i))))
+          (iset row vc (f ids))
+          (dotimes [j nk] (iset row (aget kcols j) (aget d (+ j (* g nk)))))
+          (add! to row all))))))
+
 ;; -------------------------------------------------------------------- steps
 ;;
 ;; A step is a function of the registers and the context of the run. It calls
@@ -757,6 +852,23 @@
           (when (<= 0 b) (iset rs b v))
           (if (or (neg? c) (== v (aget rs c))) (recur (inc i)) false))))))
 
+(defn- take-best
+  "The same for a key and its value."
+  [^Best r ^long key ^ints plan ^ints rs]
+  (let [v (.at r key) j (* 2 (.column r)) kcols (.keyColumns r) n (alength kcols) ^Rows ks (.keyRows r) d (.data ks) o (* n key)]
+    (if (zero? v)
+      false
+      (let [b (aget plan j) c (aget plan (inc j))]
+        (when (<= 0 b) (iset rs b v))
+        (if (not (or (neg? c) (== v (aget rs c))))
+          false
+          (loop [i 0]
+            (if (== i n)
+              true
+              (let [j (* 2 (aget kcols i)) v (aget d (+ o i)) b (aget plan j) c (aget plan (inc j))]
+                (when (<= 0 b) (iset rs b v))
+                (if (or (neg? c) (== v (aget rs c))) (recur (inc i)) false)))))))))
+
 (defn- elements
   "Go on with every id of a set, with the one that is known, or with the whole set."
   [^long ec ^ints plan whole? then]
@@ -770,10 +882,16 @@
 
 (defn emit [to regs]
   (let [regs (int-row regs)]
-    (if (sets? to)
+    (cond
+      (best? to)
+      (let [^Best to to v (aget regs (.column to)) kregs (int-row (map #(aget regs %) (.keyColumns to)))]
+        (fn [^ints rs ^Context cx] (.offer ^Best (.output cx) rs kregs (aget rs v))))
+
+      (sets? to)
       (let [^Sets to to e (aget regs (.column to)) kregs (int-row (map #(aget regs %) (.keyColumns to)))]
         (fn [^ints rs ^Context cx] (.putBit ^Sets (.output cx) rs kregs (aget rs e))))
-      (fn [^ints rs ^Context cx] (.put ^Rows (.output cx) rs regs) nil))))
+
+      :else (fn [^ints rs ^Context cx] (.put ^Rows (.output cx) rs regs) nil))))
 
 (defn union
   "The set in hand joins the set of a key."
@@ -870,10 +988,36 @@
                     (when (take-key r key plan rs)
                       (let [s (.known r key)] (when-not (nil? s) (more rs cx s))))))))))))))
 
+(defn- through-best [^Best r cols regs ^ints plan then]
+  (let [vc (.column r) ^Rows ks (.keyRows r)
+        known (into [] (comp (remove (fn [[c _]] (= c vc))) (map (fn [[c reg]] [(key-place c vc) reg]))) (map vector cols regs))
+        places (mapv first known) kregs (int-row (map second known))]
+    (cond
+      (= (count places) (alength (.keyColumns r)))
+      (let [kregs (int-row (map second (sort-by first known)))]
+        (fn [^ints rs ^Context cx]
+          (.tick cx 0)
+          (let [key (.find ks rs kregs)] (when (and (<= 0 key) (take-best r key plan rs)) (then rs cx)))))
+
+      (empty? places)
+      (fn [^ints rs ^Context cx]
+        (dotimes [key (.high ks)] (.tick cx 0) (when (take-best r key plan rs) (then rs cx))))
+
+      :else
+      (let [^Index x (.index ks places)]
+        (fn [^ints rs ^Context cx]
+          (let [b (.keyOf x rs kregs) ^Runs runs (.found x) n (.length runs b)]
+            (.tick cx n)
+            (when (pos? n)
+              (let [keys (.items runs) from (.from runs b)]
+                (dotimes [i n] (when (take-best r (aget keys (+ from i)) plan rs) (then rs cx)))))))))))
+
 (defn probe-rows [r cols regs bind check whole? then]
   (let [plan (plan-of bind check)]
-    (if (sets? r)
-      (through-sets r cols regs plan whole? then)
+    (cond
+      (best? r) (through-best r cols regs plan then)
+      (sets? r) (through-sets r cols regs plan whole? then)
+      :else
       (let [^Facts f (when (facts? r) r) ^Rows rows (if f (.table f) r) ^Index x (.index rows cols) kregs (int-row regs) k (.width rows)
             path (if f (.path f cols) -1) reg (if (neg? path) 0 (long (some (fn [[c reg]] (when (= c path) reg)) (map vector cols regs))))]
         (fn [^ints rs ^Context cx]
@@ -889,6 +1033,11 @@
    register `out`, or -1 if only its existence matters."
   [r col key out whole? then]
   (cond
+    (best? r)
+    (let [plan (int-row [-1 -1 -1 -1])]
+      (iset plan (* 2 (- 1 (long col))) (long out))
+      (iset plan (inc (* 2 (long col))) (long key))
+      (through-best r [col] [key] plan then))
     (and (neg? (long out)) (not whole?)) (any r col key true then)
     (and (sets? r) (not= col (.column ^Sets r)))
     (let [plan (int-row [-1 -1 -1 -1])]
@@ -925,6 +1074,17 @@
   [r all? whole? bind check then]
   (let [plan (plan-of bind check)]
     (cond
+      (best? r)
+      (let [^Best r r ^Rows ks (.keyRows r)]
+        [(fn [] (if all? (.high ks) (delta r)))
+         (fn [^ints rs ^Context cx ^long from ^long to]
+           (let [^Ints fresh (.freshKeys r) keys (.items fresh)]
+             (loop [j from]
+               (when (< j to)
+                 (.tick cx 0)
+                 (when (take-best r (if all? j (iget keys j)) plan rs) (then rs cx))
+                 (recur (inc j))))))])
+
       (sets? r)
       (let [^Sets r r more (elements (.column r) plan whole? then)]
         [(fn [] (if all? (alength ^objects (.sets r)) (let [^Ints ks (.freshKeys r)] (.size ks))))
@@ -978,18 +1138,29 @@
    (defn- fork
      "An empty relation in which a thread collects what is new to `r`."
      [r]
-     (if (sets? r)
-       (empty-sets (dicts r) (.column ^Sets r) r)
-       (rows (dicts r) (= 2 (arity r)) r))))
+     (cond
+       (sets? r) (empty-sets (dicts r) (.column ^Sets r) r)
+       (best? r) (let [^Best r r] (best-of (dicts r) (.column r) (.order r) r))
+       :else (rows (dicts r) (= 2 (arity r)) r))))
 
 #?(:clj
    (defn- absorb [r fork]
-     (if (sets? r)
+     (cond
+       (best? r)
+       (let [^Best r r ^Best fork fork ^Ints keys (.newKeys fork) n (alength (.keyColumns r)) regs (int-row (range n)) row (ints-of n) ^Rows ks (.keyRows fork) d (.data ks)]
+         (dotimes [i (.size keys)]
+           (let [key (aget (.items keys) i)]
+             (dotimes [j n] (iset row j (aget d (+ j (* n key)))))
+             (.offer r row regs (.found fork key)))))
+
+       (sets? r)
        (let [^Sets r r ^Sets fork fork keys (.newKeys fork) kregs (int-row (range (dec (.width r)))) row (ints-of (.width r))]
          (dotimes [i (.size keys)]
            (let [key (aget (.items keys) i)]
              (dotimes [j (alength kregs)] (iset row j (.keyColumn fork key j)))
              (.merge ^Bits (.target r (.keyOf r row kregs)) (.target fork key)))))
+
+       :else
        (let [^Rows r r ^Rows fork (doto ^Rows fork (.flush)) k (.width r) d (.data fork) row (ints-of k) regs (int-row (range k))]
          (dotimes [i (.size fork)]
            (dotimes [j k] (iset row j (aget d (+ j (* i k)))))

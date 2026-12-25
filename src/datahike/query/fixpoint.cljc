@@ -13,6 +13,7 @@
             [datahike.datom :as datom]
             [datahike.db.interface :as dbi]
             [datahike.db.utils :as dbu]
+            [datahike.query.aggregate-functions :as aggregate]
             [datahike.query.estimate :as estimate]
             [datahike.query.fixpoint.kernel :as k]
             [datahike.query.fixpoint.program :as program :refer [constant? decline variable? vars-of]]
@@ -334,7 +335,7 @@
                             (decline "negation with several unbound arguments"))
                      (empty? cols) (let [[b c] (shape x bound later)] (k/scan r whole? b c (more)))
                      (= 2 n) (let [i (cols 0), o (nth args (- 1 i)), out? (and (not whole?) (needed later o))]
-                               (if (and out? (empty? later) (nil? ec) (= 2 (count head)) (some #{o} head) (apply not= head)
+                               (if (and out? (empty? later) (nil? ec) (not (k/best? out)) (not (k/best? r)) (= 2 (count head)) (some #{o} head) (apply not= head)
                                         (not= (- 1 i) (k/set-column r)))
                                  (let [first? (= o (head 0))] (k/probe-emit r i (areg x i) first? (hreg (if first? 1 0))))
                                  (k/probe r i (areg x i) (if out? (reg o) -1) whole? (more))))
@@ -398,7 +399,7 @@
 (defn- start
   "A run of the program: `:todo` holds the tasks left, `:attrs` the attributes
    in use, `:result` answers the goal's relation once no task is left."
-  [db {:keys [rules goal facts splits open] :as prog} {:keys [resolve-fn sources stop dense? progress read-opts] :or {stop (fn []) dense? true}}]
+  [db {:keys [rules goal facts splits open best folds] :as prog} {:keys [resolve-fn sources stop dense? progress read-opts] :or {stop (fn []) dense? true}}]
   (let [dict-of (numberings prog)
         threads #?(:clj (long *threads*) :cljs 1)
         pool #?(:clj (k/pool threads) :cljs nil)
@@ -406,7 +407,10 @@
         arity (fn [p] (or (some-> (or (rules p) (parts p) (rules (get open p))) first :head count) (some-> (facts p) first count)))
         rels (volatile! (into {} (keep (fn [p] (when-let [n (arity p)]
                                                  (when (zero? n) (decline "rule without arguments"))
-                                                 [p (k/relation (map #(dict-of :rule p %) (range n)))])))
+                                                 (let [dicts (mapv #(dict-of :rule p %) (range n))]
+                                                   [p (if-let [{:keys [at f]} (get best p)]
+                                                        (k/best dicts at ({'min #(neg? (compare %1 %2)) 'max #(pos? (compare %1 %2))} f))
+                                                        (k/relation dicts))]))))
                               (distinct (concat (keys rules) (keys parts) (keys facts) (keys open)))))
         attrs (volatile! {})
         attr (fn [a] (or (@attrs a)
@@ -433,7 +437,7 @@
         tried (volatile! {})
         settle (fn [p]
                  (let [r (@rels p) n (k/size r)]
-                   (when (and dense? (nil? (k/set-column r)) (< 1 (k/arity r)) (< (max *dense-from* (* 4 (@tried p 0))) n))
+                   (when (and dense? (nil? (k/set-column r)) (not (k/best? r)) (< 1 (k/arity r)) (< (max *dense-from* (* 4 (@tried p 0))) n))
                      (vswap! tried assoc p n)
                      (let [all (merge rules parts)
                            uses (into {} (map (fn [i] [i (passed-on all p i)])) (range (k/arity r)))
@@ -447,13 +451,20 @@
                        (k/run! (compiled) pool stop)
                        (when progress (progress what (- (k/now) t))))))
         finish (fn [ps] (fn [] (stop) (doseq [p ps] (k/advance! (@rels p))) (run! settle ps)))
+        ;; the values of a group, once all its rows are there
+        fold (fn [p {:keys [f at rows]}]
+               (fn []
+                 (let [from (@rels rows) to (@rels p) in (k/dict-at from at) out (k/dict-at to at) f (aggregate/functions f)]
+                   (k/fold! from to at (fn [ids] (id out (f (mapv (partial k/value in) ids)))) stop))))
+        ;; a value cannot get better any more
+        settled (fn [ps] (fn [] (doseq [p ps :when (k/best? (@rels p))] (vswap! rels update p k/settled))))
         stratum
         (fn [scc]
           (let [mine (volatile! (filterv @rels scc))
                 in? (fn [a] (and (= :rule (:op a)) (some #{(:name a)} @mine)))
                 ;; nothing derives it, so its negation always holds
                 clean (fn [b] (update b :body (partial filterv #(not (and (= :not (:op %)) (nil? (rel-of %)))))))
-                all (vec (for [p @mine, [n b] (map-indexed vector (rules p)) :when (live? b)] [p n (clean b)]))
+                all (vec (for [p @mine :when (not (contains? folds p)), [n b] (map-indexed vector (rules p)) :when (live? b)] [p n (clean b)]))
                 recursive? (fn [[_ _ b]] (some in? (:body b)))
                 variants-of (fn [[_ _ b :as r]] (for [i (range (count (:body b))) :when (in? (nth (:body b) i))] [r i]))
                 variants (volatile! (into [] (mapcat variants-of) all))
@@ -508,9 +519,11 @@
                                (vswap! variants #(into (filterv (fn [[x _]] (not (identical? r x))) %) (variants-of r')))))
                            round)
                     (derive-parts)))]
-            (apply next! (concat (for [[p :as r] all :when (not (recursive? r))] (run [r nil] #(compile-rule env r (@rels p) nil)))
+            (apply next! (concat (for [p @mine :let [x (get folds p)] :when x] (fold p x))
+                                 (for [[p :as r] all :when (not (recursive? r))] (run [r nil] #(compile-rule env r (@rels p) nil)))
                                  [(finish @mine)]
-                                 (when (seq @variants) [round])))))]
+                                 (when (seq @variants) [round])
+                                 [(settled scc)]))))]
     (doseq [[p rows] facts :let [r (@rels p)] :when r]
       (let [dicts (vec (k/dicts r)) regs (k/int-row (range (count dicts)))]
         (doseq [row rows] (k/add! r (k/int-row (map id dicts row)) regs))
