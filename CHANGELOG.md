@@ -159,6 +159,13 @@ When something is added, it's typically marked *Experimental*. When the API cont
   number of rows when the index covers a string attribute; now it grows linearly.
   Indexes that already hold repeated rows are not repaired. (0.8.NNNN, [#1311])
 
+- **An `or-join` or rule that reads a variable before it binds it waits for
+  it** — `[(inc ?c) ?c]` in a branch binds `?c`, but only from a `?c` that comes
+  from outside. The planner took such an `or-join` for one that needs nothing
+  and could run it before the clause that binds `?c`. A valid query then failed
+  with `Cannot resolve any more clauses`, often only for some names of its
+  variables. The relational engine was already correct. (0.8.NNNN, [#TODO])
+
 - **A rule or `or-join` with a filter keeps its condition wherever it runs** —
   the planner put the steps of a rule body or an `or` branch in order as if the
   clauses written before it had already run, and could then run it before them.
