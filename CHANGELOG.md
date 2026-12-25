@@ -6,6 +6,14 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **A recursion asks the rules it uses only for what it has found** — in
+  `[(affected ?f ?n) (uses ?f ?via) (offers ?user ?via) (affected ?user ?n)]`, rules
+  like `uses` and `offers` with several branches were computed for everything if
+  `?n` was known. "What does a change of this function affect" on the code of
+  Datahike derived 109,000 rows for some 100 answers and took 95 ms, and now
+  mostly takes 15 to 30 ms. The joins of such rules are ordered by the work of all
+  their steps, not of the next one alone. (0.8.NNNN, [#1328])
+
 - **`d/warm-datoms` warms the whole range when components are left out** — with
   `[:item/id]` on `:avet` it fetched the path to the first datom of the
   attribute instead of all of them, and with `:unbounded? true` it could throw.
@@ -2247,6 +2255,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1325]: https://github.com/replikativ/datahike/pull/1325
 [#1326]: https://github.com/replikativ/datahike/pull/1326
 [#1327]: https://github.com/replikativ/datahike/pull/1327
+[#1328]: https://github.com/replikativ/datahike/pull/1328
 [#1299]: https://github.com/replikativ/datahike/pull/1299
 [#1298]: https://github.com/replikativ/datahike/pull/1298
 [#1291]: https://github.com/replikativ/datahike/pull/1291

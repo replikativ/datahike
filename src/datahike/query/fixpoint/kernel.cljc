@@ -688,6 +688,12 @@
                   (facts? r) (min (size r) 4)
                   :else (max 1.0 (#?(:clj Math/pow :cljs js/Math.pow) (size r) (- 1.0 (/ (double (count cols)) (arity r)))))))))
 
+(defn seen-per-key
+  "How many rows the keys of facts had so far, for each of two columns."
+  [r]
+  (when (and (facts? r) (= 2 (arity r)))
+    [(per-key (.side ^Facts r 0)) (per-key (.side ^Facts r 1))]))
+
 (defn set-column [r] (when (sets? r) (.column ^Sets r)))
 (defn sets
   "The same rows as one set of column `ec` per key, or `r` itself if keys have

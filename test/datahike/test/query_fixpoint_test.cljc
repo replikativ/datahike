@@ -302,6 +302,140 @@
         (testing "by key, not by loading the attributes"
           (is (every? (comp false? first val) (:attributes @fixpoint/*trace*)) (pr-str query @fixpoint/*trace*)))))))
 
+;; The recursion passes the known argument on, and reads through other rules that
+;; cannot be put in their place. Their order in the text must not matter.
+(deftest rules-within-a-recursion-are-asked-for-what-it-found
+  (let [db (chains 200 20)
+        helpers '[[(user ?f ?v) [?f :uses ?v]] [(user ?f ?v) [?f :mentions ?v]]
+                  [(maker ?f ?v) [?f :defines ?v]] [(maker ?f ?v) [?f :declares ?v]]]]
+    (doseq [step '[[(user ?f ?w) (maker ?m ?w) (reach ?v ?m)]
+                   [(maker ?m ?w) (user ?f ?w) (reach ?v ?m)]
+                   [(reach ?v ?m) (user ?f ?w) (maker ?m ?w)]]]
+      (binding [fixpoint/*trace* (atom nil) q/*query-result-cache?* false]
+        (is (= 15 (count (d/q '[:find ?f :in $ % ?v :where (reach ?v ?f)] db
+                              (conj helpers '[(reach ?v ?f) (user ?f ?v)] (into '[(reach ?v ?f)] step))
+                              "3/5"))))
+        (is (every? (fn [[_ n]] (<= n 20)) (vals (:rows @fixpoint/*trace*))) (pr-str step @fixpoint/*trace*))
+        (is (every? (fn [[all? n]] (or (not all?) (zero? n))) (vals (:attributes @fixpoint/*trace*)))
+            (pr-str step @fixpoint/*trace*))))))
+
+;; From one user of a name to the ref that it is at, or from the ref to all that
+;; is there. The first step alone favours the ref.
+(deftest joins-are-ordered-by-all-their-steps
+  (let [atoms '[{:op :db :a :ref :args [?file ?ref]} {:op :db :a :forms :args [?file ?form]}
+                {:op :db :a :uses :args [?form ?name]} {:op :test :f = :args [?file ?file]}]
+        rows {[:ref '#{?ref}] 700, [:ref '#{?file ?ref}] 0.5, [:forms '#{?file}] 20, [:forms '#{?form}] 1
+              [:forms '#{?file ?form}] 0.5, [:uses '#{?name}] 3000, [:uses '#{?form ?name}] 0.5}
+        order (fn [rows]
+                (map (some-fn :a :op)
+                     (#'fixpoint/join-order atoms '#{?name ?ref}
+                                            (fn [{:keys [op a args]} bound _]
+                                              (if (= :test op)
+                                                (when (every? bound args) -2)
+                                                (rows [a (set (filter bound args))] 1000000))))))]
+    (is (= [:uses :forms :test :ref] (order rows)))
+    (is (= [:ref :test :forms :uses] (order (assoc rows [:uses '#{?name}] 300000))))))
+
+;; What a rule body finds first is not always worth asking the other rules for.
+(deftest demand-stays-below-what-it-saves
+  (let [rows (fn [db rules goal n]
+               (binding [fixpoint/*trace* (atom nil)]
+                 (is (= n (count (fixpoint/solve db rules goal {}))))
+                 (transduce (map second) + (vals (:rows @fixpoint/*trace*)))))
+        many (fn [& attrs] (zipmap attrs (repeat {:db/cardinality :db.cardinality/many})))]
+    (testing "pairs of a module are more than the calls"
+      (let [db (d/db-with (db/empty-db (many :calls))
+                          (for [i (range 1 301)]
+                            (cond-> {:db/id i :kind (if (even? i) :defn :defmacro) :module 1}
+                              (pos? (mod i 10)) (assoc :calls (inc i)))))]
+        (is (> 5000 (rows db '[[(in ?f ?m) [?f :kind :defn] [?f :module ?m]]
+                               [(in ?f ?m) [?f :kind :defmacro] [?f :module ?m]]
+                               [(reach ?f ?g) [?f :calls ?g]]
+                               [(reach ?f ?g) [?f :calls ?h] (reach ?h ?g)]
+                               [(same ?f ?g) (in ?f ?m) (in ?g ?m) (reach ?f ?g)]]
+                          '(same ?x ?y) 1350)))))
+    (testing "a recursion through another rule starts from what is known"
+      (let [db (d/db-with (db/empty-db (many :edge :alias))
+                          (concat (for [i (range 1 300)] {:db/id i :edge (inc i)})
+                                  [{:db/id 295 :kind :root} {:db/id 300 :alias 295}]))]
+        (is (> 100 (rows db '[[(p ?x ?y) [?x :kind :root] (q ?x ?y)]
+                              [(q ?x ?y) [?x :edge ?y]]
+                              [(q ?x ?y) [?x :edge ?z] (q ?z ?y)]
+                              [(q ?x ?y) [?x :alias ?z] (p ?z ?y)]]
+                         '(p ?x ?y) 5)))))
+    (testing "so does one that calls itself"
+      (let [db (d/db-with (db/empty-db (many :edge :next))
+                          (concat (for [i (range 1 300)] {:db/id i :edge (inc i)})
+                                  [{:db/id 295 :kind :root} {:db/id 300 :next 7}]))]
+        (is (> 1000 (rows db '[[(reach ?x ?y) [?x :edge ?y]]
+                               [(reach ?x ?y) [?x :edge ?z] (reach ?z ?y)]
+                               [(p ?x ?y) [?x :next ?y]]
+                               [(p ?x ?y) [?x :kind :root] (reach ?x ?z) (p ?z ?y)]]
+                          '(p ?x ?y) 2)))))
+    (testing "pairs that an asked rule asks for in turn"
+      (let [db (d/db-with (db/empty-db (many :edge :calls))
+                          (for [i (range 1 300)] (cond-> {:db/id i :edge (inc i) :kind (if (even? i) :defn :macro)} (pos? (mod i 10)) (assoc :calls (inc i)))))]
+        (is (> 5000 (rows db '[[(reach ?x ?y) [?x :calls ?y]]
+                               [(reach ?x ?y) [?x :calls ?z] (reach ?z ?y)]
+                               [(p ?x ?y) [?y :kind :defn] (reach ?x ?y)]
+                               [(p ?x ?y) [?y :kind :macro] (reach ?x ?y)]
+                               [(s ?x ?y) [?x :edge ?y]]
+                               [(s ?x ?y) (s ?x ?z) [?z :edge ?y]]
+                               [(s ?x ?y) (s ?x ?z) (p ?z ?y)]]
+                          '(s 1 ?y) 299)))))
+    (testing "a circle through a negation"
+      (let [db (d/db-with (db/empty-db (many :edge :a :b))
+                          (concat (for [i (range 1 300)] {:db/id i :edge (inc i) :a (inc i)})
+                                  [{:db/id 3 :kind :x} {:db/id 290 :kind :root}]))]
+        (is (> 1000 (rows db '[[(reach ?x ?y) [?x :edge ?y]]
+                               [(reach ?x ?y) [?x :edge ?z] (reach ?z ?y)]
+                               [(p ?x ?y) [?x :a ?y]]
+                               [(p ?x ?y) [?x :b ?y]]
+                               [(q ?y) [?z :kind :x] (p ?z ?y)]
+                               [(s ?y) [?r :kind :root] (reach ?r ?y)]
+                               [(s ?y) (s ?z) (p ?z ?y) (not (q ?y))]]
+                          '(s ?y) 10)))))))
+
+;; Values that demand computes need not end where the rows do.
+(deftest demand-that-counts-is-not-followed
+  (let [db (d/db-with (db/empty-db {}) [{:db/id 1 :kind :a :start 1} {:db/id 2 :kind :b :start 2}
+                                        {:db/id 3 :v 1} {:db/id 4 :w 2} {:db/id 5 :last 3}])
+        solve (fn [rules] (set (map vec (fixpoint/solve db rules '(t ?x) {:resolve-fn {'inc inc}}))))]
+    (is (= #{[3] [4]}
+           (solve
+            '[[(h ?n) [?c :kind :a] [?c :start ?n]] [(h ?n) [?c :kind :b] [?c :start ?n]]
+              [(g ?x ?n) [?x :v ?n]] [(g ?x ?n) [?x :w ?n]]
+              [(s ?x ?n) [?x :last ?n]]
+              [(s ?x ?n) [(inc ?n) ?m] (s ?z ?m) (g ?x ?n)]
+              [(t ?x) (h ?n) (s ?x ?n)]])))
+    (is (= #{[1] [3]}
+           (solve
+            '[[(g ?x ?n) [?x :v ?n]] [(g ?x ?n) [?x :w ?n]]
+              [(s ?x ?n) [?x :last ?n]]
+              [(s ?x ?n) [(inc ?n) ?m] (s ?z ?m) (g ?x ?n)]
+              [(t ?x) [?x :kind :a]]
+              [(t ?x) (t ?y) [?y :start ?n] (s ?x ?n)]])))
+    (testing "also when another rule computes them"
+      (is (= #{[1] [3]}
+             (solve
+              '[[(g ?x ?n) [?x :v ?n]] [(g ?x ?n) [?x :w ?n]]
+                [(next ?n ?m) [(inc ?n) ?m]] [(next ?n ?m) [(inc ?n) ?k] [(inc ?k) ?m]]
+                [(s ?x ?n) [?x :last ?n]]
+                [(s ?x ?n) (next ?n ?m) (s ?z ?m) (g ?x ?n)]
+                [(t ?x) [?x :kind :a]]
+                [(t ?x) (t ?y) [?y :start ?n] (s ?x ?n)]]))))))
+
+;; The last atom fills a whole set, and must wait for its key instead of being
+;; read completely for each row.
+(deftest a-list-that-fills-a-set-waits-for-its-key
+  (let [atoms '[{:op :db :a :to :args [?z ?w]} {:op :db :a :uses :args [?w ?y]}]
+        order (#'fixpoint/join-order atoms '#{?x ?z}
+                                     (fn [{:keys [a args]} bound last?]
+                                       (cond (every? (complement bound) args) 100000
+                                             (and (= :uses a) (not last?)) nil
+                                             :else 1)))]
+    (is (= [:to :uses] (map :a order)))))
+
 (deftest a-rule-that-counts-its-steps-ends
   (let [db (d/db-with (db/empty-db {:edge {:db/valueType :db.type/ref :db/cardinality :db.cardinality/many}})
                       (for [[a b] [[1 2] [2 3] [3 4] [4 5] [2 1]]] [:db/add a :edge b]))

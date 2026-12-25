@@ -185,18 +185,43 @@
          #?@(:clj [(catch ClassCastException _ false) (catch IllegalArgumentException _ false)]
              :cljs [(catch :default e (rel/predicate-failure sym e))]))))
 
+(def ^:private ordered-exactly "Up to so many atoms that read, all orders of a body are weighed." 7)
+
 (defn- join-order
-  "Greedy: whatever is ready to filter or compute, then the atom expected to
-   match least. `cost` answers nil for an atom that cannot run yet."
+  "Whatever is ready to filter or compute comes first, then the atom that leaves the
+   least work in all: a step that matches few rows is no good if each of them
+   leads to many. `cost` tells how many rows an atom matches for one row, given
+   what is bound and if no other atom is left, and answers nil for an atom that
+   cannot run yet. Long bodies are ordered by the next step alone."
   [atoms bound cost]
-  (loop [todo (vec atoms), bound bound, done []]
-    (if (empty? todo)
-      done
-      (let [[_ a] (reduce (fn [[bc :as best] a]
-                            (let [c (cost a bound)] (if (and c (or (nil? best) (< (double c) (double bc)))) [c a] best)))
-                          nil todo)]
-        (when (nil? a) (decline "unbound argument"))
-        (recur (filterv #(not (identical? a %)) todo) (into bound (vars-of a)) (conj done a))))))
+  (let [exact? (<= (count (remove (comp #{:test :fn :not} :op) atoms)) ordered-exactly)
+        least (fn [f xs] (reduce (fn [[bc :as best] x]
+                                   (let [c (f x)] (if (and c (or (nil? best) (< (double c) (double bc)))) [c x] best)))
+                                 nil xs))
+        seen (volatile! {})
+        ;; [work for one row, order] of the atoms left. What is bound follows from them.
+        plan (fn plan [todo bound]
+               (if (empty? todo)
+                 [0.0 nil]
+                 (let [ids (mapv first todo), cost #(cost % bound (nil? (next todo)))]
+                   (or (@seen ids)
+                       (let [without (fn [[i]] (filterv #(not= i (first %)) todo))
+                             after (fn [[_ a :as x]] (plan (without x) (into bound (vars-of a))))
+                             [c x] (least (comp cost second) todo)
+                             best (cond
+                                    (nil? x) nil
+                                    (not (pos? (double c))) (when-let [[w order] (after x)] [w (cons (second x) order)])
+                                    exact? (second (least first (keep (fn [[_ a :as x]]
+                                                                        (when-let [c (cost a)]
+                                                                          (when-let [[w order] (after x)]
+                                                                            [(+ 1.0 (* (double c) (+ 1.0 (double w)))) (cons a order)])))
+                                                                      todo)))
+                                    :else (when-let [[w order] (after x)] [w (cons (second x) order)]))]
+                         (vswap! seen assoc ids best)
+                         best)))))
+        [_ order :as found] (plan (vec (map-indexed vector atoms)) bound)]
+    (when (nil? found) (decline "unbound argument"))
+    (vec order)))
 
 (defn- columns
   "Two rows of registers for columns `args`, visited in `order`: which to bind,
@@ -247,15 +272,15 @@
         ;; --- order
         cols-bound (fn [a bound] (vec (keep-indexed (fn [i t] (when (or (not (variable? t)) (bound t)) i)) (:args a))))
         lonely (fn [bound v] (or (bound v) (= 1 (in-rule v))))
-        cost (fn [a bound]
+        cost (fn [a bound last?]
                (case (:op a)
                  :test (when (every? bound (vars-of a)) -2)
                  :fn (when (every? bound (filter variable? (:args a))) -1)
                  :not (when (every? (partial lonely bound) (vars-of a)) 0)
                  (let [r (rel-of a) cols (cols-bound a bound)]
                    (cond (carries? a) (k/keys-with r cols)
-                         ;; a list that only fills a set is read last
-                         (and passed (nil? carrier) (= 2 (count (:args a))) (= 1 (count cols)) (some #{passed} (:args a)) (not (bound passed))) 1e300
+                         ;; a list that only fills a set waits for the others
+                         (and (not last?) passed (nil? carrier) (= 2 (count (:args a))) (= 1 (count cols)) (some #{passed} (:args a)) (not (bound passed))) nil
                          (empty? cols) (max 1.0 (double (k/size r)))
                          :else (k/fanout r cols)))))
         rest-of (if driver (into (subvec body 0 driver) (subvec body (inc (long driver)))) body)
@@ -434,10 +459,13 @@
                 variants (volatile! (into [] (mapcat variants-of) all))
                 changes (volatile! [])
                 delta (fn [a] (k/delta (rel-of a)))
-                ;; a plan holds while the relations it reads keep their form and rough size
+                ;; a plan holds while the relations it reads keep their form and rough
+                ;; size, and facts the number of rows that their keys were seen to have
                 plans (volatile! {})
                 bucket (fn [[p _ b]] (into [(identity-of (@rels p))]
-                                           (mapcat (fn [a] (when (read-ops (:op a)) [(identity-of (rel-of a)) (magnitude (k/size (rel-of a)))])))
+                                           (mapcat (fn [a] (when (read-ops (:op a))
+                                                             (let [r (rel-of a)]
+                                                               (into [(identity-of r) (magnitude (k/size r))] (map magnitude) (k/seen-per-key r))))))
                                            (:body b)))
                 plan (fn [[[p :as r] i :as v]]
                        (let [now (bucket r) [then x] (@plans v)]
