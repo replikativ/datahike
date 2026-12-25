@@ -156,7 +156,8 @@ When something is added, it's typically marked *Experimental*. When the API cont
     of the same name inside an `or-join` or `not-join` of the rule.
   - A `not` inside an `or-join` waits for a variable that a clause outside
     binds. An `or-join` waits likewise for a variable that only some of its
-    branches bind, instead of failing with `Can't sum relations`.
+    branches bind, also inside another `or-join`, instead of failing with
+    `Can't sum relations`.
 
   The planner was already correct. (0.8.NNNN, [#1324])
 
