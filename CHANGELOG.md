@@ -6,14 +6,6 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
-- **A `not` waits for a variable that a later clause binds, in the relational
-  engine too** — in `(edge ?k ?a) (not (edge ?a ?q)) (link ?a ?q)` the `?q` in
-  the `not` is the one from `link`. With `*disable-planner*`, or for a query
-  that the planner leaves to the relational engine, the `not` ran first and
-  treated `?q` as its own, which returned silently wrong rows. The planner was
-  already correct. A variable that occurs only inside the `not` stays local to
-  it. (0.8.NNNN, [#1322])
-
 - **`d/datoms`, `d/seek-datoms`, `d/rseek-datoms` and `d/index-range` keep index
   order on `d/as-of` and `d/since`** — they returned the right datoms in arbitrary
   order. The current database and `d/history` were not affected. (0.8.NNNN, [#1319])
@@ -134,6 +126,14 @@ When something is added, it's typically marked *Experimental*. When the API cont
   `ISecondaryPurge`; see
   [Purge propagation](doc/secondary-indices.md#purge-propagation).
   (0.8.NNNN, [#1311])
+
+- **A `not` waits for a variable that a later clause binds, in the relational
+  engine too** — in `(edge ?k ?a) (not (edge ?a ?q)) (link ?a ?q)` the `?q` in
+  the `not` is the one from `link`. With `*disable-planner*`, or for a query
+  that the planner leaves to the relational engine, the `not` ran first and
+  treated `?q` as its own, which returned silently wrong rows. The planner was
+  already correct. A variable that occurs only inside the `not` stays local to
+  it. (0.8.NNNN, [#1322])
 
 - **A variable that occurs only inside a `not` stays local to it** — when a
   `not` repeated a variable in one clause, as in
@@ -2172,6 +2172,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1307]: https://github.com/replikativ/datahike/pull/1307
 [#1310]: https://github.com/replikativ/datahike/pull/1310
 [#1309]: https://github.com/replikativ/datahike/pull/1309
+[#1322]: https://github.com/replikativ/datahike/pull/1322
 [#1311]: https://github.com/replikativ/datahike/pull/1311
 [#1312]: https://github.com/replikativ/datahike/pull/1312
 [#1313]: https://github.com/replikativ/datahike/pull/1313
@@ -2181,7 +2182,6 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1316]: https://github.com/replikativ/datahike/pull/1316
 [#1318]: https://github.com/replikativ/datahike/pull/1318
 [#1317]: https://github.com/replikativ/datahike/pull/1317
-[#1322]: https://github.com/replikativ/datahike/pull/1322
 [#1299]: https://github.com/replikativ/datahike/pull/1299
 [#1298]: https://github.com/replikativ/datahike/pull/1298
 [#1291]: https://github.com/replikativ/datahike/pull/1291
