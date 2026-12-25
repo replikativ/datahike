@@ -168,9 +168,18 @@ When something is added, it's typically marked *Experimental*. When the API cont
     of the same name inside an `or-join` or `not-join` of the rule.
   - A `not` inside an `or-join` waits for a variable that a clause outside
     binds. An `or-join` waits likewise for a variable that only some of its
-    branches bind, instead of failing with `Can't sum relations`.
+    branches bind, also inside another `or-join`, instead of failing with
+    `Can't sum relations`.
 
   The planner was already correct. (0.8.NNNN, [#1324])
+
+- **A rule may call itself inside an `or-join`, `or` or `and`** — such a
+  recursion was not recognized. On cyclic data, as in
+  `[(reach ?a ?b) (or-join [?a ?b] (link ?a ?b) (and (link ?a ?z) (reach ?z ?b)))]`
+  over links that lead back to their start, the query ran forever or overflowed
+  the stack, in the default configuration as well. Left recursion failed on any
+  data. Each alternative is now treated as a branch of the rule.
+  (0.8.NNNN, [#1326])
 
 - **A variable that occurs only inside a `not` stays local to it** — when a
   `not` repeated a variable in one clause, as in
@@ -2230,6 +2239,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1323]: https://github.com/replikativ/datahike/pull/1323
 [#1324]: https://github.com/replikativ/datahike/pull/1324
 [#1325]: https://github.com/replikativ/datahike/pull/1325
+[#1326]: https://github.com/replikativ/datahike/pull/1326
 [#1299]: https://github.com/replikativ/datahike/pull/1299
 [#1298]: https://github.com/replikativ/datahike/pull/1298
 [#1291]: https://github.com/replikativ/datahike/pull/1291

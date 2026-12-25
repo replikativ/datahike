@@ -426,6 +426,9 @@
       #{[2 3]}
       ;; the second branch leaves ?q open
       '[(or-join [?b ?q] (edge ?b ?q) (edge ?b 3)) (edge ?q ?b)]
+      #{[1 2] [2 1] [2 3] [3 3]}
+      ;; the same inside another `or-join`
+      '[(or-join [?b ?q] (and (or-join [?q ?b] (edge ?b ?q) (edge ?b 3)))) (edge ?q ?b)]
       #{[1 2] [2 1] [2 3] [3 3]})))
 
 (deftest test-errors

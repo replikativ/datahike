@@ -592,8 +592,8 @@
    — this names the non-relational part they all need, it does not claim to be
    the only way a sub-plan may be constructed."
   [context rels]
-  (-> (select-keys context [:sources :consts :cancel :settings :rules :literal-values
-                            :entity-filters])
+  (-> (select-keys context [:sources :consts :cancel :settings :rules :relational-rules
+                            :literal-values :entity-filters])
       (assoc :rels (vec rels))))
 
 ;; ---------------------------------------------------------------------------

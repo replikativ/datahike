@@ -9,22 +9,6 @@
             [datahike.query.relation :as rel]
             [datahike.query.resource :as resource]))
 
-(defn- called-rules
-  "The rules that `form` calls at any depth."
-  [rules form]
-  (into #{} (comp (filter sequential?) (map first) (filter #(contains? rules %)))
-        (tree-seq sequential? seq form)))
-
-(defn- reaches?
-  "Can evaluating `form` call a rule of `group`?"
-  [rules group form]
-  (loop [todo (called-rules rules form), seen #{}]
-    (if-let [r (first todo)]
-      (or (contains? group r)
-          (let [seen (conj seen r)]
-            (recur (into (disj todo r) (remove seen) (called-rules rules (rules r))) seen)))
-      false)))
-
 (defn- form-vars [form]
   (into #{} (filter analyze/free-var?) (tree-seq sequential? seq form)))
 
@@ -58,7 +42,7 @@
   (let [params (analyze/rule-params head)
         bound (into (set (analyze/required-rule-params head)) (mapcat #(output-vars rules %)) body)]
     (letfn [(call? [clause] (contains? rules (first clause)))
-            (outside? [clause] (not (reaches? rules group clause)))
+            (outside? [clause] (not (graph/reaches? rules group clause)))
             (yields-stored? [clause]
               (if (call? clause)
                 (supported? (first clause))
@@ -83,14 +67,15 @@
    its dependencies must all use branches that the tables can evaluate. Cache
    each visited group's decision for the lifetime of these query inputs."
   [rules]
-  (let [decisions (volatile! {})]
+  (let [decisions (volatile! {})
+        tick (cancel/ticker)]
     (letfn [(decide [root]
               (when-not (contains? @decisions root)
                 (doseq [group (graph/components rules [root])
                         :when (not (contains? @decisions (first group)))]
                   ;; A group met again below itself is not one the tables can take.
                   (vswap! decisions into (map #(vector % {:supported? false :tabled? false})) group)
-                  (let [supported? (every? (fn [r] (every? #(tabled-branch? rules group (comp :supported? decide) %) (rules r)))
+                  (let [supported? (every? (fn [r] (every? #(do (tick) (tabled-branch? rules group (comp :supported? decide) %)) (rules r)))
                                            group)
                         decision {:supported? supported? :tabled? (and supported? (graph/recursive-group? rules group))}]
                     (vswap! decisions into (map #(vector % decision)) group))))
@@ -172,7 +157,7 @@
    `eval-clause` returns nil for a clause that has to wait for a variable;
    `prepare-body` notes on the clauses of a branch what they wait for."
   [context [root & root-args] {:keys [eval-clause prepare-body collect]}]
-  (let [rules (:rules context)
+  (let [rules (graph/relational-rules context)
         tables (volatile! {})
         prepared (volatile! {})
         branches (fn [rule]

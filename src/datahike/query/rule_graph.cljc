@@ -2,11 +2,28 @@
   (:require [datahike.query.analyze :as analyze]
             [datahike.query.cancel :as cancel]))
 
+(defn- called-rules
+  "The rules that `form` calls at any depth."
+  [rules form]
+  (into #{} (comp (filter sequential?) (map first) (filter #(contains? rules %)))
+        (tree-seq sequential? seq form)))
+
+(defn reaches?
+  "Can evaluating `form` call a rule of `group`?"
+  [rules group form]
+  (loop [todo (called-rules rules form), seen #{}]
+    (if-let [r (first todo)]
+      (or (contains? group r)
+          (let [seen (conj seen r)]
+            (recur (into (disj todo r) (remove seen) (called-rules rules (rules r))) seen)))
+      false)))
+
 (defn- dependencies
   "The rules that a rule calls, also inside `or` and `not`."
-  [rules rule]
+  [rules rule tick]
   (let [seen (volatile! #{})]
     (loop [todo (into () (mapcat rest) (rules rule))]
+      (tick)
       (when-let [clause (peek todo)]
         (let [todo (pop todo) head (when (sequential? clause) (first clause))]
           (cond (contains? rules head) (do (vswap! seen conj head) (recur todo))
@@ -37,7 +54,7 @@
   (let [tick (cancel/ticker)
         callers (volatile! {})
         callees (fn [v]
-                  (let [deps (dependencies rules v)]
+                  (let [deps (dependencies rules v tick)]
                     (doseq [w deps] (vswap! callers update w (fnil conj []) v))
                     deps))
         [_ order] (postorder callees roots #{} tick)]
@@ -51,4 +68,63 @@
 
 (defn recursive-group? [rules group]
   (let [r (first group)]
-    (or (> (count group) 1) (contains? (dependencies rules r) r))))
+    (or (> (count group) 1) (contains? (dependencies rules r (cancel/ticker)) r))))
+
+(defn- branch-body [branch]
+  (cond
+    (analyze/branch-group? branch) branch
+    (and (seq? branch) (= 'and (first branch))) (rest branch)
+    :else [branch]))
+
+(defn- alternatives
+  "The clause lists that `clause`, a conjunction or disjunction, stands for.
+   Variables local to an `or-join` get a name that `suffix` makes unique."
+  [[head & args] suffix]
+  (case head
+    and     [args]
+    or      (map branch-body args)
+    or-join (let [declared (into {} (map (juxt identity identity))
+                                 (filter analyze/free-var? (flatten (first args))))]
+              (map #(branch-body (analyze/rename-rule-vars % declared suffix)) (rest args)))))
+
+(defn- lift-branch
+  "The branches that `branch` of `rule` stands for, without recursion inside a
+   conjunction or disjunction."
+  [rules rule branch]
+  (let [nested? (fn [clause]
+                  (and (seq? clause)
+                       (contains? '#{and or or-join} (first clause))
+                       (reaches? rules #{rule} clause)))
+        tick (cancel/ticker)]
+    (loop [todo (list branch), done [], n 0]
+      (tick)
+      (if-let [[head & body :as branch] (first todo)]
+        (let [[before [clause & after]] (split-with (complement nested?) body)]
+          (if clause
+            (recur (into (rest todo)
+                         (map #(concat [head] before % after))
+                         (reverse (alternatives clause (str "or" n))))
+                   done (inc n))
+            (recur (rest todo) (conj done branch) n)))
+        done))))
+
+(defn lift-nested-recursion
+  "Rewrite each rule that calls itself, directly or through others, from inside
+   an `and`, `or` or `or-join`: every alternative becomes a branch of the rule.
+   Recursion is recognized, and ended on cyclic data, only between the clauses
+   of a branch. A call inside a `not` stays where it is."
+  [rules]
+  (reduce-kv (fn [result rule branches]
+               (if (some #(some (fn [clause]
+                                  (and (seq? clause) (contains? '#{and or or-join} (first clause))))
+                                (rest %))
+                         branches)
+                 (assoc result rule (into [] (mapcat #(lift-branch rules rule %)) branches))
+                 result))
+             rules rules))
+
+(defn relational-rules
+  "The rules of `context` as the relational engine evaluates them, see
+   `lift-nested-recursion`. They are worked out when they are first needed."
+  [context]
+  (force (or (:relational-rules context) (:rules context))))
