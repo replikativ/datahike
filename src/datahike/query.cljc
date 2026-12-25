@@ -2703,7 +2703,7 @@
             :unsupported! (fn [why data]
                             (let [message (str "The rules that " rule " needs use something that is not supported together with an aggregate: " why
                                                (when (seq data) (str ", " (clojure.string/join ", " (map pr-str data)))))]
-                              (log/raise message {:error :query/rules :rule rule :form clause})))}
+                              (throw (ex-info message {:error :query/rules :rule rule :form clause}))))}
         db rel/*implicit-source*]
     #?(:clj ((requiring-resolve 'datahike.query.execute/solve-rule-call) db op context)
        :cljs (if (::scope context)
