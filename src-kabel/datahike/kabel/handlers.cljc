@@ -208,6 +208,7 @@
                   ;; is never timestamp-deduped away. See register-store-for-remote-access!
                   _ (sync/register-store! peer store-id store
                                           {:walk-fn dh-walker/datahike-walk-fn
+                                           :filter-fn dh-walker/replicate-key?
                                            :always-send-mutable? true})
                   _ (log/trace "Registered for sync" {:store-id store-id})
 
@@ -406,6 +407,7 @@
      ;; Commit metadata already marks the nodes :immutable? and leaves the head unmarked,
      ;; so this needs no guesswork about keys.
      (sync/register-store! peer store-id store {:walk-fn walk-fn
+                                                :filter-fn dh-walker/replicate-key?
                                                 :always-send-mutable? true}))
 
   ;; Register tx-report topic for pubsub
