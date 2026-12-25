@@ -2552,38 +2552,78 @@
 
 ;; A plain `not` may run when one of its variables is bound; the others are
 ;; local to it. A variable that another clause of the same conjunction binds is
-;; not local, however. The `not` has to wait for it, wherever it is written.
+;; not local, however. The `not` has to wait for it, wherever it is written. The
+;; same holds for a disjunction with such a `not` in a branch, and for one with
+;; a branch that leaves a variable open that another branch binds.
 
-(declare clause-output-vars all-bound? collect-vars)
+(declare clause-output-vars all-bound? collect-vars branch-clauses)
 
 (defn- not-clause? [clause]
   (and (sequential? clause)
        (= 'not (if (source? (first clause)) (second clause) (first clause)))))
 
-(defn- mark-negations
-  "Note on each plain `not` which of its variables its siblings bind. The note
-   stays when the clauses are later run in parts, as in a rule body."
+(defn- outputs-of [clauses]
+  (into #{} (comp (remove not-clause?) (mapcat clause-output-vars)) clauses))
+
+(declare open-vars)
+
+(defn- clause-open-vars
+  "The variables that `clause` needs from its siblings, if they bind them: those
+   that a plain `not` in it reads and that it does not bind itself, and those
+   that only some branches of a disjunction bind."
+  [clause]
+  (let [[head & body] (if (source? (first clause)) (rest clause) clause)
+        of-branches (fn [branches]
+                      (let [branches (mapv branch-clauses branches)
+                            outputs (mapv outputs-of branches)]
+                        (into (reduce disj (into #{} cat outputs) (reduce set/intersection outputs))
+                              (mapcat open-vars) branches)))]
+    (case head
+      not     (collect-vars body)
+      and     (open-vars body)
+      or      (of-branches body)
+      or-join (into #{} (filter (collect-vars (first body))) (of-branches (rest body)))
+      nil)))
+
+(defn- open-vars [clauses]
+  (when-some [vars (not-empty (into #{} (mapcat clause-open-vars) clauses))]
+    (reduce disj vars (outputs-of clauses))))
+
+(defn- mark-awaited
+  "Note on each clause which of its `clause-open-vars` its siblings bind. The
+   note stays when the clauses are later run in parts, as in a rule body."
   [clauses]
-  (if (some #(and (not-clause? %) (nil? (::awaits (meta %)))) clauses)
-    (let [bound (into #{} (comp (remove not-clause?) (mapcat clause-output-vars)) clauses)]
-      (mapv #(if (and (not-clause? %) (nil? (::awaits (meta %))))
-               (vary-meta % assoc ::awaits (into #{} (filter bound) (collect-vars %)))
-               %)
-            clauses))
-    clauses))
+  (let [open (mapv #(when (nil? (::awaits (meta %))) (not-empty (clause-open-vars %))) clauses)]
+    (if (some some? open)
+      (let [clauses (vec clauses)
+            outputs (mapv #(if (not-clause? %) #{} (set (clause-output-vars %))) clauses)]
+        (into []
+              (map-indexed
+               (fn [i clause]
+                 (if-some [vars (nth open i)]
+                   (let [siblings (into #{} cat (assoc outputs i #{}))]
+                     (vary-meta clause assoc ::awaits (into #{} (filter siblings) vars)))
+                   clause)))
+              clauses))
+      clauses)))
 
 (defn- awaiting?
-  "True for a `not` that another clause still has to bind a variable of."
+  "True for a clause that a sibling still has to bind a variable for."
   [context clause]
   (boolean (when-some [vars (not-empty (::awaits (meta clause)))]
              (not (all-bound? context vars)))))
 
-(defn- release-negations
-  "The clauses without their notes if only `not`s are left, else nil. Nothing
-   can bind the awaited variables any more, so they are local after all."
+(defn- release-awaiting
+  "For clauses of which none can run: drop the notes that hold them up, or
+   return nil if there are none. Disjunctions go first, since they may bind what
+   a `not` awaits. With only `not`s left, nothing can bind the awaited variables
+   any more, so they are local after all."
   [context clauses]
-  (when (and (seq clauses) (every? not-clause? clauses) (some #(awaiting? context %) clauses))
-    (mapv #(vary-meta % assoc ::awaits #{}) clauses)))
+  (let [release (fn [release?]
+                  (when (some #(and (release? %) (awaiting? context %)) clauses)
+                    (mapv #(if (release? %) (vary-meta % assoc ::awaits #{}) %) clauses)))]
+    (or (release (complement not-clause?))
+        (when (every? not-clause? clauses) (release not-clause?)))))
 
 (defn- resolve-marked [resolver context clauses]
   (let [[bindings body] (split-literal-bindings clauses)]
@@ -2596,10 +2636,11 @@
 
 (defn- resolve-conjunction [resolver context clauses]
   (async+sync #?(:clj true :cljs (nil? (::scope context)))
-              (let [[result pending] (pa/await (resolve-marked resolver context (mark-negations clauses)))]
-                (if-some [released (release-negations result pending)]
-                  (pa/await (resolve-marked resolver result released))
-                  [result pending]))))
+              (loop [context context clauses (mark-awaited clauses)]
+                (let [[result pending] (pa/await (resolve-marked resolver context clauses))]
+                  (if-some [released (release-awaiting result pending)]
+                    (recur result released)
+                    [result pending])))))
 
 ;;; RULES
 
@@ -2652,9 +2693,12 @@
 (defn collect-vars [clause]
   (set (walk-collect clause free-var?)))
 
-(defn split-guards [clauses guards]
-  (let [bound-vars (collect-vars clauses)
-        pred (fn [[[_ & vars]]] (every? bound-vars vars))]
+(defn split-guards
+  "Split `guards` into those whose variables are bound once `clauses` have run
+   in `context`, and the others."
+  [context clauses guards]
+  (let [bound-vars (into (rel/context-bound-vars context) (mapcat clause-output-vars) clauses)
+        pred (fn [[[_ & args]]] (every? #(or (not (free-var? %)) (bound-vars %)) args))]
     [(filter pred guards)
      (remove pred guards)]))
 
@@ -2686,14 +2730,14 @@
                                         (collect prefix-context final-attrs)
                                         (-collect prefix-context final-attrs))]
                            (sum-rel rel (rel/->Relation final-attrs-map tuples))))
-        finish (fn [rel] (update context :rels collapse-rels rel))
+        ;; Rows that differ only in variables local to the rule are now equal.
+        ;; Kept, they would multiply at each join that follows.
+        finish (fn [rel] (update context :rels collapse-rels (rel/distinct-rel rel)))
         #?@(:cljs [within (or (:within (::scope context)) (fn [f & args] (apply f args)))])]
     (async+sync
      #?(:clj true :cljs (nil? (::scope context)))
-     (loop [stack (list {:prefix-clauses []
-                         :prefix-context context
+     (loop [stack (list {:prefix-context context
                          :clauses [clause]
-                         :used-args {}
                          :pending-guards {}
                          :clause clause})
             rel (rel/->Relation final-attrs-map [])
@@ -2711,11 +2755,13 @@
 
             ;; no rules -> expand, collect, sum
              (let [[prefix-context pending] (pa/await (solve-rule-prefix (:prefix-context frame) (:clause frame) clauses))
-                   released (release-negations prefix-context pending)
-                   [prefix-context pending] (if released
-                                              (pa/await (solve-rule-prefix prefix-context (:clause frame) released))
-                                              [prefix-context pending])]
-               (when (empty? pending)
+                   released (release-awaiting prefix-context pending)]
+               (cond
+                 released
+                 (recur (cons (assoc frame :prefix-context prefix-context :clauses released) (next stack))
+                        rel tmp-stats)
+
+                 (empty? pending)
                  (let [result #?(:clj (collect-branch prefix-context rel)
                                  :cljs (within collect-branch prefix-context rel))
                        new-stats (conj tmp-stats (last (:stats prefix-context)))]
@@ -2727,8 +2773,11 @@
                    [rule & call-args] call
                   ;; The same predicate on two sources denotes two relations.
                    guard-key (if source [source rule] rule)
-                   guards (rule-gen-guards (cons guard-key call-args) (:used-args frame))
-                   [active-gs pending-gs] (split-guards (concat (:prefix-clauses frame) clauses)
+                  ;; Only a call nested in an equal one is redundant. An equal
+                  ;; call before it in the same body is not.
+                   enclosing (::enclosing-calls (meta rule-clause))
+                   guards (rule-gen-guards (cons guard-key call-args) enclosing)
+                   [active-gs pending-gs] (split-guards (:prefix-context frame) clauses
                                                         (concat guards (:pending-guards frame)))]
                (if (some #(= % '[(-differ?)]) active-gs)     ;; trivial always false case like [(not= [?a ?b] [?a ?b])]
 
@@ -2760,8 +2809,8 @@
                                 rel new-stats)))
 
                      :else
-                     (let [used-args (update (:used-args frame) guard-key (fnil conj []) call-args)
-                           [branches rule-consts] (expand-rule call context used-args)]
+                     (let [enclosing (update enclosing guard-key (fnil conj []) call-args)
+                           [branches rule-consts] (expand-rule call context enclosing)]
                        (recur (concat
                                (for [branch branches]
                                  (let [[bindings body] (split-literal-bindings branch)
@@ -2771,11 +2820,12 @@
                                        body (if source
                                               (mapv #(if (source? (first %)) % (cons source %)) body)
                                               body)
-                                       body (mark-negations body)]
-                                   {:prefix-clauses prefix-clauses
-                                    :prefix-context (update prefix-context :consts merge rule-consts)
+                                       body (mapv #(if (rule? context %)
+                                                     (vary-meta % assoc ::enclosing-calls enclosing)
+                                                     %)
+                                                  (mark-awaited body))]
+                                   {:prefix-context (update prefix-context :consts merge rule-consts)
                                     :clauses (concatv body (if (seq pending) (concat pending next-clauses) next-clauses))
-                                    :used-args used-args
                                     :pending-guards pending-gs
                                     :clause branch}))
                                (next stack))
@@ -2787,7 +2837,11 @@
 
 (defn solve-rule [context clause]
   (if (tabled-rule? context clause)
-    (rule-table/solve context clause -resolve-clause collect)
+    (rule-table/solve context clause
+                      {:eval-clause (fn [context clause]
+                                      (when-not (awaiting? context clause) (-resolve-clause context clause)))
+                       :prepare-body mark-awaited
+                       :collect collect})
     (expand-rule-stack context clause)))
 
 (defn- value-lookup? [source attr v]
@@ -2910,10 +2964,17 @@
     (when (or (seq attrs) (empty? (:tuples rel)))
       (assoc rel :attrs attrs))))
 
-(defn limit-context [context vars]
-  (assoc context
-         :rels (->> (:rels context)
-                    (keep #(limit-rel % vars)))))
+(defn limit-context
+  "`context` as a scope sees it that declares `vars`. A constant of another name
+   is hidden as well: in the scope, that name is a local variable. A function
+   from :in is called, not bound, and stays visible."
+  [context vars]
+  (let [declared (set vars)]
+    (assoc context
+           :rels (->> (:rels context)
+                      (keep #(limit-rel % vars)))
+           :consts (into {} (filter (fn [[v value]] (or (declared v) (fn? value))))
+                         (:consts context)))))
 
 (defn- union-branch-rels
   "Union the per-branch relations of an `or` / `or-join`.

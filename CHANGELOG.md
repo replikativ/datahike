@@ -143,6 +143,23 @@ When something is added, it's typically marked *Experimental*. When the API cont
   already correct. A variable that occurs only inside the `not` stays local to
   it. (0.8.NNNN, [#1322])
 
+- **Rules in the relational engine: no lost rows, and recursion with a filter
+  ends** — with `*disable-planner*`, or for a query that the planner leaves to
+  the relational engine:
+  - A rule that calls the same rule twice, as in
+    `[(p ?a ?b) (link ?a ?b) (link ?b ?a)]`, silently lost rows.
+  - A recursive rule with a `not`, a predicate, a repeated variable or an
+    `or-join` beside the recursive call could run forever on cyclic data. Such
+    rules are now evaluated like recursive rules without them. That is faster on
+    long chains and slower on small, shallow graphs.
+  - A constant in a rule call, as in `(p ?x 0)`, also replaced a local variable
+    of the same name inside an `or-join` or `not-join` of the rule.
+  - A `not` inside an `or-join` waits for a variable that a clause outside
+    binds. An `or-join` waits likewise for a variable that only some of its
+    branches bind, instead of failing with `Can't sum relations`.
+
+  The planner was already correct. (0.8.NNNN, [#1324])
+
 - **A variable that occurs only inside a `not` stays local to it** — when a
   `not` repeated a variable in one clause, as in
   `(edge ?a ?b) (not (edge ?a ?k) (edge ?k ?k))`, the query failed with
@@ -2199,6 +2216,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1317]: https://github.com/replikativ/datahike/pull/1317
 [#1321]: https://github.com/replikativ/datahike/pull/1321
 [#1323]: https://github.com/replikativ/datahike/pull/1323
+[#1324]: https://github.com/replikativ/datahike/pull/1324
 [#1299]: https://github.com/replikativ/datahike/pull/1299
 [#1298]: https://github.com/replikativ/datahike/pull/1298
 [#1291]: https://github.com/replikativ/datahike/pull/1291
