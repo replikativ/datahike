@@ -359,6 +359,54 @@
         [(= ?a ?c)] (edge ?a ?c)]
       #{})))
 
+(deftest test-or-join-that-reads-a-variable-it-binds
+  ;; `[(identity ?c) ?c]` binds ?c, but from a ?c that comes from outside. The
+  ;; planner took such an `or-join` for a producer and could place it before
+  ;; the clause that binds ?c, which refused the query. Whether it did depended
+  ;; on the names, hence the renaming.
+  (let [db (d/db-with (db/empty-db)
+                      (map-indexed (fn [i [from to]] {:db/id (inc i) :from from :to to})
+                                   [[1 2] [2 3] [3 1] [2 4]]))
+        rules '[[(edge ?a ?b) [?e :from ?a] [?e :to ?b]]
+                [(same ?a) [(identity ?a) ?a]]]
+        rename (fn [i form]
+                 (walk/postwalk #(if (and (symbol? %) (= \? (first (name %)))) (symbol (str % i)) %) form))
+        answers (fn [planner? find where]
+                  (binding [dq/*disable-planner* (not planner?)
+                            dq/*query-result-cache?* false]
+                    (into #{}
+                          (map (fn [i]
+                                 (d/q {:find (rename i find) :in '[$ %] :where (rename i where)} db rules)))
+                          (range 24))))]
+    (are [find where res] (= {:planner #{res} :base #{res}}
+                             {:planner (answers true find where)
+                              :base (answers false find where)})
+      '[?a ?c]
+      '[(edge ?a ?b) (edge ?b ?c) (or-join [?a ?c] [(identity ?c) ?c])]
+      #{[1 3] [1 4] [2 1] [3 2]}
+
+      '[?a]
+      '[(or-join [?b] [(identity ?b) ?b]) (edge ?a ?b)]
+      #{[1] [2] [3]}
+
+      ;; either variable is enough to start from
+      '[?a ?b]
+      '[(or-join [?a ?b] (and [(inc ?a) ?b] [(dec ?b) ?a])) (edge ?a ?b)]
+      #{[1 2] [2 3]}
+
+      ;; only one of the branches reads it
+      '[?a ?b]
+      '[(or-join [?a ?b] (and (edge ?a ?b) [(< ?b ?a)]) (and [(inc ?a) ?b])) (edge ?a ?b)]
+      #{[1 2] [2 3] [3 1]}
+
+      ;; nested, and in a rule
+      '[?a ?b]
+      '[(or-join [?a ?b] (and (or-join [?a] [(identity ?a) ?a]) [(inc ?a) ?b])) (edge ?a ?b)]
+      #{[1 2] [2 3]}
+      '[?b]
+      '[(same ?b) (edge 2 ?b)]
+      #{[3] [4]})))
+
 (deftest test-errors
   (is (thrown-with-msg? Throwable #"Join variable not declared inside clauses"
                         (d/q '[:find ?e

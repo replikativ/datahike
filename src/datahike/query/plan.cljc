@@ -1540,6 +1540,9 @@
        OR-JOIN and the NOT-only branch produced a rel without
        `?tx`, tripping sum-rel against the other branches.
 
+       A branch may also read a join-var before it binds it. That is not
+       part of this set, see `op-ready?`.
+
      :not, :not-join
        Anti-join; needs the WHOLE set of join-vars / referenced vars
        bound so we can subtract from a fully-formed candidate set.
@@ -1671,6 +1674,46 @@
     bound
     (into #{} (filter (set (or (:join-vars op) (:vars op)))) bound)))
 
+(defn- reads-and-binds?
+  "Can `op`, or an op nested in its branches, have to wait for a var before it
+   binds another? Only then can a branch be stuck although each of its vars is
+   bound by one of its ops."
+  [op]
+  (case (:op op)
+    (:entity-group :pattern-scan) (boolean (or (:optional? op) (seq (:requires-bound op))))
+    (:predicate :not :not-join :rule-lookup) false
+    :recursive-rule (boolean (seq (:required-rule-vars op)))
+    (:or :or-join) (boolean (or (seq (:required-rule-vars op))
+                                (some #(some reads-and-binds? (:ops %)) (:branches op))))
+    true))
+
+(defn- op-ready?
+  "Can `op` run when `bound` is bound? Its `op-required-vars` must be, and each
+   branch of a disjunction must find an order in which its ops can run.
+
+   The second condition is not a set of vars. `[(inc ?c) ?c]` binds ?c, so an
+   `or-join` over it seems to need nothing from outside, but it reads ?c first.
+   With `[(inc ?a) ?b] [(dec ?b) ?a]` either ?a or ?b is enough. Without this
+   check such a disjunction was taken for a producer and could be placed before
+   the clause that binds its input: a valid query was refused, depending on
+   the names of its variables."
+  [op bound]
+  (and (inputs-ready? (op-required-vars op) bound)
+       (or (not (#{:or :or-join} (:op op)))
+           (not (reads-and-binds? op))
+           (let [visible (visible-bound-vars op bound)
+                 advance (fn [bound op]
+                           (when (case (:op op)
+                                   ;; binds nothing, so nothing waits for it
+                                   (:not :not-join) true
+                                   ;; without declared inputs only an ordering hint
+                                   :recursive-rule (or (empty? (:required-rule-vars op))
+                                                       (op-ready? op bound))
+                                   (op-ready? op bound))
+                             (into bound (op-produced-vars op))))]
+             (every? #(empty? (second (dt/resolve-available advance visible (:ops %))))
+                     (:branches op))))))
+
 (defn- unresolved-lookups [ops seeds]
   (let [advance (fn [bound op]
                   (let [required (cond
@@ -1728,7 +1771,7 @@
    would run on many input rows is deferred behind selective filters."
   ([op bound-vars] (op-cost op bound-vars {}))
   ([op bound-vars var-cards]
-   (let [ready? (inputs-ready? (op-required-vars op) bound-vars)]
+   (let [ready? (op-ready? op bound-vars)]
      (if-not ready?
        max-cost
        (case (:op op)
@@ -1836,7 +1879,7 @@
    Each op must find its inputs bound by `bound` or by an op before it, and so
    must the ops of nested branches and negation bodies.
 
-   Readiness is `op-required-vars`, with two exceptions:
+   Readiness is `op-ready?`, with two exceptions:
    - A recursive rule without declared inputs. Its required vars are an ordering
      hint only, because it computes its own relation and is correct as a pure
      producer.
@@ -1847,10 +1890,10 @@
         ready? (fn [op bound]
                  (case (:op op)
                    :recursive-rule (or (empty? (:required-rule-vars op))
-                                       (inputs-ready? (op-required-vars op) bound))
+                                       (op-ready? op bound))
                    :not (every? #(or (contains? bound %) (not (contains? bindable %)))
                                 (first (op-required-vars op)))
-                   (inputs-ready? (op-required-vars op) bound)))]
+                   (op-ready? op bound)))]
     (loop [ops (seq ops)
            bound (set bound)]
       (if-let [op (first ops)]
