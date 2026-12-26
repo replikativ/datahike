@@ -274,9 +274,9 @@
 
            ;; Databases with a Geschichte repository, served to Git clients by
            ;; the HTTP server: `:git` in its config.
-           :git-server {:extra-deps {org.replikativ/geschichte {:local/root "../geschichte-treesitter"
+           :git-server {:extra-deps {org.replikativ/geschichte {:mvn/version "0.1.96"
                                                                 :exclusions [org.replikativ/datahike]}
-                                     org.replikativ/lesart {:mvn/version "0.1.4"}
+                                     org.replikativ/lesart {:mvn/version "0.1.7"}
                                       ;; For Markdown files
                                       com.vladsch.flexmark/flexmark {:mvn/version "0.64.8"}
                                       com.vladsch.flexmark/flexmark-ext-tables {:mvn/version "0.64.8"}
