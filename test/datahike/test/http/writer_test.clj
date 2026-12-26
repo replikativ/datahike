@@ -28,9 +28,9 @@
         deleted-feature-branch (atom :connected)
         other-store-id #uuid "20000000-0000-0000-0000-000000000020"
         other-store-connection (atom :connected)
-        registry (atom {[remote-store-id :db] {:conn deleted-db-branch :count 1}
+        registry (atom {[remote-store-id :main] {:conn deleted-db-branch :count 1}
                         [remote-store-id :feature] {:conn deleted-feature-branch :count 1}
-                        [other-store-id :db] {:conn other-store-connection :count 1}})]
+                        [other-store-id :main] {:conn other-store-connection :count 1}})]
     (binding [connections/*connections* registry]
       (with-redefs [client/request-cbor (constantly {:remote-peer :server
                                                      :deleted? true})]
@@ -38,12 +38,12 @@
                @(writer/delete-database remote-writer-config))))
       (is (= :released @deleted-db-branch))
       (is (= :released @deleted-feature-branch))
-      (is (= {[other-store-id :db] {:conn other-store-connection :count 1}}
+      (is (= {[other-store-id :main] {:conn other-store-connection :count 1}}
              @registry)))))
 
 (deftest failed-remote-delete-preserves-local-store-connections
   (let [connection (atom :connected)
-        registry (atom {[remote-store-id :db] {:conn connection :count 1}})]
+        registry (atom {[remote-store-id :main] {:conn connection :count 1}})]
     (binding [connections/*connections* registry]
       (with-redefs [client/request-cbor (fn [& _]
                                           (throw (ex-info "remote delete failed" {})))]
@@ -51,7 +51,7 @@
                               @(writer/delete-database remote-writer-config))))
       (is (= :connected @connection))
       (is (= connection
-             (get-in @registry [[remote-store-id :db] :conn]))))))
+             (get-in @registry [[remote-store-id :main] :conn]))))))
 
 (deftest test-http-writer
   (testing "Testing distributed datahike.http.writer implementation."

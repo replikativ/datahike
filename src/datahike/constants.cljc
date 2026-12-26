@@ -1,5 +1,15 @@
 (ns ^:no-doc datahike.constants)
 
+(def main-branch
+  "The branch a new database's first head is published under, and the branch
+   meant wherever none is named. A literal in the format, not a setting."
+  :main)
+
+(def legacy-main-branch
+  "What 0.8 called its main branch. In 0.9 a head under this key, without a
+   store header, is the mark of a 0.8 store, so it is not a branch name."
+  :db)
+
 (def ^:const e0 0x00000000)
 (def ^:const tx0 0x20000000)
 (def ^:const emax 0x7FFFFFFF)

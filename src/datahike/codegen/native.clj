@@ -495,7 +495,7 @@
    Pattern: (db_config, from_edn, new_branch_kwd) -> result
 
    from_edn is parsed via libdatahike.parseEdn, so callers pass either an
-   EDN keyword (e.g. \":db\") or an EDN UUID (e.g. '#uuid \"...\"').
+   EDN keyword (e.g. \":main\") or an EDN UUID (e.g. '#uuid \"...\"').
    Both shapes are accepted by Datahike.branchAsync."
   [op-name {:keys [doc-comment] :as config}]
   (let [c-name (get-c-name op-name config)]

@@ -33,14 +33,14 @@
                           {:name "Alice"}])
         (let [store (:store @conn)
               frontend (:frontend-store store)
-              head (k/get (:backend-store store) :db nil {:sync? true})]
+              head (k/get (:backend-store store) :main nil {:sync? true})]
           (is (map? head))
           ;; the frontend has not cached the branch head; GC's read, with its
           ;; cache fill awaited, so no other fill can hide its result
-          (k/dissoc frontend :db {:sync? true})
-          (is (some? (k/get-in store [:db :meta :datahike/commit-id] nil
+          (k/dissoc frontend :main {:sync? true})
+          (is (some? (k/get-in store [:main :meta :datahike/commit-id] nil
                                {:sync? true :await-read-through? true})))
-          (is (= head (k/get frontend :db nil {:sync? true}))
+          (is (= head (k/get frontend :main nil {:sync? true}))
               "the frontend caches the whole branch head, not the path"))
         (finally
           (d/release conn)
@@ -54,7 +54,7 @@
         (d/transact conn [{:db/ident :name :db/valueType :db.type/string
                            :db/cardinality :db.cardinality/one}
                           {:name "Alice"}])
-        (k/dissoc (:frontend-store (:store @conn)) :db {:sync? true})
+        (k/dissoc (:frontend-store (:store @conn)) :main {:sync? true})
         (<?? S (d/gc-storage conn (Date.)))
         (Thread/sleep 200)
         (finally

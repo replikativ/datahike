@@ -72,16 +72,16 @@
         ;; A store is only read with its header in place; one without is a
         ;; 0.8 store and refused.
         (doseq [[k v] [[sh/header-key (sh/make-header (:config source) "test" #{})]
-                       [key schema] [id stored] [:db stored]]]
+                       [key schema] [id stored] [:main stored]]]
           (is (not (instance? js/Error (<! (k/assoc store k v {:sync? false}))))))
-        (doseq [open [#(d/commit-as-db % id) #(d/branch-as-db % :db)]]
+        (doseq [open [#(d/commit-as-db % id) #(d/branch-as-db % :main)]]
           (cw/evict sc/schema-meta-cache key)
           (let [snapshot (<! (open (attach raw)))]
             (is (sc/cache-has? key))
             (is (= {:name "Alice"}
                    (:value (<! (cold/run (d/pull snapshot {:selector [:name] :eid 1 :sync? false}))))))))
         (cw/evict sc/schema-meta-cache key)
-        (let [conn (atom {:store (attach raw) :config {:branch :db}})
+        (let [conn (atom {:store (attach raw) :config {:branch :main}})
               history (<! (versioning/branch-history conn))]
           (is (= [id] (mapv d/commit-id history)))
           (is (sc/cache-has? key)))

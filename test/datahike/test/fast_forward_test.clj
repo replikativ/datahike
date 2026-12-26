@@ -54,7 +54,7 @@
       (let [config (cfg backend ownership)]
         (with-db [conn config]
           (d/transact conn [{:name "a"}])
-          (d/branch! conn :db :feature)
+          (d/branch! conn :main :feature)
           (with-branch [feature config :feature]
             (d/transact feature [{:name "b"}])
             (d/transact feature [{:name "c"}])
@@ -67,9 +67,9 @@
               (is (= [] (:tx-data report)))
               (is (= stored (commit-keys conn)) "no new record")
               (is (= #{"a" "b" "c"} (names @conn)))
-              (is (= :db (get-in @conn [:config :branch])))
-              (is (= :db (get-in (k/get (:store @conn) :db nil {:sync? true})
-                                 [:config :branch])))
+              (is (= :main (get-in @conn [:config :branch])))
+              (is (= :main (get-in (k/get (:store @conn) :main nil {:sync? true})
+                                   [:config :branch])))
               (testing "both branches go on independently"
                 (d/transact conn [{:name "main"}])
                 (d/transact feature [{:name "side"}])
@@ -78,14 +78,14 @@
                 (is (= #{"a" "b" "c" "side"} (names @feature))))
               (testing "the head is what a new connection opens"
                 (d/release conn)
-                (with-branch [again config :db]
+                (with-branch [again config :main]
                   (is (= #{"a" "b" "c" "main"} (names @again))))))))))))
 
 (deftest by-commit-id-and-through-a-merge
   (let [config (cfg :memory :shared)]
     (with-db [conn config]
       (d/transact conn [{:name "a"}])
-      (d/branch! conn :db :feature)
+      (d/branch! conn :main :feature)
       (with-branch [feature config :feature]
         (d/transact feature [{:name "b"}])
         (let [middle (d/commit-id @feature)]
@@ -93,8 +93,8 @@
           (d/fast-forward! conn middle)
           (is (= #{"a" "b"} (names @conn))))
         (d/transact conn [{:name "main"}])
-        ;; The head of :db is now the second parent of the target.
-        (d/merge-db feature #{:db} [{:name "main"}])
+        ;; The head of :main is now the second parent of the target.
+        (d/merge-db feature #{:main} [{:name "main"}])
         (d/fast-forward! conn :feature)
         (is (= (d/commit-id @feature) (d/commit-id @conn)))
         (is (= #{"a" "b" "c" "main"} (names @conn)))))))
@@ -105,7 +105,7 @@
       (with-db [conn config]
         (d/transact conn [{:name "a"}])
         (let [old (d/commit-id @conn)]
-          (d/branch! conn :db :feature)
+          (d/branch! conn :main :feature)
           (with-branch [feature config :feature]
             (d/transact feature [{:name "b"}])
             (d/transact conn [{:name "main"}])
@@ -117,7 +117,7 @@
               (is (= :fast-forward/target-not-found (refused (random-uuid))))
               (is (= :fast-forward/invalid-target (refused "feature")))
               (is (= head (d/commit-id @conn)
-                     (get-in (k/get (:store @conn) :db nil {:sync? true})
+                     (get-in (k/get (:store @conn) :main nil {:sync? true})
                              [:meta :datahike/commit-id])))
               (testing "the current head is no change"
                 (let [{:keys [db-before db-after]} (d/fast-forward! conn head)]
@@ -131,7 +131,7 @@
     (let [config (cfg :memory :shared)]
       (with-db [conn config]
         (d/transact conn [{:name "a"}])
-        (d/branch! conn :db :feature)
+        (d/branch! conn :main :feature)
         (with-branch [feature config :feature]
           (d/transact feature [{:name "b"}])
           (let [middle (d/commit-id @feature)]
@@ -144,7 +144,7 @@
     (let [config (assoc (cfg :memory :shared) :commit-graph? false)]
       (with-db [conn config]
         (d/transact conn [{:name "a"}])
-        (d/branch! conn :db :feature)
+        (d/branch! conn :main :feature)
         (is (= :fast-forward/no-commit-graph
                (error-type #(d/fast-forward! conn :feature))))))))
 
@@ -155,7 +155,7 @@
         (with-db [conn config]
           (d/transact conn [{:name "a"}])
           (testing "queued transactions are committed first, and so make it diverge"
-            (d/branch! conn :db :one)
+            (d/branch! conn :main :one)
             (with-branch [one config :one]
               (d/transact one [{:name "one"}])
               (let [txs (mapv #(d/transact! conn [{:name (str "tx" %)}]) (range 20))
@@ -166,7 +166,7 @@
                 @later
                 (is (= 22 (count (names @conn)))))))
           (testing "transactions queued behind it build on the new head"
-            (d/branch! conn :db :two)
+            (d/branch! conn :main :two)
             (with-branch [two config :two]
               (d/transact two [{:name "two"}])
               (let [ff (v/fast-forward! conn :two {:sync? false})
@@ -181,16 +181,16 @@
     (let [config (cfg :file :shared)]
       (with-db [conn config]
         (d/transact conn [{:name "a"}])
-        (d/branch! conn :db :feature)
+        (d/branch! conn :main :feature)
         (with-branch [feature config :feature]
           (d/transact feature [{:name "b"}])
           (let [original k/assoc
                 store (:store @conn)
                 raced? (atom false)]
             (with-redefs [k/assoc (fn [s key value & args]
-                                    (when (and (= :db key) (compare-and-set! raced? false true))
+                                    (when (and (= :main key) (compare-and-set! raced? false true))
                                       ;; same content, new revision
-                                      (original store :db (k/get store :db nil {:sync? true})
+                                      (original store :main (k/get store :main nil {:sync? true})
                                                 {:sync? true}))
                                     (apply original s key value args))]
               (is (= :datahike/head-conflict
@@ -205,7 +205,7 @@
         store-id (get-in config [:store :id])]
     (with-db [conn config]
       (d/transact conn [{:name "a"}])
-      (d/branch! conn :db :feature)
+      (d/branch! conn :main :feature)
       (with-branch [feature config :feature]
         (d/transact feature [{:name "b"}])
         (testing "a predicate can refuse it by its operation"
@@ -226,7 +226,7 @@
           (is (= [[[] (d/commit-id @feature)]]
                  (map (juxt :tx-data (comp d/commit-id :db-after)) @reports))
               "once: the second call changes nothing")
-          (is (= [{:type :datahike/commit :fast-forward? true :branch :db
+          (is (= [{:type :datahike/commit :fast-forward? true :branch :main
                    :commit-id (d/commit-id @feature) :tx-count 0 :tx-reports []}]
                  (map #(select-keys % [:type :fast-forward? :branch :commit-id :tx-count :tx-reports])
                       @events))))))))
@@ -235,14 +235,14 @@
   (let [config (cfg :file :shared)]
     (with-db [conn config]
       (d/transact conn [{:name "a"}])
-      (d/branch! conn :db :feature)
+      (d/branch! conn :main :feature)
       (with-branch [feature config :feature]
         (d/transact feature (mapv #(hash-map :name (str "n" %)) (range 2000))))
       (d/fast-forward! conn :feature)
       (d/delete-branch! conn :feature)
       (d/gc-storage conn (java.util.Date.) {:min-age-ms 0})
       (d/release conn)
-      (with-branch [again config :db]
+      (with-branch [again config :main]
         (is (= 2001 (count (names @again))))
         (d/transact again [{:name "more"}])
         (is (= 2002 (count (names @again))))))))
@@ -274,7 +274,7 @@
     (d/create-database config)
     (let [conn (d/connect config)]
       (d/transact conn [{:name "a"}])
-      (d/branch! conn :db :feature)
+      (d/branch! conn :main :feature)
       (with-branch [feature config :feature]
         (d/transact feature [{:name "b"}]))
       (with-paused-pred* config fast-forward?
@@ -285,24 +285,24 @@
             ;; A connect here waits for the released writer. Another process
             ;; does not know of it.
             (binding [connections/*connections* (atom {})]
-              (with-branch [successor config :db]
+              (with-branch [successor config :main]
                 (d/transact successor [{:name "successor"}])
                 (go-on! nil)
                 (is (= :datahike/head-conflict (:type (ex-data (answer ff)))))
                 (is (= :connection-has-been-released (error-type #(deref conn))))
                 (d/transact successor [{:name "more"}])
                 (is (= #{"a" "successor" "more"} (names @successor)))))))))
-    (with-branch [conn config :db]
+    (with-branch [conn config :main]
       (is (= #{"a" "successor" "more"} (names @conn))))
     (d/delete-database config)))
 
 (defn- failing-head-write
-  "`k/assoc` that reports a failure for the next write to `:db`, after having
+  "`k/assoc` that reports a failure for the next write to `:main`, after having
    performed it if `lands?`."
   [lands?]
   (let [original k/assoc failed? (atom false)]
     (fn [store key & args]
-      (if (and (= :db key) (compare-and-set! failed? false true))
+      (if (and (= :main key) (compare-and-set! failed? false true))
         (async/go (when lands? (async/<! (apply original store key args)))
                   (ex-info "connection reset" {:type ::reset}))
         (apply original store key args)))))
@@ -313,7 +313,7 @@
       (let [config (cfg :memory ownership)]
         (with-db [conn config]
           (d/transact conn [{:name "a"}])
-          (d/branch! conn :db :feature)
+          (d/branch! conn :main :feature)
           (with-branch [feature config :feature]
             (d/transact feature [{:name "b"}])
             (testing "that landed is a success"
@@ -323,7 +323,7 @@
               (d/transact conn [{:name "main"}])
               (is (= #{"a" "b" "main"} (names @conn))))
             (testing "that cannot be confirmed stops the writer"
-              (d/branch! conn :db :other)
+              (d/branch! conn :main :other)
               (with-branch [other config :other]
                 (d/transact other [{:name "c"}])
                 (with-redefs [k/assoc (failing-head-write false)]
@@ -338,7 +338,7 @@
   (let [config (cfg :file :shared)]
     (with-db [conn config]
       (d/transact conn [{:name "a"}])
-      (d/branch! conn :db :feature)
+      (d/branch! conn :main :feature)
       (with-branch [feature config :feature]
         (d/transact feature (mapv #(hash-map :name (str "n" %)) (range 2000)))
         (let [target (d/commit-id @feature)]
@@ -357,7 +357,7 @@
             (is (= :fast-forward/gc-running (error-type #(d/fast-forward! conn :feature))))
             (is (= {} (roots/roots (:store @conn) {:sync? true}))))))
       (d/release conn)
-      (with-branch [again config :db]
+      (with-branch [again config :main]
         (is (= 2001 (count (names @again))))))))
 
 (deftest queued-fast-forwards-are-answered-after-a-release
@@ -366,7 +366,7 @@
       (d/create-database config)
       (let [conn (d/connect config)]
         (d/transact conn [{:name "a"}])
-        (d/branch! conn :db :feature)
+        (d/branch! conn :main :feature)
         (with-branch [feature config :feature]
           (d/transact feature [{:name "b"}]))
         (with-paused-pred* config #(seq (:tx-data %))
@@ -384,15 +384,15 @@
   (let [config (cfg :memory :shared)]
     (with-db [conn config]
       (d/transact conn [{:name "a"}])
-      (d/branch! conn :db :feature)
+      (d/branch! conn :main :feature)
       (with-branch [feature config :feature]
         (d/transact feature [{:name "b"}]))
       (let [original k/assoc
             store (:store @conn)
             raced? (atom false)]
         (with-redefs [k/assoc (fn [s key & args]
-                                (when (and (= :db key) (compare-and-set! raced? false true))
-                                  (original store :db (k/get store :db nil {:sync? true})
+                                (when (and (= :main key) (compare-and-set! raced? false true))
+                                  (original store :main (k/get store :main nil {:sync? true})
                                             {:sync? true}))
                                 (apply original s key args))]
           (let [tx (d/transact! conn [{:name "main"}])
@@ -414,7 +414,7 @@
                 :schema-flexibility :read}]
     (with-db [conn config]
       (d/transact conn [{:name "a"}])
-      (d/branch! conn :db :feature)
+      (d/branch! conn :main :feature)
       (with-branch [feature config :feature]
         (d/transact feature [{:name "b"}])
         (let [frontend (:frontend-store (:store @conn))
@@ -456,7 +456,7 @@
                          :db.secondary/attrs [:name]}])
       (d/transact conn [{:name "a"}])
       (is (true? (ready? conn)))
-      (d/branch! conn :db :feature)
+      (d/branch! conn :main :feature)
       (with-branch [feature config :feature]
         (is (true? (ready? feature)))
         (d/transact feature [{:name "b"}])

@@ -78,7 +78,7 @@
         (testing "and it precedes the mutable pointer cells, so it arrives before the head"
           (is (< (index-of v blob) (index-of v :branches))
               "content-addressed blobs belong with the nodes, ahead of :branches/:db")
-          (is (contains? (set walked) :db) "the branch head is walked")))
+          (is (contains? (set walked) :main) "the branch head is walked")))
       (testing "retract the datom and the blob drops out of the walk"
         (let [eid (d/q '[:find ?e . :where [?e :issue/title "sync me"]] @conn)]
           (<! (d/transact! conn [[:db/retractEntity eid]])))

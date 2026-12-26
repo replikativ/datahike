@@ -219,7 +219,7 @@
 (defn- small-graph! [conn cfg]
   (schema! conn)
   (tx! conn 2 [{:k "a" :v 1}])
-  (dv/branch! conn :db :side)
+  (dv/branch! conn :main :side)
   (let [side (d/connect (assoc cfg :branch :side))]
     (tx! side 3 [{:k "s" :v 3}])
     (tx! conn 4 [{:k "a" :v 2}])
@@ -234,7 +234,7 @@
     (let [{:keys [man dir ids]} rt
           merge (entry-of dir (:merge ids))]
       (is (= 3 (:datahike.migrate/format-version man)))
-      (is (= #{:db :side} (set (keys (:heads man)))))
+      (is (= #{:main :side} (set (keys (:heads man)))))
       (testing "the merge's base is the previous head of the branch it was written on"
         (is (= (:db-head ids) (:base merge)))
         (is (= :branch (:base-rule merge)))
@@ -254,7 +254,7 @@
   (with-round-trip [rt (fn [conn _]
                          (schema! conn)
                          (tx! conn 2 [{:k "a" :v 1 :tags ["x" "y"]}])
-                         (dv/branch! conn :db :side)
+                         (dv/branch! conn :main :side)
                          (tx! conn 3 [[:db/purge [:k "a"] :v 1] [:db/purge [:k "a"] :tags "x"]])
                          (tx! conn 4 [{:k "a" :v 1 :tags ["x"]}])
                          (tx! conn 5 [{:k "b"}])
@@ -265,7 +265,7 @@
   (with-round-trip [rt (fn [conn _]
                          (schema! conn)
                          (tx! conn 2 [{:k "a" :v 1}])
-                         (dv/branch! conn :db :side)
+                         (dv/branch! conn :main :side)
                          (tx! conn 3 [{:k "a" :v 2}])
                          (tx! conn 4 [{:k "b"}])
                          (tx! conn 5 [[:db.history.purge/before (t 3)]])
@@ -277,7 +277,7 @@
   (with-round-trip [rt (fn [conn _]
                          (d/transact conn [{:db/ident :label :db/valueType :db.type/string
                                             :db/cardinality :db.cardinality/one}])
-                         (dv/branch! conn :db :side)
+                         (dv/branch! conn :main :side)
                          (d/transact conn [[:db.purge/attribute c/tx0 :db/txInstant]])
                          (d/transact conn [{:label "other"}])
                          {})
@@ -291,7 +291,7 @@
                          (schema! conn)
                          (tx! conn 2 [{:k "a" :x 1}])
                          (tx! conn 3 [{:k "a" :x 2}])
-                         (dv/branch! conn :db :side)
+                         (dv/branch! conn :main :side)
                          (tx! conn 4 [{:db/id :x :db/noHistory true}])
                          (tx! conn 5 [{:k "a" :x 3}])
                          (tx! conn 6 [[:db/purge [:k "a"] :x 1]])
@@ -305,7 +305,7 @@
     (with-round-trip [rt (fn [conn _]
                            (schema! conn)
                            (tx! conn 2 [{:k "a" :tags ["x" "y"]}])
-                           (dv/branch! conn :db :side)
+                           (dv/branch! conn :main :side)
                            (tx! conn 3 [[:db/retract [:k "a"] :tags "y"]])
                            (tx! conn 4 [{:db/id :tags :db/cardinality :db.cardinality/one}])
                            (tx! conn 5 [{:k "a" :tags "z"}])
@@ -329,7 +329,7 @@
                            (let [p (cid conn)
                                  edited (-> (d/db-with @conn [{:k "b" :v 9}])
                                             (assoc-in [:schema :v :db/doc] "edited"))]
-                             (dv/force-branch! edited :db #{p})
+                             (dv/force-branch! edited :main #{p})
                              {:forced (cid conn)}))]
       (exact? rt)
       (is (:schema (entry-of (:dir rt) (get-in rt [:ids :forced])))
@@ -344,7 +344,7 @@
                                                         :db/cardinality :db.cardinality/one
                                                         :db/unique :db.unique/identity}])
                                            (d/db-with (for [i (range 50)] {:k (str "o" i)})))]
-                             (dv/force-branch! fresh :db #{(cid conn)})
+                             (dv/force-branch! fresh :main #{(cid conn)})
                              {:forced (cid conn)}))]
       (exact? rt)
       (is (= 1 (count (:roots (:man rt))))))))
@@ -353,7 +353,7 @@
   (with-round-trip [rt (fn [conn _]
                          (schema! conn)
                          (tx! conn 2 [{:k "a" :tags ["x"]}])
-                         (dv/branch! conn :db :side)
+                         (dv/branch! conn :main :side)
                          (let [e (:db/id (d/entity @conn [:k "a"]))
                                t2 (:max-tx @conn)]
                            (tx! conn 3 [[:db/retract e :tags "x"]])
@@ -368,7 +368,7 @@
   (with-round-trip [rt (fn [conn _]
                          (d/transact conn [{:db/ident :label :db/valueType :db.type/string
                                             :db/cardinality :db.cardinality/one}])
-                         (dv/branch! conn :db :side)
+                         (dv/branch! conn :main :side)
                          (d/transact conn [[:db/add 10 :label "custom" c/tx0]])
                          (d/transact conn [{:label "other"}])
                          {})
@@ -381,7 +381,7 @@
                          (tx! conn 2 [{:k "a"}])
                          (let [p (cid conn)]
                            ;; the same value committed again: a commit that adds nothing
-                           (dv/force-branch! @conn :db #{p})
+                           (dv/force-branch! @conn :main #{p})
                            {:p p :empty (cid conn)}))]
     (exact? rt)
     (let [{:keys [dir ids]} rt
@@ -394,24 +394,24 @@
   (with-round-trip [rt (fn [conn cfg]
                          (schema! conn)
                          (tx! conn 2 [{:k "a" :v 1}])
-                         (dv/branch! conn :db :side)
+                         (dv/branch! conn :main :side)
                          (let [side (d/connect (assoc cfg :branch :side))]
                            (dotimes [i 4] (tx! side (+ 3 i) [{:k (str "s" i) :v i}]))
                            (let [db-head (cid conn) side-head (cid side)]
-                             ;; the merge commit on :db holds :side's value
-                             (dv/force-branch! @side :db #{db-head side-head})
+                             ;; the merge commit on :main holds :side's value
+                             (dv/force-branch! @side :main #{db-head side-head})
                              (d/release side)
                              {:db-head db-head :side-head side-head})))]
     (exact? rt)
     (let [m (some #(when (= 2 (count (cons (:base %) (:parents %)))) %) (entries (:dir rt)))]
-      (is (= (get-in rt [:ids :db-head]) (:base m)) "the base is :db's previous head, by the branch rule")
+      (is (= (get-in rt [:ids :db-head]) (:base m)) "the base is :main's previous head, by the branch rule")
       (is (= :branch (:base-rule m))))))
 
 (deftest repeated-merges-between-two-branches
   (with-round-trip [rt (fn [conn cfg]
                          (schema! conn)
                          (tx! conn 2 [{:k "a" :v 1}])
-                         (dv/branch! conn :db :side)
+                         (dv/branch! conn :main :side)
                          (let [side (d/connect (assoc cfg :branch :side))]
                            (dotimes [i 3]
                              (tx! side (+ 10 (* 4 i)) [{:k (str "s" i) :v i}])
@@ -426,37 +426,37 @@
   (with-round-trip [rt (fn [conn cfg]
                          (schema! conn)
                          (tx! conn 2 [{:k "a"}])
-                         (dv/branch! conn :db :tmp)
+                         (dv/branch! conn :main :tmp)
                          (let [tmp (d/connect (assoc cfg :branch :tmp))]
                            (tx! tmp 3 [{:k "old"}])
                            (d/release tmp))
                          (dv/delete-branch! conn :tmp)
                          (tx! conn 4 [{:k "b"}])
-                         (dv/branch! conn :db :tmp)
+                         (dv/branch! conn :main :tmp)
                          (let [tmp (d/connect (assoc cfg :branch :tmp))]
                            (tx! tmp 5 [{:k "new"}])
                            (d/release tmp))
                          {})]
     (exact? rt)
-    (is (= #{:db :tmp} (set (keys (:heads (:man rt))))))))
+    (is (= #{:main :tmp} (set (keys (:heads (:man rt))))))))
 
 (deftest several-names-on-one-commit
   (with-round-trip [rt (fn [conn _]
                          (schema! conn)
                          (tx! conn 2 [{:k "a"}])
-                         (dv/branch! conn :db :alias)
+                         (dv/branch! conn :main :alias)
                          {})]
     (exact? rt)
     (let [{:keys [man]} rt]
-      (is (= (get-in man [:heads :db]) (get-in man [:heads :alias])))
-      (is (= 1 (count (filter #(= (get-in man [:heads :db]) (:id %)) (entries (:dir rt)))))
+      (is (= (get-in man [:heads :main]) (get-in man [:heads :alias])))
+      (is (= 1 (count (filter #(= (get-in man [:heads :main]) (:id %)) (entries (:dir rt)))))
           "one entry for the commit both names point at"))))
 
 (deftest no-commit-graph
   (with-round-trip [rt (fn [conn _]
                          (schema! conn)
                          (tx! conn 2 [{:k "a" :v 1}])
-                         (dv/branch! conn :db :side)
+                         (dv/branch! conn :main :side)
                          (tx! conn 3 [{:k "a" :v 2}])
                          {})
                     {:config {:commit-graph? false}}]
@@ -471,7 +471,7 @@
   (with-round-trip [rt (fn [conn _]
                          (schema! conn)
                          (tx! conn 2 [{:k "a" :v 1}])
-                         (dv/branch! conn :db :side)
+                         (dv/branch! conn :main :side)
                          (tx! conn 3 [{:k "a" :v 2}])
                          (tx! conn 4 [[:db/retractEntity [:k "a"]]])
                          {})
@@ -485,7 +485,7 @@
   (with-round-trip [rt (fn [conn cfg]
                          (schema! conn)
                          (tx! conn 2 [{:k "a" :v 1 :tags ["x"]}])
-                         (dv/branch! conn :db :side)
+                         (dv/branch! conn :main :side)
                          (let [side (d/connect (assoc cfg :branch :side))]
                            (tx! side 3 [{:db/ident :renamed-v :db/id :v}])
                            (tx! side 4 [{:k "a" :renamed-v 5}])
@@ -502,7 +502,7 @@
       (let [{:keys [error dir cleanup]} (round-trip (fn [conn _]
                                                       (schema! conn)
                                                       (tx! conn 2 [{:k "a"}])
-                                                      (dv/branch! conn :db b)
+                                                      (dv/branch! conn :main b)
                                                       {}))]
         (try
           (is (= :export/graph-unprintable-branch (:error (ex-data error))))
@@ -536,7 +536,7 @@
         pin (<?? S (roots/pin! @conn))]
     (tx! conn 3 [{:k "b"}])
     ;; force-branch! stores the parents it is given
-    (dv/force-branch! @conn :db #{:side (cid conn)})
+    (dv/force-branch! @conn :main #{:side (cid conn)})
     (let [store (:store @conn)
           ghost (random-uuid)
           orphan (write-commit! store (cid conn) #{(cid conn) ghost} :orphan)]
@@ -1098,7 +1098,7 @@
         (let [r (m/verify-graph-dump conn dir {:verify-every 1})]
           (is (not (:ok? r)))
           (is (nil? (:first-mismatch r)) "the dump itself is sound")
-          (is (= [:db] (map :branch (get-in r [:heads :differs]))))
+          (is (= [:main] (map :branch (get-in r [:heads :differs]))))
           (is (:ok? (m/verify-graph-dump conn dir {:allow-head-changes? true})))))
       (testing "a branch the dump does not declare"
         (spit (str dir "/manifest.edn") (pr-str (update (gd/read-manifest dir) :heads dissoc :side)))
@@ -1199,7 +1199,7 @@
             _ (d/release conn)
             conn (d/connect cfg)]
         (try
-          (is (= fuse? (some? (:eavt-root (k/get (:store @conn) :db nil {:sync? true}))))
+          (is (= fuse? (some? (:eavt-root (k/get (:store @conn) :main nil {:sync? true}))))
               "the head record embeds its root exactly when fused")
           (let [dir (temp-dir)
                 man (export! conn dir)]
@@ -1353,8 +1353,8 @@
     (with-conn [conn cfg (mem-cfg)]
       (schema! conn)
       (tx! conn 2 [{:k "a"}])
-      (dv/branch! conn :db :x)
-      (dv/branch! conn :db :y)
+      (dv/branch! conn :main :x)
+      (dv/branch! conn :main :y)
       (let [x (d/connect (assoc cfg :branch :x))
             y (d/connect (assoc cfg :branch :y))]
         (try
@@ -1362,7 +1362,7 @@
           (tx! y 3 (vec (for [i (range 40)] {:k (str "y" i)})))
           (let [x-head (cid x)
                 y-head (cid y)]
-            (dv/force-branch! (d/db-with @y [{:k "forced"}]) :db #{x-head y-head})
+            (dv/force-branch! (d/db-with @y [{:k "forced"}]) :main #{x-head y-head})
             (let [forced (cid conn)
                   real gd/diff-sets
                   lossy (fn [a b] (let [r (real a b)]
@@ -1429,7 +1429,7 @@
                   :db/cardinality :db.cardinality/one}])
     (tx! conn 4 [{:k "f" :doc/file (random-uuid)}])
     (let [with-ref (cid conn)]
-      (dv/force-branch! before :db #{with-ref})
+      (dv/force-branch! before :main #{with-ref})
       {:with-ref with-ref :head (cid conn)})))
 
 (deftest store-refs-are-refused-or-declared
@@ -1496,7 +1496,7 @@
           (d/transact conn [{:doc/title "b" :doc/body "B1"}])
           (d/transact conn [{:doc/title "b" :doc/body "B2"}])
           (Thread/sleep 400)
-          (dv/force-branch! @conn :db #{before})
+          (dv/force-branch! @conn :main #{before})
           (let [forced (cid conn)
                 dir (temp-dir)
                 man (export! conn dir)

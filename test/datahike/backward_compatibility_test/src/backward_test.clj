@@ -11,6 +11,8 @@
                    :path (str (System/getProperty "java.io.tmpdir")
                               "/datahike-backward-comp-test")
                    :id #uuid "550e8400-e29b-41d4-a716-446655440000"}
+          ;; 0.8's name for the main branch, which 0.9 does not default to
+          :branch :db
           :keep-history? true
           :schema-flexibility :write
           :initial-tx schema})

@@ -44,12 +44,12 @@
         store (:store @conn)]
     (try
       (let [job {:id (random-uuid) :status :building :attrs #{:score}}
-            initial (k/get store :db nil {:sync? true})
+            initial (k/get store :main nil {:sync? true})
             ancestor (random-uuid)
-            walk (fn [] (#'gc/reachable-in-branch store :db (java.util.Date. 0)
+            walk (fn [] (#'gc/reachable-in-branch store :main (java.util.Date. 0)
                                                   config (#'gc/new-walk-state) {:sync? true}))
             sweeps (atom 0)]
-        (k/assoc store :db (assoc initial :avet-build job) {:sync? true})
+        (k/assoc store :main (assoc initial :avet-build job) {:sync? true})
         (is (:building-secondary? (walk)))
         (with-redefs [kgc/sweep! (fn [& _]
                                    (swap! sweeps inc)
@@ -58,7 +58,7 @@
         (is (zero? @sweeps))
         ;; Keep the build marker in reachable history, but remove it from head.
         (k/assoc store ancestor (assoc initial :avet-build job) {:sync? true})
-        (k/assoc store :db (assoc-in initial [:meta :datahike/parents] #{ancestor})
+        (k/assoc store :main (assoc-in initial [:meta :datahike/parents] #{ancestor})
                  {:sync? true})
         (is (false? (boolean (:building-secondary? (walk)))))
         (let [sweep kgc/sweep!]

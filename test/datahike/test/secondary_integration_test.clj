@@ -699,7 +699,7 @@
           outcome {:status :unknown
                    :attempt-id attempt-id
                    :store primary-store
-                   :branch :db
+                   :branch :main
                    :primary-commit-id cid
                    :secondary-index-keys {:idx/vector key-map}}]
       (try
@@ -714,7 +714,7 @@
 
         ;; Model the storage operation landing after its caller already saw the
         ;; indeterminate result. Only this authoritative root authorizes release.
-        (k/assoc primary-store :db
+        (k/assoc primary-store :main
                  {:meta {:datahike/commit-id cid}
                   :secondary-index-keys {:idx/vector key-map}}
                  {:sync? true})

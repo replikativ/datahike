@@ -29,6 +29,7 @@
    [datahike.db.utils :as dbu]
    [datahike.store :as store]
    [datahike.config :as dc]
+   [datahike.constants :as c]
    [datahike.credentials :as credentials]
    [konserve.protocols :as kp]
    [konserve.secret :as secret]
@@ -173,7 +174,7 @@
 (defn- database-of [x]
   (when-let [{:keys [store branch]} (config-of x)]
     (when (store-config? store)
-      {:store-id (datahike.store/store-identity store) :branch (or branch :db)})))
+      {:store-id (datahike.store/store-identity store) :branch (or branch c/main-branch)})))
 
 (defn- descend?
   "Walk into collections that can carry a database — not into a DB's own
@@ -235,7 +236,7 @@
 ;; ---------------------------------------------------------------------------
 
 (defn- conn-id [cfg]
-  [(datahike.store/store-identity (:store cfg)) (:branch cfg :db)])
+  [(datahike.store/store-identity (:store cfg)) (:branch cfg c/main-branch)])
 
 (def kabel-peer-key
   "The internal config key holding the standalone server's live Kabel peer."
@@ -310,7 +311,7 @@
 (defn publish-kabel-report!
   "Publish one Kabel-originated report to SSE without broadcasting it again."
   [config state store-id report]
-  (let [branch (get-in report [:db-after :config :branch] :db)]
+  (let [branch (get-in report [:db-after :config :branch] c/main-branch)]
     (publish-report! state config [store-id branch] report :kabel)))
 
 (defn register-report-listener!
@@ -654,7 +655,7 @@
       (let [query (:query-params request)
             store-id (some-> (get query "store") (parse-listen-uuid "store"))
             branch (some-> (get query "branch") (str/replace-first #"^:" "") keyword)
-            branch (or branch :db)
+            branch (or branch c/main-branch)
             since (some-> (get query "since") (parse-listen-uuid "since"))
             id [store-id branch]
             authorization-config {:store {:backend :listen :id store-id}

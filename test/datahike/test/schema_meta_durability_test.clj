@@ -33,7 +33,7 @@
    :schema-flexibility :write})
 
 (defn- head [conn]
-  (k/get (:store @conn) :db nil {:sync? true}))
+  (k/get (:store @conn) :main nil {:sync? true}))
 
 (defn- schema-meta-on-disk?
   "Is the blob the CURRENT head names actually in the store?"

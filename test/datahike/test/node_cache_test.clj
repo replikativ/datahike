@@ -30,7 +30,7 @@
         store-id (random-uuid)]
     (binding [connections/*connections* registry]
       (let [[_ main-cache] (connections/acquire-node-cache!
-                            [store-id :db] 64 #(atom :main-cache))
+                            [store-id :main] 64 #(atom :main-cache))
             [_ branch-cache] (connections/acquire-node-cache!
                               [store-id :feature] 64 #(atom :unused))
             [_ small-cache] (connections/acquire-node-cache!
@@ -46,15 +46,15 @@
         second-registry (atom {})
         [_ first-cache] (binding [connections/*connections* first-registry]
                           (connections/acquire-node-cache!
-                           [store-id :db] 64 #(atom :first-cache)))
+                           [store-id :main] 64 #(atom :first-cache)))
         [_ second-cache] (binding [connections/*connections* second-registry]
                            (connections/acquire-node-cache!
-                            [store-id :db] 64 #(atom :second-cache)))]
+                            [store-id :main] 64 #(atom :second-cache)))]
     (is (not (identical? first-cache second-cache)))
     (is (identical? first-cache
-                    (get-in @first-registry [[store-id :db] :node-cache])))
+                    (get-in @first-registry [[store-id :main] :node-cache])))
     (is (identical? second-cache
-                    (get-in @second-registry [[store-id :db] :node-cache])))))
+                    (get-in @second-registry [[store-id :main] :node-cache])))))
 
 (deftest non-connection-store-operations-do-not-reserve-a-cache
   (let [registry (atom {})
@@ -83,7 +83,7 @@
 (deftest invalidation-rejects-an-in-flight-connection
   (let [registry (atom {})
         store-id (random-uuid)
-        conn-id [store-id :db]
+        conn-id [store-id :main]
         conn (atom :connected)]
     (binding [connections/*connections* registry]
       (let [lease (connections/reserve-connection! conn-id)]
@@ -94,7 +94,7 @@
 (deftest invalidation-releases-exactly-the-connections-it-removes
   (let [registry (atom {})
         store-id (random-uuid)
-        conn-id [store-id :db]
+        conn-id [store-id :main]
         conn (atom :connected)]
     (binding [connections/*connections* registry]
       (let [lease (connections/reserve-connection! conn-id)]
@@ -114,10 +114,10 @@
         (let [main (d/connect cfg)
               _ (swap! opened conj main)
               _ (d/transact main [{:node-cache/name "base"}])
-              _ (d/branch! main :db :feature)
+              _ (d/branch! main :main :feature)
               feature (d/connect (assoc cfg :branch :feature))
               _ (swap! opened conj feature)
-              first-cache (get-in @registry [[store-id :db] :node-cache])]
+              first-cache (get-in @registry [[store-id :main] :node-cache])]
           (is (identical? first-cache
                           (get-in @registry [[store-id :feature] :node-cache])))
 
@@ -137,7 +137,7 @@
                 _ (swap! opened conj main')
                 feature' (d/connect (assoc cfg :branch :feature))
                 _ (swap! opened conj feature')
-                second-cache (get-in @registry [[store-id :db] :node-cache])]
+                second-cache (get-in @registry [[store-id :main] :node-cache])]
             (is (not (identical? first-cache second-cache)))
             (is (identical? second-cache
                             (get-in @registry [[store-id :feature] :node-cache])))
@@ -153,7 +153,7 @@
     (let [registry (atom {})
           store-id (random-uuid)
           cfg {:store {:backend :memory :id store-id} :schema-flexibility :read}
-          conn-id [store-id :db]
+          conn-id [store-id :main]
           entry #(get @registry conn-id)]
       (binding [connections/*connections* registry]
         (d/create-database cfg)
@@ -174,7 +174,7 @@
 
 (deftest a-second-publish-counts-a-lease-on-the-first-connection
   (let [registry (atom {})
-        conn-id [(random-uuid) :db]
+        conn-id [(random-uuid) :main]
         first-conn (atom :first)
         second-conn (atom :second)]
     (binding [connections/*connections* registry]
@@ -191,7 +191,7 @@
 
 (deftest a-publish-that-cannot-reuse-replaces-the-registered-connection
   (let [registry (atom {})
-        conn-id [(random-uuid) :db]
+        conn-id [(random-uuid) :main]
         first-conn (atom :first)
         second-conn (atom :second)]
     (binding [connections/*connections* registry]
@@ -215,7 +215,7 @@
   (let [registry (atom {})
         store-id (random-uuid)
         cfg (config store-id)
-        conn-id [store-id :db]
+        conn-id [store-id :main]
         built (atom [])
         writers (atom [])
         create-writer datahike.writer/create-writer]
@@ -254,7 +254,7 @@
         cfg (config store-id)
         ;; Passes the stored-config check, differs from the live connection.
         other (assoc cfg :allow-unsafe-config true)
-        conn-id [store-id :db]]
+        conn-id [store-id :main]]
     (binding [connections/*connections* registry]
       (d/create-database cfg)
       (try
@@ -278,7 +278,7 @@
   ;; the registry has replaced that connection since, it must not hand back the
   ;; successor's.
   (let [registry (atom {})
-        conn-id [(random-uuid) :db]
+        conn-id [(random-uuid) :main]
         replaced (atom :replaced)
         successor (atom :successor)]
     (binding [connections/*connections* registry]
@@ -299,7 +299,7 @@
   ;; A release that read its connection before another caller released it, and
   ;; reaches the registry after a new connection was published under the id.
   (let [registry (atom {})
-        conn-id [(random-uuid) :db]
+        conn-id [(random-uuid) :main]
         stale (atom :released)
         fresh (atom :fresh)]
     (binding [connections/*connections* registry]
@@ -315,7 +315,7 @@
   ;; began. The released connection may have committed since, so that snapshot
   ;; must not become the next connection.
   (let [registry (atom {})
-        conn-id [(random-uuid) :db]
+        conn-id [(random-uuid) :main]
         first-conn (atom :first)
         second-conn (atom :second)]
     (binding [connections/*connections* registry]
@@ -332,7 +332,7 @@
   (let [registry (atom {})
         store-id (random-uuid)
         cfg (config store-id)
-        conn-id [store-id :db]
+        conn-id [store-id :main]
         ;; What a Kabel replica looks like to the registry: a connection that
         ;; carries its own retirement hook.
         replica (atom :replica :meta {:datahike/retire! (fn [])})]

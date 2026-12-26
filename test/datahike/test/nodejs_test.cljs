@@ -519,9 +519,9 @@
                  (<! (d/transact! conn [{:name "Alice"}
                                         {:name "Bob"}]))
 
-                 ;; Verify branches (should be just :db)
+                 ;; Verify branches (should be just :main)
                  (let [bs (<! (d/branches conn))]
-                   (is (contains? bs :db) "Default branch :db exists")
+                   (is (contains? bs :main) "Default branch :main exists")
                    (is (= 1 (count bs)) "Only one branch initially"))
 
                  ;; Verify commit-id and parent-commit-ids
@@ -531,9 +531,9 @@
                    (is (set? pids) "parent-commit-ids is a set"))
 
                  ;; Branch
-                 (<! (d/branch! conn :db :feature))
+                 (<! (d/branch! conn :main :feature))
                  (let [bs (<! (d/branches conn))]
-                   (is (= #{:db :feature} bs) "Feature branch created"))
+                   (is (= #{:main :feature} bs) "Feature branch created"))
 
                  ;; Connect to feature branch
                  (let [feat-conn (d/connect (assoc cfg :branch :feature))]
@@ -570,13 +570,13 @@
                      (is (contains? main-name-set "Alice") "Main still has Alice"))
 
                    ;; Feature can take over the merge commit
-                   (let [report (<! (d/fast-forward! feat-conn :db))]
+                   (let [report (<! (d/fast-forward! feat-conn :main))]
                      (is (= [] (:tx-data report)) "Fast-forward transacts nothing")
                      (is (= (d/commit-id @conn) (d/commit-id @feat-conn)) "Same commit on both branches"))
                    (<! (d/transact! conn [{:name "Dora"}]))
                    (<! (d/transact! feat-conn [{:name "Erik"}]))
                    (is (= :fast-forward/diverged
-                          (:type (ex-data (<! (d/fast-forward! feat-conn :db)))))
+                          (:type (ex-data (<! (d/fast-forward! feat-conn :main)))))
                        "Diverged branches are refused")
 
                    ;; branch-as-db
@@ -591,7 +591,7 @@
                    ;; Delete branch
                    (<! (d/delete-branch! conn :feature))
                    (let [bs (<! (d/branches conn))]
-                     (is (= #{:db} bs) "Feature branch deleted"))
+                     (is (= #{:main} bs) "Feature branch deleted"))
 
                    (d/release feat-conn))
                  (d/release conn))
@@ -659,7 +659,7 @@
                                      nil
                                      (catch js/Error failure failure))
                        store (:store @conn)
-                       source-head (<! (k/get store :db nil {:sync? false}))]
+                       source-head (<! (k/get store :main nil {:sync? false}))]
                    (is (= :secondary/unavailable-durable-generations
                           (:type (ex-data write-error)))
                        "a runtime without the adapter cannot publish stale ready state")
@@ -667,10 +667,10 @@
                    ;; Model a JVM-written head. Branch creation reads the stored
                    ;; record and must copy its immutable addresses even though
                    ;; this CLJS process cannot instantiate Scriptum.
-                   (<! (k/assoc store :db
+                   (<! (k/assoc store :main
                                 (assoc source-head :secondary-index-keys roots)
                                 {:sync? false}))
-                   (<! (d/branch! conn :db :opaque-copy))
+                   (<! (d/branch! conn :main :opaque-copy))
                    (is (= roots
                           (:secondary-index-keys
                            (<! (k/get store :opaque-copy nil {:sync? false}))))

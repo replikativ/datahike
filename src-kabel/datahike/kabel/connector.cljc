@@ -5,6 +5,7 @@
    It is called by datahike.connector when a kabel writer is detected."
   (:require [datahike.db :as db]
             [datahike.config :as dc]
+            [datahike.constants :as c]
             [datahike.connections :refer [add-connection! abandon-reservation!
                                           reserve-connection!]]
             [datahike.connector :refer [->Connection]]
@@ -47,7 +48,7 @@
 (defn- make-branch-walk-fn
   "Create a walk function for perform-walk-sync that walks a specific branch.
 
-   The branch key (e.g., :db) is stored in the store like any other stored-db.
+   The branch key (e.g., :main) is stored in the store like any other stored-db.
    This walker fetches the branch's stored-db and discovers all reachable BTSet
    node addresses from its indices."
   [branch]
@@ -169,7 +170,7 @@
    The flow:
    1. Create local store with Datahike handlers
    2. Set up sync subscription via konserve-sync
-   3. Wait for initial :db to be synchronized
+   3. Wait for the initial branch head to be synchronized
    4. Create connection with the synced database
    5. Create KabelWriter for remote transactions
 
@@ -193,7 +194,7 @@
          supplied (get opts sh/supplied-key (sh/supplied-settings raw-config))
          opts (sh/without-internal-opts opts)
          config (dissoc (dc/load-config raw-config) :initial-tx :remote-peer :name)
-         conn-id [(ds/store-identity (:store config)) (or (:branch config) :db)]
+         conn-id [(ds/store-identity (:store config)) (or (:branch config) c/main-branch)]
          lease (reserve-connection! conn-id)
          ;; What this connect has set up so far, for a failure to undo.
          cleanup-owner (cleanup/owner)
@@ -203,7 +204,7 @@
              config (dissoc (dc/load-config raw-config) :initial-tx :remote-peer :name)
              store-config (:store config)
              store-id (ds/store-identity store-config)
-             branch (or (:branch config) :db)
+             branch (or (:branch config) c/main-branch)
              conn-id [store-id branch]
          ;; Extract store UUID for kabel topic from store config
              store-id (:id store-config)
@@ -328,7 +329,7 @@
                  (log/trace "Found cached branch key" {:branch branch
                                                        :max-tx (:max-tx cached-stored-db)}))
 
-          ;; 2. Set up sync subscription and wait for initial :db
+          ;; 2. Set up sync subscription and wait for the initial head
           ;; Use a single subscription that handles both initial sync and ongoing updates
           ;; The conn-atom switches behavior after connection is set up
              handshake-complete-ch (promise-chan)  ;; fires when the initial sync has FULLY applied
@@ -392,7 +393,7 @@
                                     :store-id store-id :error error}))))
 
           ;; 3. Gate db exposure on the FULL handshake drain (konserve-sync :on-complete):
-          ;; every reachable index node applied, THEN the :db head. This is the guarantee we
+          ;; every reachable index node applied, THEN the branch head. This is the guarantee we
           ;; need — a db must never be visible that its indices don't back.
           ;;
           ;; Waiting on the head alone is NOT that guarantee. On the cold path it happened to
@@ -425,7 +426,7 @@
           ;; connect here, before any db is built.
              _ (assert-guard! guard)
              stored-db (or @stored-db-atom
-                           (log/raise "Handshake drained but no :db head is present"
+                           (log/raise "Handshake drained but no branch head is present"
                                       {:type :kabel-no-head :store-id store-id :branch branch}))
              _ (log/trace "Handshake drained — indices complete" {:max-tx (:max-tx stored-db)})
 

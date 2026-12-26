@@ -60,7 +60,7 @@
 
 (defn- head-and-commit [conn]
   (let [store (:store @conn)
-        head (k/get store :db nil {:sync? true})
+        head (k/get store :main nil {:sync? true})
         cid (get-in head [:meta :datahike/commit-id])]
     [head (k/get store cid nil {:sync? true})]))
 
@@ -97,7 +97,7 @@
               (is (not (contains? (:config r) :store-cache-size)))
               (is (not (contains-secret? r))))
             (testing "the creation settings stay"
-              (is (= {:keep-history? true :schema-flexibility :read :branch :db}
+              (is (= {:keep-history? true :schema-flexibility :read :branch :main}
                      (select-keys (:config head) [:keep-history? :schema-flexibility :branch]))))))
         (testing "the connection keeps the full config with wrapped credentials"
           (let [password (get-in @conn [:config :store :password])]
@@ -194,8 +194,8 @@
             [head commit] (head-and-commit conn)]
         (reset! legacy-cid (get-in head [:meta :datahike/commit-id]))
         (k/assoc store @legacy-cid (legacy-config commit) {:sync? true})
-        (k/assoc store :db (legacy-config head) {:sync? true})
-        (is (contains-secret? (k/get store :db nil {:sync? true}))
+        (k/assoc store :main (legacy-config head) {:sync? true})
+        (is (contains-secret? (k/get store :main nil {:sync? true}))
             "the fixture holds the secret"))
       (d/release conn))
     (let [conn (d/connect (update cfg :store dissoc :password))]
@@ -212,7 +212,7 @@
           (is (not (contains? (:config r) :writer)))
           (roots/release! @conn root-id {:sync? true})))
       (testing "a branch made from it does not copy the credentials"
-        (v/branch! conn :db :feature)
+        (v/branch! conn :main :feature)
         (let [b (k/get (:store @conn) :feature nil {:sync? true})]
           (is (= :feature (get-in b [:config :branch])))
           (is (not (contains-secret? b)))
@@ -245,7 +245,7 @@
           (is (not (contains-secret? r)))))
       (d/transact conn [{:name "a"}])
       (testing "force-branch! writes clean records"
-        (v/force-branch! @conn :forced #{:db})
+        (v/force-branch! @conn :forced #{:main})
         (let [store (:store @conn)
               head (k/get store :forced nil {:sync? true})
               commit (k/get store (get-in head [:meta :datahike/commit-id]) nil {:sync? true})]

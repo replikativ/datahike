@@ -3,6 +3,7 @@
             [clojure.walk :refer [postwalk]]
             [clojure.string :as str]
             [clojure.spec.alpha :as s]
+            [datahike.constants :as c]
             [datahike.env :refer [env]]
             [datahike.credentials :as credentials]
             [datahike.tools :as dt]
@@ -36,7 +37,7 @@
 (def ^:dynamic *default-crypto-hash?* false)
 (def ^:dynamic *default-store* :memory)                           ;; store-less = in-memory?
 (def ^:dynamic *default-db-name* nil)                         ;; when nil creates random name
-(def ^:dynamic *default-db-branch* :db)                         ;; when nil creates random name
+(def ^:dynamic *default-db-branch* c/main-branch)
 
 (s/def ::index #{:datahike.index/hitchhiker-tree :datahike.index/persistent-set})
 (s/def ::keep-history? boolean?)

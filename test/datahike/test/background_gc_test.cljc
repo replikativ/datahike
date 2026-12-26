@@ -281,7 +281,7 @@
              (d/transact conn schema)
              (doseq [b (partition-all 2000 (range 4000))]
                (d/transact conn (mapv (fn [i] {:id (long i) :score (long 0)}) b)))
-             (v/branch! conn :db :experiment)
+             (v/branch! conn :main :experiment)
              (let [conn-exp (d/connect (assoc cfg :branch :experiment))]
                (dotimes [i 150] (d/transact conn [{:id (long (mod i 4000)) :score (long (+ 1000 i))}]))
                (dotimes [i 100] (d/transact conn-exp [{:id (long (mod (* i 3) 4000)) :score (long (- -1000 i))}]))
@@ -458,7 +458,7 @@
                                          (deliver head-written true)
                                          @release-branches)
                                        (apply orig store key value more))]
-                 (let [br (future (d/branch! conn :db :experiment))]
+                 (let [br (future (d/branch! conn :main :experiment))]
                    @head-written
                    (<?? S (gc/gc-storage! @conn (java.util.Date.)))  ;; prune history => real sweeping
                    (deliver release-branches true)

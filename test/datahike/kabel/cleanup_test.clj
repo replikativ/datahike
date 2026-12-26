@@ -207,7 +207,7 @@
 (deftest deletion-and-invalidation-retire-the-exact-connection-owner
   (doseq [invalidate? [false true]]
     (binding [connections/*connections* (atom {})]
-      (let [id (random-uuid) conn-id [id :db] state (atom {:config {:store {:id id}}})
+      (let [id (random-uuid) conn-id [id :main] state (atom {:config {:store {:id id}}})
             conn (native-connector/->Connection state) calls (atom 0)]
         (alter-meta! state assoc :datahike/retire!
                      #(do (is (= :released @state)) (swap! calls inc) (ready true)))
@@ -223,8 +223,8 @@
 (deftest generic-release-never-closes-a-kabel-store-before-owned-cleanup
   (binding [connections/*connections* (atom {})]
     (let [id (random-uuid) config {:backend :memory :id id}
-          conn-id [(datahike-store/store-identity config) :db]
-          state (atom {:config {:store config :branch :db} :store :native-store})
+          conn-id [(datahike-store/store-identity config) :main]
+          state (atom {:config {:store config :branch :main} :store :native-store})
           conn (native-connector/->Connection state) retired (a/promise-chan) calls (atom 0)]
       (alter-meta! state assoc :datahike/retire! #(do (swap! calls inc) retired))
       (swap! connections/*connections* assoc conn-id {:conn conn :count 1})

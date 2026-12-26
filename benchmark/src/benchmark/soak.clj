@@ -183,7 +183,7 @@
         (d/transact conn (mapv (fn [i] {:id (long i) :score (long 0)}) b)))
       (while (running?)
         (let [br (keyword (str "soak-" (swap! round inc)))]
-          (v/branch! conn :db br)
+          (v/branch! conn :main br)
           (let [bconn (d/connect (assoc cfg :branch br))
                 bmark (long (- (* 1000 @round)))]
             (dotimes [i 50] (d/transact conn [{:id (long (.nextInt rng 4000)) :score (long @round)}]))

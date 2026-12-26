@@ -372,7 +372,7 @@
       (let [main-rows (vt-rows conn :idx/employees)]
         (testing "main has one row"
           (is (= 1 (count main-rows))))
-        (dv/branch! conn :db :feature)
+        (dv/branch! conn :main :feature)
         (let [feat-conn (d/connect (assoc cfg :branch :feature))]
           (try
             (testing "feature branch inherits vt-mode metadata"

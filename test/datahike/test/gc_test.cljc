@@ -52,7 +52,7 @@
                (d/connect cfg))
           ;; everything will fit into the root nodes of each index here
         num-roots 3
-        fresh-count (+ num-roots 5) ;; [:header] + :branches + :db + cid + roots + schema-meta
+        fresh-count (+ num-roots 5) ;; [:header] + :branches + :main + cid + roots + schema-meta
         history-count 3]
     (testing "Test initial store counts."
       (is (= 1 (count (-mark (:eavt @conn)))))
@@ -86,10 +86,10 @@
                        (d/connect cfg))
         _            (d/transact conn schema)
         ;; create two more branches
-        _            (branch! conn :db :branch1)
+        _            (branch! conn :main :branch1)
         cfg1         (assoc cfg :branch :branch1)
         conn-branch1 (d/connect cfg1)
-        _            (branch! conn :db :branch2)
+        _            (branch! conn :main :branch2)
         cfg2         (assoc cfg :branch :branch2)
         conn-branch2 (d/connect cfg2)]
     (testing "Check branches."
@@ -129,7 +129,7 @@
                         (d/connect cfg))
         _             (d/transact conn schema)
         ;; create a branch
-        _             (branch! conn :db :branch1)
+        _             (branch! conn :main :branch1)
         conn-branch1  (d/connect (assoc cfg :branch :branch1))
         ;; transact on each
         _             (d/transact conn txs)

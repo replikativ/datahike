@@ -2,6 +2,7 @@
   "Manage all state changes and access to state of durable store."
   (:require #?(:cljs [is.simm.partial-cps.async :as pa :include-macros true])
             [datahike.connections :refer [invalidate-store-connections! closing]]
+            [datahike.constants :as c]
             [datahike.db :as db]
             [datahike.dependency-tracking :as tracking]
             [datahike.gc-guard :as guard]
@@ -1701,7 +1702,9 @@
                           ;; creation stopped after the header (created but
                           ;; empty) holds no head and reports false, so the
                           ;; usual exists?-then-create finishes it.
-                          head? (<?- (k/exists? store :db {:sync? false}))]
+                          head? (or (<?- (k/exists? store c/main-branch {:sync? false}))
+                                    ;; a 0.8 store
+                                    (<?- (k/exists? store c/legacy-main-branch {:sync? false})))]
                       ;; Release store and await completion
                       (<?- (ks/release-store store-config store {:sync? false}))
                       head?)
@@ -1730,12 +1733,6 @@
                        :type :db-already-exists
                        :mismatch mismatch
                        :config store-config})))))
-
-(def initial-branch
-  "The branch a new database's first head is published under, and the only
-   branch `create-database` accepts: validation and publication use this one
-   value, not the rebindable `datahike.config/*default-db-branch*`."
-  :db)
 
 (declare create-in-store*)
 
@@ -1781,9 +1778,10 @@
           ;; A database is created with its first head under the default
           ;; branch; other branches are made from it (`branch!`). A creation
           ;; config naming another branch would store that branch in the head's
-          ;; config but publish `:db`, and could not connect.
-          _ (when-not (= initial-branch (:branch loaded-config))
-              (throw (ex-info (str "A database is created on the " (pr-str initial-branch)
+          ;; config but publish the main one, and could not connect.
+          _ (sh/check-branch-name! (:branch loaded-config))
+          _ (when-not (= c/main-branch (:branch loaded-config))
+              (throw (ex-info (str "A database is created on the " (pr-str c/main-branch)
                                    " branch; the config names " (pr-str (:branch loaded-config))
                                    ". Create it without :branch, then use branch! to make "
                                    (pr-str (:branch loaded-config)) ".")
@@ -1834,7 +1832,7 @@
              existing-header (<?- (sh/read-header raw-store opts))
              _ (when existing-header (sh/check-header! existing-header))
              _ (when (and (nil? existing-header)
-                          (<?- (sh/legacy-store? raw-store :db opts)))
+                          (<?- (sh/legacy-store? raw-store nil opts)))
                  ;; A 0.8 store: refused, and no header is written into it.
                  (throw (sh/legacy-store-error store-config)))
              raw-store (if (and store-existed? (nil? existing-header))
@@ -1846,7 +1844,7 @@
              config (ds/with-default-compressor config raw-store)
              store (ds/add-cache-and-handlers raw-store config)
              _ (vreset! opened* store)
-             _ (when (<?- (k/exists? store initial-branch opts))
+             _ (when (<?- (k/exists? store c/main-branch opts))
                  (log/raise "Database already exists."
                             {:type :db-already-exists :config store-config}))
              {:keys [eavt aevt avet temporal-eavt temporal-aevt temporal-avet
@@ -1934,7 +1932,7 @@
        ;; on a conditional store, exactly one absent-key CAS wins. Everything the
        ;; loser wrote before this point is immutable and collectable.
            (try
-             (<?- (k/assoc store initial-branch db-to-store
+             (<?- (k/assoc store c/main-branch db-to-store
                            (cond-> opts
                              (k/conditional-write-domain store)
                              (assoc :expected-revision k/absent))))
@@ -1943,9 +1941,9 @@
                  (log/raise "Database already exists."
                             {:type :db-already-exists :config store-config})
                  (throw e))))
-       ;; :branches names :db, so it is a POINTER and must be written LAST — a
-       ;; collector that reads it before the head exists marks nothing for :db.
-           (<?- (k/assoc store :branches #{initial-branch} opts))           ; mutable: branch set
+       ;; :branches names the main branch, so it is a POINTER and must be written
+       ;; LAST — a collector that reads it before the head exists marks nothing.
+           (<?- (k/assoc store :branches #{c/main-branch} opts))           ; mutable: branch set
            (finally
              (guard/done! gc-store-id gc-token)))
          (vreset! opened* nil)
@@ -2089,7 +2087,7 @@
            ;; retraction of nothing. The schema commit was awaited before this
            ;; op was dispatched, so the head is at least that far.
            store (:store db)
-           branch (get-in db [:config :branch] :db)
+           branch (get-in db [:config :branch] c/main-branch)
            head-record (k/get store branch nil {:sync? true})
            _ (when-not (and head-record (>= (:max-tx head-record) building-since-tx))
                (log/raise "The branch head is behind the backfill boundary; the schema commit has not landed."

@@ -28,6 +28,7 @@
   (:require [clojure.set :as set]
             [clojure.string :as str]
             [datahike.config :as dc]
+            [datahike.constants :as c]
             [datahike.index.interface :as di]
             [konserve.core :as k]
             [konserve.utils :refer [#?(:clj async+sync) *default-sync-translation*]
@@ -441,7 +442,7 @@
               (go-try-
                (let [store (authoritative-store store)]
                  (or (<?- (k/exists? store :branches opts))
-                     (<?- (k/exists? store :db opts))
+                     (<?- (k/exists? store c/legacy-main-branch opts))
                      (and (keyword? branch) (<?- (k/exists? store branch opts))))))))
 
 ;; =============================================================================
@@ -493,9 +494,17 @@
 (defn check-branch-name!
   "Refuse `branch` as the name of a branch head unless it is a keyword that is
    not a store key of Datahike's own: not `:branches`, not in the `datahike`
-   namespace hierarchy. Every operation that reads or writes a head under a
+   namespace hierarchy. 0.8's `:db` is refused too: a copied 0.8 configuration
+   must not end up on a second branch beside `:main`. Every operation that reads or writes a head under a
    caller-supplied name passes it here first. Returns `branch`."
   [branch]
+  (when (and (= branch c/legacy-main-branch) (refuse-legacy-store?))
+    (throw (ex-info (str "The main branch is called " (pr-str c/main-branch) " since Datahike 0.9; "
+                         (pr-str branch) " was its name in 0.8 and is no longer a branch name. Use "
+                         (pr-str c/main-branch) ", or name no branch.")
+                    {:error :datahike.store/invalid-branch-name
+                     :type :datahike.store/invalid-branch-name
+                     :branch branch})))
   (when-not (and (keyword? branch)
                  (not (contains? reserved-store-keys branch))
                  (not (some-> (namespace branch) reserved-namespace?)))
