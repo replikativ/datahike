@@ -244,28 +244,29 @@
         least (fn [f xs] (reduce (fn [[bc :as best] x]
                                    (let [c (f x)] (if (and c (or (nil? best) (< (double c) (double bc)))) [c x] best)))
                                  nil xs))
+        atoms (vec atoms)
+        vars (mapv vars-of atoms)
         seen (volatile! {})
-        ;; [work for one row, order] of the atoms left. What is bound follows from them.
+        ;; [work for one row, order] of the atoms whose numbers are in `todo`. What is bound follows from them.
         plan (fn plan [todo bound]
                (if (empty? todo)
                  [0.0 nil]
-                 (let [ids (mapv first todo), left (map second todo), cost #(cost % bound left)]
-                   (or (@seen ids)
-                       (let [without (fn [[i]] (filterv #(not= i (first %)) todo))
-                             after (fn [[_ a :as x]] (plan (without x) (into bound (vars-of a))))
-                             [c x] (least (comp cost second) todo)
-                             best (cond
-                                    (nil? x) nil
-                                    (not (pos? (double c))) (when-let [[w order] (after x)] [w (cons (second x) order)])
-                                    exact? (second (least first (keep (fn [[_ a :as x]]
-                                                                        (when-let [c (cost a)]
-                                                                          (when-let [[w order] (after x)]
-                                                                            [(+ 1.0 (* (double c) (+ 1.0 (double w)))) (cons a order)])))
-                                                                      todo)))
-                                    :else (when-let [[w order] (after x)] [w (cons (second x) order)]))]
-                         (vswap! seen assoc ids best)
-                         best)))))
-        [_ order :as found] (plan (vec (map-indexed vector atoms)) bound)]
+                 (or (@seen todo)
+                     (let [left (map atoms todo)
+                           costs (into {} (map (fn [i] [i (cost (atoms i) bound left)])) todo)
+                           after (fn [i] (plan (filterv #(not= i %) todo) (into bound (vars i))))
+                           then (fn [i c] (when-let [[w order] (after i)] [(+ 1.0 (* (double c) (+ 1.0 (double w)))) (cons (atoms i) order)]))
+                           [c i] (least costs todo)
+                           best (cond
+                                  (nil? i) nil
+                                  (not (pos? (double c))) (when-let [[w order] (after i)] [w (cons (atoms i) order)])
+                                  ;; what does not add rows can only save work for the others
+                                  (<= (double c) 1.0) (then i c)
+                                  exact? (second (least first (keep (fn [i] (when-let [c (costs i)] (then i c))) todo)))
+                                  :else (then i c))]
+                       (vswap! seen assoc todo best)
+                       best))))
+        [_ order :as found] (plan (vec (range (count atoms))) bound)]
     (when (nil? found) (decline "unbound argument"))
     (vec order)))
 
@@ -281,6 +282,8 @@
                       :else bound)))
             bound order)
     [bind check]))
+
+(defn- identity-of [r] #?(:clj (System/identityHashCode r) :cljs (goog/getUid r)))
 
 (defn- compile-rule
   "One branch to a pipeline. `driver` is the index of the atom whose delta feeds
@@ -320,6 +323,8 @@
         ;; --- order
         cols-bound (fn [a bound] (vec (keep-indexed (fn [i t] (when (or (not (variable? t)) (bound t)) i)) (:args a))))
         lonely (fn [bound v] (or (bound v) (= 1 (in-rule v))))
+        known (volatile! {})
+        fanout (fn [r cols] (let [k [(identity-of r) cols]] (or (@known k) (let [n (k/fanout r cols)] (vswap! known assoc k n) n))))
         cost (fn [a bound todo]
                (case (if (and as-written? (program/guarded? a todo bound (constantly false))) :waits (:op a))
                  :waits nil
@@ -331,7 +336,7 @@
                          ;; a list that only fills a set waits for the others
                          (and (next todo) (not as-written?) passed (nil? carrier) (= 2 (count (:args a))) (= 1 (count cols)) (some #{passed} (:args a)) (not (bound passed))) nil
                          (empty? cols) (max 1.0 (double (k/size r)))
-                         :else (k/fanout r cols)))))
+                         :else (fanout r cols)))))
         rest-of (if driver (into (subvec body 0 driver) (subvec body (inc (long driver)))) body)
         order (join-order rest-of (if driver (set (vars-of (nth body driver))) #{}) cost)
         [start order] (cond driver [(nth body driver) order]
@@ -415,8 +420,6 @@
 
 (defn- magnitude [n]
   #?(:clj (Math/getExponent (double (inc (long n)))) :cljs (js/Math.floor (js/Math.log2 (inc n)))))
-
-(defn- identity-of [r] #?(:clj (System/identityHashCode r) :cljs (goog/getUid r)))
 
 (def ^:private read-ops #{:db :rule :seed})
 

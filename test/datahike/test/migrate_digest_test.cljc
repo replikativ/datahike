@@ -18,6 +18,7 @@
    bits. A plain port would have produced a different, silently wrong digest on
    node."
   (:require [clojure.test :refer [deftest testing is]]
+            [datahike.migrate.cbor :as mcbor]
             [datahike.migrate.digest :as dig]))
 
 (defn- ba
@@ -134,3 +135,9 @@
             :sum "0000000000000000"
             :count 0}
            (dig/digest-records [])))))
+
+(deftest a-far-date-has-the-same-bytes-everywhere
+  (let [record [(#?(:clj java.util.Date. :cljs js/Date.) 253402300800000)]
+        bs (mcbor/encode-record record)]
+    (is (= "81d903e9a2011b0000003afff441802800" (dig/hex bs)))
+    (is (= record (mcbor/decode-record bs)))))
