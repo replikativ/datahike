@@ -42,7 +42,8 @@
    :db.type/bigint  [1N (bigint 1e30)]
    :db.type/bigdec  [1.0M 1.10M -12345678901234567890.123M]
    :db.type/boolean [true false]
-   :db.type/instant [(Date. 0) (Date. -1) (Date. 1766700000123)]
+   :db.type/instant [(Date. 0) (Date. -1) (Date. 1766700000123)
+                     (Date. Long/MAX_VALUE) (Date. Long/MIN_VALUE)]
    :db.type/uuid    [(random-uuid)]
    :db.type/keyword [:a :b/c]
    :db.type/symbol  ['a 'b/c]})
@@ -66,6 +67,24 @@
     (is (= #{3} (serializer-bytes cfg)))
     (d/delete-database cfg)))
 
+(deftest metadata-of-values-is-not-stored
+  (let [cfg (assoc (config) :schema-flexibility :read)
+        value (with-meta [1 {:a (with-meta #{2} {:note "x"})}] {:validate inc})]
+    (d/create-database cfg)
+    (with-conn [conn cfg]
+      (d/transact conn [{:value value}]))
+    (with-conn [conn cfg]
+      (let [stored (:v (first (d/datoms @conn :aevt :value)))]
+        (is (= value stored))
+        (is (nil? (meta stored)))
+        (is (nil? (meta (:a (second stored)))))))
+    (d/delete-database cfg)))
+
+(defn- extended-time
+  "An instant as a reader of plain CBOR gets it."
+  [^Date d]
+  (data/tagged-value 1001 {1 (quot (.getTime d) 1000) -9 (* 1000000 (rem (.getTime d) 1000))}))
+
 (deftest a-reader-without-our-handlers-finds-rows
   (let [cfg (config)]
     (d/create-database cfg)
@@ -87,7 +106,8 @@
                 rows (into #{} (mapcat :datoms) leaves)]
             (is (seq leaves))
             (is (every? #(= 4 (count %)) rows))
-            (is (every? (set (map (fn [[e a v t]] [e a v (abs t) (pos? t)]) rows)) expected)))
+            (is (every? (set (map (fn [[e a v t]] [e a v (abs t) (pos? t)]) rows))
+                        (map (fn [d] (update d 2 #(if (inst? %) (extended-time %) %))) expected))))
           (finally (ks/release-store (:store cfg) store {:sync? true})))))
     (d/delete-database cfg)))
 

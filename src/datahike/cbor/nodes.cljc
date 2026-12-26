@@ -41,7 +41,7 @@
     (read-blob ctx (-> blob (dissoc :datoms) (assoc :keys (mapv row->datom (:datoms blob)))))))
 
 (defn install
-  "Handlers for index nodes, roots and datoms. `opts` are those of
+  "Handlers for index nodes, roots, datoms and values. `opts` are those of
    `org.replikativ.persistent-sorted-set.cbor/install`. Returns a NEW registry."
   [reg opts]
   (let [ctx (nodes/reader-context opts)]
@@ -51,4 +51,5 @@
         (boring/register-tag 27 nodes/branch-type (->frame branch-name nodes/branch-tag) nil)
         (boring/register-record leaf-name (blob-> nodes/blob->leaf ctx))
         (boring/register-record branch-name (blob-> nodes/blob->branch ctx))
-        elements/install-element-handlers)))
+        elements/install-element-handlers
+        elements/install-value-handlers)))

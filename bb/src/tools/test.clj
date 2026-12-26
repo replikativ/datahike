@@ -11,6 +11,11 @@
   (apply clj {:extra-env {"LOG_LEVEL" ":warn"}}
          "-M:test" "-m" "kaocha.runner" args))
 
+(defn- cli-binary
+  "native-image appends .exe on Windows; the rest of the tree spells it dthk."
+  []
+  (first (filter fs/exists? ["./dthk" "./dthk.exe"])))
+
 (defn native-image []
   (if (cli-binary)
     ;; Invoked through bash rather than executed directly: the script carries a

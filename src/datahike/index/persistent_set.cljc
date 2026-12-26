@@ -904,7 +904,7 @@
                       {:resolve-storage (fn [_] @storage-cell)
                        :resolve-cmp     (fn [m] (index-type->cmp-quick (:index-type m) false))
                        :default-bf      bf})
-            store   (k/assoc-serializers store {:BoringSerializer (boring-serializer registry {:index 0})})
+            store   (k/assoc-serializers store {:BoringSerializer (boring-serializer registry {:index 0 :incl-metadata? false})})
             storage (or (:storage store) (create-storage store config))]
         (reset! storage-cell storage)
         (assoc store :storage storage :datahike/store-id store-id
