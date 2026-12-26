@@ -24,10 +24,6 @@ Unittests
 bb test pss
 #or 
 bb test pss --watch
-
-# Hitchhiker-tree index (slow)
-
-bb test hht
 ```
 
 Integration tests (Docker needed)

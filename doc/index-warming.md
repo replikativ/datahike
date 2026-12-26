@@ -206,10 +206,7 @@ See the `TODO(cljs)` markers in `datahike.index.persistent-set.warm`.
 ## Implementation notes
 
 - `-warm!` is a method on the index protocol (`datahike.index.interface/IIndex`),
-  implemented for the persistent-set index and a documented no-op for the
-  hitchhiker-tree, whose async node resolution gives no one-level-ahead view of
-  child addresses. Clojure protocols have no true defaults, so each index type
-  says which it is.
+  implemented for the persistent-set index.
 - `warm-db` shares **one** budget round-robin across the indices rather than
   giving each a slice or spending them in sequence: warming `eavt` to exhaustion
   while `avet` gets nothing is the wrong answer for a query that reads `avet`,

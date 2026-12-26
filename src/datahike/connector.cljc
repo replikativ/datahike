@@ -198,9 +198,7 @@
 (defn- check-version!
   "Raise when the store was written by a NEWER `label` than the one loaded.
    Skipped whenever either side is unknown (see `version-unknown?`) — one rule
-   for all four dependencies, instead of the three different ad-hoc guards this
-   replaced (DEVELOPMENT-aware for datahike, nil-safe for hitchhiker-tree,
-   neither for persistent-sorted-set and konserve)."
+   for all three."
   [label err-type stored now config]
   (when-not (or (version-unknown? stored)
                 (version-unknown? now)
@@ -250,17 +248,13 @@
 
 (defn version-check [{:keys [meta config] :as db}]
   (let [{dh-stored :datahike/version
-         hh-stored :hitchhiker.tree/version
          pss-stored :persistent.set/version
          ksv-stored :konserve/version} meta
         {dh-now :datahike/version
-         hh-now :hitchhiker.tree/version
          pss-now :persistent.set/version
          ksv-now :konserve/version} (meta-data)]
     (check-version! "Datahike" :db-was-written-with-newer-datahike-version
                     dh-stored dh-now config)
-    (check-version! "hitchhiker-tree" :db-was-written-with-newer-hht-version
-                    hh-stored hh-now config)
     (check-version! "persistent-sorted-set" :db-was-written-with-newer-pss-version
                     pss-stored pss-now config)
     (check-version! "konserve" :db-was-written-with-newer-konserve-version

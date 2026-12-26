@@ -87,7 +87,7 @@
     (insert-history-test config)))
 
 (deftest insert-history-file
-  (let [config {:store {:backend :file :path (fs/temp-store-path! "dh-insert-hist-hht") :id #uuid "1a5e0000-0000-0000-0000-000000000002"}
+  (let [config {:store {:backend :file :path (fs/temp-store-path! "dh-insert-hist") :id #uuid "1a5e0000-0000-0000-0000-000000000002"}
                 :schema-flexibility :write
                 :keep-history? true}]
     (insert-history-test config)))

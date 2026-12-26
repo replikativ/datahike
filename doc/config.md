@@ -321,9 +321,6 @@ Choose the underlying index implementation:
 
 **Available indexes**:
 - `:datahike.index/persistent-set` - Default, actively maintained, supports all features
-- `:datahike.index/hitchhiker-tree` - Legacy, requires explicit library and namespace loading
-
-Most users should use the default. Hitchhiker-tree is maintained for backward compatibility with existing databases.
 
 ### Reducing Write Amplification (Object Stores)
 

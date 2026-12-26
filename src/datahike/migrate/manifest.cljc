@@ -60,8 +60,7 @@
    allowlist listed four keys and the check looped over three, so a reader had
    to diff them to discover the difference was intentional. It is: a dump holds
    datoms, and `load-entities` builds whatever index the target was created
-   with, so importing a persistent-set dump into a hitchhiker-tree database is
-   a supported thing to do. The other three change what the datoms MEAN."
+   with, so the index of the source does not matter. The other three change what the datoms MEAN."
   [:attribute-refs? :keep-history? :schema-flexibility])
 
 ;; ---------------------------------------------------------------------------

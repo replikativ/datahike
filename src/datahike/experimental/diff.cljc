@@ -69,8 +69,7 @@
 
    Experimental and deliberately outside `datahike.api`: the shape of the return
    value, and whether `tx-range` should take timestamps rather than database
-   values, are both unsettled. Persistent-set indexes only — the hitchhiker tree
-   shares structure differently and is refused by name."
+   values, are both unsettled. Persistent-set indexes only."
   (:require [clojure.core.async :as async]
             [datahike.db.interface :as dbi]
             [datahike.index.persistent-set :as dip]

@@ -898,8 +898,7 @@
 
 ;; The engine below this boundary is synchronous. Hydrate only
 ;; the immutable PSS frontier introduced by a foreign head,
-;; then publish the new db. The legacy hitchhiker index cannot
-;; expose that structural delta and retains the full tier sync.
+;; then publish the new db.
 (defn- materialize-head
   "The live db of `stored`, a record other than the one `old` was built from."
   [old stored store sync?]

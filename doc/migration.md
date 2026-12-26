@@ -653,9 +653,8 @@ maps — with two differences, both by design:
   via a transaction, which bumps it; this one never transacts. With
   `:history? true` that makes an index-build restore *id-identical* to its source,
   which the streaming path cannot manage.
-* **`:op-count` differs**, which is inert for the persistent-set index (every
-  index operation takes it as an unused argument) and matters only to the
-  deprecated hitchhiker-tree, which is refused anyway.
+* **`:op-count` differs**, which is inert: every index operation takes it as an
+  unused argument.
 
 It is **opt-in and refused rather than downgraded**. `:build-indexes? true` that cannot
 be honoured throws with the reason, because an import that silently took the

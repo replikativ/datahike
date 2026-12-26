@@ -269,7 +269,7 @@
 ;; returns a channel (and d/transact throws), so this needs an async port.
 #?(:clj
    (deftest temporal-history-file
-     (let [config {:store {:backend :file :path (fs/temp-store-path! "dh-temp-hist-hht") :id #uuid "ab5e0000-0000-0000-0000-000000000001"}
+     (let [config {:store {:backend :file :path (fs/temp-store-path! "dh-temp-hist") :id #uuid "ab5e0000-0000-0000-0000-000000000001"}
                    :schema-flexibility :write
                    :keep-history? true}]
        (temporal-history-test config))))
