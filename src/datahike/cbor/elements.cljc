@@ -4,7 +4,8 @@
    client) can read and write datoms without loading the index code."
   (:require [boring.core :as boring]
             [datahike.datom :as dd])
-  #?(:clj (:import [datahike.datom Datom])))
+  #?(:clj (:import [datahike.datom Datom]
+                   [java.util Date])))
 
 (def ^:const datom-name "datahike.datom/Datom")
 
@@ -22,3 +23,32 @@
                            (fn [d] [datom-name (vec (seq d))])
                            nil)
       (boring/register-record datom-name dd/datom-from-reader)))
+
+(defn instant->time
+  "Extended time (RFC 9581, tag 1001): 1 is the seconds since 1970, -9 the
+   nanoseconds of that second. Text, boring's own form, ends with the year 9999."
+  [d]
+  #?(:clj  (let [ms (.getTime ^Date d)]
+             {1 (Math/floorDiv ms 1000) -9 (* 1000000 (Math/floorMod ms 1000))})
+     :cljs (let [ms (.getTime ^js/Date d)
+                 s  (js/Math.floor (/ ms 1000))]
+             (when (js/isNaN ms)
+               (throw (ex-info "An invalid date cannot be stored." {:type :datahike.cbor/invalid-date})))
+             {1 s -9 (* 1000000 (- ms (* 1000 s)))})))
+
+(defn time->instant [t]
+  (let [s (get t 1) ns (get t -9 0)]
+    ;; unchecked: the seconds of the earliest date times 1000 leave the range of
+    ;; a long, and the milliseconds bring the sum back
+    #?(:clj  (Date. (unchecked-add (unchecked-multiply (long s) 1000) (quot (long ns) 1000000)))
+       :cljs (let [d (js/Date. (+ (* 1000 s) (js/Math.floor (/ ns 1000000))))]
+               (when (js/isNaN (.getTime d))
+                 (throw (ex-info "JavaScript has no date this far from 1970."
+                                 {:type :datahike.cbor/date-out-of-range :seconds s})))
+               d))))
+
+(defn install-value-handlers
+  "Every date as extended time. For the scratch files of a build; a dump writes
+   text where it can (`datahike.migrate.cbor/encodable`). Returns a NEW registry."
+  [reg]
+  (boring/register-tag reg 1001 #?(:clj Date :cljs js/Date) instant->time time->instant))

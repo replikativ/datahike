@@ -92,7 +92,7 @@
                        (let [n (alength ^bytes v)]
                          (reserve! n) (.write buffer ^bytes v 0 n))))
                 ([bs offset n] (reserve! n) (.write buffer ^bytes bs (int offset) (int n)))))]
-    (boring/write-to! (boring/writer (min 8192 max-record-bytes) cbor/opts) record out)
+    (boring/write-to! (boring/writer (min 8192 max-record-bytes) cbor/opts) (cbor/encodable record) out)
     (let [bytes (.toByteArray buffer)
           total (+ charge (alength bytes) 64)]
       (when (> total window-bytes)

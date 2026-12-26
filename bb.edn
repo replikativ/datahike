@@ -42,9 +42,9 @@
 
          ; tools
 
-         bench {:doc "Run benchmarks"
+         bench {:doc "Compare Datahike with Datalevin and Datomic. Takes queries, writes, rules, aggregates, temporal, joins or all (default)."
                 :depends [prep]
-                :task (clojure "-M:benchmark" "measure")}
+                :task (apply clojure "-M:bench-compare" "-m" "benchmark.datascript-bench" *command-line-args*)}
 
          planner-bench {:doc "Planner regression: compiled-vs-base ratio per shape. Pass --assert to gate (exit 1 on regression)."
                         :depends [prep]
