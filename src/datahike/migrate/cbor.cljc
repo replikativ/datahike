@@ -46,6 +46,7 @@
   (:require [boring.core :as boring]
             [boring.data :as bdata]
             [clojure.walk :as walk]
+            [datahike.cbor.elements :as elements]
             [datahike.time :as time]
             [hasch.core :as hasch]))
 
@@ -221,6 +222,16 @@
   "As `sysref-name`, derived for the same reason."
   (bdata/record-type-name (map->AttrRef {})))
 
+(defn- date->time
+  "A far date in a dump: extended time with a fraction in nanoseconds, as 0.8
+   writes and reads it. A store has milliseconds there."
+  [d]
+  (let [{s 1 ms -3} (elements/instant->time d)]
+    {1 s -9 (* 1000000 ms)}))
+
+(defn- time->date [t]
+  (elements/time->moment {1 (get t 1) -3 (quot (get t -9 0) 1000000)}))
+
 (def registry
   "The dump registry. Only SysRef needs registering: boring emits a defrecord's
    type name natively via CBOR tag 27, so the WRITE side needs nothing, and the
@@ -233,6 +244,7 @@
   (-> (boring/tag-registry)
       (boring/register-record sysref-name map->SysRef)
       (boring/register-record attr-ref-name map->AttrRef)
+      (boring/register-tag 1001 nil nil time->date)
       ;; `:db.type/date`, as days since 1970 (RFC 8943)
       (boring/register-tag 100 time/date-type time/epoch-day time/of-epoch-day)
       ;; `:db.type/timestamp` is boring's own form of `java.time.Instant`
@@ -270,6 +282,27 @@
 ;; ---------------------------------------------------------------------------
 ;; records
 
+(defn- far-date?
+  "Is `x`, or a value in it, a date whose year RFC 3339 text cannot express?"
+  [x]
+  (cond
+    (instance? #?(:clj java.util.Date :cljs js/Date) x)
+    (let [ms (.getTime #?(:clj ^java.util.Date x :cljs ^js/Date x))]
+      (or (< ms -62167219200000) (>= ms 253402300800000)))
+    (coll? x) (reduce (fn [_ v] (if (far-date? v) (reduced true) false)) false x)
+    :else false))
+
+(defn encodable
+  "`record` with each date before the year 0 or after 9999 as extended time (tag
+   1001). Other dates stay text, as dumps always had them."
+  [record]
+  (if (far-date? record)
+    (walk/postwalk #(if (and (not (coll? %)) (far-date? %))
+                      (bdata/tagged-value 1001 (date->time %))
+                      %)
+                   record)
+    record))
+
 (defn encode-record
   "Encode one `[e a v t added]` record to its own CBOR bytes.
 
@@ -279,7 +312,7 @@
    worth. `:archival` makes the bytes a function of the record alone, so the
    digest is a property of the data rather than of when it was written."
   [record]
-  (boring/encode record opts))
+  (boring/encode (encodable record) opts))
 
 (defn concat-records
   "Join per-record encodings into one CBOR sequence (RFC 8742) — just the bytes,
