@@ -479,7 +479,7 @@
   (doseq [[refs? n] [[false 150] [true 3000]]]
     (let [db (fixture refs? (into [{:db/id 100 :name "red" :db/ident :color/red}
                                    {:db/id 101 :name "item" :color 100}]
-                                  (for [i (range 200 (+ 200 n))]
+                                  (for [i (range 3000 (+ 3000 n))]
                                     {:db/id i :name (str i) :color 101})))
           inputs [[:color/red "keyword"] [100 "number"] [:color/missing "missing"]]
           prefix '[:find ?k ?label ?v :in $ [[?k ?label]] :where]]

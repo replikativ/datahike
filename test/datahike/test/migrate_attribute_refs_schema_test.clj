@@ -5,7 +5,8 @@
    `datahike.test.attribute-refs.schema-values-test`."
   (:require [clojure.test :refer [deftest testing is]]
             [datahike.api :as d]
-            [datahike.migrate :as m])
+            [datahike.migrate :as m]
+            [datahike.migrate.cbor :as mcbor])
   (:import [java.nio.file Files]
            [java.nio.file.attribute FileAttribute]))
 
@@ -58,28 +59,49 @@
                           (catch Exception e (root-message e))))))
       (finally (teardown src) (teardown dst)))))
 
-(deftest a-source-without-numbering-may-not-put-data-on-a-system-entity
-  (testing "a record source that declares no :system-idents is taken to share
-            the target's numbering; a user entity sitting on a system id says
-            it does not"
-    (let [dst (fresh-conn)
-          ;; a system entity every :attribute-refs? database has
-          sys-e (:db/id (d/pull @dst '[:db/id] [:db/ident :db/doc]))
-          before (count (d/datoms @dst :eavt sys-e))
-          t 536870913
+(deftest a-source-without-numbering-has-only-entities-of-its-own
+  (testing "a record source that declares no :system-idents may use any id, also
+            one that is a system entity here"
+    (let [t 536870913
           records [[t :db/txInstant #inst "2021-01-01" t true]
                    [200 :db/ident :p/name t true]
-                   [200 :db/valueType :db.type/string t true]
+                   [200 :db/valueType (mcbor/->SysRef :db.type/string) t true]
                    [200 :db/cardinality :db.cardinality/one t true]
-                   [sys-e :p/name "Ann" t true]]]
-      (try
-        (is (= :import/system-entity-collision
-               (try (m/import-source dst (m/records->chunk-src records 10)
-                                     {:source-meta {:expected-count (count records)}})
-                    nil
-                    (catch clojure.lang.ExceptionInfo e
-                      (some #(:error (ex-data %))
-                            (filter #(= :import/system-entity-collision (:error (ex-data %)))
-                                    (take-while some? (iterate ex-cause e))))))))
-        (is (= before (count (d/datoms @dst :eavt sys-e))) "nothing was attached to it")
-        (finally (d/release dst))))))
+                   [201 :db/ident :p/friend t true]
+                   [201 :db/valueType :db.type/ref t true]
+                   [201 :db/cardinality :db.cardinality/one t true]
+                   [202 :db/ident :p/pair t true]
+                   [202 :db/valueType :db.type/tuple t true]
+                   [202 :db/tupleTypes [:db.type/ref :db.type/long] t true]
+                   [202 :db/cardinality :db.cardinality/one t true]
+                   [22 :p/name "Ann" t true]
+                   [57 :p/name "Bob" t true]
+                   [57 :p/friend 22 t true]
+                   [57 :p/pair [22 22] t true]
+                   ;; the Datomic importer numbers an entity of its own -1
+                   [-1 :p/name "Cy" t true]
+                   [-1 :p/friend -1 t true]]
+          run (fn [eids]
+                (let [dst (fresh-conn)
+                      system (fn [] (into #{} (comp (filter #(contains? (:system-entities @dst) (:e %)))
+                                                    (map (juxt :e :a :v)))
+                                          (d/datoms @dst :eavt)))
+                      before (system)]
+                  (try
+                    (let [errors (try (m/import-source dst (m/records->chunk-src records 10)
+                                                       {:source-meta {:expected-count (count records)} :eids eids})
+                                      nil
+                                      (catch clojure.lang.ExceptionInfo e
+                                        (set (map (comp :error ex-data) (take-while some? (iterate ex-cause e))))))
+                          ann (d/q '[:find ?e . :where [?e :p/name "Ann"]] @dst)
+                          cy (d/q '[:find ?e . :where [?e :p/name "Cy"]] @dst)]
+                      (is (= before (system))
+                          "no system entity gained or lost a datom")
+                      (or errors
+                          (= [cy #{[ann [ann 22]]}]
+                             [(d/q '[:find ?f . :in $ ?e :where [?e :p/friend ?f]] @dst cy)
+                              (d/q '[:find ?f ?p :where [?e :p/name "Bob"] [?e :p/friend ?f] [?e :p/pair ?p]] @dst)])))
+                    (finally (d/release dst)))))]
+      (is (= true (run :allocate) (run :offset)))
+      (is (contains? (run :preserve) :import/system-entity-collision)
+          "ids cannot be kept that belong to system entities here"))))

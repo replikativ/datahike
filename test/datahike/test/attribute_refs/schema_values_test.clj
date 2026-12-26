@@ -12,7 +12,9 @@
    as without refs."
   (:require [clojure.test :refer [deftest testing is]]
             [datahike.api :as d]
-            [datahike.constants :as c]))
+            [datahike.constants :as c]
+            [datahike.db :as db]
+            [datahike.schema :as ds]))
 
 (defn- cfg
   ([] (cfg true))
@@ -266,3 +268,82 @@
               (is (= [:a/x] (:db.entity/attrs (d/pull @conn '[:db.entity/attrs] g))))
               (is (some? (d/transact conn [{:db/id -1 :a/x "x" :db/ensure :a/g}]))
                   ":a/y no longer is required"))))))))
+
+(deftest system-ids-are-part-of-the-format
+  (let [ids (into {} (keep (fn [{:db/keys [id ident]}] (when ident [ident id]))) c/system-schema)
+        ;; [:find ?i ?e :where [?e :db/ident ?i]] of an empty database, peer 1.0.7705
+        datomic '{:db.part/db 0 :db/add 1 :db/retract 2 :db.part/tx 3 :db.part/user 4 :db/system-tx 7
+                  :db.sys/partiallyIndexed 8 :db.sys/reId 9 :db/ident 10 :db.install/partition 11
+                  :db.install/valueType 12 :db.install/attribute 13 :db.install/function 14
+                  :db/excise 15 :db.excise/attrs 16 :db.excise/beforeT 17 :db.excise/before 18
+                  :db.alter/attribute 19 :db.type/ref 20 :db.type/keyword 21 :db.type/long 22
+                  :db.type/string 23 :db.type/boolean 24 :db.type/instant 25 :db.type/fn 26
+                  :db.type/bytes 27 :db.cardinality/one 35 :db.cardinality/many 36 :db.unique/value 37
+                  :db.unique/identity 38 :fressian/tag 39 :db/valueType 40 :db/cardinality 41
+                  :db/unique 42 :db/isComponent 43 :db/index 44 :db/noHistory 45 :db/lang 46
+                  :db/code 47 :db.lang/clojure 48 :db.lang/java 49 :db/txInstant 50 :db/fulltext 51
+                  :db/fn 52 :db.bootstrap/part 53 :db/retractEntity 54 :db.fn/retractEntity 54
+                  :db/cas 55 :db.fn/cas 55 :db.type/uuid 56 :db.type/double 57 :db.type/float 58
+                  :db.type/uri 59 :db.type/bigint 60 :db.type/bigdec 61 :db/doc 62 :db.type/tuple 63
+                  :db.type/symbol 64 :db/tupleType 65 :db/tupleTypes 66 :db/tupleAttrs 67
+                  :db/ensure 68 :db.entity/attrs 69 :db.entity/preds 70 :db.attr/preds 71
+                  :db.tuple/discontinued 72}
+        ours (apply dissoc ids (keys datomic))]
+    (is (= (count ids) (count (set (vals ids)))) "every id is used once")
+    (is (= (select-keys datomic (keys ids)) (select-keys ids (keys datomic)))
+        "an entity Datomic also has, has Datomic's id")
+    (testing "Datahike's own ids never move"
+      (is (= {:db.type/number 128 :db.type/float-array 129 :db.type/double-array 130
+              :db.type/store-ref 131 :db.type/value 132
+              :db.type/valueType 144 :db.type/cardinality 145 :db.type/unique 146
+              :db.type.install/attribute 147
+              :db/maxLength 160
+              :db.valid/from 176 :db.valid/to 177
+              :db.secondary/type 192 :db.secondary/attrs 193 :db.secondary/config 194
+              :db.secondary/status 195 :db.secondary/building-since-tx 196 :db.secondary/only 197
+              :dh.ref/db 208 :dh.ref/attr 209 :dh.ref/value 210 :dh.ref/temporal 211 :dh.ref/type 212}
+             ours)))
+    (with-conn
+      (fn [conn]
+        (d/transact conn [{:db/ident :p/name :db/valueType :db.type/string :db/cardinality :db.cardinality/one}])
+        (is (= 2048 c/first-schema-id (:db/id (d/pull @conn [:db/id] [:db/ident :p/name])))
+            "the user's schema starts above the reserved ids")))))
+
+(deftest every-value-type-can-be-declared
+  (is (every? c/system-entities (map sys-id ds/builtin-value-types)))
+  (with-conn
+    (fn [conn]
+      (d/transact conn [{:db/ident :p/bytes :db/valueType :db.type/bytes :db/cardinality :db.cardinality/one}
+                        {:db/ident :p/floats :db/valueType :db.type/float-array :db/cardinality :db.cardinality/one}
+                        {:db/ident :p/doubles :db/valueType :db.type/double-array :db/cardinality :db.cardinality/one}])
+      (d/transact conn [{:p/bytes (byte-array [1 2]) :p/floats (float-array [1 2]) :p/doubles (double-array [1 2])}])
+      (is (= [[1 2] [1.0 2.0] [1.0 2.0]]
+             (map vec (d/q '[:find [?b ?f ?d] :where [?e :p/bytes ?b] [?e :p/floats ?f] [?e :p/doubles ?d]] @conn)))))))
+
+(deftest entity-zero-is-an-entity
+  (with-conn
+    (fn [conn]
+      (let [db @conn
+            ident (sys-id :db/ident)]
+        (is (= 0 (sys-id :db.part/db)))
+        (is (= {:db/ident :db.part/db} (d/pull db [:db/ident] 0)))
+        (is (= :db.part/db (:db/ident (d/entity db 0))))
+        (is (= [[0 ident :db.part/db]] (map (juxt :e :a :v) (d/datoms db :eavt 0))))
+        (is (= :db.part/db (:v (first (d/seek-datoms db :eavt 0)))))
+        (doseq [q '[[:find ?i . :in $ ?e :where [?e :db/ident ?i]]
+                    [:find ?i . :in $ [?e ...] :where [?e :db/ident ?i]]]]
+          (is (= :db.part/db (d/q q db (if (= '?e (nth q 5)) 0 [0])))))
+        (is (= 0 (d/q '[:find ?e . :where [?e :db/ident :db.part/db]] db)))
+        (d/transact conn [{:db/ident :p/part :db/valueType :db.type/ref :db/cardinality :db.cardinality/one}])
+        (d/transact conn [{:p/part 0} {:p/part :db.part/db}])
+        (is (= 2 (count (d/q '[:find ?e :where [?e :p/part 0]] @conn))))
+        (is (= #{[:db.part/db]}
+               (d/q '[:find ?i :where [_ :p/part ?p] [?p :db/ident ?i]] @conn)))))))
+
+(deftest init-db-knows-the-system-entities
+  (let [config {:attribute-refs? true :schema-flexibility :write}
+        empty (db/empty-db nil config)
+        initialized (db/init-db [] nil config)]
+    (doseq [k [:ident-ref-map :ref-ident-map :max-eid :system-entities]]
+      (is (= (k empty) (k initialized)) (str k)))
+    (is (= (map (juxt :e :a :v) (d/datoms empty :avet)) (map (juxt :e :a :v) (d/datoms initialized :avet))))))

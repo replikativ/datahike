@@ -71,9 +71,9 @@
       (d/create-database cfg)
       (let [conn (d/connect cfg)
             irm  (:ident-ref-map @conn)]
-        ;; fixed ids from datahike.constants/system-schema (41..46)
-        (is (= 41 (get irm :db.secondary/type)))
-        (is (= 46 (get irm :db.secondary/only)))
+        ;; fixed ids from datahike.constants/system-schema
+        (is (= 192 (get irm :db.secondary/type)))
+        (is (= 197 (get irm :db.secondary/only)))
         ;; end-to-end: secondary-only write + search in attribute-refs mode
         (d/transact conn [{:db/ident :ar/body :db/valueType :db.type/string
                            :db/cardinality :db.cardinality/one :db.secondary/only true}])
