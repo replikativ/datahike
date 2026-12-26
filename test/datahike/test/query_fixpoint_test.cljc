@@ -9,6 +9,7 @@
    [datahike.query :as q]
    [datahike.query.execute :as execute]
    [datahike.query.fixpoint :as fixpoint]
+   [datahike.query.fixpoint.kernel :as kernel]
    [datahike.query.fixpoint.program :as program]
    [datahike.query.resource :as resource]))
 
@@ -1135,6 +1136,21 @@
                                                [(r ?x ?y) (r ?y ?x)]]]
                                    :timeout 100})))
        (is (< (/ (- (System/nanoTime) started) 1e9) 20)))))
+
+(deftest how-many-rows-have-a-key
+  ;; A join is ordered by these numbers. A guess from the size alone made a program
+  ;; join 180,000 rows with 2,000 each, where one lookup finds what is needed.
+  (let [d (kernel/dict) regs (kernel/int-row [0 1 2])
+        rows (fn [n keys] (let [r (kernel/relation [d d d])]
+                            (dotimes [i n] (kernel/add! r (kernel/int-row [(inc i) (inc (mod i 7)) (inc (mod i keys))]) regs))
+                            (kernel/advance! r)
+                            r))
+        near? (fn [x y] (< (* 0.95 y) x (* 1.05 y)))]
+    (is (near? (kernel/fanout (rows 600 600) [2]) 1.0))
+    (is (near? (kernel/fanout (rows 600 6) [2]) 100.0))
+    (is (near? (kernel/fanout (rows 60000 20000) [2]) 3.0))
+    (is (near? (kernel/fanout (rows 600 6) [1 2]) (/ 600.0 42)))
+    (is (<= 1.0 (kernel/fanout (kernel/relation [d d d]) [2])))))
 
 #?(:clj (def ^:dynamic *least* Long/MAX_VALUE))
 #?(:clj (defn enough? [x] (<= *least* x)))
