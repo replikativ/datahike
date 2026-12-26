@@ -6,6 +6,10 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **`export-transformed` leaves out the blobs of the records it leaves out** — the
+  dump held the bytes of every `:db.type/store-ref` in the store, also of those whose
+  records the transform had dropped or redacted, and named them in its manifest. Dumps
+  written by earlier versions may hold more than intended. (0.8.NNNN, [#1333])
 - **The vectors of a Proximum index live in Datahike's own store** — `:store-config`
   is now optional. Without it there is one store to configure, back up and delete,
   and `d/gc-storage` also collects the generations of the index that no retained
