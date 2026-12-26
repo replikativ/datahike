@@ -26,7 +26,11 @@
      - instants, from tag 1 (epoch) to tag 0 (RFC 3339 string), which is a
        deliberate choice the requirements permit rather than a defect"
   (:require [clojure.test :refer [deftest testing is]]
+            [datahike.api :as d]
+            [datahike.migrate :as m]
             [datahike.migrate.cbor :as mcbor]
+            [datahike.migrate.fs :as fs]
+            [datahike.test.utils :as utils]
             [boring.core :as boring]))
 
 (defn- enc ^bytes [x] (boring/encode x mcbor/opts))
@@ -162,3 +166,45 @@
            (dec* (enc [1 :a (list 1 2) 536870913 true]))))
     (is (seq? (nth (dec* (enc [1 :a (list 1 2) 536870913 true])) 2))
         "inside a record too")))
+
+;; ---------------------------------------------------------------------------
+;; dates that text cannot express
+
+(def ^:private far-dates
+  [(java.util.Date. Long/MAX_VALUE) (java.util.Date. Long/MIN_VALUE)
+   (java.util.Date. 253402300800000) (java.util.Date. -62167219200001)])
+
+(deftest far-dates-are-extended-time
+  (testing "text has four digits for the year; beyond that a date is seconds and nanoseconds (tag 1001)"
+    (doseq [date far-dates
+            record [[1 :until date 5 true] [1 :range [date "x" nil] 5 true]]]
+      (let [bs (mcbor/encode-record record)]
+        (is (= record (mcbor/decode-record bs)))
+        (is (= (seq bs) (seq (mcbor/encode-record (mcbor/decode-record bs))))
+            "digest and verify encode a record they have read"))))
+  (testing "every other date stays text"
+    (doseq [ms [0 253402300799999 -62167219200000]]
+      (is (= (seq (enc [1 :a (java.util.Date. (long ms)) 5 true]))
+             (seq (mcbor/encode-record [1 :a (java.util.Date. (long ms)) 5 true])))))))
+
+(deftest a-database-with-far-dates-round-trips
+  (doseq [opts [{} {:history? true} {:sort? true}]
+          import-opts [{} {:build-indexes? true}]]
+    (testing [opts import-opts]
+      (let [dir (fs/temp-dir! "far-dates")
+            cfg #(hash-map :store {:backend :memory :id (random-uuid)}
+                           :schema-flexibility :write :keep-history? true)
+            src (utils/setup-db (cfg))
+            tgt (utils/setup-db (cfg))
+            values (fn [conn] (set (map first (d/q '[:find ?u :where [_ :until ?u]] @conn))))]
+        (try
+          (d/transact src [{:db/ident :until :db/valueType :db.type/instant
+                            :db/cardinality :db.cardinality/one :db/index true}])
+          (d/transact src (mapv #(hash-map :until %) far-dates))
+          (m/export-db @src dir opts)
+          (m/import-db tgt dir import-opts)
+          (is (= (set far-dates) (values src) (values tgt)))
+          (is (= [(first far-dates)] (map :v (d/datoms @tgt :avet :until (first far-dates)))))
+          (finally
+            (doseq [conn [src tgt] :let [c (:config @conn)]]
+              (d/release conn) (d/delete-database c))))))))
