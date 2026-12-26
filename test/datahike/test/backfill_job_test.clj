@@ -67,7 +67,7 @@
                            (assoc-in database [:config :writer :writer-ownership] :exclusive)
                            (assoc-in database [:config :writer :backend] :remote)
                            (update-in database [:config :writer] dissoc :require-fencing)
-                           (assoc-in database [:config :index] :datahike.index/hitchhiker-tree)
+                           (assoc-in database [:config :index] :another/index)
                            (assoc-in database [:store :datahike/diff-buf-size] 4)
                            (dissoc database :datahike.writing/head-revision)]]
         (is (thrown? clojure.lang.ExceptionInfo (job/supported! unsupported)))))

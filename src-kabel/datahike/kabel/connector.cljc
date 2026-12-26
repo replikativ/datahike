@@ -267,8 +267,8 @@
              store-exists? (<?- (ks/store-exists? store-config opts))
              _ (log/trace "Store exists?" {:exists store-exists?})
              raw-store (if store-exists?
-                         (<?- (ks/connect-store store-config opts))
-                         (<?- (ks/create-store store-config opts)))
+                         (<?- (ks/connect-store (ds/cbor-config store-config) opts))
+                         (<?- (ks/create-store (ds/cbor-config store-config) opts)))
              _ (log/trace "Store ready" {:raw-store (some? raw-store)})
              _ (when-not raw-store
                  (log/raise "Failed to create/connect store." {:type :store-creation-failed

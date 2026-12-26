@@ -330,10 +330,6 @@
 #?(:clj (def datahike-git-sha
           (or (build-resource "DATAHIKE_GIT_SHA") "DEVELOPMENT")))
 
-#?(:clj (def hitchhiker-tree-version
-          (try (get-version 'io.replikativ/hitchhiker-tree)
-               (catch Exception _ nil))))
-
 #?(:clj (def persistent-set-version (get-version 'org.replikativ/persistent-sorted-set)))
 
 #?(:clj (def konserve-version (get-version 'org.replikativ/konserve)))
@@ -342,7 +338,6 @@
    (defmacro meta-data []
      `{:datahike/version ~datahike-version
        :konserve/version ~konserve-version
-       :hitchhiker.tree/version ~hitchhiker-tree-version
        :persistent.set/version ~persistent-set-version
        :datahike/id (uuid)
        :datahike/created-at (get-date)}))

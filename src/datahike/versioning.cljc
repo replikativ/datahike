@@ -275,7 +275,7 @@
   ([conn branch] (delete-branch! conn branch {:sync? true}))
   ([conn branch opts]
    (branch-check branch)
-   (when (= branch (if (sh/legacy-store-allowed?) c/legacy-main-branch c/main-branch))
+   (when (= branch c/main-branch)
      (log/raise "Cannot delete the main branch. Delete the database instead."
                 {:type :cannot-delete-main-db-branch}))
    (let [opts (select-keys opts [:sync?])]

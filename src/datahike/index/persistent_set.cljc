@@ -15,20 +15,20 @@
                 :cljs [[cljs.cache :as cache]
                        [cljs.cache.wrapped :as wrapped]])
             [datahike.datom :as dd :refer [index-type->cmp-quick]]
-            [org.replikativ.persistent-sorted-set.fressian :as pss-fress]
+            [boring.core :as boring]
+            [org.replikativ.persistent-sorted-set.impl.nodes :as pss-nodes]
+            [datahike.cbor.nodes :as cbor-nodes]
             [datahike.constants :refer [tx0 txmax]]
             [datahike.index.audit :as audit :refer [IAuditable]]
             [datahike.index.interface :as di :refer [IIndex]]
             [datahike.index.persistent-set.warm :as warm]
             [datahike.tools :as dt]
             [konserve.core :as k]
-            [konserve.serializers :refer [fressian-serializer]]
-            #?(:cljs [fress.api :as fress])
+            [konserve.serializers :refer [boring-serializer]]
             [hasch.core :refer [uuid squuid]]
             [replikativ.logging :as log])
   #?(:cljs (:require-macros [datahike.index.persistent-set :refer [generate-slice-comparator-constructor]]))
   #?(:clj (:import [datahike.datom Datom]
-                   [org.fressian.handlers WriteHandler ReadHandler]
                    [org.replikativ.persistent_sorted_set PersistentSortedSet IStorage Leaf Branch ANode Settings]
                    [java.util List])))
 
@@ -786,11 +786,11 @@
 (def ^:const DEFAULT_BRANCHING_FACTOR 512)
 
 ;; The root meta carries `:index-type` (for the comparator) and `:pss/storage-id` (so a wire reader
-;; resolves this store's storage from pss-fress/storage-registry). In-store reads ignore
+;; resolves this store's storage from the registry in pss `impl.nodes`). In-store reads ignore
 ;; `:pss/storage-id` (lexical resolver); it's there to make new roots wire-ready.
 (defn- root-meta [store index-type]
   (cond-> {:index-type index-type}
-    (:datahike/store-id store) (assoc pss-fress/storage-id-key (:datahike/store-id store))))
+    (:datahike/store-id store) (assoc pss-nodes/storage-id-key (:datahike/store-id store))))
 
 (defmethod di/empty-index :datahike.index/persistent-set [_index-name store index-type _]
   (let [^PersistentSortedSet pset (psset/sorted-set* {:comparator (index-type->cmp-quick index-type false)
@@ -876,19 +876,6 @@
             (fn [pset] (resolve (with-meta pset (root-meta store index-type))))
             reject))))))
 
-;; Datom — datahike's domain ELEMENT type, nested inside node :keys. Its handler recurses through
-;; the canonical node codec. (vector form `[e a v tx added]`, read back via datom-from-reader.)
-(def ^:private datom-read-handler
-  {"datahike.datom.Datom"
-   #?(:clj  (reify ReadHandler (read [_ rdr _ _] (dd/datom-from-reader (.readObject rdr))))
-      :cljs (fn [rdr _ _] (dd/datom-from-reader (fress/read-object rdr))))})
-(def ^:private datom-write-handler
-  #?(:clj  {datahike.datom.Datom {"datahike.datom.Datom"
-                                  (reify WriteHandler (write [_ w d] (.writeTag w "datahike.datom.Datom" 1)
-                                                        (.writeObject w (vec (seq ^Datom d)))))}}
-     :cljs {datahike.datom.Datom (fn [w d] (fress/write-tag w "datahike.datom.Datom" 1)
-                                   (fress/write-object w (vec (seq d))))}))
-
 (defmethod di/add-konserve-handlers :datahike.index/persistent-set [config store]
   (let [store-id (or (get-in config [:store :id]) (:id config))  ; the konserve store's UUID
         bf       (get-in config [:index-config :branching-factor] DEFAULT_BRANCHING_FACTOR)
@@ -904,32 +891,25 @@
         (assoc store :storage storage :datahike/store-id store-id
                :datahike/branching-factor bf :datahike/diff-buf-size dbs))
 
-      ;; Standard fressian store — attach the CANONICAL PSS serializer with LEXICAL in-store
-      ;; resolvers. The circular storage↔store reference is broken by a write-once cell LOCAL to THIS
-      ;; connection's serializer (set just below, after the store is built) — NOT the global registry:
-      ;; each connection (e.g. a branch) has its OWN CachedStorage over its own konserve connection,
-      ;; so a per-connection cell is the correct, lifecycle-free resolver (a global store-id→storage
-      ;; map would conflate sibling connections + go stale on one's release). An atom is the cljc
-      ;; write-once cell (cljs has no promise). comparator = per-index via :index-type; no measure; bf
-      ;; self-describes from the blob. (The global pss-fress/storage-registry is for the WIRE peer.)
+      ;; Values are CBOR; `datahike.cbor.nodes` holds the form of a node. The
+      ;; circular storage↔store reference is broken by
+      ;; a write-once cell LOCAL to this connection's serializer (set just below,
+      ;; after the store is built), not by the global registry: each connection (e.g.
+      ;; a branch) has its own CachedStorage over its own konserve connection, and a
+      ;; map from store id to storage would conflate siblings and go stale when one of
+      ;; them is released. The global registry is for a peer on the wire. An atom is
+      ;; the cljc write-once cell (cljs has no promise).
       (let [storage-cell (atom nil)
-            node-rh (pss-fress/read-handlers {:default-bf bf})
-            root-rh (pss-fress/root-read-handler
-                     {:resolve-storage (fn [_] @storage-cell)
-                      :resolve-cmp     (fn [m] (index-type->cmp-quick (:index-type m) false))
-                      :default-bf      bf})
-            read-handlers*  (merge node-rh
-                                   {pss-fress/set-tag root-rh}
-                                   datom-read-handler
-                                   ;; BACKWARDS COMPAT: legacy datahike.index.* tags → the canonical
-                                   ;; handlers. Old {:keys}/{:level :keys :addresses :subtree-count}/
-                                   ;; {:meta :address :count} are subsets; a missing :branching-factor
-                                   ;; falls back to default-bf. New writes use the pss/ tags.
-                                   {"datahike.index.PersistentSortedSet"        root-rh
-                                    "datahike.index.PersistentSortedSet.Leaf"   (get node-rh pss-fress/leaf-tag)
-                                    "datahike.index.PersistentSortedSet.Branch" (get node-rh pss-fress/branch-tag)})
-            write-handlers* (merge pss-fress/write-handlers pss-fress/root-write-handlers datom-write-handler)
-            store   (k/assoc-serializers store {:FressianSerializer (fressian-serializer read-handlers* write-handlers*)})
+            registry (cbor-nodes/install
+                      (boring/tag-registry)
+                      {:resolve-storage (fn [_] @storage-cell)
+                       :resolve-cmp     (fn [m] (index-type->cmp-quick (:index-type m) false))
+                       :default-bf      bf})
+            _       (when-not (contains? #{nil :BoringSerializer} (:default-serializer store))
+                      (throw (ex-info "The store does not write CBOR; its backend ignores [:config :encoding :serializer]."
+                                      {:type :datahike.store/unsupported-serializer
+                                       :serializer (:default-serializer store)})))
+            store   (k/assoc-serializers store {:BoringSerializer (boring-serializer registry {:index 0 :incl-metadata? false})})
             storage (or (:storage store) (create-storage store config))]
         (reset! storage-cell storage)
         (assoc store :storage storage :datahike/store-id store-id

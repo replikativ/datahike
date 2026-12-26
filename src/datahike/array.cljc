@@ -4,14 +4,6 @@
   #?(:clj (:import [java.util Arrays])))
 
 #?(:clj
-   nil
-   #_(defonce ^:private hh-node-ns
-       (try
-         (require 'hitchhiker.tree.node)
-         (find-ns 'hitchhiker.tree.node)
-         (catch Exception _ nil))))
-
-#?(:clj
    (defn java8? []
      (try
        (= 8 (Integer/parseInt (subs (System/getProperty "java.specification.version") 2)))

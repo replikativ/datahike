@@ -53,7 +53,9 @@
         ;; (konserve#219, #220) and the owned IndexedDB connection closed on
         ;; release (konserve#218). 0.9.424 honors IndexedDB payload offsets in
         ;; the shared binary reader (konserve#222).
-        org.replikativ/konserve                     {:mvn/version "0.9.424"
+        ;; 0.9.427 decodes every CBOR value it writes and compares it with the
+        ;; original before storing it (konserve#225).
+        org.replikativ/konserve                     {:mvn/version "0.9.427"
                                                      :exclusions [org.msgpack/msgpack-core]}
 
         ;; 0.3.57 no longer declares the ClojureScript compiler (superv.async#34).
@@ -115,7 +117,10 @@
         ;; literal. Both ends of a CBOR wire must be on 0.1.31+.
         ;; 0.1.42 (with konserve's) brings boring to Jolt; the JVM codec writes
         ;; the same bytes.
-        org.replikativ/boring                      {:mvn/version "0.1.42"}
+        ;; 0.1.44 and 0.1.45 refuse what they cannot read back as an equal value
+        ;; (boring#42), and add `java.time.Instant` and the comparison konserve
+        ;; checks its writes with (boring#43).
+        org.replikativ/boring                      {:mvn/version "0.1.45"}
         ;; partial-cps moved to org.replikativ (namespaces unchanged:
         ;; is.simm.partial-cps.*). 0.1.82 runs a step its caller dropped
         ;; inside a running trampoline (partial-cps#25) and stops expanding a
@@ -177,7 +182,7 @@
            ;; target/test-classes holds the Java API tests (test-java/), which
            ;; `bb jcompile-test` compiles; datahike.test.java-bindings-test runs
            ;; them through JUnit.
-           :test {:extra-paths ["test" "benchmark/test" "http-server" "src-hitchhiker-tree" "src-kabel" "src-secondary"
+           :test {:extra-paths ["test" "benchmark/test" "http-server" "src-kabel" "src-secondary"
                                 "target/test-classes"]
                   :jvm-opts ["-ea" "--add-modules" "jdk.incubator.vector"
                              "--enable-native-access=ALL-UNNAMED"]
@@ -201,11 +206,6 @@
                                ;; prove nothing about the format we must still read.
                                mvxcvi/clj-cbor             {:mvn/version "1.1.1"}
 
-                               ;; hitchhiker-tree index (optional, for testing)
-                               io.replikativ/hitchhiker-tree {:mvn/version "0.2.222"
-                                                              :exclusions [org.clojure/clojurescript
-                                                                           io.replikativ/konserve]}
-
                                ;; http server
                                io.github.whilo/eacl {:git/url "https://github.com/whilo/eacl.git"
                                                      :git/sha "c11c3f855a5f795a2b66a0293a64dde7fe82d898"
@@ -222,10 +222,10 @@
                                ch.qos.logback/logback-classic {:mvn/version "1.5.38"}
 
                                ;; secondary index integrations (for testing)
-                               org.replikativ/proximum       {:mvn/version "0.1.51"
+                               org.replikativ/proximum       {:mvn/version "0.1.52"
                                                               :exclusions [org.slf4j/slf4j-simple]}
                                org.replikativ/scriptum       {:mvn/version "0.1.34"}
-                               org.replikativ/stratum        {:mvn/version "0.3.91"}
+                               org.replikativ/stratum        {:mvn/version "0.3.93"}
 
                                ;; kabel integration for distributed datahike.
                                ;; src-kabel's connector requires datahike.cbor,
@@ -405,7 +405,7 @@
                                         ;; slf4j-reload4j binding: with datomic's log4j-over-slf4j
                                         ;; on the same classpath the two form an org.apache.log4j.MDC
                                         ;; bridge loop (StackOverflowError on Datomic init).
-                                        org.replikativ/stratum {:mvn/version "0.3.91"
+                                        org.replikativ/stratum {:mvn/version "0.3.93"
                                                                 :exclusions [org.slf4j/slf4j-reload4j
                                                                              ch.qos.reload4j/reload4j]}
                                         com.clojure-goes-fast/clj-async-profiler {:mvn/version "1.8.0"}}}

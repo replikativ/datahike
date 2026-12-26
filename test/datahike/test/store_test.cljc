@@ -42,9 +42,7 @@
     (let [conn (d/connect config)]
       (testing "root node type"
         (d/transact conn [{:db/id 1, :name "Alice"}])
-        (is (= (if (= :datahike.index/persistent-set (-> @conn :config :index))
-                 org.replikativ.persistent_sorted_set.PersistentSortedSet
-                 hitchhiker.tree.DataNode)
+        (is (= org.replikativ.persistent_sorted_set.PersistentSortedSet
                (-> @conn :eavt type))))
       (testing "upsert"
         (d/transact conn [{:db/id 1, :name "Paula"}])

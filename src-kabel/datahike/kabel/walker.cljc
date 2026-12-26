@@ -241,16 +241,13 @@
   (go-try-
    (let [;; The store header is read and checked BEFORE any head is read: a
          ;; walker that does not know the store's format must not walk it.
-         ;; A store without one is walked only if it holds nothing yet, or as
-         ;; a 0.8 store under the internal legacy opt-in.
+         ;; A store without one is walked only if it holds nothing yet.
          header (<?- (sh/read-header store {:sync? false}))
          _ (if header
              (sh/check-header! header)
-             (when (and (<?- (sh/legacy-store? store nil {:sync? false}))
-                        (not (sh/legacy-store-allowed?)))
+             (when (<?- (sh/legacy-store? store nil {:sync? false}))
                (throw (sh/legacy-store-error nil))))
-         ;; A 0.8 store calls its main branch :db.
-         main (if header c/main-branch c/legacy-main-branch)
+         main c/main-branch
          ;; Read the branch set, falling back to the main branch if absent so a
          ;; fresh store still walks trunk before `:branches` has ever
          ;; been initialized.

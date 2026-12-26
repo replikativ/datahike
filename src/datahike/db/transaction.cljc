@@ -957,9 +957,7 @@
              (di/-slice tree lo hi :eavt))))
 
 (defn- current-datom
-  "The datom the current index holds for exactly this `[e a v]`, or nil. The
-   hit is compared again: a slice of the hitchhiker tree treats a `false` value
-   as an open bound and can answer with another value."
+  "The datom the current index holds for exactly this `[e a v]`, or nil."
   [db e a v #?@(:cljs [opts])]
   (async+sync
    #?(:clj true :cljs (nil? opts))
@@ -1576,8 +1574,6 @@
          restated? (and kept? (not multi?) (not= (datom-tx before) (datom-tx after))
                         (dbu/vt-mode-attr? db a-ident))
         ;; any other value that is current again keeps the transaction it came from.
-        ;; Two op-counts: the hitchhiker tree orders buffered operations by
-        ;; them, and the removal has to run first.
          db (if (and kept? (not restated?) (not= (datom-tx before) (datom-tx after)))
               (let [oc (:op-count db) oc' (inc oc)]
                 (cond-> db
@@ -2565,8 +2561,7 @@
    stay. One pass over the attribute's temporal records.
 
    Matched by value here, not looked up by value: a search pattern validates
-   its value (a vector reads as a lookup ref) and a `false` value bounds a
-   range differently on the hitchhiker tree. AVET too, whatever the
+   its value, and a vector reads as a lookup ref. AVET too, whatever the
    attribute's index setting now, as purge does."
   [db a-ident current #?@(:cljs [opts])]
   (async+sync

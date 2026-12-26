@@ -68,6 +68,26 @@
     config
     (update config :store with-compressor default-compressor)))
 
+(defn cbor-config
+  "`store-config` as Datahike opens it: every tier writes its values as CBOR.
+  Values are read by the serializer their own header names. The memory backend
+  keeps values as they are, and konserve-lmdb writes CBOR by itself."
+  [store-config]
+  (letfn [(cbor [{:keys [backend] :as tier}]
+            (let [named (or (get-in tier [:config :encoding :serializer])
+                            (:default-serializer tier))]
+              (when-not (contains? #{nil :BoringSerializer} named)
+                (throw (ex-info (str "Datahike stores its values as CBOR; the store config names "
+                                     (pr-str named) ". Remove the serializer from it.")
+                                {:type :datahike.store/unsupported-serializer
+                                 :serializer named})))
+              (cond-> (dissoc tier :default-serializer)
+                (not (contains? #{:tiered :memory} backend))
+                (assoc-in [:config :encoding :serializer] :BoringSerializer)
+                (:frontend-config tier) (update :frontend-config cbor)
+                (:backend-config tier)  (update :backend-config cbor))))]
+    (some-> store-config cbor)))
+
 ;; =============================================================================
 ;; Config as a stored record keeps it
 ;; =============================================================================
@@ -133,7 +153,7 @@
   "Wrap a raw konserve store with LRU cache and Datahike BTSet handlers.
 
    The cache improves read performance by keeping frequently accessed keys
-   in memory. The handlers enable persistent-sorted-set serialization.
+   in memory. The handlers write and read index nodes.
 
    Also attaches the schema-meta durability proof cell. It belongs to the STORE
    rather than to a store id: sibling connections (branches) each build their own

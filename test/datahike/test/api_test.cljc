@@ -1,7 +1,5 @@
 (ns datahike.test.api-test
   (:require
-   ;; Load hitchhiker-tree FIRST before anything that loads datahike.index
-   #?(:clj [datahike.index.hitchhiker-tree])
    #?(:cljs [cljs.test :as t :refer-macros [is are deftest testing]]
       :clj  [clojure.test :as t :refer [is are deftest testing]])
    [datahike.test.utils :as utils]
@@ -769,7 +767,7 @@
              :attribute-refs?    false
              :schema-flexibility :write}
         conn (utils/setup-db cfg)]
-    (is (= #{:datahike/version :datahike/id :datahike/created-at :konserve/version :hitchhiker.tree/version :persistent.set/version :datahike/commit-id
+    (is (= #{:datahike/version :datahike/id :datahike/created-at :konserve/version :persistent.set/version :datahike/commit-id
              :datahike/index-counts}
            (-> @conn :meta keys set)))
     (d/release conn)))
@@ -890,10 +888,6 @@
                     (dbi/-keep-history? @conn) (update-for-history schema-on-write? attribute-refs?)
                     (:attribute-refs? (.-config @conn)) update-for-attr-refs))
     (d/release conn)))
-
-(deftest test-metrics-hht
-  (test-metrics (assoc metrics-base-cfg :index :datahike.index/hitchhiker-tree
-                       :index-config (di/default-index-config :datahike.index/hitchhiker-tree))))
 
 (deftest test-metrics-pset
   (test-metrics metrics-base-cfg))

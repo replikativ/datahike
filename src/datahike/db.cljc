@@ -1421,8 +1421,7 @@
 
 (defn- attr-counts
   "Datoms per attribute: one O(log n) `count-slice` per attribute on the
-   AEVT-ordered `aevt` when it carries subtree counts, else a scan of `eavt`
-   (the hitchhiker tree's `-seq` assumes EAVT order)."
+   AEVT-ordered `aevt` when it carries subtree counts, else a scan of `eavt`."
   [db aevt eavt temporal?]
   (if (di/-has-subtree-counts? aevt)
     (let [cmp (dd/index-type->cmp-quick :aevt (not temporal?))]

@@ -12,6 +12,7 @@
             [datahike.migrate.fs :as mfs]
             [datahike.online-gc :as online-gc]
             [datahike.schema-cache]
+            [datahike.store :as ds]
             [datahike.store-header :as sh]
             [datahike.writer :as w]
             [datahike.writing]
@@ -36,7 +37,7 @@
 (defn- raw-store
   "The store as konserve opens it, WITHOUT Datahike's handlers or cache."
   [cfg]
-  (ks/connect-store (:store cfg) {:sync? true}))
+  (ks/connect-store (ds/cbor-config (:store cfg)) {:sync? true}))
 
 (defn- release-raw [cfg store]
   (ks/release-store (:store cfg) store {:sync? true}))
@@ -82,7 +83,7 @@
       (d/create-database cfg)
       (testing "the header is plain data a konserve store reads without Datahike's handlers"
         (let [h (raw-header cfg)]
-          (is (= 1 (:format-version h)))
+          (is (= sh/format-version (:format-version h)))
           (is (= #{:datahike/dev-format} (:required-capabilities h))
               "every header written on the development branch requires the dev format")
           (is (= {} (:optional h)))
@@ -288,18 +289,6 @@
       (is (= :datahike.store/legacy-format (:error (thrown-data #(d/create-database cfg)))))
       (is (true? (d/database-exists? cfg)) "it is a database, just not one this version opens")
       (is (nil? (raw-header cfg)))
-      (testing "the internal opt-in opens it, writes and collects without adding a header"
-        (binding [sh/*open-legacy-stores* true]
-          (let [conn (d/connect (assoc cfg :branch :db))]
-            (is (= #{["Ada"]} (d/q '[:find ?n :where [_ :name ?n]] @conn)))
-            (d/transact conn [{:name "Grace"}])
-            @(d/gc-storage conn)
-            (is (= #{["Ada"] ["Grace"]} (d/q '[:find ?n :where [_ :name ?n]] @conn)))
-            (is (= :cannot-delete-main-db-branch (:type (thrown-data #(d/delete-branch! conn :db)))))
-            (d/release conn)))
-        (is (nil? (raw-header cfg))))
-      (is (= :datahike.store/legacy-format (:error (thrown-data #(d/connect cfg))))
-          "the opt-in does not outlive its binding")
       (testing "delete-database removes it"
         (d/delete-database cfg)
         (is (false? (d/database-exists? cfg))))
@@ -354,7 +343,7 @@
           (dotimes [i 3] (d/transact conn [{:name (str "n" i)}]))
           (testing "the offline GC keeps the header"
             @(d/gc-storage conn)
-            (is (= 1 (:format-version (raw-header cfg)))))
+            (is (= sh/format-version (:format-version (raw-header cfg)))))
           (testing "a required capability added since connect stops the collector"
             (rewrite-header! cfg #(update % :required-capabilities conj :other-library/edges))
             (is (= :datahike.store/unknown-required-capability
@@ -522,7 +511,7 @@
           (finally (d/release named) (d/release conn))))
       (finally (teardown cfg)))))
 
-(deftest a-headerless-store-is-never-opened-without-the-opt-in
+(deftest a-headerless-store-is-never-opened
   (testing "an empty store ends the open before any tier is populated or head read"
     (let [cfg (mem-cfg)
           s (ks/create-store (:store cfg) {:sync? true})]
@@ -538,40 +527,17 @@
         (d/release (d/connect cfg))
         ;; a newer header lands in the backend; the frontend still caches the old one
         (let [backend (get-in cfg [:store :backend-config])
-              b (ks/connect-store backend {:sync? true})]
+              b (ks/connect-store (ds/cbor-config backend) {:sync? true})]
           (try (k/assoc b sh/header-key (assoc (k/get b sh/header-key nil {:sync? true}) :format-version 99)
                         {:sync? true})
                (finally (ks/release-store backend b {:sync? true}))))
         (let [frontend (get-in cfg [:store :frontend-config])
               f (ks/connect-store frontend {:sync? true})]
-          (is (= 1 (:format-version (k/get f sh/header-key nil {:sync? true})))
+          (is (= sh/format-version (:format-version (k/get f sh/header-key nil {:sync? true})))
               "precondition: the frontend holds the stale header")
           (ks/release-store frontend f {:sync? true}))
         (is (= :datahike.store/unknown-format-version (:error (thrown-data #(d/connect cfg)))))
         (finally (teardown cfg))))))
-
-(deftest the-legacy-opt-in-is-needed-for-every-hand-out
-  (let [cfg (file-cfg "hdr-legacy-reuse-")]
-    (try
-      (make-legacy! cfg)
-      (let [legacy (assoc cfg :branch :db)
-            conn (binding [sh/*open-legacy-stores* true] (d/connect legacy))
-            store (:store @(:wrapped-atom conn))]
-        (try
-          (is (= :datahike.store/legacy-format (:error (thrown-data #(d/connect cfg)))))
-          (is (= :datahike.store/invalid-branch-name (:error (thrown-data #(d/connect legacy))))
-              "a registered legacy connection is not reused without the opt-in")
-          (is (= :datahike.store/legacy-format
-                 (:error (thrown-data #(sh/assert-opened! store "test")))))
-          (is (= :datahike.store/legacy-format
-                 (:error (ex-data (async/<!! (sh/recheck! store {:sync? false}))))))
-          (binding [sh/*open-legacy-stores* true]
-            (let [again (d/connect legacy)]
-              (is (identical? conn again))
-              (d/release again))
-            (is (nil? (async/<!! (sh/recheck! store {:sync? false})))))
-          (finally (d/release conn))))
-      (finally (teardown cfg)))))
 
 (deftest creation-needs-a-fenced-store
   (testing "a tiered store that gives up conditional writes is refused before anything is opened"
@@ -627,10 +593,8 @@
                      (:error (thrown-data #(d/force-branch! db :forced #{:main}))))
                   "force-branch! with a db value rechecks its store"))
             (k/dissoc s sh/header-key {:sync? true})
-            (testing "a headerless store is read only as 0.8, under the opt-in"
-              (is (= :datahike.store/legacy-format (:error (thrown-data #(d/branch-as-db s :main)))))
-              (binding [sh/*open-legacy-stores* true]
-                (is (= cid (get-in (d/branch-as-db s :main) [:meta :datahike/commit-id])))))
+            (testing "a store that lost its header is refused"
+              (is (= :datahike.store/legacy-format (:error (thrown-data #(d/branch-as-db s :main))))))
             (finally (release-raw cfg s)))))
       (finally (teardown cfg))))
   (testing "an empty store holds no database"

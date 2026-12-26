@@ -7,7 +7,6 @@
    [datahike.api :as d]
    [datahike.store :as store]
    [datahike.index :as di]
-   #?(:clj [datahike.index.hitchhiker-tree :as dih])
    [datahike.migrate.fs :as fs]
    [datahike.connector :as conn]
    [konserve.protocols :as kp]))
@@ -127,8 +126,8 @@
 
 (deftest store-identity-config-test
   (testing "different configs with equal identities"
-    ;; `file-path` is bound ONCE: file-start and file-index differ only in
-    ;; :index, and that is the whole setup — two different paths would be two
+    ;; `file-path` is bound ONCE: file-start and file-other differ only in
+    ;; :keep-history?, and that is the whole setup — two different paths would be two
     ;; different store identities and the test would assert the wrong error.
     (let [file-path  (fs/temp-store-path! "dh-store-identity-test")
           mem-start  {:store {:backend :memory
@@ -138,7 +137,7 @@
           file-start {:store {:backend :file
                               :path file-path
                               :id #uuid "1de07157-0000-0000-0000-000000000001"}}
-          file-index {:index :datahike.index/hitchhiker-tree
+          file-other {:keep-history? false
                       :store {:backend :file
                               :path file-path
                               :id #uuid "1de07157-0000-0000-0000-000000000001"}}
@@ -154,8 +153,8 @@
       (is (not= mem-start mem-other))
       (is (thrown-with-msg? Throwable
                             #"Configuration does not match stored configuration."
-                            (conn/ensure-stored-config-consistency file-start file-index)))
-      (is (not= file-start file-index))
+                            (conn/ensure-stored-config-consistency file-start file-other)))
+      (is (not= file-start file-other))
       (is (thrown-with-msg? Throwable
                             #"Store identity mismatch"
                             (conn/ensure-stored-config-consistency mem-start file-start)))
@@ -188,7 +187,7 @@
 #?(:clj
    (deftest store-identity-connection-test
      (testing "different connections with equal identities"
-       ;; as above: one path, bound once — file-index has to reach the store
+       ;; as above: one path, bound once — file-other has to reach the store
        ;; file-start is already connected to.
        (let [file-path  (fs/temp-store-path! "dh-store-connection-test")
              mem-start  {:store {:backend :memory
@@ -198,7 +197,7 @@
              file-start {:store {:backend :file
                                  :path file-path
                                  :id #uuid "c000ec71-0000-0000-0000-000000000001"}}
-             file-index {:index :datahike.index/hitchhiker-tree
+             file-other {:keep-history? false
                          :store {:backend :file
                                  :path file-path
                                  :id #uuid "c000ec71-0000-0000-0000-000000000001"}}
@@ -208,14 +207,14 @@
              mem-same   {:store {:backend :memory
                                  :id #uuid "51dec000-ec71-0000-0000-000000000001"
                                  :irrelevant-property true}}
-             _ (doall (map d/delete-database [mem-start mem-other file-start file-index mem-named mem-same]))]
+             _ (doall (map d/delete-database [mem-start mem-other file-start file-other mem-named mem-same]))]
          (d/create-database mem-start)
          (is (= (d/connect mem-start) (d/connect mem-named) (d/connect mem-same)))
          (d/create-database file-start)
          (d/connect file-start)
          (is (thrown-with-msg? Throwable
-                               #"Configuration does not match existing connections."
-                               (d/connect file-index)))))))
+                               #"create-time settings that differ from the store header's"
+                               (d/connect file-other)))))))
 
 (deftest self-only-writer-options-are-refused-on-remote-writers
   (testing "every self-writer option is refused, not ignored, on a remote backend.

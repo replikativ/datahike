@@ -476,8 +476,7 @@
 ;; A restated value in the history indexes
 ;;
 ;; A valid-time attribute writes an unchanged value again under the later
-;; transaction. That is an assertion of its own, so history holds it too. The
-;; deprecated hitchhiker tree does not record it, hence the explicit index.
+;; transaction. That is an assertion of its own, so history holds it too.
 
 (defn- pss-conn
   ([] (pss-conn {}))

@@ -24,22 +24,12 @@ Unittests
 bb test pss
 #or 
 bb test pss --watch
-
-# Hitchhiker-tree index (slow)
-
-bb test hht
 ```
 
 Integration tests (Docker needed)
 
 ```
 bb test integration
-```
-
-Backward-compatibility test
-
-```
-bb test back-compat
 ```
 
 Native-image test (native-image needed)

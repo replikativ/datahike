@@ -3,7 +3,9 @@
    from `datahike.cbor` so that a peer holding no store (the thin HTTP
    client) can read and write datoms without loading the index code."
   (:require [boring.core :as boring]
-            [datahike.datom :as dd])
+            [datahike.datom :as dd]
+            #?@(:cljs [[boring.data :as bdata]
+                       [fress.impl.bigdec :as fbd]]))
   #?(:clj (:import [datahike.datom Datom]
                    [java.util Date])))
 
@@ -48,7 +50,16 @@
                d))))
 
 (defn install-value-handlers
-  "Every date as extended time. For the scratch files of a build; a dump writes
-   text where it can (`datahike.migrate.cbor/encodable`). Returns a NEW registry."
+  "Values whose form in a store and between peers is not boring's own. Returns a
+   NEW registry."
   [reg]
-  (boring/register-tag reg 1001 #?(:clj Date :cljs js/Date) instant->time time->instant))
+  (-> reg
+      (boring/register-tag 1001 #?(:clj Date :cljs js/Date) instant->time time->instant)
+      ;; A decimal is fress's `Bigdec` in ClojureScript, as `:db.type/bigdec` asks.
+      #?(:cljs (boring/register-tag 4 fbd/Bigdec
+                                    (fn [d]
+                                      (let [scale (fbd/->scale d)]
+                                        [(- 0 scale)
+                                         (:mantissa (bdata/decimal-from-unscaled (fbd/->unscaled d) scale))]))
+                                    (fn [[exponent mantissa]]
+                                      (fbd/bigdec (js/BigInt mantissa) (- 0 exponent)))))))

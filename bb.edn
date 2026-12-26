@@ -76,7 +76,7 @@
                      :depends [jcompile]
                      :task (reflection/check)}
 
-         test {:doc "Run all tests or restrict to 'native-image', 'back-compat' or a kaocha test id (see tests.edn)"
+         test {:doc "Run all tests or restrict to 'native-image' or a kaocha test id (see tests.edn)"
                :depends [jcompile-test]
                :task (apply test/-main config *command-line-args*)}
 
