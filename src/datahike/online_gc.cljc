@@ -23,6 +23,7 @@
             [konserve.utils :as ku :refer [multi-key-capable?]]
             [datahike.gc-guard :as guard]
             [datahike.gc-roots :as roots]
+            [datahike.store-header :as sh]
             #?@(:clj  [[clojure.core.cache.wrapped :as wrapped]]
                 :cljs [[cljs.cache.wrapped :as wrapped]])
             [replikativ.logging :as log]
@@ -179,6 +180,37 @@
                     :config    config}))))
   config)
 
+(def ^:private headered-store-message
+  (str "Online GC (address recycling) is disabled on stores with a store header (the 0.9 format)."
+       " Collect with offline GC: (datahike.gc/start-background-gc! conn {:history-window-ms ...})"
+       " or d/gc-storage."))
+
+(defn refuse-on-headered-store!
+  "Refuse a `config` that enables online GC for a store with a store header.
+   Every database created by this version has one; online GC is removed before
+   0.9.0 (format note, section 8.1). No `:allow-unsafe-config` override."
+  [config]
+  (when (get-in config [:online-gc :enabled?])
+    (log/raise headered-store-message
+               {:error  :datahike.store/online-gc-disabled
+                :type   :datahike.store/online-gc-disabled
+                :remedy "Remove :online-gc from the config, or set :online-gc {:enabled? false}."}))
+  config)
+
+(defn- skip-headered
+  "0 with a warning when `store` has a store header. Reads the header's
+   existence, not the connection's memory of it: `online-gc!` and its
+   background loop can be handed any store."
+  [store sync?]
+  (if sync?
+    (when (k/exists? (sh/authoritative-store store) sh/header-key {:sync? true})
+      (log/warn :datahike/ogc-skip-headered-store {:msg headered-store-message})
+      0)
+    (go-try-
+     (when (<?- (k/exists? (sh/authoritative-store store) sh/header-key {:sync? false}))
+       (log/warn :datahike/ogc-skip-headered-store {:msg headered-store-message})
+       0))))
+
 (defn- skip-unsafe
   "0 with a warning when online GC would free nodes something else still names."
   [store]
@@ -227,22 +259,24 @@
     (if sync? 0 (go-try- 0))
     (if sync?
       ;; Synchronous mode
-      (let [branches (k/get store :branches nil {:sync? true})
-            multi-branch? (> (count branches) 1)
+      (if-let [skipped (skip-headered store true)]
+        skipped
+        (let [branches (k/get store :branches nil {:sync? true})
+              multi-branch? (> (count branches) 1)
             ;; A durable root pins a record older than the head; freed-address
             ;; hints are then unsound for the same reason they are across
             ;; branches (see below). Pause while any LIVE root exists — an
             ;; expired one is what the offline collector reaps, and a process
             ;; that only ever runs this collector must not stay paused for it.
-            rooted? (seq (roots/live-roots store {:sync? true}))
-            diff-buf (:datahike/diff-buf-size store 0)
-            store-id (or (:datahike/store-id store)
-                         (get-in store [:storage :config :store :id]))]
-        (cond
-          rooted?
-          (do
-            (log/debug :datahike/ogc-skip-gc-roots {:store-id store-id})
-            0)
+              rooted? (seq (roots/live-roots store {:sync? true}))
+              diff-buf (:datahike/diff-buf-size store 0)
+              store-id (or (:datahike/store-id store)
+                           (get-in store [:storage :config :store :id]))]
+          (cond
+            rooted?
+            (do
+              (log/debug :datahike/ogc-skip-gc-roots {:store-id store-id})
+              0)
 
           ;; Online GC consumes persistent-sorted-set's markFreed stream, which pss documents
           ;; as a HINT and not a reachability claim. Under diff-buf that hint is only sound for
@@ -255,81 +289,83 @@
           ;; Warn rather than debug: this is a correctness constraint, not a capability limit
           ;; like the multi-branch case below. Connect refuses the combination outright, so
           ;; reaching here means either :allow-unsafe-config or a direct online-gc! call.
-          (pos? diff-buf)
-          (do
-            (log/warn :datahike/ogc-skip-diff-buf
-                      {:msg "Online GC is unsafe with diff-buf and was skipped. Use offline GC (d/gc-storage)."
-                       :diff-buf-size diff-buf})
-            0)
+            (pos? diff-buf)
+            (do
+              (log/warn :datahike/ogc-skip-diff-buf
+                        {:msg "Online GC is unsafe with diff-buf and was skipped. Use offline GC (d/gc-storage)."
+                         :diff-buf-size diff-buf})
+              0)
 
           ;; Commit records or fused roots name the nodes too; see `unsafe-retainers`.
           ;; Connect and create refuse this, so here it is a direct call or a
           ;; background loop started on such a database.
-          (skip-unsafe store)
-          0
+            (skip-unsafe store)
+            0
 
-          multi-branch?
-          (do
-            (log/debug :datahike/ogc-skip-multi-branch "Use offline GC instead")
-            0)
+            multi-branch?
+            (do
+              (log/debug :datahike/ogc-skip-multi-branch "Use offline GC instead")
+              0)
 
-          :else
-          (let [[to-recycle _remaining] (get-and-clear-eligible-freed! store grace-period-ms)]
-            (if (seq to-recycle)
-              (let [freelist (-> store :storage :freelist)
-                    crypto-hash? (-> store :storage :config :crypto-hash?)]
-                (if (and freelist (not crypto-hash?))
-                  (do
-                    (log/debug :datahike/ogc-recycle {:count (count to-recycle)})
-                    (recycle-freed-addresses! store to-recycle))
-                  (do
-                    (log/debug :datahike/ogc-delete {:count (count to-recycle)})
-                    (delete-freed-addresses! store to-recycle max-batch true))))
-              0))))
+            :else
+            (let [[to-recycle _remaining] (get-and-clear-eligible-freed! store grace-period-ms)]
+              (if (seq to-recycle)
+                (let [freelist (-> store :storage :freelist)
+                      crypto-hash? (-> store :storage :config :crypto-hash?)]
+                  (if (and freelist (not crypto-hash?))
+                    (do
+                      (log/debug :datahike/ogc-recycle {:count (count to-recycle)})
+                      (recycle-freed-addresses! store to-recycle))
+                    (do
+                      (log/debug :datahike/ogc-delete {:count (count to-recycle)})
+                      (delete-freed-addresses! store to-recycle max-batch true))))
+                0)))))
       ;; Asynchronous mode
       (go-try-
-       (let [branches (<?- (k/get store :branches nil {:sync? false}))
-             multi-branch? (> (count branches) 1)
-             rooted? (seq (<?- (roots/live-roots store {:sync? false})))
-             diff-buf (:datahike/diff-buf-size store 0)
-             store-id (or (:datahike/store-id store)
-                          (get-in store [:storage :config :store :id]))]
-         (cond
-           rooted?
-           (do
-             (log/debug :datahike/ogc-skip-gc-roots {:store-id store-id})
-             0)
+       (if-let [skipped (<?- (skip-headered store false))]
+         skipped
+         (let [branches (<?- (k/get store :branches nil {:sync? false}))
+               multi-branch? (> (count branches) 1)
+               rooted? (seq (<?- (roots/live-roots store {:sync? false})))
+               diff-buf (:datahike/diff-buf-size store 0)
+               store-id (or (:datahike/store-id store)
+                            (get-in store [:storage :config :store :id]))]
+           (cond
+             rooted?
+             (do
+               (log/debug :datahike/ogc-skip-gc-roots {:store-id store-id})
+               0)
 
            ;; See the synchronous arm above for why diff-buf is refused here.
-           (pos? diff-buf)
-           (do
-             (log/warn :datahike/ogc-skip-diff-buf
-                       {:msg "Online GC is unsafe with diff-buf and was skipped. Use offline GC (d/gc-storage)."
-                        :diff-buf-size diff-buf})
-             0)
+             (pos? diff-buf)
+             (do
+               (log/warn :datahike/ogc-skip-diff-buf
+                         {:msg "Online GC is unsafe with diff-buf and was skipped. Use offline GC (d/gc-storage)."
+                          :diff-buf-size diff-buf})
+               0)
 
            ;; See the synchronous arm.
-           (skip-unsafe store)
-           0
+             (skip-unsafe store)
+             0
 
-           multi-branch?
-           (do
-             (log/debug :datahike/ogc-skip-multi-branch "Use offline GC instead")
-             0)
+             multi-branch?
+             (do
+               (log/debug :datahike/ogc-skip-multi-branch "Use offline GC instead")
+               0)
 
-           :else
-           (let [[to-recycle _remaining] (get-and-clear-eligible-freed! store grace-period-ms)]
-             (if (seq to-recycle)
-               (let [freelist (-> store :storage :freelist)
-                     crypto-hash? (-> store :storage :config :crypto-hash?)]
-                 (if (and freelist (not crypto-hash?))
-                   (do
-                     (log/debug :datahike/ogc-recycle {:count (count to-recycle)})
-                     (recycle-freed-addresses! store to-recycle))
-                   (do
-                     (log/debug :datahike/ogc-delete {:count (count to-recycle)})
-                     (<?- (delete-freed-addresses! store to-recycle max-batch false)))))
-               0))))))))
+             :else
+             (let [[to-recycle _remaining] (get-and-clear-eligible-freed! store grace-period-ms)]
+               (if (seq to-recycle)
+                 (let [freelist (-> store :storage :freelist)
+                       crypto-hash? (-> store :storage :config :crypto-hash?)]
+                   (if (and freelist (not crypto-hash?))
+                     (do
+                       (log/debug :datahike/ogc-recycle {:count (count to-recycle)})
+                       (recycle-freed-addresses! store to-recycle))
+                     (do
+                       (log/debug :datahike/ogc-delete {:count (count to-recycle)})
+                       (<?- (delete-freed-addresses! store to-recycle max-batch false)))))
+                 0)))))))))
 
 (defn start-background-gc!
   "Start a background process that periodically runs online GC.
@@ -342,6 +378,9 @@
        :max-batch - Maximum addresses to delete per run (default 1000)
 
    Returns: A channel that can be closed to stop the background GC
+
+   On a store with a store header (every database created by this version)
+   online GC is disabled: the loop logs that once and stops.
 
    Example:
      (def stop-ch (start-background-gc! store {:grace-period-ms 60000
@@ -357,15 +396,18 @@
     (async/go-loop []
       (let [[_ ch] (async/alts! [stop-ch (async/timeout interval-ms)])]
         (when-not (= ch stop-ch)
-          ;; Run GC asynchronously
-          (try
-            (let [deleted (async/<! (online-gc! store {:grace-period-ms grace-period-ms
-                                                       :max-batch max-batch
-                                                       :enabled? true
-                                                       :sync? false}))]
-              (when (and deleted (pos? deleted))
-                (log/debug :datahike/background-gc-deleted {:count deleted})))
-            (catch #?(:clj Exception :cljs js/Error) e
-              (log/warn :datahike/background-gc-error {:error e})))
-          (recur))))
+          (if (true? (async/<! (k/exists? (sh/authoritative-store store) sh/header-key {:sync? false})))
+            (log/warn :datahike/ogc-background-stopped {:msg headered-store-message})
+            (do
+              ;; Run GC asynchronously
+              (try
+                (let [deleted (async/<! (online-gc! store {:grace-period-ms grace-period-ms
+                                                           :max-batch max-batch
+                                                           :enabled? true
+                                                           :sync? false}))]
+                  (when (and deleted (pos? deleted))
+                    (log/debug :datahike/background-gc-deleted {:count deleted})))
+                (catch #?(:clj Exception :cljs js/Error) e
+                  (log/warn :datahike/background-gc-error {:error e})))
+              (recur))))))
     stop-ch))

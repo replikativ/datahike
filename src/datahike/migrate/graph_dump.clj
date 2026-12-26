@@ -23,6 +23,7 @@
             [datahike.index.persistent-set :as pset]
             [datahike.index.secondary :as sec]
             [datahike.migrate.cbor :as mcbor]
+            [datahike.store-header :as sh]
             [datahike.migrate.compress :as mz]
             [datahike.migrate.digest :as dig]
             [datahike.migrate.fs :as fs]
@@ -1475,7 +1476,7 @@
   [store]
   (let [heads (into (sorted-map)
                     (for [b (read-branches store "verify-graph-dump" :verify/source-branches-unreadable)]
-                      [b (k/get store b nil {:sync? true})]))
+                      [b (sh/check-head! store (k/get store b nil {:sync? true}))]))
         pins (capture-pins store)
         configs (into #{} (map record-config) (vals heads))]
     {:heads (update-vals heads #(get-in % [:meta :datahike/commit-id]))
@@ -1570,7 +1571,8 @@
   "See `datahike.migrate/verify-graph-dump`."
   [conn-or-store dir opts]
   (check-opts! opts "verify-graph-dump" :verify/invalid-option)
-  (let [store (extract-store conn-or-store)
+  (let [;; the source's store header, before any of its heads is read
+        store (some-> (extract-store conn-or-store) (sh/checked-store! {:sync? true}))
         every (long (or (:verify-every opts) 1000))
         manifest (read-manifest dir)
         view (when store (source-view store))

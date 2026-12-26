@@ -478,7 +478,10 @@
 
 (defn- client-config [server config]
   (let [cfg (credentials/incoming-config
-             (cond-> config (string? config) (-> dc/uri->config dc/load-config)))]
+             ;; A URI names a store and nothing else: hand the API only that,
+             ;; so the defaults loading fills in are not taken for settings
+             ;; the client supplied (the store header decides those).
+             (cond-> config (string? config) (-> dc/uri->config dc/load-config (select-keys [:store]))))]
     ;; Authorization sees the same UUID the resolver will receive, even
     ;; for an ID-only request from a client without the Datahike library.
     (if (:resolve-store server)

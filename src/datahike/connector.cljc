@@ -8,6 +8,7 @@
             [datahike.index.interface :as dii]
             [datahike.writing :as dsi]
             [datahike.online-gc :as online-gc]
+            [datahike.store-header :as sh]
             [datahike.config :as dc]
             [datahike.tools :as dt #?(:clj :refer :cljs :refer-macros) [meta-data]]
             [datahike.writer :as w]
@@ -437,14 +438,60 @@
          :index-config :fuse-index-roots? :commit-graph?
          (cons :value-caps (keys dc/default-value-caps))))
 
+(defn- check-header-fixed-settings!
+  "Refuse a reuse whose caller `supplied` (`sh/supplied-settings`) a
+   different value for a create-time setting than the store header: the
+   header is the authority, whatever `:allow-unsafe-config` says. A fresh
+   connect refuses the same conflicts (`sh/adopt-settings`)."
+  [supplied header]
+  (let [conflicts (sh/settings-conflicts supplied header)]
+    (when (seq conflicts)
+      (throw (ex-info "The config names create-time settings that differ from the store header's."
+                      {:error :datahike.store/header-settings-mismatch
+                       :type :config-does-not-match-existing-connections
+                       :conflicts conflicts})))))
+
 (declare release*)
+
+(defn- stored-config-to-adopt
+  "The part of a database's stored (or open connection's) config a trusted
+   reopen by store takes over (`reopen`): everything but the store access,
+   the writer, the branch and the per-process settings."
+  [config]
+  (dissoc config :store :writer :branch :initial-tx :name
+          :search-cache-size :store-cache-size :online-gc))
 
 (defn- check-reused-connection!
   "The checks a caller must pass before it is handed a connection that another
    connect built: its config must agree with that connection's, and a fencing
-   demand is judged against the writer the caller actually gets."
-  [config conn]
-  (let [conn-config (:config @(:wrapped-atom conn))
+   demand is judged against the writer the caller actually gets. A trusted
+   reopen (`adopt-stored?`) first takes the settings it omits from the
+   connection, then passes the same checks."
+  [config supplied adopt-stored? conn]
+  ;; The header was checked when the connection was built; the capabilities
+  ;; this process understands may have changed since, and a 0.8 store is handed
+  ;; out only to a caller that holds the legacy opt-in itself.
+  (let [store (:store @(:wrapped-atom conn))
+        _ (sh/assert-opened! store "Reusing a connection")
+        config (if-let [header (:header (sh/opened store))]
+                 (do (sh/check-header! header)
+                     (online-gc/refuse-on-headered-store! config)
+                     (check-header-fixed-settings! supplied header)
+                     ;; the settings the caller did not supply are the header's,
+                     ;; as on a fresh connect, before the configs are compared;
+                     ;; a supplied :index the connection does not have is still
+                     ;; refused below, as in 0.8
+                     (merge config (apply dissoc (sh/header-settings header) (keys supplied))))
+                 config)
+        conn-config (:config @(:wrapped-atom conn))
+        ;; an open connection's :allow-unsafe-config true is never taken
+        ;; over: a reopen that does not set it itself is refused below, as an
+        ;; ordinary connect is. A stored explicit false is adopted.
+        config (if adopt-stored?
+                 (merge (cond-> (stored-config-to-adopt conn-config)
+                          (:allow-unsafe-config conn-config) (dissoc :allow-unsafe-config))
+                        config)
+                 config)
   ;; replace store config with its identity
         cfg (normalize-config config)
         conn-cfg (normalize-config conn-config)]
@@ -496,9 +543,9 @@
   "`conn` is a registered connection on which this caller already holds one
    lease. Return it if the caller's config is compatible; otherwise give the
    lease back and rethrow, so a refused connect does not pin the connection."
-  [config conn]
+  [config supplied adopt-stored? conn]
   (try
-    (check-reused-connection! config conn)
+    (check-reused-connection! config supplied adopt-stored? conn)
     conn
     (catch #?(:clj Exception :cljs :default) e
       ;; Strict: only this connection is debited. The lease was taken a moment
@@ -623,7 +670,18 @@
               (closed-in-time! conn-id (async/<!! closed))
               closed))))
 
+(declare -connect-impl**)
+
 (defn -connect-impl* [config opts]
+  (let [;; What the caller supplied, as the public `connect` captured it from
+        ;; the map it was handed; a direct caller of this function is taken
+        ;; to supply every setting its config names. No option selects the
+        ;; trusted reopen policy (`reopen`).
+        supplied (get opts sh/supplied-key (sh/supplied-settings config))
+        opts (sh/without-internal-opts opts)]
+    (-connect-impl** config supplied false opts)))
+
+(defn- -connect-impl** [config supplied adopt-stored? opts]
   (async+sync (:sync? opts) *default-sync-translation*
               (go-try-
                (let [_ (log/debug :datahike/connect {:config (update-in config [:store] dissoc :password)})
@@ -633,8 +691,12 @@
                      ;; because a connection is already open, and a refused
                      ;; one must not leave a store open behind it.
                      _ (ds/validate-tiered-config! store-config)
+                     _ (sh/check-branch-name! (:branch config))
                      store-id (ds/store-identity store-config)
                      conn-id [store-id (:branch config)]
+                     ;; What this connect opened and still owns ({:store
+                     ;; :lease :conn}): released, and awaited, on every failure
+                     ;; path below, until the connection takes it over.
                      pending* (volatile! nil)
                      ;; A released connection to this branch may still be
                      ;; committing. ClojureScript cannot wait synchronously;
@@ -642,13 +704,48 @@
                      _ (when-let [closed (wait-for-close conn-id (:sync? opts))]
                          (closed-in-time! conn-id (<?- closed)))]
                  (if-let [conn (get-connection conn-id)]
-                   (reuse-connection! config conn)
+                   (reuse-connection! config supplied adopt-stored? conn)
                    (try
                      (let [raw-store (<?- (ks/connect-store store-config opts))
                            _         (when-not raw-store
                                        (log/raise "Backend does not exist." {:type   :backend-does-not-exist
                                                                              :config store-config}))
-                           _ (vreset! pending* {:store raw-store})
+                           _         (vreset! pending* {:store raw-store})
+                         ;; The store header, before anything else is read. It is
+                         ;; read through the RAW store -- it needs no Datahike
+                         ;; handler -- from its authoritative tier, and checked
+                         ;; before any branch head is fetched or decoded
+                         ;; (sequential: the head is fetched only after the check,
+                         ;; see the format note, section 9). A store without a
+                         ;; header is either empty -- the open ends here, before
+                         ;; any tier is populated -- or a 0.8 store, opened only
+                         ;; under the internal legacy opt-in.
+                           header    (<?- (sh/read-header raw-store opts))
+                           _         (if header
+                                       (do (sh/check-header! header)
+                                           (online-gc/refuse-on-headered-store! config))
+                                       (cond
+                                         (not (<?- (sh/legacy-store? raw-store (:branch config) opts)))
+                                         (log/raise "Database does not exist." {:type   :db-does-not-exist
+                                                                                :config config})
+
+                                         (not (sh/legacy-store-allowed?))
+                                         (throw (sh/legacy-store-error store-config))))
+                           raw-store (sh/mark-opened raw-store header)
+                           _         (vswap! pending* assoc :store raw-store)
+                         ;; The header's create-time settings, BEFORE anything is
+                         ;; built from the config (the storage handlers read
+                         ;; :index and :index-config): a setting the caller
+                         ;; omits is the header's, one it gives differently is
+                         ;; refused, with or without :allow-unsafe-config.
+                         ;; Every head this connection publishes carries them.
+                           config    (if header
+                                       (let [index (:index supplied)]
+                                         (when (and index (not= index (get-in header [:settings :index])))
+                                           (log/warn :datahike/index-mismatch
+                                                     {:stored-index (get-in header [:settings :index])}))
+                                         (sh/adopt-settings config supplied header))
+                                       config)
                          ;; Reserve this connection's node cache BEFORE building
                          ;; storage, and hand it to storage explicitly. The
                          ;; reservation is what lets a sibling branch connecting
@@ -665,11 +762,22 @@
                                (closed-in-time! conn-id (<?- closed)))
                            raw-store  (assoc raw-store dii/node-cache-key node-cache)
                            store     (ds/add-cache-and-handlers raw-store config)
+                           _         (vswap! pending* assoc :store store)
                            _ (<?- (ds/ready-store (assoc store-config :opts opts) store))
                            stored-db (<?- (k/get store (:branch config) nil opts))
                            _         (when-not stored-db
-                                       (log/raise "Database does not exist." {:type   :db-does-not-exist
-                                                                              :config config}))
+                                       (let [created-but-empty? (and header
+                                                                     (not (<?- (k/exists? store :branches opts))))]
+                                         (if created-but-empty?
+                                           (log/raise (str "Database does not exist: the store was created, but its "
+                                                           "creation stopped before the first branch head was written. "
+                                                           "create-database with the same configuration finishes it.")
+                                                      {:type   :db-does-not-exist
+                                                       :error  :datahike.store/created-but-empty
+                                                       :config config})
+                                           (log/raise "Database does not exist." {:type   :db-does-not-exist
+                                                                                  :config config}))))
+                           stored-db (sh/with-header-settings store (sh/check-head! store stored-db))
                            [config store stored-db]
                            (let [intended-index (:index config)
                                  stored-index   (get-in stored-db [:config :index])]
@@ -678,8 +786,11 @@
                                  (log/warn :datahike/index-mismatch {:stored-index stored-index})
                                  (let [config    (assoc config :index stored-index)
                                        store     (ds/add-cache-and-handlers raw-store config)
+                                       _ (vswap! pending* assoc :store store)
                                        _ (<?- (ds/ready-store (assoc store-config :opts opts) store))
-                                       stored-db (<?- (k/get store (:branch config) nil opts))]
+                                       stored-db (sh/with-header-settings
+                                                   store
+                                                   (sh/check-head! store (<?- (k/get store (:branch config) nil opts))))]
                                    [config store stored-db]))
                                [config store stored-db]))
                          ;; Adopt create-time-fixed index settings (:index-config
@@ -704,13 +815,19 @@
                                ;; tiered store, a listing of every key) ran above.
                                (= fixed config)
                                (let [store     (ds/add-cache-and-handlers raw-store config')
-                                     stored-db (<?- (k/get store (:branch config') nil opts))]
+                                     _ (vswap! pending* assoc :store store)
+                                     stored-db (sh/with-header-settings
+                                                 store
+                                                 (sh/check-head! store (<?- (k/get store (:branch config') nil opts))))]
                                  [config' store stored-db])
 
                                :else
                                (let [store     (ds/add-cache-and-handlers raw-store config')
+                                     _ (vswap! pending* assoc :store store)
                                      _ (<?- (ds/ready-store (assoc store-config :opts opts) store))
-                                     stored-db (<?- (k/get store (:branch config') nil opts))]
+                                     stored-db (sh/with-header-settings
+                                                 store
+                                                 (sh/check-head! store (<?- (k/get store (:branch config') nil opts))))]
                                  [config' store stored-db])))
                          ;; The runtime db is built from the connect-time config (below),
                          ;; but value-size caps live only in the *stored* config (written
@@ -722,7 +839,15 @@
                                                       (keys dc/default-value-caps)))
                            _ (version-check stored-db)
                            _ (warn-incomplete-counts! config stored-db)
-                           _ (when-not (:allow-unsafe-config config)
+                         ;; Whether the consistency check is skipped is the
+                         ;; connecting process's own choice, never the head's.
+                           unsafe?   (:allow-unsafe-config config)
+                         ;; A trusted reopen by store alone takes the rest of the
+                         ;; database's configuration from the checked head.
+                           config (if adopt-stored?
+                                    (merge (stored-config-to-adopt (:config stored-db)) config)
+                                    config)
+                           _ (when-not unsafe?
                                (ensure-stored-config-consistency config (:config stored-db)))
                            conn      (conn-from-db #?(:clj (dsi/stored->db (assoc stored-db :config config) store)
                                                       :cljs (<?- (dsi/load-stored-db (assoc stored-db :config config) store (:sync? opts)))))]
@@ -743,7 +868,7 @@
                            ;; now holds one lease on that connection.
                            registered
                            (do (discard-unpublished! conn)
-                               (reuse-connection! config registered))
+                               (reuse-connection! config supplied adopt-stored? registered))
 
                            :else
                            (do
@@ -778,6 +903,21 @@
 
 ;; public API
 
+(defn ^:no-doc reopen
+  "INTERNAL, trusted: connect a local (`:self`) database known only by its
+   store, for a process that reopens the databases it serves (the Kabel
+   listener's restart). `config` names the store access and the header's
+   create-time settings; the rest of the database's configuration (for
+   example `:allow-index-backfill?`) is taken from its checked branch head,
+   or, when the database is already open in this process, from that
+   connection, before the ordinary consistency and compatibility checks.
+   Whether the consistency check is skipped is decided by `config` alone.
+   Not reachable through `connect` or any option. Blocks; returns the
+   connection."
+  [config]
+  (let [loaded (dissoc (dc/load-config config) :initial-tx :remote-peer :name)]
+    (-connect-impl** loaded (sh/supplied-settings config) true {:sync? true})))
+
 (defn connect
   "Connect to a Datahike database.
    
@@ -786,13 +926,18 @@
   ([] (connect {} {}))
   ([config] (connect config {}))
   ([config opts]
-   (let [opts (merge {:sync? true} opts)
+   (let [;; Internal option keys a caller passes are ignored.
+         opts (merge {:sync? true} (sh/without-internal-opts opts))
          normalized (cond
                       (string? config) (dc/uri->config config)
                       (map? config) config
                       :else config)
          loaded (dissoc (dc/load-config normalized) :initial-tx :remote-peer :name)]
-     (-connect* loaded opts))))
+     ;; Which create-time settings the caller supplied is taken from the map
+     ;; it handed in, before loading fills in defaults, and passed to
+     ;; construction explicitly: only those can conflict with the store
+     ;; header (`sh/adopt-settings`). Nothing of it is kept on the config.
+     (-connect* loaded (assoc opts sh/supplied-key (sh/supplied-settings normalized))))))
 
 (defn- release* [connection release-all? strict?]
   ;; ONE read: between two, another release can mark the connection :released,

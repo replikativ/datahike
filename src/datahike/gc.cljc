@@ -9,6 +9,7 @@
             [datahike.index.secondary :as sec]
             [datahike.schema :as schema]
             [datahike.store :as ds]
+            [datahike.store-header :as sh]
             [konserve.core :as k]
             [konserve.gc :refer [sweep!]]
             [replikativ.logging :as log]
@@ -443,6 +444,37 @@
 (defn- end-cutoff! [store-id]
   (swap! cutoff-runs update-in [store-id :active] dec))
 
+(defn- check-collecting-db!
+  "Refuse to collect under `db` unless it is the store's database, after the
+   header check: its create-time settings must be the header's (they decide
+   which trees are marked: the temporal indexes, attribute-ref edges), and its
+   lineage (`:datahike/id`) must be that of the branch head now in the store.
+   A store id survives delete/recreate; `:datahike/id` does not, so a database
+   replaced under the same store is refused here rather than collected with
+   the previous database's view of it. A branch with no head names no
+   lineage to compare.
+
+   Returns the config to collect with: `db`'s, with the header's create-time
+   settings over it. The check above only compares the settings `db` carries;
+   one it lacks must not fall back to a default during the mark (an absent
+   `:keep-history?` would skip the temporal trees and sweep live nodes)."
+  [{:keys [config store] :as db}]
+  (go-try S
+          (sh/check-head! store db)
+          (when-let [head (<? S (k/get store (:branch config) nil {:sync? false}))]
+            (sh/check-head! store head)
+            (let [collecting (get-in db [:meta :datahike/id])
+                  current (get-in head [:meta :datahike/id])]
+              (when (not= collecting current)
+                (throw (ex-info (str "The database being collected is not the one in the store: it "
+                                     "was replaced under the same store. Reconnect.")
+                                {:error :datahike.store/lineage-changed
+                                 :type :database-lineage-changed
+                                 :branch (:branch config)
+                                 :collecting-db collecting
+                                 :stored-db current})))))
+          (:config (sh/with-header-settings store db))))
+
 (defn gc-storage!
   "Invokes garbage collection on the database by whitelisting currently known branches.
   All db snapshots on these branches before remove-before date will also be
@@ -518,7 +550,13 @@
                  cutoff-run? (cutoff? remove-before)
                  _ (when cutoff-run? (begin-cutoff! store-id))]
              (try
-               (let [min-age-ms (or min-age-ms (default-min-age-ms config))
+               ;; The store header before anything else: a collector that does
+               ;; not know a required capability could miss an edge and delete
+               ;; live data (format note, section 11).
+               (<? S (sh/recheck! store {:sync? false}))
+               (let [;; from here on, the header's settings decide what is marked
+                     config (<? S (check-collecting-db! db))
+                     min-age-ms (or min-age-ms (default-min-age-ms config))
                  ;; Cutoff from konserve's monotonic write clock — the SAME
                  ;; source that stamps :last-write. Strictly increasing, so a
                  ;; cutoff acquired after a write is strictly greater than the
@@ -654,6 +692,7 @@
                      reachable (-> (apply set/union (map :reachable walked))
                                    (set/union (apply set/union (map :store-refs walked)))
                                    (conj :branches)
+                                   (conj sh/header-key)
                                    (conj roots/registry-key))
                      building-secondary? (boolean (some :building-secondary? walked))]
                  (log/trace :datahike/gc-reachable {:reachable-count (count reachable)
@@ -715,7 +754,11 @@
    (async+sync
     (:sync? opts) *default-sync-translation*
     (go-try-
-     (let [{:keys [config store]} db
+     (let [{:keys [store]} db
+           ;; the same header check as `gc-storage!`, before any head is read
+           _ (<?- (sh/recheck! store opts))
+           ;; and the same settings: the header's, whatever `db` carries
+           config (:config (sh/with-header-settings store (sh/check-head! store db)))
            branches (require-branches (<?- (k/get store :branches nil opts)))
            ;; A blob named only by a rooted commit is live too: the sweep spares
            ;; it, so the set the application sweeps its own storage against must
@@ -760,6 +803,8 @@
     (:sync? opts) *default-sync-translation*
     (go-try-
      (let [{:keys [store]} db
+           ;; the same header check as `gc-storage!`, before any head is read
+           _ (<?- (sh/recheck! store opts))
            branches (<?- (k/get store :branches nil opts))
            root-keys (map roots/record-key (keys (<?- (roots/roots store opts))))
            seeds (concat branches root-keys)]
@@ -833,6 +878,10 @@
                (store-refs config schema ident-ref-map aevt taevt)
                #{})))))
 
+(defn- header-refusal? [x]
+  (and (instance? #?(:clj Throwable :cljs js/Error) x)
+       (= "datahike.store" (some-> (:error (ex-data x)) namespace))))
+
 (defn start-background-gc!
   "Runs `gc-storage!` on `conn`'s database periodically in the background and
    returns a zero-arg stop function. EXPERIMENTAL.
@@ -857,8 +906,15 @@
                           pruned from the commit graph each cycle (ranged GC);
                           default nil keeps all history.
 
-   Errors in a cycle are logged and the loop continues; stop with the
-   returned function."
+   Errors in a cycle are logged and the loop continues, except a refusal by
+   the store header check (`datahike.store-header/recheck!`), which is logged
+   once and ends the loop, as does a released connection. Stop it with the
+   returned function.
+
+   Each cycle collects from the connection's store and config as they are; it
+   does not deref the connection (which would re-read and decode the branch
+   head, blocking, before the header is checked): `gc-storage!` checks the
+   header first and reads every head itself."
   ([conn] (start-background-gc! conn {}))
   ([conn {:keys [interval-ms history-window-ms]
           :or {interval-ms 300000}}]
@@ -871,9 +927,24 @@
                                   (- (long (ku/monotonic-now-ms))
                                      (long history-window-ms)))
                                  (#?(:clj Date. :cljs js/Date.) 0))
-                 res (async/<! (gc-storage! @conn remove-before))]
-             (if (instance? #?(:clj Throwable :cljs js/Error) res)
-               (log/warn :datahike/background-gc-error {:error res})
-               (log/debug :datahike/background-gc-cycle {:swept (count res)})))
-           (recur))))
+                 db @(:wrapped-atom conn)
+                 res (if (= :released db)
+                       ::released
+                       (async/<! (gc-storage! db remove-before)))]
+             (cond
+               (= ::released res)
+               (log/info :datahike/background-gc-stopped {:reason :connection-released})
+
+               ;; A store header this process cannot collect under does not
+               ;; change by retrying: stop rather than warn every cycle.
+               (header-refusal? res)
+               (log/error :datahike/background-gc-stopped {:error res})
+
+               (instance? #?(:clj Throwable :cljs js/Error) res)
+               (do (log/warn :datahike/background-gc-error {:error res})
+                   (recur))
+
+               :else
+               (do (log/debug :datahike/background-gc-cycle {:swept (count res)})
+                   (recur)))))))
      (fn stop-background-gc! [] (async/close! stop-ch) :stopped))))

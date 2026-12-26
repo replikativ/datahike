@@ -52,7 +52,7 @@
                (d/connect cfg))
           ;; everything will fit into the root nodes of each index here
         num-roots 3
-        fresh-count (+ num-roots 4) ;; :branches + :db + cid + roots + schema-meta
+        fresh-count (+ num-roots 5) ;; [:header] + :branches + :db + cid + roots + schema-meta
         history-count 3]
     (testing "Test initial store counts."
       (is (= 1 (count (-mark (:eavt @conn)))))

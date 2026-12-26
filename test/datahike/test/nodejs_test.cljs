@@ -708,39 +708,35 @@
 (defn- resident-transact [old args]
   (txp/check-report (dw/transact! old args)))
 
-(deftest-async legacy-online-gc
+(deftest-async online-gc-skips-headered-store
   ;; Only the resident evaluator records reclamation hints on the store.
-  ;; Exercise the deprecated collector explicitly until its removal.
-  (doseq [branched? [false true]]
-    (let [cfg {:store {:backend :file :path (tmp-dir) :id (random-uuid)}
-               :writer {:backend :self :write-fn-map {'transact! resident-transact}}
-               :online-gc {:enabled? false}
-               :commit-graph? false :fuse-index-roots? false
-               :crypto-hash? false :keep-history? false :schema-flexibility :write}]
-      (try
-        (is (map? (<! (d/create-database cfg))))
-        (let [conn (d/connect cfg)]
-          (try
-            (is (some? (:db-after (<! (d/transact! conn [{:db/ident :name
-                                                          :db/valueType :db.type/string
-                                                          :db/cardinality :db.cardinality/one}])))))
-            (is (some? (:db-after (<! (d/transact! conn [{:name "Alice"}])))))
-            (let [store (:store @conn)
-                  freed (get-in store [:storage :freed-addresses])]
-              (when branched?
-                (<! (k/assoc store :branches #{:db :branch-a}))
-                (is (= #{:db :branch-a} (<! (k/get store :branches)))))
-              (is (some? (:db-after (<! (d/transact! conn [{:name "Bob"}])))))
-              (let [before @freed
-                    result (<! (online-gc/online-gc! store {:enabled? true :grace-period-ms 0 :sync? false}))]
-                (is (seq before))
-                (is (number? result))
-                (if branched?
-                  (do (is (= 0 result)) (is (= before @freed)))
-                  (is (empty? @freed)))
-                (is (= #{"Alice" "Bob"} (set (d/q '[:find [?n ...] :where [_ :name ?n]] @conn))))))
-            (finally (d/release conn true))))
-        (finally (<! (d/delete-database cfg)))))))
+  ;; Online GC is disabled on stores with a store header, which every new
+  ;; database has: an explicit run collects nothing and leaves the hints to
+  ;; offline GC.
+  (let [cfg {:store {:backend :file :path (tmp-dir) :id (random-uuid)}
+             :writer {:backend :self :write-fn-map {'transact! resident-transact}}
+             :online-gc {:enabled? false}
+             :commit-graph? false :fuse-index-roots? false
+             :crypto-hash? false :keep-history? false :schema-flexibility :write}]
+    (try
+      (is (map? (<! (d/create-database cfg))))
+      (let [conn (d/connect cfg)]
+        (try
+          (is (some? (:db-after (<! (d/transact! conn [{:db/ident :name
+                                                        :db/valueType :db.type/string
+                                                        :db/cardinality :db.cardinality/one}])))))
+          (is (some? (:db-after (<! (d/transact! conn [{:name "Alice"}])))))
+          (is (some? (:db-after (<! (d/transact! conn [{:name "Bob"}])))))
+          (let [store (:store @conn)
+                freed (get-in store [:storage :freed-addresses])
+                before @freed
+                result (<! (online-gc/online-gc! store {:enabled? true :grace-period-ms 0 :sync? false}))]
+            (is (seq before))
+            (is (= 0 result))
+            (is (= before @freed))
+            (is (= #{"Alice" "Bob"} (set (d/q '[:find [?n ...] :where [_ :name ?n]] @conn)))))
+          (finally (d/release conn true))))
+      (finally (<! (d/delete-database cfg))))))
 
 ;; diff-buf phase-1 gate: read a JVM-written diff-buf store from cljs and verify the
 ;; buffered-leaf projection (Branch.child) reconstructs identical datoms cross-host.

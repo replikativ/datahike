@@ -15,6 +15,14 @@
           :schema-flexibility :write
           :initial-tx schema})
 
+(defn- reading-released-stores
+  "Run `f` with the internal opt-in that lets this code open stores written by
+   a released 0.8 Datahike: 0.9 refuses them otherwise. Resolved at run time,
+   so this file still loads under the released code that writes the fixtures."
+  [f]
+  (with-bindings {(requiring-resolve 'datahike.store-header/*open-legacy-stores*) true}
+    (f)))
+
 (def size 10000)
 
 (defn write [opt]
@@ -31,7 +39,7 @@
 
 (defn read [opt]
   (log/info :backward-test/reading "Reading using latest code")
-  (let [conn (d/connect cfg)
+  (let [conn (reading-released-stores #(d/connect cfg))
         res (first (d/q '[:find (count ?a)
                           :in $
                           :where [?e :age ?a]]

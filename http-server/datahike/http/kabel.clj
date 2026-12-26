@@ -12,13 +12,14 @@
   (:require [clojure.core.async :as async]
             [clojure.java.io :as io]
             [clojure.string :as str]
-            [datahike.api :as d]
             [datahike.connections :refer [*connections*]]
+            [datahike.connector :as connector]
             [datahike.http.routes :as routes]
             [datahike.http.stores :as stores]
             [datahike.kabel.cbor-handlers :as cbor]
             [datahike.kabel.handlers :as handlers]
             [datahike.credentials :as dh-credentials]
+            [datahike.store-header :as sh]
             [kabel.auth.websocket :as auth]
             [kabel.remote :as remote]
             [kabel.ring-ws :as ring-ws]
@@ -26,7 +27,6 @@
             [kabel.http-kit :refer [create-http-kit-handler!]]
             [kabel.peer :as peer]
             [konserve-sync.core :as sync]
-            [konserve.core :as k]
             [konserve.store :as ks]
             [replikativ.logging :as log]
             [superv.async :refer [S <??]]))
@@ -115,13 +115,14 @@
     datahike.kabel/dispatch        (if (= 'gc-storage! (get-in arg-map [:arg-map :op])) :admin :transact)
     datahike.kabel/create-database :create
     datahike.kabel/delete-database :delete
+    datahike.kabel/store-header    :read
     nil))
 
 (defn- remote-store-id
   "The store a remote call reaches; only a UUID counts as one."
   [fn-name arg-map]
   (let [id (case (remote-name fn-name)
-             datahike.kabel/dispatch (:store-id arg-map)
+             (datahike.kabel/dispatch datahike.kabel/store-header) (:store-id arg-map)
              (get-in arg-map [:config :store :id]))]
     (when (uuid? id) id)))
 
@@ -206,13 +207,22 @@
     (binding [*connections* connections]
       (doseq [store-id (distinct (seq ids))]
         (try
-          ;; Reopen with the stored database settings and local access.
+          ;; Reopen with the create-time settings of the store header -- read
+          ;; and checked before anything else, no branch head is decoded
+          ;; here -- and local access. The connect checks the header again.
           (let [store-config (dh-credentials/resolve-store resolver {:id store-id})
                 store (ks/connect-store store-config {:sync? true})
-                stored (try (k/get store :db nil {:sync? true})
+                header (try (sh/read-header store {:sync? true})
                             (finally (ks/release-store store-config store {:sync? true})))
-                db-config (-> (:config stored) (assoc :store store-config :writer {:backend :self}))
-                conn (d/connect db-config)]
+                _ (when-not header
+                    (throw (ex-info "No store header; not a database this server can reopen."
+                                    {:error :datahike.store/no-header :store-id store-id})))
+                db-config (-> (sh/header-settings (sh/check-header! header))
+                              (assoc :store store-config :writer {:backend :self}))
+                ;; the rest of the database's configuration (e.g.
+                ;; :allow-index-backfill?) from its branch head, read after the
+                ;; header check and through the header's handlers
+                conn (connector/reopen db-config)]
             (when-let [state (get config routes/report-bus-key)]
               (routes/register-report-listener! config state conn))
             (handlers/register-store-for-remote-access! store-id conn server)
