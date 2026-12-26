@@ -88,7 +88,8 @@
         (let [[status body] (ask port "of-bob" "/git/app/-/uses?name=core/f")]
           (is (= 200 status))
           (is (str/includes? body "(defn g [] (f))")))
-        (is (str/includes? (second (ask port "of-bob" "/git/app/-/uses?name=model.Task")) "def make")))
+        (is (str/includes? (second (ask port "of-bob" "/git/app/-/uses?name=model.Task")) "def make"))
+        (is (= ["g"] (map :name (:rows (edn/read-string (second (ask port "of-bob" "/git/app/-/impact?name=core/f"))))))))
 
       (testing "a client can query code and documents together with the commits"
         (let [conn (client/connect (assoc (select-keys app [:store])
