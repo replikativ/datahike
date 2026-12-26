@@ -26,9 +26,9 @@
                            nil)
       (boring/register-record datom-name dd/datom-from-reader)))
 
-(defn- instant->time
-  "Extended time (RFC 9581): 1 is the seconds since 1970, -9 the nanoseconds of
-   that second. Text, boring's own form, ends with the year 9999."
+(defn instant->time
+  "Extended time (RFC 9581, tag 1001): 1 is the seconds since 1970, -9 the
+   nanoseconds of that second. Text, boring's own form, ends with the year 9999."
   [d]
   #?(:clj  (let [ms (.getTime ^Date d)]
              {1 (Math/floorDiv ms 1000) -9 (* 1000000 (Math/floorMod ms 1000))})
@@ -38,12 +38,16 @@
                (throw (ex-info "An invalid date cannot be stored." {:type :datahike.cbor/invalid-date})))
              {1 s -9 (* 1000000 (- ms (* 1000 s)))})))
 
-(defn- time->instant [t]
+(defn time->instant [t]
   (let [s (get t 1) ns (get t -9 0)]
     ;; unchecked: the seconds of the earliest date times 1000 leave the range of
     ;; a long, and the milliseconds bring the sum back
     #?(:clj  (Date. (unchecked-add (unchecked-multiply (long s) 1000) (quot (long ns) 1000000)))
-       :cljs (js/Date. (+ (* 1000 s) (js/Math.floor (/ ns 1000000)))))))
+       :cljs (let [d (js/Date. (+ (* 1000 s) (js/Math.floor (/ ns 1000000))))]
+               (when (js/isNaN (.getTime d))
+                 (throw (ex-info "JavaScript has no date this far from 1970."
+                                 {:type :datahike.cbor/date-out-of-range :seconds s})))
+               d))))
 
 (defn install-value-handlers
   "Values whose form in a store and between peers is not boring's own. Returns a
