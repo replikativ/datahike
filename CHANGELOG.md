@@ -6,6 +6,12 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **Dates after the year 9999 can be exported** — `export-db` and `export-graph-dump` failed
+  with `:boring/unrepresentable-date` when a value was a date before the year 0 or
+  after 9999, such as `(Date. Long/MAX_VALUE)` for "forever". A dump writes such a date
+  as CBOR extended time (tag 1001) now; older versions cannot import that dump. All
+  other dumps keep their bytes. Building an index in the background over such dates
+  failed the same way. (0.8.NNNN, [#1334])
 - **Large programs of rules plan their joins faster and better** — joining the results
   of rules in the same recursion guessed how many rows share a key if there was no
   index for it yet, and could be off by orders of magnitude. The rows are counted now.
@@ -2309,6 +2315,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1329]: https://github.com/replikativ/datahike/pull/1329
 [#1332]: https://github.com/replikativ/datahike/pull/1332
 [#1331]: https://github.com/replikativ/datahike/pull/1331
+[#1334]: https://github.com/replikativ/datahike/pull/1334
 [#1330]: https://github.com/replikativ/datahike/pull/1330
 [#1299]: https://github.com/replikativ/datahike/pull/1299
 [#1298]: https://github.com/replikativ/datahike/pull/1298
