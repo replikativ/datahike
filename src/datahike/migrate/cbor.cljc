@@ -47,6 +47,7 @@
             [boring.data :as bdata]
             [clojure.walk :as walk]
             [datahike.cbor.elements :as elements]
+            [datahike.time :as time]
             [hasch.core :as hasch]))
 
 ;; Resolved once. `Class/forName` is a classloader lookup, and `norm-val` runs
@@ -221,6 +222,16 @@
   "As `sysref-name`, derived for the same reason."
   (bdata/record-type-name (map->AttrRef {})))
 
+(defn- date->time
+  "A far date in a dump: extended time with a fraction in nanoseconds, as 0.8
+   writes and reads it. A store has milliseconds there."
+  [d]
+  (let [{s 1 ms -3} (elements/instant->time d)]
+    {1 s -9 (* 1000000 ms)}))
+
+(defn- time->date [t]
+  (elements/time->moment {1 (get t 1) -3 (quot (get t -9 0) 1000000)}))
+
 (def registry
   "The dump registry. Only SysRef needs registering: boring emits a defrecord's
    type name natively via CBOR tag 27, so the WRITE side needs nothing, and the
@@ -233,7 +244,14 @@
   (-> (boring/tag-registry)
       (boring/register-record sysref-name map->SysRef)
       (boring/register-record attr-ref-name map->AttrRef)
-      (boring/register-tag 1001 nil nil elements/time->instant)))
+      (boring/register-tag 1001 nil nil time->date)
+      ;; `:db.type/date`, as days since 1970 (RFC 8943)
+      (boring/register-tag 100 time/date-type time/epoch-day time/of-epoch-day)
+      ;; `:db.type/timestamp` is boring's own form of `java.time.Instant`
+      #?@(:cljs [(boring/register-tag 27 time/Timestamp
+                                      (fn [t] ["java/instant" [(time/epoch-seconds t) (time/epoch-nanos t)]])
+                                      nil)
+                 (boring/register-record "java/instant" (fn [[s ns]] (time/of-epoch s ns)))])))
 
 (def opts
   "Encode/decode options. `:archival` plus the registry; nothing else is set,
@@ -280,7 +298,7 @@
   [record]
   (if (far-date? record)
     (walk/postwalk #(if (and (not (coll? %)) (far-date? %))
-                      (bdata/tagged-value 1001 (elements/instant->time %))
+                      (bdata/tagged-value 1001 (date->time %))
                       %)
                    record)
     record))

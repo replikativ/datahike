@@ -51,7 +51,10 @@
         (log/raise "Cannot add " datom " because of unique constraint: " found
                    {:error :transact/unique :attribute (.-a datom) :datom datom}))))))
 
-(defn- validate-val [v [_ _ a _ _ :as at] {:keys [config schema ref-ident-map] :as db}]
+(defn- conform-val
+  "`v` as attribute `a` stores it (`ds/conform-value`). Throws if the attribute
+   declares a type that has no such value."
+  [v [_ _ a _ _ :as at] {:keys [config schema ref-ident-map] :as db}]
   (when (nil? v)
     (log/raise "Cannot store nil as a value at " at
                {:error :transact/syntax, :value v, :context at}))
@@ -64,14 +67,22 @@
                   (ref-ident-map v)
                   v)]
 
-    (when (= :write schema-flexibility)
-      (let [schema-spec (if (or (ds/meta-attr? a-ident) (ds/schema-attr? a-ident))
-                          ds/implicit-schema-spec
-                          schema)]
-        (when-not (ds/value-valid? a-ident v-ident schema)
-          (log/raise "Bad entity value " v-ident " at " at ", value does not match schema definition. Must be conform to: "
-                     (ds/describe-type (get-in schema-spec [a-ident :db/valueType]))
-                     {:error :transact/schema :value v-ident :attribute a-ident :schema (get-in db [:schema a-ident])}))))))
+    (if (= :write schema-flexibility)
+      (let [value-type (ds/declared-type a-ident schema)
+            conformed  (ds/conform-value value-type v-ident)]
+        (when (nil? conformed)
+          (let [data {:error :transact/schema :value v-ident :attribute a-ident :schema (get-in db [:schema a-ident])}]
+            (when (and (= :db.type/float value-type) (number? v-ident))
+              (log/raise "Bad entity value " v-ident " at " at ", value does not match schema definition. "
+                         "A float cannot hold it exactly. Convert it first (`float`, `Math.fround`), "
+                         "or declare the attribute :db.type/double." data))
+            (log/raise "Bad entity value " v-ident " at " at ", value does not match schema definition. Must be conform to: "
+                       (ds/describe-type value-type) data)))
+        (cond
+          (not (identical? v v-ident))   v
+          (= :db.type/tuple value-type)  (ds/conform-tuple (dbu/attr-schema db a-ident) conformed)
+          :else                          conformed))
+      v)))
 
 (defn- current-tx [report]
   (inc (get-in report [:db-before :max-tx])))
@@ -1168,8 +1179,8 @@
                 (not-any? #(and (dbu/ref? db %) (tempid? (get entity %))) attrs))
        (loop [remaining (seq attrs) values []]
          (if-let [a (first remaining)]
-           (let [v (get entity a)]
-             (validate-val v [nil nil a v nil] db)
+           (let [v (get entity a)
+                 v (conform-val v [nil nil a v nil] db)]
              (recur (next remaining)
                     (conj values (if (dbu/ref? db a)
                                    (pa/await (dbu/entid-strict db v #?@(:cljs [nil opts])))
@@ -1191,8 +1202,8 @@
                         acc
                         (let [a (dbu/attr-ref-or-ident db ident)
                               v (if (and (dbu/ref? db ident) (tempid? raw)) (tempids raw) raw)
+                              v (when (some? v) (conform-val v [nil nil a v nil] db))
                               e (when (some? v)
-                                  (validate-val v [nil nil a v nil] db)
                                   (pa/await (dbu/entid db [a v] #?@(:cljs [nil opts]))))]
                           (if e (merge-upsert entity acc e a v) acc)))))
                    nil entity #?@(:cljs [opts])))
@@ -1368,7 +1379,7 @@
    (async+sync
     #?(:clj true :cljs (nil? opts))
     (let [a (dbu/normalize-and-validate-attr a ent db-after)
-          _ (validate-val v ent db-after)
+          v (conform-val v ent db-after)
           attribute-refs? (:attribute-refs? (dbi/-config db-after))
           tx (or tx (current-tx report))
           db db-after
@@ -1966,8 +1977,10 @@
           [(pa/await (transact-add report [:db/add e a nv] #?@(:cljs [opts]))) []]
           (log/raise ":db.fn/cas failed on datom [" e " " a " " (if (dbu/multival? db a) (map :v datoms) (:v (first datoms))) "], expected nil"
                      {:error :transact/cas, :old (if (dbu/multival? db a) datoms (first datoms)), :expected ov, :new nv}))
-        (let [ov (if (dbu/ref? db a) (pa/await (dbu/entid-strict db ov #?@(:cljs [nil opts]))) ov)]
-          (validate-val nv op-vec db)
+        (let [ov (if (dbu/ref? db a)
+                   (pa/await (dbu/entid-strict db ov #?@(:cljs [nil opts])))
+                   (or (ds/conform-value (ds/declared-type (dbu/attr-ident db a) (dbi/-schema db)) ov) ov))]
+          (conform-val nv op-vec db)
           (if (dbu/multival? db a)
           ;; `a=`: CAS asks "is the stored value the one I expected", and the
           ;; INDEX says two equal-content arrays are one value. With `=` this
@@ -2061,8 +2074,8 @@
                      [e a]
                      (let [v (if (dbu/ref? db a)
                                (pa/await (dbu/entid-strict db value #?@(:cljs [nil opts])))
-                               value)]
-                       (validate-val v op-vec db)
+                               value)
+                           v (conform-val v op-vec db)]
                        [e a (if (dbu/secondary-only? db a) (secondary-only-hash v) v)]))
            rows (pa/await (removal-datoms db pattern #?@(:cljs [opts])))]
        [(if-let [tx (and (::internal (meta op-vec)) (nth op-vec 4 nil))]
@@ -2098,13 +2111,14 @@
                   (log/raise "Cannot store more than 8 values for homogeneous tuple: " op-vec
                              {:error :transact/syntax, :tx-data op-vec})
 
+                  (every? #(some? (ds/conform-value (:db/tupleType attr-schema) %)) v)
+                  nil
+
                   (not (apply = (map type v)))
                   (log/raise "Cannot store homogeneous tuple with values of different type: " op-vec
                              {:error :transact/syntax, :tx-data op-vec})
 
-                  ;; `attr-schema` already IS this lookup; the re-fetch used the raw
-                  ;; `a` AS A FUNCTION, which throws outright on a numeric ref.
-                  (not (s/valid? (:db/tupleType attr-schema) (first v)))
+                  :else
                   (log/raise "Cannot store homogeneous tuple. Values are of wrong type: " op-vec
                              {:error :transact/syntax, :tx-data op-vec}))
             (:db/tupleTypes attr-schema)
@@ -2112,7 +2126,7 @@
                   (log/raise (str "Cannot store heterogeneous tuple: expecting " (count (:db/tupleTypes attr-schema)) " values, got " (count v))
                              {:error :transact/syntax, :tx-data op-vec})
 
-                  (not (every? true? (map s/valid? (:db/tupleTypes attr-schema) v)))
+                  (not (every? some? (map ds/conform-value (:db/tupleTypes attr-schema) v)))
                   (log/raise (str "Cannot store heterogeneous tuple: there is a mismatch between values " v " and their types " (:db/tupleTypes attr-schema))
                              {:error :transact/syntax, :tx-data op-vec}))))
     (when (and (:db/tupleAttrs attr-schema)

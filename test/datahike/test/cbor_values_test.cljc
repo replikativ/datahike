@@ -4,6 +4,7 @@
             [clojure.string :as str]
             [clojure.test :refer [deftest is]]
             [datahike.cbor.elements :as elements]
+            [datahike.time :as time]
             #?(:cljs [fress.impl.bigdec :as fbd])))
 
 (def ^:private opts
@@ -22,11 +23,16 @@
      :cljs (fbd/bigdec (js/BigInt unscaled) scale)))
 
 (deftest values-have-one-form
-  (doseq [[value bytes] [[(date 0)              "d903e9a201002800"]
-                         [(date 1766700000123)  "d903e9a2011a694db3e0281a0754d4c0"]
-                         [(date -1)             "d903e9a20120281a3b8b87c0"]
+  (doseq [[value bytes] [[(date 0)              "d903e9a201002200"]
+                         [(date 1766700000123)  "d903e9a2011a694db3e022187b"]
+                         [(date -1)             "d903e9a20120221903e7"]
                          ;; the last date of JavaScript, far after the year 9999
-                         [(date 8640000000000000) "d903e9a2011b000007dba82180002800"]
+                         [(date 8640000000000000) "d903e9a2011b000007dba82180002200"]
+                         [(time/of-epoch 1766700000 123456789) "d903e9a2011a694db3e0281a075bcd15"]
+                         ;; the fraction is there even if it is zero: it says the type
+                         [(time/of-epoch -1 0)  "d903e9a201202800"]
+                         [(time/parse-date "2026-12-26") "d86419514d"]
+                         [(time/parse-date "1969-12-31") "d86420"]
                          [(decimal "12345" 2)   "c48221193039"]
                          [(decimal "-5" 0)      "c4820024"]
                          [(decimal "7" -3)      "c4820307"]

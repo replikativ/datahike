@@ -224,6 +224,10 @@
     :db/ident :db.type/double-array}
    {:db/id 132
     :db/ident :db.type/value}
+   {:db/id 133
+    :db/ident :db.type/timestamp}
+   {:db/id 134
+    :db/ident :db.type/date}
    ;; Attribute-value constraints (opt-in). Full specs inline (like
    ;; :db.valid/*) so `ref-implicit-schema` conveys cardinality — needed
    ;; because :db.attr/preds is many-valued and must be recognized as such

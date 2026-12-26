@@ -84,7 +84,7 @@
 (defn- extended-time
   "An instant as a reader of plain CBOR gets it."
   [^Date d]
-  (data/tagged-value 1001 {1 (quot (.getTime d) 1000) -9 (* 1000000 (rem (.getTime d) 1000))}))
+  (data/tagged-value 1001 {1 (quot (.getTime d) 1000) -3 (rem (.getTime d) 1000)}))
 
 (deftest a-reader-without-our-handlers-finds-rows
   (let [cfg (config)]

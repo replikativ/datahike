@@ -32,6 +32,7 @@
   (:require
    [datahike.api :as d]
    [datahike.db.interface :as dbi]
+   [datahike.time :as time]
    [hasch.core :as hasch]))
 
 (def ^:const default-id-attr :unstructured/id)
@@ -47,7 +48,7 @@
   [v]
   (cond
     (int? v) :db.type/long
-    (float? v) :db.type/float
+    #?@(:clj [(instance? Float v) :db.type/float])
     (double? v) :db.type/double
     (number? v) :db.type/number
     (string? v) :db.type/string
@@ -55,6 +56,8 @@
     (keyword? v) :db.type/keyword
     (symbol? v) :db.type/symbol
     (uuid? v) :db.type/uuid
+    (time/timestamp? v) :db.type/timestamp
+    (time/date? v) :db.type/date
     (inst? v) :db.type/instant
     (map? v) :db.type/ref
     (bytes? v) :db.type/bytes

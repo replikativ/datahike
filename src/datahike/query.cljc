@@ -16,6 +16,7 @@
    [datahike.metrics :as dhm]
    [datahike.pull-api :as dpa]
    [datahike.query-stats :as dqs]
+   [datahike.time :as time]
    [datahike.tools :as dt]
    [datalog.parser :refer [parse]]
    [datalog.parser.impl :as dpi]
@@ -63,6 +64,7 @@
                    [datalog.parser.type Aggregate BindColl BindIgnore BindScalar BindTuple Constant
                     FindColl FindRel FindScalar FindTuple PlainSymbol Pull Pattern Predicate Function And Or Not
                     RulesVar SrcVar Variable]
+                   [java.time Instant]
                    [java.util Date Map HashSet HashSet]
                    [java.util.concurrent Executors ScheduledExecutorService ThreadFactory TimeUnit])))
 
@@ -1428,6 +1430,22 @@
   (-strictly-increasing? [x more])
   (-increasing? [x more]))
 
+(defn- times-ordered?
+  "Does `ordered?` hold for the comparison of each two neighbours? Moments of
+   different classes compare by time."
+  [ordered? x more]
+  (loop [a x more (seq more)]
+    (if more
+      (let [b (first more)
+            c #?(:clj  (if (and (instance? Date a) (instance? Date b))
+                         (.compareTo ^Date a ^Date b)
+                         (or (time/compare-times a b) (compare a b)))
+                 :cljs (if (and (instance? js/Date a) (instance? js/Date b))
+                         (compare (.getTime a) (.getTime b))
+                         (time/compare-times a b)))]
+        (if (and (some? c) (ordered? c)) (recur b (next more)) false))
+      true)))
+
 (extend-protocol CollectionOrder
 
   #?(:clj Number :cljs number)
@@ -1437,26 +1455,16 @@
   (-increasing? [x more] (and #?@(:cljs [(every? number? more)]) (apply >= x more)))
 
   #?(:clj Date :cljs js/Date)
-  (-strictly-decreasing? [x more] #?(:clj (reduce (fn [res [d1 d2]] (if (.before ^Date d1 ^Date d2)
-                                                                      res
-                                                                      (reduced false)))
-                                                  true (map vector (cons x more) more))
-                                     :cljs (and (every? inst? more) (apply < x more))))
-  (-decreasing? [x more] #?(:clj (reduce (fn [res [d1 d2]] (if (.after ^Date d1 ^Date d2)
-                                                             (reduced false)
-                                                             res))
-                                         true (map vector (cons x more) more))
-                            :cljs (and (every? inst? more) (apply <= x more))))
-  (-strictly-increasing? [x more] #?(:clj (reduce (fn [res [d1 d2]] (if (.after ^Date d1 ^Date d2)
-                                                                      res
-                                                                      (reduced false)))
-                                                  true (map vector (cons x more) more))
-                                     :cljs (and (every? inst? more) (apply > x more))))
-  (-increasing? [x more] #?(:clj (reduce (fn [res [d1 d2]] (if (.before ^Date d1 ^Date d2)
-                                                             (reduced false)
-                                                             res))
-                                         true (map vector (cons x more) more))
-                            :cljs (and (every? inst? more) (apply >= x more))))
+  (-strictly-decreasing? [x more] (times-ordered? neg? x more))
+  (-decreasing? [x more] (times-ordered? #(not (pos? %)) x more))
+  (-strictly-increasing? [x more] (times-ordered? pos? x more))
+  (-increasing? [x more] (times-ordered? #(not (neg? %)) x more))
+
+  #?(:clj Instant :cljs time/Timestamp)
+  (-strictly-decreasing? [x more] (times-ordered? neg? x more))
+  (-decreasing? [x more] (times-ordered? #(not (pos? %)) x more))
+  (-strictly-increasing? [x more] (times-ordered? pos? x more))
+  (-increasing? [x more] (times-ordered? #(not (neg? %)) x more))
 
   #?(:clj Object :cljs default)
   (-strictly-decreasing? [x more] (reduce (fn [res [v1 s2]] (if (neg? (compare  v1 s2))

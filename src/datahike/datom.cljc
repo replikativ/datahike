@@ -3,6 +3,7 @@
              [clojure.data]
              [datahike.array :as da]
              [datahike.constants :refer [tx0]]
+             [datahike.time :as time]
              #?(:cljs [goog.array :as garray]))
   #?(:cljs (:require-macros [datahike.datom :refer [combine-cmp]])))
 
@@ -507,7 +508,7 @@
             (catch ClassCastException e
               (if (class-identical? v1 v2)
                 (throw e)
-                (class-order v1 v2))))
+                (or (time/compare-times v1 v2) (class-order v1 v2)))))
      :cljs
      (try
        (cond
@@ -560,7 +561,7 @@
          ;; away by name.
          (if (or (collision-refusal? e) (class-identical? v1 v2))
            (throw e)
-           (class-order v1 v2))))))
+           (or (time/compare-times v1 v2) (class-order v1 v2)))))))
 
 (defn- safe-compare
   "`compare-value`, with the last resort for two values of DIFFERENT types.
