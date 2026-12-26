@@ -6,6 +6,12 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **Dates after the year 9999 can be exported** — `export-db` and `export-graph-dump` failed
+  with `:boring/unrepresentable-date` when a value was a date before the year 0 or
+  after 9999, such as `(Date. Long/MAX_VALUE)` for "forever". A dump writes such a date
+  as CBOR extended time (tag 1001) now; older versions cannot import that dump. All
+  other dumps keep their bytes. Building an index in the background over such dates
+  failed the same way. (0.8.NNNN, [#NNNN])
 - **The vectors of a Proximum index live in Datahike's own store** — `:store-config`
   is now optional. Without it there is one store to configure, back up and delete,
   and `d/gc-storage` also collects the generations of the index that no retained
