@@ -23,6 +23,7 @@
             ;; covers them too.
             [datahike.test.index-test]
             [datahike.test.cbor-values-test]
+            [datahike.test.value-types-test]
             [datahike.test.cljs-tiered-storage-test]
             [datahike.test.cljs-pattern-scan-test]
             [datahike.test.optimistic-test]
@@ -1086,6 +1087,7 @@
                'datahike.test.nodejs-test
                'datahike.test.index-test
                'datahike.test.cbor-values-test
+               'datahike.test.value-types-test
                'datahike.test.cljs-tiered-storage-test
                'datahike.test.cljs-pattern-scan-test
                'datahike.test.optimistic-test

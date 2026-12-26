@@ -47,7 +47,7 @@
   [v]
   (cond
     (int? v) :db.type/long
-    (float? v) :db.type/float
+    #?@(:clj [(instance? Float v) :db.type/float])
     (double? v) :db.type/double
     (number? v) :db.type/number
     (string? v) :db.type/string

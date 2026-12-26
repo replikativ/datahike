@@ -210,7 +210,7 @@
         (finally (release! src conn))))))
 
 (deftest nil-value-is-refused
-  (testing "`validate-val` refuses a nil value on the transact path (\"Cannot
+  (testing "`conform-val` refuses a nil value on the transact path (\"Cannot
             store nil as a value\") but the import path never calls it, so a nil
             value reached the index trees on BOTH import paths. Now refused on
             both, at the same seam."

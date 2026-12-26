@@ -236,11 +236,11 @@
         _ (d/create-database cfg)
         conn (d/connect cfg)]
 
-    (testing-type conn "bigdec" (bigdec 1) 13 1)
+    (testing-type conn "bigdec" (bigdec 1) 13 1.0)
     (testing-type conn "bigint" (biginteger 1) 14 1.0)
     (testing-type conn "boolean" true 15 0)
-    (testing-type conn "double" (double 1) 16 1)
-    (testing-type conn "float" (float 1) 17 1)
+    (testing-type conn "double" (double 1) 16 :one)
+    (testing-type conn "float" (float 1) 17 0.1)
     (testing-type conn "instant" (java.util.Date.) 18 1)
     (testing-type conn "keyword" :one 19 1)
     (testing-type conn "long" (long 2) 20 :2)

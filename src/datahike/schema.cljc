@@ -287,13 +287,82 @@
 (defn reference-attr? [a-ident]
   (s/valid? ::reference-attribute a-ident))
 
-(defn value-valid? [a-ident v-ident schema]
-  (let [schema (if (or (meta-attr? a-ident) (schema-attr? a-ident) (entity-spec-attr? a-ident)
-                       (secondary-index-attr? a-ident) (reference-attr? a-ident))
-                 implicit-schema-spec
-                 schema)
-        value-type (get-in schema [a-ident :db/valueType])]
-    (s/valid? value-type v-ident)))
+;; ---------------------------------------------------------------------------
+;; One representation per declared type
+;;
+;; An index node does not say which type an attribute declares, so a value has to
+;; carry its type itself. Conversions that keep the value are made; a value that
+;; would change is refused.
+
+#?(:clj
+   (defn- whole->floating
+     "The double or float equal to the integer `n`, or nil."
+     [n floating]
+     (let [d (floating n)]
+       (when (and (not (Double/isInfinite (double d)))
+                  (zero? (.compareTo (java.math.BigDecimal. (double d)) (bigdec n))))
+         d))))
+
+(defn- convert
+  "`v` in the representation of `value-type`, or nil if that needs another value."
+  [value-type v]
+  #?(:clj
+     (case value-type
+       :db.type/long   (when (and (integer? v) (<= Long/MIN_VALUE v Long/MAX_VALUE)) (long v))
+       :db.type/double (cond (float? v)   (double v)
+                             (integer? v) (whole->floating v #(.doubleValue ^Number %)))
+       :db.type/float  (cond (instance? Float v) v
+                             (float? v)   (let [f (.floatValue ^Number v)]
+                                            (when (zero? (Double/compare (double f) (double v))) f))
+                             (integer? v) (whole->floating v #(.floatValue ^Number %)))
+       :db.type/bigint (when (integer? v) (bigint v))
+       :db.type/bigdec (cond (decimal? v) v
+                             (integer? v) (bigdec v))
+       :db.type/number (cond (instance? BigInteger v) (bigint v)
+                             (int? v)    (long v)
+                             (number? v) v)
+       nil)
+     :cljs
+     (case value-type
+       :db.type/float (when (and (number? v) (or (js/isNaN v) (== v (js/Math.fround v)))) v)
+       nil)))
+
+(def ^:private converted-types
+  #?(:clj  #{:db.type/long :db.type/double :db.type/float :db.type/bigint :db.type/bigdec :db.type/number}
+     :cljs #{:db.type/float}))
+
+(defn declared-type [a-ident schema]
+  (get-in (if (or (meta-attr? a-ident) (schema-attr? a-ident) (entity-spec-attr? a-ident)
+                  (secondary-index-attr? a-ident) (reference-attr? a-ident))
+            implicit-schema-spec
+            schema)
+          [a-ident :db/valueType]))
+
+(defn conform-value
+  "`v` as an attribute of `value-type` stores it, or nil if it is not a value of
+   that type. An attribute without a type stores what it is given."
+  [value-type v]
+  (cond
+    (nil? value-type)                      v
+    (contains? converted-types value-type) (convert value-type v)
+    (s/valid? value-type v)                v))
+
+(defn slot-types
+  "The declared types of the `n` slots of a tuple attribute, or nil for a
+   composite one, whose slots hold values of other attributes."
+  [{:keys [db/tupleType db/tupleTypes]} n]
+  (cond tupleType  (repeat n tupleType)
+        tupleTypes (when (= n (count tupleTypes)) tupleTypes)))
+
+(defn conform-tuple
+  "The tuple `v` with every slot as its type stores it. A slot that has no such
+   value stays as given; `datahike.db.transaction/check-tuple` refuses it."
+  [attr-schema v]
+  (if-let [types (slot-types attr-schema (count v))]
+    (into (empty v)
+          (map (fn [t x] (let [c (conform-value t x)] (if (nil? c) x c)))
+               types v))
+    v))
 
 (defn instant? [db ^Datom datom schema]
   (let [a-ident (if (:attribute-refs? (:config db))
