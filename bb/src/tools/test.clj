@@ -3,154 +3,13 @@
   (:require [babashka.fs :as fs]
             [babashka.http-client]
             [babashka.process :as p]
-            [clojure.java.io :as io]
-            [clojure.string :as str]
-            [tools.build :as build]))
+            [clojure.java.io :as io]))
 
 (defn clj [opts & args] (apply p/shell opts "clojure" args))
-(defn git [opts & args] (apply p/shell opts "git" args))
 
 (defn kaocha [& args]
   (apply clj {:extra-env {"LOG_LEVEL" ":warn"}}
          "-M:test" "-m" "kaocha.runner" args))
-
-(defn back-compat [config]
-  (println "Testing backwards compatibility")
-  (let [old-version-dir (str (fs/create-temp-dir
-                              {:dir (System/getProperty "java.io.tmpdir")
-                               :prefix "datahike-old-"}))
-        release-tag (str/trim (:out (git {:out :string}
-                                         "describe" "--tags" "--abbrev=0" "HEAD")))
-        secondary-root (str (fs/create-temp-dir {:dir (System/getProperty "java.io.tmpdir")
-                                                 :prefix "datahike-secondary-back-compat-"}))
-        secondary-fixture (str (fs/absolutize
-                                "test/datahike/backward_compatibility_test/src"))
-        old-secondary-fixture "backward-secondary-src"
-        secondary-env {"BACK_COMPAT_ROOT" secondary-root
-                       "LOG_LEVEL" ":fatal"
-                       "JAVA_OPTS" (str "--enable-native-access=ALL-UNNAMED "
-                                        "-XX:+UnlockExperimentalVMOptions "
-                                        "-XX:-UseJVMCICompiler "
-                                        "-Dorg.slf4j.simpleLogger.defaultLogLevel=warn")}
-        ssh-dir (fs/expand-home "~/.ssh")
-        known-hosts-file (fs/expand-home "~/.ssh/known_hosts")]
-    (println "Using released fixture writer" release-tag)
-    (println "WRITING TEST DATA TO TEST-DB")
-    (when-not (fs/exists? ssh-dir)
-      (fs/create-dirs ssh-dir))
-    (fs/delete-on-exit old-version-dir)
-    (fs/delete-on-exit secondary-root)
-    (let [output (:out (p/shell {:out :string}
-                                "ssh-keyscan" "github.com"))]
-      (when-not (fs/exists? known-hosts-file)
-        (fs/create-file known-hosts-file))
-      (fs/write-lines known-hosts-file [output] {:append true}))
-    (fs/delete-tree old-version-dir)
-    (git {:dir "."}
-         "clone" "--depth" "1" "--branch" release-tag
-         (:git-url config) old-version-dir)
-
-    ;; The released writer carries a fixed /tmp path. Change only that path in
-    ;; its fixture so both JVMs share the run's java.io.tmpdir; keep the released
-    ;; writer and dependencies otherwise intact.
-    (let [fixture (fs/file old-version-dir "test/datahike/backward_compatibility_test/src/backward_test.clj")]
-      (spit fixture (str/replace (slurp fixture)
-                                 "\"/tmp/datahike-backward-comp-test\""
-                                 "(str (System/getProperty \"java.io.tmpdir\") \"/datahike-backward-comp-test\")")))
-
-    ;; Generate Java API bindings before compiling
-    (println "Generating Java API for old version...")
-    (let [old-dir old-version-dir
-          cp (:out (p/shell {:out :string :dir old-dir}
-                            "clojure" "-Spath"))]
-      ;; First compile Java dependencies
-      (println "Compiling Java dependencies...")
-      (p/shell {:dir old-dir}
-               "javac" "-cp" cp "-d" "target/classes"
-               "java/src/datahike/java/IEntity.java"
-               "java/src/datahike/java/Util.java")
-      ;; Generate DatahikeGenerated.java
-      (println "Generating DatahikeGenerated.java...")
-      (p/shell {:dir old-dir}
-               "clojure" "-M" "-m" "datahike.codegen.java" "java/src-generated"))
-
-    (build/compile-java {:class-dir (str old-version-dir "/target/classes")
-                         :java-src-dirs [(str old-version-dir "/java")
-                                         (str old-version-dir "/java/src-generated")]
-                         :deps-file (str old-version-dir "/deps.edn")})
-    (fs/create-dirs (str old-version-dir "/" old-secondary-fixture))
-    (fs/copy (str secondary-fixture "/backward_secondary_test.clj")
-             (str old-version-dir "/" old-secondary-fixture
-                  "/backward_secondary_test.clj"))
-
-    (clj {:dir old-version-dir}
-         "-Sdeps" (str "{:deps {io.replikativ/datahike {:local/root \".\"}}"
-                       " :paths [\"test/datahike/backward_compatibility_test/src\"]}")
-         "-X" "backward-test/write")
-
-    (println "WRITING RELEASED SECONDARY-INDEX FIXTURES")
-    (clj {:dir old-version-dir
-          :extra-env secondary-env}
-         "-Sdeps" (str "{:deps {io.replikativ/datahike {:local/root \".\"}}"
-                       " :paths [\"" old-secondary-fixture "\"]}")
-         "-X:test" "backward-secondary-test/write")
-
-    (println "WRITING A RELEASED STORE ACROSS RECONNECTS (index counts, #1108)")
-    (fs/copy (str secondary-fixture "/backward_counts_test.clj")
-             (str old-version-dir "/" old-secondary-fixture "/backward_counts_test.clj"))
-    (clj {:dir old-version-dir
-          :extra-env secondary-env}
-         "-Sdeps" (str "{:deps {io.replikativ/datahike {:local/root \".\"}}"
-                       " :paths [\"" old-secondary-fixture "\"]}")
-         "-X:test" "backward-counts-test/write")
-
-    (println "RECOUNTING THE RELEASED STORE WITH CURRENT CODE")
-    (clj {:dir "."
-          :extra-env secondary-env}
-         "-Sdeps" (str "{:deps {io.replikativ/datahike {:local/root \".\"}}"
-                       " :paths [\"test/datahike/backward_compatibility_test/src\"]}")
-         "-X:test" "backward-counts-test/verify-current")
-
-    (println "READING TEST DATA FROM TEST-DB")
-    (clj {:dir "."}
-         "-Sdeps" (str "{:deps {io.replikativ/datahike {:local/root \".\"}}"
-                       " :paths [\"test/datahike/backward_compatibility_test/src\"]}")
-         "-X" "backward-test/read")
-
-    (println "VERIFYING RELEASED SECONDARY-INDEX ROOTS WITH CURRENT CODE")
-    (clj {:dir "."
-          :extra-env secondary-env}
-         "-Sdeps" (str "{:deps {io.replikativ/datahike {:local/root \".\"}}"
-                       " :paths [\"test/datahike/backward_compatibility_test/src\"]}")
-         "-X:test" "backward-secondary-test/verify-current")
-
-    (println "WRITING CURRENT SECONDARY-INDEX ROOTS")
-    (clj {:dir "."
-          :extra-env secondary-env}
-         "-Sdeps" (str "{:deps {io.replikativ/datahike {:local/root \".\"}}"
-                       " :paths [\"test/datahike/backward_compatibility_test/src\"]}")
-         "-X:test" "backward-secondary-test/write-current")
-
-    (println "REOPENING CURRENT SECONDARY-INDEX ROOTS IN A FRESH PROCESS")
-    (clj {:dir "."
-          :extra-env secondary-env}
-         "-Sdeps" (str "{:deps {io.replikativ/datahike {:local/root \".\"}}"
-                       " :paths [\"test/datahike/backward_compatibility_test/src\"]}")
-         "-X:test" "backward-secondary-test/verify-current-formats")
-
-    (println "VERIFYING RELEASED ROOTS REMAIN READABLE BY THE RELEASE")
-    (clj {:dir old-version-dir
-          :extra-env secondary-env}
-         "-Sdeps" (str "{:deps {io.replikativ/datahike {:local/root \".\"}}"
-                       " :paths [\"" old-secondary-fixture "\"]}")
-         "-X:test" "backward-secondary-test/verify-old")
-    (fs/delete-tree old-version-dir)
-    (fs/delete-tree secondary-root)))
-
-(defn- cli-binary
-  "native-image appends .exe on Windows; the rest of the tree spells it dthk."
-  []
-  (first (filter fs/exists? ["./dthk" "./dthk.exe"])))
 
 (defn native-image []
   (if (cli-binary)
@@ -231,7 +90,6 @@
   (kaocha "--skip" "specs" "--skip" "migrate-slow")
   (specs)
   (kabel)
-  (back-compat config)
   (native-image)
   (libdatahike)
   (python)
@@ -246,7 +104,6 @@
       "libdatahike" (libdatahike)
       "python" (python)
       "bb-pod" (bb-pod)
-      "back-compat" (back-compat config)
       "specs" (specs)
       "kabel" (kabel)
       "datomic" (datomic)

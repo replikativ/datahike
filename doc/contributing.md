@@ -36,12 +36,6 @@ Integration tests (Docker needed)
 bb test integration
 ```
 
-Backward-compatibility test
-
-```
-bb test back-compat
-```
-
 Native-image test (native-image needed)
 
 ```

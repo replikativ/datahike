@@ -469,8 +469,7 @@
    connection, then passes the same checks."
   [config supplied adopt-stored? conn]
   ;; The header was checked when the connection was built; the capabilities
-  ;; this process understands may have changed since, and a 0.8 store is handed
-  ;; out only to a caller that holds the legacy opt-in itself.
+  ;; this process understands may have changed since.
   (let [store (:store @(:wrapped-atom conn))
         _ (sh/assert-opened! store "Reusing a connection")
         config (if-let [header (:header (sh/opened store))]
@@ -706,7 +705,7 @@
                  (if-let [conn (get-connection conn-id)]
                    (reuse-connection! config supplied adopt-stored? conn)
                    (try
-                     (let [raw-store (<?- (ks/connect-store store-config opts))
+                     (let [raw-store (<?- (ks/connect-store (ds/cbor-config store-config) opts))
                            _         (when-not raw-store
                                        (log/raise "Backend does not exist." {:type   :backend-does-not-exist
                                                                              :config store-config}))
@@ -718,19 +717,15 @@
                          ;; (sequential: the head is fetched only after the check,
                          ;; see the format note, section 9). A store without a
                          ;; header is either empty -- the open ends here, before
-                         ;; any tier is populated -- or a 0.8 store, opened only
-                         ;; under the internal legacy opt-in.
+                         ;; any tier is populated -- or a 0.8 store, which is refused.
                            header    (<?- (sh/read-header raw-store opts))
                            _         (if header
                                        (do (sh/check-header! header)
                                            (online-gc/refuse-on-headered-store! config))
-                                       (cond
-                                         (not (<?- (sh/legacy-store? raw-store (:branch config) opts)))
+                                       (if (<?- (sh/legacy-store? raw-store (:branch config) opts))
+                                         (throw (sh/legacy-store-error store-config))
                                          (log/raise "Database does not exist." {:type   :db-does-not-exist
-                                                                                :config config})
-
-                                         (not (sh/legacy-store-allowed?))
-                                         (throw (sh/legacy-store-error store-config))))
+                                                                                :config config})))
                            raw-store (sh/mark-opened raw-store header)
                            _         (vswap! pending* assoc :store raw-store)
                          ;; The header's create-time settings, BEFORE anything is

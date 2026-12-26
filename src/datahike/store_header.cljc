@@ -12,7 +12,7 @@
 
    Shape (see `make-header`):
 
-     {:format-version        1
+     {:format-version        2
       :required-capabilities #{}           ; every one must be understood
       :optional              {}            ; ignored by readers, kept on rewrite
       :settings              {...}         ; fixed when the database was created
@@ -23,7 +23,7 @@
    preserved by `update-header!`.
 
    A store with a branch head and no header was written by 0.8. It is refused
-   with a migration message (`refuse-legacy-store?`); a header is never written
+   with a migration message (`legacy-store-error`); a header is never written
    into it."
   (:require [clojure.set :as set]
             [clojure.string :as str]
@@ -45,8 +45,9 @@
   [:header])
 
 (def format-version
-  "The format version this code writes. 0.8 stores carry no header."
-  1)
+  "The format version this code writes. 0.8 stores carry no header. Version 1
+   was the development format before values were CBOR."
+  2)
 
 (def known-format-versions
   "Format versions this code can read."
@@ -385,17 +386,6 @@
 ;; Legacy (0.8) stores
 ;; =============================================================================
 
-(def ^:dynamic *open-legacy-stores*
-  "INTERNAL, tests only. Bound to true by the tests that open store bytes
-   written by a released 0.8 Datahike (the `back-compat` task). Not a config
-   option: 0.9 does not open 0.8 stores (format note, section 3)."
-  false)
-
-(defn- refuse-legacy-store?
-  "The one place that decides whether a 0.8 store is refused."
-  []
-  (not *open-legacy-stores*))
-
 (defn legacy-store-error
   "The refusal for a store written by Datahike 0.8."
   [store-config]
@@ -406,11 +396,6 @@
            {:error :datahike.store/legacy-format
             :type :datahike.store/legacy-format
             :store-id (:id store-config)}))
-
-(defn legacy-store-allowed?
-  "Whether this call may open a 0.8 store."
-  []
-  (not (refuse-legacy-store?)))
 
 ;; =============================================================================
 ;; Store access
@@ -498,7 +483,7 @@
    must not end up on a second branch beside `:main`. Every operation that reads or writes a head under a
    caller-supplied name passes it here first. Returns `branch`."
   [branch]
-  (when (and (= branch c/legacy-main-branch) (refuse-legacy-store?))
+  (when (= branch c/legacy-main-branch)
     (throw (ex-info (str "The main branch is called " (pr-str c/main-branch) " since Datahike 0.9; "
                          (pr-str branch) " was its name in 0.8 and is no longer a branch name. Use "
                          (pr-str c/main-branch) ", or name no branch.")
@@ -579,14 +564,13 @@
 
 (def opened-key
   "Store key (on the konserve store record, not in storage) of what the opening
-   process checked: `{:header h}`, or `{:legacy? true}` for a 0.8 store opened
-   under `*open-legacy-stores*`."
+   process checked: `{:header h}`."
   :datahike.store-header/opened)
 
 (defn mark-opened
   "`store` remembering what was checked when it was opened."
   [store header]
-  (assoc store opened-key (if header {:header header} {:legacy? true})))
+  (assoc store opened-key {:header header}))
 
 (defn opened
   "What was checked when `store` was opened, or nil if it never was."
@@ -600,16 +584,12 @@
 
 (defn assert-opened!
   "Refuse to work with a store that did not pass the header check when it was
-   opened, and with a 0.8 store unless `*open-legacy-stores*` is bound now.
-   `what` names the caller for the message. Returns `store`."
+   opened. `what` names the caller for the message. Returns `store`."
   [store what]
-  (let [o (opened store)]
-    (when-not o
-      (throw (ex-info (str what " needs a store opened through connect, which checks the "
-                           "store header first.")
-                      {:error :datahike.store/header-not-checked})))
-    (when (and (:legacy? o) (refuse-legacy-store?))
-      (throw (legacy-store-error nil))))
+  (when-not (opened store)
+    (throw (ex-info (str what " needs a store opened through connect, which checks the "
+                         "store header first.")
+                    {:error :datahike.store/header-not-checked})))
   store)
 
 (defn recheck!
@@ -621,9 +601,7 @@
    What it detects: a header whose epoch rose since the store was opened, or
    whose create-time settings differ from the ones the store was opened with
    (a database replaced under the same store, `check-unchanged!`), an unknown format version or a required capability this
-   process does not (or no longer) understands, a header that vanished, and a
-   header that appeared in a store opened as 0.8 (which also needs
-   `*open-legacy-stores*` bound now).
+   process does not (or no longer) understands, and a header that vanished.
 
    What it does NOT guarantee: it is a check at one instant, not upgrade
    fencing. A header rewritten right after it returns is not seen by the work
@@ -632,31 +610,20 @@
   [store opts]
   (async+sync (:sync? opts) *default-sync-translation*
               (go-try-
-               (let [{observed :header legacy? :legacy?} (opened (assert-opened! store "Garbage collection"))
+               (let [observed (:header (opened (assert-opened! store "Garbage collection")))
                      current (<?- (read-header store opts))]
-                 (cond
-                   (and legacy? (nil? current))
-                   nil
-
-                   (nil? current)
+                 (when (nil? current)
                    (throw (ex-info "The store header has disappeared since the store was opened."
-                                   {:error :datahike.store/header-missing}))
-
-                   legacy?
-                   (throw (ex-info "A store opened as a 0.8 store now has a header."
-                                   {:error :datahike.store/header-appeared}))
-
-                   :else
-                   (check-unchanged! observed (check-header! current)))))))
+                                   {:error :datahike.store/header-missing})))
+                 (check-unchanged! observed (check-header! current))))))
 
 (defn checked-store!
   "The one way into a store for an operation that reads heads or commits
    without a connection's own path: `commit-as-db`, `branch-as-db`,
    `force-branch!`, the source of a graph-dump verification. A store that came
    through `connect` is rechecked (`recheck!`); any other store has its header
-   read and checked here. A store without a header is opened only as a 0.8
-   store under `*open-legacy-stores*`, and an empty store (no header, no head)
-   is refused. Returns `store` marked as opened, so heads read through it are
+   read and checked here. A store without a header is refused, as a 0.8 store
+   or as an empty one. Returns `store` marked as opened, so heads read through it are
    checked against the header (`check-head!`)."
   [store opts]
   (async+sync (:sync? opts) *default-sync-translation*
@@ -673,11 +640,8 @@
                                      {:type :db-does-not-exist
                                       :error :datahike.store/no-database}))
 
-                     (refuse-legacy-store?)
-                     (throw (legacy-store-error nil))
-
                      :else
-                     (mark-opened store nil)))))))
+                     (throw (legacy-store-error nil))))))))
 
 (defn check-head!
   "Refuse `stored-db`, a branch head or commit read through `store`, when its

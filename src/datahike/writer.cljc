@@ -1457,9 +1457,8 @@
          :as writer-config} (dc/normalize-writer-config writer-config)
         shared? (= :shared writer-ownership)]
     ;; A local writer writes only to a store whose header connect has checked
-    ;; (a known format, understood required capabilities), or to a 0.8 store
-    ;; opened under the internal legacy opt-in. Connect read the header moments
-    ;; ago, so it is not read again here.
+    ;; (a known format, understood required capabilities). Connect read the
+    ;; header moments ago, so it is not read again here.
     (sh/assert-opened! (:store @(:wrapped-atom connection)) "A local writer")
     #?(:clj (journal/validate-options! (:backfill-journal writer-config))
        :cljs (when (contains? writer-config :backfill-journal)
