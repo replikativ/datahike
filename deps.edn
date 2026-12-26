@@ -171,15 +171,13 @@
                               clj-http/clj-http           {:mvn/version "3.13.1"}
                               com.gfredericks/user.clj    {:mvn/version "0.1.0"}
                               org.clojure/tools.cli       {:mvn/version "1.4.256"}
-                              incanter/incanter-core      {:mvn/version "1.9.3"}
-                              incanter/incanter-charts    {:mvn/version "1.9.3"}
                               hashp/hashp                 {:mvn/version "0.2.2"}
                               orchestra/orchestra         {:mvn/version "2021.01.01-1"}}}
 
            ;; target/test-classes holds the Java API tests (test-java/), which
            ;; `bb jcompile-test` compiles; datahike.test.java-bindings-test runs
            ;; them through JUnit.
-           :test {:extra-paths ["test" "bechmark/src" "benchmark/test" "http-server" "src-hitchhiker-tree" "src-kabel" "src-secondary"
+           :test {:extra-paths ["test" "benchmark/test" "http-server" "src-hitchhiker-tree" "src-kabel" "src-secondary"
                                 "target/test-classes"]
                   :jvm-opts ["-ea" "--add-modules" "jdk.incubator.vector"
                              "--enable-native-access=ALL-UNNAMED"]
@@ -400,13 +398,6 @@
                                                          :git/sha "ed5e1f3390b9dfca564f66b6e79c739c3cd82d78"}}}
 
 ;; Checks
-
-           :benchmark {:extra-paths ["benchmark/src"]
-                       :extra-deps {clj-http/clj-http {:mvn/version "3.13.1"}
-                                    org.clojure/tools.cli {:mvn/version "1.4.256"}
-                                    incanter/incanter-core {:mvn/version "1.9.3"}
-                                    incanter/incanter-charts {:mvn/version "1.9.3"}}
-                       :main-opts ["-m" "benchmark.cli"]}
 
            ;; Benchmark deps (no :main-opts so it composes with -e / nREPL).
            ;; Lightweight bench alias for the planner-regression gate: it needs only
