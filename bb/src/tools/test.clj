@@ -186,7 +186,7 @@
 (defn kabel []
   (kaocha "--focus" "kabel"))
 
-(defn git
+(defn git-server
   "The Git server, with Geschichte from the `:git-server` alias."
   []
   (apply clj {:extra-env {"LOG_LEVEL" ":warn"}}
@@ -237,7 +237,7 @@
   (kaocha "--skip" "specs" "--skip" "migrate-slow" "--skip" "git")
   (specs)
   (kabel)
-  (git)
+  (git-server)
   (back-compat config)
   (native-image)
   (libdatahike)
@@ -256,7 +256,7 @@
       "back-compat" (back-compat config)
       "specs" (specs)
       "kabel" (kabel)
-      "git" (git)
+      "git" (git-server)
       "datomic" (datomic)
       "cljs-node" (cljs-node-test)
       "cljs-browser" (cljs-browser-test)
