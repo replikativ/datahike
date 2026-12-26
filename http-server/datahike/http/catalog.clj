@@ -81,6 +81,10 @@
   (binding [connections/*connections* connections]
     (d/connect config)))
 
-(defn release! [connections conn]
-  (binding [connections/*connections* connections]
-    (d/release conn)))
+(defn release!
+  "Give a connection back. With `wait?`, the last release returns when all has been
+   written that was on its way."
+  ([connections conn] (release! connections conn false))
+  ([connections conn wait?]
+   (binding [connections/*connections* connections]
+     (if wait? (d/release conn {:sync? true}) (d/release conn)))))

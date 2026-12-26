@@ -42,8 +42,8 @@ Without a `:store` there, create a database first and push to it. One without
 anything in it becomes a repository, and one with data of another kind is refused.
 
 Git asks for a user name, which does not matter, and a password, which is the
-token: what the server otherwise takes as `authorization: token …`, for its own
-`:token` and for a `:validator`. The [permissions](http-routes.md) of the database apply:
+token: what the server otherwise takes as `authorization: token …` or, if that is
+what the `:validator` expects, as `Bearer …`. The [permissions](http-routes.md) of the database apply:
 a `reader` may clone and ask, a `writer` push. Put TLS in front of the server before
 others can reach it.
 

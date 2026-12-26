@@ -494,11 +494,14 @@
   (or (when-let [named (and (map? cfg) (:name cfg) (nil? (:store cfg))
                             (:datahike.http.system/named-config server))]
         (when-let [stored (named server (:datahike/principal request) (:name cfg))]
-          (client-config server (merge stored cfg))))
+          (merge stored cfg)))
       cfg))
 
 (defn- unknown-name! [server cfg]
-  (when (and (:name cfg) (nil? (:store cfg)) (:datahike.http.system/named-config server))
+  (when (and (:name cfg)
+             ;; `client-config` makes the second of none if there is a resolver.
+             (contains? #{nil (credentials/managed-store nil)} (:store cfg))
+             (:datahike.http.system/named-config server))
     (throw (ex-info (str "There is no database named " (pr-str (:name cfg)))
                     {:type :datahike.http/unknown-database :name (:name cfg)}))))
 
@@ -767,8 +770,8 @@
              :keys [headers params]
              method :request-method} request
             body (if (#{#'api/create-database #'api/delete-database #'api/connect #'api/database-exists?} f)
-                   (cons (cond->> (client-config config (first body))
-                           (= f #'api/connect) (by-name config request))
+                   (cons (client-config config (cond->> (first body)
+                                                 (= f #'api/connect) (by-name config request)))
                          (rest body))
                    body)]
         (log/trace :datahike/http-handler-request {:handler f :op op})
