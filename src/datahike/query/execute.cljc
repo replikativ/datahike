@@ -19,6 +19,7 @@
    [datahike.query.relation :as rel]
    [datahike.query.resource :as resource]
    [datahike.query.resolve :as qr]
+   [datahike.time :as time]
    [datahike.tools :refer [date->epoch-ms]]
    #?(:clj [datahike.index.secondary :as sec])
    #?(:clj [datahike.index.entity-set :as es])
@@ -584,6 +585,14 @@
     (when (seq filters)
       (fn [^Datom d] (every? #(% d) filters)))))
 
+(defn- compare-values
+  "`compare`, and moments of different classes by time."
+  [a b]
+  (try
+    (compare a b)
+    (catch #?(:clj ClassCastException :cljs :default) e
+      (or (time/compare-times a b) (throw e)))))
+
 (defn- build-strict-filter
   "Build a post-filter for strict inequalities (> <) on a datom field."
   [strict-preds datom-field-idx]
@@ -604,12 +613,12 @@
                       == (== dv const-val)
                       not= (not= dv const-val))
                     (case op
-                      > (> (compare dv const-val) 0)
-                      >= (not (neg? (compare dv const-val)))
-                      < (< (compare dv const-val) 0)
-                      <= (not (pos? (compare dv const-val)))
-                      = (zero? (compare dv const-val))
-                      == (zero? (compare dv const-val))
+                      > (> (compare-values dv const-val) 0)
+                      >= (not (neg? (compare-values dv const-val)))
+                      < (< (compare-values dv const-val) 0)
+                      <= (not (pos? (compare-values dv const-val)))
+                      = (zero? (compare-values dv const-val))
+                      == (zero? (compare-values dv const-val))
                       not= (not= dv const-val)
                       (throw (ex-info "Unhandled op in build-strict-filter — every op pushdown-to-bounds writes into :strict-preds must have a case arm here"
                                       {:op op :pred pred})))))

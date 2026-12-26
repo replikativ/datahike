@@ -295,6 +295,7 @@
     (testing "Datahike's own ids never move"
       (is (= {:db.type/number 128 :db.type/float-array 129 :db.type/double-array 130
               :db.type/store-ref 131 :db.type/value 132
+              :db.type/timestamp 133 :db.type/date 134
               :db.type/valueType 144 :db.type/cardinality 145 :db.type/unique 146
               :db.type.install/attribute 147
               :db/maxLength 160

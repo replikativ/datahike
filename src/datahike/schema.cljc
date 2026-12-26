@@ -2,6 +2,7 @@
   (:require [clojure.spec.alpha :as s]
             [datahike.array :as arr]
             [datahike.datom]
+            [datahike.time :as time]
             ;; cljs bigdec values are fress `Bigdec` (unscaled js/BigInt + scale) —
             ;; the same type konserve round-trips via the Fressian BIGDEC (0xC7)
             ;; handlers. Recognise it so :db.type/bigdec accepts a real decimal in
@@ -31,6 +32,9 @@
 (s/def :db.type/number number?)
 (s/def :db.type/instant #?(:clj #(= (class %) java.util.Date)
                            :cljs inst?))
+;; Moments with nanoseconds, and calendar days without a time zone.
+(s/def :db.type/timestamp time/timestamp?)
+(s/def :db.type/date time/date?)
 (s/def :db.type/keyword keyword?)
 (s/def :db.type/long #?(:clj #(= (class %) java.lang.Long)
                         :cljs #(js/Number.isSafeInteger %)))
@@ -56,6 +60,8 @@
     :db.type/float
     :db.type/number
     :db.type/instant
+    :db.type/timestamp
+    :db.type/date
     :db.type/keyword
     :db.type/long
     :db.type/ref
@@ -321,15 +327,22 @@
        :db.type/number (cond (instance? BigInteger v) (bigint v)
                              (int? v)    (long v)
                              (number? v) v)
+       :db.type/instant   (time/->instant v)
+       :db.type/timestamp (time/->timestamp v)
+       :db.type/date      (time/->date v)
        nil)
      :cljs
      (case value-type
        :db.type/float (when (and (number? v) (or (js/isNaN v) (== v (js/Math.fround v)))) v)
+       :db.type/instant   (time/->instant v)
+       :db.type/timestamp (time/->timestamp v)
+       :db.type/date      (time/->date v)
        nil)))
 
 (def ^:private converted-types
-  #?(:clj  #{:db.type/long :db.type/double :db.type/float :db.type/bigint :db.type/bigdec :db.type/number}
-     :cljs #{:db.type/float}))
+  #?(:clj  #{:db.type/long :db.type/double :db.type/float :db.type/bigint :db.type/bigdec :db.type/number
+             :db.type/instant :db.type/timestamp :db.type/date}
+     :cljs #{:db.type/float :db.type/instant :db.type/timestamp :db.type/date}))
 
 (defn declared-type [a-ident schema]
   (get-in (if (or (meta-attr? a-ident) (schema-attr? a-ident) (entity-spec-attr? a-ident)

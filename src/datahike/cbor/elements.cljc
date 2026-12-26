@@ -4,6 +4,7 @@
    client) can read and write datoms without loading the index code."
   (:require [boring.core :as boring]
             [datahike.datom :as dd]
+            [datahike.time :as time]
             #?@(:cljs [[boring.data :as bdata]
                        [fress.impl.bigdec :as fbd]]))
   #?(:clj (:import [datahike.datom Datom]
@@ -27,34 +28,46 @@
       (boring/register-record datom-name dd/datom-from-reader)))
 
 (defn instant->time
-  "Extended time (RFC 9581, tag 1001): 1 is the seconds since 1970, -9 the
-   nanoseconds of that second. Text, boring's own form, ends with the year 9999."
+  "Extended time (RFC 9581, tag 1001): 1 is the seconds since 1970, -3 the
+   milliseconds of that second. Text, boring's own form, ends with the year 9999."
   [d]
   #?(:clj  (let [ms (.getTime ^Date d)]
-             {1 (Math/floorDiv ms 1000) -9 (* 1000000 (Math/floorMod ms 1000))})
+             {1 (Math/floorDiv ms 1000) -3 (Math/floorMod ms 1000)})
      :cljs (let [ms (.getTime ^js/Date d)
                  s  (js/Math.floor (/ ms 1000))]
              (when (js/isNaN ms)
                (throw (ex-info "An invalid date cannot be stored." {:type :datahike.cbor/invalid-date})))
-             {1 s -9 (* 1000000 (- ms (* 1000 s)))})))
+             {1 s -3 (- ms (* 1000 s))})))
 
-(defn time->instant [t]
-  (let [s (get t 1) ns (get t -9 0)]
-    ;; unchecked: the seconds of the earliest date times 1000 leave the range of
-    ;; a long, and the milliseconds bring the sum back
-    #?(:clj  (Date. (unchecked-add (unchecked-multiply (long s) 1000) (quot (long ns) 1000000)))
-       :cljs (let [d (js/Date. (+ (* 1000 s) (js/Math.floor (/ ns 1000000))))]
-               (when (js/isNaN (.getTime d))
-                 (throw (ex-info "JavaScript has no date this far from 1970."
-                                 {:type :datahike.cbor/date-out-of-range :seconds s})))
-               d))))
+(defn timestamp->time
+  "Extended time with the nanoseconds of the second (-9), which tells a timestamp
+   from an instant."
+  [t]
+  {1 (time/epoch-seconds t) -9 (time/epoch-nanos t)})
+
+(defn time->moment [t]
+  (let [s (get t 1)]
+    (if-let [ns (get t -9)]
+      (time/of-epoch s ns)
+      ;; unchecked: the seconds of the earliest date times 1000 leave the range
+      ;; of a long, and the milliseconds bring the sum back
+      (let [ms (get t -3 0)]
+        #?(:clj  (Date. (unchecked-add (unchecked-multiply (long s) 1000) (long ms)))
+           :cljs (let [d (js/Date. (+ (* 1000 s) ms))]
+                   (when (js/isNaN (.getTime d))
+                     (throw (ex-info "JavaScript has no date this far from 1970."
+                                     {:type :datahike.cbor/date-out-of-range :seconds s})))
+                   d))))))
 
 (defn install-value-handlers
   "Values whose form in a store and between peers is not boring's own. Returns a
    NEW registry."
   [reg]
   (-> reg
-      (boring/register-tag 1001 #?(:clj Date :cljs js/Date) instant->time time->instant)
+      (boring/register-tag 1001 time/timestamp-type timestamp->time nil)
+      (boring/register-tag 1001 #?(:clj Date :cljs js/Date) instant->time time->moment)
+      ;; days since 1970-01-01 (RFC 8943)
+      (boring/register-tag 100 time/date-type time/epoch-day time/of-epoch-day)
       ;; A decimal is fress's `Bigdec` in ClojureScript, as `:db.type/bigdec` asks.
       #?(:cljs (boring/register-tag 4 fbd/Bigdec
                                     (fn [d]

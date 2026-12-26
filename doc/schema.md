@@ -86,11 +86,13 @@ The following types are currently support in datahike:
 | Value Type        | Corresponding Type   |
 | ----------------- | -------------------- |
 | `db.type/bigdec`  | java.math.BigDecimal |
-| `db.type/bigint`  | java.math.BigInteger |
+| `db.type/bigint`  | clojure.lang.BigInt  |
 | `db.type/boolean` | Boolean              |
 | `db.type/double`  | Double               |
-| `db.type/float`   | Double or Float      |
-| `db.type/instant` | java.util.Date       |
+| `db.type/float`   | Float                |
+| `db.type/instant` | java.util.Date, in milliseconds |
+| `db.type/timestamp` | java.time.Instant, in nanoseconds |
+| `db.type/date` | java.time.LocalDate, a calendar day without a time zone |
 | `db.type/keyword` | clojure.lang.Keyword |
 | `db.type/long`    | java.lang.Long       |
 | `db.type/ref`     | java.lang.Long       |
@@ -98,6 +100,23 @@ The following types are currently support in datahike:
 | `db.type/symbol`  | clojure.lang.Symbol  |
 | `db.type/uuid`    | java.util.UUID       |
 | `db.type/tuple`   | clojure.lang.Vector  |
+
+**An attribute stores one representation of its type.** A value of another class
+is converted if that keeps the value, and refused otherwise. `7` is stored as
+`7.0` in a double attribute and as `7N` in a bigint one. A double such as `0.1`,
+which a float cannot hold exactly, is refused by a float attribute: convert it
+with `(float 0.1)`, or declare the attribute `:db.type/double`.
+
+**Moments and days.** `:db.type/instant` is Datomic's type. A
+`:db.type/timestamp` also keeps micro- and nanoseconds. Each accepts the
+other's class, and an instant attribute refuses a fraction of a millisecond.
+Write constants in queries as the class the attribute stores. A `:db.type/date`
+is a day such as a birthday; turn a moment into one yourself, since the day
+depends on the time zone. Datomic has neither new type.
+
+ClojureScript reads timestamps and dates as the types of `datahike.time`.
+`time/parse-timestamp` and `time/parse-date` make them, their `str` is ISO 8601,
+and `Temporal.Instant` and `Temporal.PlainDate` can be transacted directly.
 
 The schema is validated using [clojure.spec](https://clojure.org/guides/spec). For additional validation beyond schema, see [Entity Specs](entity_spec.md).
 

@@ -2,7 +2,12 @@
   "An attribute stores one representation of its type."
   (:require #?(:cljs [cljs.test :refer-macros [deftest is testing]]
                :clj  [clojure.test :refer [deftest is testing]])
+            #?(:clj [datahike.json :as json])
+            #?(:clj [jsonista.core :as j])
+            [datahike.datom :as datom]
+            [datahike.migrate.cbor :as mcbor]
             [datahike.schema :as ds]
+            [datahike.time :as time]
             [datahike.api :as d]))
 
 (deftest float-attributes-refuse-what-a-float-cannot-hold
@@ -88,3 +93,100 @@
            (is (thrown-with-msg? Exception #"declare the attribute :db.type/double"
                                  (d/transact conn [{:db/id 5000 :x/floats 0.1}]))))
          (finally (d/release conn) (d/delete-database cfg))))))
+
+#?(:clj
+   (deftest time-types
+     (let [cfg    {:store {:backend :memory :id (random-uuid)} :schema-flexibility :write}
+           _      (d/create-database cfg)
+           conn   (d/connect cfg)
+           moment (java.time.Instant/parse "2026-12-26T10:00:00.123456Z")
+           whole  (java.time.Instant/parse "2026-12-26T10:00:00Z")
+           date   #inst "2026-12-26T10:00:00Z"
+           day    (java.time.LocalDate/parse "2026-12-26")
+           find   (fn [q & in] (set (apply d/q (into '[:find [?e ...] :in] q) @conn in)))]
+       (try
+         (d/transact conn [{:db/ident :t/instant :db/valueType :db.type/instant
+                            :db/cardinality :db.cardinality/one :db/index true}
+                           {:db/ident :t/stamp :db/valueType :db.type/timestamp
+                            :db/cardinality :db.cardinality/one :db/unique :db.unique/identity}
+                           {:db/ident :t/day :db/valueType :db.type/date
+                            :db/cardinality :db.cardinality/one :db/index true}])
+         (d/transact conn [{:db/id 5000 :t/stamp moment :t/day day :t/instant date}
+                           {:db/id 5001 :t/stamp date :t/instant whole}])
+         (testing "stored as declared"
+           (is (= {:t/stamp moment :t/day day :t/instant date}
+                  (d/pull @conn [:t/stamp :t/day :t/instant] 5000)))
+           (is (= {:t/stamp whole :t/instant date} (d/pull @conn [:t/stamp :t/instant] 5001))))
+         (testing "refused"
+           (is (thrown? Exception (d/transact conn [{:db/id 5002 :t/instant moment}])))
+           (is (thrown? Exception (d/transact conn [{:db/id 5002 :t/day date}])))
+           (is (thrown? Exception (d/transact conn [{:db/id 5002 :t/stamp day}]))))
+         (testing "an input of the declared type"
+           (is (= #{5001} (find '[$ ?t :where [?e :t/stamp ?t]] whole)))
+           (is (= #{5000 5001} (find '[$ ?t :where [?e :t/instant ?t]] date)))
+           (is (= #{} (find '[$ ?t :where [?e :t/instant ?t]] moment)))
+           (is (= #{5000} (find '[$ ?t :where [?e :t/day ?t]] day))))
+         (testing "ranges order by time, whatever the class"
+           (doseq [at [date whole]]
+             (is (= #{5000} (find '[$ ?at :where [?e :t/stamp ?t] [(> ?t ?at)]] at)))
+             (is (= #{5000 5001} (find '[$ ?at :where [?e :t/stamp ?t] [(>= ?t ?at)]] at)))
+             (is (= #{5001} (find '[$ ?at :where [?e :t/stamp ?t] [(<= ?t ?at)]] at)))
+             (is (= #{} (find '[$ ?at :where [?e :t/stamp ?t] [(< ?t ?at)]] at)))
+             (is (= #{} (find '[$ ?at :where [?e :t/instant ?t] [(> ?t ?at)]] at)))
+             (is (= #{5000 5001} (find '[$ ?at :where [?e :t/instant ?t] [(<= ?t ?at)]] at)))))
+         (testing "indexes and lookup refs"
+           (is (= [5001] (map :e (d/datoms @conn :avet :t/stamp date))))
+           (is (= [5001 5000] (map :e (d/index-range @conn {:attrid :t/stamp :start date :end moment}))))
+           (is (= 5001 (:db/id (d/pull @conn [:db/id] [:t/stamp date]))))
+           (d/transact conn [{:t/stamp date :t/day day}])
+           (is (= day (:t/day (d/entity @conn 5001)))))
+         (finally (d/release conn) (d/delete-database cfg))))))
+
+(deftest times-as-values
+  (doseq [text ["2026-12-26T10:00:00.123456Z" "2026-12-26T10:00:00Z" "1969-12-31T23:59:59.000000001Z"
+                "0001-01-01T00:00:00Z"
+                #?(:clj "+12026-01-01T00:00:00Z" :cljs "+012026-01-01T00:00:00Z")]]
+    (is (= text (str (time/parse-timestamp text)))))
+  (doseq [text ["2026-12-26" "1969-12-31" "2024-02-29" "0001-01-01"]]
+    (is (= text (str (time/parse-date text)))))
+  (is (thrown? #?(:clj Exception :cljs js/Error) (time/parse-date "2026-02-30")))
+  (is (thrown? #?(:clj Exception :cljs js/Error) (time/parse-timestamp "yesterday")))
+  (let [a (time/parse-timestamp "2026-12-26T10:00:00.000000001Z")
+        b (time/parse-timestamp "2026-12-26T10:00:00.000000001Z")
+        c (time/parse-timestamp "2026-12-26T10:00:00.000000002Z")
+        d #inst "2026-12-26T10:00:00Z"]
+    (is (= a b))
+    (is (= (hash a) (hash b)))
+    (is (= [a c] (sort [c a])))
+    (is (= #{a} (set [a b])))
+    (testing "conversions keep the moment or refuse"
+      (is (= (time/parse-timestamp "2026-12-26T10:00:00Z") (ds/conform-value :db.type/timestamp d)))
+      (is (= d (ds/conform-value :db.type/instant (time/parse-timestamp "2026-12-26T10:00:00Z"))))
+      (is (= #inst "1969-12-31T23:59:59.999Z"
+             (ds/conform-value :db.type/instant (time/parse-timestamp "1969-12-31T23:59:59.999Z"))))
+      (is (nil? (ds/conform-value :db.type/instant a)))
+      (is (nil? (ds/conform-value :db.type/date d)))
+      (is (nil? (ds/conform-value :db.type/timestamp "2026-12-26T10:00:00Z"))))
+    (testing "an index orders both classes by time"
+      (is (= [d a c] (sort datom/compare-value [c d a])))
+      (is (neg? (datom/compare-value (time/parse-date "2026-12-25") (time/parse-date "2026-12-26")))))))
+
+(deftest times-in-a-dump
+  (doseq [v [(time/parse-timestamp "2026-12-26T10:00:00.123456789Z") (time/parse-date "1969-12-31")
+             [(time/parse-date "2026-12-26") 1]]
+          :let [record [1 :a v 536870913 true]]]
+    (is (= record (mcbor/decode-record (mcbor/encode-record record))))))
+
+#?(:clj
+   (deftest times-in-json
+     (doseq [v [(time/parse-timestamp "2026-12-26T10:00:00.123456789Z") (time/parse-date "1969-12-31")]]
+       (is (= v (j/read-value (j/write-value-as-string v json/mapper) json/mapper))))))
+
+#?(:cljs
+   (deftest temporal-objects-can-be-transacted
+     (when (exists? js/Temporal)
+       (doseq [text ["2026-12-26T10:00:00.123456789Z" "1969-12-31T23:59:59.000000001Z"]]
+         (is (= (time/parse-timestamp text)
+                (ds/conform-value :db.type/timestamp (.from (.-Instant js/Temporal) text)))))
+       (is (= (time/parse-date "2024-02-29")
+              (ds/conform-value :db.type/date (.from (.-PlainDate js/Temporal) "2024-02-29")))))))
