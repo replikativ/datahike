@@ -191,13 +191,19 @@
    own serializer — encoding an encoding — and would make the stored object's
    bytes differ from the file a filesystem dump writes, so the same chunk would
    hash differently depending on the medium. The manifest stays an ordinary
-   value: it is EDN, small, and read before the codec is known."
+   value: it is EDN, small, and read before the codec is known.
+
+   `before-manifest!`, when given, is `(fn [opts])`, awaited after the last chunk
+   and before `manifest-fn` is called: what a dump also holds and can only be
+   known once its records have been written."
   ([medium sorted-records chunk-size manifest-fn progress]
    (write-chunks! medium sorted-records chunk-size manifest-fn progress {:sync? true}))
   ([medium sorted-records chunk-size manifest-fn progress opts]
    (write-chunks! medium sorted-records chunk-size manifest-fn progress opts
                   mz/default-codec))
-  ([{:keys [store prefix]} sorted-records chunk-size manifest-fn progress opts codec]
+  ([medium sorted-records chunk-size manifest-fn progress opts codec]
+   (write-chunks! medium sorted-records chunk-size manifest-fn progress opts codec nil))
+  ([{:keys [store prefix]} sorted-records chunk-size manifest-fn progress opts codec before-manifest!]
    (async+sync
     (:sync? opts) *default-sync-translation*
     (go-try-
@@ -209,7 +215,8 @@
          ;; according to the manifest, so a manifest saying `:none` over gzipped
          ;; bytes fails the chunk hash and reports corruption on an intact dump.
          ;; Stamping here means the recorded codec IS the one that was used.
-         (let [manifest (assoc (manifest-fn (dig/finalize dacc) chunks)
+         (let [_ (when before-manifest! (<?- (before-manifest! opts)))
+               manifest (assoc (manifest-fn (dig/finalize dacc) chunks)
                                :compression codec)]
            (<?- (k/assoc store (ckey prefix "manifest") manifest opts))
            (progress {:phase :done :datoms (:count (dig/finalize dacc))})

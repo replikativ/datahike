@@ -99,9 +99,37 @@
            (= :db.type/store-ref (:db/valueType attr)))
          (dbi/-schema db))))
 
-(defn plan
-  "Split the database's live store-refs into what this dump can carry and what it
-   cannot.
+(defn live
+  "The store-refs that `db`'s store keeps alive, as a set."
+  [db opts]
+  (async+sync
+   (:sync? opts) *default-sync-translation*
+   (go-try-
+    ;; `delivered!`, because a CLOSED channel is not an empty result.
+    ;; `go-try-` turns a thrown Exception into a channel value but does not
+    ;; cover a channel that closes — a JVM `Error` (an `assert`, and the
+    ;; :test alias runs with -ea) or a cljs throw of a non-`js/Error` — and
+    ;; `<?-` then yields nil. `(sort nil)` is `()`, the loop below exits on
+    ;; its first iteration, and a FAILED reachability walk returns
+    ;; `{:carried [] :external [] :self-contained? true}`.
+    ;;
+    ;; That is not a cosmetic wrong answer. Reproduced: no blob bytes are
+    ;; written, the manifest omits `:store-refs` entirely, `restore-blobs!`
+    ;; becomes a no-op, and `verify` reports `:ok? true` — a dump missing
+    ;; every blob, certified intact, importing into a database naming
+    ;; objects that were never placed. `manifest.cljc`'s own docstring
+    ;; records the identical outcome reached by a different route, and the
+    ;; 39 tests that caught THAT one do not catch this, because the plan is
+    ;; only wrong when the walk fails.
+    ;;
+    ;; nil is unambiguously failure here: `reachable-store-refs` returns a
+    ;; set, `#{}` for a schema with store-refs but no blob values.
+    (dt/delivered! (<?- (gc/reachable-store-refs
+                         db (#?(:clj java.util.Date. :cljs js/Date.) 0) opts))
+                   {:op :export/reachable-store-refs}))))
+
+(defn split
+  "Split the store-refs `ids` into what this dump can carry and what it cannot.
 
    Returns `{:carried [id …] :external [id …] :self-contained? bool}`, with ids
    sorted so the manifest stays deterministic. `:external` is not a failure — it
@@ -110,41 +138,27 @@
    `loop` and not `group-by`: deciding whether a blob is carried means READING
    it, and a `group-by` predicate is a closure the `go` state machine does not
    enter. Same rule as `copy-out!` below."
+  [ids store opts]
+  (async+sync
+   (:sync? opts) *default-sync-translation*
+   (go-try-
+    (loop [ids (seq (sort ids)) carried [] external []]
+      (if (nil? ids)
+        {:carried carried
+         :external external
+         :self-contained? (empty? external)}
+        (let [id (first ids)]
+          (if (some? (<?- (blob-bytes store id opts)))
+            (recur (next ids) (conj carried id) external)
+            (recur (next ids) carried (conj external id)))))))))
+
+(defn plan
+  "`split` for all of the database's live store-refs: what a faithful dump holds."
   [db store opts]
   (async+sync
    (:sync? opts) *default-sync-translation*
    (go-try-
-    (let [;; `delivered!`, because a CLOSED channel is not an empty result.
-          ;; `go-try-` turns a thrown Exception into a channel value but does not
-          ;; cover a channel that closes — a JVM `Error` (an `assert`, and the
-          ;; :test alias runs with -ea) or a cljs throw of a non-`js/Error` — and
-          ;; `<?-` then yields nil. `(sort nil)` is `()`, the loop below exits on
-          ;; its first iteration, and a FAILED reachability walk returns
-          ;; `{:carried [] :external [] :self-contained? true}`.
-          ;;
-          ;; That is not a cosmetic wrong answer. Reproduced: no blob bytes are
-          ;; written, the manifest omits `:store-refs` entirely, `restore-blobs!`
-          ;; becomes a no-op, and `verify` reports `:ok? true` — a dump missing
-          ;; every blob, certified intact, importing into a database naming
-          ;; objects that were never placed. `manifest.cljc`'s own docstring
-          ;; records the identical outcome reached by a different route, and the
-          ;; 39 tests that caught THAT one do not catch this, because the plan is
-          ;; only wrong when the walk fails.
-          ;;
-          ;; nil is unambiguously failure here: `reachable-store-refs` returns a
-          ;; set, `#{}` for a schema with store-refs but no blob values.
-          live (sort (dt/delivered! (<?- (gc/reachable-store-refs
-                                          db (#?(:clj java.util.Date. :cljs js/Date.) 0) opts))
-                                    {:op :export/reachable-store-refs}))]
-      (loop [ids (seq live) carried [] external []]
-        (if (nil? ids)
-          {:carried (vec (sort carried))
-           :external (vec (sort external))
-           :self-contained? (empty? external)}
-          (let [id (first ids)]
-            (if (some? (<?- (blob-bytes store id opts)))
-              (recur (next ids) (conj carried id) external)
-              (recur (next ids) carried (conj external id))))))))))
+    (<?- (split (<?- (live db opts)) store opts)))))
 
 (defn manifest-entry
   "The `:store-refs` section for the manifest.

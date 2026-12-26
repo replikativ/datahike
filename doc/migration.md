@@ -235,6 +235,8 @@ dropped by a map merge, and omitting it is an arity error.
 boundary* — filtering to a tenant, redacting a value, replacing it with a
 tombstone: anything whose omission would let data out that should not. Doing
 that on import is too late, because the dump already exists with the data in it.
+`:db.type/store-ref` blobs follow the records: the dump holds the bytes of those
+that a transformed record still names, and nothing of the others.
 
 Reshaping that should happen when data *lands* — renaming an attribute for a
 schema change, rewriting a value representation, splitting one record into

@@ -164,7 +164,10 @@
               [rs c (dig/sha256-finalize md) da raw])))
       (finally (fs/close-sink! sink)))))
 
-(defn- write-chunked! [db opts dir sorted-records chunk-size progress]
+(defn- write-chunked!
+  "Write the chunk files. Returns `{:digest :chunks :codec}` for `write-manifest!`,
+   which is what completes the dump."
+  [opts dir sorted-records chunk-size progress]
   (fs/mkdirs! dir)
   (when-not (fs/directory? dir)
     (throw (ex-info (str "Could not create the dump directory " dir)
@@ -173,16 +176,7 @@
   (let [codec (get opts :compression mz/default-codec)]
     (loop [ls (seq sorted-records) n 1 chunks [] dacc (dig/accumulator)]
       (if (nil? ls)
-      ;; `:compression` is stamped by the WRITER, so the codec recorded is the
-      ;; one that was used. See `migrate.store/write-chunks!` for why that
-      ;; matters: a manifest that disagrees with the bytes reports corruption on
-      ;; an intact dump.
-        (let [manifest (assoc (build-manifest db (with-source-count db opts) (dig/finalize dacc) chunks)
-                              :compression codec)]
-          (fs/spit-text! (fs/join dir "manifest.edn") (pr-str manifest))
-          (fs/restrict-perms! (fs/join dir "manifest.edn") false)
-          (progress {:phase :done :datoms (:count (dig/finalize dacc))})
-          manifest)
+        {:digest (dig/finalize dacc) :chunks chunks :codec codec}
         (let [fname (mstore/chunk-name n codec)
               tmp   (fs/join dir (str fname ".tmp"))
               final (fs/join dir fname)
@@ -198,6 +192,20 @@
                  (conj chunks (mstore/chunk-descriptor
                                fname cnt (fs/file-size final) raw sha))
                  dacc'))))))
+
+(defn- write-manifest!
+  "The commit marker of a filesystem dump, written last."
+  [db opts dir {:keys [digest chunks codec]} progress]
+  ;; `:compression` is stamped by the WRITER, so the codec recorded is the
+  ;; one that was used. See `migrate.store/write-chunks!` for why that
+  ;; matters: a manifest that disagrees with the bytes reports corruption on
+  ;; an intact dump.
+  (let [manifest (assoc (build-manifest db (with-source-count db opts) digest chunks)
+                        :compression codec)]
+    (fs/spit-text! (fs/join dir "manifest.edn") (pr-str manifest))
+    (fs/restrict-perms! (fs/join dir "manifest.edn") false)
+    (progress {:phase :done :datoms (:count digest)})
+    manifest))
 
 (defn- blob-dir
   "The directory carried blobs live in for a filesystem dump."
@@ -540,6 +548,9 @@
    The export side is the disclosure boundary; doing it on import is too late,
    because the dump already exists with the data in it.
 
+   `:db.type/store-ref` blobs follow the records: the dump holds those that a
+   transformed record still names, and neither the bytes nor the ids of others.
+
    On `import-db`'s `:xform` instead: reshaping that should happen when data
    LANDS — renaming an attribute for a schema change, rewriting a value
    representation, splitting one record into several. Omitting those yields
@@ -601,6 +612,32 @@
                          "its data may have been swept. Re-run it.")
                     {:type :gc/root-lost :note note} e))))
 
+(defn- with-blob-plan [opts plan]
+  (cond-> opts
+    (or (seq (:carried plan)) (seq (:external plan))) (assoc mman/blob-plan-key plan)))
+
+(defn- naming
+  "A transducer that passes records on and adds the ids of `live` they name to the
+   volatile `named`. By value and not by attribute, which a transform may rename.
+   A retraction names its blob too: `as-of` still reads it."
+  [live named]
+  (map (fn [record]
+         (let [v (nth record 2)]
+           (when (and (uuid? v) (contains? live v)) (vswap! named conj v)))
+         record)))
+
+(defn- write-named-blobs!
+  "Write the blobs `named` by the records of a transformed dump, and leave their
+   plan in `plan`. Every other blob is what the transform left out: neither its
+   bytes nor its id may be in the dump."
+  [db target named plan opts]
+  (async+sync
+   (:sync? opts) *default-sync-translation*
+   (go-try-
+    (vreset! plan (<?- (mblobs/split @named (:store db) opts)))
+    (when (seq (:carried @plan))
+      (<?- (with-blob-writer target opts #(mblobs/copy-out! (:store db) @plan % opts)))))))
+
 (defn- export-db*
   "The shared implementation of `export-db` and `export-transformed`. `who` is
    the public name to blame in errors."
@@ -651,11 +688,19 @@
            ;; the plan walks index addresses and can throw, and a throw before
            ;; the release would leave the renewal pinning this snapshot for
            ;; the process lifetime.
-           (let [blob-plan (when (mblobs/schema-has-store-refs? db)
-                             (<?- (mblobs/plan db (:store db) opts)))
-                 opts (cond-> opts
-                        (seq (:carried blob-plan)) (assoc mman/blob-plan-key blob-plan)
-                        (seq (:external blob-plan)) (assoc mman/blob-plan-key blob-plan))]
+           ;; A TRANSFORMED dump holds only the blobs its own records name, and
+           ;; which those are is known once the transform has run. They are
+           ;; collected while the records are written, not in a pass of their own:
+           ;; a stateful transform must see one stream. The bytes then follow the
+           ;; records, still ahead of the manifest.
+           (let [refs? (mblobs/schema-has-store-refs? db)
+                 live (when (and refs? (:xform opts)) (<?- (mblobs/live db opts)))
+                 named (volatile! #{})
+                 named-plan (volatile! nil)
+                 opts (cond
+                        live (update opts :xform comp (naming live named))
+                        refs? (with-blob-plan opts (<?- (mblobs/plan db (:store db) opts)))
+                        :else opts)]
              (when-let [plan (get opts mman/blob-plan-key)]
                (<?- (with-blob-writer target opts #(mblobs/copy-out! (:store db) plan % opts))))
          ;; The records to write. `:sort? true` spills sorted runs to local temp
@@ -687,12 +732,18 @@
                          (<?- (mstore/write-chunks! m (sorted-record-seq db opts tmp-dir)
                                                     (:chunk-size opts)
                                                     (fn [digest chunks]
-                                                      (build-manifest db (with-source-count db opts) digest chunks))
+                                                      (build-manifest db (with-source-count db (with-blob-plan opts @named-plan))
+                                                                      digest chunks))
                                                     progress opts
-                                                    (get opts :compression mz/default-codec)))
+                                                    (get opts :compression mz/default-codec)
+                                                    (when live
+                                                      #(write-named-blobs! db (select-keys m [:store :prefix])
+                                                                           named named-plan %))))
                          (finally (<?- (mstore/close m opts)))))
-                     (write-chunked! db opts target (sorted-record-seq db opts tmp-dir)
-                                     (:chunk-size opts) progress)))
+                     (let [written (write-chunked! opts target (sorted-record-seq db opts tmp-dir)
+                                                   (:chunk-size opts) progress)]
+                       (when live (<?- (write-named-blobs! db target named named-plan opts)))
+                       (write-manifest! db (with-blob-plan opts @named-plan) target written progress))))
                  (finally
                    (when tmp-dir
                      (doseq [n (or (fs/list-names tmp-dir) [])]
