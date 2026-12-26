@@ -891,7 +891,8 @@
         (assoc store :storage storage :datahike/store-id store-id
                :datahike/branching-factor bf :datahike/diff-buf-size dbs))
 
-      ;; Values are CBOR; `datahike.cbor.nodes` holds the form of a node. The circular storage↔store reference is broken by
+      ;; Values are CBOR; `datahike.cbor.nodes` holds the form of a node. The
+      ;; circular storage↔store reference is broken by
       ;; a write-once cell LOCAL to this connection's serializer (set just below,
       ;; after the store is built), not by the global registry: each connection (e.g.
       ;; a branch) has its own CachedStorage over its own konserve connection, and a
@@ -904,6 +905,10 @@
                       {:resolve-storage (fn [_] @storage-cell)
                        :resolve-cmp     (fn [m] (index-type->cmp-quick (:index-type m) false))
                        :default-bf      bf})
+            _       (when-not (contains? #{nil :BoringSerializer} (:default-serializer store))
+                      (throw (ex-info "The store does not write CBOR; its backend ignores [:config :encoding :serializer]."
+                                      {:type :datahike.store/unsupported-serializer
+                                       :serializer (:default-serializer store)})))
             store   (k/assoc-serializers store {:BoringSerializer (boring-serializer registry {:index 0 :incl-metadata? false})})
             storage (or (:storage store) (create-storage store config))]
         (reset! storage-cell storage)

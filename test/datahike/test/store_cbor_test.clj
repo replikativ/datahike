@@ -5,6 +5,7 @@
             [clojure.java.io :as io]
             [clojure.test :refer [deftest is testing use-fixtures]]
             [datahike.api :as d]
+            [datahike.index.interface :as di]
             [datahike.store :as ds]
             [datahike.test.scratch :as scratch]
             [konserve.core :as k]
@@ -134,6 +135,14 @@
   (let [cfg (assoc-in (config) [:store :config :encoding :serializer] :FressianSerializer)]
     (is (= :datahike.store/unsupported-serializer
            (try (d/create-database cfg) (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))))
+    (testing "a backend that ignores the config is named, not met as nil on a write"
+      (let [store-config (:store (config))
+            store (ks/create-store store-config {:sync? true})]
+        (try
+          (is (= :datahike.store/unsupported-serializer
+                 (try (di/add-konserve-handlers {:index :datahike.index/persistent-set :store store-config} store)
+                      (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))))
+          (finally (ks/release-store store-config store {:sync? true})))))
     (is (= :BoringSerializer
            (get-in (ds/cbor-config {:backend :tiered
                                     :frontend-config {:backend :memory}
