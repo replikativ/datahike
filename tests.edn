@@ -50,7 +50,11 @@
                                   :test-paths ["test/datahike/integration_test"]}
                                  {:id         :kabel
                                   :test-paths ["test/datahike/kabel"]
-                                  :skip-meta  [:browser]}]
+                                  :skip-meta  [:browser]}
+                                 ;; Needs the `:git-server` alias: `bb test git`.
+                                 {:id         :git
+                                  :test-paths ["test/datahike/git"]
+                                  :ns-patterns ["^datahike\\.git\\."]}]
                       ;; More verbose than the default reporter, and with prettier errors
                       :reporter kaocha.report/documentation}
                      #include "tests.user.edn"]

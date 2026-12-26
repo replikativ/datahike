@@ -6,6 +6,15 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **Databases as Git repositories** — *Experimental.* With `:git` in its config and
+  Geschichte on the classpath, the HTTP server takes `git push` and `git clone`.
+  Commits, files and the definitions in the code are then queried with Datalog, also
+  across repositories. A push to a new name makes the database if `:create-database`
+  says where. See [Git repositories on the HTTP server](doc/git-server.md).
+  (0.8.NNNN, [#NNNN])
+- **Connect to a server's database by its name** — `(client/connect {:name "accounts"
+  :remote-peer {…}})` needs neither the store nor the options the database was
+  created with, if the server has a `:system-db`. (0.8.NNNN, [#NNNN])
 - **Dates after the year 9999 can be exported** — `export-db` and `export-graph-dump` failed
   with `:boring/unrepresentable-date` when a value was a date before the year 0 or
   after 9999, such as `(Date. Long/MAX_VALUE)` for "forever". A dump writes such a date

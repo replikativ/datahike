@@ -8,6 +8,7 @@
                     ["Time Variance" {:file "doc/time_variance.md"}]
                     ["Versioning (Beta)" {:file "doc/versioning.md"}]
                     ["Distributed Architecture" {:file "doc/distributed.md"}]
+                    ["Git Repositories" {:file "doc/git-server.md"}]
                     ["Garbage Collection" {:file "doc/gc.md"}]
                     ["Reducing Write Amplification" {:file "doc/write-amplification.md"}]
                     ["Index Warming (Experimental)" {:file "doc/index-warming.md"}]

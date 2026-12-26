@@ -1,6 +1,7 @@
-(ns datahike.test.http.git-test
-  "Native Git and the standalone server. Needs the `:git-server` alias."
+(ns datahike.git.server-test
+  "Native Git and the standalone server. Needs the `:git-server` alias: `bb test git`."
   (:require
+   [clojure.edn :as edn]
    [clojure.java.io :as io]
    [clojure.java.shell :as shell]
    [clojure.string :as str]
@@ -114,6 +115,57 @@
       (testing "and can be deleted as one"
         (is (= 200 (first (ask port "secret" "/delete-database" "POST" [app]))))
         (is (str/includes? (failure "ls-remote" (url "secret" "app")) "not found")))
+      (finally
+        (server/stop-server running)
+        (run! io/delete-file (reverse (file-seq directory)))))))
+
+(deftest a-push-makes-the-database
+  (let [directory (.toFile (Files/createTempDirectory "datahike-git-" (make-array FileAttribute 0)))
+        running (server/start-server
+                 {:port 0 :host "127.0.0.1" :join? false :token "secret"
+                  :validator (fn [request]
+                               (some-> (get-in request [:headers "authorization"])
+                                       {"token of-ada" {:sub "ada"}}))
+                  :system-db {:store {:backend :memory}}
+                  :create-database {:store {:backend :file :path (str (io/file directory "databases"))}}
+                  :git {}})
+        port (.getLocalPort ^org.eclipse.jetty.server.ServerConnector (first (.getConnectors ^org.eclipse.jetty.server.Server running)))
+        url (fn [token name] (str "http://x:" token "@127.0.0.1:" port "/git/" name))
+        work (io/file directory "work")
+        connect (fn [token config]
+                  (client/connect (merge {:remote-peer {:backend :datahike-server :url (str "http://127.0.0.1:" port) :token token}}
+                                         config)))
+        refused (fn [token config]
+                  (try (connect token config) nil
+                       (catch clojure.lang.ExceptionInfo error (ex-message error))))
+        messages '[:find [?message ...] :where [_ :geschichte.commit/message ?message]]]
+    (try
+      (git directory "init" "-q" "-b" "main" "work")
+      (spit (io/file work "core.clj") "(ns core)\n")
+      (git work "add" ".")
+      (git work "commit" "-q" "-m" "one")
+      (testing "for those who may create one"
+        (is (str/includes? (:err (run-git work "push" (url "of-ada" "notes") "main")) "not found"))
+        (is (str/includes? (:err (run-git work "ls-remote" (url "secret" "notes"))) "not found") "reading makes none")
+        (is (= "[]" (second (ask port "secret" "/databases"))))
+        (git work "push" "-q" (url "secret" "team/notes.git") "main")
+        (git directory "clone" "-q" (url "secret" "team/notes") "clone")
+        (let [[_ body] (ask port "secret" "/databases")]
+          (is (str/includes? body "\"team/notes\""))
+          (is (str/includes? body ":created-by \"root\"")))
+        (is (= 1 (count (.listFiles (io/file directory "databases")))) "where the server keeps them"))
+      (testing "and the name is enough to connect"
+        (let [conn (connect "secret" {:name "team/notes"})]
+          (try (is (= ["one"] (client/q messages @conn)))
+               (finally (client/release conn))))
+        (is (str/includes? (refused "secret" {:name "none"}) "no database named \"none\""))
+        (is (str/includes? (refused "secret" {:name "team/notes" :keep-history? false}) "does not match"))
+        (is (= (refused "of-ada" {:name "none"}) (refused "of-ada" {:name "team/notes"}))
+            "who may not read it is not told that it is there"))
+      (testing "the name of a deleted one is not used again"
+        (let [[{:keys [config]}] (edn/read-string (second (ask port "secret" "/databases")))]
+          (is (= 200 (first (ask port "secret" "/delete-database" "POST" [config])))))
+        (is (str/includes? (:err (run-git work "push" (url "secret" "team/notes") "main")) "not found")))
       (finally
         (server/stop-server running)
         (run! io/delete-file (reverse (file-seq directory)))))))
