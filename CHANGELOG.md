@@ -6,6 +6,11 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **Large programs of rules plan their joins faster and better** — joining the results
+  of rules in the same recursion guessed how many rows share a key if there was no
+  index for it yet, and could be off by orders of magnitude. The rows are counted now.
+  Ordering long rule bodies also takes less work. The call graph of one Python
+  package took 24 s and now takes 3 s. (0.8.NNNN, [#1332])
 - **The vectors of a Proximum index live in Datahike's own store** — `:store-config`
   is now optional. Without it there is one store to configure, back up and delete,
   and `d/gc-storage` also collects the generations of the index that no retained
@@ -2302,6 +2307,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1327]: https://github.com/replikativ/datahike/pull/1327
 [#1328]: https://github.com/replikativ/datahike/pull/1328
 [#1329]: https://github.com/replikativ/datahike/pull/1329
+[#1332]: https://github.com/replikativ/datahike/pull/1332
 [#1331]: https://github.com/replikativ/datahike/pull/1331
 [#1330]: https://github.com/replikativ/datahike/pull/1330
 [#1299]: https://github.com/replikativ/datahike/pull/1299
