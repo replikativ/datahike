@@ -46,6 +46,7 @@
   (:require [boring.core :as boring]
             [boring.data :as bdata]
             [clojure.walk :as walk]
+            [datahike.cbor.elements :as elements]
             [hasch.core :as hasch]))
 
 ;; Resolved once. `Class/forName` is a classloader lookup, and `norm-val` runs
@@ -231,7 +232,8 @@
    property that makes the dump readable from another language."
   (-> (boring/tag-registry)
       (boring/register-record sysref-name map->SysRef)
-      (boring/register-record attr-ref-name map->AttrRef)))
+      (boring/register-record attr-ref-name map->AttrRef)
+      (boring/register-tag 1001 nil nil elements/time->instant)))
 
 (def opts
   "Encode/decode options. `:archival` plus the registry; nothing else is set,
@@ -262,6 +264,27 @@
 ;; ---------------------------------------------------------------------------
 ;; records
 
+(defn- far-date?
+  "Is `x`, or a value in it, a date whose year RFC 3339 text cannot express?"
+  [x]
+  (cond
+    (instance? #?(:clj java.util.Date :cljs js/Date) x)
+    (let [ms (.getTime #?(:clj ^java.util.Date x :cljs ^js/Date x))]
+      (or (< ms -62167219200000) (>= ms 253402300800000)))
+    (coll? x) (reduce (fn [_ v] (if (far-date? v) (reduced true) false)) false x)
+    :else false))
+
+(defn encodable
+  "`record` with each date before the year 0 or after 9999 as extended time (tag
+   1001). Other dates stay text, as dumps always had them."
+  [record]
+  (if (far-date? record)
+    (walk/postwalk #(if (and (not (coll? %)) (far-date? %))
+                      (bdata/tagged-value 1001 (elements/instant->time %))
+                      %)
+                   record)
+    record))
+
 (defn encode-record
   "Encode one `[e a v t added]` record to its own CBOR bytes.
 
@@ -271,7 +294,7 @@
    worth. `:archival` makes the bytes a function of the record alone, so the
    digest is a property of the data rather than of when it was written."
   [record]
-  (boring/encode record opts))
+  (boring/encode (encodable record) opts))
 
 (defn concat-records
   "Join per-record encodings into one CBOR sequence (RFC 8742) — just the bytes,
