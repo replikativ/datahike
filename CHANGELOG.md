@@ -6,6 +6,182 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **Dates after the year 9999 can be exported** — `export-db` and `export-graph-dump` failed
+  with `:boring/unrepresentable-date` when a value was a date before the year 0 or
+  after 9999, such as `(Date. Long/MAX_VALUE)` for "forever". A dump writes such a date
+  as CBOR extended time (tag 1001) now; older versions cannot import that dump. All
+  other dumps keep their bytes. Building an index in the background over such dates
+  failed the same way. (0.8.NNNN, [#1334])
+- **Large programs of rules plan their joins faster and better** — joining the results
+  of rules in the same recursion guessed how many rows share a key if there was no
+  index for it yet, and could be off by orders of magnitude. The rows are counted now.
+  Ordering long rule bodies also takes less work. The call graph of one Python
+  package took 24 s and now takes 3 s. (0.8.NNNN, [#1332])
+- **The vectors of a Proximum index live in Datahike's own store** — `:store-config`
+  is now optional. Without it there is one store to configure, back up and delete,
+  and `d/gc-storage` also collects the generations of the index that no retained
+  commit names. In a store of its own they stay forever. Existing indexes keep their
+  `:store-config` and their store; older versions of Datahike cannot open a database
+  with the new kind. See
+  [Vector Similarity with Proximum](doc/secondary-indices.md#vector-similarity-with-proximum).
+  Needs Proximum 0.1.51. (0.8.NNNN, [#1331])
+- **Purge erases vectors from a Proximum index** — a purged vector was no longer
+  found, but stayed in the current index. Now a transaction with a purge rewrites the
+  chunks that hold deleted or replaced vectors, which can take a while on a large
+  index; other transactions are unchanged. Earlier commits keep the vector until
+  `d/gc-storage` removes them. See
+  [Purge propagation](doc/secondary-indices.md#purge-propagation).
+  (0.8.NNNN, [#1331])
+- **A purge while a secondary index is being built reaches it as a purge** — it was
+  recorded as an ordinary retraction. If an old value of an entity was purged during
+  the build, the finished index could lack its current one. (0.8.NNNN, [#1331])
+- **Programs of many rules that call each other** — a query for a rule that is not
+  recursive itself but calls the same recursion several times evaluated that
+  recursion once per call. Now the rule is evaluated together with it. On 65 rules
+  for the call graph of a Python package this ran out of memory and now takes 0.7 s.
+  A call with known arguments asked such rules in many ways, up to some 30 times
+  the work of computing them completely. It asks in fewer ways now, and if a call
+  still takes long, a complete evaluation runs in turns with it and the first one
+  that is done answers. (0.8.NNNN, [#1330])
+- **A parameter can come twice in a rule head** — `[(reach ?a ?a) [?a :kind :node]]`
+  is no longer left to the slower relational engine. (0.8.NNNN, [#1330])
+- **Small relations among many ids** — joining a few facts without a common
+  variable cost as much as there were ids in the query, for each row. (0.8.NNNN, [#1330])
+- **A constant in the call of a recursion inside of a rule** — in
+  `[(both ?x ?y) (reach ?x ?y) (reach ?y ?x)]`, `(both 1 ?y)` derived all pairs of
+  things reachable from 1. Now it follows only the way from 1 and the way to 1. (0.8.NNNN, [#1330])
+- **Functions in recursive rules** — a function could be called with a value that
+  another clause of the rules excludes, and if it threw, the query failed. (0.8.NNNN, [#1330])
+- **Comparisons in recursive rules use the index** — `[?e :ts ?t] [(< ?t 20)]` reads
+  that range of an attribute with an index and a number or string type. (0.8.NNNN, [#1330])
+
+- **Aggregates in rule heads** — `[(callers ?f (count ?g)) [?g :calls ?f]]` gives
+  one row for each `?f`. `min` and `max` also work inside of a recursion, so
+  `(dist ?a ?b (min ?km))` finds shortest distances, also in graphs with circles.
+  The error `:query/unstratified-aggregate` tells where a rule uses such a value in a way
+  that needs its final value. See
+  [Aggregates in rule heads](./doc/query-engine.md#aggregates-in-rule-heads). (0.8.NNNN, [#1329])
+
+- **A recursion asks the rules it uses only for what it has found** — in
+  `[(affected ?f ?n) (uses ?f ?via) (offers ?user ?via) (affected ?user ?n)]`, rules
+  like `uses` and `offers` with several branches were computed for everything if
+  `?n` was known. "What does a change of this function affect" on the code of
+  Datahike derived 109,000 rows for some 100 answers and took 95 ms, and now
+  mostly takes 15 to 30 ms. The joins of such rules are ordered by the work of all
+  their steps, not of the next one alone. (0.8.NNNN, [#1328])
+
+- **`d/warm-datoms` warms the whole range when components are left out** — with
+  `[:item/id]` on `:avet` it fetched the path to the first datom of the
+  attribute instead of all of them, and with `:unbounded? true` it could throw.
+  It also left the last leaf cold when a range ended exactly with one. Now the
+  matching `d/datoms` or `d/seek-datoms` finds every node in the cache, as long
+  as the budget allows. (0.8.NNNN, [#1327])
+- **Recursive rules read and derive only what a call asks for** — a new engine
+  evaluates them in the planner, on the JVM and in ClojureScript. Before, a rule was
+  computed for all its arguments and filtered at the end, except for a few simple
+  shapes. A recursion through two patterns, like "which files depend on this one",
+  now takes milliseconds instead of seconds on 30,000 facts, also if the start comes
+  from another clause or a collection. Large recursions are much faster as well.
+  See [Recursive rules](./doc/query-engine.md). (0.8.NNNN, [#1325])
+- **Recursion through `or` and `not`** — a rule that calls itself inside `or`, `and`
+  or `not` failed with a stack overflow. Negation in a circle now gives the
+  well-founded answer, and the error `:query/unstratified-negation` if the facts leave
+  the answer open. (0.8.NNNN, [#1325])
+
+- **A variable inside an `or-join` no longer mixes with an outer one of the
+  same name** — a variable that an `or-join` does not declare is local to it.
+  The planner took an outer variable of the same name for bound as soon as the
+  `or-join` had run. A predicate on it could then run too early and let
+  everything pass, so the query returned silently wrong rows in the default
+  configuration, for some variable names. The relational engine was already
+  correct. (0.8.NNNN, [#1321])
+
+- **`d/datoms`, `d/seek-datoms`, `d/rseek-datoms` and `d/index-range` keep index
+  order on `d/as-of` and `d/since`** — they returned the right datoms in arbitrary
+  order. The current database and `d/history` were not affected. (0.8.NNNN, [#1319])
+
+- **An entity in a Stratum index need not have every indexed attribute** — after the
+  first batch, a transaction failed with `append! requires values for all columns` if
+  one of its new entities lacked an attribute of the index. Fixed in Stratum 0.3.91.
+  (0.8.NNNN, [#1318])
+- **Aggregates with a Stratum index are right, or do not use it** — an aggregate
+  that a Stratum index could answer ignored conditions the index does not hold. For
+  example, `[:find (min ?x) :where [?e :salary ?x] [?e :name _]]` also counted
+  entities without a `:name` if only `:salary` was indexed. Also wrong were patterns
+  on several entities, a value of an attribute outside the index, an attribute that
+  some entities lack, keywords in `:find`, and integers, which could come back as
+  doubles. The index now answers only what it can answer, and the ordinary path
+  takes the rest, which can be slower. Every attribute of the query must be in the
+  index, have a declared value type, and have a value in every indexed entity. (0.8.NNNN, [#1317])
+
+- **A Stratum index holds no value where an entity has none** — a missing number in
+  the first batch of an index was stored as 0. Queries through `d/q` no longer
+  depend on it; a query spec run directly on an older index still sees the 0 until
+  the index is rebuilt. (0.8.NNNN, [#1317])
+
+- **Joins between entities return all rows, and only those that match** — the
+  query planner answered several kinds of queries wrongly, without an error. The
+  relational engine (`*disable-planner*`) was already correct:
+  - Two entities joined only by a transaction or `added` variable gave no rows
+    when that variable stood in a further pattern of the first entity, as in
+    `[:find ?c :where [?p :path "a"] [?p :content _ ?tx] [?r :pub ?c ?tx]]`. It
+    depended on the clause order and on `:find`.
+  - Two or more entities joined to the same variable of another one gave the rows
+    that matched any of them instead of all, as in
+    `[:find ?a :where [?a :age _] [?b :likes ?a] [?c :follows ?a]]`.
+  - On `d/history`, an entity with several patterns lost rows when it was read by
+    a range of an indexed value, as in `[?e :age ?a] [?e :name ?n] [(>= ?a 18)]`,
+    or by the values of another entity.
+  - Two patterns that share an attribute variable could give no rows when a
+    predicate compares the two, as in `[?a ?attr ?x] [?b ?attr ?y] [(not= ?x ?y)]`.
+    It depended on the names of the variables.
+
+  (0.8.NNNN, [#1315])
+
+- **A lookup by transaction answers with what the view holds** — on `d/as-of` and
+  `d/since`, a lookup with a given transaction, as in
+  `[:find ?e :in $ ?tx :where [?e :s _ ?tx]]`, could return a value that a later
+  transaction inside the view had replaced. This affected the relational engine,
+  the planner where it uses the same lookup, and `d/datoms` and `d/rseek-datoms`
+  with a transaction component. On `d/history`, a lookup of one entity, attribute,
+  value and transaction left out a retraction. (0.8.NNNN, [#1316])
+
+- **Predicates and joins on an indexed value** — the query planner answered these
+  wrongly or raised; the relational engine (`*disable-planner*`) was right:
+  - A predicate on an input that is also the value of an indexed attribute, as in
+    `[:find ?a :in $ ?x :where [?a :i ?x] [(>= ?x 1)]]`, returned entities with
+    other values than `?x`, or raised a `NullPointerException`.
+  - On `d/history`, `d/as-of` and `d/since`, a join on an entity that is read by a
+    range of an indexed value was ignored, as in
+    `[?a :i ?x] [(> ?x 0)] [?c :r ?a]`.
+  - A range without any value in it, as in `[(> ?x 5)] [(< ?x 1)]`, raised an
+    `AssertionError`. It matches nothing.
+  - A string or boolean joined to an entity raised a `ClassCastException`.
+    It matches nothing.
+
+  (0.8.NNNN, [#1316])
+
+- **An aggregate counts an entity once for a blank value** —
+  `[:find (count ?a) :where [?a :i ?x] [?a :m _]]` counted `?a` once for every
+  value of a cardinality-many `:m`, and `sum` added it as often. An attribute
+  variable had the same effect. (0.8.NNNN, [#1316])
+
+- **Full-text search finds the parts of identifiers** — a Scriptum index declared
+  with `:analyzer :identifiers` in its `:db.secondary/config` finds `timeout_sec`
+  and `setTimeout` for `timeout`. Other indexes are unchanged. The Scriptum adapter
+  now also works in a GraalVM native image, with Scriptum 0.1.34 or later. See
+  [Scriptum Config](doc/secondary-indices.md#scriptum-config).
+  (0.8.NNNN, [#1314])
+
+- **An open database with `:fuse-index-roots?` keeps its index roots** — such a
+  root is only in the commit record, not in the store under its own address, but
+  an open database held it by a soft reference after a commit. When the garbage
+  collector took it and the node cache no longer had it, reads and transactions
+  failed with "Node not found in storage" until the database was opened again.
+  Nothing was lost in the store. Large transactions with a small
+  `:store-cache-size` made this likely, and native images more so.
+  (0.8.NNNN, [#1313])
+
 - **Repeated valid-time values are kept in history** — writing an unchanged
   value again, for a cardinality-one attribute of a secondary index with
   `:valid-time true`, moved the current value to the new transaction but did not
@@ -20,6 +196,16 @@ When something is added, it's typically marked *Experimental*. When the API cont
   are not repaired, but writing the value once more records it.
   (0.8.NNNN, [#1310])
 
+- **Purge erases text from the files of a Scriptum index** — a purged value was no
+  longer found by a search, but its text stayed in a Lucene segment that the
+  current index still used, so `d/gc-storage` could not remove it. Now a
+  transaction with a purge rewrites the segments that hold deleted documents,
+  which can take a while on a large index; other transactions are unchanged. Text
+  left by earlier purges goes with the next one. Needs Scriptum 0.1.33. A vector in
+  a Proximum index still stays in its files after a purge; the documentation now
+  says so. See [Purge propagation](doc/secondary-indices.md#purge-propagation).
+  (0.8.NNNN, [#1312])
+
 - **Purge erases values from every row of a Stratum index** — a purge ended the
   current row of a `:valid-time` index as a retraction does, so the purged value
   stayed in that row and in the rows of past windows, and queries over past
@@ -31,12 +217,73 @@ When something is added, it's typically marked *Experimental*. When the API cont
   [Purge propagation](doc/secondary-indices.md#purge-propagation).
   (0.8.NNNN, [#1311])
 
+- **A `not` waits for a variable that a later clause binds, in the relational
+  engine too** — in `(edge ?k ?a) (not (edge ?a ?q)) (link ?a ?q)` the `?q` in
+  the `not` is the one from `link`. With `*disable-planner*`, or for a query
+  that the planner leaves to the relational engine, the `not` ran first and
+  treated `?q` as its own, which returned silently wrong rows. The planner was
+  already correct. A variable that occurs only inside the `not` stays local to
+  it. (0.8.NNNN, [#1322])
+
+- **Rules in the relational engine: no lost rows, and recursion with a filter
+  ends** — with `*disable-planner*`, or for a query that the planner leaves to
+  the relational engine:
+  - A rule that calls the same rule twice, as in
+    `[(p ?a ?b) (link ?a ?b) (link ?b ?a)]`, silently lost rows.
+  - A recursive rule with a `not`, a predicate, a repeated variable or an
+    `or-join` beside the recursive call could run forever on cyclic data. Such
+    rules are now evaluated like recursive rules without them. That is faster on
+    long chains and slower on small, shallow graphs.
+  - A constant in a rule call, as in `(p ?x 0)`, also replaced a local variable
+    of the same name inside an `or-join` or `not-join` of the rule.
+  - A `not` inside an `or-join` waits for a variable that a clause outside
+    binds. An `or-join` waits likewise for a variable that only some of its
+    branches bind, also inside another `or-join`, instead of failing with
+    `Can't sum relations`.
+
+  The planner was already correct. (0.8.NNNN, [#1324])
+
+- **A rule may call itself inside an `or-join`, `or` or `and`** — such a
+  recursion was not recognized. On cyclic data, as in
+  `[(reach ?a ?b) (or-join [?a ?b] (link ?a ?b) (and (link ?a ?z) (reach ?z ?b)))]`
+  over links that lead back to their start, the query ran forever or overflowed
+  the stack, in the default configuration as well. Left recursion failed on any
+  data. Each alternative is now treated as a branch of the rule.
+  (0.8.NNNN, [#1326])
+
+- **A variable that occurs only inside a `not` stays local to it** — when a
+  `not` repeated a variable in one clause, as in
+  `(edge ?a ?b) (not (edge ?a ?k) (edge ?k ?k))`, the query failed with
+  `Cannot resolve any more clauses`: the `not` then also demanded a value for
+  its local `?k` from outside. With a second `not` inside it, the planner could
+  return silently wrong rows instead. Both engines now answer such a query.
+  A `not` that shares no variable with the rest of the query is still refused.
+  (0.8.NNNN, [#1309])
+
 - **Stratum 0.3.90** — use at least this version for a `:valid-time` index.
   Before, each update of an entity also repeated its rows that were already
   superseded, so that the index grew quickly and a query on it could return an
   entity several times. The cost of a write also grew with the square of the
   number of rows when the index covers a string attribute; now it grows linearly.
   Indexes that already hold repeated rows are not repaired. (0.8.NNNN, [#1311])
+
+- **An `or-join` or rule that reads a variable before it binds it waits for
+  it** — `[(inc ?c) ?c]` in a branch binds `?c`, but only from a `?c` that comes
+  from outside. The planner took such an `or-join` for one that needs nothing
+  and could run it before the clause that binds `?c`. A valid query then failed
+  with `Cannot resolve any more clauses`, often only for some names of its
+  variables. The relational engine was already correct. (0.8.NNNN, [#1323])
+
+- **A rule or `or-join` with a filter keeps its condition wherever it runs** —
+  the planner put the steps of a rule body or an `or` branch in order as if the
+  clauses written before it had already run, and could then run it before them.
+  A filter such as `[(not= ?k ?b)]` was applied before `?k` had a value, so a
+  query like `(edge ?a ?b) (back ?b ?a)`, where `back` calls a rule with a
+  filter, returned silently wrong rows in the default configuration. Other
+  queries failed with `Cannot resolve any more clauses`. Which one happened
+  could depend on the names of the variables. The steps are now ordered again
+  when the rule or `or` runs earlier than its plan assumed; the relational
+  engine was already correct. (0.8.NNNN, [#1307])
 
 - **Compiles next to `replikativ/logging` 0.1.5** — since 0.8.2041, loading
   Datahike in an application that brings that version failed with `Method code
@@ -2045,8 +2292,31 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1286]: https://github.com/replikativ/datahike/pull/1286
 [#1303]: https://github.com/replikativ/datahike/pull/1303
 [#1304]: https://github.com/replikativ/datahike/pull/1304
+[#1307]: https://github.com/replikativ/datahike/pull/1307
 [#1310]: https://github.com/replikativ/datahike/pull/1310
+[#1309]: https://github.com/replikativ/datahike/pull/1309
+[#1322]: https://github.com/replikativ/datahike/pull/1322
 [#1311]: https://github.com/replikativ/datahike/pull/1311
+[#1312]: https://github.com/replikativ/datahike/pull/1312
+[#1313]: https://github.com/replikativ/datahike/pull/1313
+[#1314]: https://github.com/replikativ/datahike/pull/1314
+[#1315]: https://github.com/replikativ/datahike/pull/1315
+[#1319]: https://github.com/replikativ/datahike/pull/1319
+[#1316]: https://github.com/replikativ/datahike/pull/1316
+[#1318]: https://github.com/replikativ/datahike/pull/1318
+[#1317]: https://github.com/replikativ/datahike/pull/1317
+[#1321]: https://github.com/replikativ/datahike/pull/1321
+[#1323]: https://github.com/replikativ/datahike/pull/1323
+[#1324]: https://github.com/replikativ/datahike/pull/1324
+[#1325]: https://github.com/replikativ/datahike/pull/1325
+[#1326]: https://github.com/replikativ/datahike/pull/1326
+[#1327]: https://github.com/replikativ/datahike/pull/1327
+[#1328]: https://github.com/replikativ/datahike/pull/1328
+[#1329]: https://github.com/replikativ/datahike/pull/1329
+[#1332]: https://github.com/replikativ/datahike/pull/1332
+[#1331]: https://github.com/replikativ/datahike/pull/1331
+[#1334]: https://github.com/replikativ/datahike/pull/1334
+[#1330]: https://github.com/replikativ/datahike/pull/1330
 [#1299]: https://github.com/replikativ/datahike/pull/1299
 [#1298]: https://github.com/replikativ/datahike/pull/1298
 [#1291]: https://github.com/replikativ/datahike/pull/1291

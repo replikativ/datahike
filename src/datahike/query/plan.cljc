@@ -1417,7 +1417,9 @@
    - Predicate, NOT, NOT-JOIN produce nothing (pure filters).
    - OR / OR-JOIN: every branch must produce a var for it to be a
      produced var of the OR — recurse via `branch-produced-vars` and
-     intersect across branches.
+     intersect across branches. Only the vars that `execute-or` lets out
+     count: another var of a branch is local to it, also when a clause
+     outside uses the same name.
    - Rule calls produce free call-args (the rule body fills them in).
    - Rule-lookup produces its call-args (read from accumulator).
    - Anything unknown produces nothing — the safe assumption."
@@ -1438,16 +1440,17 @@
     :external-engine
     (into #{} (filter analyze/free-var?) (analyze/extract-vars (:binding op)))
 
-    (:rule-call :recursive-rule :rule-lookup)
+    (:rule-call :recursive-rule)
     (into #{} (filter analyze/free-var?) (:call-args op))
 
     (:or :or-join)
     ;; Vars EVERY branch produces. (See branch-produced-vars / OR-JOIN
     ;; required-vars docstring for the full reasoning.)
     (let [branches (:branches op)
-          per-branch (mapv branch-produced-vars branches)]
+          per-branch (mapv branch-produced-vars branches)
+          visible (set (if (= :or-join (:op op)) (:join-vars op) (:vars op)))]
       (if (seq per-branch)
-        (reduce clojure.set/intersection (map set per-branch))
+        (reduce clojure.set/intersection visible per-branch)
         #{}))
 
     ;; :predicate, :not, :not-join, :passthrough, :maybe-pred, anything
@@ -1457,13 +1460,11 @@
 (defn branch-produced-vars
   "Vars that an OR-JOIN branch's sub-plan produces internally — the
    union of `op-produced-vars` over the branch's :ops. Used to compute
-   the OR(-JOIN)'s required-from-outer set, and by `plan-rule-op` to find
-   a rule branch's pass-through head vars (the ones its body never binds,
-   so their value can only come from the caller)."
+   the OR(-JOIN)'s required-from-outer set."
   [sub-plan]
   (reduce (fn [acc op] (let [produced (op-produced-vars op)
-                             inputs (or (:required-rule-vars op) (:lookup-input-vars op))]
-                         (into acc (if inputs (remove inputs produced) produced))))
+                             inputs (into (set (:required-rule-vars op)) (:passed-rule-vars op))]
+                         (into acc (remove inputs) produced)))
           #{}
           (:ops sub-plan)))
 
@@ -1503,17 +1504,9 @@
        to :all on input-args — the safe default. An engine that can
        work backwards from any one column declares `:any-bound`.
 
-     :rule-lookup
-       Producer; reads from `:rule-accumulators` in ctx (populated by
-       the surrounding :recursive-rule fixpoint), so its dependency is
-       structural, not bound-vars-based.
-
      :recursive-rule
-       Currently strict: every var in :vars (= all free call-args)
-       must be bound. This prevents the rule from running as a
-       pure producer. Loosening would require knowing per-rule which
-       call-args are inputs vs outputs, which requires rule-body
-       analysis — left for follow-up. Documented here for reference.
+       The arguments that the rule cannot find values for. Without any, the
+       rule can run at any time, and a bound argument only makes it cheaper.
 
      :or, :or-join
        For an OR(-JOIN) to produce a sound rel, every branch's
@@ -1536,6 +1529,9 @@
        policy the planner reordered the binder pattern AFTER the
        OR-JOIN and the NOT-only branch produced a rel without
        `?tx`, tripping sum-rel against the other branches.
+
+       A branch may also read a join-var before it binds it. That is not
+       part of this set, see `op-ready?`.
 
      :not, :not-join
        Anti-join; needs the WHOLE set of join-vars / referenced vars
@@ -1607,9 +1603,6 @@
         ;; assumption.
         [input-args :all]))
 
-    :rule-lookup
-    [#{} :none]
-
     :recursive-rule
     ;; A recursive rule's required-vars is an ORDERING hint, not a correctness
     ;; gate: execute-recursive-rule computes the rule's relation independently and
@@ -1625,7 +1618,10 @@
     ;; var is bound (covers a collection/tuple :in root, seeded from bound-vars).
     (let [free-args (filterv analyze/free-var? (:call-args op))]
       (cond
-        (seq (:required-rule-vars op)) [(:required-rule-vars op) :all]
+        ;; The rule computes with these, or passes them on without finding
+        ;; values for them, so whoever binds them runs first.
+        (or (seq (:required-rule-vars op)) (seq (:passed-rule-vars op)))
+        [(into (set (:required-rule-vars op)) (:passed-rule-vars op)) :all]
         (some #(not (analyze/free-var? %)) (:call-args op)) [#{} :none]
         (seq free-args)                                     [(set free-args) :any]
         :else                                               [#{} :none]))
@@ -1654,38 +1650,63 @@
     :all (every? #(contains? bound %) required)
     :any (some #(contains? bound %) required)))
 
-(defn- unresolved-lookups [ops seeds]
-  (let [advance (fn [bound op]
-                  (let [required (cond
-                                   (:lookup-input-vars op) [(:lookup-input-vars op) :all]
-                                   ;; An ordinary fixpoint's :any requirement is a cost hint.
-                                   (and (= :recursive-rule (:op op))
-                                        (empty? (:required-rule-vars op))) [#{} :none]
-                                   :else (op-required-vars op))]
-                    (when (inputs-ready? required bound)
-                      (into bound (op-produced-vars op)))))
-        [_ pending] (dt/resolve-available advance seeds ops)]
-    (seq (filter :lookup-input-vars pending))))
+(defn- nested-plans [op]
+  (case (:op op)
+    (:or :or-join) (:branches op)
+    (:not :not-join) [(:sub-plan op)]
+    nil))
 
-(defn recursive-branch-contract
-  "The fixpoint can seed declared inputs and pass-through columns from the
-   caller. Infer a conjunctive input requirement only when those columns are
-   sufficient and independently necessary. Alternative modes or a seed inside
-   a dependency cycle require goal-directed evaluation of the concrete call."
-  [ops head pass-through clause]
-  (when (some :lookup-input-vars ops)
-    (let [declared (set (analyze/required-rule-params head))]
-      (when (unresolved-lookups ops declared)
-        (let [all-head (set (analyze/rule-params head))
-              seeds (into declared pass-through)]
-          (when-let [blocked (first (unresolved-lookups ops all-head))]
-            (throw (ex-info "Insufficient bindings in recursive rule"
-                            {:error :query/where :form (:clause blocked)})))
-          (let [necessary (into #{} (filter #(unresolved-lookups ops (disj seeds %)))
-                                (remove declared pass-through))]
-            (if (unresolved-lookups ops (into declared necessary))
-              {:unsupported-op {:type :caller-dependent-recursion :clause clause}}
-              {:caller-inputs necessary})))))))
+(defn- visible-bound-vars
+  "Which of `bound` the plans nested in `op` can read. A plain `not` sees them
+   all; the other forms run on a context limited to their own vars."
+  [op bound]
+  (if (= :not (:op op))
+    bound
+    (into #{} (filter (set (or (:join-vars op) (:vars op)))) bound)))
+
+(defn- needs-arguments?
+  "Are there arguments that this recursive rule cannot find values for?"
+  [op]
+  (boolean (or (seq (:required-rule-vars op)) (seq (:passed-rule-vars op)))))
+
+(defn- reads-and-binds?
+  "Can `op`, or an op nested in its branches, have to wait for a var before it
+   binds another? Only then can a branch be stuck although each of its vars is
+   bound by one of its ops."
+  [op]
+  (case (:op op)
+    (:entity-group :pattern-scan) (boolean (or (:optional? op) (seq (:requires-bound op))))
+    (:predicate :not :not-join) false
+    :recursive-rule (needs-arguments? op)
+    (:or :or-join) (boolean (or (seq (:required-rule-vars op))
+                                (some #(some reads-and-binds? (:ops %)) (:branches op))))
+    true))
+
+(defn- op-ready?
+  "Can `op` run when `bound` is bound? Its `op-required-vars` must be, and each
+   branch of a disjunction must find an order in which its ops can run.
+
+   The second condition is not a set of vars. `[(inc ?c) ?c]` binds ?c, so an
+   `or-join` over it seems to need nothing from outside, but it reads ?c first.
+   With `[(inc ?a) ?b] [(dec ?b) ?a]` either ?a or ?b is enough. Without this
+   check such a disjunction was taken for a producer and could be placed before
+   the clause that binds its input: a valid query was refused, depending on
+   the names of its variables."
+  [op bound]
+  (and (inputs-ready? (op-required-vars op) bound)
+       (or (not (#{:or :or-join} (:op op)))
+           (not (reads-and-binds? op))
+           (let [visible (visible-bound-vars op bound)
+                 advance (fn [bound op]
+                           (when (case (:op op)
+                                   ;; binds nothing, so nothing waits for it
+                                   (:not :not-join) true
+                                   ;; without declared inputs only an ordering hint
+                                   :recursive-rule (or (not (needs-arguments? op)) (op-ready? op bound))
+                                   (op-ready? op bound))
+                             (into bound (op-produced-vars op))))]
+             (every? #(empty? (second (dt/resolve-available advance visible (:ops %))))
+                     (:branches op))))))
 
 (defn- op-output-cards
   "The {var → cardinality} an op contributes once it runs. Used to keep a
@@ -1711,7 +1732,7 @@
    would run on many input rows is deferred behind selective filters."
   ([op bound-vars] (op-cost op bound-vars {}))
   ([op bound-vars var-cards]
-   (let [ready? (inputs-ready? (op-required-vars op) bound-vars)]
+   (let [ready? (op-ready? op bound-vars)]
      (if-not ready?
        max-cost
        (case (:op op)
@@ -1797,13 +1818,91 @@
    other op emitted with its inputs unbound raises at execute time. Without
    the preference the choice fell to the iteration order of a hash set, so
    `(reach ?e ?f) [(identity ?e) ?f]` with nothing bound answered in one run
-   and raised \"Cannot resolve any more clauses\" in another."
+   and raised \"Cannot resolve any more clauses\" in another.
+
+   A scan deferred by `mark-correlated-var-attr-scans` comes next: waiting for
+   its attribute and value is a hint too, and the scan is correct as a producer.
+   Two of them that share the attribute variable wait for each other, so in
+   `[?a ?at ?x] [?b ?at ?y] [(not= ?x ?y)]` nothing is runnable. Emitting the
+   predicate there drops every row."
   [scored]
   (first (sort-by (fn [[op cost]]
-                    [cost (if (and (= :recursive-rule (:op op)) (empty? (:required-rule-vars op))) 0 1)])
+                    [cost (cond
+                            (and (= :recursive-rule (:op op)) (empty? (:required-rule-vars op))) 0
+                            (and (seq (:requires-bound op)) (not (:optional? op)))               1
+                            :else                                                                2)])
                   scored)))
 
-(defn order-plan-ops
+(declare order-plan-ops)
+
+(defn runs-in-order?
+  "Can `ops` run in their given order when only `bound` is bound at the start?
+   Each op must find its inputs bound by `bound` or by an op before it, and so
+   must the ops of nested branches and negation bodies.
+
+   Readiness is `op-ready?`, with two exceptions:
+   - A recursive rule without declared inputs. Its required vars are an ordering
+     hint only, because it computes its own relation and is correct as a pure
+     producer.
+   - A plain `not`. Its required vars include those local to it, which nothing
+     binds. It has to wait only for the vars that `ops` can bind."
+  [ops bound]
+  (let [bindable (branch-produced-vars {:ops ops})
+        ready? (fn [op bound]
+                 (case (:op op)
+                   :recursive-rule (or (empty? (:required-rule-vars op))
+                                       (op-ready? op bound))
+                   :not (every? #(or (contains? bound %) (not (contains? bindable %)))
+                                (first (op-required-vars op)))
+                   (op-ready? op bound)))]
+    (loop [ops (seq ops)
+           bound (set bound)]
+      (if-let [op (first ops)]
+        (when (and (ready? op bound)
+                   (every? #(runs-in-order? (:ops %) (visible-bound-vars op bound))
+                           (nested-plans op)))
+          (recur (next ops) (into bound (branch-produced-vars {:ops [op]}))))
+        true))))
+
+(defn- settle-nested-plan
+  "Order `sub-plan` again when it can't run in its planned order with only
+   `bound` bound. Kept as it is when no order can run: execution then raises."
+  [sub-plan bound db]
+  (if (runs-in-order? (:ops sub-plan) bound)
+    sub-plan
+    (let [ops (order-plan-ops (:ops sub-plan) bound db)]
+      (if (runs-in-order? ops bound)
+        (assoc sub-plan
+               :ops ops
+               :group-joins (detect-inter-group-joins
+                             (filterv #(#{:entity-group :pattern-scan} (:op %)) ops))
+               :structurally-fusable? (structurally-fusable? ops))
+        sub-plan))))
+
+(defn- settle-nested-plans
+  "Make every nested plan in `ordered` fit the position its op was given.
+
+   The branches of a disjunction (a rule call is one too) are planned before
+   the ops around them are ordered, with the vars of the clauses written before
+   it taken as bound. That is an estimate: `op-required-vars` asks only for the
+   join vars that some branch does not produce, so the op may run before the
+   clause that was expected to bind one. In `(edge ?a ?k) (step ?k ?b)`, with
+   `step` = `(edge ?k ?b) [(not= ?k ?b)]`, the predicate was then first in its
+   branch and read a ?k that nothing had bound: silently wrong rows."
+  [ordered seed-bound db]
+  (first
+   (reduce (fn [[out bound] op]
+             (let [visible (visible-bound-vars op bound)
+                   settle #(settle-nested-plan % visible db)
+                   op (case (:op op)
+                        (:or :or-join) (update op :branches #(mapv settle %))
+                        (:not :not-join) (update op :sub-plan settle)
+                        op)]
+               [(conj out op) (into bound (op-available-vars op))]))
+           [[] seed-bound]
+           ordered)))
+
+(defn- order-ops
   "Order plan operations using DP for entity-group ordering and greedy
    interleaving for dependency-constrained ops (predicates, functions, etc.).
    The DP phase finds the optimal group execution order by minimizing
@@ -1820,8 +1919,6 @@
    bindings` even though they're well-formed at execute time. Top-
    level callers (lower's outer scope) pass `nil` / omit and we treat
    the outer scope as empty."
-  ([ops] (order-plan-ops ops nil nil))
-  ([ops outer-bound-vars] (order-plan-ops ops outer-bound-vars nil))
   ([ops outer-bound-vars db]
    (let [;; Correlated variable-attribute driving scans get :requires-bound so
         ;; they leave the DP producer pool and wait for their (attr, value) —
@@ -1957,6 +2054,20 @@
                                        (merge-with min var-cards (op-output-cards chosen-op))
                                        (conj result chosen-op)))))))))))))
 
+(defn order-plan-ops
+  "Order plan operations (see `order-ops`), then fit the plans nested in them
+   to the positions they were given (see `settle-nested-plans`).
+
+   `outer-bound-vars` is a set of vars or a map of var to cardinality."
+  ([ops] (order-plan-ops ops nil nil))
+  ([ops outer-bound-vars] (order-plan-ops ops outer-bound-vars nil))
+  ([ops outer-bound-vars db]
+   (settle-nested-plans (order-ops ops outer-bound-vars db)
+                        (if (map? outer-bound-vars)
+                          (set (keys outer-bound-vars))
+                          (set outer-bound-vars))
+                        db)))
+
 ;; ---------------------------------------------------------------------------
 ;; OR / NOT / Rule plan ops
 
@@ -1964,39 +2075,15 @@
 ;; Rule SCC detection and expansion
 
 (defn compute-rule-sccs
-  "Map each rule to its strongly connected component and recursion flag."
+  "Map each rule to its strongly connected component and recursion flag, and to
+   whether it is `:repeating?` a recursion that it calls."
   [rules]
-  (reduce (fn [info group]
-            (let [entry {:scc group :recursive? (rule-graph/recursive-group? rules group)}]
-              (reduce #(assoc %1 %2 entry) info group)))
-          {} (rule-graph/components rules (keys rules))))
-
-(defn rule-call-checks
-  "The normalizer already rewrites blanks and repeated variables.
-   Compile literal constraints once, outside the fixpoint loop."
-  [args]
-  (into [] (keep-indexed (fn [i arg]
-                           (when-not (analyze/free-var? arg) [i arg]))) args))
-
-(defn plan-rule-lookup-op
-  "Create a plan op for a rule-call inside a recursive branch.
-   The :mode is :delta or :main, indicating which accumulator to read from."
-  [clause-info mode]
-  (let [[rule-name & args] (:clause clause-info)
-        call-args (vec args)]
-    {:op :rule-lookup
-     :clause (:clause clause-info)
-     :rule-name rule-name
-     :call-args call-args
-     ;; rel-dedup-into! stores every accumulator in head order. Rename
-     ;; those positions once, including gaps left by literal arguments.
-     :call-attrs (reduce-kv (fn [m i arg]
-                              (if (analyze/free-var? arg) (assoc m arg i) m))
-                            {} call-args)
-     :checks (rule-call-checks call-args)
-     :mode mode
-     :vars (:vars clause-info)
-     :estimated-card 100}))
+  (let [groups (rule-graph/components rules (keys rules))
+        repeating (rule-graph/repeating rules groups)]
+    (reduce (fn [info group]
+              (let [recursive? (rule-graph/recursive-group? rules group)]
+                (reduce #(assoc %1 %2 {:scc group :recursive? recursive? :repeating? (contains? repeating %2)}) info group)))
+            {} groups)))
 
 ;; ---------------------------------------------------------------------------
 ;; Public API

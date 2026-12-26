@@ -139,10 +139,7 @@ Proximum provides HNSW-based approximate nearest neighbor search. Requires Java 
 (d/transact conn [{:db/ident :idx/vectors
                    :db.secondary/type :proximum
                    :db.secondary/attrs [:person/embedding]
-                   :db.secondary/config {:dim 4
-                                         :distance :cosine
-                                         :store-config {:backend :memory
-                                                        :id (random-uuid)}}}])
+                   :db.secondary/config {:dim 4 :distance :cosine}}])
 (Thread/sleep 1000)
 
 ;; Add vector data — plain float arrays
@@ -366,7 +363,9 @@ The adapters realize those immutable generations differently:
 - **Scriptum** seals Lucene segments and manifests into Datahike's konserve;
   local `:path` is only a disposable cache/workspace.
 - **Stratum** seals its column trees into Datahike's konserve.
-- **Proximum** seals a generation in its configured external store. Linear
+- **Proximum** seals the changed vector chunks, graph chunks and tree nodes into
+  Datahike's konserve, or into a [store of its
+  own](#a-store-of-its-own-for-proximum) if the index has a `:store-config`. Linear
   Datahike generations use distinct logical vector-store handles over one
   reference-counted append-only mmap, so an ordinary changed transaction does
   not copy that file or depend on filesystem reflinks. Native Proximum branch
@@ -389,8 +388,9 @@ The immutable-generation transition deliberately does not read these earlier
 experimental formats:
 
 - Proximum maps containing native `:commit-id` / `:branch` pointers. Current
-  format 2 requires an external `:generation-id`, a stable
-  `:external-store-id`, and `:generation-strategy :full-mmap-copy`.
+  format 2 requires a `:generation-id`, and either `:storage-owner :datahike` or
+  `:storage-owner :external` with a stable `:external-store-id`. Datahike versions
+  that required a `:store-config` refuse a map with `:storage-owner :datahike`.
 - Scriptum format 1 maps. Current format 2 names a sealed Lucene manifest with
   `:snapshot-address` in Datahike's store.
 
@@ -495,45 +495,60 @@ pauses reclamation, not transactions or the backfill.
 
 ## Purge propagation
 
-`:db/purge` / `:db.purge/entity` / `:db.purge/attribute` / `:db.history.purge/before` reach every secondary index covering an affected attribute. An index that represents the current state only gets the purge of a current value as a retraction event (`-transact` with `:added? false`), the same way `:db/retract` does. An index that keeps values after they were replaced implements `ISecondaryPurge`, and erases the value once the primary indexes hold no assertion of it any more. After purge:
+`:db/purge` / `:db.purge/entity` / `:db.purge/attribute` / `:db.history.purge/before` reach every secondary index covering an affected attribute. An index that represents the current state only gets the purge of a current value as a retraction event (`-transact` with `:added? false`), the same way `:db/retract` does. An index that keeps values after they were replaced, or in its files after they were deleted, implements `ISecondaryPurge`, and erases the value once the primary indexes hold no assertion of it any more. After purge:
 
-- **Scriptum** no longer returns the purged datom from full-text search.
-- **Proximum** skips it on KNN queries (HNSW mark-delete).
+- **Scriptum** no longer returns the purged datom from full-text search, and the new generation holds no segment with its text. Lucene only marks a deleted document, so the transaction rewrites every segment that holds one; on a large index that can take a while.
+- **Proximum** no longer finds the vector, and the new generation does not hold it. A deleted vector is otherwise only marked, so the transaction rewrites the chunks that hold deleted or replaced vectors. The local file under `:mmap-dir` can keep the vector until it is deleted.
 - **Stratum** holds it in no row of the entity, including the rows of past windows that `d/valid-at` and a temporal query read, and not in the dictionary of a string column unless another row has the same string. The windows of the rows stay as they are, and a row left without any value is dropped.
 
 Two storage-layer cases matter:
 
-### Datahike-store generations (Stratum and Scriptum)
+### Generations in Datahike's store
 
-Stratum nodes and Scriptum's Lucene segments/manifests are immutable objects in
-Datahike's konserve. `d/gc-storage` obtains their exact marks from every retained
+Stratum nodes, Scriptum's Lucene segments/manifests, and Proximum's chunks and
+nodes are immutable objects in Datahike's konserve. `d/gc-storage` obtains their exact marks from every retained
 Datahike branch/commit root. A divergent branch therefore keeps its older
 generation alive, while a generation no retained root names is reclaimed after
-the normal cutoff. Scriptum's `:path` cache is disposable and may be cleaned
-independently.
+the normal cutoff. Scriptum's `:path` and Proximum's `:mmap-dir` are disposable
+caches and may be cleaned independently. `d/gc-storage` does not clean them, so
+after a purge delete the directory on each machine that has one, while no
+connection uses it.
+
+A collector in another process than the writer spares only what is younger than its
+[floor](./gc.md#where-to-run-gc), 15 minutes with shared writers. A single
+transaction that writes vectors for longer than that is exposed to it. Load vectors in transactions of some thousand entities,
+or collect in the process that writes.
 
 Datahike must be the sole mark/sweep authority for that shared store. Do not
-also publish independent native Scriptum, Stratum, or other application roots
+also publish independent native Scriptum, Stratum, Proximum, or other application roots
 there and run their standalone collectors: a common Konserve write guard fences
 in-flight writes, but it cannot make one collector discover another owner's
 roots. A future store-wide root-provider registry can support that topology;
 today use separate stores or make every root reachable from a Datahike key-map,
 store-ref, or durable GC root.
 
-Lucene deletion is still tombstone-and-merge within a generation. In addition,
-old immutable Datahike roots deliberately preserve the older generation. Full
-physical erasure therefore requires removing every branch/history/GC root that
-retains the value, then running the ordinary collector; it is not correct to
-delete a segment still named by an old branch.
+An ordinary retraction only marks the document or vector in Scriptum and Proximum;
+a purge rewrites the segments or chunks. Old immutable Datahike roots deliberately
+preserve the older generation. Full physical erasure therefore requires a purge,
+removing every branch/history/GC root that retains the value, then running the
+ordinary collector; it is not correct to delete a segment still named by an old
+branch.
 
-### External generations (Proximum)
+### A store of its own for Proximum
 
-Proximum's generation ID lives in the Datahike root, but its mmap objects live in
-the configured Proximum store. The Proximum collector fails closed unless it is
+With `:store-config` the vectors go to that konserve store instead, for example to
+keep them on another disk. It must not be Datahike's own store. An index cannot be
+moved between the two; declare a new one.
+
+Proximum's generation ID then lives in the Datahike root, but its objects live in
+the configured store. The Proximum collector fails closed unless it is
 given the complete set of generation IDs retained by Datahike. `d/gc-storage`
 does not yet coordinate that external sweep automatically. Until a coordinator
 collects roots across all branches, commits, and durable GC pins, collect only
 the primary/Datahike store and retain Proximum generations.
+
+The store therefore only grows, and a purge does not physically erase a vector
+from it: the new generation does not hold it, but older generations keep it.
 
 `datahike.gc/reachable-external-secondary-roots` performs that complete
 retained-root discovery and groups each generation with the durable external
@@ -548,11 +563,18 @@ For the full erasure procedure across the primary store and secondary indices, s
 
 Datahike supports distributed deployments with remote writers (`:http` or `:kabel` backends). Each secondary index type has different characteristics for distributed use:
 
-Stratum and Scriptum restore their exact immutable generation from Datahike's
-konserve. A reader needs access to that store and a writable local cache path;
+Stratum, Scriptum and Proximum restore their exact immutable generation from
+Datahike's konserve. A reader needs access to that store and a writable local cache path;
 it does not need a shared Lucene filesystem or a writer-side mutable index.
-Proximum readers additionally need access to the same external generation store
-named by `:store-config`. Remote transaction writers still need to satisfy the
+With a `:store-config`, Proximum readers also need access to that store.
+
+A replica over `:kabel` receives no secondary indexes. In ClojureScript it works
+without them. On the JVM `d/connect` fails with `:secondary-index-restore-failed` if
+the database has a ready index whose generation lives in Datahike's store. For
+Proximum, a `:store-config` that the replica can reach avoids this.
+
+A `:tiered` store copies everything to its frontend when it connects, vectors
+included; set `:populate-on-connect? false` if they do not fit there. Remote transaction writers still need to satisfy the
 backfill constraints described above; read availability and coordinated writes
 are separate concerns.
 
@@ -599,6 +621,16 @@ Secondary indices are declared via schema transactions:
 | `:path` | Disposable local Lucene cache/workspace | a fresh directory under the system temp dir (`java.io.tmpdir`) |
 | `:max-merged-segment-mb` | Optional Lucene merge-size tuning | Scriptum default |
 | `:ram-buffer-mb` | Optional Lucene writer buffer tuning | Scriptum default |
+| `:analyzer` | How text is split into words, `:standard` or `:identifiers` (below) | `:standard` |
+
+With `:analyzer :identifiers`, the parts of an identifier are words as well. A
+search for `timeout` then also finds `timeout_sec` and `setTimeout`, which helps
+with source code. Parts end at punctuation, at numbers and where upper case
+follows lower case, so `HttpServer` has two and `HTTPServer` one. Queries given as
+text are split the same way. The index grows somewhat.
+
+Choose it when you declare the index. Text that is already indexed keeps its words
+if the option changes later; declare a new index for that.
 
 ### Proximum Config
 
@@ -606,7 +638,8 @@ Secondary indices are declared via schema transactions:
 |-----|-------------|---------|
 | `:dim` | Vector dimensionality | required |
 | `:distance` | Distance metric (`:cosine`, `:euclidean`, etc.) | required |
-| `:store-config` | Konserve store config for persistence | required |
+| `:store-config` | Konserve config of a [store of its own](#a-store-of-its-own-for-proximum), with an `:id` | Datahike's store |
+| `:mmap-dir` | Local directory for the memory-mapped vectors, a disposable cache | a fresh directory under the system temp dir |
 | `:capacity` | Maximum index capacity | auto |
 | `:m` | HNSW M parameter (connectivity) | auto |
 | `:ef-construction` | HNSW construction search depth | auto |

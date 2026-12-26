@@ -38,6 +38,7 @@
             [datahike.test.query-or-test]
             [datahike.test.query-aggregates-test]
             [datahike.test.query-rules-test]
+            [datahike.test.query-fixpoint-test]
             [datahike.test.query-language-test]
             ;; The binding-seam law. It is .cljc, but a .cljc test only runs on
             ;; cljs if it is listed HERE — and that gap is exactly why a CLJS
@@ -1099,6 +1100,7 @@
                'datahike.test.query-or-test
                'datahike.test.query-aggregates-test
                'datahike.test.query-rules-test
+               'datahike.test.query-fixpoint-test
                'datahike.test.query-language-test
                'datahike.test.array-test
                'datahike.test.query-binding-seam-test

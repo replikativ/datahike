@@ -25,8 +25,10 @@
                                          FindColl FindRel FindScalar FindTuple PlainSymbol Pull Pattern Predicate Function And Or Not
                                          RulesVar SrcVar Variable]])
    [datahike.constants :as const]
+   [datahike.query.aggregate-functions :as aggregate]
    [datahike.query.cancel :as qcancel]
    [datahike.query.resource :as resource]
+   [datahike.query.rule-graph :as rule-graph]
    [datahike.query.rule-table :as rule-table]
    [datahike.query.relation :as rel]
    [datahike.query.ir :as ir]
@@ -402,14 +404,9 @@
 ;; database an assertion paired with a retraction. Both are restated here as a
 ;; variable plus an equality, a shape every path already evaluates.
 
-(def ^:private ^:dynamic *slot-rewrites?*
-  "False while asking what the OTHER rewrites alone would do to a clause."
-  true)
-
 (defn- literal-tx-pattern?
   [pattern]
-  (and *slot-rewrites?*
-       (> (count pattern) 3)
+  (and (> (count pattern) 3)
        (number? (nth pattern 3))
        ;; `[r ?a ?b ?c 5]` is a rule call spelled as a vector
        (nil? (rule-call-args pattern))))
@@ -457,13 +454,12 @@
    names: in its own `added` slot, or in any other slot (`[?e :flag ?p]
    [?e :b _ _ ?p]`). Nil when there are none."
   [clauses]
-  (when *slot-rewrites?*
-    (let [added (keep pattern-added-var clauses)]
-      (when (seq added)
-        (let [elsewhere (into #{} (mapcat pattern-other-vars) clauses)
-              repeated (into #{} (keep (fn [[v n]] (when (> n 1) v))) (frequencies added))
-              vs (into #{} (filter #(or (elsewhere %) (repeated %))) added)]
-          (when (seq vs) {:vars vs :elsewhere elsewhere}))))))
+  (let [added (keep pattern-added-var clauses)]
+    (when (seq added)
+      (let [elsewhere (into #{} (mapcat pattern-other-vars) clauses)
+            repeated (into #{} (keep (fn [[v n]] (when (> n 1) v))) (frequencies added))
+            vs (into #{} (filter #(or (elsewhere %) (repeated %))) added)]
+        (when (seq vs) {:vars vs :elsewhere elsewhere})))))
 
 (defn- separate-shared-added-vars
   "Give such a pattern its own `added` variable, equal to the shared one. The
@@ -568,21 +564,11 @@
     (and (seq? clause) (= 'and (first clause)))
     [(cons 'and (normalize-where-clauses (rest clause) fresh!))]
 
-    ;; Generated variables are local to the negation. Project them away before
-    ;; subtracting its answers from the surrounding relation.
+    ;; A fresh variable occurs nowhere outside the negation, so the clause stays
+    ;; a plain `not`. As a `not-join` over the body's variables it would also
+    ;; join on those that are local to it, and demand a binding from outside.
     (and (seq? clause) (= 'not (first clause)))
-    (let [body (rest clause)
-          rewritten (normalize-where-clauses body fresh!)]
-      (cond
-        (= (vec body) rewritten) [clause]
-        ;; Only a transaction or `added` slot was restated: the fresh variable
-        ;; occurs nowhere outside, so the clause stays a plain `not` and keeps
-        ;; its rule that a variable local to it need not be bound.
-        (= (vec body) (binding [*slot-rewrites?* false]
-                        (normalize-where-clauses body (fresh-var-fn #{}))))
-        [(cons 'not rewritten)]
-        :else
-        [(concat (list 'not-join (vec (clause-free-vars body))) rewritten)]))
+    [(cons 'not (normalize-where-clauses (rest clause) fresh!))]
 
     ;; `(not-join [vars] body…)`: the body is a CONJUNCTION, so the rewritten
     ;; pattern and its equality can sit side by side. The declared var vector is
@@ -653,6 +639,7 @@
                     [(conj ps p) (conj seen p) extra]))
                 [[] #{} []]
                 (analyze/rule-params head))
+        params (if-let [[i f] (analyze/rule-aggregate head)] (update params i #(list f %)) params)
         params (if-let [inputs (analyze/required-rule-params head)]
                  (cons (subvec params 0 (count inputs)) (subvec params (count inputs)))
                  params)]
@@ -1079,39 +1066,11 @@
               (format-plan-ops (:ops (:sub-plan op)) (+ indent 1)))
 
          :recursive-rule
-         (let [{:keys [rule-name call-args head-vars scc-rule-names scc-rule-plans]} op
-               mutual? (> (count scc-rule-names) 1)]
+         (let [{:keys [rule-name call-args scc-rule-names]} op]
            (str pad "RECURSIVE-RULE " rule-name
                 " call-args=" (pr-str call-args)
-                (when head-vars (str " head-vars=" (pr-str head-vars)))
-                (when mutual? (str " [MUTUAL SCC: " (pr-str scc-rule-names) "]"))
-                "\n"
-                (clojure.string/join "\n"
-                                     (mapcat
-                                      (fn [rn]
-                                        (let [{:keys [head-vars base-plans rec-clause-versions]}
-                                              (get scc-rule-plans rn)]
-                                          (concat
-                                           [(str pad "  " rn " head-vars=" (pr-str head-vars))]
-                                           [(str pad "    base-plans: " (count base-plans))]
-                                           (map-indexed
-                                            (fn [i bp]
-                                              (str pad "      [" i "]:\n"
-                                                   (format-plan-ops (:ops bp) (+ indent 4))))
-                                            base-plans)
-                                           [(str pad "    clause-versions: " (count rec-clause-versions))]
-                                           (map-indexed
-                                            (fn [i cv]
-                                              (str pad "      [" i "]:\n"
-                                                   (format-plan-ops (:ops cv) (+ indent 4))))
-                                            rec-clause-versions))))
-                                      scc-rule-names))))
-
-         :rule-lookup
-         (str pad "RULE-LOOKUP " (:rule-name op)
-              " " (pr-str (:call-args op))
-              " mode=" (name (:mode op))
-              card)
+                (when (< 1 (count scc-rule-names)) (str " [MUTUAL SCC: " (pr-str scc-rule-names) "]"))
+                card))
 
          :passthrough
          (str pad "PASSTHROUGH (legacy) " (pr-str (:clause op)))
@@ -1532,37 +1491,8 @@
 (defn- greater-equal? [& args]
   (-increasing? (first args) (rest args)))
 
-(defn -min
-  ([coll] (reduce (fn [acc x]
-                    (if (neg? (compare x acc))
-                      x acc))
-                  (first coll) (next coll)))
-  ([n coll]
-   (vec
-    (reduce (fn [acc x]
-              (cond
-                (< (count acc) n)
-                (sort compare (conj acc x))
-                (neg? (compare x (last acc)))
-                (sort compare (conj (butlast acc) x))
-                :else acc))
-            [] coll))))
-
-(defn -max
-  ([coll] (reduce (fn [acc x]
-                    (if (pos? (compare x acc))
-                      x acc))
-                  (first coll) (next coll)))
-  ([n coll]
-   (vec
-    (reduce (fn [acc x]
-              (cond
-                (< (count acc) n)
-                (sort compare (conj acc x))
-                (pos? (compare x (first acc)))
-                (sort compare (conj (next acc) x))
-                :else acc))
-            [] coll))))
+(def -min aggregate/-min)
+(def -max aggregate/-max)
 
 (defn- value=
   "`=` for query predicates, over datahike VALUES.
@@ -1620,123 +1550,8 @@
 ;; Register built-ins with execute module for CLJS (breaks circular dep)
 #?(:cljs (execute/register-built-ins! built-ins clj-core-built-ins))
 
-;; Aggregate contract (validated against Datomic peer 1.0.7387, see the
-;; conformance test in query-aggregates-test):
-;;   avg, variance, stddev  -> DOUBLE. Datomic returns 18.0 / 62.0 / 7.874…,
-;;                             never a Long or a Ratio.
-;;   variance, stddev       -> POPULATION (÷n). A Datalog aggregate applies to
-;;                             the complete answer set, so that set IS the
-;;                             population — and it is the only total choice: a
-;;                             one-element group gives 0.0, where the sample
-;;                             estimator gives NaN (Datomic: 0.0).
-;;   median                 -> DOUBLE for numbers, whether the count is odd or
-;;                             even. A DELIBERATE departure from Datomic, which
-;;                             returns 2 for the median of [1 2 3 4] because it
-;;                             averages the two middle values in their own
-;;                             numeric type: a median is a central-tendency
-;;                             statistic and real-valued in general, and
-;;                             truncating it would be inconsistent with avg,
-;;                             which Datomic itself returns as a double. The odd
-;;                             case is a double too, so the TYPE does not depend
-;;                             on how many rows happened to match — and so the
-;;                             columnar delegate, which computes in doubles, can
-;;                             answer it. A non-numeric median (instants, say)
-;;                             has no real-valued reading and is returned as is.
-;;   sum, min, max, count   -> exact / type-preserving.
-;; Any fast path may only claim an aggregate it provably computes this way.
-(defn- exact->double
-  "The NEAREST double to `x`, which may be an exact Ratio.
-
-   `(double ratio)` is `Ratio.doubleValue`, and that goes through
-   BigDecimal with `MathContext/DECIMAL64` -- sixteen significant
-   digits, not the nearest double:
-
-     (double (/ 4615 28))  =>  164.8214285714286
-     (/ 4615.0 28)         =>  164.82142857142858   <- the nearest double
-
-   So `avg` over longs lost the last digit against every other engine:
-   SQLite, PostgreSQL's float8 and IEEE division all answer the second.
-   Dividing two doubles is correctly rounded by IEEE whenever both are
-   exactly representable, which covers every numerator and denominator
-   up to 2^53; beyond that, forty digits of decimal division make a
-   wrong final rounding practically impossible."
-  [x]
-  #?(:clj
-     (if (ratio? x)
-       (let [n (numerator x) d (denominator x)]
-         (if (and (<= (abs n) 9007199254740992)
-                  (<= (abs d) 9007199254740992))
-           (/ (double n) (double d))
-           (.doubleValue (.divide (bigdec n) (bigdec d)
-                                  (java.math.MathContext. 40)))))
-       (double x))
-     :cljs (double x)))
-
-(defn- neumaier-sum
-  "Kahan-Babuska-Neumaier summation. The running compensation covers the
-   case the plain Kahan form loses, where the next term is larger in
-   magnitude than the accumulator.
-
-   Gives the same double for any permutation of `vs`, which is the
-   point: a query's join order is a property of the PLAN, so a naive
-   float sum makes the last digits of an answer depend on how the
-   planner happened to order the work."
-  ^double [vs]
-  (loop [vs (seq vs) sum 0.0 c 0.0]
-    (if-not vs
-      (+ sum c)
-      (let [v (double (first vs))
-            t (+ sum v)
-            c (+ c (if (>= (Math/abs sum) (Math/abs v))
-                     (+ (- sum t) v)
-                     (+ (- v t) sum)))]
-        (recur (next vs) t c)))))
-
-(def ^:private value-aggregates
-  (letfn [(sum [coll]
-            ;; Compensated for FLOATS, exact for everything else.
-            ;; `(reduce + 0 coll)` over doubles loses terms that are
-            ;; small beside the running total -- summing 1e16 with four
-            ;; 1s answers 1e16 -- and which terms are lost depends on
-            ;; the order the plan produced. Integers, ratios and
-            ;; BigDecimals are already exact and must not be routed
-            ;; through a double, which would lose precision past 2^53.
-            (if (some double? coll)
-              (neumaier-sum coll)
-              (reduce + 0 coll)))
-          (avg [coll] (exact->double (/ (sum coll) (count coll))))
-          (median
-            [coll]
-            (let [terms (sort coll)
-                  size (count coll)
-                  med (bit-shift-right size 1)]
-              (if (even? size)
-                (exact->double (/ (+ (nth terms (dec med)) (nth terms med)) 2))
-                (let [m (nth terms med)]
-                  (if (number? m) (double m) m)))))
-          (variance
-            [coll]
-            (let [mean (avg coll)
-                  sum (sum (for [x coll
-                                 :let [delta (- x mean)]]
-                             (* delta delta)))]
-              (exact->double (/ sum (count coll)))))
-          (stddev
-            [coll]
-            (#?(:cljs js/Math.sqrt :clj Math/sqrt) (variance coll)))]
-    {'avg            avg
-     'median         median
-     'variance       variance
-     'stddev         stddev
-     'distinct       set
-     'min            -min
-     'max            -max
-     'sum            sum
-     'count          count
-     'count-distinct (fn [coll] (count (distinct coll)))}))
-
 (def built-in-aggregates
-  (assoc value-aggregates
+  (assoc aggregate/functions
          'rand (fn
                  ([coll] (rand-nth coll))
                  ([n coll] (vec (repeatedly n #(rand-nth coll)))))
@@ -1756,6 +1571,16 @@
                         (analyze/rule-signature (first other)))]
       (log/raise "Inconsistent rule signature for " name
                  {:error :query/rules :rule name}))
+    (doseq [[name branches] groups, [head] branches
+            :let [params (when (sequential? head) (rest head)), used (keep analyze/aggregate-param params), [f] (first used)]]
+      (when (or (some #(and (seq? %) (not (analyze/aggregate-param %))) params) (some analyze/aggregate-param (analyze/required-rule-params head)))
+        (log/raise "A parameter of a rule is a variable, or an aggregate of one like (min ?x): " head
+                   {:error :query/rules :rule name}))
+      (when (next used)
+        (log/raise "A rule head can have one aggregate: " head {:error :query/rules :rule name}))
+      (when (and f (not (contains? aggregate/functions f)))
+        (log/raise "Unknown aggregate " f " in the head of rule " name
+                   {:error :query/rules :rule name :aggregate f})))
     groups))
 
 ;; ============================================================================
@@ -2060,8 +1885,13 @@
          (instance? RulesVar (:variable binding)))
     ;; Merge user-supplied rules over the built-ins so consumers can
     ;; redefine `valid-at` etc. if they need to.
-    (let [rules (merge (:rules context) (parse-rules value))]
-      (assoc context :rules rules ::tabled-rules (rule-table/tabled-rule-predicate rules)))
+    ;; The planner gets the rules as they are written. It names a disjunction that
+    ;; calls its rule, where the relational engine multiplies the branches out.
+    (let [rules (merge (:rules context) (parse-rules value))
+          relational (delay (rule-graph/lift-nested-recursion rules))
+          tabled? (delay (rule-table/tabled-rule-predicate @relational))]
+      (assoc context :rules rules :relational-rules relational ::tabled-rules #(@tabled? %)
+             ::with-aggregates (delay (rule-graph/with-aggregates rules))))
     (and (instance? BindScalar binding)
          (instance? Variable (:variable binding)))
     ;; A scalar input stays a binding: a one-row relation, the clauses keep the
@@ -2566,12 +2396,106 @@
 
 #?(:cljs (declare resolve-async-clause read-async-pattern))
 
-(defn- resolve-conjunction [resolver context clauses]
+;; A plain `not` may run when one of its variables is bound; the others are
+;; local to it. A variable that another clause of the same conjunction binds is
+;; not local, however. The `not` has to wait for it, wherever it is written. The
+;; same holds for a disjunction with such a `not` in a branch, and for one with
+;; a branch that leaves a variable open that another branch binds.
+
+(declare clause-output-vars all-bound? collect-vars branch-clauses)
+
+(defn- not-clause? [clause]
+  (and (sequential? clause)
+       (= 'not (if (source? (first clause)) (second clause) (first clause)))))
+
+(defn- outputs-of [clauses]
+  (into #{} (comp (remove not-clause?) (mapcat clause-output-vars)) clauses))
+
+(declare open-vars)
+
+(defn- clause-open-vars
+  "The variables that `clause` needs from its siblings, if they bind them: those
+   that a plain `not` in it reads and that it does not bind itself, and those
+   that only some branches of a disjunction bind."
+  [clause]
+  (let [[head & body] (if (source? (first clause)) (rest clause) clause)
+        of-branches (fn [branches]
+                      (let [branches (mapv branch-clauses branches)
+                            outputs (mapv outputs-of branches)]
+                        (into (reduce disj (into #{} cat outputs) (reduce set/intersection outputs))
+                              (mapcat open-vars) branches)))]
+    (case head
+      not     (collect-vars body)
+      and     (open-vars body)
+      or      (of-branches body)
+      or-join (into #{} (filter (collect-vars (first body))) (of-branches (rest body)))
+      nil)))
+
+(defn- unmet-vars
+  "For each clause its `clause-open-vars`, split into those that its siblings
+   bind and the others: `[awaited open]`, or nil if it has none."
+  [clauses]
+  (let [open (mapv clause-open-vars clauses)]
+    (when (some not-empty open)
+      (let [outputs (mapv #(if (not-clause? %) #{} (set (clause-output-vars %))) clauses)]
+        (into []
+              (map-indexed (fn [i vars]
+                             (when (seq vars)
+                               ;; not its own outputs: it can't wait for itself
+                               (let [bound? (into #{} cat (assoc outputs i #{}))]
+                                 [(into #{} (filter bound?) vars) (into #{} (remove bound?) vars)]))))
+              open)))))
+
+(defn- open-vars [clauses]
+  (into #{} (mapcat second) (unmet-vars (vec clauses))))
+
+(defn- mark-awaited
+  "Note on each clause which of its `clause-open-vars` its siblings bind. The
+   note stays when the clauses are later run in parts, as in a rule body."
+  [clauses]
+  (let [clauses (vec clauses)]
+    (if-some [unmet (unmet-vars clauses)]
+      (mapv (fn [clause [awaited :as vars]]
+              (if (and vars (nil? (::awaits (meta clause))))
+                (vary-meta clause assoc ::awaits awaited)
+                clause))
+            clauses unmet)
+      clauses)))
+
+(defn- awaiting?
+  "True for a clause that a sibling still has to bind a variable for."
+  [context clause]
+  (boolean (when-some [vars (not-empty (::awaits (meta clause)))]
+             (not (all-bound? context vars)))))
+
+(defn- release-awaiting
+  "For clauses of which none can run: drop the notes that hold them up, or
+   return nil if there are none. Disjunctions go first, since they may bind what
+   a `not` awaits. With only `not`s left, nothing can bind the awaited variables
+   any more, so they are local after all."
+  [context clauses]
+  (let [release (fn [release?]
+                  (when (some #(and (release? %) (awaiting? context %)) clauses)
+                    (mapv #(if (release? %) (vary-meta % assoc ::awaits #{}) %) clauses)))]
+    (or (release (complement not-clause?))
+        (when (every? not-clause? clauses) (release not-clause?)))))
+
+(defn- resolve-marked [resolver context clauses]
   (let [[bindings body] (split-literal-bindings clauses)]
     (cond
       #?@(:cljs [(::scope context)
                  (dt/resolve-available resolve-async-clause context (if bindings (into bindings body) body) false)])
-      :else (dt/resolve-available resolver (reduce resolver context bindings) body))))
+      :else (dt/resolve-available (fn [context clause]
+                                    (when-not (awaiting? context clause) (resolver context clause)))
+                                  (reduce resolver context bindings) body))))
+
+(defn- resolve-conjunction [resolver context clauses]
+  (async+sync #?(:clj true :cljs (nil? (::scope context)))
+              (loop [context context clauses (mark-awaited clauses)]
+                (let [[result pending] (pa/await (resolve-marked resolver context clauses))]
+                  (if-some [released (release-awaiting result pending)]
+                    (recur result released)
+                    [result pending])))))
 
 ;;; RULES
 
@@ -2587,7 +2511,7 @@
 (defn expand-rule [clause context _used-args]
   (let [[rule & call-args] clause
         seqid (swap! rule-seqid inc)
-        branches (get (:rules context) rule)
+        branches (get (rule-graph/relational-rules context) rule)
         call-args-new (map #(if (free-var? %) % (symbol (str "?__auto__" seqid "_" %2)))
                            call-args
                            (range))
@@ -2624,20 +2548,26 @@
 (defn collect-vars [clause]
   (set (walk-collect clause free-var?)))
 
-(defn split-guards [clauses guards]
-  (let [bound-vars (collect-vars clauses)
-        pred (fn [[[_ & vars]]] (every? bound-vars vars))]
+(defn split-guards
+  "Split `guards` into those whose variables are bound once `clauses` have run
+   in `context`, and the others."
+  [context clauses guards]
+  (let [bound-vars (into (rel/context-bound-vars context) (mapcat clause-output-vars) clauses)
+        pred (fn [[[_ & args]]] (every? #(or (not (free-var? %)) (bound-vars %)) args))]
     [(filter pred guards)
      (remove pred guards)]))
-
-(declare all-bound?)
 
 (defn- tabled-rule? [context clause]
   (when-let [eligible (::tabled-rules context)]
     (eligible (if (source? (first clause)) (second clause) (first clause)))))
 
+(defn- aggregate-rule?
+  "A call of a rule with an aggregate, or of a recursive one that uses such a rule."
+  [context clause]
+  (contains? (force (::with-aggregates context)) (if (source? (first clause)) (second clause) (first clause))))
+
 (defn- solve-rule-prefix [context clause clauses]
-  (let [run #(resolve-conjunction resolve-clause % clauses)]
+  (let [run #(resolve-marked resolve-clause % clauses)]
     (if (:stats context)
       (let [result (dqs/update-ctx-with-stats
                     context clause
@@ -2660,14 +2590,14 @@
                                         (collect prefix-context final-attrs)
                                         (-collect prefix-context final-attrs))]
                            (sum-rel rel (rel/->Relation final-attrs-map tuples))))
-        finish (fn [rel] (update context :rels collapse-rels rel))
+        ;; Rows that differ only in variables local to the rule are now equal.
+        ;; Kept, they would multiply at each join that follows.
+        finish (fn [rel] (update context :rels collapse-rels (rel/distinct-rel rel)))
         #?@(:cljs [within (or (:within (::scope context)) (fn [f & args] (apply f args)))])]
     (async+sync
      #?(:clj true :cljs (nil? (::scope context)))
-     (loop [stack (list {:prefix-clauses []
-                         :prefix-context context
+     (loop [stack (list {:prefix-context context
                          :clauses [clause]
-                         :used-args {}
                          :pending-guards {}
                          :clause clause})
             rel (rel/->Relation final-attrs-map [])
@@ -2680,12 +2610,18 @@
        (check-cancel! (:cancel context))
        (if-some [frame (first stack)]
          (let [[clauses [rule-clause & next-clauses]]
-               (split-with #(or (not (rule? context %)) (tabled-rule? context %)) (:clauses frame))]
+               (split-with #(or (not (rule? context %)) (tabled-rule? context %) (aggregate-rule? context %)) (:clauses frame))]
            (if (nil? rule-clause)
 
             ;; no rules -> expand, collect, sum
-             (let [[prefix-context pending] (pa/await (solve-rule-prefix (:prefix-context frame) (:clause frame) clauses))]
-               (when (empty? pending)
+             (let [[prefix-context pending] (pa/await (solve-rule-prefix (:prefix-context frame) (:clause frame) clauses))
+                   released (release-awaiting prefix-context pending)]
+               (cond
+                 released
+                 (recur (cons (assoc frame :prefix-context prefix-context :clauses released) (next stack))
+                        rel tmp-stats)
+
+                 (empty? pending)
                  (let [result #?(:clj (collect-branch prefix-context rel)
                                  :cljs (within collect-branch prefix-context rel))
                        new-stats (conj tmp-stats (last (:stats prefix-context)))]
@@ -2697,8 +2633,11 @@
                    [rule & call-args] call
                   ;; The same predicate on two sources denotes two relations.
                    guard-key (if source [source rule] rule)
-                   guards (rule-gen-guards (cons guard-key call-args) (:used-args frame))
-                   [active-gs pending-gs] (split-guards (concat (:prefix-clauses frame) clauses)
+                  ;; Only a call nested in an equal one is redundant. An equal
+                  ;; call before it in the same body is not.
+                   enclosing (::enclosing-calls (meta rule-clause))
+                   guards (rule-gen-guards (cons guard-key call-args) enclosing)
+                   [active-gs pending-gs] (split-guards (:prefix-context frame) clauses
                                                         (concat guards (:pending-guards frame)))]
                (if (some #(= % '[(-differ?)]) active-gs)     ;; trivial always false case like [(not= [?a ?b] [?a ?b])]
 
@@ -2730,8 +2669,8 @@
                                 rel new-stats)))
 
                      :else
-                     (let [used-args (update (:used-args frame) guard-key (fnil conj []) call-args)
-                           [branches rule-consts] (expand-rule call context used-args)]
+                     (let [enclosing (update enclosing guard-key (fnil conj []) call-args)
+                           [branches rule-consts] (expand-rule call context enclosing)]
                        (recur (concat
                                (for [branch branches]
                                  (let [[bindings body] (split-literal-bindings branch)
@@ -2740,11 +2679,13 @@
                                       ;; continuation already has the caller's scope.
                                        body (if source
                                               (mapv #(if (source? (first %)) % (cons source %)) body)
-                                              body)]
-                                   {:prefix-clauses prefix-clauses
-                                    :prefix-context (update prefix-context :consts merge rule-consts)
+                                              body)
+                                       body (mapv #(if (rule? context %)
+                                                     (vary-meta % assoc ::enclosing-calls enclosing)
+                                                     %)
+                                                  (mark-awaited body))]
+                                   {:prefix-context (update prefix-context :consts merge rule-consts)
                                     :clauses (concatv body (if (seq pending) (concat pending next-clauses) next-clauses))
-                                    :used-args used-args
                                     :pending-guards pending-gs
                                     :clause branch}))
                                (next stack))
@@ -2754,10 +2695,34 @@
            stats? (assoc :tmp-stats {:type :rule
                                      :branches tmp-stats})))))))
 
+(defn- solve-aggregate
+  "A rule that aggregates needs all rows of its body, so it is not expanded but
+   evaluated on its own, by the engine for recursive rules."
+  [context [rule & args :as clause]]
+  (let [op {:rule-name rule :call-args (vec args) :rules (:rules context) :clause clause
+            :unsupported! (fn [why data]
+                            (let [message (str "The rules that " rule " needs use something that is not supported together with an aggregate: " why
+                                               (when (seq data) (str ", " (clojure.string/join ", " (map pr-str data)))))]
+                              (throw (ex-info message {:error :query/rules :rule rule :form clause}))))}
+        db rel/*implicit-source*]
+    #?(:clj ((requiring-resolve 'datahike.query.execute/solve-rule-call) db op context)
+       :cljs (if (::scope context)
+               (execute/run-rule op context db)
+               (execute/solve-rule-call db op context)))))
+
 (defn solve-rule [context clause]
-  (if (tabled-rule? context clause)
-    (rule-table/solve context clause -resolve-clause collect)
-    (expand-rule-stack context clause)))
+  (cond
+    (aggregate-rule? context clause)
+    (solve-aggregate context clause)
+
+    (tabled-rule? context clause)
+    (rule-table/solve context clause
+                      {:eval-clause (fn [context clause]
+                                      (when-not (awaiting? context clause) (-resolve-clause context clause)))
+                       :prepare-body mark-awaited
+                       :collect collect})
+
+    :else (expand-rule-stack context clause)))
 
 (defn- value-lookup? [source attr v]
   (and v (rel/ref-slot? source attr) (or (lookup-ref? v) (attr? v))))
@@ -2879,10 +2844,17 @@
     (when (or (seq attrs) (empty? (:tuples rel)))
       (assoc rel :attrs attrs))))
 
-(defn limit-context [context vars]
-  (assoc context
-         :rels (->> (:rels context)
-                    (keep #(limit-rel % vars)))))
+(defn limit-context
+  "`context` as a scope sees it that declares `vars`. A constant of another name
+   is hidden as well: in the scope, that name is a local variable. A function
+   from :in is called, not bound, and stays visible."
+  [context vars]
+  (let [declared (set vars)]
+    (assoc context
+           :rels (->> (:rels context)
+                      (keep #(limit-rel % vars)))
+           :consts (into {} (filter (fn [[v value]] (or (declared v) (fn? value))))
+                         (:consts context)))))
 
 (defn- union-branch-rels
   "Union the per-branch relations of an `or` / `or-join`.
@@ -4456,7 +4428,7 @@
        (every? (fn [el]
                  (or (instance? Variable el) (instance? Pull el)
                      (and (instance? Aggregate el)
-                          (contains? value-aggregates
+                          (contains? aggregate/functions
                                      (:symbol (:fn el))))))
                (dpip/find-elements qfind))))
 
@@ -5625,9 +5597,7 @@
                      context-in clauses
                      (fn [source body]
                        (let [source-db (get (:sources context-in) source)]
-                         (or (when (some analyze/literal-function-binding? body)
-                               "a nested scope has runtime literal bindings")
-                             (when (dbu/db? source-db)
+                         (or (when (dbu/db? source-db)
                                (or (slot-requirement-reason (planner-slot-requirement source-db context-in source body))
                                    (when (binding-order-sensitive? source-db context-in body)
                                      "a nested binding's representation depends on clause order"))))))))
@@ -6395,22 +6365,6 @@
       'clojure.core/<= :<=, 'clojure.core/= :=, 'clojure.core/not= :!=}))
 
 #?(:clj
-   (defn- execute-filter-pattern-via-pss
-     "Execute a filter pattern (with v-ground) via PSS to collect entity IDs.
-      Returns a RoaringBitmap of matching entity IDs."
-     [db sub-op]
-     (let [attr (or (:attr sub-op) (get-in sub-op [:schema-info :attr]))
-           v-ground (:v-ground sub-op)
-           datoms (di/-slice (get db :aevt)
-                             (dbu/components->pattern db :aevt [attr v-ground] const/e0 const/tx0)
-                             (dbu/components->pattern db :aevt [attr v-ground] const/emax const/txmax)
-                             :aevt)
-           bs (es/entity-bitset)]
-       (doseq [^datahike.datom.Datom d datoms]
-         (es/entity-bitset-add! bs (.-e d)))
-       bs)))
-
-#?(:clj
    (defn- resolve-stratum-fn
      "Lazily resolve a var from datahike.index.secondary.stratum and deref it.
       Returns the value (fn or data) or nil if stratum is not on the classpath."
@@ -6421,11 +6375,127 @@
        (catch Exception _ nil))))
 
 #?(:clj
+   (def ^:private max-exact-double
+     "Up to here a double holds every integer. The index aggregates longs as
+      doubles, so a larger one may already have lost its last digits."
+     9007199254740992))
+
+#?(:clj
+   (defn- index-column-types
+     "What the columns of a columnar index hold for a query, as
+      `{col-key type}`, or nil if the index cannot answer it.
+
+      The index has one row per entity with a cell per attribute, so it answers a
+      single entity group whose attributes have one value each. A cell without a
+      value is no proof of absence: older indexes hold 0 there.
+      Each covered attribute of the query must therefore have a value in every
+      row, which the counts tell. An undeclared attribute may hold anything, so
+      its type is unknown."
+     [db plan sub-ops indexed-attrs resolve-attr attr-col-key row-count]
+     (let [sub-ops (remove #(= :predicate (:op %)) sub-ops)
+           clauses (map :clause sub-ops)
+           free? (fn [x] (and (symbol? x) (analyze/free-var? x)))
+           value-vars (filter free? (map #(nth % 2 nil) clauses))
+           attr-of (fn [op] (resolve-attr (or (:attr op) (get-in op [:schema-info :attr]))))
+           declared (fn [attr] (get-in (dbi/-schema db) [attr :db/valueType]))
+           holds? (fn [type v]
+                    (case type
+                      (:db.type/long :db.type/ref) (and (integer? v) (<= (- max-exact-double) v max-exact-double))
+                      :db.type/double (double? v)
+                      :db.type/string (string? v)
+                      :db.type/keyword (keyword? v)
+                      false))
+           rows (delay (row-count))
+           in-every-row? (fn [attr]
+                           (= @rows
+                              (di/-count-slice (get db :aevt)
+                                               (dbu/components->pattern db :aevt [attr] const/e0 const/tx0)
+                                               (dbu/components->pattern db :aevt [attr] const/emax const/txmax)
+                                               estimate/cmp-attr-only)))]
+       (when (and (= 1 (count (remove #(= :predicate (:op %)) (:ops plan))))
+                  (every? #(and (vector? %) (some? (second %)) (not (symbol? (second %)))) clauses)
+                  (free? (ffirst clauses))
+                  ;; a variable twice is an equality the index does not check
+                  (apply distinct? (ffirst clauses) value-vars)
+                  ;; two attributes of one name share a column
+                  (apply distinct? (map attr-col-key indexed-attrs)))
+         (reduce (fn [types op]
+                   (let [attr (attr-of op)
+                         type (declared attr)
+                         v (:v-ground op)]
+                     (cond
+                       (nil? attr) (reduced nil)
+
+                       (contains? indexed-attrs attr)
+                       (if (and (get-in op [:schema-info :card-one?])
+                                (if (some? v)
+                                  (holds? type v)
+                                  (contains? #{:db.type/long :db.type/ref :db.type/double
+                                               :db.type/string :db.type/keyword} type))
+                                (in-every-row? attr))
+                         (assoc types (attr-col-key attr) type)
+                         (reduced nil))
+
+                       ;; An attribute the index does not hold takes a scan of the
+                       ;; primary index, and the ordinary path makes better use of it.
+                       :else (reduced nil))))
+                 {:eid :db.type/ref}
+                 sub-ops)))))
+
+#?(:clj
+   (defn- index-predicate?
+     "Whether a predicate on a column of `type` means the same to the index."
+     [type stratum-op const]
+     (case type
+       (:db.type/long :db.type/ref) (and (integer? const) (<= (- max-exact-double) const max-exact-double))
+       :db.type/double (and (double? const) (not (Double/isNaN const)))
+       :db.type/string (and (string? const) (contains? #{:= :!=} stratum-op))
+       false)))
+
+#?(:clj
+   (defn- index-aggregates-answerable?
+     "Whether the index computes the :find elements to datahike's contract over
+      columns of these types. It has a keyword as its string, and min, max and
+      the statistics over a column that is not numeric are row numbers."
+     [find-elements var->col types]
+     (every? (fn [fe]
+               (let [aggregate? (instance? Aggregate fe)
+                     x (if aggregate? (last (.-args ^Aggregate fe)) fe)
+                     type (when (instance? Variable x)
+                            (get types (get var->col (.-symbol ^Variable x))))
+                     op (when aggregate? (keyword (name (.-symbol ^PlainSymbol (.-fn ^Aggregate fe)))))]
+                 (cond
+                   (nil? type) false
+                   (#{:count :count-distinct} op) true
+                   aggregate? (contains? #{:db.type/long :db.type/ref :db.type/double} type)
+                   :else (not= :db.type/keyword type))))
+             find-elements)))
+
+#?(:clj
+   (defn- exact-index-row
+     "A row of the index with the integers of integer columns as such, or nil if
+      one is too large to have survived as a double."
+     [row find-elements var->col types]
+     (reduce (fn [out [x fe]]
+               (let [aggregate? (instance? Aggregate fe)
+                     v (if aggregate? (last (.-args ^Aggregate fe)) fe)
+                     op (when aggregate? (keyword (name (.-symbol ^PlainSymbol (.-fn ^Aggregate fe)))))
+                     integers? (and (or (not aggregate?) (#{:min :max :sum} op))
+                                    (contains? #{:db.type/long :db.type/ref}
+                                               (get types (get var->col (.-symbol ^Variable v)))))]
+                 (cond
+                   (nil? x) (reduced nil)
+                   (not integers?) (conj out x)
+                   (and aggregate? (<= max-exact-double (Math/abs (double x)))) (reduced nil)
+                   :else (conj out (long x)))))
+             []
+             (map vector row find-elements))))
+
+#?(:clj
    (defn- try-secondary-index-aggregate
      "Path 1: Push aggregate directly to a secondary index (e.g. stratum).
-      Supports partial coverage: uncovered filter patterns are resolved via PSS
-      to produce a RoaringBitmap entity-filter. Predicates on covered columns are
-      translated to stratum WHERE clauses.
+      The index must hold every attribute of the query. Predicates on its
+      columns are translated to stratum WHERE clauses.
       Returns result tuples or nil if not applicable."
      [db plan find-elements]
      (try
@@ -6544,51 +6614,13 @@
                                                 find-plain-vars)
                      dup-safe? (or projection-distinct?
                                    (every? (fn [op] (dup-insensitive? (first op))) agg-ops))
-                     ;; STILL OPEN: a value aggregate over a non-numeric column
-                     ;; comes back as argmin-style ROW INDICES — `(min ?x)` over
-                     ;; "b","a","c" answers 0 — and over an untyped column
-                     ;; holding fractions it truncates (1.5 -> 1). The fused
-                     ;; columnar path guards this with `type-safe?`, which tests
-                     ;; the EXTRACTED array's type; this path never materializes
-                     ;; the column, so it has nothing to test. Gating on a
-                     ;; declared `:db/valueType` instead does not work: the
-                     ;; `empty-db` schema shorthand does not accept one, so that
-                     ;; would disable the fast path for most real usage rather
-                     ;; than for the unsafe cases. The fix is to ask the delegate
-                     ;; for its column type.
-                     ]
-                 (when (and all-find-attrs-covered? dup-safe?)
-                   ;; Split sub-ops: covered (in index) vs uncovered (need PSS)
-                   (let [covered-ops (filterv (fn [sub-op]
-                                                (let [a (resolve-attr (or (:attr sub-op) (get-in sub-op [:schema-info :attr])))]
-                                                  (or (nil? a) (contains? indexed-attrs a))))
-                                              sub-ops)
-                         uncovered-filter-ops (filterv (fn [sub-op]
-                                                         (let [a (resolve-attr (or (:attr sub-op) (get-in sub-op [:schema-info :attr])))]
-                                                           (and a
-                                                                (not (contains? indexed-attrs a))
-                                                                ;; `some?`: `:v-ground` holds the ground
-                                                                ;; VALUE and is nil when there is none, so
-                                                                ;; truthiness reads a ground `false` as "not
-                                                                ;; ground" and drops the filter — the
-                                                                ;; aggregate then covers rows it excludes.
-                                                                (some? (:v-ground sub-op)))))
-                                                       sub-ops)
-                         ;; Execute uncovered filter patterns via PSS → RoaringBitmap
-                         entity-filter (when (seq uncovered-filter-ops)
-                                         (reduce (fn [acc sub-op]
-                                                   ;; One full attribute scan per
-                                                   ;; uncovered op, and this whole
-                                                   ;; path ran with no way to
-                                                   ;; interrupt it.
-                                                   (qcancel/check!)
-                                                   (let [bs (execute-filter-pattern-via-pss db sub-op)]
-                                                     (if acc
-                                                       (es/entity-bitset-and acc bs)
-                                                       bs)))
-                                                 nil
-                                                 uncovered-filter-ops))
-                         group-keys (vec (keep (fn [fe]
+                     types (when (and all-find-attrs-covered? dup-safe?)
+                             (index-column-types
+                              db plan sub-ops indexed-attrs resolve-attr attr-col-key
+                              ;; a columnar index has its row count at hand
+                              #(sec/-estimate best-idx nil)))]
+                 (when (and types (index-aggregates-answerable? find-elements var->col types))
+                   (let [group-keys (vec (keep (fn [fe]
                                                  (when-not (instance? Aggregate fe)
                                                    (get var->col (.-symbol ^Variable fe))))
                                                find-elements))
@@ -6607,7 +6639,7 @@
                          ;; Convert keyword ground values to strings to match stratum's
                          ;; dict-encoded column storage (keywords stored via str)
                          where-equality (vec (keep (fn [sub-op]
-                                                     ;; `some?`, not truthiness — see uncovered-filter-ops
+                                                     ;; `some?`: a ground `false` is a value
                                                      (when-some [v-ground (:v-ground sub-op)]
                                                        (let [a (resolve-attr (or (:attr sub-op) (get-in sub-op [:schema-info :attr])))]
                                                          (when (contains? indexed-attrs a)
@@ -6659,7 +6691,10 @@
                                                                      [flipped (get var->col b) a])
 
                                                                    :else nil)]
-                                                             result))))
+                                                             (when (and result
+                                                                        (index-predicate? (get types (nth result 1))
+                                                                                          (nth result 0) (nth result 2)))
+                                                               result)))))
                                                      pred-ops))
                          ;; Guard: if any predicate couldn't be translated, bail out
                          ;; (otherwise the predicate is silently dropped → wrong results)
@@ -6671,9 +6706,16 @@
                          query-spec (cond-> {:agg stratum-aggs}
                                       (seq group-keys) (assoc :group group-keys)
                                       (seq where-constraints) (assoc :where where-constraints))
-                         result-maps (col-agg-fn best-idx query-spec entity-filter)
-                         col-agg-adapter (resolve-stratum-fn 'columnar-aggregate-from-maps)]
-                     (col-agg-adapter result-maps group-keys stratum-aggs find-elements))))))))
+                         result-maps (col-agg-fn best-idx query-spec nil)
+                         col-agg-adapter (resolve-stratum-fn 'columnar-aggregate-from-maps)
+                         ;; without a group the index answers for no rows too;
+                         ;; a grouped count-distinct has no row count
+                         result-maps (if (empty? group-keys)
+                                       (remove #(= 0 (:_count %)) result-maps)
+                                       result-maps)
+                         rows (mapv #(exact-index-row % find-elements var->col types)
+                                    (col-agg-adapter result-maps group-keys stratum-aggs find-elements))]
+                     (when (every? some? rows) rows))))))))
        (catch Exception e
          (when (or (cancellation? e) (resource/limit-exceeded? e)) (throw e))
          (log/warn "secondary-idx-agg not applicable:" (.getMessage e) (pr-str (type e)))
@@ -7421,7 +7463,8 @@
        (async
         (let [step (within (fn []
                              (binding [rel/*implicit-source* db]
-                               (resolve-clause local form))))
+                               (when-not (awaiting? ctx clause)
+                                 (resolve-clause local form)))))
               result (if (pa/async-expr? step) (await step) step)]
           (when result
             (cond-> result

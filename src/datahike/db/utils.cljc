@@ -287,14 +287,13 @@
        (not (or (ds/meta-attr? a-ident) (ds/schema-attr? a-ident) (ds/entity-spec-attr? a-ident)
                 (ds/secondary-index-attr? a-ident) (ds/reference-attr? a-ident)))))
 
-#?(:cljs
-   (defn read-attribute
-     "A forward lookup of an undeclared attribute is a miss. Never pass
-      nil as a slice component, where it would mean every attribute."
-     [db ident]
-     (when (or (not (requires-declaration? db ident))
-               (contains? (:db/ident (dbi/-rschema db)) ident))
-       (attr-ref-or-ident db ident))))
+(defn read-attribute
+  "A forward lookup of an undeclared attribute is a miss. Never pass
+   nil as a slice component, where it would mean every attribute."
+  [db ident]
+  (when (or (not (requires-declaration? db ident))
+            (contains? (:db/ident (dbi/-rschema db)) ident))
+    (attr-ref-or-ident db ident)))
 
 (defn validate-attr-ident [a-ident at db]
   (when-not (ident-name? a-ident)
@@ -311,7 +310,12 @@
       (log/raise "No schema found in db."
                  {:error :transact/schema :attribute a-ident :context at}))))
 
-(defn resolve-datom [db e a v t default-e default-tx]
+(defn resolve-datom
+  "A bound of an index slice; `default-tx` is `tx0` for the lower one. A lower
+   bound with a given transaction is a retraction: a history sorts it before the
+   assertion of the same value in the same transaction, so an assertion as the
+   bound leaves it out."
+  [db e a v t default-e default-tx]
   (let [{a-ident :ident a-db :ref} (attr-info db a :allow-missing)]
     (when a-ident (validate-attr-ident a-ident (list 'resolve-datom 'db e a v t) db))
     (datom
@@ -320,7 +324,8 @@
      (if (and (some? v) (ref? db a-ident))                  ;; v
        (entid-strict db v)
        v)
-     (or (entid-some db t) default-tx))))                   ;; t
+     (or (entid-some db t) default-tx)                      ;; t
+     (or (nil? t) (not= tx0 default-tx)))))                 ;; added
 
 (defn components->pattern [db index [c0 c1 c2 c3] default-e default-tx]
   (case index

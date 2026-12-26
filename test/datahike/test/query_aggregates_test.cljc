@@ -361,3 +361,21 @@
         (is (= (+ big big) (sum-of [big big])))))
     (testing "an ordinary float sum is unchanged"
       (is (= 1586.05 (sum-of [100.05 200.10 300.15 400.20 500.25 85.30]))))))
+
+(deftest an-aggregate-counts-a-row-once-whatever-the-patterns-match
+  ;; A cardinality-many attribute matches once per value. With a blank value the
+  ;; columnar path did not see that, and counted the entity for each.
+  (let [db (d/db-with (db/empty-db {:tag {:db/cardinality :db.cardinality/many}})
+                      [{:db/id 1 :age 10 :tag [:a :b :c]} {:db/id 2 :age 20 :tag [:a :b]}])]
+    (doseq [[query expected] '[[[:find (count ?e) :where [?e :age ?x] [?e :tag _]] #{[2]}]
+                               [[:find (count ?e) :where [?e :age ?x] [?e :tag ?t]] #{[2]}]
+                               [[:find (count ?e) :where [?e :tag _]] #{[2]}]
+                               [[:find (count ?e) :where [?e :tag _ ?tx]] #{[2]}]
+                               [[:find ?e (sum ?x) :where [?e :age ?x] [?e :tag _]] #{[1 10] [2 20]}]
+                               [[:find (count ?e) :where [?e ?a ?v]] #{[2]}]
+                               [[:find (count ?e) :where [?e :age ?x] [?e ?a _]] #{[2]}]
+                               [[:find ?e (count ?t) :where [?e :age ?x] [?e :tag ?t]] #{[1 3] [2 2]}]
+                               [[:find (count ?e) :where [?e :age ?x] (not [?e :tag :c])] #{[1]}]]
+            disable? [false true]]
+      (is (= expected (binding [dq/*disable-planner* disable?] (set (d/q query db))))
+          (str (pr-str query) " planner off: " disable?)))))

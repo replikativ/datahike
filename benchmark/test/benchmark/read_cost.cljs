@@ -203,8 +203,8 @@
                                   :reads (count pages) :distinct (count (set pages)) :bytes bytes :peak peak)))))))
         (doseq [[k f expected] specs]
           (let [sizes (profile f db expected n k)]
-            (when-let [op (get {:scan :pattern-scan-output :tabled :recursive-rule :reach :rule-inputs
-                                :wide-tabled :recursive-rule :wide :rule-inputs} k)]
+            (when-let [op (get {:scan :pattern-scan-output :tabled :recursive-rule :reach :recursive-rule
+                                :wide-tabled :recursive-rule :wide :recursive-rule} k)]
               (ensure! (pos? (get sizes op 0)) (str "missing profile for " op)))
             (report! {:case k :n n :slots sizes})))
         :ok)

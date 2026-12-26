@@ -90,7 +90,7 @@
         ;; `blob->branch` (persistent-sorted-set#27) — the deserialization path,
         ;; so the reflective lookup was paid per node on every cache miss. These
         ;; were the last two reflection warnings left in datahike's native build.
-        org.replikativ/persistent-sorted-set        {:mvn/version "0.5.153"}
+        org.replikativ/persistent-sorted-set        {:mvn/version "0.5.156"}
         ;; MAIN deps, not a test alias. `datahike.cbor` is src/, so boring is a
         ;; real runtime dependency: the dump codec and the kabel wire format
         ;; both go through it. It used to be declared only under :test, which
@@ -224,10 +224,10 @@
                                ch.qos.logback/logback-classic {:mvn/version "1.5.38"}
 
                                ;; secondary index integrations (for testing)
-                               org.replikativ/proximum       {:mvn/version "0.1.46"
+                               org.replikativ/proximum       {:mvn/version "0.1.51"
                                                               :exclusions [org.slf4j/slf4j-simple]}
-                               org.replikativ/scriptum       {:mvn/version "0.1.32"}
-                               org.replikativ/stratum        {:mvn/version "0.3.90"}
+                               org.replikativ/scriptum       {:mvn/version "0.1.34"}
+                               org.replikativ/stratum        {:mvn/version "0.3.91"}
 
                                ;; kabel integration for distributed datahike.
                                ;; src-kabel's connector requires datahike.cbor,
@@ -428,7 +428,7 @@
                                         ;; slf4j-reload4j binding: with datomic's log4j-over-slf4j
                                         ;; on the same classpath the two form an org.apache.log4j.MDC
                                         ;; bridge loop (StackOverflowError on Datomic init).
-                                        org.replikativ/stratum {:mvn/version "0.3.90"
+                                        org.replikativ/stratum {:mvn/version "0.3.91"
                                                                 :exclusions [org.slf4j/slf4j-reload4j
                                                                              ch.qos.reload4j/reload4j]}
                                         com.clojure-goes-fast/clj-async-profiler {:mvn/version "1.8.0"}}}

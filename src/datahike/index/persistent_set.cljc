@@ -395,9 +395,12 @@
     (mark pset))
   (-warm! [^PersistentSortedSet pset opts]
     ;; EXPERIMENTAL. Breadth-first, budget-bounded prefetch — see
-    ;; datahike.index.persistent-set.warm for why this exists at all, and for
-    ;; the ClojureScript arm, which is a marked TODO rather than a rewrite.
-    (warm/warm! pset opts))
+    ;; datahike.index.persistent-set.warm for why this exists at all. A range is
+    ;; searched as `-slice` searches it: in the order of the tree, the nil of a
+    ;; component that is left out is a value, and `:to` would end the range early.
+    (warm/warm! pset (if-let [index-type (:index-type opts)]
+                       (assoc opts :cmp (slice-comparator-constructor index-type (:from opts) (:to opts)))
+                       opts)))
   (-root-node [^PersistentSortedSet pset]
     ;; In-memory top node; populated after -flush set the root/address.
     ;;

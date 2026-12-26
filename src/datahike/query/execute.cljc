@@ -13,6 +13,7 @@
    [datahike.db.utils :as dbu]
    [datahike.index.interface :as di]
    [datahike.query.analyze :as analyze]
+   [datahike.query.fixpoint :as fixpoint]
    [datahike.query.plan :as plan]
    [datahike.query.logical :as logical]
    [datahike.query.relation :as rel]
@@ -25,7 +26,7 @@
    #?(:cljs [org.replikativ.persistent-sorted-set.btset :refer [BTSet]])
    [datahike.db :as db #?@(:cljs [:refer [AsOfDB SinceDB HistoricalDB FilteredDB]])]
    [replikativ.logging :as log])
-  #?(:cljs (:require-macros [datahike.query.execute :refer [scan-filter scan-filter-temporal emit-tuple check-cancel!]]))
+  #?(:cljs (:require-macros [datahike.query.execute :refer [datom-slot scan-filter scan-filter-temporal emit-tuple check-cancel!]]))
   #?(:clj (:import [datahike.datom Datom]
                    [datahike.db AsOfDB SinceDB HistoricalDB FilteredDB]
                    [org.replikativ.persistent_sorted_set
@@ -215,16 +216,22 @@
      "Raw probe values as an array in INDEX order — `compare-value` is what the
       *-quick datom comparators use, so a ForwardCursor seeking these never
       moves backwards. Never the members: an ArrayKey is not the stored value
-      and is not Comparable."
-     ^objects [^ProbeSet s]
-     ;; Every copy below holds exactly N raw references: vec, sort's array and
-     ;; the returned array. Admit their known size before constructing any one.
-     (let [n (probe-set-size s)
-           _ (resource/check-size! :probe-seek-copy n)
-           vs (sort datom/compare-value (vec (probe-set-seek-vals s)))]
-       (assert (not-any? da/array-key? vs)
-               "a wrapped key reached an index seek")
-       (object-array vs))))
+      and is not Comparable. For a seek by entity only the values that can be an
+      entity id: `(long v)` threw for a string and took 1.5 for entity 1."
+     (^objects [s] (probe-set-sorted-seek-array s false))
+     (^objects [^ProbeSet s by-entity?]
+      ;; Every copy below holds exactly N raw references: vec, sort's array and
+      ;; the returned array. Admit their known size before constructing any one.
+      (let [n (probe-set-size s)
+            _ (resource/check-size! :probe-seek-copy n)
+            vs (vec (probe-set-seek-vals s))
+            vs (if by-entity?
+                 (filterv #(and (integer? %) (<= Long/MIN_VALUE % Long/MAX_VALUE)) vs)
+                 vs)
+            vs (sort datom/compare-value vs)]
+        (assert (not-any? da/array-key? vs)
+                "a wrapped key reached an index seek")
+        (object-array vs)))))
 
 ;; Probe-map: HashMap<probe-value → ArrayList<Object[]>> for producer find-var propagation.
 ;; Each key is a probe-value (join-var), each value is a list of producer find-var tuples.
@@ -293,9 +300,9 @@
       probe-field: 0 = entity position (seeks EAVT), 2 = value position (seeks AVET).
       Caller should pass nil for probe-set since filtering is baked into the seeks."
      ^Iterable [^PersistentSortedSet pss resolved-a ^ProbeSet probe-set probe-field]
-     (let [^objects val-arr (probe-set-sorted-seek-array probe-set)
-           n-vals (alength val-arr)
-           by-entity? (== (int probe-field) 0)]
+     (let [by-entity? (== (int probe-field) 0)
+           ^objects val-arr (probe-set-sorted-seek-array probe-set by-entity?)
+           n-vals (alength val-arr)]
        (reify Iterable
          (iterator [_]
            (let [cursor (.forwardCursor pss)
@@ -617,11 +624,26 @@
    per-key sub-slices) never applies those bounds: it returns whatever the bound
    entities or values lead to. Such a scan must check all of them here, or
    `[?e :score ?s] [(<= ?s 10)]` with `?e` bound returns scores above 10."
+  [pushdown-preds]
+  (build-strict-filter pushdown-preds 2))
+
+(defn- scan-pushdown-bounds
+  "`plan/pushdown-to-bounds` for the scan of `clause`. The predicates are on the
+   variable of its value slot. A call can put an input's value there, and that
+   value is then the bound: a predicate has nothing to narrow and is checked on
+   the rows. Taking its bound instead of the value answered
+   `:in $ ?x … [?a :i ?x] [(>= ?x 1)]` with every value from 1 to `?x`."
   [clause pushdown-preds]
   (when (seq pushdown-preds)
-    (when-let [pushdown-var (first (keep :var pushdown-preds))]
-      (when-let [idx (get (rel/var-mapping clause (range)) pushdown-var)]
-        (build-strict-filter pushdown-preds idx)))))
+    (let [v (nth clause 2 nil)]
+      (if (or (nil? v) (symbol? v))
+        (let [{:keys [from-v to-v] :as bounds} (plan/pushdown-to-bounds pushdown-preds)]
+          (if (and (some? from-v) (some? to-v) (pos? (datom/compare-value from-v to-v)))
+            ;; No value is in the range, and an index refuses such a slice. Read
+            ;; one point of it; the predicates reject what is there.
+            {:from-v from-v :to-v from-v :strict-preds (vec pushdown-preds)}
+            bounds))
+        {:from-v nil :to-v nil :strict-preds (vec pushdown-preds)}))))
 
 (defn- compute-slice-bounds
   "Compute [from-datom to-datom] for an index slice given clause, index, and pushdown."
@@ -786,7 +808,7 @@
   (let [[e a v] clause
         resolved-a (when (and (some? a) (not (symbol? a))) (resolve-attr db a))
         resolved-e (when (and (some? e) (not (symbol? e)) (number? e)) #?(:clj (long e) :cljs e))
-        pushdown-bounds (when (seq pushdown-preds) (plan/pushdown-to-bounds pushdown-preds))
+        pushdown-bounds (scan-pushdown-bounds clause pushdown-preds)
         [from to] (compute-slice-bounds clause index pushdown-bounds resolved-a resolved-e)
         #?@(:clj [db-index (get db index)
                   scan-n (long (or scan-n (di/estimated-count (:index (dbi/-config db)) db-index)))
@@ -797,7 +819,7 @@
         ;; whichever index its bound key needs, so `build-ground-filter` is asked
         ;; for no index at all and checks both.
                   bounded (fn [datoms]
-                            (let [pf (build-pushdown-filter clause pushdown-preds)
+                            (let [pf (build-pushdown-filter pushdown-preds)
                                   gf (build-ground-filter clause nil)]
                               (cond->> datoms
                                 gf (filter gf)
@@ -849,12 +871,9 @@
              (aset t 4 (datom/datom-added d))
              t)))
 
-(defn- scan-xf [{:keys [clause index pushdown-preds] :as op} var-map cancel]
-  (let [bounds (when (seq pushdown-preds) (plan/pushdown-to-bounds pushdown-preds))
-        ground (build-ground-filter clause index)
-        strict (when-let [preds (:strict-preds bounds)]
-                 (when-let [v (first (keep :var pushdown-preds))]
-                   (build-strict-filter preds (get var-map v))))
+(defn- scan-xf [{:keys [clause index pushdown-preds] :as op} cancel]
+  (let [ground (build-ground-filter clause index)
+        strict (build-strict-filter (:strict-preds (scan-pushdown-bounds clause pushdown-preds)) 2)
         account (or #?(:cljs (::rule-account op)) (resource/account :pattern-scan-output))]
     (comp (if ground (filter ground) identity)
           (if strict (filter strict) identity)
@@ -912,7 +931,7 @@
      (let [sync? (nil? read-opts)
            index (if probes :eavt (:index op))
            attrs (rel/var-mapping clause (range))
-           xf (cond-> (scan-xf (assoc op :index index) attrs (when sync? cancel))
+           xf (cond-> (scan-xf (assoc op :index index) (when sync? cancel))
                 demand (comp (take demand)))
            account (when (and (not sync?) resource/*max-intermediate-slots*
                               (dbi/context-temporal? (dbi/-search-context db)))
@@ -940,7 +959,7 @@
      (let [{:keys [clause index pushdown-preds estimated-card]} op
            datoms (scan-datoms db clause index pushdown-preds rels estimated-card)
            var-map (rel/var-mapping clause (range))]
-       (rel/->Relation var-map (into [] (scan-xf op var-map cancel) datoms)))
+       (rel/->Relation var-map (into [] (scan-xf op cancel) datoms)))
      :cljs (cljs-pattern-scan db op cancel (scan-probes db op rels nil) nil nil)))
 
 #?(:cljs
@@ -977,6 +996,22 @@
 ;; Macros for filter/emit to avoid duplication across loop branches.
 ;; These expand inline, so the JIT sees them as part of the same method.
 
+;; They read a join value through `datom-slot` alone. A slot number is a position
+;; in the pattern, and every position can carry the shared variable of two
+;; groups, so a reader that knows only some of them joins on the wrong field.
+
+(defmacro ^:private datom-slot
+  "The field of datom `d` for pattern position `slot`: 0 e, 1 a, 2 v, 3 tx,
+   4 added. Any other position throws."
+  [d slot]
+  (let [d (with-meta d {:tag 'datahike.datom.Datom})]
+    `(case (int ~slot)
+       0 (.-e ~d)
+       1 (.-a ~d)
+       2 (.-v ~d)
+       3 (datom/datom-tx ~d)
+       4 (datom/datom-added ~d))))
+
 (defmacro ^:private scan-filter
   "Expand inline filter checks for a scan datom. Yields true if the datom
    passes all filters (ground, strict, probe). All filter vars must be in
@@ -986,11 +1021,7 @@
     `(and (or (nil? ~ground-filter) (~ground-filter ~d))
           (or (nil? ~strict-filter) (~strict-filter ~d))
           (or (nil? ~probe-set)
-              (probe-set-contains? ~probe-set
-                                   (case (int ~probe-datom-field)
-                                     0 (.-e ~d) 1 (.-a ~d)
-                                     2 (.-v ~d) 3 (.-tx ~d)
-                                     (.-v ~d)))))))
+              (probe-set-contains? ~probe-set (datom-slot ~scan-d ~probe-datom-field))))))
 
 (defmacro ^:private scan-filter-temporal
   "Like scan-filter but with additional temporal-tx-filter check."
@@ -1000,11 +1031,7 @@
           (or (nil? ~ground-filter) (~ground-filter ~d))
           (or (nil? ~strict-filter) (~strict-filter ~d))
           (or (nil? ~probe-set)
-              (probe-set-contains? ~probe-set
-                                   (case (int ~probe-datom-field)
-                                     0 (.-e ~d) 1 (.-a ~d)
-                                     2 (.-v ~d) 3 (datom/datom-tx ~d)
-                                     (.-v ~d)))))))
+              (probe-set-contains? ~probe-set (datom-slot ~scan-d ~probe-datom-field))))))
 
 (defmacro ^:private emit-tuple
   "Expand inline result emission for a scan datom. All projection vars
@@ -1016,11 +1043,9 @@
     `(do
        (when ~collect-set
          (let [val# (if (neg? ~collect-merge-idx)
-                      (case (int ~collect-datom-field)
-                        0 (.-e ~d) 1 (.-a ~d)
-                        2 (.-v ~d) 3 (datom/datom-tx ~d) (.-v ~d))
+                      (datom-slot ~scan-d ~collect-datom-field)
                       (let [~md (aget ~merge-datoms ~collect-merge-idx)]
-                        (.-v ~md)))]
+                        (datom-slot ~md ~collect-datom-field)))]
            (probe-set-add ~collect-set val#)))
        (when (pos? ~n-find)
          (let [out# #?(:clj (object-array ~n-find) :cljs (make-array ~n-find))]
@@ -2575,6 +2600,21 @@
                  op))
              merge-ops)])))
 
+#?(:clj
+   (defn- in-entity-order
+     "The datoms of `slice`, ordered by entity. Those of one entity keep the
+      order they had."
+     [^Iterable slice]
+     (when slice
+       (let [out (java.util.ArrayList.)
+             iter (.iterator slice)]
+         (while (.hasNext iter)
+           (.add out (.next iter)))
+         (.sort out (reify java.util.Comparator
+                      (compare [_ a b]
+                        (Long/compare (.-e ^Datom a) (.-e ^Datom b)))))
+         out))))
+
 (defn- execute-group-direct
   "Execute an entity-group (or single pattern-scan) fused, writing results
    directly into a result list. Computes shared setup, then dispatches to
@@ -2598,15 +2638,11 @@
         index-db (or origin-db db)
         resolved-a (when (and (some? a) (not (symbol? a))) (resolve-attr index-db a))
         resolved-e (when (and (some? e) (not (symbol? e)) (number? e)) #?(:clj (long e) :cljs e))
-        pushdown-bounds (when (seq pushdown-preds) (plan/pushdown-to-bounds pushdown-preds))
+        pushdown-bounds (scan-pushdown-bounds clause pushdown-preds)
         [from-datom to-datom] (compute-slice-bounds clause index pushdown-bounds resolved-a resolved-e)
         db-index (get index-db index)
         ground-filter (build-ground-filter clause index)
-        strict-filter (when-let [strict (:strict-preds pushdown-bounds)]
-                        (let [scan-var-map (rel/var-mapping clause (range))
-                              pushdown-var (first (keep :var pushdown-preds))]
-                          (when pushdown-var
-                            (build-strict-filter strict (get scan-var-map pushdown-var)))))
+        strict-filter (build-strict-filter (:strict-preds pushdown-bounds) 2)
 
         ;; Temporal-specific setup
         temporal-type (when temporal (:type temporal))
@@ -2678,7 +2714,7 @@
                                        cache)
                                 :cljs nil))
 
-        ;; Non-temporal pipeline annotation
+        ;; Pipeline annotation
         _ (when-not temporal (assert pipeline "Plans must have :pipeline annotation"))
         use-cursors? (when pipeline (:use-cursors? pipeline))
         attr-refs? (when pipeline (:attr-refs? pipeline))
@@ -2774,7 +2810,7 @@
                   #?(:clj
                      (let [pf (int probe-datom-field)
                            ;; index order — see probe-set-sorted-seek-array
-                           sorted-vals (seq (probe-set-sorted-seek-array probe-set))
+                           sorted-vals (seq (probe-set-sorted-seek-array probe-set (== pf 0)))
                            result (java.util.ArrayList.)]
                        (doseq [v sorted-vals]
                          (let [[from to] (if (== pf 0)
@@ -2783,9 +2819,12 @@
                                            [(datom e0 resolved-a v tx0)
                                             (datom emax resolved-a v txmax)])
                                sub-slice (build-scan-slice db
-                                                           (if (== pf 2) (:avet index-db) db-index)
+                                                           ;; the index of the seek, not the planned one:
+                                                           ;; under AVET an entity is no prefix, and each
+                                                           ;; seek returned the whole attribute
+                                                           (if (== pf 2) (:avet index-db) (:eavt index-db))
                                                            from to
-                                                           (if (== pf 2) :avet index)
+                                                           (if (== pf 2) :avet :eavt)
                                                            temporal index-db resolved-a)]
                            (when sub-slice
                              (let [iter (.iterator ^Iterable sub-slice)]
@@ -2806,13 +2845,20 @@
                   (build-scan-slice db db-index from-datom to-datom index
                                     temporal index-db resolved-a)
                   (di/-slice db-index from-datom to-datom index)))
+        ;; The history merge walks the temporal tree with the same kind of cursor
+        ;; and has no use for the scan's own order, so bring a scan in value
+        ;; order into entity order instead of giving up the cursor.
+        slice #?(:clj (if (and temporal-cursors (not use-cursors?))
+                        (in-entity-order slice)
+                        slice)
+                 :cljs slice)
         ;; When probe-driven, filtering is baked into the seeks — nil out probe-set
         probe-set (if use-probe-driven? nil probe-set)
         ;; ... but the slice bounds are not: the seeks never see `from-datom` /
         ;; `to-datom`, so the inclusive pushed-down predicates those bounds would
         ;; have enforced are checked per datom; see `build-pushdown-filter`.
         strict-filter (if use-probe-driven?
-                        (build-pushdown-filter clause pushdown-preds)
+                        (build-pushdown-filter pushdown-preds)
                         strict-filter)
         ;; Likewise the ground value or entity that the planned index would have
         ;; enforced by position: the seeks go through EAVT or AVET by the probed
@@ -3035,25 +3081,9 @@
    (r ?e ?f) [(identity ?e) ?f])` raised \"Cannot resolve any more clauses\"
    where the identity was ordered ahead of the rule call that binds `?e`.
    Join-var COVERAGE (checked by the caller) is not enough; the ORDER has to
-   bind each input before it is read.
-
-   Readiness follows `plan/op-cost`, except for a recursive rule, whose
-   required vars are an ordering hint only — it computes its own relation and
-   is correct as a pure producer."
+   bind each input before it is read."
   [sub-plan consts]
-  (loop [ops (seq (:ops sub-plan))
-         bound (into #{} (keys consts))]
-    (if-let [op (first ops)]
-      (let [[required policy] (plan/op-required-vars op)
-            ready? (or (and (= :recursive-rule (:op op)) (empty? (:required-rule-vars op)))
-                       (case policy
-                         :none true
-                         :all  (every? #(contains? bound %) required)
-                         :any  (some #(contains? bound %) required)
-                         false))]
-        (when ready?
-          (recur (next ops) (into bound (plan/branch-produced-vars {:ops [op]})))))
-      true)))
+  (plan/runs-in-order? (:ops sub-plan) (keys consts)))
 
 (defn direct-index?
   "The fused executor uses native PSS point lookups and forward cursors."
@@ -3637,11 +3667,9 @@
              :not-join
              (do (unsound!) op)
 
-             ;; A recursive rule decides at EXECUTION whether it can run demand-
-             ;; driven: it needs a ground call argument to seed the magic set
-             ;; (`compute-magic-info`). An input left as a variable there made
-             ;; `(reaches ?start ?b)` compute the whole closure and filter it
-             ;; afterwards — quadratic, and out of memory on a 4000-node graph.
+             ;; A recursive rule is evaluated from the constants of its call. An
+             ;; input left as a variable there made `(reaches ?start ?b)`
+             ;; compute the whole closure and filter it afterwards.
              :recursive-rule
              (assoc op :call-args (mapv #(subst-slot consts %) (:call-args op)))
 
@@ -4140,9 +4168,10 @@
                   ;; A producer may have MULTIPLE downstream consumers probing
                   ;; on different vars (e.g. an edge entity-group with both src
                   ;; and tgt refs feeding two vertex consumers, one keyed on
-                  ;; ?v1 = :src, the other on ?v2 = :tgt). Build one probe
-                  ;; collection per unique consumer probe-var, all keyed by
-                  ;; [producer-idx probe-var] in the threaded state.
+                  ;; ?v1 = :src, the other on ?v2 = :tgt), or several on
+                  ;; the same var. A single consumer instead gets a probe
+                  ;; collection, keyed by [producer-idx probe-var] in the
+                  ;; threaded state.
                     (let [downstream-consumers
                           (vec
                            (keep (fn [[consumer-gi info]]
@@ -4155,23 +4184,10 @@
                                           :pinfo       pinfo
                                           :consumer-g  consumer-g}))))
                                  group-joins))
-                          ;; Deduplicate by the probe-var (a single producer/var
-                          ;; combination only needs one probe collection even
-                          ;; if multiple consumers share it).
-                          unique-probes
-                          (vec (vals
-                                (reduce (fn [m d]
-                                          (let [pv (get-in d [:pinfo :probe-var])]
-                                            (cond-> m
-                                              (not (contains? m pv)) (assoc pv d))))
-                                        {}
-                                        downstream-consumers)))
                           ;; producer-has-find-vars? if ANY downstream consumer
                           ;; is missing a find-var the producer supplies — we
                           ;; need to keep the producer's tuples to combine
-                          ;; them in. If multiple probe-vars feed different
-                          ;; consumers we also need the producer tuples
-                          ;; retained to build each probe-map.
+                          ;; them in.
                           producer-has-find-vars?
                           (and (seq downstream-consumers)
                                (some (fn [{c-g :consumer-g}]
@@ -4195,14 +4211,21 @@
                               (and has-post-ops? (seq downstream-consumers)))]
 
                       (cond
-                        ;; MULTI-CONSUMER PATH: a single producer has two-or-more
-                        ;; distinct probe-vars flowing to downstream consumers.
+                        ;; MULTI-CONSUMER PATH: two or more consumers probe this
+                        ;; producer, on the same variable or on different ones.
+                        ;; Each is a constraint of its own, so the consumers must
+                        ;; not append their tuples to result-list one after the
+                        ;; other: that is their union, not the join. The find-vars
+                        ;; all come from the producer or a const here, since
+                        ;; can-direct-fuse? wants each of them from EVERY consumer
+                        ;; or the producer, and what two consumers share is only
+                        ;; the producer's variable.
                         ;; We materialize the producer's wide tuples once,
                         ;; compute each consumer's accepted probe-value set, then
                         ;; filter the producer tuples by ALL constraints
                         ;; simultaneously. Marking the consumer-gis as consumed
                         ;; makes their main-loop iterations no-ops.
-                        (> (count unique-probes) 1)
+                        (> (count downstream-consumers) 1)
                         (let [p-all-vars (vec (or (:output-vars g) (:vars g)))
                               p-attached (:attached-preds g)
                               ;; 1. Producer wide tuples.
@@ -4214,15 +4237,15 @@
                               _ (when (seq p-attached)
                                   (post-filter-preds result-list (vec p-attached) p-var-index outer-ctx))
                               n-producer (result-list-size result-list)
-                              ;; 2. For each unique probe-var: run the consumer scan
+                              ;; 2. For each consumer: run the consumer scan
                               ;; against the producer's probe-set to get accepted
                               ;; values. We do this by reusing the producer's
                               ;; probe-set as the filter for the consumer scan.
                               ;; The accepted set is the set of values the
                               ;; consumer's scan emits for the probe-var.
-                              probe-info-by-var
-                              (reduce
-                               (fn [acc {:keys [pinfo consumer-g consumer-gi]}]
+                              probe-checks
+                              (mapv
+                               (fn [{:keys [pinfo consumer-g consumer-gi]}]
                                  (let [probe-var (:probe-var pinfo)
                                        probe-idx (int (get p-var-index probe-var))
                                        producer-set (let [s (make-probe-set 64)]
@@ -4255,16 +4278,13 @@
                                      (dotimes [i (result-list-size c-list)]
                                        (let [^objects ct (result-list-get c-list i)]
                                          (probe-set-add accepted (aget ct c-probe-idx))))
-                                     (assoc acc probe-var
-                                            {:probe-idx probe-idx
-                                             :accepted  accepted}))))
-                               {}
-                               unique-probes)
+                                     {:probe-idx probe-idx
+                                      :accepted  accepted})))
+                               downstream-consumers)
                               ;; 3. Filter producer tuples: keep only those whose
-                              ;; values at each probe-var are in the corresponding
+                              ;; values at each probe-var are in every consumer's
                               ;; accepted set. Then project to emit-vars.
                               filtered (make-result-list n-producer)
-                              probe-checks (vec (vals probe-info-by-var))
                               target-vars  (if has-post-ops? all-group-vars find-vars)
                               n-target     (count target-vars)
                               combo-plan   (mapv (fn [tv]
@@ -4313,7 +4333,7 @@
                             (let [var-idx (into {} (map-indexed (fn [i v] [v i])) p-all-vars)]
                               (post-filter-preds result-list (vec p-attached) var-idx outer-ctx)))
                           (let [p-var-index (into {} (map-indexed (fn [i v] [v i])) p-all-vars)
-                                {:keys [pinfo]} (first unique-probes)
+                                {:keys [pinfo]} (first downstream-consumers)
                                 probe-var (:probe-var pinfo)
                                 probe-idx (int (get p-var-index probe-var))
                                 n-producer (result-list-size result-list)
@@ -4788,14 +4808,12 @@
         [e a v tx] clause
         resolved-a (when (and (some? a) (not (symbol? a))) (resolve-attr db a))
         resolved-e (when (and (some? e) (not (symbol? e)) (number? e)) #?(:clj (long e) :cljs e))
-        pushdown-bounds (when (seq pushdown-preds) (plan/pushdown-to-bounds pushdown-preds))
+        pushdown-bounds (scan-pushdown-bounds clause pushdown-preds)
         [from-datom to-datom] (compute-slice-bounds clause index pushdown-bounds resolved-a resolved-e)
         db-index (get db index)
         ground-filter (build-ground-filter clause index)
         scan-var-map (rel/var-mapping clause (range))
-        strict-filter (when-let [strict (:strict-preds pushdown-bounds)]
-                        (let [pv (first (keep :var pushdown-preds))]
-                          (when pv (build-strict-filter strict (get scan-var-map pv)))))
+        strict-filter (build-strict-filter (:strict-preds pushdown-bounds) 2)
         eavt-pss (:eavt db)
         n-merges (count merge-ops)
         merge-attrs (to-array (mapv (fn [op] (let [ma (second (:clause op))]
@@ -5188,946 +5206,51 @@
     (finish-negation ctx op outer (execute-plan (:sub-plan op) seed db))))
 
 ;; ---------------------------------------------------------------------------
-;; Recursive rule execution (semi-naive fixpoint with clause versions)
+;; Recursive rule execution
 
-#?(:clj
-   (deftype ArrayWrapper [^objects a ^int h]
-     Object
-     (hashCode [_] h)
-     (equals [_ that]
-       (and (instance? ArrayWrapper that)
-            (java.util.Arrays/equals a ^objects (.-a ^ArrayWrapper that))))))
+(defn- rule-call
+  "Call and options for `datahike.query.fixpoint`: the constants known here, and
+   the rows that the query already has for the variables. `seed?` says which
+   relations can be used as they are."
+  [{:keys [rule-name call-args unsupported!]} {:keys [consts cancel rels sources]} seed?]
+  (let [args (mapv (fn [a] (if (and (analyze/free-var? a) (contains? consts a)) (get consts a) a)) call-args)
+        vars (into [] (comp (filter analyze/free-var?) (distinct)) args)]
+    {:vars vars
+     :call (list* rule-name args)
+     :seeds (into [] (keep (fn [{:keys [attrs tuples]}]
+                             (when-let [vs (seq (filter #(contains? attrs %) vars))]
+                               ;; a set would take 1.0M and 1.00M for one row
+                               (let [idx (mapv attrs vs)
+                                     rows (mapv (fn [t] (mapv #(rel/tget t %) idx)) tuples)]
+                                 (when (seed? vs rows) [(vec vs) rows])))))
+                  rels)
+     :resolve-fn resolve-pred-fn
+     :sources sources
+     :unsupported! unsupported!
+     :stop (fn [] (check-cancel! cancel))}))
 
-(defn- tuple-nth
-  "Read position `i` of a relation tuple, whichever shape it has.
+(defn- rule-rows [{:keys [vars]} rows]
+  (rel/->Relation (zipmap vars (range)) rows))
 
-   Tuples are arrays on most paths but VECTORS out of the fused scan+merge
-   path (the scan datom's fields, extended by `conj` per merge). On the JVM
-   reading the wrong shape throws; on JS `aget` of a PersistentVector is
-   `undefined`, so it silently yields nil — which is how #917 turned a
-   recursive rule into a row of nils. Dispatch, always."
-  [tuple i]
-  #?(:clj (if (instance? object-array-class tuple)
-            (aget ^objects tuple (int i))
-            (nth tuple i))
-     :cljs (if (array? tuple)
-             (aget tuple i)
-             (nth tuple i))))
+(defn solve-rule-call
+  "Evaluate the call on its own, driven by its constants and by the rows the
+   query already has for its variables. nil when the rules are outside what
+   `datahike.query.fixpoint` supports."
+  [db {:keys [rules] :as op} ctx]
+  (let [{:keys [call] :as opts} (rule-call op ctx (constantly true))]
+    (when-let [rows (fixpoint/solve db rules call opts)]
+      (update ctx :rels rel/collapse-rels (rule-rows opts rows)))))
 
-(defn- ctx-demand-tuples
-  "Distinct value tuples that `ctx` currently binds for `demand-vars`, or nil
-   when it does not bind all of them.
+(defn- execute-recursive-rule [db op ctx]
+  (or (solve-rule-call db op ctx)
+      (when-let [expanded (:expanded op)] (execute-or db expanded ctx))
+      ;; The relational engine expands calls from the goal, which can answer
+      ;; some rules that have no finite relation.
+      (binding [rel/*implicit-source* db]
+        (#?(:clj legacy/solve-rule :cljs (rel/get-legacy-fn :solve-rule)) ctx (:clause op)))
+      (throw (ex-info "Cannot resolve any more clauses — insufficient rule bindings"
+                      {:error :query/where :form (:clause op)}))))
 
-   This is the demand a `:rule-lookup` is about to place on the accumulator:
-   by the time the op runs, the ops before it in the branch have bound its
-   call arguments, so the tuple it is ASKING FOR is already in the context.
-   That is the whole trick — the magic-set supplementary rule
-   `magic(inputs') :- magic(inputs), body-prefix` is already being evaluated
-   as part of the branch, so its result can simply be read off rather than
-   derived a second time."
-  [rels demand-vars]
-  (let [needed (set demand-vars)
-        carrying (filterv (fn [r] (some needed (keys (:attrs r)))) rels)]
-    (when (seq carrying)
-      (let [joined (reduce rel/hash-join carrying)
-            attrs (:attrs joined)]
-        (when (every? #(contains? attrs %) demand-vars)
-          (let [idxs (mapv #(get attrs %) demand-vars)]
-            (into #{}
-                  (map (fn [t] (mapv (fn [i] (tuple-nth t i)) idxs)))
-                  (:tuples joined))))))))
-
-#?(:cljs
-   (defn- new-rule-row? [seen row]
-     ;; Printed keys depend on print-length and collapse distinct values.
-     ;; Use the same typed equality as a relational join.
-     (let [key (mapv da/value-key row)]
-       (when-not (contains? @seen key)
-         (vswap! seen conj key)
-         true))))
-
-(defn- rel-dedup-into!
-  "Add tuples from rel (projected to head-vars) into seen-set.
-   Returns a new Relation containing only the NEW tuples (not already in seen).
-   Mutates seen-set."
-  [rel head-vars ^java.util.HashSet seen-set]
-  (let [attrs (:attrs rel)
-        indices #?(:clj (int-array (mapv #(get attrs %) head-vars))
-                   :cljs (mapv #(get attrs %) head-vars))
-        n-vars #?(:clj (alength indices) :cljs (count indices))
-        tuples (:tuples rel)
-        delta #?(:clj (java.util.ArrayList.) :cljs #js [])]
-    (doseq [tuple tuples]
-      (let [projected #?(:clj (let [arr (object-array n-vars)]
-                                (dotimes [j n-vars]
-                                  (let [idx (aget indices j)]
-                                    (aset arr j (if (instance? object-array-class tuple)
-                                                  (aget ^objects tuple idx)
-                                                  (nth tuple idx)))))
-                                arr)
-                         ;; Dispatch on the tuple's shape as the JVM branch
-                         ;; does: a fused scan+merge branch body emits VECTOR
-                         ;; tuples, and `aget` of a PersistentVector on JS is
-                         ;; `undefined` rather than an error, so the whole
-                         ;; accumulator would fill with nils.
-                         :cljs (let [arr (make-array n-vars)
-                                     arr? (array? tuple)]
-                                 (dotimes [j n-vars]
-                                   (let [idx (nth indices j)]
-                                     (aset arr j (if arr? (aget tuple idx) (nth tuple idx)))))
-                                 arr))
-            wrapper #?(:clj (ArrayWrapper. projected (java.util.Arrays/hashCode projected))
-                       :cljs projected)]
-        (when #?(:clj (.add seen-set wrapper)
-                 :cljs (new-rule-row? seen-set projected))
-          #?(:clj (.add delta projected)
-             :cljs (.push delta projected)))))
-    (let [new-attrs (zipmap head-vars (range))
-          new-tuples #?(:clj (vec delta) :cljs (vec delta))]
-      (rel/->Relation new-attrs new-tuples))))
-
-(defn- rel-from-tuples
-  "Create a Relation from raw projected tuples (object arrays) with given var names."
-  [vars tuples]
-  (rel/->Relation (zipmap vars (range)) tuples))
-
-(defn- execute-branch-plans
-  "Execute a list of branch plans (sub-plans), union results, project to output-vars.
-   Returns a Relation.
-
-   `pass-through-rels` maps a head var to a one-column Relation holding the
-   caller's value(s) for it. A branch whose body never binds that head var (the
-   planner marks it in the plan's :pass-through-vars) gets the relation injected
-   before execution, so the value is available to the body's own predicates and
-   functions and shows up as a column in the branch result."
-  ([db plans ctx output-vars]
-   (execute-branch-plans db plans ctx output-vars nil))
-  ([db plans ctx output-vars pass-through-rels]
-   (let [;; A rule body communicates with its caller ONLY through the head vars.
-         ;; Every other relation in the caller's context belongs to the caller's
-         ;; SCOPE, and a recursive rule's head vars are not renamed — so an outer
-         ;; relation over a var that merely SHARES a name with a head var used to
-         ;; be hash-joined into the branch as if it were the same variable.
-         ;; `[:find ?e ?r :in $ % :where (reach ?e ?r) [?e :nick ?a]]` against
-         ;; `[(reach ?a ?b) …]` joined the caller's ?a (nick strings) with the
-         ;; rule's ?a (entity ids) and returned nothing at all.
-         ;;
-         ;; This filter caught only HALF of that fault: a caller relation over a
-         ;; non-head var was dropped, but one whose vars are ALL head vars still
-         ;; got in — the same capture, and the cause of #911. It is NOT the
-         ;; rule's "declared interface": on the recursive path the head-var
-         ;; names are INTERNAL (branches are renamed to the rule's own declared
-         ;; head vars, `lower.cljc` :463-486, and mapped onto the call args only
-         ;; after the fixpoint), so a caller relation sharing those names is
-         ;; never the caller's to contribute. The recursive path therefore hands
-         ;; in a ctx with no rels at all, and what survives here is only what
-         ;; that path injects deliberately: the magic-set demand relation and
-         ;; the pass-through relations for head vars no branch body binds.
-         head-var? (set output-vars)
-         ctx (rel/sub-context ctx (filterv #(every? head-var? (keys (:attrs %)))
-                                           (:rels ctx)))
-         branch-rels
-         (into []
-               (keep (fn [plan]
-                       (let [ctx' (reduce (fn [c v]
-                                            (if-let [r (get pass-through-rels v)]
-                                              (update c :rels rel/collapse-rels r)
-                                              c))
-                                          ctx
-                                          (:pass-through-vars plan))
-                             result-ctx (execute-plan plan ctx' db)]
-                         (when (and result-ctx (seq (:rels result-ctx)))
-                           (let [joined (reduce rel/hash-join (:rels result-ctx))]
-                             (rel/limit-rel joined output-vars))))))
-               plans)]
-     (if (seq branch-rels)
-       (reduce rel/sum-rel branch-rels)
-       (rel/->Relation (zipmap output-vars (range)) [])))))
-
-(defn- compute-magic-info
-  "Detect ground call-args for a recursive rule and compute magic set parameters.
-   Returns nil if magic sets are not applicable (no ground args, mutual recursion,
-   or non-binary rule). When applicable, returns:
-   {:ground-positions {pos value}, :head-vars [...], :propagation-pos int}"
-  [call-args head-vars scc-rule-names demand-sound?]
-  ;; Magic-set optimization is JVM-only — the magic-base-scan / demand-set machinery
-  ;; (java.util.HashSet, ArrayList) has :cljs nil bodies, so activating it on cljs
-  ;; collapses recursive rules to an EMPTY rel (silently incomplete results). Return
-  ;; nil on cljs so they take the correct (slower) full base-branch fixpoint instead.
-  #?(:cljs nil
-     :clj
-     ;; Only apply magic sets to single-rule SCCs with binary head vars, and
-     ;; only when demand may soundly be read back out of the derived head tuples
-     ;; (`lower/demand-covered-by-base?`). Where it may not, the demand set stops
-     ;; growing at values the recursion never navigates to and the fixpoint
-     ;; terminates early — answers missing, no error. The plain semi-naive
-     ;; fixpoint below assumes nothing about the rule's shape.
-     (when (and demand-sound?
-                (= 1 (count scc-rule-names))
-                (= 2 (count head-vars)))
-       (let [ground-positions (into {}
-                                    (keep-indexed (fn [i arg]
-                                                    (when-not (analyze/free-var? arg)
-                                                      [i arg])))
-                                    call-args)]
-         (when (= 1 (count ground-positions))
-           (let [ground-pos (ffirst ground-positions)
-                 prop-pos (if (= ground-pos 0) 1 0)]
-             {:ground-positions ground-positions
-              :propagation-pos prop-pos}))))))
-
-(defn- values-rel
-  "One-column Relation binding `head-var` to each of `values` — the shape the
-   base engine gives a scalar `:in` binding (query/in->rel, BindScalar)."
-  [head-var values]
-  (rel/->Relation {head-var 0}
-                  (mapv (fn [v]
-                          (doto #?(:clj (object-array 1) :cljs (make-array 1))
-                            (aset 0 v)))
-                        values)))
-
-(defn- tuples-rel
-  "Relation binding `vars` positionally to each tuple in `tuples`.
-
-   The n-column sibling of `values-rel`: array tuples, because that is what the
-   join path expects. Used to inject a DEMAND relation over a rule's input head
-   vars, so a branch body evaluates once per demanded input tuple instead of
-   once for the caller's single binding."
-  [vars tuples]
-  (rel/->Relation (zipmap vars (range))
-                  (mapv (fn [t]
-                          (let [n (count t)
-                                a #?(:clj (object-array n) :cljs (make-array n))]
-                            (dotimes [i n] (aset a i (nth t i)))
-                            a))
-                        tuples)))
-
-(defn- call-arg-rel
-  "The caller's binding for a rule head var, as a one-column Relation named by
-   the head var. `call-arg` is the argument the rule was called with at that
-   head var's position: a constant, a var the query already pinned to a constant
-   (:consts), or a var bound by an outer relation — at most one, since
-   `collapse-rels` keeps every var in a single rel. Returns nil when the caller
-   has no binding either — the head var is then unconstrained on both sides and
-   only the relational engine can evaluate the rule."
-  [ctx head-var call-arg]
-  (cond
-    (not (analyze/free-var? call-arg))
-    (values-rel head-var [call-arg])
-
-    (contains? (:consts ctx) call-arg)
-    (values-rel head-var [(get (:consts ctx) call-arg)])
-
-    :else
-    (when-let [rel (first (filter #(contains? (:attrs %) call-arg) (:rels ctx)))]
-      (let [idx (get (:attrs rel) call-arg)]
-        (values-rel head-var (distinct (map #(get % idx) (:tuples rel))))))))
-
-(defn- resolve-pass-through-rels
-  "Resolve every pass-through head var of the called rule's branch plans (see
-   `plan-rule-op`) against the call site. Returns {head-var Relation}, or
-   :unresolvable when some pass-through var has no caller binding to take —
-   including any pass-through var in a *mutually* recursive SCC partner, which
-   is not the rule being called and so has no call args at all. The caller then
-   falls back to the relational engine, which handles these rules directly.
-   Returns nil when no branch has pass-through vars (the common case)."
-  [ctx scc-rule-plans rule-name call-args head-vars]
-  (let [needed (fn [rn]
-                 (let [{:keys [base-plans rec-clause-versions]} (get scc-rule-plans rn)]
-                   (into #{} (mapcat :pass-through-vars) (concat base-plans rec-clause-versions))))
-        others (into #{} (mapcat needed) (remove #{rule-name} (keys scc-rule-plans)))
-        mine (needed rule-name)
-        hv->call-arg (zipmap head-vars call-args)]
-    (cond
-      (seq others) :unresolvable
-      (empty? mine) nil
-      :else (reduce (fn [acc hv]
-                      (if-let [r (and (contains? hv->call-arg hv)
-                                      (call-arg-rel ctx hv (get hv->call-arg hv)))]
-                        (assoc acc hv r)
-                        (reduced :unresolvable)))
-                    {} mine))))
-
-(defn- inject-magic-relation
-  "Add a magic demand relation to the context that constrains head-var at
-   ground-pos to only values in the demand set."
-  [ctx head-vars ground-pos ^java.util.HashSet demand-set]
-  (let [demand-var (nth head-vars ground-pos)
-        demand-tuples #?(:clj (let [result (java.util.ArrayList. (.size demand-set))
-                                    iter (.iterator demand-set)]
-                                (while (.hasNext iter)
-                                  (let [arr (object-array 1)]
-                                    (aset arr 0 (.next iter))
-                                    (.add result arr)))
-                                (vec result))
-                         :cljs (let [result #js []]
-                                 (.forEach demand-set
-                                           (fn [v]
-                                             (let [arr (make-array 1)]
-                                               (aset arr 0 v)
-                                               (.push result arr))))
-                                 (vec result)))
-        demand-rel (rel/->Relation {demand-var 0} demand-tuples)]
-    (update ctx :rels rel/collapse-rels demand-rel)))
-
-(defn- delta-driven-expand
-  "For the recursive clause [?x :attr ?t] (follows-DELTA ?t ?y):
-   Instead of scanning all edges and hash-joining with delta,
-   iterate delta tuples and do reverse index lookups.
-   For each (?t_val, ?y_val) in delta, find all ?x where [?x :attr ?t_val]
-   using AVET index, producing (?x, ?y_val) output tuples.
-
-   head-vars: [?x ?y] — the rule head variables
-   attr: the :follows attribute keyword/id
-   delta-rel: Relation with delta tuples from previous iteration
-   join-pos: position in delta tuples that joins with the index (the ?t position)
-   output-pos: position in delta tuples that propagates to output (the ?y position)"
-  [db head-vars attr delta-rel join-pos output-pos]
-  #?(:clj
-     (when (and attr (seq (:tuples delta-rel)))
-       ;; Resolve AVET through any temporal wrapper (see magic-base-scan): on a
-       ;; temporal DB the :avet lives on the origin-db and the slice needs the
-       ;; current+temporal merge + time-point post-process via build-scan-slice.
-       (let [ti (temporal-info db)
-             index-db (if ti (:origin-db ti) db)
-             avet-pss (:avet index-db)
-             result (java.util.ArrayList.)
-             tuples (:tuples delta-rel)]
-         (doseq [tuple tuples]
-           (let [t-val (if (instance? object-array-class tuple)
-                         (aget ^objects tuple (int join-pos))
-                         (nth tuple join-pos))
-                 y-val (if (instance? object-array-class tuple)
-                         (aget ^objects tuple (int output-pos))
-                         (nth tuple output-pos))
-                 ;; Reverse lookup: find all entities where :attr = t-val
-                 from-datom (datom e0 attr t-val tx0)
-                 to-datom (datom emax attr t-val txmax)
-                 slice (build-scan-slice db avet-pss from-datom to-datom :avet ti index-db attr)]
-             (doseq [^Datom sd slice]
-               (when (and (= (.-a sd) attr) (= (.-v sd) t-val))
-                 (let [arr (object-array 2)
-                       eid (.-e sd)]
-                   (aset arr 0 (Long/valueOf eid))   ;; ?x = entity that follows t-val
-                   (aset arr 1 y-val)      ;; ?y = propagated from delta
-                   (.add result arr))))))
-         (when (pos? (.size result))
-           (rel/->Relation (zipmap head-vars (range)) (vec result)))))
-     :cljs nil))
-
-(defn- magic-base-scan
-  "Directly scan edges for the newly demanded entities using EAVT point lookups
-   — the demand relation's delta step. `batch` holds only first-time demand
-   values (admission into the demand index is the dedup), so each entity is
-   scanned exactly once and total base work stays O(|demand|) across the whole
-   fixpoint. Much faster than re-executing the full base branch plan.
-   Only works for simple binary base patterns like [?x :attr ?y]."
-  [db head-vars attr ^java.util.ArrayList batch]
-  #?(:clj
-     (when (and attr (pos? (.size batch)))
-       ;; Resolve the EAVT index through any temporal wrapper: AsOfDB/SinceDB/
-       ;; HistoricalDB carry no :eavt of their own (it lives on the origin-db),
-       ;; and the slice must merge current+temporal history and post-process by
-       ;; the time-point. build-scan-slice is the one seam that does this; it is a
-       ;; plain passthrough slice for a regular DB (ti = nil).
-       (let [ti (temporal-info db)
-             index-db (if ti (:origin-db ti) db)
-             eavt-pss (:eavt index-db)
-             result (java.util.ArrayList.)
-             iter (.iterator batch)]
-         (while (.hasNext iter)
-           (let [e (.next iter)
-                 from-datom (datom (if (number? e) (long e) e) attr nil tx0)
-                 to-datom (datom (if (number? e) (long e) e) attr nil txmax)
-                 slice (build-scan-slice db eavt-pss from-datom to-datom :eavt ti index-db attr)]
-             (doseq [^Datom sd slice]
-               (when (and (= (.-e sd) e) (= (.-a sd) attr))
-                 (let [arr (object-array 2)
-                       eid (.-e sd)]
-                   (aset arr 0 (Long/valueOf eid))
-                   (aset arr 1 (.-v sd))
-                   (.add result arr))))))
-         (when (pos? (.size result))
-           (rel/->Relation (zipmap head-vars (range)) (vec result)))))
-     :cljs nil))
-
-(defn- magic-base-scan-general
-  "Demand-restricted base evaluation for the magic-set fixpoint, correct for ANY
-   base shape — value-join (`[?a :id ?x][?c :id ?x]`), multi-branch, or non-ref
-   edge — unlike the single-ref-edge `magic-base-scan` point-lookup (which feeds a
-   demand entity into the EAVT entity slot and maps [entity value] onto the head
-   vars, breaking whenever the propagated head var is not the scanned attr's value).
-
-   Runs ALL base branch plans with the ground head var constrained to the batch
-   of newly demanded entities via `inject-magic-relation`. Range-restricted
-   datalog guarantees every base branch binds both head vars, so the injected
-   demand relation always shares the ground var and hash-joins (never a
-   Cartesian product). `batch` holds only first-time demand values, so each is
-   base-evaluated exactly once and the base stays O(demand) across the whole
-   fixpoint. Returns a Relation or nil when there is nothing new."
-  [db base-plans head-vars ground-pos ^java.util.ArrayList batch ctx pass-rels]
-  #?(:clj
-     (when (pos? (.size batch))
-       (let [demand' (java.util.HashSet. batch)
-             ctx' (inject-magic-relation ctx head-vars ground-pos demand')]
-         (execute-branch-plans db base-plans ctx' head-vars pass-rels)))
-     :cljs nil))
-
-(defn- extract-demand-values
-  "Derive the demand relation's next delta: values at the propagation position
-   of new tuples enter the demand index, and FIRST-TIME values are also pushed
-   onto `new-batch` — the batch the next iteration's base scan consumes. This
-   is the magic rule `magic(?m) :- magic(?c), edge(?c,?m)` evaluated
-   incrementally: O(1) per value, never re-walking the accumulated demand."
-  [delta-rel prop-pos ^java.util.HashSet demand-set ^java.util.ArrayList new-batch]
-  (let [tuples (:tuples delta-rel)]
-    (doseq [tuple tuples]
-      (let [v #?(:clj (if (instance? object-array-class tuple)
-                        (aget ^objects tuple (int prop-pos))
-                        (nth tuple prop-pos))
-                 :cljs (aget tuple prop-pos))]
-        (when (.add demand-set v)
-          (.add new-batch v))))))
-
-(defn- rule-call-tuples
-  "Match literals before renaming or dropping accumulator columns."
-  [tuples checks]
-  (if (seq checks)
-    (filterv (fn [row]
-               (every? (fn [[i value]] (= (rel/tget row i) value))
-                       checks)) tuples)
-    tuples))
-
-(defn- ground-closure-position [op pass-rels]
-  (let [domain (get-in op [:scc-rule-plans (:rule-name op) :closure-domain])
-        args (:call-args op)]
-    (when (and domain (nil? pass-rels) (nil? resource/*max-intermediate-slots*)
-               (= 1 (count (filter analyze/free-var? args))))
-      (let [pos (if (analyze/free-var? (first args)) 1 0)]
-        (when (or (= :value domain) (integer? (nth args pos))) pos)))))
-
-(defn- execute-ground-closure
-  "Evaluate E+ from one endpoint. Each round uses the planned edge relation to
-   extend the previous round's new endpoints. Only nonempty paths produce answers."
-  [db ctx plan head-vars call-args ground-pos #?@(:cljs [load-edges])]
-  (let [output-pos (- 1 ground-pos)
-        input (nth head-vars ground-pos)
-        output (nth head-vars output-pos)
-        body-ctx (assoc ctx :rels [] :consts {})
-        cancel (:cancel ctx)
-        seen #?(:clj (java.util.HashSet.) :cljs (volatile! #{}))]
-    (async+sync #?(:clj true :cljs (nil? load-edges))
-                (loop [frontier (values-rel input [(nth call-args ground-pos)])
-                       answers []]
-                  (check-cancel! cancel)
-                  (let [edge-ctx (assoc body-ctx :rels [frontier])
-                        edges #?(:clj (execute-branch-plans db [plan] edge-ctx head-vars)
-                                 :cljs (if load-edges
-                                         (pa/await (load-edges edge-ctx))
-                                         (execute-branch-plans db [plan] edge-ctx head-vars)))
-                        fresh (:tuples (rel-dedup-into! edges [output] seen))]
-                    (if (seq fresh)
-                      (recur (rel-from-tuples [input] fresh) (into answers fresh))
-                      (update ctx :rels rel/collapse-rels
-                              (rel-from-tuples [(nth call-args output-pos)] answers))))))))
-
-(defn- execute-recursive-rule
-  "Execute a recursive rule via semi-naive fixpoint with clause versions.
-   Uses Soufflé-style delta iteration:
-   1. Execute base branches for ALL SCC rules → initial 'recent' tuples
-   2. Loop: execute clause versions with delta/main accumulators for ALL rules
-   3. Terminate when no new tuples produced across any rule (fixpoint).
-   4. Post-filter: apply constant call-args to restrict final result.
-
-   Magic set (demand) restriction: when the called rule has a ground argument,
-   the demand set — the values the ground position can usefully take, i.e. the
-   entities reachable from the ground value — is maintained as a first-class
-   incremental relation alongside the rule accumulators. `magic-demand` is its
-   membership index; the per-iteration batch is its delta (only first-time
-   values, consumed once by the base scan); `demand-tuples` is the same set as a
-   one-column relation, grown by append. Each round that relation is injected to
-   PRUNE the recursive scan's ground var before expansion (a push-down, not a
-   post-filter). The restriction stays ON for the entire fixpoint: admission is
-   O(1) per value and the demand relation grows by append (never rebuilt from
-   the index), so there is no blow-up to guard against — and no threshold past
-   which results could silently truncate.
-
-   For mutual recursion (multi-rule SCC), all rules share the fixpoint loop.
-   Each rule has its own accumulator."
-  [db op ctx]
-  (let [{:keys [scc-rule-plans scc-rule-names call-args head-vars rule-name
-                base-scan-attr magic-demand-sound? delta-driven-sound?]} op
-        ;; Bound OUTSIDE the fixpoint loop (see `check-cancel!`): the loop then
-        ;; costs one deref per round.
-        ;;
-        ;; The fixpoint had no cancellation check at all, so a rule whose
-        ;; recursion is unbounded could not be interrupted by anything —
-        ;; `d/q`'s `:cancel` reaches every other scan in this namespace but not
-        ;; this loop. That matters most for rules the engine accepts but
-        ;; Datalog would not: a head var no body binds (#897) makes the rule
-        ;; UNSAFE (its relation is infinite in that argument), and a body that
-        ;; CONSTRUCTS the value it recurses on — `[(dec ?budget) ?b2]` — can
-        ;; derive new values forever. Termination is then undecidable in
-        ;; general, so the honest guarantee is not "we always finish" but
-        ;; "you can always stop us".
-        cancel (:cancel ctx)
-        ;; Head vars no branch body binds take their value from the call site
-        ;; (#897). When one has no caller binding either, the fixpoint cannot
-        ;; produce a well-formed tuple for it — hand the whole rule to the
-        ;; relational engine, which evaluates it by renaming head vars to the
-        ;; call args.
-        pass-rels (when scc-rule-plans
-                    (resolve-pass-through-rels ctx scc-rule-plans rule-name
-                                               call-args head-vars))
-        ;; #918. A pass-through head var is bound from the call site, so the
-        ;; accumulator's column for it holds exactly the value the caller
-        ;; supplied. When a self-call passes a DIFFERENT value at that position
-        ;; — `(reachable ?head ?prev ?b2)` where `?b2` is `(dec ?budget)` — the
-        ;; lookup asks the accumulator for a value it was never filled with, so
-        ;; it matches nothing and the recursion stops. Measured: at most ONE
-        ;; level unrolls, whatever the data.
-        ;;
-        ;; The rule is unsafe Datalog (a head var in no body atom), so its
-        ;; relation is infinite in that argument and a bottom-up evaluator can
-        ;; only compute a DEMAND-driven slice of it. So for these rules the
-        ;; pass-through vars stop being a fixed binding and become demand: the
-        ;; call site supplies the FIRST demand tuple, each lookup contributes
-        ;; the next, and the base branches are re-seeded per demand tuple.
-        demand-lookup (when scc-rule-plans
-                        (some (fn [rn]
-                                (some (fn [plan]
-                                        (some (fn [op]
-                                                (when (:demand-transformed? op) op))
-                                              (:ops plan)))
-                                      (:rec-clause-versions (get scc-rule-plans rn))))
-                              scc-rule-names))
-        ground-pos (ground-closure-position op pass-rels)
-        demand-head-vars (:demand-head-vars demand-lookup)
-        demand-driven? (boolean (seq demand-head-vars))
-        ;; A self-call that transforms an input var with NOTHING bounding it has
-        ;; no terminating bottom-up evaluation: demand grows forever, long after
-        ;; the facts stop. The relational engine is goal-directed, so its proof
-        ;; tree is bounded by the DATA (every step needs a real edge) and it
-        ;; answers such a rule correctly. Decline instead of returning a subset.
-        demand-unbounded? (boolean
-                           (when scc-rule-plans
-                             (some (fn [rn]
-                                     (some (fn [plan]
-                                             (some :demand-unbounded? (:ops plan)))
-                                           (:rec-clause-versions (get scc-rule-plans rn))))
-                                   scc-rule-names)))]
-    (cond
-      (some? ground-pos)
-      (execute-ground-closure db ctx (first (:base-plans op)) head-vars call-args ground-pos #?@(:cljs [nil]))
-
-      (or (nil? scc-rule-plans) (= :unresolvable pass-rels) demand-unbounded?)
-      ;; A suspendable request cannot fall back to synchronous storage.
-      (let [clause (:clause op)]
-        #?(:cljs (when (::rule-inputs ctx)
-                   (throw (ex-info "Unsupported recursive fallback" {:error :query/unsupported-async}))))
-        (binding [rel/*implicit-source* db]
-          (or (#?(:clj legacy/solve-rule :cljs (rel/get-legacy-fn :solve-rule)) ctx clause)
-              (throw (ex-info "Cannot resolve any more clauses — insufficient rule bindings"
-                              {:error :query/where :form clause})))))
-      :else
-      ;; Semi-naive fixpoint over ALL SCC rules
-      ;; Uses mutable HashSet for deduplication (avoids PersistentVector allocation)
-      (let [;; The fixpoint computes the rule's relation INDEPENDENTLY of the call
-            ;; site (constant call-args are applied as a post-filter, and the
-            ;; caller joins on the output vars afterwards). So none of the
-            ;; caller's relations may reach a branch body — not even one over a
-            ;; var that happens to be spelled like a head var.
-            ;;
-            ;; On this path `rename-branch-vars` renames every branch to the
-            ;; rule's OWN declared head vars — not to the call args, which may be
-            ;; constants (`lower.cljc` :463-486) — so those names are INTERNAL,
-            ;; and any caller relation spelled with them collides. The call site
-            ;; need not even mention the variable: `[?x :sym "a"] (r ?p ?q)`
-            ;; against `[(r ?x ?y) …]` collides on the DECLARATION's ?x.
-            ;; `execute-branch-plans` used to keep every caller relation all of
-            ;; whose vars are head vars, which is exactly such a relation, and it
-            ;; was hash-joined into the BASE branch — restricting the ACCUMULATOR,
-            ;; not merely the search. Three wrong answers came out of that one
-            ;; mechanism (#911): a right-recursive body's second hop read an
-            ;; accumulator holding only pairs starting at `a` and the fixpoint
-            ;; stopped after one hop (a strict SUBSET, no error); a caller
-            ;; relation over TWO head-var names joined the rule's whole relation
-            ;; against unrelated values and it returned NOTHING; and at a second
-            ;; call site the first call's result — whose attrs are head-var names
-            ;; — restricted the next rule's accumulator, so `(r ?x ?y) (s ?x ?b)`
-            ;; degenerated `s` into `r ⋈ s`. Restricting the accumulator is sound
-            ;; only with magic-set demand propagation, which is built explicitly
-            ;; below and derives its demand from the rule, not the caller.
-            ;;
-            ;; Head vars a branch body cannot bind are still supplied from the
-            ;; call site — via `pass-rels`, resolved above against the caller's
-            ;; ctx (#897) — so the rule's declared interface is unaffected.
-            body-ctx (assoc ctx :rels [])
-            ;; Magic set detection — only for single-rule SCCs with binary head vars
-            ;; and at least one ground call-arg
-            magic-info (compute-magic-info call-args head-vars scc-rule-names
-                                           magic-demand-sound?)
-            magic-ground-pos (when magic-info (ffirst (:ground-positions magic-info)))
-            magic-prop-pos (when magic-info (:propagation-pos magic-info))
-            ;; The demand relation: membership index + seed delta (the ground value)
-            magic-demand (when magic-info
-                           (let [hs #?(:clj (java.util.HashSet. 64) :cljs (js/Set.))]
-                             (.add hs (get (:ground-positions magic-info) magic-ground-pos))
-                             hs))
-            seed-batch (when magic-info
-                         #?(:clj (let [al (java.util.ArrayList. 16)]
-                                   (.add al (get (:ground-positions magic-info) magic-ground-pos))
-                                   al)
-                            :cljs nil))
-            ;; Create per-rule seen-sets for deduplication across iterations
-            seen-sets (into {} (map (fn [rn]
-                                      [rn #?(:clj (java.util.HashSet. 256)
-                                             :cljs (volatile! #{}))]))
-                            scc-rule-names)
-            ;; The demand delta produced while seeding, consumed by iteration 1
-            init-batch (when magic-demand
-                         #?(:clj (java.util.ArrayList. 16) :cljs nil))
-            ;; #918 demand seeding. The caller's binding for the transformed
-            ;; input vars is the FIRST demand tuple; every later one is harvested
-            ;; at a `:rule-lookup` (see `ctx-demand-tuples`).
-            demand-seen (when demand-driven?
-                          (volatile!
-                           (or (some-> (ctx-demand-tuples
-                                        (into [] (keep #(get pass-rels %)) demand-head-vars)
-                                        demand-head-vars))
-                               #{})))
-            demand-sink (when demand-driven? (volatile! #{}))
-            ;; Pass-through no longer supplies the demand vars: it would join the
-            ;; branch back down to the caller's single value and undo the whole
-            ;; mechanism. The demand relation supplies them instead.
-            eff-pass-rels (if demand-driven?
-                            (apply dissoc pass-rels demand-head-vars)
-                            pass-rels)
-            demand-ctx (fn [c tuples]
-                         (if (and demand-driven? (seq tuples))
-                           (-> c
-                               ;; The caller's CONSTS must not reach a demand var.
-                               ;; #915 cleared the caller's :rels from a branch body
-                               ;; but left :consts, and a rule's head vars are its
-                               ;; own — so a caller that happens to name an :in var
-                               ;; `?budget`, like the rule's head var, had 8 folded
-                               ;; in as a constant everywhere inside the body. The
-                               ;; demand relation was then joined against a constant
-                               ;; and collapsed straight back to the call-site value:
-                               ;; the recursion advanced one level and stopped, which
-                               ;; looks exactly like the bug being fixed. Rename the
-                               ;; caller's var and it worked — the tell of a name
-                               ;; collision, not a demand failure.
-                               (update :consts #(apply dissoc % demand-head-vars))
-                               (update :rels rel/collapse-rels (tuples-rel demand-head-vars tuples))
-                               (assoc :rule-demand-sink demand-sink))
-                           (cond-> c demand-driven? (assoc :rule-demand-sink demand-sink))))
-            ;; Execute base branches for each SCC rule
-            ;; With magic sets: use demand-driven base scan (point lookups only)
-            rule-states
-            (into {}
-                  (map (fn [rn]
-                         (let [{:keys [head-vars base-plans]} (get scc-rule-plans rn)
-                               base-rel (cond
-                                  ;; Magic, single ref-edge base: EAVT point lookups for the seed.
-                                  ;; ONLY when the ground arg is the rule's INPUT (position 0):
-                                  ;; magic-base-scan feeds the demand value into the EAVT ENTITY
-                                  ;; slot and maps [entity value] onto the head vars, so with the
-                                  ;; ground arg on the OUTPUT side it walks edges the wrong way —
-                                  ;; `(reach ?a 104)` looked up 104's OUTGOING edges and, finding
-                                  ;; none, seeded an empty relation and the fixpoint died at
-                                  ;; iteration 0. The general path handles either direction; its
-                                  ;; own docstring already named this hazard.
-                                          (and magic-demand base-scan-attr (= rn rule-name)
-                                               (zero? (long magic-ground-pos)))
-                                          (or (magic-base-scan db head-vars base-scan-attr seed-batch)
-                                              (rel/->Relation (zipmap head-vars (range)) []))
-                                  ;; Magic, any other base shape: demand-restricted base branches
-                                          (and magic-demand (= rn rule-name))
-                                          (or (magic-base-scan-general db base-plans head-vars magic-ground-pos
-                                                                       seed-batch body-ctx pass-rels)
-                                              (rel/->Relation (zipmap head-vars (range)) []))
-                                  ;; No magic: full base branch plan execution.
-                                  ;; Demand-driven (#918): the base runs once per
-                                  ;; demanded input tuple, so it is evaluated with
-                                  ;; the demand relation injected rather than with
-                                  ;; the caller's single pass-through binding.
-                                          :else
-                                          (execute-branch-plans db base-plans
-                                                                (demand-ctx body-ctx (when demand-seen @demand-seen))
-                                                                head-vars eff-pass-rels))
-                               delta-rel (rel-dedup-into! base-rel head-vars (get seen-sets rn))]
-                  ;; Propagate magic demand from base results
-                           (when (and magic-demand (= rn rule-name))
-                             (extract-demand-values delta-rel magic-prop-pos magic-demand init-batch))
-                           [rn {:main delta-rel :delta delta-rel}])))
-                  scc-rule-names)
-            ;; The demand as a one-column relation, grown incrementally: a
-            ;; single-element tuple per demanded value, mirroring the demand
-            ;; index. Wrapping it each round is O(1); it is injected to PRUNE the
-            ;; ground var during the recursive scan (a push-down), never rebuilt
-            ;; from the index. Seeded from the demand admitted by the base step.
-            init-demand-tuples
-            (when magic-demand
-              #?(:clj (mapv (fn [v] (let [a (object-array 1)] (aset a 0 v) a))
-                            (iterator-seq (.iterator ^java.util.HashSet magic-demand)))
-                 :cljs nil))
-            ;; Main fixpoint loop — Relations throughout, no vector conversion.
-            ;; With magic sets each iteration base-scans ONLY the entities
-            ;; demanded last round (`batch`, the demand delta) and injects the
-            ;; accumulated demand to constrain the recursive scan's ground var.
-            ;; Demand restriction is always on — admission is O(1) and the demand
-            ;; relation grows by append, so there is no cost cliff to escape and
-            ;; no explosion guard / fallback that could truncate results.
-            final-states
-            (loop [states rule-states
-                   batch init-batch
-                   demand-tuples init-demand-tuples]
-              (let [_ (check-cancel! cancel)
-                    ;; Demand harvested during the previous round that is new.
-                    ;; A round with no fact delta may still have produced demand
-                    ;; whose base facts are not derived yet, so the fixpoint has
-                    ;; to iterate on demand growth too — stopping on `any-delta?`
-                    ;; alone would truncate exactly the answers #918 loses.
-                    fresh-demand (when demand-driven?
-                                   (let [drained @demand-sink
-                                         new (into #{} (remove @demand-seen) drained)]
-                                     (vreset! demand-sink #{})
-                                     (when (seq new)
-                                       (vswap! demand-seen into new)
-                                       new)))
-                    any-delta? (some (fn [[_ s]] (seq (:tuples (:delta s)))) states)
-                    ;; Base facts for the newly demanded input tuples. Without
-                    ;; these the next round's lookup has nothing to match.
-                    states (if (seq fresh-demand)
-                             (into {}
-                                   (map (fn [[rn st]]
-                                          (let [{:keys [head-vars base-plans]} (get scc-rule-plans rn)
-                                                seeded (execute-branch-plans
-                                                        db base-plans
-                                                        (demand-ctx body-ctx fresh-demand)
-                                                        head-vars eff-pass-rels)
-                                                d (rel-dedup-into! seeded head-vars (get seen-sets rn))]
-                                            [rn (if (seq (:tuples d))
-                                                  (-> st
-                                                      (update :main rel/sum-rel d)
-                                                      (update :delta rel/sum-rel d))
-                                                  st)])))
-                                   states)
-                             states)
-                    any-delta? (or any-delta?
-                                   (some (fn [[_ s]] (seq (:tuples (:delta s)))) states))]
-                (if (not any-delta?)
-                  states
-                  (let [;; The demand delta produced this round, consumed next round
-                        next-batch (when magic-demand
-                                     #?(:clj (java.util.ArrayList. 16) :cljs nil))
-                        ;; Every branch reads the same immutable previous round.
-                        base-aug-ctx (-> body-ctx
-                                         (assoc :rule-accumulators states)
-                                         (demand-ctx (when demand-seen @demand-seen)))
-                        ;; Push the accumulated demand into the recursive scan so
-                        ;; the ground var is pruned BEFORE expansion (not filtered
-                        ;; after). O(1) to wrap the incrementally grown tuples.
-                        aug-ctx (if magic-demand
-                                  (update base-aug-ctx :rels rel/collapse-rels
-                                          (rel/->Relation
-                                           {(nth head-vars magic-ground-pos) 0}
-                                           demand-tuples))
-                                  base-aug-ctx)
-                        ;; Execute rec clause versions, dedup via seen-set
-                        new-states
-                        (into {}
-                              (map (fn [rn]
-                                     (let [{:keys [head-vars rec-clause-versions base-plans]} (get scc-rule-plans rn)
-                                  ;; Demand delta step: base facts for entities
-                                  ;; demanded last round (each scanned exactly once).
-                                           magic-base-rel
-                                           (cond
-                                  ;; Single ref-edge fast path — same restriction as
-                                  ;; the seed above: magic-base-scan feeds the demand
-                                  ;; value into the EAVT entity slot, so it is only
-                                  ;; the right direction when the ground argument is
-                                  ;; the rule's INPUT.
-                                             (and magic-demand base-scan-attr (= rn rule-name)
-                                                  (zero? (long magic-ground-pos)))
-                                             (magic-base-scan db head-vars base-scan-attr batch)
-                                  ;; General demand-restricted base for newly demanded entities
-                                             (and magic-demand (= rn rule-name))
-                                             (magic-base-scan-general db base-plans head-vars magic-ground-pos
-                                                                      batch body-ctx pass-rels))
-                                  ;; Execute recursive clause versions
-                                  ;; Optimization: delta-driven expansion for simple binary rules
-                                  ;; Instead of full index scan + hash-join, iterate delta tuples
-                                  ;; and do reverse AVET lookups — O(delta) instead of O(all-edges)
-                                           delta-state (get states rn)
-                                           delta-size (count (:tuples (:delta delta-state)))
-                                  ;; Use delta-driven when delta is small enough that
-                                  ;; point lookups beat full scan + hash-join.
-                                  ;; Heuristic: delta-driven wins when delta is very small.
-                                  ;; Each AVET lookup costs ~20µs vs scan-all at ~0.3µs/edge.
-                                  ;; For 1K edges, break-even is ~15 lookups. Use threshold 16.
-                                  ;; Only delta-driven when ALL rec clause versions have
-                                  ;; a DB pattern (entity-group/pattern-scan). Pure rule-lookup
-                                  ;; clauses (e.g., symmetric rule (follow ?e2 ?e1)) don't
-                                  ;; have DB patterns — delta-driven would skip them entirely.
-                                           rec-has-db-pattern?
-                                           (every? (fn [cv-plan]
-                                                     (some #(#{:entity-group :pattern-scan} (:op %))
-                                                           (:ops cv-plan)))
-                                                   rec-clause-versions)
-                                  ;; delta-driven-expand emits `[entity-id,
-                                  ;; propagated-y]` per AVET hit. That's correct
-                                  ;; only for simple transitive closure shapes
-                                  ;; — `(rule ?x ?y) [?x :attr ?prev-y]
-                                  ;; (rule ?prev-y ?z)` and the like, where the
-                                  ;; recursive body is exhausted by the
-                                  ;; reverse-index step. Any `:function` (e.g.
-                                  ;; arithmetic on a counter, get-else
-                                  ;; column-extraction), `:predicate`
-                                  ;; (filtering on a get-else output), or
-                                  ;; `:attached-preds` on the entity-group is
-                                  ;; SILENTLY SKIPPED by the shortcut, producing
-                                  ;; wrong tuples (eg `[entity-id, 0]` instead
-                                  ;; of `[node-id, depth+1]` for a tree-walk
-                                  ;; CTE). Only fire the optimization when every
-                                  ;; recursive-clause version is reducible to
-                                  ;; `:rule-lookup` + one `:entity-group` /
-                                  ;; `:pattern-scan` with no attached predicates.
-                                           rec-shape-simple?
-                                           (every? (fn [cv-plan]
-                                                     (every? (fn [op]
-                                                               (case (:op op)
-                                                                 (:rule-lookup :pattern-scan)
-                                                                 true
-                                                                 :entity-group
-                                                                 (empty? (:attached-preds op))
-                                                                 false))
-                                                             (:ops cv-plan)))
-                                                   rec-clause-versions)
-                                           ;; Delta-driven expansion is JVM-only
-                                           ;; (delta-driven-expand has a :cljs nil
-                                           ;; body); false on cljs → the correct
-                                           ;; non-delta recursive scan below.
-                                  ;; …and only when the recursive body actually
-                                  ;; traverses `base-scan-attr`. The shortcut
-                                  ;; reverse-scans THAT attribute, so a rule
-                                  ;; whose recursion walks a different edge than
-                                  ;; its base case —
-                                  ;;   [(p ?a ?b) [?a :follows ?b]]
-                                  ;;   [(p ?a ?b) [?a :knows ?x] (p ?x ?b)]
-                                  ;; — had its :knows step silently replaced by a
-                                  ;; :follows lookup, losing every answer that
-                                  ;; needed the recursion. This shortcut REPLACES
-                                  ;; the step, so it needs the step to BE the base
-                                  ;; relation, not merely be contained in it as
-                                  ;; the magic-set use requires — hence the
-                                  ;; stricter `delta-driven-sound?`. Unlike the
-                                  ;; magic-set use, this one bites with NO ground
-                                  ;; argument.
-                                           use-delta-driven? (and (nil? resource/*max-intermediate-slots*)
-                                                                  #?(:cljs false :clj base-scan-attr)
-                                                                  delta-driven-sound?
-                                                                  rec-has-db-pattern?
-                                                                  rec-shape-simple?
-                                                                  (= rn rule-name)
-                                                                  (= 1 (count scc-rule-names))
-                                                                  (= 2 (count head-vars))
-                                                                  (pos? delta-size)
-                                                                  (< delta-size 16)
-                                                         ;; AVET reverse lookup requires indexed attr
-                                                                  (dbu/indexing? db base-scan-attr))
-                                           rec-rel (if use-delta-driven?
-                                            ;; Delta-driven: for each delta(?t,?y), AVET lookup ?x
-                                                     (or (delta-driven-expand db head-vars base-scan-attr
-                                                                              (:delta delta-state)
-                                                                              0 1)
-                                                         (rel/->Relation (zipmap head-vars (range)) []))
-                                            ;; Normal: full branch plan execution
-                                            ;; (ground var already pruned by the
-                                            ;; injected demand in aug-ctx).
-                                                     ;; `eff-pass-rels`, not `pass-rels`: for a
-                                                     ;; demand var the caller's binding is a SINGLE
-                                                     ;; value, so joining it in here would collapse
-                                                     ;; the injected demand back to that value and
-                                                     ;; the recursion would advance exactly one
-                                                     ;; level — the #918 symptom, half-fixed.
-                                                     (execute-branch-plans db rec-clause-versions aug-ctx head-vars
-                                                                           eff-pass-rels))
-                                  ;; Union base and rec results
-                                           new-rel (if (and magic-base-rel (seq (:tuples magic-base-rel)))
-                                                     (rel/sum-rel magic-base-rel rec-rel)
-                                                     rec-rel)
-                                  ;; Fused dedup: only new tuples not in seen-set
-                                           delta-rel (rel-dedup-into! new-rel head-vars (get seen-sets rn))
-                                  ;; Propagate magic demand from new results
-                                           _ (when (and magic-demand (= rn rule-name))
-                                               (extract-demand-values delta-rel magic-prop-pos magic-demand next-batch))
-                                  ;; Accumulate main by summing with delta
-                                           old-main (:main (get states rn))
-                                           new-main (if (seq (:tuples delta-rel))
-                                                      (rel/sum-rel old-main delta-rel)
-                                                      old-main)]
-                                       [rn {:main new-main :delta delta-rel}])))
-                              scc-rule-names)]
-                    (recur new-states next-batch
-                           (if magic-demand
-                             (into demand-tuples
-                                   (map (fn [v] (let [a (object-array 1)] (aset a 0 v) a)))
-                                   #?(:clj (seq next-batch) :cljs next-batch))
-                             demand-tuples))))))
-            ;; Extract result for the called rule
-            called-state (get final-states rule-name)
-            main-rel (:main called-state)
-            filtered-tuples (rule-call-tuples (:tuples main-rel) (plan/rule-call-checks call-args))
-            ;; Project to only the output vars (free vars from call-args)
-            output-vars (vec (filter analyze/free-var? call-args))
-            output-indices #?(:clj (int-array (mapv (fn [ov]
-                                                      (.indexOf ^java.util.List (vec call-args) ov))
-                                                    output-vars))
-                              :cljs (mapv (fn [ov]
-                                            (.indexOf (to-array call-args) ov))
-                                          output-vars))
-            ;; Project and dedup final output
-            output-seen #?(:clj (java.util.HashSet. (count filtered-tuples))
-                           :cljs (volatile! #{}))
-            projected-tuples
-            (let [n-out #?(:clj (alength output-indices) :cljs (count output-indices))
-                  result #?(:clj (java.util.ArrayList.) :cljs #js [])]
-              (doseq [tuple filtered-tuples]
-                (let [arr #?(:clj (let [a (object-array n-out)
-                                        oa? (instance? object-array-class tuple)]
-                                    (dotimes [j n-out]
-                                      (let [idx (aget output-indices j)]
-                                        (aset a j (if oa? (aget ^objects tuple idx) (nth tuple idx)))))
-                                    a)
-                             ;; Tuples reach here in BOTH shapes, so the read has
-                             ;; to dispatch on the shape exactly as the JVM branch
-                             ;; does. A single-clause branch body emits array
-                             ;; tuples, but the fused scan+merge path builds a
-                             ;; VECTOR (`[(.-e scan-d) …]` extended by `conj` per
-                             ;; merge), and on JS `aget` of a PersistentVector is
-                             ;; `undefined`, not an error — so a recursive rule
-                             ;; whose branch body had more than one clause
-                             ;; projected every head var to nil and answered
-                             ;; `[[nil nil]]` instead of its relation.
-                             :cljs (let [a (make-array n-out)
-                                         arr? (array? tuple)]
-                                     (dotimes [j n-out]
-                                       (let [idx (nth output-indices j)]
-                                         (aset a j (if arr? (aget tuple idx) (nth tuple idx)))))
-                                     a))
-                      wrapper #?(:clj (ArrayWrapper. arr (java.util.Arrays/hashCode arr))
-                                 :cljs arr)]
-                  (when #?(:clj (.add output-seen wrapper)
-                           :cljs (new-rule-row? output-seen wrapper))
-                    #?(:clj (.add result arr)
-                       :cljs (.push result arr)))))
-              #?(:clj (vec result) :cljs (vec result)))
-            final-rel (rel/->Relation (zipmap output-vars (range)) projected-tuples)]
-        (update ctx :rels rel/collapse-rels final-rel)))))
-
-;; ---------------------------------------------------------------------------
 ;; ---------------------------------------------------------------------------
 ;; External engine execution
 
@@ -6633,34 +5756,10 @@
      (conj (vec clause) '_)))
 
 #?(:cljs
-   (defn- prepare-rule [op reject!]
-     ;; A recursive round can reuse immutable scan results. Compile each
-     ;; static scan to an input of the ordinary fixpoint executor. Reject
-     ;; branches that could perform more reads inside a round.
-     (let [inputs (volatile! {})
-           step (fn [s]
-                  (when (or (:source s) (:optional? s) (:anti? s) (:demand-unbounded? s)) (reject!))
-                  (case (:op s)
-                    :rule-lookup s
-                    (:predicate :function) (if (= :local (call-kind (:fn-sym s))) s (reject!))
-                    :pattern-scan
-                    (let [key (select-keys s [:index :clause :pushdown-preds])]
-                      (vswap! inputs assoc key s)
-                      (assoc s :op ::rule-input ::key key))
-                    (reject!)))
-           branch (fn [plan]
-                    (when (or (:has-passthrough? plan) (seq (:pass-through-vars plan)) (seq (:caller-inputs plan))) (reject!))
-                    (assoc plan :ops (mapv step (plan/relation-ops (:ops plan) false))))
-           prepare #(mapv branch %)
-           plans (into {} (map (fn [[k p]]
-                                 [k (-> p
-                                        (update :base-plans prepare)
-                                        (update :rec-clause-versions prepare))]))
-                       (:scc-rule-plans op))
-           root (get plans (:rule-name op))]
-       (when-not root (reject!))
-       (assoc op :scc-rule-plans plans :base-plans (:base-plans root)
-              :rec-clause-versions (:rec-clause-versions root) ::inputs @inputs))))
+   (defn- prepare-rule-call [op sources reject!]
+     (if (fixpoint/supported? (get sources (or (:source op) '$)) sources (:rules op) (list* (:rule-name op) (:call-args op)) (:required-rule-vars op) #(= :local (call-kind %)))
+       op
+       (or (:expanded op) (reject!)))))
 
 #?(:cljs
    (defn- join-slots [ctx db op]
@@ -6700,49 +5799,20 @@
           (await (join-rows ctx db slots rows)))))))
 
 #?(:cljs
-   (defn- frontier-reader [db op within]
-     ;; Lowering proves both that the recursive step is exactly E+ and
-     ;; that E is a single forward reference. prepare-rule excludes caller
-     ;; inputs and pass-throughs. Neither proof in isolation is sufficient.
-     (when (and (:base-scan-attr op)
-                (= :entity (get-in op [:scc-rule-plans (:rule-name op) :closure-domain]))
-                (= 0 (ground-closure-position op nil)))
-       (let [plan (first (:base-plans op))
-             key (::key (first (:ops plan)))
-             scan (get (::inputs op) key)
-             remaining (volatile! max-probe-rows)
-             full (volatile! nil)]
-         (fn [ctx]
-           (async
-            (let [ids (when (and (nil? @full) (pos? @remaining))
-                        (within scan-probes db scan (:rels ctx) nil))
-                  probes (when (<= (count ids) @remaining) ids)
-                  rows (or @full (await (within cljs-pattern-scan db scan (:cancel ctx) probes nil (:read-opts (:datahike.query/scope ctx)))))]
-              ;; On a wide frontier or a long path, retain the complete
-              ;; input once and continue with the same frontier and seen set.
-              (if probes
-                (vswap! remaining - (count probes))
-                (vreset! full rows))
-              (within execute-branch-plans db [plan] (assoc ctx ::rule-inputs {key rows}) (:head-vars op)))))))))
-
-#?(:cljs
-   (defn- run-rule [op ctx db]
+   (defn run-rule [op ctx db]
      (let [within (:within (:datahike.query/scope ctx))
-           account (resource/account :rule-inputs)
-           load-edges (frontier-reader db op within)
-           seed (assoc ctx :rels [] ::lookup-vars #{})
-           slots (rel/input-slots ((:datahike.query/rule-slots ctx) db (:clause op)) (::lookup-vars ctx))]
+           slots (rel/input-slots ((:datahike.query/rule-slots ctx) db (:clause op)) (::lookup-vars ctx))
+           {:keys [call resolve-fn] :as opts}
+           (rule-call op ctx (fn [vs rows]
+                               ;; an ident or a lookup ref is only resolved by the join below
+                               (every? (fn [[i v]] (or (not (contains? slots v)) (every? #(number? (nth % i)) rows)))
+                                       (map-indexed vector vs))))]
        (async
-        (let [result (if load-edges
-                       (await (within execute-ground-closure db seed (first (:base-plans op))
-                                      (:head-vars op) (:call-args op) 0 load-edges))
-                       (loop [xs (seq (::inputs op)) inputs {}]
-                         (if-let [[key scan] (first xs)]
-                           (let [r (await (within cljs-pattern-scan db (assoc scan ::rule-account account)
-                                                  (:cancel ctx) nil nil (:read-opts (:datahike.query/scope ctx))))]
-                             (recur (next xs) (assoc inputs key r)))
-                           (within execute-recursive-rule db op (assoc seed ::rule-inputs inputs)))))]
-          (await (join-rows ctx db slots (first (:rels result)))))))))
+        (let [rows (await (fixpoint/solve-async db (:rules op) call
+                                                (assoc opts :resolve-fn #(within resolve-fn %)
+                                                       :read-opts (:read-opts (:datahike.query/scope ctx)))))]
+          (when (nil? rows) (throw (ex-info "Unsupported recursive rule" {:error :query/unsupported-async})))
+          (await (join-rows ctx db slots (rule-rows opts rows))))))))
 
 #?(:cljs
    (defn- async-steps
@@ -6753,13 +5823,13 @@
            reject! #(throw (ex-info "Unsupported asynchronous plan"
                                     {:error :query/unsupported-async :ops (mapv :op ops)}))]
        (when (or (empty? ops) (:has-passthrough? plan)) (reject!))
-       (mapv (fn [op]
+       (mapv (fn step [op]
                (when (or (:optional? op) (:anti? op)
                          (and (:source op) (not (contains? sources (:source op)))))
                  (reject!))
                (case (:op op)
                  :pattern-scan op
-                 :recursive-rule (prepare-rule op reject!)
+                 :recursive-rule (let [prepared (prepare-rule-call op sources reject!)] (if (identical? op prepared) op (step prepared)))
                  (:function :predicate)
                  (case (call-kind (:fn-sym op))
                    :local op
@@ -7167,30 +6237,6 @@
                 (:or :or-join) (recur (execute-or op-db op ctx) plan (inc idx))
                 (:not :not-join) (recur (execute-not op-db op ctx) plan (inc idx))
 
-                :rule-lookup
-                (let [;; Harvest the demand this lookup places on the accumulator
-                      ;; (see `ctx-demand-tuples`). The sink is installed by
-                      ;; `execute-recursive-rule` only when some input position is
-                      ;; transformed, so an unaffected rule pays one map lookup.
-                      _ (when-let [sink (:rule-demand-sink ctx)]
-                          (when-let [dvars (:demand-vars op)]
-                            (when-let [ts (ctx-demand-tuples (:rels ctx) dvars)]
-                              (vswap! sink into ts))))
-                      state (get (:rule-accumulators ctx) (:rule-name op))
-                      acc-rel (get state (:mode op))
-                      mapped-rel (when acc-rel
-                                   (rel/->Relation (:call-attrs op)
-                                                   (rule-call-tuples (:tuples acc-rel) (:checks op))))]
-                  (recur (if mapped-rel
-                           (update ctx :rels rel/collapse-rels mapped-rel)
-                           ctx)
-                         plan (inc idx)))
-
-                #?@(:cljs
-                    [::rule-input
-                     (let [r (get (::rule-inputs ctx) (::key op))]
-                       (when-not r (throw (ex-info "Missing recursive input" {:error :query/unsupported-async})))
-                       (recur (attach-scan ctx op-db (join-slots ctx op-db op) r {}) plan (inc idx)))])
                 :recursive-rule
                 (recur (execute-recursive-rule op-db op ctx) plan (inc idx))
 
@@ -7321,14 +6367,23 @@
                      projected-vars (into #{} (concat (map :var group-cols)
                                                       (keep :var agg-cols)))
                      scan-clause (:clause scan-op)
-                     card-many-vals (into []
-                                          (keep (fn [op]
-                                                  (when-not (get-in op [:schema-info :card-one?] true)
-                                                    (let [v (nth (:clause op) 2 nil)]
-                                                      (when (and (symbol? v) (analyze/free-var? v)) v)))))
-                                          (cons scan-op merge-ops))
+                  ;; Whether the entity and the projected vars fix the one datom
+                  ;; that `op` matched. A slot the projection cannot see may hold
+                  ;; several: the blank value of a card-many attribute, or an
+                  ;; attribute variable. An anti-merge only excludes rows.
+                     one-datom? (fn [op]
+                                  (let [[_ a v] (:clause op)
+                                        fixed? (fn [slot]
+                                                 (and (some? slot)
+                                                      (or (not (symbol? slot))
+                                                          (contains? projected-vars slot))))]
+                                    (or (:anti? op)
+                                        (if (symbol? a)
+                                          (and (fixed? a) (fixed? v))
+                                          (or (get-in op [:schema-info :card-one?] true)
+                                              (fixed? v))))))
                      dupes-impossible? (and (contains? projected-vars (first scan-clause))
-                                            (every? projected-vars card-many-vals))
+                                            (every? one-datom? (cons scan-op merge-ops)))
                      ;; Slow path only: projected row arrays, deduped by content
                      ;; (Arrays/asList views hash/compare by content, no copy).
                      ^java.util.ArrayList rows
