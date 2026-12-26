@@ -127,6 +127,7 @@
   (case (:type (ex-data e))
     (:datahike.http/store-refused ::credentials/store-mismatch) (store-refused e)
     :datahike/query-timeout (query-timeout-response e)
+    :datahike.http/unknown-database (assoc (error-response e) :status 404)
     (error-response e)))
 
 (defn- store-refused
@@ -485,6 +486,25 @@
       (assoc (dissoc cfg :backend) :store (credentials/managed-store (get-in cfg [:store :id])))
       cfg)))
 
+(defn- by-name
+  "A config without a `:store` stands for the catalog's database of its `:name`,
+   and may leave out all that is stored. One that is not there, or that the caller
+   may not read, stays as it is, so that `authorize` refuses both alike."
+  [server request cfg]
+  (or (when-let [named (and (map? cfg) (:name cfg) (nil? (:store cfg))
+                            (:datahike.http.system/named-config server))]
+        (when-let [stored (named server (:datahike/principal request) (:name cfg))]
+          (merge stored cfg)))
+      cfg))
+
+(defn- unknown-name! [server cfg]
+  (when (and (:name cfg)
+             ;; `client-config` makes the second of none if there is a resolver.
+             (contains? #{nil (credentials/managed-store nil)} (:store cfg))
+             (:datahike.http.system/named-config server))
+    (throw (ex-info (str "There is no database named " (pr-str (:name cfg)))
+                    {:type :datahike.http/unknown-database :name (:name cfg)}))))
+
 (defn- request-config [server cfg]
   (assoc cfg :store (credentials/resolve-store (:resolve-store server) (:store cfg))))
 
@@ -750,7 +770,9 @@
              :keys [headers params]
              method :request-method} request
             body (if (#{#'api/create-database #'api/delete-database #'api/connect #'api/database-exists?} f)
-                   (cons (client-config config (first body)) (rest body))
+                   (cons (client-config config (cond->> (first body)
+                                                 (= f #'api/connect) (by-name config request)))
+                         (rest body))
                    body)]
         (log/trace :datahike/http-handler-request {:handler f :op op})
         (or (authorize config request op body)
@@ -805,6 +827,7 @@
                         (= f #'api/connect)
                         (with-shared state
                           (fn []
+                            (unknown-name! config (first body))
                             (let [cfg (request-config config (first body))
                                   admitted (check-destination! config state cfg :reuse? true)]
                               (try

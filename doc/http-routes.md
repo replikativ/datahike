@@ -254,6 +254,11 @@ principal. `GET /databases` returns active entries filtered through the same
 `:read` permission as database calls; callers cannot discover databases they
 cannot read.
 
+`connect` takes a config without a `:store` as the catalog's database of its
+`:name`, so that a client need not know the store or repeat the options the
+database was created with: `(client/connect {:name "accounts" :remote-peer {…}})`.
+Options that are given have to agree with the stored ones, as always.
+
 ### Optional PostgreSQL listener (beta)
 
 The batteries-included server bundles
