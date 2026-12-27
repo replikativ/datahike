@@ -6,6 +6,15 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **Databases as Git repositories** — *Experimental.* With `:git` in its config and
+  Geschichte on the classpath, the HTTP server takes `git push` and `git clone`.
+  Commits, files and the definitions in the code are then queried with Datalog, also
+  across repositories. A push to a new name makes the database if `:create-database`
+  says where. See [Git repositories on the HTTP server](doc/git-server.md).
+  (0.8.NNNN, [#1337])
+- **Connect to a server's database by its name** — `(client/connect {:name "accounts"
+  :remote-peer {…}})` needs neither the store nor the options the database was
+  created with, if the server has a `:system-db`. (0.8.NNNN, [#1337])
 - **A rule whose head repeats a variable no longer slows down its callers** — a query
   that joined what `[(reach ?a ?a) …]` answers with a pattern ran on the relational
   engine, without the new recursion. For the call graph of a Clojure project that meant
@@ -2330,6 +2339,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1328]: https://github.com/replikativ/datahike/pull/1328
 [#1329]: https://github.com/replikativ/datahike/pull/1329
 [#1332]: https://github.com/replikativ/datahike/pull/1332
+[#1337]: https://github.com/replikativ/datahike/pull/1337
 [#1331]: https://github.com/replikativ/datahike/pull/1331
 [#1334]: https://github.com/replikativ/datahike/pull/1334
 [#1339]: https://github.com/replikativ/datahike/pull/1339

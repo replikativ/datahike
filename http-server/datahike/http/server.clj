@@ -7,6 +7,7 @@
    [datahike.http.admin :as admin]
    [datahike.http.backends]
    [datahike.http.config :as server-config]
+   [datahike.http.git :as git]
    [datahike.http.kabel :as kabel-server]
    [datahike.http.nrepl :as server-nrepl]
    [datahike.metrics :as metrics]
@@ -180,6 +181,7 @@
          config  (if (get config system/conn-key)
                    (permissions/configure config)
                    config)
+         config  (git/configure config connections)
          handler (routes/handler config
                                  {:connections     connections
                                   :extra-routes    (concat [swagger-route]
@@ -196,7 +198,7 @@
                                                                :operationsSorter "alpha"}})
                                                     (ring/create-default-handler))})]
      ;; CORS outermost, so the gate's own 401/413 carry the headers too.
-     (with-meta (wrap-cors handler
+     (with-meta (wrap-cors (git/wrap handler config)
                            :access-control-allow-origin (or (:access-control-allow-origin config)
                                                             [#"http://localhost" #"http://localhost:8080"])
                            :access-control-allow-methods [:get :put :post :delete])
@@ -283,7 +285,10 @@
             (pg/stop! pg-listener)
             (finally
               (try
-                (routes/release-all! (or (get config routes/report-bus-key) connections))
+                (try
+                  (git/close! config)
+                  (finally
+                    (routes/release-all! (or (get config routes/report-bus-key) connections))))
                 (finally
                   (try
                     (system/close! config)
