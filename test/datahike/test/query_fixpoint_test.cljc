@@ -719,6 +719,28 @@
       (is (= n (count (fixpoint/solve db rules '(walk ?x) {:stop (fn [] (swap! steps inc))}))))
       (is (> 60 @steps) (str cardinality)))))
 
+(deftest a-rule-is-not-split-into-parts-without-a-connection
+  ;; `?f` is only connected to the rest by the recursive call. All pairs of flags and
+  ;; links would be 1,200,000 rows.
+  (let [n 1200
+        db (d/db-with (db/empty-db) (concat (for [i (range 1 (inc n))] {:db/id i :flag true :over (inc i)})
+                                            [{:db/id (+ n 1) :key 7 :value :x}]))
+        rules '[[(has ?o ?f ?v) [?o :key ?f] [?o :value ?v]]
+                [(has ?o ?f ?v) [?f :flag true] [?o :over ?m] (not [?o :without ?f]) (has ?m ?f ?v)]]]
+    (binding [resource/*max-intermediate-slots* 200000]
+      (is (= (inc n) (count (fixpoint/solve db rules '(has ?o ?f ?v) {})))))))
+
+(deftest a-question-about-everything-is-not-asked-for-long
+  ;; Seeds for all nodes: the run that asks nothing has less to do.
+  (let [n 1500
+        db (d/db-with (db/empty-db) (for [i (range 1 (inc n))] {:db/id i :next (if (zero? (mod i 30)) (- i 29) (inc i))}))
+        rules '[[(reach ?x ?y) [?x :next ?y]] [(reach ?x ?y) [?x :next ?z] (reach ?z ?y)]]
+        rows (mapv vector (range 1 (inc n)))
+        want (set (map vec (fixpoint/solve db rules '(reach ?x ?y) {})))]
+    (doseq [after [[0 0] [1e6 0] [##Inf 0]]]
+      (binding [fixpoint/*full-after* after]
+        (is (= want (set (map vec (fixpoint/solve db rules '(reach ?x ?y) {:seeds [['[?x] rows]]})))))))))
+
 (defn- next-number [v] (if (number? v) (inc v) (throw (ex-info "not a number" {:value v}))))
 
 (deftest a-function-gets-only-what-the-rules-let-through

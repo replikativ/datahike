@@ -1061,10 +1061,29 @@
             branch
             (group-by (comp first :args) (filter #(= :db (:op %)) (:body branch))))))
 
+(defn- connected
+  "Groups of `atoms` that share variables. A test or a negation connects nothing: it
+   belongs to the group that has all variables of it which `bound?` holds for, and is a
+   group of its own if there is none."
+  [atoms bound?]
+  (let [guard? (fn [a] (#{:test :not} (:op a)))
+        joined (reduce (fn [groups a]
+                         (let [vs (set (vars-of a)) near? (fn [g] (some vs (:vars g)))]
+                           (conj (filterv (complement near?) groups)
+                                 (reduce (fn [x g] {:atoms (into (:atoms g) (:atoms x)) :vars (into (:vars x) (:vars g))})
+                                         {:atoms [a] :vars vs} (filter near? groups)))))
+                       [] (remove guard? atoms))]
+    (map (fn [g] (filterv (set (:atoms g)) atoms))
+         (reduce (fn [groups a]
+                   (let [vs (filter bound? (vars-of a)) i (first (keep-indexed (fn [i g] (when (and (seq vs) (every? (:vars g) vs)) i)) groups))]
+                     (if i (update-in groups [i :atoms] conj a) (conj groups {:atoms [a] :vars #{}}))))
+                 joined (filter guard? atoms)))))
+
 (defn- carried
   "Where a rule passes a variable on from one atom, what the other atoms
    contribute is only which key it goes to: `(p ?y ?h) :- …, (p ?x ?h)` needs the
-   pairs of ?x and ?y once, not in every round."
+   pairs of ?x and ?y once, not in every round. Atoms that nothing connects get no
+   relation together, which would have all pairs of what each of them matches."
   [out scc {:keys [head body] :as b}]
   (let [variables (partial filter variable?)
         once? (fn [t xs] (= 1 (count (filter #{t} xs))))
@@ -1076,21 +1095,31 @@
         without (fn [a t]
                   (let [others (filterv #(not (identical? a %)) body)
                         have (into #{} (mapcat binds) others)
-                        vs (filterv have (distinct (concat (variables head) (variables (:args a)))))]
-                    (when (and (< 1 (count others))
-                               (<= 1 (count vs) 3)
-                               (some (set (:args a)) vs)
+                        bound? (into have (variables (:args a)))
+                        groups (connected others bound?)
+                        found (filter #(< 1 (count %)) groups)
+                        alone (into [] (comp (remove #(< 1 (count %))) cat) groups)
+                        made (volatile! {})
+                        ;; what the group is asked for: all that is mentioned outside of it
+                        asked (fn [group]
+                                (let [mine (into #{} (mapcat binds) group)
+                                      outside (into (set (variables head)) (mapcat vars-of) (remove (set group) body))]
+                                  (filterv #(and (mine %) (outside %)) (distinct (concat (variables head) (mapcat vars-of body))))))]
+                    (when (and (seq found)
+                               (every? #(<= 1 (count (asked %)) 3) found)
+                               (some (set (:args a)) (mapcat asked found))
                                (every? #(or (= t %) (have %)) (variables head))
                                ;; a test or negation must find its variables bound inside the part
                                (every? #(or (have %) (not (some #{%} (:args a))))
                                        (mapcat vars-of (filter #(#{:test :not :fn} (:op %)) others))))
-                      (assoc b :body [a (part out others vs)]))))]
-    (or (first (for [a body :when (and (= :rule (:op a)) (scc (:name a)))
-                     t (distinct (:args a))
-                     :when (and (variable? t) (once? t head) (once? t (mapcat vars-of body)))
-                     :let [b' (without a t)] :when b']
-                 b'))
-        b)))
+                      [(assoc b :body (-> [a] (into alone) (into (map (fn [g] (part made g (asked g)))) found))) @made])))]
+    (if-let [[b' parts] (first (for [a body :when (and (= :rule (:op a)) (scc (:name a)))
+                                     t (distinct (:args a))
+                                     :when (and (variable? t) (once? t head) (once? t (mapcat vars-of body)))
+                                     :let [x (without a t)] :when x]
+                                 x))]
+      (do (vswap! out into parts) b')
+      b)))
 
 (defn- split
   "Another way to run a recursive rule, for when it has a lot to do: the part of

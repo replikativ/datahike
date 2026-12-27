@@ -11,6 +11,13 @@ When something is added, it's typically marked *Experimental*. When the API cont
   engine, without the new recursion. For the call graph of a Clojure project that meant
   more than six minutes instead of two seconds. Queries over many rules also plan
   faster: what a rule does with its arguments is worked out once. (0.8.NNNN, [#1339])
+- **Large recursive rule programs need less time and memory** — a rule whose clauses are
+  only connected by the recursive call was split into parts that held all pairs of what
+  these clauses match; an unread flag like `[?f :active true]` was taken for few rows and
+  read first; and for a call with rows for most of the data, the run that asks for these
+  rows got as much time as the one for everything. The call graph of a Clojure project
+  with 97,000 lines takes 3.3 seconds instead of 27, with a twelfth of the rows in
+  memory. (0.8.NNNN, [#1339])
 - **Dates after the year 9999 can be exported** — `export-db` and `export-graph-dump` failed
   with `:boring/unrepresentable-date` when a value was a date before the year 0 or
   after 9999, such as `(Date. Long/MAX_VALUE)` for "forever". A dump writes such a date

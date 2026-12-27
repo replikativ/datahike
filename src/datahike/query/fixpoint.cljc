@@ -462,7 +462,7 @@
 (defn- start
   "A run of the program: `:todo` holds the tasks left, `:attrs` the attributes
    in use, `:result` answers the goal's relation once no task is left."
-  [db {:keys [rules goal facts splits open best folds] :as prog} {:keys [resolve-fn sources stop dense? progress read-opts most-slots as-written?] :or {stop (fn []) dense? true}}]
+  [db {:keys [rules goal facts splits open best folds] :as prog} {:keys [resolve-fn sources stop dense? progress read-opts most-slots rival as-written?] :or {stop (fn []) dense? true}}]
 
   (let [noting (if as-written? identity noting)
         dict-of (numberings prog)
@@ -490,7 +490,8 @@
                ([] (check 0))
                ([more]
                 (stop)
-                (when most-slots (when (< most-slots (slots more)) (decline "too many rows")))
+                (when most-slots
+                  (let [n (slots more)] (when (and (< most-slots n) (< (* 2 (rival)) n)) (decline "too many rows"))))
                 (when limit
                   ;; an asynchronous run continues outside the caller's bindings
                   (binding [resource/*max-intermediate-slots* limit]
@@ -600,7 +601,7 @@
         (doseq [row rows] (k/add! r (k/int-row (map given dicts row)) regs))
         (when-not (contains? rules p) (k/advance! r))))
     (apply next! (for [scc (program/components rules) :when (some @rels scc)] #(stratum scc)))
-    {:todo todo :attrs attrs
+    {:todo todo :attrs attrs :slots (fn [] (slots 0))
      ;; how many facts there are to read
      :facts (fn [] (transduce (comp (mapcat val) (mapcat :body) (map #(if (= :not (:op %)) (:atom %) %)) (filter #(= :db (:op %))) (map :attr) (distinct)
                                     (map (comp k/size attr))) + 0 rules))
@@ -643,7 +644,8 @@
    nanoseconds: at least, and for each fact there is." [5e7 1e3])
 
 (def ^:private most-slots
-  "How many ids a full run may hold that nobody has asked for."
+  "How many ids a full run may hold that nobody has asked for, if the run beside it
+   does not hold half as many."
   #?(:clj (quot (.maxMemory (Runtime/getRuntime)) 40) :cljs 2e7))
 
 (def ^:private paused (ex-info "The time of this run is over" {}))
@@ -695,9 +697,22 @@
                                      (recur spent nil 0.0))
             :else (recur (+ spent (max 1.0 (go! run (- other-spent spent) (- (* 2.0 (max other-spent 1e6)) spent)))) other other-spent)))))
 
+(defn- broad?
+  "Do the rows that a call is given ask for so much that a full run is likely less work?"
+  [run {:keys [seeds]}]
+  (let [n (reduce max 0 (map (comp count second) seeds))]
+    (and (< 1000 n) (< ((:facts run)) (* 10 n)))))
+
+(defn- handicap
+  "The same run for a race in which its time counts `k` times."
+  [k run]
+  (update run :go! (fn [go!] (fn [enough most] (* (double k) (double (go! (/ (double enough) k) (/ (double most) k))))))))
+
 (defn evaluate [db {:keys [full] :as prog} opts]
   (if full
-    ((:result (race (racer db prog opts) full #(racer db % (assoc opts :most-slots most-slots)))))
+    (let [run (racer db prog opts)
+          run (if (broad? run opts) (handicap 8 run) run)]
+      ((:result (race run full #(racer db % (assoc opts :most-slots most-slots :rival (:slots run)))))))
     (loop [prog prog]
       (let [run (start db prog opts)]
         (while (seq @(:todo run)) (advance-run run))
