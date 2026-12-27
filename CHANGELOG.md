@@ -6,6 +6,12 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **Negations that compare with the row no longer make all pairs** — in "no other one
+  with the same key" or "the latest per group", such as
+  `(not-join [?e ?g] [?o :group ?g] [(not= ?o ?e)])`, every row was joined with all the
+  others of its group first. Now the search stops at the first match, and the body is
+  evaluated once for each group. With 6,000 rows, half of them in one group, that takes
+  50 milliseconds instead of 15 seconds. (0.8.NNNN, [#1341])
 - **Databases as Git repositories** — *Experimental.* With `:git` in its config and
   Geschichte on the classpath, the HTTP server takes `git push` and `git clone`.
   Commits, files and the definitions in the code are then queried with Datalog, also
@@ -2343,6 +2349,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1331]: https://github.com/replikativ/datahike/pull/1331
 [#1334]: https://github.com/replikativ/datahike/pull/1334
 [#1339]: https://github.com/replikativ/datahike/pull/1339
+[#1341]: https://github.com/replikativ/datahike/pull/1341
 [#1330]: https://github.com/replikativ/datahike/pull/1330
 [#1299]: https://github.com/replikativ/datahike/pull/1299
 [#1298]: https://github.com/replikativ/datahike/pull/1298

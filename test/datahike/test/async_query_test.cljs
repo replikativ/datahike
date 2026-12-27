@@ -330,6 +330,7 @@
                  [(reach ?a ?b) [?a :friend ?c] (reach ?c ?b)]]]
               #{[1] [2]} [:unsupported-plan]]
              ['[:find ?e :in $ % :where (reach 1 ?e)] [reach-rules] #{[1] [2] [3]} [:planned]]
+             ['[:find ?n :where [?e :name ?n] (not-join [?n] [?o :name ?m] [(< ?m ?n)])] [] #{["Ada"]} [:planned]]
              [friends-of-friends [friend-counts] #{[1 2]} [:planned]]
              [friends-of-friends [friend-counts] #{[1 2]} [:planner-disabled]]
              ['[:find ?n :where [?e :code "B"] [(q [:find ?x . :where [1 :name ?x]] $) ?n]] [] #{["Ada"]} [:relational :planned]]]
