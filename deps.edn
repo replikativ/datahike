@@ -119,8 +119,9 @@
         ;; the same bytes.
         ;; 0.1.44 and 0.1.45 refuse what they cannot read back as an equal value
         ;; (boring#42), and add `java.time.Instant` and the comparison konserve
-        ;; checks its writes with (boring#43).
-        org.replikativ/boring                      {:mvn/version "0.1.45"}
+        ;; checks its writes with (boring#43). 0.1.46 reads the arrays of an
+        ;; uncompressed blob right on Node (boring#44).
+        org.replikativ/boring                      {:mvn/version "0.1.46"}
         ;; partial-cps moved to org.replikativ (namespaces unchanged:
         ;; is.simm.partial-cps.*). 0.1.82 runs a step its caller dropped
         ;; inside a running trampoline (partial-cps#25) and stops expanding a

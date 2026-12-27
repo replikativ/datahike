@@ -363,6 +363,35 @@
              (<! (d/delete-database cfg))
              (done)))))
 
+(deftest arrays-roundtrip-test
+  ;; Without compression, what is read is a `Buffer`, whose `.slice` is a view.
+  (async done
+         (go
+           (doseq [compressor [:none :zstd]]
+             (let [cfg    {:store {:backend :file :path (tmp-dir) :id (random-uuid)
+                                   :config {:encoding {:compressor {:type compressor}}}}
+                           :schema-flexibility :write}
+                   arrays {:v/bytes   (js/Uint8Array. #js [0 1 255])
+                           :v/floats  (js/Float32Array. #js [1 -2.5])
+                           :v/doubles (js/Float64Array. #js [0.1 -1e300])}]
+               (try
+                 (<! (d/create-database cfg))
+                 (let [conn (<! (d/connect cfg {:sync? false}))]
+                   (<! (d/transact! conn (vec (for [[a t] {:v/bytes :db.type/bytes :v/floats :db.type/float-array
+                                                           :v/doubles :db.type/double-array}]
+                                                {:db/ident a :db/valueType t :db/cardinality :db.cardinality/one}))))
+                   (is (:db-after (<! (d/transact! conn [arrays]))))
+                   (d/release conn))
+                 (let [conn (<! (d/connect cfg {:sync? false}))]
+                   (doseq [[a v] arrays
+                           :let [stored (:v (first (d/datoms @conn :aevt a)))]]
+                     (is (identical? (.-constructor v) (.-constructor stored)) (str compressor a))
+                     (is (= (vec v) (vec stored)) (str compressor a)))
+                   (d/release conn))
+                 (catch :default e (is false (str compressor " " (.-message e)))))
+               (<! (d/delete-database cfg))))
+           (done))))
+
 (deftest roundtrip-test
   (let [dir (tmp-dir)
         store-id (random-uuid)

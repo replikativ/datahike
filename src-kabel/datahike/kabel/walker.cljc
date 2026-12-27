@@ -25,9 +25,12 @@
             [konserve.core :as k]
             [org.replikativ.persistent-sorted-set.arrays :as arrays]
             #?@(:clj [[superv.async :refer [go-try- <?-]]]
-                :cljs [[clojure.core.async :refer [<! go]]]))
+                :cljs [[clojure.core.async :refer [<! go]]
+                       [org.replikativ.persistent-sorted-set.branch :refer [Branch]]
+                       [org.replikativ.persistent-sorted-set.leaf :refer [Leaf]]
+                       [org.replikativ.persistent-sorted-set.btset :refer [BTSet]]]))
   #?(:cljs (:require-macros [superv.async :refer [go-try- <?-]]))
-  #?(:clj (:import [org.replikativ.persistent_sorted_set PersistentSortedSet Branch])))
+  #?(:clj (:import [org.replikativ.persistent_sorted_set PersistentSortedSet Branch Leaf])))
 
 ;; ============================================================================
 ;; BTSet Address Collection (Recursive)
@@ -54,17 +57,21 @@
 (defn- get-node-addresses
   "Get the child-address array from a BTSet BRANCH node; nil for leaves.
    Branch/leaf is an explicit `instance?` test (no catch); the branch accessor
-   is version-resolved by `branch->addresses`."
+   is version-resolved by `branch->addresses`. Throws for anything else, such as
+   a record of an unknown name: passed over, it would cut off its subtree."
   [node]
-  #?(:clj (when (instance? Branch node)
-            (@branch->addresses node))
-     :cljs (.-addresses ^js node)))
+  (cond
+    (instance? Branch node) #?(:clj (@branch->addresses node) :cljs (.-addresses ^js node))
+    (instance? Leaf node)   nil
+    :else (throw (ex-info "What is stored as an index node is not one."
+                          {:type :datahike.cbor/invalid-node}))))
 
 (defn- walk-node-async
   "Recursively walk a BTSet node and collect child addresses.
    Fetches each node from the store to discover its children's addresses."
   [store node collected]
   (go-try-
+   ;; Without the node: a client also walks the part of a store it has so far.
    (when node
       ;; Branch nodes have addresses array pointing to children
      (when-let [addresses (get-node-addresses node)]
@@ -79,23 +86,14 @@
              (recur (inc i)))))))))
 
 (defn- get-btset-address
-  "Extract root address from a BTSet or deferred index format.
-   Handles both actual PersistentSortedSet/BTSet instances AND
-   deferred format maps {:deferred-type :persistent-sorted-set :address ...}
-   returned by Fressian handlers."
+  "The address of the root node of an index in a head, nil in a database kept in
+   memory, which writes no nodes."
   [btset]
-  (cond
-    ;; Deferred format from Fressian deserialization
-    (and (map? btset) (= (:deferred-type btset) :persistent-sorted-set))
-    (:address btset)
-
-    ;; Actual PersistentSortedSet (CLJ) or BTSet (CLJS)
-    #?(:clj (instance? PersistentSortedSet btset)
-       :cljs true)
-    #?(:clj (.-_address ^PersistentSortedSet btset)
-       :cljs (.-address btset))
-
-    :else nil))
+  (when-not (instance? #?(:clj PersistentSortedSet :cljs BTSet) btset)
+    (throw (ex-info "What a branch head holds as an index is not one."
+                    {:type :datahike.cbor/invalid-node})))
+  #?(:clj  (.-_address ^PersistentSortedSet btset)
+     :cljs (.-address btset)))
 
 (defn- collect-btset-addresses-async
   "Collect all addresses from a BTSet by walking the tree.
