@@ -86,3 +86,14 @@
             "nothing names it now — no reason to replicate it")))
     (d/release conn)
     #?(:clj (d/delete-database cfg) :cljs (<! (d/delete-database cfg)))))
+
+(deftest-async does-not-walk-a-head-without-a-store-header
+  (let [cfg   {:store {:backend :memory :id (rand-uuid)} :schema-flexibility :read}
+        conn  (<! (fresh-conn cfg))
+        store (:store @conn)]
+    (<! (d/transact! conn [{:name "Ada"}]))
+    (<! (k/dissoc store [:header] {:sync? false}))
+    (<! (k/dissoc store :branches {:sync? false}))
+    (is (= :datahike.store/legacy-format (:type (ex-data (<! (w/datahike-walk-fn store {})))))
+        "the head under :main alone shows that the store is not empty")
+    (d/release conn)))
