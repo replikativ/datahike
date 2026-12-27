@@ -705,6 +705,20 @@
             (is (thrown-with-msg? #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo) #"enough"
                                   (fixpoint/solve db rules '(sg 1 ?y) {:stop #(when (neg? (swap! left dec)) (throw (ex-info "enough" {})))})))))))))
 
+(deftest a-constant-that-many-facts-have-does-not-begin-a-rule
+  ;; To go through all that are flagged for each new row would take n * n steps.
+  ;; The run asks whether to stop every 65,536 steps, and a few times a round.
+  (let [n 3000
+        steps (atom 0)
+        rules '[[(walk ?x) [?x :start _]]
+                [(walk ?y) (walk ?x) [?y :flag true] [?x :step ?y]]]]
+    (doseq [cardinality [:db.cardinality/one :db.cardinality/many]
+            :let [db (d/db-with (db/empty-db {:step {:db/cardinality cardinality}})
+                                (for [i (range 1 (inc n))] {:db/id i :start i :flag true :step (inc (mod i n))}))]]
+      (reset! steps 0)
+      (is (= n (count (fixpoint/solve db rules '(walk ?x) {:stop (fn [] (swap! steps inc))}))))
+      (is (> 60 @steps) (str cardinality)))))
+
 (defn- next-number [v] (if (number? v) (inc v) (throw (ex-info "not a number" {:value v}))))
 
 (deftest a-function-gets-only-what-the-rules-let-through

@@ -128,7 +128,11 @@
                  1 (fn [x] (when (attribute? x) [:aevt [x]]))})
        :everything (if (some? a) [:aevt [ref]] [:eavt []])
        :only (fn [i x] (when (and (some? a) (= 1 i)) (same-value x)))
+       :single? (and (some? a) (not (dbu/multival? base a)))
        :estimate estimate
+       :estimate-of (fn [i x] (when (and (some? a) (= 1 i) (some? x) (not (symbol? x)) (not range?))
+                                (binding #?(:clj [] :cljs [estimate/*metadata-only?* true])
+                                  (estimate/estimate-pattern base {:e '?e :a a :v x} {:indexed? (and (contains? base :avet) (dbu/indexing? db a))}))))
        :read (fn [[index components :as where] opts]
                (cond (and range? (nil? opts) (= where [:aevt [ref]]))
                      ;; an index refuses a slice that ends before it starts
@@ -150,15 +154,17 @@
   [db sources attr dicts later? stop]
   (let [[a n src range] (if (vector? attr) attr [attr 2])
         db (if src (get sources src) db)
-        {:keys [parts paths everything only estimate read]}
+        {:keys [parts paths everything only estimate estimate-of single? read]}
         (cond (dbu/db? db) (or (read-datoms db a n (when-not later? range)) (read-rows [] nil n))
               (or (coll? db) #?(:clj (or (instance? java.util.Collection db) (some-> ^Object db .getClass .isArray)) :cljs (array? db))) (read-rows db a n)
               :else (decline "source" src))]
     (k/facts
      dicts
      {:paths (set (keys paths))
+      :single? single?
       :columns (mapv (fn [part dict] (fn [d] (id dict (part d)))) parts dicts)
       :estimate (fn [] (or (estimate) 0))
+      :estimate-of (memoize (fn [i key] (when estimate-of (estimate-of i (k/value (nth dicts i) key)))))
       :later? later?
       :stop stop
       :read (fn [i key opts]
@@ -259,7 +265,8 @@
                            [c i] (least costs todo)
                            best (cond
                                   (nil? i) nil
-                                  (not (pos? (double c))) (when-let [[w order] (after i)] [w (cons (atoms i) order)])
+                                  ;; a function is work as well, for each row that gets to it
+                                  (not (pos? (double c))) (when-let [[w order] (after i)] [(if (= :fn (:op (atoms i))) (+ 1.0 (double w)) w) (cons (atoms i) order)])
                                   ;; what does not add rows can only save work for the others
                                   (<= (double c) 1.0) (then i c)
                                   exact? (second (least first (keep (fn [i] (when-let [c (costs i)] (then i c))) todo)))
@@ -336,7 +343,11 @@
                          ;; a list that only fills a set waits for the others
                          (and (next todo) (not as-written?) passed (nil? carrier) (= 2 (count (:args a))) (= 1 (count cols)) (some #{passed} (:args a)) (not (bound passed))) nil
                          (empty? cols) (max 1.0 (double (k/size r)))
-                         :else (fanout r cols)))))
+                         ;; there can be many for a constant, whatever is usual
+                         :else (or (when (and (= :db (:op a)) (nil? (next cols)))
+                                     (let [i (long (cols 0)) t (nth (:args a) i)]
+                                       (when-not (variable? t) (k/expected r i (id (k/dict-at r i) (:value t))))))
+                                   (fanout r cols))))))
         rest-of (if driver (into (subvec body 0 driver) (subvec body (inc (long driver)))) body)
         order (join-order rest-of (if driver (set (vars-of (nth body driver))) #{}) cost)
         [start order] (cond driver [(nth body driver) order]
