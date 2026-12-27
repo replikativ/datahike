@@ -5226,7 +5226,9 @@
   "Trace a variable through clauses and rule heads. Each pattern use carries the
    source that interprets its slots. An unqualified child inherits its caller.
    What a rule does with its arguments is the same for all callers, so with
-   `:rule-argument-uses` in the context it is worked out once."
+   `:rule-argument-uses` in the context it is worked out once. With `:copies?` a
+   copy `[(identity ?x) ?v]` is used as ?x is. That is right for what clauses
+   produce, but not for an input: an ident given for ?v equals no entity id."
   [db context-in clauses v]
   (let [rules (:rules context-in)
         memo (let [memo (:rule-argument-uses context-in)]
@@ -5309,7 +5311,7 @@
                 (uses source c v)))
             (copied [clause v]
               ;; `[(identity ?x) ?v]`, which a rule head that repeats ?x becomes
-              (when (and (vector? clause) (= 2 (count clause)) (= v (second clause)) (seq? (first clause)))
+              (when (and (:copies? context-in) (vector? clause) (= 2 (count clause)) (= v (second clause)) (seq? (first clause)))
                 (let [[f x & more] (first clause)]
                   (when (and (= 'identity f) (nil? more) (free-var? x) (not= x v)) x))))
             (walk [source clauses v]
@@ -5343,7 +5345,8 @@
             (let [db (get (:sources context) source)
                   uses (into #{} (mapcat (fn [[head & body]]
                                            (let [params (analyze/rule-params head)]
-                                             (scoped-ident-uses db context body (nth params i nil)))))
+                                             ;; a literal is an input, see `:copies?`
+                                             (scoped-ident-uses db (dissoc context :copies? :rule-argument-uses) body (nth params i nil)))))
                              (get (:rules context) rule))
                   roles (into #{} (map second) uses)
                   consumers (into #{} (keep (fn [[src role]]
@@ -5602,7 +5605,7 @@
     (if (and #?@(:cljs [(not (::scope context-in))])
              (not multi-source?) (paired-input-scan? db context-in clauses))
       {:context (assoc context-in :input-pattern-scan? true)}
-      (let [remembering (assoc context-in :rule-argument-uses (volatile! {:db db}))
+      (let [remembering (assoc context-in :rule-argument-uses (volatile! {:db db}) :copies? true)
             slot (planner-slot-requirement db context-in '$ clauses)
             order-sensitive? (or (= :keyword-as-entity slot)
                                  (binding-order-sensitive? db remembering clauses))

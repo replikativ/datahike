@@ -730,6 +730,33 @@
     (binding [resource/*max-intermediate-slots* 200000]
       (is (= (inc n) (count (fixpoint/solve db rules '(has ?o ?f ?v) {})))))))
 
+(deftest a-split-derives-parts-before-what-calls-them
+  ;; three groups of two records, which makes nine parts: more than a small map keeps in order
+  (let [n 25 labels 20
+        link (fn [from to] (for [i (range 1 n)] {from i to (inc i)}))
+        db (d/db-with (db/empty-db {:label {:db/cardinality :db.cardinality/many}})
+                      (concat [{:db/id 1 :a0 1 :b0 1 :c0 1 :label (vec (range labels))}]
+                              (link :afrom :ato) (link :xfrom :xto) (link :bfrom :bto) (link :yfrom :yto) (link :cfrom :cto) (link :zfrom :zto)))
+        rules '[[(p ?a ?b ?c ?h) [?s :a0 ?a] [?s :b0 ?b] [?s :c0 ?c] [?s :label ?h]]
+                [(p ?a ?b ?c ?h) (p ?a2 ?b2 ?c2 ?h)
+                 [?e1 :afrom ?a2] [?e1 :ato ?a1] [?e2 :xfrom ?a1] [?e2 :xto ?a]
+                 [?e3 :bfrom ?b2] [?e3 :bto ?b1] [?e4 :yfrom ?b1] [?e4 :yto ?b]
+                 [?e5 :cfrom ?c2] [?e5 :cto ?c1] [?e6 :zfrom ?c1] [?e6 :zto ?c]]]
+        want (set (for [i (range 1 (inc n) 2) h (range labels)] [i i i h]))]
+    (binding [fixpoint/*trace* (atom nil)]
+      (is (= want (set (map vec (fixpoint/solve db rules '(p ?a ?b ?c ?h) {})))))
+      (is (pos? (:split @fixpoint/*trace*))))))
+
+(deftest a-split-rule-without-the-rule-it-negates
+  (let [db (d/db-with (db/empty-db {:g {:db/cardinality :db.cardinality/many}})
+                      (for [i (range 1 60)] (cond-> {:db/id i :e (inc i) :g [i (+ i 100)]} (#{1 59} i) (assoc :f true))))
+        want (set (for [x (range 1 60) h (range (inc x) 61)] [x h]))]
+    (doseq [negated '[(dead ?x ?c) (dead 1 2)]]
+      (is (= want (set (map vec (fixpoint/solve db ['[(dead ?x ?z) (dead ?x ?z)]
+                                                    '[(p ?x ?h) [?x :e ?h]]
+                                                    ['(p ?x ?h) '[?x :e ?y] '[?x :g ?u] '[?c :f true] (list 'not negated) '(p ?y ?h)]]
+                                                '(p ?x ?h) {}))))))))
+
 (deftest a-question-about-everything-is-not-asked-for-long
   ;; Seeds for all nodes: the run that asks nothing has less to do.
   (let [n 1500

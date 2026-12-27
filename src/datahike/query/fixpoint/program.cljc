@@ -1039,10 +1039,10 @@
                        rules))))
 
 (defn- part
-  "A call of a new rule for `atoms`, which goes to `out`."
+  "A call of a new rule for `atoms`, which goes to `out`, after those it calls."
   [out atoms vs]
   (let [n (gensym "part-")]
-    (vswap! out assoc n [{:head (vec vs) :body (vec atoms)}])
+    (vswap! out conj [n [{:head (vec vs) :body (vec atoms)}]])
     {:op :rule :name n :args (vec vs)}))
 
 (defn- records
@@ -1094,12 +1094,15 @@
                   nil))
         without (fn [a t]
                   (let [others (filterv #(not (identical? a %)) body)
-                        have (into #{} (mapcat binds) others)
+                        ;; a function binds something once it has its arguments
+                        have (loop [have (into #{} (comp (remove #(= :fn (:op %))) (mapcat binds)) others)]
+                               (let [more (into have (comp (filter #(and (= :fn (:op %)) (every? have (variables (:args %))))) (mapcat binds)) others)]
+                                 (if (= more have) have (recur more))))
                         bound? (into have (variables (:args a)))
                         groups (connected others bound?)
                         found (filter #(< 1 (count %)) groups)
                         alone (into [] (comp (remove #(< 1 (count %))) cat) groups)
-                        made (volatile! {})
+                        made (volatile! [])
                         ;; what the group is asked for: all that is mentioned outside of it
                         asked (fn [group]
                                 (let [mine (into #{} (mapcat binds) group)
@@ -1132,7 +1135,7 @@
            (into {} (for [scc (components rules), p scc
                           [n b] (map-indexed vector (rules p))
                           :when (recursive? scc b)
-                          :let [out (volatile! {})
+                          :let [out (volatile! [])
                                 b' (carried out scc (records out b))]
                           :when (seq @out)]
                       [[p n] {:body (:body b') :parts @out}])))))

@@ -1296,4 +1296,11 @@
       (agree '[:find ?b ?n :in $ % ?a :where (same ?a ?b) [?b :name ?n]] [:name "a"])
       (agree '[:find ?b :in $ % ?a :where (reach ?a ?b)] :the/c)
       (agree '[:find ?b ?n :in $ % [?a ...] :where (reach ?a ?b) [?b :name ?n]] [:the/c 1 [:name "b"]])
-      (agree '[:find ?k ?n :in $ % :where [_ :kind ?k] (same ?k ?l) [?l :name ?n]]))))
+      (agree '[:find ?k ?n :in $ % :where [_ :kind ?k] (same ?k ?l) [?l :name ?n]])
+      ;; `(identity 3)` is not `:the/c`
+      (doseq [b [:the/c [:name "a"] 3]]
+        (agree '[:find ?a :in $ % ?b :where (reach ?a ?b)] b)
+        (agree '[:find ?a ?n :in $ % ?b :where (reach ?a ?b) [?b :name ?n]] b)
+        (agree '[:find ?a ?b :in $ % ?b :where [?a :name _] [(identity ?a) ?b]] b)
+        (agree '[:find ?a :in $ % ?c :where (edge ?a ?b) [(identity ?b) ?c]] b))
+      (agree '[:find ?a :in $ % :where (reach ?a :the/c)]))))
