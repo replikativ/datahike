@@ -693,6 +693,13 @@
             (do (set! full true) (set! n (if (nil? rows) m (.size rows))))
             (do (set! spent (+ spent seek-cost m)) (let [^Bits b (aget known col)] (.add b key))))
           nil))
+  ;; How many to expect for a key before any was read
+  (^double unread [_ ^long col] (double (min n (if (and (zero? col) (:single? source)) 1 4))))
+  ;; How many facts have `key` in column `col`? Counted if they were read, else estimated.
+  (expected [_ ^long col ^long key]
+            (if (and (nil? rows) (or full (let [^Bits b (aget known col)] (.has b key))))
+              (let [^Runs side (if (zero? col) fwd rev)] (.length side key))
+              (when-let [f (:estimate-of source)] (f col key))))
   ;; read what was asked for, or make sure that this key was read
   (load [this ^long col ^long key] (.take this col key ((:read source) (when-not (neg? col) col) key nil)))
   (fetched [_] (set! asked nil))
@@ -710,10 +717,12 @@
 
 (defn facts
   "Facts read from the database as they are needed. `estimate` answers how many
-   there are, and `(read i key opts)` those that have `key` in column `i`, one of
+   there are, `(estimate-of i key)` how many have `key` in column `i` or nil, and
+   `(read i key opts)` those that have `key` in column `i`, one of
    `paths`, or all of them for nil. Of those it takes the ones that `(only i key)`
    accepts, if that is a function. `columns` make ids of them. With `later?` they
-   can only be read by `fetch!`."
+   can only be read by `fetch!`. With `single?` a key of the first column has one
+   fact at most."
   [dicts {:keys [estimate] :as source}]
   (let [k (count dicts)]
     (Facts. source (vec dicts) k (when (not= 2 k) (relation dicts)) (runs 64) (runs 64) (int-list) (object-array (repeatedly k bits)) (long (estimate)) 0 false nil)))
@@ -734,6 +743,7 @@
 
 ;; ----------------------------------------------------------------- relations
 
+(defn expected "How many facts have `key` in column `col`, if there is a way to tell." [^Facts r col key] (.expected r (long col) (long key)))
 (defn- facts? [r] (instance? Facts r))
 (defn- sets? [r] (instance? Sets r))
 (defn best? [r] (instance? Best r))
@@ -785,7 +795,7 @@
                 (cond (empty? places) (max 0.1 (/ n (max 1 (dict-size (dict-at r ec)))))
                       (nil? (.keyRows r)) per
                       :else (max 0.1 (* (if (= (count places) (alength (.keyColumns r))) 1.0 (double (fanout (.keyRows r) places))) (if e? 0.5 per)))))
-    (and (facts? r) (= 2 (arity r))) (let [^Runs x (.side ^Facts r (long (first cols)))] (if (zero? (.distinct x)) (min (size r) 4) (per-key x)))
+    (and (facts? r) (= 2 (arity r))) (let [^Runs x (.side ^Facts r (long (first cols)))] (if (zero? (.distinct x)) (.unread ^Facts r (long (first cols))) (per-key x)))
     :else (let [^Rows rows (if (facts? r) (.table ^Facts r) r) ^Index x (.knownIndex rows cols)]
             (cond (and x (< 0.0 (per-key (.found x)))) (per-key (.found x))
                   (facts? r) (min (size r) 4)

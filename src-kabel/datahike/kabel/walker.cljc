@@ -246,7 +246,7 @@
          header (<?- (sh/read-header store {:sync? false}))
          _ (if header
              (sh/check-header! header)
-             (when (and (<?- (sh/legacy-store? store nil {:sync? false}))
+             (when (and (<?- (sh/legacy-store? store c/main-branch {:sync? false}))
                         (not (sh/legacy-store-allowed?)))
                (throw (sh/legacy-store-error nil))))
          ;; A 0.8 store calls its main branch :db.
