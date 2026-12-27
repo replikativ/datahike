@@ -1008,7 +1008,7 @@
         ;; columns AND scalar consts, matching the base engine's ctx-bound-vars;
         ;; it excludes $/% and fn-outputs. Group DP order is independent of this
         ;; seed, which only affects non-group op readiness.)
-        ordered-ops (plan/order-plan-ops all-ops bound-vars db)
+        ordered-ops (plan/order-plan-ops all-ops bound-vars db *scalar-input-vars*)
 
         ;; ---------------------------------------------------------------
         ;; Step 6: Detect inter-group value joins
