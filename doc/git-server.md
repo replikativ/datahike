@@ -88,3 +88,41 @@ Common questions need no Datalog. `/git/notes/-/uses?name=…` and others answer
 JSON, for scripts and CI: what a branch affects, which tests to run for it, and which
 mistakes it adds to Clojure code, like text from a request in an SQL statement. See
 Geschichte's [server](https://github.com/replikativ/geschichte/blob/main/doc/server.md).
+
+## Office files
+
+Files of Word, Excel, PowerPoint and LibreOffice are read into the same index: the cells
+and formulas of a workbook, the sections of a document, the slides of a presentation.
+So the server can tell where a number comes from:
+
+```console
+$ curl -H "Authorization: token $TOKEN" \
+    'http://127.0.0.1:4444/git/office/-/history?name=budget.xlsx%23Budget!B3'
+[{"name": "Budget!B2", "before": null, "after": "20",
+  "author": "Ada <ada@example.org>", "message": "Budget", …},
+ {"name": "Budget!B3", "before": "20", "after": "25",
+  "author": "Grace <grace@example.org>", "message": "Dearer ink", …}]
+```
+
+The second commit also inserted a row, so the cell was called `B2` before. `uses` has the
+formulas that need a cell, and `diff` the cells, formulas and sections that a commit
+changed. In Datalog, all versions of a section and who wrote them:
+
+```clojure
+(d/q '[:find ?time ?author ?text
+       :in $ ?name
+       :where
+       [?form :code.form/defines ?name]
+       [?form :code.form/text ?text]
+       [?change :code.change/added ?form]
+       [?change :code.change/commit ?commit]
+       [?commit :geschichte.commit/time ?time]
+       [?commit :geschichte.commit/author ?author]]
+     @office "report.docx#Scope")
+```
+
+The author is whoever made the commit; tracked changes in a document do not count. The
+smallest part of a document is a section. A file that was renamed begins a new history.
+Styles, pictures and macros are not read, and `.doc`, `.xls` and `.ppt` not at all. Of a
+workbook with more than 5,000 cells the index has only the formulas and text. See
+[Office documents](https://github.com/replikativ/geschichte/blob/main/doc/code-search.md#office-documents).
