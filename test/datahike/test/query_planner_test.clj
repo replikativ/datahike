@@ -8,7 +8,8 @@
    [datahike.db :as db]
    [datahike.query :as q]
    [datahike.array :as arr]
-   [datahike.query.execute :as ex]))
+   [datahike.query.execute :as ex]
+   [datahike.query.resource :as resource]))
 
 ;; ---------------------------------------------------------------------------
 ;; Test infrastructure
@@ -1304,3 +1305,17 @@
         (agree '[:find ?a ?b :in $ % ?b :where [?a :name _] [(identity ?a) ?b]] b)
         (agree '[:find ?a :in $ % ?c :where (edge ?a ?b) [(identity ?b) ?c]] b))
       (agree '[:find ?a :in $ % :where (reach ?a :the/c)]))))
+
+(deftest scans-that-share-one-value-are-not-crossed
+  ;; `?k` has one value, so it does not connect the scans of ?a and ?b. Side by side
+  ;; they are 2,250,000 rows; through the rule there are never more than 1,500.
+  (let [n 1500
+        db (d/db-with (db/empty-db {:from {:db/valueType :db.type/ref} :kind {:db/valueType :db.type/ref}})
+                      (cons {:db/id 1 :name "k"} (for [i (range 2 (+ 2 n))] {:db/id i :kind 1 :from (inc i)})))
+        rules '[[(back ?b ?a) [?b :from ?a]] [(back ?b ?a) [?b :over ?a]]]]
+    (binding [resource/*max-intermediate-slots* 200000]
+      (doseq [[query & args] '[[[:find ?a ?b :in $ % ?k :where (back ?b ?a) [?a :kind ?k] [?b :kind ?k]] 1]
+                               [[:find ?a ?b :in $ % :where (back ?b ?a) [?a :kind 1] [?b :kind 1]]]
+                               [[:find ?a ?b :in $ % :where [?k :name "k"] (back ?b ?a) [?a :kind ?k] [?b :kind ?k]]]
+                               [[:find ?a ?b :in $ % ?k :where (or [?b :from ?a] [?b :over ?a]) [?a :kind ?k] [?b :kind ?k]] 1]]]
+        (is (= (dec n) (count (apply d/q query db rules args))) (str query))))))

@@ -18,6 +18,10 @@ When something is added, it's typically marked *Experimental*. When the API cont
   rows got as much time as the one for everything. The call graph of a Clojure project
   with 97,000 lines takes 3.3 seconds instead of 27, with a twelfth of the rows in
   memory. (0.8.NNNN, [#1339])
+- **Clauses that only share one value are no longer joined with each other first** — in
+  `(back ?b ?a) [?a :kind ?k] [?b :kind ?k]` with an input or a single row for `?k`, all
+  pairs of `?a` and `?b` were made before the rule selected among them. With 4,000 of each
+  that took half a minute instead of 40 milliseconds. (0.8.NNNN, [#1339])
 - **Dates after the year 9999 can be exported** — `export-db` and `export-graph-dump` failed
   with `:boring/unrepresentable-date` when a value was a date before the year 0 or
   after 9999, such as `(Date. Long/MAX_VALUE)` for "forever". A dump writes such a date
