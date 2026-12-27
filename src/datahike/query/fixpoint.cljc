@@ -128,7 +128,11 @@
                  1 (fn [x] (when (attribute? x) [:aevt [x]]))})
        :everything (if (some? a) [:aevt [ref]] [:eavt []])
        :only (fn [i x] (when (and (some? a) (= 1 i)) (same-value x)))
+       :single? (and (some? a) (not (dbu/multival? base a)))
        :estimate estimate
+       :estimate-of (fn [i x] (when (and (some? a) (= 1 i) (some? x) (not (symbol? x)) (not range?))
+                                (binding #?(:clj [] :cljs [estimate/*metadata-only?* true])
+                                  (estimate/estimate-pattern base {:e '?e :a a :v x} {:indexed? (and (contains? base :avet) (dbu/indexing? db a))}))))
        :read (fn [[index components :as where] opts]
                (cond (and range? (nil? opts) (= where [:aevt [ref]]))
                      ;; an index refuses a slice that ends before it starts
@@ -150,15 +154,17 @@
   [db sources attr dicts later? stop]
   (let [[a n src range] (if (vector? attr) attr [attr 2])
         db (if src (get sources src) db)
-        {:keys [parts paths everything only estimate read]}
+        {:keys [parts paths everything only estimate estimate-of single? read]}
         (cond (dbu/db? db) (or (read-datoms db a n (when-not later? range)) (read-rows [] nil n))
               (or (coll? db) #?(:clj (or (instance? java.util.Collection db) (some-> ^Object db .getClass .isArray)) :cljs (array? db))) (read-rows db a n)
               :else (decline "source" src))]
     (k/facts
      dicts
      {:paths (set (keys paths))
+      :single? single?
       :columns (mapv (fn [part dict] (fn [d] (id dict (part d)))) parts dicts)
       :estimate (fn [] (or (estimate) 0))
+      :estimate-of (memoize (fn [i key] (when estimate-of (estimate-of i (k/value (nth dicts i) key)))))
       :later? later?
       :stop stop
       :read (fn [i key opts]
@@ -259,7 +265,8 @@
                            [c i] (least costs todo)
                            best (cond
                                   (nil? i) nil
-                                  (not (pos? (double c))) (when-let [[w order] (after i)] [w (cons (atoms i) order)])
+                                  ;; a function is work as well, for each row that gets to it
+                                  (not (pos? (double c))) (when-let [[w order] (after i)] [(if (= :fn (:op (atoms i))) (+ 1.0 (double w)) w) (cons (atoms i) order)])
                                   ;; what does not add rows can only save work for the others
                                   (<= (double c) 1.0) (then i c)
                                   exact? (second (least first (keep (fn [i] (when-let [c (costs i)] (then i c))) todo)))
@@ -336,7 +343,11 @@
                          ;; a list that only fills a set waits for the others
                          (and (next todo) (not as-written?) passed (nil? carrier) (= 2 (count (:args a))) (= 1 (count cols)) (some #{passed} (:args a)) (not (bound passed))) nil
                          (empty? cols) (max 1.0 (double (k/size r)))
-                         :else (fanout r cols)))))
+                         ;; there can be many for a constant, whatever is usual
+                         :else (or (when (and (= :db (:op a)) (nil? (next cols)))
+                                     (let [i (long (cols 0)) t (nth (:args a) i)]
+                                       (when-not (variable? t) (k/expected r i (id (k/dict-at r i) (:value t))))))
+                                   (fanout r cols))))))
         rest-of (if driver (into (subvec body 0 driver) (subvec body (inc (long driver)))) body)
         order (join-order rest-of (if driver (set (vars-of (nth body driver))) #{}) cost)
         [start order] (cond driver [(nth body driver) order]
@@ -451,7 +462,7 @@
 (defn- start
   "A run of the program: `:todo` holds the tasks left, `:attrs` the attributes
    in use, `:result` answers the goal's relation once no task is left."
-  [db {:keys [rules goal facts splits open best folds] :as prog} {:keys [resolve-fn sources stop dense? progress read-opts most-slots as-written?] :or {stop (fn []) dense? true}}]
+  [db {:keys [rules goal facts splits open best folds] :as prog} {:keys [resolve-fn sources stop dense? progress read-opts most-slots rival as-written?] :or {stop (fn []) dense? true}}]
 
   (let [noting (if as-written? identity noting)
         dict-of (numberings prog)
@@ -479,7 +490,8 @@
                ([] (check 0))
                ([more]
                 (stop)
-                (when most-slots (when (< most-slots (slots more)) (decline "too many rows")))
+                (when most-slots
+                  (let [n (slots more)] (when (or (< (* 4 most-slots) n) (and (< most-slots n) (< (* 2 (rival)) n))) (decline "too many rows"))))
                 (when limit
                   ;; an asynchronous run continues outside the caller's bindings
                   (binding [resource/*max-intermediate-slots* limit]
@@ -539,7 +551,8 @@
                        (let [now (bucket r) [then x] (@plans v)]
                          (if (= now then) x (let [x (compile-rule env r (@rels p) i)] (vswap! plans assoc v [now x]) x))))
                 ;; --- changing over to a split body
-                reads (fn [parts] (for [[_ [b]] parts, a (:body b) :when (read-ops (:op a)) :when (or (= :db (:op a)) (not (contains? parts (:name a))))] a))
+                reads (fn [parts] (let [names (into #{} (map first) parts)]
+                                    (for [[_ [b]] parts, a (:body b) :when (read-ops (:op a)) :when (or (= :db (:op a)) (not (names (:name a))))] a)))
                 waiting (volatile! (into {} (for [[p n :as r] all :let [x (splits [p n])] :when (and x (recursive? r))]
                                               [r (assoc x :read 0 :cost (reduce + (map (comp k/size rel-of) (reads (:parts x)))))])))
                 derive-parts
@@ -562,7 +575,7 @@
                                      (doseq [[q b] (filterv (fn [[_ [b]]] (some in? (:body b))) parts) :let [b (first b)]]
                                        (vswap! mine conj q)
                                        (vswap! variants into (variants-of [q 0 (clean b)])))
-                                     (vswap! changes conj [r [p n (assoc b :body body)]]))]))))))
+                                     (vswap! changes conj [r [p n (clean (assoc b :body body))]]))]))))))
                 round
                 (fn round []
                   (when (some #(pos? (k/delta (@rels %))) @mine)
@@ -589,7 +602,7 @@
         (doseq [row rows] (k/add! r (k/int-row (map given dicts row)) regs))
         (when-not (contains? rules p) (k/advance! r))))
     (apply next! (for [scc (program/components rules) :when (some @rels scc)] #(stratum scc)))
-    {:todo todo :attrs attrs
+    {:todo todo :attrs attrs :slots (fn [] (slots 0))
      ;; how many facts there are to read
      :facts (fn [] (transduce (comp (mapcat val) (mapcat :body) (map #(if (= :not (:op %)) (:atom %) %)) (filter #(= :db (:op %))) (map :attr) (distinct)
                                     (map (comp k/size attr))) + 0 rules))
@@ -632,7 +645,8 @@
    nanoseconds: at least, and for each fact there is." [5e7 1e3])
 
 (def ^:private most-slots
-  "How many ids a full run may hold that nobody has asked for."
+  "How many ids a full run may hold that nobody has asked for, if the run beside it
+   does not hold half as many. Four times as many are too much in any case."
   #?(:clj (quot (.maxMemory (Runtime/getRuntime)) 40) :cljs 2e7))
 
 (def ^:private paused (ex-info "The time of this run is over" {}))
@@ -684,9 +698,22 @@
                                      (recur spent nil 0.0))
             :else (recur (+ spent (max 1.0 (go! run (- other-spent spent) (- (* 2.0 (max other-spent 1e6)) spent)))) other other-spent)))))
 
+(defn- broad?
+  "Do the rows that a call is given ask for so much that a full run is likely less work?"
+  [run {:keys [seeds]}]
+  (let [n (reduce max 0 (map (comp count second) seeds))]
+    (and (< 1000 n) (< ((:facts run)) (* 10 n)))))
+
+(defn- handicap
+  "The same run for a race in which its time counts `k` times."
+  [k run]
+  (update run :go! (fn [go!] (fn [enough most] (* (double k) (double (go! (/ (double enough) k) (/ (double most) k))))))))
+
 (defn evaluate [db {:keys [full] :as prog} opts]
   (if full
-    ((:result (race (racer db prog opts) full #(racer db % (assoc opts :most-slots most-slots)))))
+    (let [run (racer db prog opts)
+          run (if (broad? run opts) (handicap 8 run) run)]
+      ((:result (race run full #(racer db % (assoc opts :most-slots most-slots :rival (:slots run)))))))
     (loop [prog prog]
       (let [run (start db prog opts)]
         (while (seq @(:todo run)) (advance-run run))
