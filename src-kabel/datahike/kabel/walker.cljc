@@ -245,7 +245,7 @@
          header (<?- (sh/read-header store {:sync? false}))
          _ (if header
              (sh/check-header! header)
-             (when (<?- (sh/legacy-store? store nil {:sync? false}))
+             (when (<?- (sh/legacy-store? store c/main-branch {:sync? false}))
                (throw (sh/legacy-store-error nil))))
          main c/main-branch
          ;; Read the branch set, falling back to the main branch if absent so a
