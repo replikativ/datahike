@@ -82,9 +82,6 @@
 (throw cfg)
 
 (go
-  (def test-connected (<! (ds/empty-store (assoc (:store cfg) :opts {:sync? false})))))
-
-(go
   (def conn (<! (d/connect cfg {:sync? false}))))
 
 

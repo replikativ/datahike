@@ -16,6 +16,7 @@
       (let [notification {:datom (dd/datom 100 :value (byte-array [1 2 3]) 42)
                           :added? true :value-hash (random-uuid)
                           :tx-meta {:db/txInstant (java.util.Date. 1234)
+                                    :until (java.util.Date. Long/MAX_VALUE)
                                     :tuple [(float-array [1 2]) :tag]}}
             b (journal/append! a [notification])
             c (journal/append! b [{:second true}])
@@ -28,6 +29,7 @@
         (is (= (:value-hash notification) (:value-hash first-value)))
         (is (= (get-in notification [:tx-meta :db/txInstant])
                (get-in first-value [:tx-meta :db/txInstant])))
+        (is (= (java.util.Date. Long/MAX_VALUE) (get-in first-value [:tx-meta :until])))
         (is (arr/a= (get-in notification [:tx-meta :tuple 0])
                     (get-in first-value [:tx-meta :tuple 0])))
         (is (= :stopped (journal/reduce-journal c (fn [_ _] (reduced :stopped)) nil)))

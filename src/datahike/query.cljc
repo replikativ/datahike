@@ -5307,8 +5307,20 @@
               (if (analyze/branch-group? c)
                 (walk source c v)
                 (uses source c v)))
+            (copied [clause v]
+              ;; `[(identity ?x) ?v]`, which a rule head that repeats ?x becomes
+              (when (and (vector? clause) (= 2 (count clause)) (= v (second clause)))
+                (let [[f x & more :as call] (first clause)]
+                  (when (and (seq? call) (= 'identity f) (nil? more) (free-var? x) (not= x v)) x))))
             (walk [source clauses v]
-              (into #{} (mapcat #(uses source % v)) clauses))]
+              (let [clause (some #(when (copied % v) %) clauses)
+                    others (when clause (remove #{clause} clauses))
+                    ;; A copy has the representation of what it copies, if the
+                    ;; same scope tells that one.
+                    original (when clause (into #{} (mapcat #(uses source % (copied clause v))) others))]
+                (if (some (comp #{:entity :attribute :value-slot} second) original)
+                  (into original (mapcat #(uses source % v)) others)
+                  (into #{} (mapcat #(uses source % v)) clauses))))]
       (follow (walk nil clauses v)))))
 
 (defn- ident-uses

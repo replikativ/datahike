@@ -2,6 +2,7 @@
   "Dual-execution correctness tests: compiled engine vs legacy engine.
    For every test case, runs through both engines and asserts identical results."
   (:require
+   [clojure.string :as str]
    [clojure.test :refer [is are deftest testing]]
    [datahike.api :as d]
    [datahike.db :as db]
@@ -1266,3 +1267,33 @@
                (d/q '[:find ?a ?b :in $ $other %
                       :where (r 1 ?a) ($other r 1 ?b)]
                     primary other rules)))))))
+
+(deftest a-rule-head-that-repeats-a-variable-is-planned
+  (let [ref-attr {:db/valueType :db.type/ref :db/cardinality :db.cardinality/many}
+        db (d/db-with (db/empty-db {:next ref-attr :name {:db/unique :db.unique/identity}})
+                      [{:db/id 1 :name "a" :next 2 :kind :x} {:db/id 2 :name "b" :next 3 :score 3}
+                       {:db/id 3 :name "c" :next 1 :db/ident :the/c} {:db/id 4 :name "d" :score 1}])
+        rules '[[(reach ?a ?a) [?a :name _]]
+                [(reach ?a ?b) [?a :next ?m] (reach ?m ?b)]
+                [(edge ?a ?a) [?s :next ?a] [?a :next ?s]]
+                [(edge ?a ?b) [?a :next ?b]]
+                [(scored ?s ?s) [_ :score ?s]]
+                [(same ?x ?x) [(some? ?x)]]]
+        agree (fn [query & args] (assert-engines-agree db query (into [rules] args)))]
+    (testing "also where a scan uses what it answers"
+      (doseq [query '[[:find ?m ?n :in $ % :where (reach ?a ?b) [?a :name ?m] [?b :name ?n]]
+                      [:find ?n :in $ % :where [?a :name "a"] (reach ?a ?b) [?b :name ?n]]
+                      [:find ?m ?n :in $ % :where [?a :name ?m] (edge ?a ?b) [?b :name ?n]]
+                      [:find ?s ?n :in $ % :where (scored ?s ?t) [?t :name ?n]]]]
+        (is (str/includes? (str (d/explain query db rules)) "engine: planned") (pr-str query))
+        (agree query)))
+    (is (= #{["a"] ["b"] ["c"]} (d/q '[:find ?n :in $ % :where [?a :name "a"] (reach ?a ?b) [?b :name ?n]] db rules)))
+    (testing "with values that stand for an entity"
+      (agree '[:find ?n :in $ % ?a :where (reach ?a ?b) [?b :name ?n]] :the/c)
+      (agree '[:find ?b ?n :in $ % ?a :where (reach ?a ?b) [?b :name ?n]] :the/c)
+      (agree '[:find ?b ?n :in $ % ?a :where (reach ?a ?b) [?b :name ?n]] [:name "a"])
+      (agree '[:find ?b ?n :in $ % ?a :where (same ?a ?b) [?b :name ?n]] :the/c)
+      (agree '[:find ?b ?n :in $ % ?a :where (same ?a ?b) [?b :name ?n]] [:name "a"])
+      (agree '[:find ?b :in $ % ?a :where (reach ?a ?b)] :the/c)
+      (agree '[:find ?b ?n :in $ % [?a ...] :where (reach ?a ?b) [?b :name ?n]] [:the/c 1 [:name "b"]])
+      (agree '[:find ?k ?n :in $ % :where [_ :kind ?k] (same ?k ?l) [?l :name ?n]]))))

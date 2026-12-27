@@ -40,13 +40,14 @@
     (fn [directory]
       (let [records [[3 :value (byte-array [1 2 3]) 10 true]
                      [2 :value (float-array [1.0 2.0]) 10 false]
-                     [1 :value [(double-array [3.0]) :tuple] 10 true]]
+                     [1 :value [(double-array [3.0]) (java.util.Date. Long/MAX_VALUE)] 10 true]]
             result (sort/reduce-sorted! records #(compare (first %1) (first %2))
                                         {:directory directory :window-bytes 512 :fan-in 2} conj [])]
         (is (= [1 2 3] (mapv first result)))
         (is (= [1 2 3] (vec (nth (nth result 2) 2))))
         (is (= [1.0 2.0] (vec (nth (nth result 1) 2))))
-        (is (= [3.0] (vec (first (nth (first result) 2)))))))))
+        (is (= [3.0] (vec (first (nth (first result) 2)))))
+        (is (= (java.util.Date. Long/MAX_VALUE) (second (nth (first result) 2))))))))
 
 (deftest resource-scope-covers-early-exit-and-exceptions
   (doseq [consumer [(fn [rs] (first rs))
