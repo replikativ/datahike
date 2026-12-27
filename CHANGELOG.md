@@ -10,7 +10,7 @@ When something is added, it's typically marked *Experimental*. When the API cont
   that joined what `[(reach ?a ?a) …]` answers with a pattern ran on the relational
   engine, without the new recursion. For the call graph of a Clojure project that meant
   more than six minutes instead of two seconds. Queries over many rules also plan
-  faster: what a rule does with its arguments is worked out once. (0.8.NNNN, [#PR])
+  faster: what a rule does with its arguments is worked out once. (0.8.NNNN, [#1339])
 - **Dates after the year 9999 can be exported** — `export-db` and `export-graph-dump` failed
   with `:boring/unrepresentable-date` when a value was a date before the year 0 or
   after 9999, such as `(Date. Long/MAX_VALUE)` for "forever". A dump writes such a date
@@ -2321,6 +2321,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1332]: https://github.com/replikativ/datahike/pull/1332
 [#1331]: https://github.com/replikativ/datahike/pull/1331
 [#1334]: https://github.com/replikativ/datahike/pull/1334
+[#1339]: https://github.com/replikativ/datahike/pull/1339
 [#1330]: https://github.com/replikativ/datahike/pull/1330
 [#1299]: https://github.com/replikativ/datahike/pull/1299
 [#1298]: https://github.com/replikativ/datahike/pull/1298
