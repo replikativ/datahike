@@ -5161,16 +5161,103 @@
      ctx op
      (mapv #(or-branch-rel (execute-plan % limited-ctx db) vars) (:branches op)))))
 
-(defn- negation-input [ctx op]
+(defn- existence
+  "How to answer a negation row by row. Whether a row is excluded depends on its
+   values for `:link`, which the body reads, and on `:residual`, predicates that
+   compare the body with other values of the row. So the body has to be evaluated
+   once for each distinct link, and the predicates until one match is found.
+   Joining the body with all rows instead takes quadratic time and memory for
+   \"there is no other one with the same key\".
+   nil if every column is a link: then the body is evaluated with the rows."
+  [columns width ops]
+  (let [reads (fn [ops] (into #{} (comp (mapcat :vars) (filter #(contains? columns %)))
+                              (plan/relation-ops ops false)))
+        read (reads (remove #(= :predicate (:op %)) ops))
+        ;; A predicate in front of a function may be there to protect it.
+        guarded (count (drop-while #(not (contains? #{:function ::read-binding} (:op %))) (rseq ops)))
+        residual? (fn [i op]
+                    (and (= :predicate (:op op)) (>= i guarded)
+                         (some #(and (contains? columns %) (not (contains? read %))) (:vars op))))
+        {residual true body false} (group-by #(boolean (residual? (first %) (second %)))
+                                             (map-indexed vector ops))
+        body (mapv second body)
+        link (reads body)]
+    (when (and (seq body) (or (seq residual) (< (count link) width)))
+      {:link link :residual (mapv second residual) :body body})))
+
+(defn- negation-input
+  "The rows to constrain, `:seed` and `:sub-plan` to evaluate the body with, and
+   `:existence` if that isn't to be joined with all the rows."
+  [ctx op]
   ;; Even an all-constant query starts with one empty row to constrain.
   (let [outer (if (seq (:rels ctx)) (reduce rel/hash-join (:rels ctx)) (rel/unit-rel))
-        seed (assoc ctx :rels [outer])]
-    [outer (if (= :not-join (:op op)) (rel/limit-context seed (:join-vars op)) seed)]))
+        seed (assoc ctx :rels [outer])
+        seed (if (= :not-join (:op op)) (rel/limit-context seed (:join-vars op)) seed)
+        sub-plan (:sub-plan op)
+        rows (first (:rels seed))
+        ;; Steps are a vector, see `async-steps`.
+        ops (if (map? sub-plan)
+              (when-not (or (:has-passthrough? sub-plan) (:ordered-stages sub-plan))
+                (vec (plan/relation-ops (:ops sub-plan) true)))
+              sub-plan)
+        {:keys [link body] :as existence}
+        (when (and rows (seq ops))
+          (existence (:attrs rows) (count (:attrs outer)) ops))]
+    (if existence
+      {:outer outer
+       :rows rows
+       :existence existence
+       :seed (assoc seed :rels [(if-let [links (rel/limit-rel rows link)]
+                                  (rel/distinct-rel links)
+                                  (if (seq (:tuples rows)) (rel/unit-rel) (rel/->Relation {} [])))])
+       :sub-plan (if (map? sub-plan) (assoc sub-plan :ops body) body)}
+      {:outer outer :seed seed :sub-plan sub-plan})))
 
-(defn- finish-negation [ctx op join-rel neg-ctx]
-  (if (= :not (:op op))
+(defn- without-matches
+  "The rows for which the body has no match, see `existence`."
+  [{:keys [outer rows] {:keys [link residual]} :existence} neg-ctx]
+  (let [rels (:rels neg-ctx)
+        wanted (into link (mapcat :vars) residual)
+        projected (fn [{:keys [attrs] :as rel}]
+                    (when-let [limited (rel/limit-rel rel wanted)]
+                      (if (= (count attrs) (count (:attrs limited))) limited (rel/distinct-rel limited))))]
+    (if (or (empty? rels) (some #(empty? (:tuples %)) rels))
+      outer
+      (let [{:keys [attrs tuples]} (or (reduce (fn [a b] (if a (rel/hash-join a b) b)) nil (keep projected rels))
+                                       (rel/unit-rel))
+            link (filterv #(contains? attrs %) link)
+            key-of (fn [attrs] (rel/tuple-key-fn (map #(rel/getter-fn attrs %) link)))
+            matches (rel/hash-attrs (key-of attrs) tuples (count link))
+            compared (into #{} (mapcat :vars) residual)
+            of-body (filterv #(contains? attrs %) compared)
+            of-row (filterv #(and (contains? (:attrs rows) %) (not (contains? attrs %))) compared)
+            row-idxs (to-array (map (:attrs rows) of-row))
+            body-idxs (to-array (map attrs of-body))
+            tuple-pred #?(:clj legacy/tuple-pred :cljs (rel/get-legacy-fn :tuple-pred))
+            context (update neg-ctx :rels conj rows)
+            columns (zipmap (into of-row of-body) (range))
+            holds? (mapv #(tuple-pred context columns (:clause %)) residual)
+            row-key (key-of (:attrs rows))]
+        (assoc outer :tuples
+               (filterv (fn [row]
+                          (let [found (get matches (row-key row))]
+                            (not (if (seq holds?)
+                                   (some (fn [match]
+                                           (let [both (rel/join-tuples row row-idxs match body-idxs)]
+                                             (every? #(% both) holds?)))
+                                         found)
+                                   (seq found)))))
+                        (:tuples outer)))))))
+
+(defn- finish-negation [ctx op {join-rel :outer :keys [existence] :as input} neg-ctx]
+  (cond
+    existence
+    (assoc ctx :rels [(without-matches input neg-ctx)])
+
+    (= :not (:op op))
     (let [matches (when (seq (:rels neg-ctx)) (reduce rel/hash-join (:rels neg-ctx)))]
       (assoc ctx :rels [(if matches (rel/subtract-rel join-rel matches) join-rel)]))
+    :else
     (let [join-vars (:join-vars op)
           neg-rels (:rels neg-ctx)
           ;; Satisfiability is decided on the FULL negation, before projecting
@@ -5202,8 +5289,8 @@
         :else (assoc ctx :rels [join-rel])))))
 
 (defn- execute-not [db op ctx]
-  (let [[outer seed] (negation-input ctx op)]
-    (finish-negation ctx op outer (execute-plan (:sub-plan op) seed db))))
+  (let [{:keys [seed sub-plan] :as input} (negation-input ctx op)]
+    (finish-negation ctx op input (execute-plan sub-plan seed db))))
 
 ;; ---------------------------------------------------------------------------
 ;; Recursive rule execution
@@ -5866,9 +5953,9 @@
                       (within combine-or-branches ctx op outcomes))
 
                     (:not :not-join)
-                    (let [[outer seed] (within negation-input ctx op)
-                          result (await (run-steps (:sub-plan op) seed source nil))]
-                      (within finish-negation ctx op outer result))
+                    (let [{:keys [seed sub-plan] :as input} (within negation-input ctx op)
+                          result (await (run-steps sub-plan seed source nil))]
+                      (within finish-negation ctx op input result))
 
                     :function (within bind-by-fn-strict ctx (:clause op))
                     ::read-binding (await (within bind-by-fn-strict ctx (:clause op)))

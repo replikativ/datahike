@@ -6,6 +6,7 @@
    #?(:cljs [datahike.cljs :refer [Throwable]])
    [datahike.db :as db]
    [datahike.query :as dq]
+   [datahike.query.resource :as resource]
    [datahike.test.core-test]))
 
 (def test-db
@@ -860,3 +861,68 @@
             (is (= #{[2]} (d/q query db :age)))
             (is (= #{} (d/q query db :weight)))
             (is (= #{[1] [2]} (d/q query db :height)))))))))
+
+(deftest test-not-compared-with-the-row
+  ;; What a negation compares with the row must not change what it means,
+  ;; wherever in the body the comparison is.
+  (let [db (d/db-with (db/empty-db {:tag {:db/cardinality :db.cardinality/many}})
+                      (for [i (range 1 41)]
+                        (cond-> {:db/id i :group (mod i 7) :at (mod (* i 13) 11)}
+                          (zero? (mod i 3)) (assoc :name (str "n" (mod i 4)))
+                          (zero? (mod i 5)) (assoc :done true :tag [(mod i 2) (mod i 3)]))))
+        rows '[[?e :group ?g] [?e :at ?t]]]
+    (doseq [negation '[;; no other one, the latest, the latest with ties decided
+                       (not-join [?e ?g] [?o :group ?g] [(not= ?o ?e)])
+                       (not-join [?g ?t] [?o :group ?g] [?o :at ?u] [(> ?u ?t)])
+                       (not-join [?e ?g ?t] [?o :group ?g] [?o :at ?u] [(>= ?u ?t)] [(not= ?o ?e)])
+                       (not [?o :group ?g] [?o :at ?u] [(> ?u ?t)])
+                       ;; the comparison isn't last
+                       (not-join [?e ?g] [?o :group ?g] [(> ?o ?e)] [?o :done true] [?o :tag ?tag])
+                       (not-join [?t ?g] [?o :group ?g] [?o :at ?u] [(< ?u ?t)] [(- ?t ?u) ?d] [(> ?d 5)])
+                       (not-join [?t ?g] [?o :group ?g] [?o :at ?u] [(- ?u 3) ?d] [(> ?d ?t)])
+                       ;; nothing links the body, or the row, or nothing is compared
+                       (not-join [?t] [?o :done true] [?o :at ?u] [(< ?u ?t)])
+                       (not-join [?t] [?o :done true] [(< 40 ?t)])
+                       (not [?o :group ?g] [?o :done true])
+                       (not [?o :group ?g] [?p :at ?t] [?p :name ?n] [(< ?o ?p)])
+                       (not [(< ?e ?t)])
+                       (not [(< ?e ?t)] [(< ?g 3)])
+                       ;; parts without a value for the row
+                       (not-join [?e ?g] [?o :group ?g] [?p :missing _] [(not= ?o ?e)])
+                       (not-join [?e ?g] [?o :group ?g] [?p :done true] [(not= ?o ?e)])
+                       ;; values that can't be compared exclude nothing
+                       (not-join [?g ?t] [?o :group ?g] [?o :name ?n] [(< ?n ?t)])
+                       ;; nested
+                       (not-join [?e ?g ?t] [?o :group ?g] [(not= ?o ?e)] (not [?o :at ?t]))
+                       (not-join [?e ?g ?t] [?o :group ?g] [(not= ?o ?e)]
+                                 (not-join [?o ?t] [?o :at ?u] [(> ?u ?t)]))
+                       (not-join [?e ?g ?t] (or [?o :group ?g] [?o :at ?t]) [(> ?o ?e)] [?o :done true])]]
+      (testing (str negation)
+        (let [query (into '[:find ?e ?g ?t :where] (conj rows negation))
+              answer (fn [relational?]
+                       (binding [dq/*disable-planner* relational?
+                                 dq/*query-result-cache?* false]
+                         (try (set (d/q query db))
+                              (catch #?(:clj Exception :cljs :default) e (ex-message e)))))]
+          (is (= (answer true) (answer false))))))
+    (testing "the function is an input"
+      (doseq [relational? [true false]]
+        (binding [dq/*disable-planner* relational? dq/*query-result-cache?* false]
+          (is (= #{[34] [35] [36] [37] [38] [39] [40]}
+                 (d/q '[:find ?e :in $ ?after :where [?e :group ?g]
+                        (not-join [?e ?g] [?o :group ?g] [(?after ?o ?e)])]
+                      db >))))))))
+
+(deftest test-not-does-not-make-all-pairs
+  (let [n 2000
+        db (d/db-with (db/empty-db) (for [i (range 1 (inc n))] {:db/id i :group 1 :at i}))]
+    (doseq [[negation expected] '[[(not-join [?e ?g] [?o :group ?g] [(not= ?o ?e)]) 0]
+                                  [(not-join [?g ?t] [?o :group ?g] [?o :at ?u] [(> ?u ?t)]) 1]
+                                  [(not [?o :group ?g] [?o :at 7]) 0]]]
+      (testing (str negation)
+        ;; All pairs would be 4 million rows.
+        (binding [resource/*max-intermediate-slots* 200000
+                  dq/*disable-planner* false
+                  dq/*query-result-cache?* false]
+          (is (= expected
+                 (count (d/q (into '[:find ?e :where [?e :group ?g] [?e :at ?t]] [negation]) db)))))))))

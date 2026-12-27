@@ -2182,29 +2182,45 @@
 (defn -call-fn [context rel f args]
   (rel/tuple-call context (:attrs rel) f args))
 
+(defn- clause-pred
+  "The function that a predicate clause calls, nil if it is a variable without a value to call."
+  [context [[f & args] :as clause]]
+  (analyze/check-fn-args clause args)
+  (or (get built-ins f)
+      (qr/*symbol-resolver* f)
+      (context-resolve-val context f)
+      (when (or (fn? f) (var? f)) f)
+      (when (nil? (rel-with-attr context f))
+        (log/raise "Unknown predicate '" f " in " clause " (see datahike.query.resolve/*symbol-resolver*)"
+                   {:error :query/where, :form clause, :var f}))))
+
+(defn- on-tuples
+  "Whether `pred` of `args` holds for a tuple with `attrs`, as a function of the tuple."
+  [context attrs pred f args]
+  (let [holds? (rel/tuple-call context attrs pred args)]
+    (fn [tuple]
+      (when *query-cancel* (check-cancel! *query-cancel*))
+      (try (holds? tuple)
+           #?(:clj (catch ClassCastException _ false)
+              :cljs (catch :default e
+                      (rel/predicate-failure f e)))
+           #?(:clj (catch IllegalArgumentException _ false))))))
+
+(defn tuple-pred
+  "Whether a tuple with `attrs` satisfies a predicate clause, as a function of the tuple."
+  [context attrs [[f & args] :as clause]]
+  (if-let [pred (clause-pred context clause)]
+    (on-tuples context attrs pred f args)
+    (constantly false)))
+
 (defn filter-by-pred [context clause]
   (let [[[f & args]] clause
-        _ (analyze/check-fn-args clause args)
-        pred (or (get built-ins f)
-                 (qr/*symbol-resolver* f)
-                 (context-resolve-val context f)
-                 (when (or (fn? f) (var? f)) f)
-                 (when (nil? (rel-with-attr context f))
-                   (log/raise "Unknown predicate '" f " in " clause " (see datahike.query.resolve/*symbol-resolver*)"
-                              {:error :query/where, :form clause, :var f})))
-        [context production] (rel-prod-by-attrs context (filter symbol? args))
-        new-rel (if pred
-                  (let [tuple-pred (-call-fn context production pred args)
-                        safe-pred (fn [tuple]
-                                    (when *query-cancel* (check-cancel! *query-cancel*))
-                                    (try (tuple-pred tuple)
-                                         #?(:clj (catch ClassCastException _ false)
-                                            :cljs (catch :default e
-                                                    (rel/predicate-failure f e)))
-                                         #?(:clj (catch IllegalArgumentException _ false))))]
-                    (update production :tuples #(filter safe-pred %)))
-                  (assoc production :tuples []))]
-    (update context :rels conj new-rel)))
+        pred (clause-pred context clause)
+        [context production] (rel-prod-by-attrs context (filter symbol? args))]
+    (update context :rels conj
+            (if pred
+              (update production :tuples #(filter (on-tuples context (:attrs production) pred f args) %))
+              (assoc production :tuples [])))))
 
 #?(:cljs
    (defn- forward-attribute? [a]
@@ -8173,6 +8189,7 @@
 (rel/register-legacy-fns!
  {:solve-rule         solve-rule
   :filter-by-pred     filter-by-pred
+  :tuple-pred         tuple-pred
   :bind-by-fn         bind-by-fn
   :lookup-batch-search lookup-batch-search
   :lookup-pattern-coll lookup-pattern-coll})
