@@ -89,7 +89,16 @@
           (is (= 200 status))
           (is (str/includes? body "(defn g [] (f))")))
         (is (str/includes? (second (ask port "of-bob" "/git/app/-/uses?name=model.Task")) "def make"))
-        (is (= ["g"] (map :name (:rows (edn/read-string (second (ask port "of-bob" "/git/app/-/impact?name=core/f"))))))))
+        (is (= ["g"] (map :name (:rows (edn/read-string (second (ask port "of-bob" "/git/app/-/impact?name=core/f")))))))
+        ;; These read the whole program first, and answer 503 until they have.
+        (let [answer (fn [path]
+                       (loop [tries 120]
+                         (let [[status body] (ask port "of-bob" path)]
+                           (if (and (= 503 status) (pos? tries))
+                             (do (Thread/sleep 500) (recur (dec tries)))
+                             [status (edn/read-string body)]))))]
+          (is (= [200 ["core/g"]] (update (answer "/git/app/-/ask?question=callers&name=core/f") 1 #(map :code (:rows %)))))
+          (is (= [200 []] (update (answer "/git/app/-/check") 1 :findings)))))
 
       (testing "a client can query code and documents together with the commits"
         (let [conn (client/connect (assoc (select-keys app [:store])

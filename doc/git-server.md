@@ -85,5 +85,6 @@ Names come from the source text, not from a compiler: a use that only a macro ma
 may be missing.
 
 Common questions need no Datalog. `/git/notes/-/uses?name=…` and others answer in
-JSON, for scripts and CI, see Geschichte's
-[server](https://github.com/replikativ/geschichte/blob/main/doc/server.md).
+JSON, for scripts and CI: what a branch affects, which tests to run for it, and which
+mistakes it adds to Clojure code, like text from a request in an SQL statement. See
+Geschichte's [server](https://github.com/replikativ/geschichte/blob/main/doc/server.md).
