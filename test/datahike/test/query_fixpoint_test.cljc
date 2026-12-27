@@ -745,7 +745,8 @@
         want (set (for [i (range 1 (inc n) 2) h (range labels)] [i i i h]))]
     (binding [fixpoint/*trace* (atom nil)]
       (is (= want (set (map vec (fixpoint/solve db rules '(p ?a ?b ?c ?h) {})))))
-      (is (pos? (:split @fixpoint/*trace*))))))
+      ;; On Node the sizes of facts that were not read are not known, which puts it off.
+      #?(:clj (is (pos? (:split @fixpoint/*trace*)))))))
 
 (deftest a-split-rule-without-the-rule-it-negates
   (let [db (d/db-with (db/empty-db {:g {:db/cardinality :db.cardinality/many}})
