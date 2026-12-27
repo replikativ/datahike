@@ -705,6 +705,70 @@
             (is (thrown-with-msg? #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo) #"enough"
                                   (fixpoint/solve db rules '(sg 1 ?y) {:stop #(when (neg? (swap! left dec)) (throw (ex-info "enough" {})))})))))))))
 
+(deftest a-constant-that-many-facts-have-does-not-begin-a-rule
+  ;; To go through all that are flagged for each new row would take n * n steps.
+  ;; The run asks whether to stop every 65,536 steps, and a few times a round.
+  (let [n 3000
+        steps (atom 0)
+        rules '[[(walk ?x) [?x :start _]]
+                [(walk ?y) (walk ?x) [?y :flag true] [?x :step ?y]]]]
+    (doseq [cardinality [:db.cardinality/one :db.cardinality/many]
+            :let [db (d/db-with (db/empty-db {:step {:db/cardinality cardinality}})
+                                (for [i (range 1 (inc n))] {:db/id i :start i :flag true :step (inc (mod i n))}))]]
+      (reset! steps 0)
+      (is (= n (count (fixpoint/solve db rules '(walk ?x) {:stop (fn [] (swap! steps inc))}))))
+      (is (> 60 @steps) (str cardinality)))))
+
+(deftest a-rule-is-not-split-into-parts-without-a-connection
+  ;; `?f` is only connected to the rest by the recursive call. All pairs of flags and
+  ;; links would be 1,200,000 rows.
+  (let [n 1200
+        db (d/db-with (db/empty-db) (concat (for [i (range 1 (inc n))] {:db/id i :flag true :over (inc i)})
+                                            [{:db/id (+ n 1) :key 7 :value :x}]))
+        rules '[[(has ?o ?f ?v) [?o :key ?f] [?o :value ?v]]
+                [(has ?o ?f ?v) [?f :flag true] [?o :over ?m] (not [?o :without ?f]) (has ?m ?f ?v)]]]
+    (binding [resource/*max-intermediate-slots* 200000]
+      (is (= (inc n) (count (fixpoint/solve db rules '(has ?o ?f ?v) {})))))))
+
+(deftest a-split-derives-parts-before-what-calls-them
+  ;; three groups of two records, which makes nine parts: more than a small map keeps in order
+  (let [n 25 labels 20
+        link (fn [from to] (for [i (range 1 n)] {from i to (inc i)}))
+        db (d/db-with (db/empty-db {:label {:db/cardinality :db.cardinality/many}})
+                      (concat [{:db/id 1 :a0 1 :b0 1 :c0 1 :label (vec (range labels))}]
+                              (link :afrom :ato) (link :xfrom :xto) (link :bfrom :bto) (link :yfrom :yto) (link :cfrom :cto) (link :zfrom :zto)))
+        rules '[[(p ?a ?b ?c ?h) [?s :a0 ?a] [?s :b0 ?b] [?s :c0 ?c] [?s :label ?h]]
+                [(p ?a ?b ?c ?h) (p ?a2 ?b2 ?c2 ?h)
+                 [?e1 :afrom ?a2] [?e1 :ato ?a1] [?e2 :xfrom ?a1] [?e2 :xto ?a]
+                 [?e3 :bfrom ?b2] [?e3 :bto ?b1] [?e4 :yfrom ?b1] [?e4 :yto ?b]
+                 [?e5 :cfrom ?c2] [?e5 :cto ?c1] [?e6 :zfrom ?c1] [?e6 :zto ?c]]]
+        want (set (for [i (range 1 (inc n) 2) h (range labels)] [i i i h]))]
+    (binding [fixpoint/*trace* (atom nil)]
+      (is (= want (set (map vec (fixpoint/solve db rules '(p ?a ?b ?c ?h) {})))))
+      ;; On Node the sizes of facts that were not read are not known, which puts it off.
+      #?(:clj (is (pos? (:split @fixpoint/*trace*)))))))
+
+(deftest a-split-rule-without-the-rule-it-negates
+  (let [db (d/db-with (db/empty-db {:g {:db/cardinality :db.cardinality/many}})
+                      (for [i (range 1 60)] (cond-> {:db/id i :e (inc i) :g [i (+ i 100)]} (#{1 59} i) (assoc :f true))))
+        want (set (for [x (range 1 60) h (range (inc x) 61)] [x h]))]
+    (doseq [negated '[(dead ?x ?c) (dead 1 2)]]
+      (is (= want (set (map vec (fixpoint/solve db ['[(dead ?x ?z) (dead ?x ?z)]
+                                                    '[(p ?x ?h) [?x :e ?h]]
+                                                    ['(p ?x ?h) '[?x :e ?y] '[?x :g ?u] '[?c :f true] (list 'not negated) '(p ?y ?h)]]
+                                                '(p ?x ?h) {}))))))))
+
+(deftest a-question-about-everything-is-not-asked-for-long
+  ;; Seeds for all nodes: the run that asks nothing has less to do.
+  (let [n 1500
+        db (d/db-with (db/empty-db) (for [i (range 1 (inc n))] {:db/id i :next (if (zero? (mod i 30)) (- i 29) (inc i))}))
+        rules '[[(reach ?x ?y) [?x :next ?y]] [(reach ?x ?y) [?x :next ?z] (reach ?z ?y)]]
+        rows (mapv vector (range 1 (inc n)))
+        want (set (map vec (fixpoint/solve db rules '(reach ?x ?y) {})))]
+    (doseq [after [[0 0] [1e6 0] [##Inf 0]]]
+      (binding [fixpoint/*full-after* after]
+        (is (= want (set (map vec (fixpoint/solve db rules '(reach ?x ?y) {:seeds [['[?x] rows]]})))))))))
+
 (defn- next-number [v] (if (number? v) (inc v) (throw (ex-info "not a number" {:value v}))))
 
 (deftest a-function-gets-only-what-the-rules-let-through

@@ -6,6 +6,22 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **A rule whose head repeats a variable no longer slows down its callers** — a query
+  that joined what `[(reach ?a ?a) …]` answers with a pattern ran on the relational
+  engine, without the new recursion. For the call graph of a Clojure project that meant
+  more than six minutes instead of two seconds. Queries over many rules also plan
+  faster: what a rule does with its arguments is worked out once. (0.8.NNNN, [#1339])
+- **Large recursive rule programs need less time and memory** — a rule whose clauses are
+  only connected by the recursive call was split into parts that held all pairs of what
+  these clauses match; an unread flag like `[?f :active true]` was taken for few rows and
+  read first; and for a call with rows for most of the data, the run that asks for these
+  rows got as much time as the one for everything. The call graph of a Clojure project
+  with 97,000 lines takes 3.3 seconds instead of 27, with a twelfth of the rows in
+  memory. (0.8.NNNN, [#1339])
+- **Clauses that only share one value are no longer joined with each other first** — in
+  `(back ?b ?a) [?a :kind ?k] [?b :kind ?k]` with an input or a single row for `?k`, all
+  pairs of `?a` and `?b` were made before the rule selected among them. With 4,000 of each
+  that took half a minute instead of 40 milliseconds. (0.8.NNNN, [#1339])
 - **Dates after the year 9999 can be exported** — `export-db` and `export-graph-dump` failed
   with `:boring/unrepresentable-date` when a value was a date before the year 0 or
   after 9999, such as `(Date. Long/MAX_VALUE)` for "forever". A dump writes such a date
@@ -2316,6 +2332,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1332]: https://github.com/replikativ/datahike/pull/1332
 [#1331]: https://github.com/replikativ/datahike/pull/1331
 [#1334]: https://github.com/replikativ/datahike/pull/1334
+[#1339]: https://github.com/replikativ/datahike/pull/1339
 [#1330]: https://github.com/replikativ/datahike/pull/1330
 [#1299]: https://github.com/replikativ/datahike/pull/1299
 [#1298]: https://github.com/replikativ/datahike/pull/1298
