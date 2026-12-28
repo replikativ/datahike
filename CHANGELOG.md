@@ -6,6 +6,11 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **Commits no longer slow down with the size of the schema** — every commit hashed the
+  whole schema to find out that it had not changed. The hash is now kept until the schema
+  changes. A small transaction in a database with 600 attributes takes 1.6 milliseconds
+  instead of 10 in memory, and 9 instead of 16 in a file store. (0.8.NNNN, [#PRNO])
+
 - **Equal numbers of another form join** — the planner did not join `2.5M` with `2.50M`,
   `0.0` with `-0.0` or `1.0` with a float, although they are equal and a query with a
   constant or the relational engine found them. (0.8.NNNN, [#1342])
