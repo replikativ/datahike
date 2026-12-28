@@ -6,6 +6,7 @@
    #?(:cljs [datahike.cljs :refer [Throwable]])
    [datahike.db :as db]
    [datahike.query :as dq]
+   [datahike.query.resolve :as qr]
    [datahike.query.resource :as resource]
    [datahike.test.core-test]))
 
@@ -913,16 +914,71 @@
                         (not-join [?e ?g] [?o :group ?g] [(?after ?o ?e)])]
                       db >))))))))
 
-(deftest test-not-does-not-make-all-pairs
+(def ^:private calls (atom 0))
+
+(defn slow "A function that counts its calls." [x] (swap! calls inc) x)
+
+(defn later? "A predicate that is given the database." [_ a b] (> a b))
+
+(def ^:private functions
+  "ClojureScript can't find them by their name."
+  {'datahike.test.query-not-test/slow slow
+   'datahike.test.query-not-test/later? later?})
+
+(deftest test-one-solution-is-enough
   (let [n 2000
-        db (d/db-with (db/empty-db) (for [i (range 1 (inc n))] {:db/id i :group 1 :at i}))]
-    (doseq [[negation expected] '[[(not-join [?e ?g] [?o :group ?g] [(not= ?o ?e)]) 0]
-                                  [(not-join [?g ?t] [?o :group ?g] [?o :at ?u] [(> ?u ?t)]) 1]
-                                  [(not [?o :group ?g] [?o :at 7]) 0]]]
-      (testing (str negation)
+        db (d/db-with (db/empty-db) (for [i (range 1 (inc n))] {:db/id i :group 1 :at i :kind (mod i 3) :flag (even? i)}))
+        rules '[[(peer ?a ?b) [?a :group ?g] [?b :group ?g] [(not= ?a ?b)]]]]
+    (doseq [[clauses expected]
+            '[;; there is no other one, or none like it
+              [[(not-join [?e ?g] [?o :group ?g] [(not= ?o ?e)])] 0]
+              [[(not-join [?g ?t] [?o :group ?g] [?o :at ?u] [(> ?u ?t)])] 1]
+              [[(not-join [?g ?t] [?o :group ?g] [?o :at ?u] [(- ?u ?t) ?d] [(> ?d 0)])] 1]
+              [[(not-join [?g ?t] [?o :group ?g] [?o :at ?u] (not [(<= ?u ?t)]))] 1]
+              [[(not [?o :group ?g] [?o :at 7])] 0]
+              [[(not (peer ?e ?o))] 0]
+              ;; the predicate is given the database, another clause follows it
+              [[(not-join [?e ?g] [?o :group ?g] [(datahike.test.query-not-test/later? $ ?o ?e)])] 1]
+              [[(not-join [?e ?g] [?o :group ?g] [(datahike.test.query-not-test/later? $ ?o ?e)] [?o :kind 0])] 3]
+              ;; a chain: only those selected so far are joined with the next
+              [[[?e :at 4] (or-join [?g ?t] (and [?o :group ?g] [?o :at ?u] [(< ?u ?t)] [?p :group ?g] [?p :at ?v] [(< ?v ?u)]))] 1]
+              [[[?e :at 4] (not-join [?g ?t] [?o :group ?g] [?o :at ?u] [(- ?t ?u) ?d] [(= ?d 1)] [?p :group ?g] [?p :at ?v] [(+ ?v ?d) ?w] [(= ?w ?u)])] 0]
+              [[[?e :at 4] [?o :group ?g] [?o :at ?u] [(< ?u ?t)] [?p :group ?g] [?p :at ?v] [(< ?v ?u)]] 1]
+              ;; there is one
+              [[[?o :group ?g] [(not= ?o ?e)]] 2000]
+              [[(or-join [?e ?g] (and [?o :group ?g] [(not= ?o ?e)]))] 2000]
+              [[(peer ?e ?o)] 2000]
+              [[[?o :group ?g] [?o :kind ?k] [?p :kind ?k]] 2000]
+              [[[?o :flag true] [?o :group ?g] [(not= ?o ?e)]] 2000]
+              [[[?o :kind 1]] 2000]]]
+      (testing (str clauses)
         ;; All pairs would be 4 million rows.
-        (binding [resource/*max-intermediate-slots* 200000
+        (binding [qr/*symbol-resolver* functions
+                  resource/*max-intermediate-slots* 200000
                   dq/*disable-planner* false
                   dq/*query-result-cache?* false]
           (is (= expected
-                 (count (d/q (into '[:find ?e :where [?e :group ?g] [?e :at ?t]] [negation]) db)))))))))
+                 (count (d/q (into '[:find ?e :in $ % :where [?e :group ?g] [?e :at ?t]] clauses) db rules)))))))))
+
+(deftest test-branches-that-only-compute
+  (let [db (d/db-with (db/empty-db) (for [i (range 1 11)] {:db/id i :x i}))]
+    (doseq [[clauses expected] '[[[(or-join [?x ?y] (and [(> ?x 5)] [(inc ?x) ?y]))] 5]
+                                 [[(or-join [?x ?y] (and [(> ?x 5)] [(inc ?x) ?y]) (and [(< ?x 2)] [(dec ?x) ?y]))] 6]
+                                 [[(not (or-join [?x ?y] (and [(> ?x 5)] [(inc ?x) ?y])))] 5]]
+            relational? [false true]]
+      (binding [dq/*disable-planner* relational?, dq/*query-result-cache?* false]
+        (is (= expected (count (d/q (into '[:find ?e :where [?e :x ?x]] clauses) db)))
+            (pr-str clauses relational?))))))
+
+(deftest test-functions-of-the-row-run-once
+  (let [n 100
+        db (d/db-with (db/empty-db) (for [i (range 1 (inc n))] {:db/id i :group 1 :at i}))]
+    (doseq [[clauses expected]
+            '[[[(not-join [?g ?t] [?o :group ?g] [?o :at ?u] [(datahike.test.query-not-test/slow ?t) ?d] [(> ?u ?d)])] 1]
+              [[(not-join [?g ?t] [?o :group ?g] [?o :at ?u] [(datahike.test.query-not-test/slow ?t) ?d] [(+ ?u ?d) ?z] [(> 0 ?z)])] 100]
+              [[(or-join [?g ?t] (and [?o :group ?g] [?o :at ?u] [(datahike.test.query-not-test/slow ?t) ?d] [(> ?u ?d)]))] 99]
+              [[[?o :group ?g] [?o :at ?u] [(datahike.test.query-not-test/slow ?u) ?d] [(> ?d ?t)]] 99]]]
+      (binding [qr/*symbol-resolver* functions, dq/*disable-planner* false, dq/*query-result-cache?* false]
+        (reset! calls 0)
+        (is (= expected (count (d/q (into '[:find ?e :where [?e :group ?g] [?e :at ?t]] clauses) db))))
+        (is (= n @calls) (pr-str clauses))))))

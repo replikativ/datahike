@@ -331,6 +331,17 @@
               #{[1] [2]} [:unsupported-plan]]
              ['[:find ?e :in $ % :where (reach 1 ?e)] [reach-rules] #{[1] [2] [3]} [:planned]]
              ['[:find ?n :where [?e :name ?n] (not-join [?n] [?o :name ?m] [(< ?m ?n)])] [] #{["Ada"]} [:planned]]
+             ;; Is there another one?
+             ['[:find ?n :where [?e :name ?n] [?o :name ?m] [(< ?m ?n)]] [] #{["Beth"] ["Charles"] ["Dana"] ["Ellie"]} [:planned]]
+             ['[:find ?n :where [?e :name ?n] (or-join [?e ?n] (and [?o :name ?m] [(< ?m ?n)] [?o :friend _]))] [] #{["Beth"] ["Charles"] ["Dana"] ["Ellie"]} [:planned]]
+             ['[:find ?m :where [?e :name ?n] [?o :name ?m] [(< ?n ?m)]] [] #{["Beth"] ["Charles"] ["Dana"] ["Ellie"]} [:planned]]
+             ;; Two before this one, so that a scan follows the comparison.
+             ['[:find ?n :where [?e :name ?n] (or-join [?n] (and [?o :name ?m] [(< ?m ?n)] [?p :name ?l] [(< ?l ?m)]))]
+              [] #{["Charles"] ["Dana"] ["Ellie"]} [:planned]]
+             ['[:find ?n :where [?e :name ?n] (not-join [?n] [?o :name ?m] [(< ?m ?n)] [?p :name ?l] [(< ?l ?m)])]
+              [] #{["Ada"] ["Beth"]} [:planned]]
+             ['[:find ?n :where [?e :name ?n] [?o :name ?m] [(< ?m ?n)] [?p :name ?l] [(< ?l ?m)]]
+              [] #{["Charles"] ["Dana"] ["Ellie"]} [:planned]]
              [friends-of-friends [friend-counts] #{[1 2]} [:planned]]
              [friends-of-friends [friend-counts] #{[1 2]} [:planner-disabled]]
              ['[:find ?n :where [?e :code "B"] [(q [:find ?x . :where [1 :name ?x]] $) ?n]] [] #{["Ada"]} [:relational :planned]]]
