@@ -1194,21 +1194,27 @@
 (def ^:private test-db-existence
   (delay (d/db-with (db/empty-db {:ref {:db/valueType :db.type/ref} :m {:db/cardinality :db.cardinality/many} :h {:db/index true}})
                     (for [i (range 1 13)]
-                      (cond-> {:db/id i :g (mod i 3) :h (mod (* i 5) 4)}
+                      (cond-> {:db/id i :g (mod i 3) :h (mod (* i 5) 4)
+                               ;; equal, but an index tells them apart
+                               :w (nth [2.5M 2.50M 3.5M 3.50M 2.5M] (mod i 5))}
                         (pos? (mod i 4)) (assoc :n (mod (* i 7) 5) :ref (inc (mod (* i 3) 5)))
                         (pos? (mod i 5)) (assoc :m [(mod i 4) (mod (* 3 i) 5)])
                         (odd? (quot i 2)) (assoc :flag true))))))
 
 (def ^:private gen-scan
-  (gen/tuple (gen/choose 0 2) (gen/elements [:g :g :h :m :n :ref :flag]) (gen/choose 0 3)))
+  (gen/tuple (gen/choose 0 2) (gen/elements [:g :g :h :m :n :ref :flag :w]) (gen/choose 0 3)))
+
+(defn below? "A predicate that is given the database." [_ a b] (< a b))
+
+(defn plus "A function that is given the database." [_ a b] (+ a b))
 
 (defn- gen-body [depth]
   (gen/hash-map
    :scans (gen/vector gen-scan 1 3)
    :more (gen/vector
           (gen/tuple (if (pos? depth)
-                       (gen/elements '[< > not= <= not= + made peer more reach not not-join or-join])
-                       (gen/elements '[< > not= <= not= + made peer more reach]))
+                       (gen/elements '[< > not= <= not= + made below plus peer more reach not not-join or-join])
+                       (gen/elements '[< > not= <= not= + made below plus peer more reach]))
                      (gen/choose 0 5) (gen/choose 0 5)
                      (if (pos? depth) (gen/tuple (gen-body (dec depth)) (gen-body (dec depth))) (gen/return nil)))
           0 3)
@@ -1245,6 +1251,8 @@
                         ;; a branch that reads nothing
                         made (list 'or-join (conj link (symbol (str "?made" path)))
                                    (list 'and [(list '< (chosen a) (chosen b))] [(list 'inc (chosen a)) (symbol (str "?made" path))]))
+                        below [(list `below? '$ (chosen a) (chosen b))]
+                        plus [(list `plus '$ (chosen a) (chosen b)) (symbol (str "?plus" path))]
                         (peer more reach) (list op (chosen a) (if (even? b) (chosen b) (symbol (str "?out" path))))
                         not (list* 'not (nested (first bodies)))
                         not-join (list* 'not-join link (nested (first bodies)))
