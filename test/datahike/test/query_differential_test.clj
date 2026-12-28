@@ -548,12 +548,18 @@
 
 (defn- normalize
   "Order-insensitive, duplicate-preserving comparison form: collection finds
-   ([?x ...]) and aggregate rels may come back in engine-specific order."
+   ([?x ...]) and aggregate rels may come back in engine-specific order.
+   Engines also add up doubles in different orders, so the last digits don't count."
   [r]
-  (cond
-    (set? r) (into #{} (map (fn [t] (if (sequential? t) (vec t) t))) r)
-    (sequential? r) (frequencies r)
-    :else r))
+  (let [rounded (fn [x]
+                  (if (and (double? x) (Double/isFinite x))
+                    (.doubleValue (.round (bigdec x) (java.math.MathContext. 12)))
+                    x))
+        row (fn [t] (if (sequential? t) (mapv rounded t) (rounded t)))]
+    (cond
+      (set? r) (into #{} (map row) r)
+      (sequential? r) (frequencies (map row r))
+      :else (rounded r))))
 
 (def ^:private case-timeout-ms
   "Per-engine wall clock for one generated case. Generated cases are tiny — the
