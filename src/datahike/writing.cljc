@@ -334,7 +334,7 @@
                      :system-entities system-entities
                      :ident-ref-map ident-ref-map
                      :ref-ident-map ref-ident-map}
-        schema-meta-key (uuid schema-meta)
+        schema-meta-key (sc/key-of store schema-meta)
         backend                                           (di/konserve-backend (:index config) store)
         not-in-memory?                                    (not= :memory (-> config :store :backend))
         flush! (and flush? not-in-memory? #?@(:cljs [(not primary-flushed?)]))
