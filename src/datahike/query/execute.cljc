@@ -39,7 +39,7 @@
 
 #?(:clj (import 'datahike.query.relation.Relation))
 
-(declare execute-plan)
+(declare execute-plan semi-join)
 
 ;; ---------------------------------------------------------------------------
 ;; Mid-query cancellation.
@@ -3164,6 +3164,9 @@
          ;; Relation engine joins the trailing scan correctly; leave chains to it.
      (let [producer-idxs (into #{} (map :producer-idx) (vals (:group-joins plan)))]
        (not-any? #(contains? producer-idxs %) (keys (:group-joins plan))))
+         ;; Only what a consumer reads is written out, so groups that nothing
+         ;; connects have no way into the answer.
+     (= (dec (count groups)) (count (:group-joins plan)))
          ;; Multi-group: probe vars resolvable; find-vars from any group or consts
      (every? (fn [[gi {:keys [producer-idx probe-vars]}]]
                (let [consumer-g (nth groups gi)
@@ -4138,11 +4141,17 @@
                                                  target-vars)
                                 n-consumer (result-list-size result-list)
                                 combined (make-result-list (* 2 n-consumer))
+                                ;; If the consumer adds nothing to the answer, one of
+                                ;; its tuples says enough for each value.
+                                seen (when-not (some (fn [[src i]] (and (= :consumer src) (not= i c-probe-idx))) combo-plan)
+                                       (make-probe-set 64))
                                 _ (vreset! emit-layout target-vars)]
                             (dotimes [ci n-consumer]
                               (let [^objects c-tuple (result-list-get result-list ci)
                                     probe-val (aget c-tuple c-probe-idx)
-                                    p-entries (probe-map-get the-map probe-val)]
+                                    p-entries (when-not (and seen (probe-set-contains? seen probe-val))
+                                                (probe-map-get the-map probe-val))]
+                                (when (and seen p-entries) (probe-set-add seen probe-val))
                                 (when p-entries
                                   (dotimes [pi (probe-map-entry-size p-entries)]
                                     (let [^objects p-tuple (probe-map-entry-get p-entries pi)
@@ -5142,7 +5151,14 @@
       (update ctx :rels rel/collapse-rels (rel/empty-rel))
       :else ctx)))
 
-(defn- execute-or [db op ctx]
+(defn- let-out
+  "The variables that leave the branches of an `or`. One that is new and that nobody
+   reads, as `live` tells if it is known, doesn't have to."
+  [op ctx live]
+  (cond->> (if (= :or-join (:op op)) (:join-vars op) (:vars op))
+    live (filterv (into live (mapcat (comp keys :attrs)) (:rels ctx)))))
+
+(defn- execute-or [db op ctx live]
   ;; Project to OR's visible vars — critical for rules where branches
   ;; introduce auto-generated temp vars.
   ;;
@@ -5155,39 +5171,174 @@
   ;; duplicate copies survive into the enclosing scope and the next nested OR
   ;; multiplies them again. Three nested OR levels therefore cost |in|^3.
   ;; The previous `(assoc ctx :rels (:rels ctx))` was a no-op.
-  (let [vars (if (= :or-join (:op op)) (:join-vars op) (:vars op))
+  (let [vars (let-out op ctx live)
         limited-ctx (rel/limit-context ctx vars)]
     (combine-or-branches
      ctx op
-     (mapv #(or-branch-rel (execute-plan % limited-ctx db) vars) (:branches op)))))
+     (mapv #(or-branch-rel (execute-plan % limited-ctx db (set vars)) vars) (:branches op)))))
 
-(defn- existence
-  "How to answer a negation row by row. Whether a row is excluded depends on its
-   values for `:link`, which the body reads, and on `:residual`, predicates that
-   compare the body with other values of the row. So the body has to be evaluated
-   once for each distinct link, and the predicates until one match is found.
-   Joining the body with all rows instead takes quadratic time and memory for
-   \"there is no other one with the same key\".
-   nil if every column is a link: then the body is evaluated with the rows."
+(defn- op-vars
+  "The variables through which an operation is connected with others."
+  [op]
+  (case (:op op)
+    (:not-join :or-join) (analyze/extract-vars (vec (:join-vars op)))
+    :entity-group (into #{} (mapcat :vars) (plan/relation-ops [op] false))
+    (:vars op)))
+
+(defn- plan-ops
+  "The operations of a plan, or of steps, which are a vector (`async-steps`)."
+  [plan]
+  (if (map? plan) (:ops plan) plan))
+
+(defn- nested-ops [op]
+  (into (vec (plan-ops (:sub-plan op))) (mapcat plan-ops) (:branches op)))
+
+(defn- computes?
+  "Whether an operation only computes with values that it is given. Then nothing
+   is lost by running it on a few rows at a time."
+  [op]
+  (case (:op op)
+    (:predicate :function) (not-any? analyze/source? (tree-seq sequential? seq (first (:clause op))))
+    (:or :or-join :not :not-join) (every? computes? (nested-ops op))
+    false))
+
+(defn- calls-function? [op]
+  (or (contains? #{:function ::read-binding :external-engine} (:op op))
+      (boolean (some calls-function? (nested-ops op)))))
+
+(defn- as-plan
+  "Operations that compute, which may be steps, as a plan for `execute-plan`."
+  [ops]
+  {:ops (mapv (fn [op]
+                (cond-> op
+                  (:branches op) (update :branches (partial mapv (comp as-plan plan-ops)))
+                  (:sub-plan op) (update :sub-plan (comp as-plan plan-ops))))
+              ops)})
+
+(defn- semi-join
+  "How to find the rows, which have `columns`, that `ops` have a solution for,
+   without joining them with all solutions. That depends on the row's values for
+   `:link`, which `:body` reads, and on `:compare`, operations that compute with the
+   row and a solution of the body. So the body has to be evaluated once for each
+   distinct link, and the comparison until one solution is found. A join takes
+   quadratic time and memory for \"there is another one with the same key\".
+   nil if nothing is gained because the body reads as many as `width` columns."
   [columns width ops]
-  (let [reads (fn [ops] (into #{} (comp (mapcat :vars) (filter #(contains? columns %)))
-                              (plan/relation-ops ops false)))
-        read (reads (remove #(= :predicate (:op %)) ops))
-        ;; A predicate in front of a function may be there to protect it.
-        guarded (count (drop-while #(not (contains? #{:function ::read-binding} (:op %))) (rseq ops)))
-        residual? (fn [i op]
-                    (and (= :predicate (:op op)) (>= i guarded)
-                         (some #(and (contains? columns %) (not (contains? read %))) (:vars op))))
-        {residual true body false} (group-by #(boolean (residual? (first %) (second %)))
-                                             (map-indexed vector ops))
-        body (mapv second body)
+  (let [reads (fn [ops] (into #{} (comp (mapcat op-vars) (filter #(contains? columns %))) ops))
+        ;; [op, the variables that it is the first to mention]
+        ops (second (reduce (fn [[known out] op]
+                              (let [vars (op-vars op)]
+                                [(into known vars) (conj out [op (into #{} (remove known) vars)])]))
+                            [(set (keys columns)) []] ops))
+        ;; What reads storage, and what computes a value for that.
+        [stored] (reduce (fn [[stored wanted] i]
+                           (let [[op made] (nth ops i)]
+                             (if (or (not (computes? op)) (some wanted made))
+                               [(conj stored i) (into wanted (op-vars op))]
+                               [stored wanted])))
+                         [#{} #{}] (range (dec (count ops)) -1 -1))
+        read (reads (map #(first (nth ops %)) stored))
+        ;; What needs another value of the row, or something computed with one.
+        [late] (reduce (fn [[late unknown] i]
+                         (let [[op made] (nth ops i)]
+                           (if (and (not (stored i))
+                                    (some #(or (unknown %) (and (contains? columns %) (not (read %)))) (op-vars op)))
+                             [(conj late i) (into unknown made)]
+                             [late unknown])))
+                       [#{} #{}] (range (count ops)))
+        ;; What is in front of a function may be there to protect it.
+        guards (or (last (filter #(and (not (late %)) (calls-function? (first (nth ops %)))) (range (count ops)))) -1)
+        late (into #{} (filter #(> % guards)) late)
+        pick (fn [f] (into [] (keep-indexed (fn [i [op]] (when (f (contains? late i)) op))) ops))
+        body (pick not)
         link (reads body)]
-    (when (and (seq body) (or (seq residual) (< (count link) width)))
-      {:link link :residual (mapv second residual) :body body})))
+    (when (and (seq stored) (or (seq late) (< (count link) width)))
+      (let [compare (pick identity)]
+        {:link link :body body :compare compare :needed (into link (mapcat op-vars) compare)}))))
+
+(def ^:private most-pairs
+  "Pairs of a row and a solution that are compared at once."
+  20000)
+
+(defn- pair
+  "One tuple with `position` and the given columns of a row and a solution."
+  [position row #?(:clj ^objects row-idxs :cljs row-idxs) solution #?(:clj ^objects solution-idxs :cljs solution-idxs)]
+  (let [n (alength row-idxs), m (alength solution-idxs)
+        out #?(:clj (object-array (+ 1 n m)) :cljs (make-array (+ 1 n m)))]
+    (aset out 0 position)
+    (dotimes [i n] (aset out (+ 1 i) (rel/tget row (aget row-idxs i))))
+    (dotimes [i m] (aset out (+ 1 n i) (rel/tget solution (aget solution-idxs i))))
+    out))
+
+(defn- compared
+  "The positions of rows for which `solves?` finds a solution among those with the
+   same key. `groups` are pairs of positions and solutions, and `solves?` gets pairs
+   and returns the positions of those that hold. Goes through all groups at once, a
+   few more solutions in each round, so that most rows are decided early."
+  [groups ->pair solves?]
+  (loop [groups groups, few 2, found #{}]
+    (if (empty? groups)
+      found
+      (let [found (into found
+                        (comp (mapcat (fn [[positions solutions]]
+                                        (for [solution (take few solutions), i positions] (->pair i solution))))
+                              (partition-all most-pairs)
+                              (mapcat solves?))
+                        groups)]
+        (recur (into []
+                     (keep (fn [[positions solutions]]
+                             (when-let [solutions (seq (drop few solutions))]
+                               (when-let [positions (seq (remove found positions))]
+                                 [positions solutions]))))
+                     groups)
+               (* 4 few) found)))))
+
+(defn- matching
+  "The positions of `rows` that have a solution, once `solved` is the context in
+   which the body of a `semi-join` was evaluated."
+  [db {:keys [attrs tuples]} {:keys [link compare needed]} solved]
+  (let [rels (:rels solved)
+        tuples (vec tuples)
+        compared-vars (into #{} (mapcat op-vars) compare)
+        projected (fn [rel]
+                    (when-let [limited (rel/limit-rel rel needed)]
+                      (if (= (count (:attrs rel)) (count (:attrs limited))) limited (rel/distinct-rel limited))))]
+    (if (or (empty? rels) (some #(empty? (:tuples %)) rels))
+      #{}
+      (let [solutions (or (reduce (fn [a b] (if a (rel/hash-join a b) b)) nil (keep projected rels)) (rel/unit-rel))
+            of-solution (:attrs solutions)
+            link (filterv #(contains? of-solution %) link)
+            key-fn (fn [attrs] (rel/tuple-key-fn (map #(rel/getter-fn attrs %) link)))
+            by-key (rel/hash-attrs (key-fn of-solution) (:tuples solutions) (count link))
+            row-key (key-fn attrs)
+            positions (group-by #(row-key (nth tuples %)) (range (count tuples)))]
+        (if (empty? compare)
+          (into #{} (mapcat (fn [[k positions]] (when (contains? by-key k) positions))) positions)
+          (let [row-vars (filterv #(and (contains? attrs %) (not (contains? of-solution %))) compared-vars)
+                solution-vars (filterv #(contains? of-solution %) compared-vars)
+                row-idxs (to-array (map attrs row-vars))
+                solution-idxs (to-array (map of-solution solution-vars))
+                columns (zipmap (into [::row] (concat row-vars solution-vars)) (range))
+                plan (as-plan compare)]
+            (compared (into [] (keep (fn [[k positions]] (when-let [found (get by-key k)] [positions found]))) positions)
+                      (fn [i solution] (pair i (nth tuples i) row-idxs solution solution-idxs))
+                      (fn [pairs]
+                        (let [rels (:rels (execute-plan plan (assoc solved :rels [(rel/->Relation columns pairs)]) db))]
+                          (when-not (some #(empty? (:tuples %)) rels)
+                            (let [{:keys [attrs tuples]} (some #(when (contains? (:attrs %) ::row) %) rels)
+                                  idx (attrs ::row)]
+                              (map #(rel/tget % idx) tuples))))))))))))
+
+(defn- semi-join-seed
+  "The context to evaluate the body of a `semi-join` in."
+  [ctx rows {:keys [link]}]
+  (assoc ctx :rels [(if-let [links (rel/limit-rel rows link)]
+                      (rel/distinct-rel links)
+                      (if (seq (:tuples rows)) (rel/unit-rel) (rel/->Relation {} [])))]))
 
 (defn- negation-input
   "The rows to constrain, `:seed` and `:sub-plan` to evaluate the body with, and
-   `:existence` if that isn't to be joined with all the rows."
+   `:semi-join` if that isn't to be joined with all the rows."
   [ctx op]
   ;; Even an all-constant query starts with one empty row to constrain.
   (let [outer (if (seq (:rels ctx)) (reduce rel/hash-join (:rels ctx)) (rel/unit-rel))
@@ -5195,64 +5346,21 @@
         seed (if (= :not-join (:op op)) (rel/limit-context seed (:join-vars op)) seed)
         sub-plan (:sub-plan op)
         rows (first (:rels seed))
-        ;; Steps are a vector, see `async-steps`.
-        ops (if (map? sub-plan)
-              (when-not (or (:has-passthrough? sub-plan) (:ordered-stages sub-plan))
-                (vec (plan/relation-ops (:ops sub-plan) true)))
-              sub-plan)
-        {:keys [link body] :as existence}
-        (when (and rows (seq ops))
-          (existence (:attrs rows) (count (:attrs outer)) ops))]
-    (if existence
-      {:outer outer
-       :rows rows
-       :existence existence
-       :seed (assoc seed :rels [(if-let [links (rel/limit-rel rows link)]
-                                  (rel/distinct-rel links)
-                                  (if (seq (:tuples rows)) (rel/unit-rel) (rel/->Relation {} [])))])
-       :sub-plan (if (map? sub-plan) (assoc sub-plan :ops body) body)}
-      {:outer outer :seed seed :sub-plan sub-plan})))
+        semi (when (and rows (not (:has-passthrough? sub-plan)) (not (:ordered-stages sub-plan)))
+               (semi-join (:attrs rows) (count (:attrs outer))
+                          (cond-> (plan-ops sub-plan) (map? sub-plan) (plan/relation-ops true))))]
+    (if semi
+      {:outer outer :rows rows :semi-join semi :needed (:needed semi) :body? true
+       :seed (semi-join-seed seed rows semi)
+       :sub-plan (if (map? sub-plan) (assoc sub-plan :ops (:body semi)) (:body semi))}
+      {:outer outer :seed seed :sub-plan sub-plan :needed (set (keys (:attrs rows)))})))
 
-(defn- without-matches
-  "The rows for which the body has no match, see `existence`."
-  [{:keys [outer rows] {:keys [link residual]} :existence} neg-ctx]
-  (let [rels (:rels neg-ctx)
-        wanted (into link (mapcat :vars) residual)
-        projected (fn [{:keys [attrs] :as rel}]
-                    (when-let [limited (rel/limit-rel rel wanted)]
-                      (if (= (count attrs) (count (:attrs limited))) limited (rel/distinct-rel limited))))]
-    (if (or (empty? rels) (some #(empty? (:tuples %)) rels))
-      outer
-      (let [{:keys [attrs tuples]} (or (reduce (fn [a b] (if a (rel/hash-join a b) b)) nil (keep projected rels))
-                                       (rel/unit-rel))
-            link (filterv #(contains? attrs %) link)
-            key-of (fn [attrs] (rel/tuple-key-fn (map #(rel/getter-fn attrs %) link)))
-            matches (rel/hash-attrs (key-of attrs) tuples (count link))
-            compared (into #{} (mapcat :vars) residual)
-            of-body (filterv #(contains? attrs %) compared)
-            of-row (filterv #(and (contains? (:attrs rows) %) (not (contains? attrs %))) compared)
-            row-idxs (to-array (map (:attrs rows) of-row))
-            body-idxs (to-array (map attrs of-body))
-            tuple-pred #?(:clj legacy/tuple-pred :cljs (rel/get-legacy-fn :tuple-pred))
-            context (update neg-ctx :rels conj rows)
-            columns (zipmap (into of-row of-body) (range))
-            holds? (mapv #(tuple-pred context columns (:clause %)) residual)
-            row-key (key-of (:attrs rows))]
-        (assoc outer :tuples
-               (filterv (fn [row]
-                          (let [found (get matches (row-key row))]
-                            (not (if (seq holds?)
-                                   (some (fn [match]
-                                           (let [both (rel/join-tuples row row-idxs match body-idxs)]
-                                             (every? #(% both) holds?)))
-                                         found)
-                                   (seq found)))))
-                        (:tuples outer)))))))
-
-(defn- finish-negation [ctx op {join-rel :outer :keys [existence] :as input} neg-ctx]
+(defn- finish-negation [db ctx op {join-rel :outer :keys [rows semi-join]} neg-ctx]
   (cond
-    existence
-    (assoc ctx :rels [(without-matches input neg-ctx)])
+    semi-join
+    (let [excluded (matching db rows semi-join neg-ctx)]
+      (assoc ctx :rels [(assoc join-rel :tuples (into [] (keep-indexed (fn [i row] (when-not (excluded i) row)))
+                                                      (:tuples join-rel)))]))
 
     (= :not (:op op))
     (let [matches (when (seq (:rels neg-ctx)) (reduce rel/hash-join (:rels neg-ctx)))]
@@ -5289,8 +5397,118 @@
         :else (assoc ctx :rels [join-rel])))))
 
 (defn- execute-not [db op ctx]
-  (let [{:keys [seed sub-plan] :as input} (negation-input ctx op)]
-    (finish-negation ctx op input (execute-plan sub-plan seed db))))
+  (let [{:keys [seed sub-plan needed body?] :as input} (negation-input ctx op)]
+    (finish-negation db ctx op input (execute-plan sub-plan seed db needed body?))))
+
+(defn- bound-vars [{:keys [rels consts]}]
+  (into (set (keys consts)) (mapcat (comp keys :attrs)) rels))
+
+(defn- read-from
+  "The variables that are read from the operation at `idx` on."
+  [ops idx needed]
+  (into needed (mapcat op-vars) (subvec ops idx)))
+
+(defn- multiplies?
+  "Whether an operation can find several solutions for a row, as far as its form
+   tells: it brings in an entity, or something new in another way."
+  [op bound]
+  (case (:op op)
+    :entity-group (not (contains? bound (first (:clause (:scan-op op)))))
+    :pattern-scan (not (or (:optional? op) (contains? bound (first (:clause op)))))
+    (:or :or-join :recursive-rule) (not-every? bound (op-vars op))
+    false))
+
+(defn- forget
+  "The context without columns that nobody reads from `idx` on, if the operation
+   there can multiply the rows. Rows that only differed in these are one then."
+  [{:keys [rels] :as ctx} ops idx needed]
+  (if (multiplies? (nth ops idx) (bound-vars ctx))
+    (let [live (read-from ops idx needed)]
+      (assoc ctx :rels (mapv (fn [{:keys [attrs tuples] :as rel}]
+                               (if (or (every? live (keys attrs)) (empty? tuples))
+                                 rel
+                                 (or (some-> (rel/limit-rel rel live) rel/distinct-rel) (rel/unit-rel))))
+                             rels)))
+    ctx))
+
+(defn- asks-until
+  "The operations from `idx` to before the returned position only ask whether there
+   is a solution: they bring in something new, and nobody reads what they are the
+   first to mention. nil if there are no such operations, or if they can't give a
+   row several solutions."
+  [ops idx bound needed]
+  (when (multiplies? (nth ops idx) bound)
+    (loop [end (inc idx), made (into #{} (remove bound) (op-vars (nth ops idx)))]
+      (when-not (some needed made)
+        (cond
+          (empty? made) nil
+          (not-any? (read-from ops end #{}) made) end
+          :else (recur (inc end) (into made (remove bound) (op-vars (nth ops end)))))))))
+
+(defn- ask-ahead
+  "If operations from `idx` only ask whether there is a solution: how to keep the rows
+   that have one. `:ops` run on `:seed`, for a caller that reads `:needed` and asks
+   itself if `:body?`, `:finish` makes the context for `:end` from what they answer,
+   and is where the plan goes on. nil if they don't, or if they connect relations,
+   which has to be done by joining them."
+  [ops idx {:keys [rels] :as ctx} db needed]
+  (when-let [end (asks-until ops idx (bound-vars ctx) needed)]
+    (let [ops (subvec ops idx end)
+          vars (into #{} (mapcat op-vars) ops)
+          {[rows & more] true others false} (group-by (fn [{:keys [attrs]}] (boolean (some vars (keys attrs)))) rels)
+          rows (or rows (rel/unit-rel))]
+      (when-not more
+        (when-let [semi (semi-join (:attrs rows) (inc (count (:attrs rows))) ops)]
+          {:ops (:body semi) :needed (:needed semi) :body? true :end end
+           :seed (semi-join-seed ctx rows semi)
+           :finish (fn [solved]
+                     (let [found (matching db rows semi solved)
+                           kept (into [] (keep-indexed (fn [i row] (when (found i) row))) (:tuples rows))]
+                       (assoc ctx :rels (conj (vec others) (assoc rows :tuples kept)))))})))))
+
+(defn- ask-behind
+  "The same as `ask-ahead` if it is the rows until now that are only asked for: what
+   operations from `idx` on bring in is compared with them, and afterwards nobody reads
+   more of them than the values that both have."
+  [ops idx {:keys [rels] :as ctx} db needed]
+  (when (multiplies? (nth ops idx) (bound-vars ctx))
+    (let [vars (op-vars (nth ops idx))
+          linked (filter #(some vars (keys (:attrs %))) rels)
+          {:keys [attrs tuples] :as before} (if (seq linked) (first linked) (first rels))
+          elsewhere? (into #{} (comp (remove #(identical? before %)) (mapcat (comp keys :attrs))) rels)]
+      (when (and before (nil? (next linked)) (or (seq linked) (nil? (next rels))))
+        (loop [end (inc idx), found [(nth ops idx)], compare []]
+          (let [link (into #{} (comp (mapcat op-vars) (filter #(contains? attrs %))) found)
+                own? #(and (contains? attrs %) (not (contains? link %)))
+                  ;; computed by the comparison
+                inside? (into #{} (comp (mapcat op-vars) (remove #(contains? attrs %)) (remove (into #{} (mapcat op-vars) found)))
+                              compare)
+                op (nth ops end nil)]
+            (cond
+              (and (seq compare) (not-any? #(or (own? %) (inside? %)) (read-from ops end needed)))
+              (let [links (if-let [links (rel/limit-rel before link)] (rel/distinct-rel links) (rel/unit-rel))]
+                (when (< (count (:tuples links)) (count tuples))
+                  (let [semi {:link link :compare compare :needed (into link (mapcat op-vars) compare)}]
+                    {:ops found :needed (into (read-from ops end needed) (:needed semi)) :end end
+                     :seed (assoc ctx :rels [links])
+                     :finish (fn [solved]
+                               (let [rows (reduce rel/hash-join (:rels solved))
+                                     asked (matching db rows semi (assoc ctx :rels [before]))
+                                     kept (into [] (keep-indexed (fn [i row] (when (asked i) row))) (:tuples rows))]
+                                 (assoc solved :rels (conj (filterv #(not (identical? before %)) rels)
+                                                           (assoc rows :tuples kept)))))})))
+              (or (nil? op) (some elsewhere? (op-vars op))) nil
+              (and (computes? op) (or (some own? (op-vars op)) (seq compare))) (recur (inc end) found (conj compare op))
+              (or (some own? (op-vars op)) (seq compare)) nil
+              :else (recur (inc end) (conj found op) compare))))))))
+
+(defn- ask
+  "How to go on at `idx` without joining the rows with all solutions, if one of both is
+   only asked for, see `ask-ahead` and `ask-behind`."
+  [ops idx ctx db needed body?]
+  (when (and needed (not (and body? (zero? idx))))
+    (or (ask-ahead ops idx ctx db needed)
+        (ask-behind ops idx ctx db needed))))
 
 ;; ---------------------------------------------------------------------------
 ;; Recursive rule execution
@@ -5330,7 +5548,7 @@
 
 (defn- execute-recursive-rule [db op ctx]
   (or (solve-rule-call db op ctx)
-      (when-let [expanded (:expanded op)] (execute-or db expanded ctx))
+      (when-let [expanded (:expanded op)] (execute-or db expanded ctx nil))
       ;; The relational engine expands calls from the goal, which can answer
       ;; some rules that have no finite relation.
       (binding [rel/*implicit-source* db]
@@ -5929,47 +6147,54 @@
              ops))))
 
 #?(:cljs
-   (defn- run-steps [steps context db demand]
+   (defn- run-steps [steps context db demand needed & [body?]]
      (let [within (:within (:datahike.query/scope context))]
        (async
-        (loop [ctx context remaining (seq steps)]
-          (if-let [op (first remaining)]
-            (let [source (if-let [src (:source op)] (get (:sources ctx) src) db)
-                  _ (when (seq (:required-rule-vars op))
-                      (within rel/check-all-bound ctx (:required-rule-vars op) (:clause op)))
-                  next-ctx
-                  (case (:op op)
-                    :recursive-rule
-                    (await (within run-rule op ctx source))
+        (loop [ctx context idx 0]
+          (if (= idx (count steps))
+            ctx
+            (let [op (nth steps idx)
+                  ctx (forget ctx steps idx needed)
+                  question (within ask steps idx ctx db needed body?)]
+              (if question
+                (let [{:keys [ops seed end finish]} question
+                      solved (await (run-steps ops seed db nil (:needed question) (:body? question)))]
+                  (recur (within finish solved) (long end)))
+                (let [source (if-let [src (:source op)] (get (:sources ctx) src) db)
+                      _ (when (seq (:required-rule-vars op))
+                          (within rel/check-all-bound ctx (:required-rule-vars op) (:clause op)))
+                      next-ctx
+                      (case (:op op)
+                        :recursive-rule
+                        (await (within run-rule op ctx source))
 
-                    (:or :or-join)
-                    (let [vars (if (= :or-join (:op op)) (:join-vars op) (:vars op))
-                          seed (within rel/limit-context ctx vars)
-                          outcomes (loop [xs (seq (:branches op)) acc []]
-                                     (if xs
-                                       (let [branch (await (run-steps (first xs) seed source nil))]
-                                         (recur (next xs) (conj acc (within or-branch-rel branch vars))))
-                                       acc))]
-                      (within combine-or-branches ctx op outcomes))
+                        (:or :or-join)
+                        (let [vars (let-out op ctx (read-from steps (inc idx) needed))
+                              seed (within rel/limit-context ctx vars)
+                              outcomes (loop [xs (seq (:branches op)) acc []]
+                                         (if xs
+                                           (let [branch (await (run-steps (first xs) seed source nil (set vars)))]
+                                             (recur (next xs) (conj acc (within or-branch-rel branch vars))))
+                                           acc))]
+                          (within combine-or-branches ctx op outcomes))
 
-                    (:not :not-join)
-                    (let [{:keys [seed sub-plan] :as input} (within negation-input ctx op)
-                          result (await (run-steps sub-plan seed source nil))]
-                      (within finish-negation ctx op input result))
+                        (:not :not-join)
+                        (let [{:keys [seed sub-plan] :as input} (within negation-input ctx op)
+                              result (await (run-steps sub-plan seed source nil (:needed input) (:body? input)))]
+                          (within finish-negation source ctx op input result))
 
-                    :function (within bind-by-fn-strict ctx (:clause op))
-                    ::read-binding (await (within bind-by-fn-strict ctx (:clause op)))
-                    :predicate (within (rel/get-legacy-fn :filter-by-pred) ctx (:clause op))
+                        :function (within bind-by-fn-strict ctx (:clause op))
+                        ::read-binding (await (within bind-by-fn-strict ctx (:clause op)))
+                        :predicate (within (rel/get-legacy-fn :filter-by-pred) ctx (:clause op))
 
-                    :pattern-scan
-                    (let [rows (await (within bound-scan ctx source op demand))
-                          slots (join-slots ctx source op)]
-                      (await (join-rows ctx source slots rows))))]
-              (recur (cond-> next-ctx
-                       (and (:binding op) (#{:function ::read-binding} (:op op)))
-                       (update ::lookup-vars into (analyze/extract-vars (:binding op))))
-                     (next remaining)))
-            ctx))))))
+                        :pattern-scan
+                        (let [rows (await (within bound-scan ctx source op demand))
+                              slots (join-slots ctx source op)]
+                          (await (join-rows ctx source slots rows))))]
+                  (recur (cond-> next-ctx
+                           (and (:binding op) (#{:function ::read-binding} (:op op)))
+                           (update ::lookup-vars into (analyze/extract-vars (:binding op))))
+                         (inc idx)))))))))))
 
 #?(:cljs
    (defn prepare-async [plan sources]
@@ -5984,7 +6209,7 @@
                           historical? (dbi/context-historical? (dbi/-search-context source))]
                       (when-not historical?
                         (safe-direct-demand requested steps steps find-vars nil))))]
-       (run-steps steps (assoc context ::lookup-vars (rel/context-bound-vars context)) db demand))))
+       (run-steps steps (assoc context ::lookup-vars (rel/context-bound-vars context)) db demand (set find-vars)))))
 
 (defn execute-plan
   "Execute a query plan with adaptive replanning.
@@ -5998,8 +6223,14 @@
    one that EXPANDS it stays behind. This resolves the row-reducing-vs-expanding
    join ambiguity that no static cost model can (correlation/skew is invisible
    to per-attribute stats) — see plan/op-required-vars and the cost oracle.
+
+   With `needed`, the variables that the caller reads, operations that only ask
+   whether there is a solution keep the rows as they are (`asks-until`), and what
+   nobody reads any more is dropped before the rows can multiply (`forget`).
+   Without it all variables are needed. `body?` says that the caller asks already,
+   see `semi-join`.
    Takes and returns a query context."
-  [plan context db]
+  [plan context db & [needed body?]]
   (cond
     (:has-passthrough? plan)
     (throw (ex-info "Unsupported plan reached execution"
@@ -6023,6 +6254,7 @@
           ctx
           (let [_ (check-cancel! (:cancel ctx))
                 op (nth (:ops plan) idx)
+                ctx (if needed (forget ctx (:ops plan) idx needed) ctx)
                 _ (when (seq (:required-rule-vars op))
                     (rel/check-all-bound ctx (:required-rule-vars op) (:clause op)))
                 estimated-card (:estimated-card op)
@@ -6033,10 +6265,14 @@
                                           {:source src :available (set (keys (:sources ctx)))})
                                 db))
                         db)]
-            ;; Runtime corrector for the one thing static cost can't know: pull an
-            ;; expensive function ahead of a group that would EXPAND its input.
-            (if-let [plan' (hoist-expensive-fn plan idx ctx op-db op)]
-              (recur ctx plan' idx)
+            (if-let [[ctx' plan' idx']
+                     (or (when-let [{:keys [ops seed end finish] :as q} (ask (:ops plan) idx ctx db needed body?)]
+                           [(finish (execute-plan (assoc plan :ops ops) seed db (:needed q) (:body? q))) plan end])
+                         ;; Runtime corrector for the one thing static cost can't know: pull an
+                         ;; expensive function ahead of a group that would EXPAND its input.
+                         (when-let [plan' (hoist-expensive-fn plan idx ctx op-db op)]
+                           [ctx plan' idx]))]
+              (recur ctx' plan' (long idx'))
               (case (:op op)
               ;; Entity group — fused scan+merges (only works with concrete DB sources
               ;; that have PersistentSortedSet indexes — temporal DBs like SinceDB/AsOfDB
@@ -6321,7 +6557,7 @@
                       ;; run the function now; mark probed so we don't re-probe.
                         (recur (run-fn ctx op) plan (inc idx))))))
 
-                (:or :or-join) (recur (execute-or op-db op ctx) plan (inc idx))
+                (:or :or-join) (recur (execute-or op-db op ctx (when needed (read-from (:ops plan) (inc idx) needed))) plan (inc idx))
                 (:not :not-join) (recur (execute-not op-db op ctx) plan (inc idx))
 
                 :recursive-rule

@@ -913,16 +913,39 @@
                         (not-join [?e ?g] [?o :group ?g] [(?after ?o ?e)])]
                       db >))))))))
 
-(deftest test-not-does-not-make-all-pairs
+(deftest test-one-solution-is-enough
   (let [n 2000
-        db (d/db-with (db/empty-db) (for [i (range 1 (inc n))] {:db/id i :group 1 :at i}))]
-    (doseq [[negation expected] '[[(not-join [?e ?g] [?o :group ?g] [(not= ?o ?e)]) 0]
-                                  [(not-join [?g ?t] [?o :group ?g] [?o :at ?u] [(> ?u ?t)]) 1]
-                                  [(not [?o :group ?g] [?o :at 7]) 0]]]
-      (testing (str negation)
+        db (d/db-with (db/empty-db) (for [i (range 1 (inc n))] {:db/id i :group 1 :at i :kind (mod i 3) :flag (even? i)}))
+        rules '[[(peer ?a ?b) [?a :group ?g] [?b :group ?g] [(not= ?a ?b)]]]]
+    (doseq [[clauses expected]
+            '[;; there is no other one, or none like it
+              [[(not-join [?e ?g] [?o :group ?g] [(not= ?o ?e)])] 0]
+              [[(not-join [?g ?t] [?o :group ?g] [?o :at ?u] [(> ?u ?t)])] 1]
+              [[(not-join [?g ?t] [?o :group ?g] [?o :at ?u] [(- ?u ?t) ?d] [(> ?d 0)])] 1]
+              [[(not-join [?g ?t] [?o :group ?g] [?o :at ?u] (not [(<= ?u ?t)]))] 1]
+              [[(not [?o :group ?g] [?o :at 7])] 0]
+              [[(not (peer ?e ?o))] 0]
+              ;; there is one
+              [[[?o :group ?g] [(not= ?o ?e)]] 2000]
+              [[(or-join [?e ?g] (and [?o :group ?g] [(not= ?o ?e)]))] 2000]
+              [[(peer ?e ?o)] 2000]
+              [[[?o :group ?g] [?o :kind ?k] [?p :kind ?k]] 2000]
+              [[[?o :flag true] [?o :group ?g] [(not= ?o ?e)]] 2000]
+              [[[?o :kind 1]] 2000]]]
+      (testing (str clauses)
         ;; All pairs would be 4 million rows.
         (binding [resource/*max-intermediate-slots* 200000
                   dq/*disable-planner* false
                   dq/*query-result-cache?* false]
           (is (= expected
-                 (count (d/q (into '[:find ?e :where [?e :group ?g] [?e :at ?t]] [negation]) db)))))))))
+                 (count (d/q (into '[:find ?e :in $ % :where [?e :group ?g] [?e :at ?t]] clauses) db rules)))))))))
+
+(deftest test-branches-that-only-compute
+  (let [db (d/db-with (db/empty-db) (for [i (range 1 11)] {:db/id i :x i}))]
+    (doseq [[clauses expected] '[[[(or-join [?x ?y] (and [(> ?x 5)] [(inc ?x) ?y]))] 5]
+                                 [[(or-join [?x ?y] (and [(> ?x 5)] [(inc ?x) ?y]) (and [(< ?x 2)] [(dec ?x) ?y]))] 6]
+                                 [[(not (or-join [?x ?y] (and [(> ?x 5)] [(inc ?x) ?y])))] 5]]
+            relational? [false true]]
+      (binding [dq/*disable-planner* relational?, dq/*query-result-cache?* false]
+        (is (= expected (count (d/q (into '[:find ?e :where [?e :x ?x]] clauses) db)))
+            (pr-str clauses relational?))))))
