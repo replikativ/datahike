@@ -146,7 +146,14 @@
   ([store] (roots store {:sync? false}))
   ([store opts]
    (async+sync (:sync? opts) *default-sync-translation*
-               (go-try- (or (<?- (k/get store registry-key nil opts)) {})))))
+               (go-try-
+                (let [registry (<?- (k/get store registry-key ::absent opts))]
+                  (cond
+                    (= ::absent registry) {}
+                    (some? registry) registry
+                    ;; an empty channel: "no roots" would let a collection sweep them
+                    :else (log/raise "The registry of GC roots could not be read."
+                                     {:type :gc-roots-unreadable})))))))
 
 (defn expired?
   "Past `:expires-at` by the entry's own TTL again. A permanent root

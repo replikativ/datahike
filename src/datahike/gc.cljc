@@ -124,6 +124,16 @@
                   :walked (count walked)}))
     walked))
 
+(defn- answered
+  "`value`, or a refusal to collect if it is nil. Reads of the mark pass
+   `::absent` for a key that is not there, so nil means that the read died and
+   its channel closed empty (see `require-complete-mark`)."
+  [value key]
+  (when (nil? value)
+    (log/raise "A read of the garbage collection mark was not answered; refusing to sweep."
+               {:type :gc-unanswered-read :key key}))
+  value)
+
 (defn- new-walk-state []
   {;; The schema is content-addressed, so every commit that did not change it
    ;; names the SAME object.
@@ -163,7 +173,9 @@
   (async+sync
    (:sync? opts) *default-sync-translation*
    (go-try-
-    (let [seed (or (:record opts) (<?- (k/get store branch nil (dissoc opts :record))))
+    (let [seed (or (:record opts)
+                   (let [record (<?- (k/get store branch ::absent (dissoc opts :record)))]
+                     (when (not= ::absent record) record)))
           opts (dissoc opts :record)
           head-cid (get-in seed [:meta :datahike/commit-id])]
       (loop [[to-check & r] [branch]
@@ -177,7 +189,10 @@
                   (and (uuid? to-check) (not= to-check branch)
                        (not (take-on! commits to-check))))
             (recur r visited reachable refs external-roots building-secondary?)
-            (if-let [record (if (= to-check branch) seed (<?- (k/get store to-check nil opts)))]
+            (if-let [record (if (= to-check branch)
+                              seed
+                              (let [record (answered (<?- (k/get store to-check ::absent opts)) to-check)]
+                                (when (not= ::absent record) record)))]
               (let [{:keys                         [eavt-key avet-key aevt-key
                                                     temporal-eavt-key temporal-avet-key temporal-aevt-key
                                                     eavt-root aevt-root avet-root
@@ -480,94 +495,138 @@
                (<<? S)
                vec)))
 
-(defn- descends-from?
-  "Whether the history of `record` leads back to the commit `ancestor` through
-   commits that are not in `walked`."
-  [store record ancestor walked]
+(defn- read-current
+  "`[value revision]` of the mutable `key`, past the frontend of a tiered store,
+   which can be behind. Without conditional writes the revision is nil."
+  [store key not-found]
   (go-try S
-          (loop [[id & r] (get-in record [:meta :datahike/parents])
+          (let [revisioned? (some? (k/conditional-write-domain store))
+                answer (<? S (k/get store key not-found
+                                    (cond-> {:sync? false} revisioned? (assoc :with-revision? true))))
+                [value :as current] (if revisioned? answer [answer nil])]
+            (answered value key)
+            current)))
+
+(defn- read-all
+  "`{key value}` of the mutable `keys`, read in parallel."
+  [store keys]
+  (go-try S
+          (let [values (->> keys
+                            (map (fn [key]
+                                   (go-try S {key (first (<? S (read-current store key ::absent)))})))
+                            async/merge
+                            (<<? S))]
+            (require-complete-mark keys values)
+            (into {} values))))
+
+(defn- look
+  "The branch heads and root records of ONE moment, and whether they are.
+
+   Whoever creates or deletes a branch or a root writes the list it is in. If
+   neither list was written while we read the records, none came or went, and
+   what we read belongs together."
+  [store]
+  (go-try S
+          (let [[registry :as roots-before] (<? S (read-current store roots/registry-key {}))
+                [branches :as branches-before] (<? S (read-current store :branches ::absent))
+                branches (set (require-branches (when (not= ::absent branches) branches)))
+                root-keys (keep (fn [[id entry]] (when-not (roots/expired? entry) (roots/record-key id)))
+                                registry)
+                records (<? S (read-all store (concat branches root-keys)))]
+            {:branches branches
+             ;; a released root's record may be gone
+             :records (into {} (remove (fn [[key record]]
+                                         (and (= ::absent record) (not (contains? branches key)))))
+                            records)
+             :steady? (and (= roots-before (<? S (read-current store roots/registry-key {})))
+                           (= branches-before (<? S (read-current store :branches ::absent))))})))
+
+(defn- covered?
+  "Whether every path from the commit `id` back in history reaches a `marked`
+   commit through commits written after `cutoff`. Then its nodes are marked, or
+   the sweep spares them.
+
+   The store says when a commit was written: its `:db/txInstant` is the user's.
+   A commit written by `force-branch!` can hold any nodes, whatever its parents."
+  [store id marked cutoff]
+  (go-try S
+          (loop [[id & r :as ids] [id]
                  seen #{}]
             (cond
-              (nil? id) false
-              (= id ancestor) true
-              (or (seen id) (walked id)) (recur r seen)
-              :else (recur (concat r (get-in (<? S (k/get store id)) [:meta :datahike/parents]))
-                           (conj seen id))))))
+              (empty? ids) true
+              (or (marked id) (seen id)) (recur r seen)
+              (not (uuid? id)) false
+              :else
+              (let [written (:last-write (<? S (k/get-meta store id nil {:sync? false})))
+                    record (when (and written (> (get-time written) (get-time cutoff)))
+                             (answered (<? S (k/get store id ::absent {:sync? false})) id))
+                    parents (when (map? record) (get-in record [:meta :datahike/parents]))]
+                (if (empty? parents)
+                  false
+                  (recur (concat r parents) (conj seen id))))))))
 
-(defn- late-seeds
-  "The branch heads and root records that `marked` does not cover, a map of the
-   keys that were walked to the `head-id` or root record found there.
-   Yields `{:branches names :seeds {key record}}`.
-
-   The roots are read BEFORE the branches: whoever creates a branch releases the
-   root on its source after it has registered the branch.
-
-   A branch that only moved forward is covered, like any commit during a
-   collection: its nodes are those of the marked head or written since, which
-   the sweep's cutoff spares."
-  [store marked walked-commits]
+(defn- uncovered
+  "The `records` of a `look` that the walks so far do not cover."
+  [store {:keys [branches records]} walked cutoff walk-state]
   (go-try S
-          (let [root-keys (map roots/record-key (keys (<? S (roots/live-roots store {:sync? false}))))
-                late-roots (loop [ks (seq root-keys) late {}]
-                             (if (nil? ks)
-                               late
-                               (let [record (<? S (k/get store (first ks)))]
-                                 (recur (next ks)
-                                        ;; nil: released since the registry was read
-                                        (cond-> late
-                                          (and record (not= record (get marked (first ks))))
-                                          (assoc (first ks) record))))))
-                branches (set (require-branches (<? S (k/get store :branches))))]
-            (loop [bs (seq branches) late late-roots]
-              (if (nil? bs)
-                {:branches branches :seeds late}
-                (let [branch (first bs)
-                      record (<? S (k/get store branch))
-                      before (get marked branch)
-                      covered? (and before
-                                    (or (= before (head-id record))
-                                        (<? S (descends-from? store record before walked-commits))))]
-                  ;; an unreadable head stays nil, which the walk refuses
-                  (recur (next bs) (cond-> late (not covered?) (assoc branch record)))))))))
+          (let [found (into {} (map (juxt :seed :marked)) walked)
+                marked (into @(:commits walk-state) (comp (map :marked) (filter uuid?)) walked)]
+            (loop [rs (seq records) late {}]
+              (if (nil? rs)
+                late
+                (let [[key record] (first rs)]
+                  (recur (next rs)
+                         (cond
+                           (not (contains? branches key))
+                           (cond-> late (not= record (get found key)) (assoc key record))
+
+                           ;; the walk refuses it
+                           (= ::absent record) (assoc late key nil)
+
+                           (<? S (covered? store (head-id record) marked cutoff)) late
+                           :else (assoc late key record)))))))))
 
 (defn- walk-late-seeds
-  "`walked` and the walks of what changed meanwhile.
+  "`walked` and the walks of what changed meanwhile, or `::unsettled`.
 
    The first mark reads the branches and roots over its whole duration, so a
    commit can escape it by moving: copy a branch that is still to be marked,
-   delete it and use its name again. What we need is a mark that covers all of
-   them at ONE moment. From then on every new head and root is made from
-   something that is marked, or from nodes the sweep's cutoff spares.
+   delete it and use its name again. The mark has to cover all branches and
+   roots of ONE moment (`look`). From then on a new branch or root is made from
+   something that is marked, or that the sweep's cutoff spares.
 
-   So look again until nothing is new. A pass reads one record per branch and
-   root and is short compared to the mark, but not one moment: replacing a head
-   (`force-branch!`) during it can still escape."
-  [store walked remove-before config walk-state]
+   So look, mark what is not covered, and look again until nothing is left. If
+   others change more than we can follow, nothing may be swept.
+
+   Not seen: a commit that is named by its id alone, by nothing that is
+   retained, and the nodes that `force-branch!` takes from such a commit."
+  [store walked remove-before cutoff config walk-state]
   (go-try S
           (loop [walked walked
                  attempt 0]
-            (let [marked (into {} (map (juxt :seed :marked)) walked)
-                  {:keys [branches seeds]} (<? S (late-seeds store marked @(:commits walk-state)))
+            (let [{:keys [branches records steady?] :as state} (<? S (look store))
                   _ (require-branches branches) ; nil if the look itself died
-                  ;; Without commit records a branch that moved forward cannot be
-                  ;; told from one that was replaced. It is marked again, but
-                  ;; does not keep us looking: a busy writer always moves it.
-                  settled? (every? #(and (contains? branches %) (contains? marked %)) (keys seeds))]
-              (if (empty? seeds)
+                  seeds (answered (<? S (uncovered store state walked cutoff walk-state)) :branches)
+                  known (into #{} (keep :seed) walked)
+                  walked (cond-> walked
+                           (seq seeds)
+                           (into (require-complete-mark
+                                  (keys seeds)
+                                  (<? S (walk-seeds store seeds branches remove-before config walk-state))))
+                           ;; the records that need no walk
+                           true (conj {:reachable (set (keys records))}))]
+              (log/debug :datahike/gc-late-seeds {:count (count seeds) :steady? steady?})
+              (cond
+                (and steady? (empty? seeds)) walked
+                ;; Without commit records we cannot tell that a branch only moved
+                ;; forward, and a busy writer always moves it. It is marked as it
+                ;; was at the moment of the look, which is enough.
+                (and steady? (false? (:commit-graph? config))
+                     (every? #(and (contains? branches %) (contains? known %)) (keys seeds)))
                 walked
-                (let [walked (into walked
-                                   (require-complete-mark
-                                    (keys seeds)
-                                    (<? S (walk-seeds store seeds branches remove-before config walk-state))))]
-                  (log/debug :datahike/gc-late-seeds {:count (count seeds)})
-                  (cond
-                    settled? walked
-                    ;; A writer rewriting its checkpoint faster than we can walk
-                    ;; it must not starve the sweep forever. What is newer still
-                    ;; is younger than any sane floor.
-                    (= attempt 8) (do (log/warn :datahike/gc-roots-unstable {:count (count seeds)})
-                                      walked)
-                    :else (recur walked (inc attempt)))))))))
+
+                (= attempt 8) ::unsettled
+                :else (recur walked (inc attempt)))))))
 
 (defn gc-storage!
   "Invokes garbage collection on the database by whitelisting currently known branches.
@@ -632,7 +691,11 @@
   but deliberately skips the sweep. This is a durable cross-process fence: it
   pauses reclamation, never the writer, and disappears with the ready commit. A
   future durable Konserve lease or adapter checkpoint can make that conservative
-  deferral unnecessary."
+  deferral unnecessary.
+
+  It also skips the sweep if branches or roots keep changing while it looks at
+  them, with the warning `:datahike/gc-deferred-unsettled`. The next collection
+  takes the garbage."
   ([db] (gc-storage! db (#?(:clj Date. :cljs js/Date.) 0) nil))
   ([db remove-before] (gc-storage! db remove-before nil))
   ([db remove-before {:keys [min-age-ms]}]
@@ -693,10 +756,10 @@
                      walked (require-complete-mark
                              (keys seeds)
                              (<? S (walk-seeds store seeds (set branches) remove-before config walk-state)))
-                     walked (<? S (walk-late-seeds store walked remove-before config walk-state))
-                     _ (when (nil? walked)
-                         (log/raise "Garbage collection mark is incomplete; refusing to sweep."
-                                    {:type :gc-incomplete-mark}))
+                     walked (answered (<? S (walk-late-seeds store walked remove-before cutoff config walk-state))
+                                      :branches)
+                     unsettled? (= ::unsettled walked)
+                     walked (if unsettled? [] walked)
                  ;; Store-refs are unioned into the whitelist here. For an object that
                  ;; lives in THIS store that means the sweep spares it (and reclaims it
                  ;; once no datom names it). For an object that lives elsewhere it is a
@@ -710,11 +773,20 @@
                      building-secondary? (boolean (some :building-secondary? walked))]
                  (log/trace :datahike/gc-reachable {:reachable-count (count reachable)
                                                     :cutoff cutoff})
-                 (if building-secondary?
+                 (cond
+                   unsettled?
+                   (do
+                     (log/warn :datahike/gc-deferred-unsettled
+                               {:reason :branches-or-roots-kept-changing})
+                     #{})
+
+                   building-secondary?
                    (do
                      (log/debug :datahike/gc-deferred-secondary-build
                                 {:reason :secondary-index-backfill-in-progress})
                      #{})
+
+                   :else
                    (<? S (sweep! store reachable cutoff))))
                (finally (when cutoff-run? (end-cutoff! store-id))))))))
 

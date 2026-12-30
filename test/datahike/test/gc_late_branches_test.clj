@@ -1,9 +1,11 @@
 (ns datahike.test.gc-late-branches-test
   "Branches that are created, replaced or deleted while a collection marks."
   (:require [clojure.core.async :as async]
+            [clojure.set :as set]
             [clojure.test :refer [deftest is testing]]
             [datahike.api :as d]
             [datahike.gc :as gc]
+            [datahike.gc-roots :as roots]
             [datahike.migrate.fs :as fs]
             [datahike.versioning :as dv]
             [konserve.core :as k]
@@ -136,3 +138,144 @@
         (is (= [:db] @walks)))
       (d/release conn)
       (is (= [#{"c"} 2000] (prefixes config :db))))))
+
+(deftest a-branch-made-anew-from-an-old-descendant
+  ;; :target is marked at A, then stands for B, a descendant of A that nothing
+  ;; else names. B is as old as A.
+  (with-db* {}
+    (fn [conn config]
+      (write-all! conn "a")
+      (d/branch! conn :db :base)
+      (d/branch! conn :db :target)
+      (d/branch! conn :db :source)
+      (on-branch config :source #(write-all! % "b"))
+      (Thread/sleep 5)
+      (let [walk @#'gc/reachable-in-branch
+            moved? (promise)]
+        (with-redefs [gc/reachable-in-branch
+                      (fn [store branch & args]
+                        (async/thread
+                          (when (= :source branch) @moved?)
+                          (let [result (<?? S (apply walk store branch args))]
+                            (when (and (= :target branch) (not (realized? moved?)))
+                              (d/delete-branch! conn :target)
+                              (d/branch! conn :source :target)
+                              (d/delete-branch! conn :source)
+                              (d/branch! conn :base :source)
+                              (deliver moved? true))
+                            result)))]
+          (<?? S (d/gc-storage conn (Date. 0) {:min-age-ms 0}))))
+      (d/release conn)
+      (is (= [#{"b"} 2000] (prefixes config :target)))
+      (is (= [#{"a"} 2000] (prefixes config :source))))))
+
+(defn- while-looking
+  "Collect everything, and call `(action n)` in the `n`th look at the branches,
+   when it has read their names and not yet their heads."
+  [conn action]
+  (let [read-all @#'gc/read-all
+        looks (atom 0)]
+    (with-redefs [gc/read-all (fn [& args] (action (swap! looks inc)) (apply read-all args))]
+      (let [deleted (<?? S (d/gc-storage conn (Date.) {:min-age-ms 0}))]
+        [@looks deleted]))))
+
+(deftest a-branch-made-while-the-heads-are-read
+  (doseq [options [{} {:commit-graph? false}]]
+    (with-db* options
+      (fn [conn config]
+        (write-all! conn "a")
+        (d/branch! conn :db :target)
+        (let [walk @#'gc/reachable-in-branch
+              move (delay ; :target stands for b, which nothing else names
+                     (d/branch! conn :db :source)
+                     (on-branch config :source #(write-all! % "b"))
+                     (d/delete-branch! conn :target)
+                     (d/branch! conn :source :target)
+                     (d/delete-branch! conn :source))]
+          (with-redefs [gc/reachable-in-branch
+                        (fn [store branch & args]
+                          (let [result (<?? S (apply walk store branch args))]
+                            (async/go result)))
+                        ;; as if b were old
+                        gc/covered? (let [covered? @#'gc/covered?]
+                                      (fn [store id marked _] (covered? store id marked (Date. Long/MAX_VALUE))))]
+            (let [[looks] (while-looking conn (fn [n]
+                                                (when (= 1 n)
+                                                  @move
+                                                  (d/branch! conn :target :saved)
+                                                  (d/delete-branch! conn :target)
+                                                  (d/branch! conn :db :target))))]
+              (is (< 1 looks) "the names changed"))))
+        (d/release conn)
+        (is (= [#{"b"} 2000] (prefixes config :saved)))
+        (is (= [#{"a"} 2000] (prefixes config :target)))))))
+
+(deftest branches-that-never-rest
+  (with-db* {}
+    (fn [conn _]
+      (write-all! conn "a")
+      (write-all! conn "b")
+      (let [stored #(set (map :key (k/keys (:store @conn) {:sync? true})))
+            before (stored)
+            [looks deleted] (while-looking conn #(d/branch! conn :db (keyword (str "n" %))))]
+        (is (= 9 looks))
+        (is (= #{} deleted) "nothing is deleted")
+        (is (set/subset? before (stored)))
+        (is (seq (<?? S (d/gc-storage conn (Date.) {:min-age-ms 0}))) "until they rest")))))
+
+(deftest a-busy-writer-does-not-stop-collections
+  (doseq [options [{} {:commit-graph? false}]]
+    (with-db* options
+      (fn [conn config]
+        (write-all! conn "a")
+        (write-all! conn "b")
+        (let [[looks deleted] (while-looking conn (fn [n] (dotimes [_ 3] (write-all! conn (str "c" n)))))]
+          (is (= 1 looks))
+          (is (seq deleted)))
+        (d/release conn)
+        (is (= [#{"c"} 2000] (prefixes config :db)))))))
+
+(deftest a-stale-frontend-is-not-asked
+  (let [id (random-uuid)
+        file {:backend :file :id id :path (fs/temp-store-path! "dh-gc-late-tiered")}]
+    (with-db* {:store {:backend :tiered :id id
+                       :frontend-config {:backend :memory :id id}
+                       :backend-config file}}
+      (fn [conn config]
+        (write-all! conn "a")
+        (let [front (:frontend-store (:store @conn))
+              stale (into {} (map (fn [key] [key (k/get (:store @conn) key nil {:sync? true})])) [:db :branches])]
+          (is (every? some? (vals stale)))
+          (d/branch! conn :db :copy)
+          (write-all! conn "b")
+          (Thread/sleep 5)
+          ;; as if another process had done it
+          (doseq [[key value] stale] (k/assoc front key value {:sync? true}))
+          (<?? S (d/gc-storage conn (Date.) {:min-age-ms 0})))
+        (d/release conn)
+        (is (= [#{"a"} 2000] (prefixes config :copy)))
+        (is (= [#{"b"} 2000] (prefixes config :db)))))))
+
+(deftest an-unanswered-read-stops-the-collection
+  (with-db* {}
+    (fn [conn _]
+      (write-all! conn "a")
+      (let [shared (d/commit-id @conn)
+            root (<?? S (roots/pin! @conn {}))
+            get* k/get]
+        (d/branch! conn :db :other)
+        (write-all! conn "b")
+        ;; the second branch must not take the failed read of the first for done
+        (doseq [[dead times] {shared 1, (roots/record-key root) 100, roots/registry-key 1}]
+          (let [failures (atom 0)
+                before (set (map :key (k/keys (:store @conn) {:sync? true})))
+                error (with-redefs [k/get (fn [store key & args]
+                                            (if (and (= dead key) (not (:sync? (second args)))
+                                                     (<= (swap! failures inc) times))
+                                              (doto (async/chan) async/close!)
+                                              (apply get* store key args)))]
+                        (try (<?? S (d/gc-storage conn (Date. 0) {:min-age-ms 0})) nil
+                             (catch Throwable e e)))]
+            (is (pos? @failures))
+            (is (some? error) (str dead))
+            (is (set/subset? before (set (map :key (k/keys (:store @conn) {:sync? true})))))))))))
