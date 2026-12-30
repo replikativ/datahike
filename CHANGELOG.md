@@ -6,6 +6,33 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **Fast-forward from an expected commit** — *Experimental.* The writer checks
+  the branch head before `datahike.api/compare-and-fast-forward!`
+  publishes a descendant. A stale caller leaves the branch untouched even when
+  an ordinary fast-forward would succeed. (0.8.NNNN, [#1345])
+
+- **Commits no longer slow down with the size of the schema** — every commit hashed the
+  whole schema to find out that it had not changed. The hash is now kept until the schema
+  changes. A small transaction in a database with 600 attributes takes 1.6 milliseconds
+  instead of 10 in memory, and 9 instead of 16 in a file store. (0.8.NNNN, [#1344])
+
+- **Equal numbers of another form join** — the planner did not join `2.5M` with `2.50M`,
+  `0.0` with `-0.0` or `1.0` with a float, although they are equal and a query with a
+  constant or the relational engine found them. (0.8.NNNN, [#1342])
+- **Asking whether there is another one no longer makes all pairs** — what #1341 did for
+  a negation with a plain comparison now holds for every form of the question: with
+  functions in between (`[(- ?u ?t) ?d] [(> ?d 0)]`), nested `not` and `or`, calls of
+  rules, chains of comparisons, and without a negation, as in "has another one with the
+  same key" (`[?o :group ?g] [(not= ?o ?e)]` where nobody reads `?o`). The search stops
+  at the first solution, and values that no later clause reads are dropped before rows
+  multiply. With 4,000 rows in one group these queries took between 2 and 25 seconds
+  or ran out of time, and take less than 0.2 seconds now. (0.8.NNNN, [#1342])
+- **Negations that compare with the row no longer make all pairs** — in "no other one
+  with the same key" or "the latest per group", such as
+  `(not-join [?e ?g] [?o :group ?g] [(not= ?o ?e)])`, every row was joined with all the
+  others of its group first. Now the search stops at the first match, and the body is
+  evaluated once for each group. With 6,000 rows, half of them in one group, that takes
+  50 milliseconds instead of 15 seconds. (0.8.NNNN, [#1341])
 - **Databases as Git repositories** — *Experimental.* With `:git` in its config and
   Geschichte on the classpath, the HTTP server takes `git push` and `git clone`.
   Commits, files and the definitions in the code are then queried with Datalog, also
@@ -2343,6 +2370,9 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1331]: https://github.com/replikativ/datahike/pull/1331
 [#1334]: https://github.com/replikativ/datahike/pull/1334
 [#1339]: https://github.com/replikativ/datahike/pull/1339
+[#1342]: https://github.com/replikativ/datahike/pull/1342
+[#1344]: https://github.com/replikativ/datahike/pull/1344
+[#1341]: https://github.com/replikativ/datahike/pull/1341
 [#1330]: https://github.com/replikativ/datahike/pull/1330
 [#1299]: https://github.com/replikativ/datahike/pull/1299
 [#1298]: https://github.com/replikativ/datahike/pull/1298

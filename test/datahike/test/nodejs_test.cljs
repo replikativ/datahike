@@ -573,6 +573,11 @@
                    (let [report (<! (d/fast-forward! feat-conn :db))]
                      (is (= [] (:tx-data report)) "Fast-forward transacts nothing")
                      (is (= (d/commit-id @conn) (d/commit-id @feat-conn)) "Same commit on both branches"))
+                   (let [head (d/commit-id @conn)
+                         result (<! (d/compare-and-fast-forward! feat-conn head head))]
+                     (is (= head (d/commit-id (:db-after result))))
+                     (is (= :fast-forward/stale-head
+                            (:type (ex-data (<! (d/compare-and-fast-forward! feat-conn (random-uuid) head)))))))
                    (<! (d/transact! conn [{:name "Dora"}]))
                    (<! (d/transact! feat-conn [{:name "Erik"}]))
                    (is (= :fast-forward/diverged

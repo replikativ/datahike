@@ -448,6 +448,9 @@
 (defn fast-forward! [conn target]
   (dv/fast-forward! conn target))
 
+(defn compare-and-fast-forward! [conn expected-head target]
+  (dv/compare-and-fast-forward! conn expected-head target))
+
 (defn commit-id [db]
   (dv/commit-id db))
 

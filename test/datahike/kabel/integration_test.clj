@@ -476,7 +476,15 @@
         (let [head (d/commit-id @client-conn)
               unchanged (within 15000 "A fast-forward to the current head"
                                 #(d/fast-forward! client-conn head))]
-          (is (= head (d/commit-id (:db-after unchanged)))))
+          (is (= head (d/commit-id (:db-after unchanged))))
+          (let [result (within 15000 "A guarded no-op"
+                               #(d/compare-and-fast-forward! client-conn head head))
+                stale (within 15000 "A stale approval"
+                              #(try (d/compare-and-fast-forward! client-conn (random-uuid) head)
+                                    (catch Throwable e e)))]
+            (is (= head (d/commit-id (:db-after result))))
+            (is (re-find #"no longer at the expected commit" (str (ex-message stale))))
+            (is (= head (d/commit-id @server-conn) (d/commit-id @client-conn)))))
         (branch! server-conn :db :feature)
         (let [feature-conn (d/connect (assoc server-config :branch :feature))]
           (try

@@ -335,7 +335,7 @@
                      :system-entities system-entities
                      :ident-ref-map ident-ref-map
                      :ref-ident-map ref-ident-map}
-        schema-meta-key (uuid schema-meta)
+        schema-meta-key (sc/key-of store schema-meta)
         backend                                           (di/konserve-backend (:index config) store)
         not-in-memory?                                    (not= :memory (-> config :store :backend))
         flush! (and flush? not-in-memory? #?@(:cljs [(not primary-flushed?)]))
@@ -2517,7 +2517,7 @@
                            error))))
        (when revision (second written))))))
 
-(defn fast-forward!
+(defn- fast-forward*
   "Writer operation: make the existing commit `target` (a commit id or a branch)
    the head of `old`'s branch, provided the current head is one of its
    ancestors. Only the head record is written; the commit keeps its id.
@@ -2527,7 +2527,7 @@
    `:db-after` is `old` itself if the branch is already at `target`, and else
    has `::rebuild` in its metadata: the secondary indexes the caller has to
    rebuild because they are not stored."
-  [old target]
+  [old target expected-head]
   (let [{:keys [store config]} old
         branch (:branch config)
         head-cid (get-in old [:meta :datahike/commit-id])
@@ -2547,12 +2547,19 @@
                   {:type :fast-forward/no-commit-graph :branch branch}))
      ;; Also for an exclusive writer, which otherwise trusts its memory: after a
      ;; release and a reconnect there can be another one.
-     (let [[head revision] (<?- (read-current store branch))]
-       (when (not= head-cid (get-in head [:meta :datahike/commit-id]))
+     (let [[head revision] (<?- (read-current store branch))
+           actual-head (get-in head [:meta :datahike/commit-id])]
+       ;; Check the durable value even for a no-op. The same read supplies the
+       ;; revision that fences the write after ancestry and predicate checks.
+       (when (and expected-head (not= expected-head actual-head))
+         (throw (ex-info "The branch is no longer at the expected commit."
+                         {:type :fast-forward/stale-head :branch branch
+                          :expected-head expected-head :actual-head actual-head})))
+       (when (not= head-cid actual-head)
          (throw (ex-info "The branch head moved during the fast-forward, so it was not applied."
                          {:type :datahike/head-conflict :branch branch})))
-       (when (and (nil? revision) (fencing-required? old))
-         (log/raise "The branch head has no revision to fence against, but the connection requires fencing."
+       (when (and (nil? revision) (or expected-head (fencing-required? old)))
+         (log/raise "The branch head has no revision to fence against, but this operation requires fencing."
                     {:type :datahike/fencing-unavailable :branch branch}))
        (let [stored (<?- (fast-forward-target store target))
              target-cid (get-in stored [:meta :datahike/commit-id])]
@@ -2603,6 +2610,15 @@
                           ;; It expires by itself, and the head may have moved.
                           (log/warn :datahike/fast-forward-root-not-released
                                     {:id root-id :error e})))))))))))))
+
+(defn fast-forward! [old target]
+  (fast-forward* old target nil))
+
+(defn compare-and-fast-forward! [old expected-head target]
+  (when-not (uuid? expected-head)
+    (throw (ex-info "The expected head must be a commit id."
+                    {:type :fast-forward/invalid-expected-head :expected-head expected-head})))
+  (fast-forward* old target expected-head))
 
 #?(:clj
    (defn- validate-secondary-backfill-writer!

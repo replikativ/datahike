@@ -23,6 +23,7 @@
    [clojure.test.check.generators :as gen]
    [clojure.test.check.properties :as prop]
    [datahike.api :as d]
+   [datahike.db :as db]
    [datahike.oracle :as o]
    [datahike.query :as q]))
 
@@ -547,12 +548,18 @@
 
 (defn- normalize
   "Order-insensitive, duplicate-preserving comparison form: collection finds
-   ([?x ...]) and aggregate rels may come back in engine-specific order."
+   ([?x ...]) and aggregate rels may come back in engine-specific order.
+   Engines also add up doubles in different orders, so the last digits don't count."
   [r]
-  (cond
-    (set? r) (into #{} (map (fn [t] (if (sequential? t) (vec t) t))) r)
-    (sequential? r) (frequencies r)
-    :else r))
+  (let [rounded (fn [x]
+                  (if (and (double? x) (Double/isFinite x))
+                    (.doubleValue (.round (bigdec x) (java.math.MathContext. 12)))
+                    x))
+        row (fn [t] (if (sequential? t) (mapv rounded t) (rounded t)))]
+    (cond
+      (set? r) (into #{} (map row) r)
+      (sequential? r) (frequencies (map row r))
+      :else (rounded r))))
 
 (def ^:private case-timeout-ms
   "Per-engine wall clock for one generated case. Generated cases are tiny — the
@@ -1182,3 +1189,99 @@
                            (str "the planner is wrong on " (pr-str query) " view " view
                                 "\n  oracle:  " (pr-str oracle)
                                 "\n  planner: " (pr-str planner)))))))
+
+;; ---------------------------------------------------------------------------
+;; Axis: IS THERE A SOLUTION.
+;;
+;; Questions whether there is a solution: variables that nobody reads outside of
+;; the clauses that find them, and comparisons of these with the row, in negations,
+;; disjunctions and the query itself. The planner stops at the first solution.
+
+(def ^:private test-db-existence
+  (delay (d/db-with (db/empty-db {:ref {:db/valueType :db.type/ref} :m {:db/cardinality :db.cardinality/many} :h {:db/index true}})
+                    (for [i (range 1 13)]
+                      (cond-> {:db/id i :g (mod i 3) :h (mod (* i 5) 4)
+                               ;; equal, but an index tells them apart
+                               :w (nth [2.5M 2.50M 3.5M 3.50M 2.5M] (mod i 5))}
+                        (pos? (mod i 4)) (assoc :n (mod (* i 7) 5) :ref (inc (mod (* i 3) 5)))
+                        (pos? (mod i 5)) (assoc :m [(mod i 4) (mod (* 3 i) 5)])
+                        (odd? (quot i 2)) (assoc :flag true))))))
+
+(def ^:private gen-scan
+  (gen/tuple (gen/choose 0 2) (gen/elements [:g :g :h :m :n :ref :flag :w]) (gen/choose 0 3)))
+
+(defn below? "A predicate that is given the database." [_ a b] (< a b))
+
+(defn plus "A function that is given the database." [_ a b] (+ a b))
+
+(defn- gen-body [depth]
+  (gen/hash-map
+   :scans (gen/vector gen-scan 1 3)
+   :more (gen/vector
+          (gen/tuple (if (pos? depth)
+                       (gen/elements '[< > not= <= not= + made below plus peer more reach not not-join or-join])
+                       (gen/elements '[< > not= <= not= + made below plus peer more reach]))
+                     (gen/choose 0 5) (gen/choose 0 5)
+                     (if (pos? depth) (gen/tuple (gen-body (dec depth)) (gen-body (dec depth))) (gen/return nil)))
+          0 3)
+   ;; where the comparisons go among the scans
+   :order (gen/vector (gen/choose 0 5) 6)))
+
+(def ^:private existence-rules
+  '[[(peer ?a ?b) [?a :g ?g] [?b :g ?g] [(not= ?a ?b)]]
+    [(more ?a ?b) [?a :h ?x] [?b :n ?y] [(< ?x ?y)]]
+    [(more ?a ?b) [?a :flag true] [?a :ref ?b]]
+    [(reach ?a ?b) [?a :ref ?b]]
+    [(reach ?a ?b) [?a :ref ?c] (reach ?c ?b)]])
+
+(defn- existence-clauses
+  "The clauses of a generated body. What it reads besides its scans is in `outer`."
+  [{:keys [scans more order]} outer entities values path]
+  (let [scanned (for [[e a v] scans :let [e (entities e)]]
+                  (case a
+                    :flag [e a true]
+                    :ref [e a (entities (min v 2))]
+                    [e a (get values v 1)]))
+        bound (vec (distinct (concat outer (filter symbol? (mapcat (juxt first peek) scanned)))))
+        ;; numbers, as entities can be compared with values just as well
+        chosen #(nth bound (mod % (count bound)))
+        compared (map-indexed
+                  (fn [i [op a b bodies]]
+                    (let [path (str path i)
+                          link (vec (distinct [(chosen a) (chosen b)]))
+                          local (fn [names] (mapv #(symbol (str % path)) names))
+                          nested (fn [body] (existence-clauses body link (assoc (local entities) 0 (if (some #{(chosen a)} entities) (chosen a) (symbol (str "?e" path))))
+                                                               (assoc (local values) 0 (chosen b)) path))]
+                      (case op
+                        + [(list '+ (chosen a) (chosen b)) (symbol (str "?sum" path))]
+                        ;; a branch that reads nothing
+                        made (list 'or-join (conj link (symbol (str "?made" path)))
+                                   (list 'and [(list '< (chosen a) (chosen b))] [(list 'inc (chosen a)) (symbol (str "?made" path))]))
+                        below [(list `below? '$ (chosen a) (chosen b))]
+                        plus [(list `plus '$ (chosen a) (chosen b)) (symbol (str "?plus" path))]
+                        (peer more reach) (list op (chosen a) (if (even? b) (chosen b) (symbol (str "?out" path))))
+                        not (list* 'not (nested (first bodies)))
+                        not-join (list* 'not-join link (nested (first bodies)))
+                        or-join (list* 'or-join link (map #(list* 'and (nested %)) bodies))
+                        [(list op (chosen a) (chosen b))])))
+                  more)]
+    (map second (sort-by first (map vector (concat order (repeat 9)) (concat compared scanned))))))
+
+(defspec whether-there-is-a-solution
+  {:num-tests (max 200 (quot num-cases 2)) :seed seed}
+  (prop/for-all [body (gen-body 2) find (gen/tuple (gen/choose 0 5) (gen/choose 0 5)) input (gen/elements [nil nil :scalar :coll])]
+                (let [where (existence-clauses body [] '[?a ?b ?c] '[?x ?y ?z] "")
+                      found (vec (distinct (filter symbol? (mapcat (juxt first peek) (filter #(and (vector? %) (= 3 (count %))) where)))))
+                      chosen #(nth found (mod % (count found)))
+                      query (vec (concat [:find] (distinct (map chosen find))
+                                         (case input :scalar [:in '$ '% (chosen 1)] :coll [:in '$ '% [(chosen 1) '...]] [:in '$ '%])
+                                         [:where] where))
+                      args (into [existence-rules] (case input :scalar [2] :coll [[1 2 3]] []))
+                      db @test-db-existence
+                      [oracle base planner] [(run-oracle query db args) (run-engine true query db args {}) (run-engine false query db args {})]]
+                  ;; A comparison that raises may never be reached.
+                  (or (not (set? base))
+                      (is (= base planner)
+                          (str "the planner is wrong on " (pr-str query) " args " (pr-str args)
+                               "\n  relational: " (pr-str base) "\n  planner:    " (pr-str planner)
+                               "\n  oracle:     " (pr-str oracle)))))))

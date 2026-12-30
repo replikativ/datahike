@@ -545,6 +545,14 @@
                                     :tx-data tx-data
                                     :tx-meta tx-meta})))
 
+(defn- run-fast-forward! [{:keys [sync?]} submit]
+  #?(:cljs (when sync?
+             (throw (ex-info "Synchronous fast-forward is not supported in ClojureScript."
+                             {:type :fast-forward/sync-not-supported}))))
+  (let [result (submit)]
+    #?(:clj (if sync? @result result)
+       :cljs result)))
+
 (defn fast-forward!
   "Make an existing commit the head of this connection's branch, like
   `git merge --ff-only`. `target` is a commit id or a branch in the same store.
@@ -564,10 +572,17 @@
   promise (CLJ) or channel (CLJS) of it. `:db-after` is `:db-before` if the
   branch was at the target already."
   ([conn target] (fast-forward! conn target #?(:clj {:sync? true} :cljs {:sync? false})))
-  ([conn target {:keys [sync?]}]
-   #?(:cljs (when sync?
-              (throw (ex-info "Synchronous fast-forward is not supported in ClojureScript."
-                              {:type :fast-forward/sync-not-supported}))))
-   (let [result (datahike.writer/fast-forward! conn target)]
-     #?(:clj (if sync? @result result)
-        :cljs result))))
+  ([conn target opts]
+   (run-fast-forward! opts #(datahike.writer/fast-forward! conn target))))
+
+(defn compare-and-fast-forward!
+  "Like `fast-forward!`, provided the durable branch head still equals
+  `expected-head`, a commit UUID. The writer checks even when already at
+  `target`. A mismatch raises `:fast-forward/stale-head` with `:expected-head`
+  and `:actual-head`. A concurrent change during publication raises
+  `:datahike/head-conflict`. Requires a store supporting conditional writes
+  (`:datahike/fencing-unavailable` otherwise)."
+  ([conn expected-head target]
+   (compare-and-fast-forward! conn expected-head target #?(:clj {:sync? true} :cljs {:sync? false})))
+  ([conn expected-head target opts]
+   (run-fast-forward! opts #(datahike.writer/compare-and-fast-forward! conn expected-head target))))
