@@ -64,6 +64,7 @@ The versioning API provides the following operations:
 - `branch!` - Create a new branch from an existing branch or commit id. From the id of an older commit it is refused while a garbage collection with a cutoff runs (`:type :branch/gc-running`)
 - `merge!` - Merge changes from one or more branches
 - `fast-forward!` - Move a branch to an existing commit that descends from its head
+- [`compare-and-fast-forward!`](#publishing-from-an-expected-commit) - Move the branch only if its head still matches the approved base
 - `force-branch!` - Create a branch from any in-memory DB value
 - `delete-branch!` - Remove a branch
 - `branch-history` - View commit history for a branch
@@ -71,7 +72,7 @@ The versioning API provides the following operations:
 - `branch-as-db` - Load the current state of a branch
 - `parent-commit-ids` - Get parent commits (for merge commits)
 
-All operations work with the connection's configured storage backend—no special setup required.
+`compare-and-fast-forward!` requires a backend with conditional writes.
 
 ## Example Use Cases
 
@@ -253,6 +254,34 @@ turn.
   `:commit-graph? false`.
 - It is not available over the HTTP writer (`:datahike-server`). Call it through
   the HTTP client API or where the writer runs.
+
+### Publishing from an expected commit
+
+If you prepared a change against a specific commit, pass that commit's UUID
+to the writer along with the target. For example, save the commit ID from
+`feature-conn` at review time and publish that exact ID after approval.
+
+```clojure
+(require '[datahike.api :as d])
+
+(def target (d/commit-id @feature-conn))
+;; After approval of base and target
+(d/compare-and-fast-forward! conn base target)
+```
+
+On a history A → B → C, a caller expecting A cannot publish C once the branch
+is at B. The writer checks the stored head after earlier transactions finish,
+even if the branch already names the target. A mismatch returns an error with
+`:type :fast-forward/stale-head`, `:expected-head` and `:actual-head`.
+Matching the expected head still requires the usual ancestry check.
+
+The writer uses the revision from that same read to protect the final write.
+A concurrent update raises `:datahike/head-conflict`. Stores without
+conditional writes fail with `:datahike/fencing-unavailable`. The comparison
+is by commit ID, so moving away from A and back to A before the check counts
+as a match. The result follows `d/fast-forward!`. For an asynchronous JVM
+call use `datahike.versioning/compare-and-fast-forward!` with a fourth
+argument of `{:sync? false}`.
 
 ## Query Pattern: Extracting Branch Differences
 

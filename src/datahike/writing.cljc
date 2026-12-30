@@ -334,7 +334,7 @@
                      :system-entities system-entities
                      :ident-ref-map ident-ref-map
                      :ref-ident-map ref-ident-map}
-        schema-meta-key (uuid schema-meta)
+        schema-meta-key (sc/key-of store schema-meta)
         backend                                           (di/konserve-backend (:index config) store)
         not-in-memory?                                    (not= :memory (-> config :store :backend))
         flush! (and flush? not-in-memory? #?@(:cljs [(not primary-flushed?)]))
@@ -477,14 +477,21 @@
           fuse? (and #?(:clj flush! :cljs (and flush? not-in-memory?))
                      (:fuse-index-roots? config)
                      (= (:index config) :datahike.index/persistent-set))
+          ;; Nothing else in the store has these nodes, and an index holds a
+          ;; stored root softly: once that is collected and out of the node
+          ;; cache, this open database could not read its index again.
+          fuse-root (fn [idx]
+                      (when-let [root (di/-root-node idx)]
+                        (di/-seed-root! idx root)
+                        root))
           fused-roots (when fuse?
-                        (cond-> {:eavt-root (di/-root-node eavt')
-                                 :aevt-root (di/-root-node aevt')
-                                 :avet-root (di/-root-node avet')}
+                        (cond-> {:eavt-root (fuse-root eavt')
+                                 :aevt-root (fuse-root aevt')
+                                 :avet-root (fuse-root avet')}
                           (:keep-history? config)
-                          (assoc :temporal-eavt-root (di/-root-node temporal-eavt')
-                                 :temporal-aevt-root (di/-root-node temporal-aevt')
-                                 :temporal-avet-root (di/-root-node temporal-avet'))))]
+                          (assoc :temporal-eavt-root (fuse-root temporal-eavt')
+                                 :temporal-aevt-root (fuse-root temporal-aevt')
+                                 :temporal-avet-root (fuse-root temporal-avet'))))]
       [schema-meta-kv-to-write
        (merge
         {:schema-meta-key  schema-meta-key
@@ -2130,7 +2137,7 @@
                  _ (reset! transient-index t-idx)
                  replayed (capture/reduce-deltas old idx-ident (fn [idx tx-report]
                                                                  (if use-transient?
-                                                                   (do (sec/-transact! idx tx-report) idx)
+                                                                   (do (sec/transact-or-purge! idx tx-report) idx)
                                                                    (sec/-transact idx tx-report)))
                                                  t-idx)
                  final-idx (if use-transient? (sec/-persistent! replayed) replayed)
@@ -2193,20 +2200,46 @@
              :tx-data []
              :tx-meta {:db/txInstant (get-in old [:meta :datahike/updated-at])}}))))
 
+(defn- merge-report
+  "Apply the transaction data of a merge. The report carries the parents for the
+   commit loop, not the database: later transactions build on `:db-after`, and
+   their commits are no merges."
+  [old parents {:keys [tx-data tx-meta]}]
+  (assoc (complete-db-update
+          old
+          (binding [sec/*durable-secondary-write-context* :commit]
+            (core/with old tx-data tx-meta)))
+         :datahike/merge-parents parents))
+
 (defn merge-writer!
-  "Writer operation for merge. Applies tx-data and records merge parents
-   on the db meta so the commit loop creates a multi-parent merge commit."
-  [old {:keys [parents tx-data tx-meta]}]
+  "Writer operation for merge. Applies tx-data and hands the merge parents to
+   the commit loop, which creates a multi-parent merge commit.
+
+   Branches are resolved here, to the commits they name now. A parent that does
+   not exist is the caller's mistake and refuses this merge only; found during
+   the commit it would shut the writer down."
+  [old {:keys [parents tx-data] :as args}]
   (log/trace :datahike/merge {:parent-count (count parents) :tx-count (count tx-data)})
-  (let [tx-report (complete-db-update
-                   old
-                   (binding [sec/*durable-secondary-write-context* :commit]
-                     (core/with old tx-data tx-meta)))
-        ;; Add merge parents to db meta — commit loop picks these up
-        branch (get-in old [:config :branch])
-        all-parents (conj (set parents) branch)]
-    (update tx-report :db-after
-            assoc-in [:meta :datahike/merge-parents] all-parents)))
+  (let [branch (get-in old [:config :branch])
+        store (:store old)
+        ;; The commit loop knows the head of the branch it writes. A head from
+        ;; before commit ids has none and stays a branch name.
+        resolved (fn [parent cids] (or (first cids) parent))]
+    #?(:clj
+       (merge-report old
+                     (into #{branch}
+                           (map #(resolved % (branch-heads-as-commits store [%])))
+                           (disj (set parents) branch))
+                     args)
+       :cljs
+       (pa/async
+        (loop [remaining (seq (disj (set parents) branch))
+               parents #{branch}]
+          (if remaining
+            (let [parent (first remaining)
+                  cids (pa/await (dip/chan->async-expr (resolve-parents store [parent] {})))]
+              (recur (next remaining) (conj parents (resolved parent cids))))
+            (merge-report old parents args)))))))
 
 (defn- read-current
   "Yields `[value revision]` of a mutable `key` as the store itself holds it. A
@@ -2335,7 +2368,7 @@
                            error))))
        (when revision (second written))))))
 
-(defn fast-forward!
+(defn- fast-forward*
   "Writer operation: make the existing commit `target` (a commit id or a branch)
    the head of `old`'s branch, provided the current head is one of its
    ancestors. Only the head record is written; the commit keeps its id.
@@ -2345,7 +2378,7 @@
    `:db-after` is `old` itself if the branch is already at `target`, and else
    has `::rebuild` in its metadata: the secondary indexes the caller has to
    rebuild because they are not stored."
-  [old target]
+  [old target expected-head]
   (let [{:keys [store config]} old
         branch (:branch config)
         head-cid (get-in old [:meta :datahike/commit-id])
@@ -2365,12 +2398,19 @@
                   {:type :fast-forward/no-commit-graph :branch branch}))
      ;; Also for an exclusive writer, which otherwise trusts its memory: after a
      ;; release and a reconnect there can be another one.
-     (let [[head revision] (<?- (read-current store branch))]
-       (when (not= head-cid (get-in head [:meta :datahike/commit-id]))
+     (let [[head revision] (<?- (read-current store branch))
+           actual-head (get-in head [:meta :datahike/commit-id])]
+       ;; Check the durable value even for a no-op. The same read supplies the
+       ;; revision that fences the write after ancestry and predicate checks.
+       (when (and expected-head (not= expected-head actual-head))
+         (throw (ex-info "The branch is no longer at the expected commit."
+                         {:type :fast-forward/stale-head :branch branch
+                          :expected-head expected-head :actual-head actual-head})))
+       (when (not= head-cid actual-head)
          (throw (ex-info "The branch head moved during the fast-forward, so it was not applied."
                          {:type :datahike/head-conflict :branch branch})))
-       (when (and (nil? revision) (fencing-required? old))
-         (log/raise "The branch head has no revision to fence against, but the connection requires fencing."
+       (when (and (nil? revision) (or expected-head (fencing-required? old)))
+         (log/raise "The branch head has no revision to fence against, but this operation requires fencing."
                     {:type :datahike/fencing-unavailable :branch branch}))
        (let [stored (<?- (fast-forward-target store target))
              target-cid (get-in stored [:meta :datahike/commit-id])]
@@ -2420,6 +2460,15 @@
                           ;; It expires by itself, and the head may have moved.
                           (log/warn :datahike/fast-forward-root-not-released
                                     {:id root-id :error e})))))))))))))
+
+(defn fast-forward! [old target]
+  (fast-forward* old target nil))
+
+(defn compare-and-fast-forward! [old expected-head target]
+  (when-not (uuid? expected-head)
+    (throw (ex-info "The expected head must be a commit id."
+                    {:type :fast-forward/invalid-expected-head :expected-head expected-head})))
+  (fast-forward* old target expected-head))
 
 #?(:clj
    (defn- validate-secondary-backfill-writer!

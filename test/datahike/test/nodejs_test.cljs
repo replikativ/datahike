@@ -38,6 +38,7 @@
             [datahike.test.query-or-test]
             [datahike.test.query-aggregates-test]
             [datahike.test.query-rules-test]
+            [datahike.test.query-fixpoint-test]
             [datahike.test.query-language-test]
             ;; The binding-seam law. It is .cljc, but a .cljc test only runs on
             ;; cljs if it is listed HERE — and that gap is exactly why a CLJS
@@ -549,9 +550,18 @@
                          main-name-set (set (map first main-names))]
                      (is (not (contains? main-name-set "Charlie")) "Main does not have Charlie yet"))
 
+                   ;; A parent that does not exist fails that merge only
+                   (is (= :parent-does-not-exist-in-store
+                          (:type (ex-data (<! (d/merge-db! conn #{:nope} [{:name "Nobody"}])))))
+                       "Unknown merge parent is refused")
+
                    ;; Merge feature into main
-                   (let [merge-report (<! (d/merge-db! conn #{:feature} [{:name "Charlie"}]))]
-                     (is (:db-after merge-report) "Merge produced db-after"))
+                   (let [main-head (d/commit-id @conn)
+                         merge-report (<! (d/merge-db! conn #{:feature} [{:name "Charlie"}]))]
+                     (is (:db-after merge-report) "Merge produced db-after")
+                     (is (= #{(d/commit-id @feat-conn)}
+                            (disj (d/parent-commit-ids @conn) main-head))
+                         "Merge commit has both heads as parents"))
 
                    ;; Main should now have Charlie
                    (let [main-names (d/q '[:find ?n :where [_ :name ?n]] @conn)
@@ -563,6 +573,11 @@
                    (let [report (<! (d/fast-forward! feat-conn :db))]
                      (is (= [] (:tx-data report)) "Fast-forward transacts nothing")
                      (is (= (d/commit-id @conn) (d/commit-id @feat-conn)) "Same commit on both branches"))
+                   (let [head (d/commit-id @conn)
+                         result (<! (d/compare-and-fast-forward! feat-conn head head))]
+                     (is (= head (d/commit-id (:db-after result))))
+                     (is (= :fast-forward/stale-head
+                            (:type (ex-data (<! (d/compare-and-fast-forward! feat-conn (random-uuid) head)))))))
                    (<! (d/transact! conn [{:name "Dora"}]))
                    (<! (d/transact! feat-conn [{:name "Erik"}]))
                    (is (= :fast-forward/diverged
@@ -1090,6 +1105,7 @@
                'datahike.test.query-or-test
                'datahike.test.query-aggregates-test
                'datahike.test.query-rules-test
+               'datahike.test.query-fixpoint-test
                'datahike.test.query-language-test
                'datahike.test.array-test
                'datahike.test.query-binding-seam-test

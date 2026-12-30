@@ -492,6 +492,17 @@
     (estimate-predicate-selectivity-heuristic pred-op)
     (sample-index-selectivity db scan-op pred-op pred-var const-val)))
 
+(defn estimate-range
+  "How many datoms of the indexed attribute `a`, as it is stored, have a value from
+   `from` to `to`, nil for no limit. `n` have the attribute."
+  [db a from to n]
+  (if (and #?(:cljs (not *metadata-only?*) :clj true) (di/-has-subtree-counts? (:avet db)))
+    (slice-count db :avet (datom e0 a from tx0) (datom emax a to txmax)
+                 (fn [^datahike.datom.Datom x ^datahike.datom.Datom y]
+                   (let [c (cmp-attr-only x y) v (.-v x) w (.-v y)]
+                     (if (and (zero? c) (some? v) (some? w)) (datom/compare-value v w) c))))
+    (max 1 (quot n 3))))
+
 (defn estimate-pushdown-range
   "Estimate cardinality after applying pushdown predicates to a pattern.
    Uses sampled predicate selectivity when db and scan-op are provided,

@@ -107,7 +107,8 @@
 (defn datom-expr [[esym asym vsym tsym]
                   [e-strat a-strat v-strat t-strat]
                   e-bound
-                  tx-bound]
+                  tx-bound
+                  added]
   (let [subst (fn [expr strategy bound]
                 (case strategy
                   :substitute expr
@@ -115,7 +116,8 @@
     `(datom ~(subst esym e-strat e-bound)
             ~(subst asym a-strat nil)
             ~(subst vsym v-strat nil)
-            ~(subst tsym t-strat tx-bound))))
+            ~(subst tsym t-strat tx-bound)
+            ~added)))
 
 (defn lookup-strategy-sub [index-key eavt-symbols eavt-strats]
   (let [[_ _ v-strat t-strat] eavt-strats
@@ -124,8 +126,11 @@
         has-substitution (contains? strat-set :substitute)
         index-expr (symbol index-key)
 
-        lower-datom (datom-expr eavt-symbols eavt-strats 'e0 'tx0)
-        upper-datom (datom-expr eavt-symbols eavt-strats 'emax 'txmax)
+        ;; In a history a retraction sorts before the assertion of the same
+        ;; value in the same transaction, so the lower bound is a retraction.
+        lower-datom (datom-expr eavt-symbols eavt-strats 'e0 'tx0
+                                (not= :substitute t-strat))
+        upper-datom (datom-expr eavt-symbols eavt-strats 'emax 'txmax true)
 
         ;; Either get all datoms or a subset where some values in the
         ;; datom are fixed.

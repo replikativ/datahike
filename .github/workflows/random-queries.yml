@@ -1,0 +1,53 @@
+name: Random queries
+
+# The generated query tests compare the engines with a naive evaluator. Pull
+# requests run them with a fixed seed, so that a failure belongs to the change;
+# this run looks for new ones. The log names the seed of a failure.
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/random-queries.yml
+
+permissions:
+  contents: read
+
+jobs:
+  random-queries:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      # The JDK is part of the runner image, so nothing is downloaded for it.
+      - name: Select Java 25
+        run: |
+          echo "JAVA_HOME=$JAVA_HOME_25_X64" >> "$GITHUB_ENV"
+          echo "$JAVA_HOME_25_X64/bin" >> "$GITHUB_PATH"
+
+      - name: Install clojure tools
+        uses: DeLaGuardo/setup-clojure@13.7.0
+        with:
+          cli: 1.12.7.1681
+          bb: 1.13.230
+
+      - name: Restore cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.m2/repository
+          key: ${{ runner.os }}-random-queries-${{ hashFiles('deps.edn') }}
+
+      - name: Compile Java classes
+        run: bb jcompile-test
+
+      - name: Run the generated tests with a random seed
+        env:
+          DATAHIKE_DIFF_SEED: random
+          DATAHIKE_DIFF_CASES: '20000'
+          LOG_LEVEL: ':warn'
+        run: >-
+          clojure -M:test -m kaocha.runner clj-pss
+          --focus datahike.test.query-differential-test
+          --focus datahike.test.secondary-index-aggregate-parity-test

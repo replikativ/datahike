@@ -280,6 +280,10 @@ jobs:
           name: Run integration test
           command: bb test integration
           no_output_timeout: 5m
+      - run:
+          name: Run the Git server's tests
+          command: bb test git
+          no_output_timeout: 5m
       - save_cache:
           key: deps-{{ checksum "deps.edn" }}
           paths:

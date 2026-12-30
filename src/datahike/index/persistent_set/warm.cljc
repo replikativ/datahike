@@ -54,10 +54,10 @@
 (defn- entries
   "PSS `warm-trees!` entries from datahike's option dialect: this index under
    `:index-key`, plus `:siblings` — `[index-key index]` pairs sharing the same
-   `:from`/`:to` bounds, which is correct because a db's indices are warmed for
-   the same scan or none."
-  [pset {:keys [index-key siblings from to] :or {index-key :index}}]
-  (mapv (fn [[k s]] {:key k :set s :from from :to to})
+   `:from`/`:to` bounds and their comparator `:cmp`, which is correct because a
+   db's indices are warmed for the same scan or none."
+  [pset {:keys [index-key siblings from to cmp] :or {index-key :index}}]
+  (mapv (fn [[k s]] {:key k :set s :from from :to to :cmp cmp})
         (cons [index-key pset] siblings)))
 
 (defn- pss-opts
@@ -84,7 +84,7 @@
 
 (defn warm!
   "Breadth-first warm of a persistent-set index into its node cache — see the
-   PSS walk for `:depth`/`:budget`/`:width`/`:from`/`:to` and the report;
+   PSS walk for `:depth`/`:budget`/`:width`/`:from`/`:to`/`:cmp` and the report;
    datahike adds `:index-key` (the label in `:by-index`), `:siblings` (other
    indices sharing this call's budget round-robin) and `:store-cache-size`
    (the clamp basis). Returns the report under `:sync?`, a channel carrying

@@ -231,7 +231,7 @@ Heidelberg University uses Datahike in an internal emotion tracking application 
 - Persistent data structures without mutation or locks
 - Dual-licensed: EPL-2.0 (open source) and commercial license
 
-See [datahike.io/proximum](https://datahike.io/proximum) for details. Integration as secondary index into Datahike coming soon.
+See [datahike.io/proximum](https://datahike.io/proximum) for details, and [Secondary indices](doc/secondary-indices.md#vector-similarity-with-proximum) for its use as an index in Datahike.
 
 ## pg-datahike: Speak PostgreSQL to Datahike
 

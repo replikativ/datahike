@@ -23,9 +23,9 @@
 
    `with-datom-upsert` added the new value's term and never subtracted the old
    one, which is right when history keeps it and wrong when nothing does. The
-   equal-value case is subtracted under both settings: `-upsert` replaces a
-   datom with the same `[e a v]` and `temporal-upsert` stores nothing at all, so
-   nothing was added and the addition has to be cancelled.
+   same holds where an unchanged value is written again (a valid-time attribute;
+   for others it writes nothing): without history the new datom replaces the old
+   one, and with history both assertions are stored and both count.
 
    These tests state the two properties that hold rather than a single formula:
    without history the sum is over the current index, with history it is not.
@@ -33,6 +33,7 @@
    unnoticed since 2020 (`e9d55972`)."
   (:require [clojure.test :refer [deftest testing is]]
             [datahike.api :as d]
+            [datahike.datom :as datom]
             [datahike.db.interface :as dbi]
             [datahike.writing :as writing]
             [datahike.test.utils :as utils]))
@@ -133,9 +134,7 @@
       (is (not= s h)))))
 
 (deftest an-overwrite-with-the-same-value-changes-nothing
-  (testing "`-upsert` replaces a datom with the same [e a v] and
-            `temporal-upsert` stores nothing, so no index changed and the sum
-            must not move either.
+  (testing "restating a value writes nothing, so the sum must not move either.
 
             `:keep-history? false` only: with history on, the transaction's own
             tx entity puts a `:db/txInstant` datom into the CURRENT index, which
@@ -149,6 +148,23 @@
             (is (= before (:hash @conn))
                 (str "keep-history? " keep-history?
                      ": re-asserting the same value moved the sum"))))))))
+
+(deftest a-datom-dated-ahead-is-not-the-next-transactions-own
+  (testing "a database that replays another's datoms can hold one dated to its
+            own next transaction. Overwriting it there drops nothing from the sum"
+    (with-conn true
+      (fn [conn]
+        (d/transact conn [{:name "a" :score 0}])
+        (let [e (:db/id (d/entity @conn [:name "a"]))
+              ahead (+ 2 (:max-tx @conn))
+              _ (d/transact conn [(datom/datom e :score 1 ahead true)])
+              before (:hash @conn)
+              {:keys [db-after]} (d/transact conn [[:db/add e :score 2]])
+              added (filter #(and (= e (:e %)) (= 2 (:v %))) (d/datoms db-after :eavt))
+              tx-datoms (d/datoms db-after :eavt (:max-tx db-after))]
+          (is (= ahead (:max-tx db-after)))
+          (is (= (:hash db-after)
+                 (reduce + before (map hash (concat added tx-datoms))))))))))
 
 (deftest the-sum-does-not-depend-on-insertion-order
   (testing "`hash-datom` ignores tx and `+` is commutative, so the same datoms

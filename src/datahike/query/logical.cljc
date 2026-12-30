@@ -164,11 +164,8 @@
    - db: database (for schema introspection in rule expansion)
    - where-clauses: vector of Datalog where clauses
    - bound-vars: set of externally bound variables (:in bindings)
-   - rules: parsed rules map {rule-name → [branches...]} or nil
-   - guarded-rules: set of rule names in current SCC (for recursive branches)"
+   - rules: parsed rules map {rule-name → [branches...]} or nil"
   ([db where-clauses bound-vars rules]
-   (build-logical-plan db where-clauses bound-vars rules nil))
-  ([db where-clauses bound-vars rules guarded-rules]
    (let [classified (mapv analyze/classify-clause where-clauses)
          all-clause-vars (into bound-vars
                                (mapcat analyze/extract-vars)
@@ -191,20 +188,8 @@
          {:keys [scans filters binds nots or-nodes rule-nodes passthrough-nodes and-nodes]}
          (reduce
           (fn [acc [idx ci]]
-            (let [is-rule? (rule-call? ci rules)
-                  lookup-mode (when is-rule?
-                                (:rule-lookup-mode (meta (:clause ci))))]
+            (let [is-rule? (rule-call? ci rules)]
               (cond
-                ;; Guarded rule call (inside recursive branch plan)
-                (and is-rule? guarded-rules
-                     (contains? guarded-rules (:e ci)))
-                (let [rule-vars (into #{} (filter analyze/free-var?) (rest (:clause ci)))
-                      mode (or lookup-mode :main)]
-                  (update acc :rule-nodes conj
-                          (tag-src (ir/->LRuleLookup (:clause ci) (:e ci)
-                                                     (vec (rest (:clause ci))) mode rule-vars)
-                                   idx)))
-
                 ;; Normal rule call — opaque node for lowering to expand
                 is-rule?
                 (let [rule-vars (into #{} (filter analyze/free-var?) (rest (:clause ci)))]
@@ -346,7 +331,7 @@
                   ;; grouping) and merge resulting nodes into parent as-is
                   :and
                   (let [sub-plan (build-logical-plan db (vec (:sub-clauses ci))
-                                                     all-clause-vars rules guarded-rules)]
+                                                     all-clause-vars rules)]
                     (update acc :and-nodes into
                             (.-nodes ^datahike.query.ir.LogicalPlan sub-plan)))
 

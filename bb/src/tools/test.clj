@@ -186,6 +186,12 @@
 (defn kabel []
   (kaocha "--focus" "kabel"))
 
+(defn git-server
+  "The Git server, with Geschichte from the `:git-server` alias."
+  []
+  (apply clj {:extra-env {"LOG_LEVEL" ":warn"}}
+         "-M:test:git-server" "-m" "kaocha.runner" ["--focus" "git"]))
+
 (defn datomic
   "Datomic Pro <-> datahike migration. Needs the `:datomic` alias for the peer
    jar, so it cannot go through `kaocha` above, which pins `-M:test`:
@@ -228,9 +234,10 @@
         (p/destroy server-process)))))
 
 (defn all [config]
-  (kaocha "--skip" "specs" "--skip" "migrate-slow")
+  (kaocha "--skip" "specs" "--skip" "migrate-slow" "--skip" "git")
   (specs)
   (kabel)
+  (git-server)
   (back-compat config)
   (native-image)
   (libdatahike)
@@ -249,6 +256,7 @@
       "back-compat" (back-compat config)
       "specs" (specs)
       "kabel" (kabel)
+      "git" (git-server)
       "datomic" (datomic)
       "cljs-node" (cljs-node-test)
       "cljs-browser" (cljs-browser-test)

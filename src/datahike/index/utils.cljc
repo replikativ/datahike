@@ -7,9 +7,9 @@
   (let [e (fn [^Datom datom] (when-not (or (and start? (= e0 (.-e datom)))
                                            (and (not start?) (= emax (.-e datom))))
                                (.-e datom)))
-        tx (fn [^Datom datom] (when-not (or (and start? (= tx0 (.-tx datom)))
-                                            (and (not start?) (= txmax (.-tx datom))))
-                                (.-tx datom)))
+        tx (fn [^Datom datom] (when-not (or (and start? (= tx0 (dd/datom-tx datom)))
+                                            (and (not start?) (= txmax (dd/datom-tx datom))))
+                                (dd/datom-tx datom)))
         datom-seq (case index-type
                     :aevt (list (.-a datom) (e datom) (.-v datom) (tx datom))
                     :avet (list (.-a datom) (.-v datom) (e datom) (tx datom))

@@ -6,6 +6,8 @@
    #?(:cljs [datahike.cljs :refer [Throwable]])
    [datahike.db :as db]
    [datahike.query :as dq]
+   [datahike.query.resolve :as qr]
+   [datahike.query.resource :as resource]
    [datahike.test.core-test]))
 
 (def test-db
@@ -451,6 +453,89 @@
           [?e2 :age 20])]
     #{[4 3] [3 3] [4 4]}))
 
+(deftest test-not-local-var-repeated
+  ;; A variable that occurs only inside a `not` and twice in one clause there.
+  ;; Restating the repetition turned the `not` into a `not-join` over every
+  ;; variable of its body, the local one included, so it demanded a binding
+  ;; from outside that nothing could give: "Cannot resolve any more clauses",
+  ;; or wrong rows from a `not` inside it.
+  (let [db (d/db-with (db/empty-db)
+                      (map-indexed (fn [i [from to]] {:db/id (inc i) :from from :to to})
+                                   [[1 1] [1 2] [2 3] [3 1] [4 5]]))
+        rules '[[(edge ?a ?b) [?e :from ?a] [?e :to ?b]]]
+        answer (fn [planner? where]
+                 (binding [dq/*disable-planner* (not planner?)
+                           dq/*query-result-cache?* false]
+                   (d/q {:find '[?a ?b] :in '[$ %] :where where} db rules)))]
+    (are [where res] (= {:planner res :base res}
+                        {:planner (answer true where) :base (answer false where)})
+      ;; ?k is local: drop the edges from a node that leads to a loop
+      '[(edge ?a ?b) (not (edge ?a ?k) (edge ?k ?k))]
+      #{[2 3] [4 5]}
+
+      ;; the same with the variable repeated in a pattern
+      '[(edge ?a ?b) (not (edge ?a ?k) [?k :from ?k])]
+      #{[2 3] [4 5]}
+
+      ;; the repeated variable comes from outside, the local one does not repeat
+      '[(edge ?a ?b) (not (edge ?a ?a) (edge ?k ?a))]
+      #{[2 3] [3 1] [4 5]}
+
+      ;; the local variable is in a `not` inside the `not`
+      '[(edge ?a ?b) (not (edge ?a ?a) (not (edge ?k ?a) [(< ?a ?k)]))]
+      #{[1 1] [1 2] [2 3] [3 1] [4 5]}
+
+      '[(edge ?a ?b) (not (edge ?b ?b) (not (edge ?k ?b) [(< ?k ?b)]))]
+      #{[1 2] [2 3] [4 5]})
+
+    (testing "a `not` that shares no variable with the query is still refused"
+      (doseq [planner? [true false]]
+        (is (thrown-with-msg? Throwable #"Cannot resolve any more clauses|Insufficient bindings"
+                              (answer planner? '[(edge ?a ?b) (not (edge ?k ?k))])))))))
+
+(deftest test-not-before-a-clause-that-binds-its-variable
+  ;; `?q` is not local to the `not` here, because another clause of the same
+  ;; conjunction binds it. The relational engine ran the `not` before that
+  ;; clause and treated `?q` as local.
+  (let [db (d/db-with (db/empty-db)
+                      (map-indexed (fn [i [from to]] {:db/id (inc i) :from from :to to})
+                                   [[4 3] [3 1] [1 2] [2 9] [2 3]]))
+        rules '[[(edge ?a ?b) [?e :from ?a] [?e :to ?b]]
+                [(late ?a) (edge ?k ?a) (not (edge ?a ?m)) [(inc ?k) ?m]]
+                [(later ?a) (edge ?k ?a) (not (edge ?a ?q) (edge ?q ?a)) (edge ?a ?q)]]
+        q (fn [disable? where]
+            (binding [dq/*disable-planner* disable?
+                      dq/*query-result-cache?* false]
+              (set (d/q {:find '[[?a ...]] :in '[$ %] :where where} db rules))))]
+    (are [where res] (= {:planner res :base res}
+                        {:planner (q false where) :base (q true where)})
+      '[(edge ?k ?a) (not [?e :from ?a] [?e :to ?q]) [(inc ?a) ?m] [(inc ?m) ?q]]
+      #{1 2 3 9}
+
+      '[($ not [?e :from ?a] [?e :to ?q]) (edge ?k ?a) [(inc ?a) ?m] [(inc ?m) ?q]]
+      #{1 2 3 9}
+
+      '[(edge ?k ?a) (not (edge ?a ?q)) (or-join [?a ?q] (edge ?a ?q) (edge ?q ?a))]
+      #{1 2 3 9}
+
+      ;; the variable is inside a second `not`
+      '[(edge ?k ?a) (not (edge ?a ?x) (not (edge ?x ?y))) (edge ?a ?y)]
+      #{}
+
+      ;; with a repeated variable (#1309)
+      '[(edge ?k ?a) (not (edge ?a ?q) (edge ?q ?q)) (edge ?a ?q)]
+      #{1 2 3}
+
+      ;; in a rule, where the clause that binds it comes in a later step
+      '[(late ?a)] #{1 2 3 9}
+      '[(later ?a)] #{1 2 3}
+
+      ;; nothing else binds it, or only locally: it stays local
+      '[(edge ?k ?a) (not (edge ?a ?q))]
+      #{9}
+      '[(edge ?k ?a) (not (edge ?a ?q)) (or-join [?a] (edge ?a ?q))]
+      #{})))
+
 (deftest test-insufficient-bindings
   ;; Both engines now accept NOT before its binder — the legacy engine's
   ;; iterative resolver defers an unresolvable NOT and retries it after
@@ -777,3 +862,123 @@
             (is (= #{[2]} (d/q query db :age)))
             (is (= #{} (d/q query db :weight)))
             (is (= #{[1] [2]} (d/q query db :height)))))))))
+
+(deftest test-not-compared-with-the-row
+  ;; What a negation compares with the row must not change what it means,
+  ;; wherever in the body the comparison is.
+  (let [db (d/db-with (db/empty-db {:tag {:db/cardinality :db.cardinality/many}})
+                      (for [i (range 1 41)]
+                        (cond-> {:db/id i :group (mod i 7) :at (mod (* i 13) 11)}
+                          (zero? (mod i 3)) (assoc :name (str "n" (mod i 4)))
+                          (zero? (mod i 5)) (assoc :done true :tag [(mod i 2) (mod i 3)]))))
+        rows '[[?e :group ?g] [?e :at ?t]]]
+    (doseq [negation '[;; no other one, the latest, the latest with ties decided
+                       (not-join [?e ?g] [?o :group ?g] [(not= ?o ?e)])
+                       (not-join [?g ?t] [?o :group ?g] [?o :at ?u] [(> ?u ?t)])
+                       (not-join [?e ?g ?t] [?o :group ?g] [?o :at ?u] [(>= ?u ?t)] [(not= ?o ?e)])
+                       (not [?o :group ?g] [?o :at ?u] [(> ?u ?t)])
+                       ;; the comparison isn't last
+                       (not-join [?e ?g] [?o :group ?g] [(> ?o ?e)] [?o :done true] [?o :tag ?tag])
+                       (not-join [?t ?g] [?o :group ?g] [?o :at ?u] [(< ?u ?t)] [(- ?t ?u) ?d] [(> ?d 5)])
+                       (not-join [?t ?g] [?o :group ?g] [?o :at ?u] [(- ?u 3) ?d] [(> ?d ?t)])
+                       ;; nothing links the body, or the row, or nothing is compared
+                       (not-join [?t] [?o :done true] [?o :at ?u] [(< ?u ?t)])
+                       (not-join [?t] [?o :done true] [(< 40 ?t)])
+                       (not [?o :group ?g] [?o :done true])
+                       (not [?o :group ?g] [?p :at ?t] [?p :name ?n] [(< ?o ?p)])
+                       (not [(< ?e ?t)])
+                       (not [(< ?e ?t)] [(< ?g 3)])
+                       ;; parts without a value for the row
+                       (not-join [?e ?g] [?o :group ?g] [?p :missing _] [(not= ?o ?e)])
+                       (not-join [?e ?g] [?o :group ?g] [?p :done true] [(not= ?o ?e)])
+                       ;; values that can't be compared exclude nothing
+                       (not-join [?g ?t] [?o :group ?g] [?o :name ?n] [(< ?n ?t)])
+                       ;; nested
+                       (not-join [?e ?g ?t] [?o :group ?g] [(not= ?o ?e)] (not [?o :at ?t]))
+                       (not-join [?e ?g ?t] [?o :group ?g] [(not= ?o ?e)]
+                                 (not-join [?o ?t] [?o :at ?u] [(> ?u ?t)]))
+                       (not-join [?e ?g ?t] (or [?o :group ?g] [?o :at ?t]) [(> ?o ?e)] [?o :done true])]]
+      (testing (str negation)
+        (let [query (into '[:find ?e ?g ?t :where] (conj rows negation))
+              answer (fn [relational?]
+                       (binding [dq/*disable-planner* relational?
+                                 dq/*query-result-cache?* false]
+                         (try (set (d/q query db))
+                              (catch #?(:clj Exception :cljs :default) e (ex-message e)))))]
+          (is (= (answer true) (answer false))))))
+    (testing "the function is an input"
+      (doseq [relational? [true false]]
+        (binding [dq/*disable-planner* relational? dq/*query-result-cache?* false]
+          (is (= #{[34] [35] [36] [37] [38] [39] [40]}
+                 (d/q '[:find ?e :in $ ?after :where [?e :group ?g]
+                        (not-join [?e ?g] [?o :group ?g] [(?after ?o ?e)])]
+                      db >))))))))
+
+(def ^:private calls (atom 0))
+
+(defn slow "A function that counts its calls." [x] (swap! calls inc) x)
+
+(defn later? "A predicate that is given the database." [_ a b] (> a b))
+
+(def ^:private functions
+  "ClojureScript can't find them by their name."
+  {'datahike.test.query-not-test/slow slow
+   'datahike.test.query-not-test/later? later?})
+
+(deftest test-one-solution-is-enough
+  (let [n 2000
+        db (d/db-with (db/empty-db) (for [i (range 1 (inc n))] {:db/id i :group 1 :at i :kind (mod i 3) :flag (even? i)}))
+        rules '[[(peer ?a ?b) [?a :group ?g] [?b :group ?g] [(not= ?a ?b)]]]]
+    (doseq [[clauses expected]
+            '[;; there is no other one, or none like it
+              [[(not-join [?e ?g] [?o :group ?g] [(not= ?o ?e)])] 0]
+              [[(not-join [?g ?t] [?o :group ?g] [?o :at ?u] [(> ?u ?t)])] 1]
+              [[(not-join [?g ?t] [?o :group ?g] [?o :at ?u] [(- ?u ?t) ?d] [(> ?d 0)])] 1]
+              [[(not-join [?g ?t] [?o :group ?g] [?o :at ?u] (not [(<= ?u ?t)]))] 1]
+              [[(not [?o :group ?g] [?o :at 7])] 0]
+              [[(not (peer ?e ?o))] 0]
+              ;; the predicate is given the database, another clause follows it
+              [[(not-join [?e ?g] [?o :group ?g] [(datahike.test.query-not-test/later? $ ?o ?e)])] 1]
+              [[(not-join [?e ?g] [?o :group ?g] [(datahike.test.query-not-test/later? $ ?o ?e)] [?o :kind 0])] 3]
+              ;; a chain: only those selected so far are joined with the next
+              [[[?e :at 4] (or-join [?g ?t] (and [?o :group ?g] [?o :at ?u] [(< ?u ?t)] [?p :group ?g] [?p :at ?v] [(< ?v ?u)]))] 1]
+              [[[?e :at 4] (not-join [?g ?t] [?o :group ?g] [?o :at ?u] [(- ?t ?u) ?d] [(= ?d 1)] [?p :group ?g] [?p :at ?v] [(+ ?v ?d) ?w] [(= ?w ?u)])] 0]
+              [[[?e :at 4] [?o :group ?g] [?o :at ?u] [(< ?u ?t)] [?p :group ?g] [?p :at ?v] [(< ?v ?u)]] 1]
+              ;; there is one
+              [[[?o :group ?g] [(not= ?o ?e)]] 2000]
+              [[(or-join [?e ?g] (and [?o :group ?g] [(not= ?o ?e)]))] 2000]
+              [[(peer ?e ?o)] 2000]
+              [[[?o :group ?g] [?o :kind ?k] [?p :kind ?k]] 2000]
+              [[[?o :flag true] [?o :group ?g] [(not= ?o ?e)]] 2000]
+              [[[?o :kind 1]] 2000]]]
+      (testing (str clauses)
+        ;; All pairs would be 4 million rows.
+        (binding [qr/*symbol-resolver* functions
+                  resource/*max-intermediate-slots* 200000
+                  dq/*disable-planner* false
+                  dq/*query-result-cache?* false]
+          (is (= expected
+                 (count (d/q (into '[:find ?e :in $ % :where [?e :group ?g] [?e :at ?t]] clauses) db rules)))))))))
+
+(deftest test-branches-that-only-compute
+  (let [db (d/db-with (db/empty-db) (for [i (range 1 11)] {:db/id i :x i}))]
+    (doseq [[clauses expected] '[[[(or-join [?x ?y] (and [(> ?x 5)] [(inc ?x) ?y]))] 5]
+                                 [[(or-join [?x ?y] (and [(> ?x 5)] [(inc ?x) ?y]) (and [(< ?x 2)] [(dec ?x) ?y]))] 6]
+                                 [[(not (or-join [?x ?y] (and [(> ?x 5)] [(inc ?x) ?y])))] 5]]
+            relational? [false true]]
+      (binding [dq/*disable-planner* relational?, dq/*query-result-cache?* false]
+        (is (= expected (count (d/q (into '[:find ?e :where [?e :x ?x]] clauses) db)))
+            (pr-str clauses relational?))))))
+
+(deftest test-functions-of-the-row-run-once
+  (let [n 100
+        db (d/db-with (db/empty-db) (for [i (range 1 (inc n))] {:db/id i :group 1 :at i}))]
+    (doseq [[clauses expected]
+            '[[[(not-join [?g ?t] [?o :group ?g] [?o :at ?u] [(datahike.test.query-not-test/slow ?t) ?d] [(> ?u ?d)])] 1]
+              [[(not-join [?g ?t] [?o :group ?g] [?o :at ?u] [(datahike.test.query-not-test/slow ?t) ?d] [(+ ?u ?d) ?z] [(> 0 ?z)])] 100]
+              [[(or-join [?g ?t] (and [?o :group ?g] [?o :at ?u] [(datahike.test.query-not-test/slow ?t) ?d] [(> ?u ?d)]))] 99]
+              [[[?o :group ?g] [?o :at ?u] [(datahike.test.query-not-test/slow ?u) ?d] [(> ?d ?t)]] 99]]]
+      (binding [qr/*symbol-resolver* functions, dq/*disable-planner* false, dq/*query-result-cache?* false]
+        (reset! calls 0)
+        (is (= expected (count (d/q (into '[:find ?e :where [?e :group ?g] [?e :at ?t]] clauses) db))))
+        (is (= n @calls) (pr-str clauses))))))

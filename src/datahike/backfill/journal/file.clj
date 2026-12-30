@@ -27,7 +27,9 @@
 (alter-meta! #'->Cursor assoc :private true)
 
 (def ^:private codec {:profile :archival
-                      :registry (elements/install-element-handlers (boring/tag-registry))})
+                      :registry (-> (boring/tag-registry)
+                                    elements/install-element-handlers
+                                    elements/install-value-handlers)})
 
 (defn- fail! [type message data]
   (throw (ex-info message (assoc data :type type))))

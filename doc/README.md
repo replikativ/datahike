@@ -69,6 +69,7 @@ For experienced users building production systems:
 - **[Compiled Query Engine](./query-engine.md)** - Fused scan execution, ORDER BY, query result cache, `d/explain` (beta; default engine)
 - **[Secondary Indices](./secondary-indices.md)** - Full-text search, vector similarity, columnar aggregates (experimental)
 - **[Distributed Architecture](./distributed.md)** - Distributed Index Space and real-time sync with Kabel
+- **[Git repositories](./git-server.md)** - Push code to the HTTP server and query it with Datalog (experimental)
 - **[Reducing write amplification](./write-amplification.md)** - Cut objects-per-commit on request-priced object stores: diff buffering, root fusion, commit-graph opt-out (experimental)
 - **[Index warming](./index-warming.md)** - Cut a cold reader's `misses × RTT` on high-latency stores: budget-bounded breadth-first prefetch of index levels, fetched concurrently (experimental)
 - **[Cross-database references](./cross-db-references.md)** - `dh://` URIs and reified links across databases (living vs record references)

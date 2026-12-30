@@ -166,7 +166,7 @@
              allv)
        false])
 
-    (:rule-call :recursive-rule :rule-lookup)
+    (:rule-call :recursive-rule)
     [(mapv (fn [v] {:op-idx op-idx :locus :call-args :var v :role :producer})
            (filter analyze/free-var? (:call-args op)))
      false]
@@ -254,7 +254,7 @@
   (case (:op op)
     (:entity-group :pattern-scan) (set (keys (:actual (group-column-layout op))))
     (:function :external-engine) (binding-vars (:binding op))
-    (:rule-call :recursive-rule :rule-lookup)
+    (:rule-call :recursive-rule)
     (into #{} (filter analyze/free-var?) (:call-args op))
     (:or :or-join) (or-produced-vars op)
     (:predicate :not :not-join) #{}

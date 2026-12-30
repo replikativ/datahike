@@ -201,19 +201,12 @@ bindings. It considers at most 64 input rows and favors nearby IDs.
 Scattered keys, mixed lookup references and pushed value ranges can
 keep the original scan. These cost thresholds can change.
 
-For example, a recursive rule may follow a reference from one entity
-to all reachable entities. When the planner proves that each step follows
-exactly the same reference, the executor can seek edges for just the
-newly reached entities. If the frontier grows wide or the traversal
-exhausts its seek budget, it reads the full edge relation once and
-continues with the same visited set. A cycle can reach the start entity.
-The zero-length path alone cannot.
-
-Other planned rules with fixed scans, including calls with intermediate
-slot limits, load those inputs once per call for the shared fixpoint
-evaluator. For more complex bindings the query uses the existing
-relational resolver. Its rule stack and demand tables can pause at
-index reads. A failed read propagates without restarting the query.
+A recursive rule reads what it needs. For example, `(reach 10 ?e)` looks up the
+edges of the entities that it reaches, in one batch of reads per round. If that
+has cost as much as reading the attribute, it reads the rest of the attribute
+once and continues. Rules that call database functions, such as `get-else`, use
+the relational resolver, which can also pause at index reads. A failed read
+propagates without restarting the query.
 
 Unsupported forms reject with `:query/unsupported-async`. These include
 query statistics, arbitrary symbol resolvers, and direct calls to the

@@ -99,7 +99,7 @@
    rather than an error."
   [db opts]
   (-> opts
-      (dissoc :from :to)
+      (dissoc :from :to :index-type)
       (assoc :store-cache-size (get-in db [:config :store-cache-size]))))
 
 (defn warm-index!
@@ -149,8 +149,10 @@
 
    The bounds come from `datahike.db.utils/components->pattern` — the SAME call
    `datahike.db/contextual-datoms` makes to build its `-slice` arguments, with
-   the same `e0`/`tx0` and `emax`/`txmax` fills. That is the point of this
-   function: warm and scan derive their range from one function, so they agree
+   the same `e0`/`tx0` and `emax`/`txmax` fills, and the walk compares with the
+   comparator that `-slice` picks for them, which skips the components left out.
+   That is the point of this function: warm and scan derive their range from one
+   function, so they agree
    by construction rather than by the caller getting a permutation right. It is
    also why this is the ONLY entry point that scopes a warm to a range.
 
@@ -174,6 +176,7 @@
      (let [bt (base-index-type index-type)]
        (di/-warm! idx (assoc (base-opts db opts)
                              :index-key index-type
+                             :index-type bt
                              :from (dbu/components->pattern db bt components
                                                             const/e0 const/tx0)
                              :to   (if unbounded?

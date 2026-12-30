@@ -188,6 +188,11 @@
               (is (= target (client/commit-id (:db-after report)) (client/commit-id @main)))
               (is (empty? (:tx-data report))))
             (is (= target (get-in (read-event stream) [:data :commit-id])))
+            (let [next-id (client/commit-id (:db-after (client/transact branch [{:name "c"}])))
+                  report (client/compare-and-fast-forward! main target next-id)]
+              (is (= next-id (client/commit-id (:db-after report)) (client/commit-id @main)))
+              (is (= next-id (get-in (read-event stream) [:data :commit-id])))
+              (is (thrown? Exception (client/compare-and-fast-forward! main target next-id))))
             (finally
               (close-stream! stream)
               (try (client/release branch) (catch Throwable _)))))

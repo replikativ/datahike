@@ -158,10 +158,10 @@
                                  :t :measurement,
                                  :type :solve}],
                      :clause '(rule ?x ?y),
-                     :rels [{:bound #{'?x '?y}, :rows 10}],
+                     :rels [{:bound #{'?x '?y}, :rows 6}],
                      :t :measurement,
                      :type :rule}
-                    {:clause '[(even? ?x)], :rels [{:bound #{'?x '?y}, :rows 6}], :t :measurement}]}
+                    {:clause '[(even? ?x)], :rels [{:bound #{'?x '?y}, :rows 4}], :t :measurement}]}
            (unify-stats (query-stats '[:find ?y ?x
                                        :in $ %
                                        :where [_ _ ?x]

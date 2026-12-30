@@ -2,12 +2,14 @@
   "Dual-execution correctness tests: compiled engine vs legacy engine.
    For every test case, runs through both engines and asserts identical results."
   (:require
+   [clojure.string :as str]
    [clojure.test :refer [is are deftest testing]]
    [datahike.api :as d]
    [datahike.db :as db]
    [datahike.query :as q]
    [datahike.array :as arr]
-   [datahike.query.execute :as ex]))
+   [datahike.query.execute :as ex]
+   [datahike.query.resource :as resource]))
 
 ;; ---------------------------------------------------------------------------
 ;; Test infrastructure
@@ -1251,26 +1253,69 @@
     (testing "the :in-bound form was already correct and stays on the direct path"
       (is (= #{[10] [14] [16] [19]} (set (d/q '[:find ?d :in $ ?ea ?eb :where [?d :m ?ea] [?d :m ?eb]] db 2 3)))))))
 
-(deftest grounded-closure-uses-the-rule-source-schema
+(deftest a-recursive-rule-uses-the-schema-of-its-source
   (let [ref-attr {:db/valueType :db.type/ref :db/cardinality :db.cardinality/one}
         primary (d/db-with (db/empty-db {:from ref-attr :to ref-attr})
                            [[:db/add 101 :from 1] [:db/add 101 :to 2]])
         other (d/db-with (db/empty-db {:from ref-attr})
                          [[:db/add 102 :from 1] [:db/add 102 :to 3]])
         rules '[[(r ?x ?y) [?e :from ?x] [?e :to ?y]]
-                [(r ?x ?y) [?e :from ?x] [?e :to ?m] (r ?m ?y)]]
-        execute #'ex/execute-ground-closure
-        original @execute]
+                [(r ?x ?y) [?e :from ?x] [?e :to ?m] (r ?m ?y)]]]
     (doseq [disable-planner? [false true]]
-      (let [sources (atom [])]
-        (binding [q/*disable-planner* disable-planner?
-                  q/*query-result-cache?* false]
-          (with-redefs-fn {execute (fn [db & args]
-                                     (swap! sources conj db)
-                                     (apply original db args))}
-            (fn []
-              (is (= #{[2 3]}
-                     (d/q '[:find ?a ?b :in $ $other %
-                            :where (r 1 ?a) ($other r 1 ?b)]
-                          primary other rules))))))
-        (is (= (if disable-planner? [] [primary]) @sources))))))
+      (binding [q/*disable-planner* disable-planner?
+                q/*query-result-cache?* false]
+        (is (= #{[2 3]}
+               (d/q '[:find ?a ?b :in $ $other %
+                      :where (r 1 ?a) ($other r 1 ?b)]
+                    primary other rules)))))))
+
+(deftest a-rule-head-that-repeats-a-variable-is-planned
+  (let [ref-attr {:db/valueType :db.type/ref :db/cardinality :db.cardinality/many}
+        db (d/db-with (db/empty-db {:next ref-attr :name {:db/unique :db.unique/identity}})
+                      [{:db/id 1 :name "a" :next 2 :kind :x} {:db/id 2 :name "b" :next 3 :score 3}
+                       {:db/id 3 :name "c" :next 1 :db/ident :the/c} {:db/id 4 :name "d" :score 1}])
+        rules '[[(reach ?a ?a) [?a :name _]]
+                [(reach ?a ?b) [?a :next ?m] (reach ?m ?b)]
+                [(edge ?a ?a) [?s :next ?a] [?a :next ?s]]
+                [(edge ?a ?b) [?a :next ?b]]
+                [(scored ?s ?s) [_ :score ?s]]
+                [(same ?x ?x) [(some? ?x)]]]
+        agree (fn [query & args] (assert-engines-agree db query (into [rules] args)))]
+    (testing "also where a scan uses what it answers"
+      (doseq [query '[[:find ?m ?n :in $ % :where (reach ?a ?b) [?a :name ?m] [?b :name ?n]]
+                      [:find ?n :in $ % :where [?a :name "a"] (reach ?a ?b) [?b :name ?n]]
+                      [:find ?m ?n :in $ % :where [?a :name ?m] (edge ?a ?b) [?b :name ?n]]
+                      [:find ?s ?n :in $ % :where (scored ?s ?t) [?t :name ?n]]]]
+        (is (str/includes? (str (d/explain query db rules)) "engine: planned") (pr-str query))
+        (agree query)))
+    (is (= #{["a"] ["b"] ["c"]} (d/q '[:find ?n :in $ % :where [?a :name "a"] (reach ?a ?b) [?b :name ?n]] db rules)))
+    (testing "with values that stand for an entity"
+      (agree '[:find ?n :in $ % ?a :where (reach ?a ?b) [?b :name ?n]] :the/c)
+      (agree '[:find ?b ?n :in $ % ?a :where (reach ?a ?b) [?b :name ?n]] :the/c)
+      (agree '[:find ?b ?n :in $ % ?a :where (reach ?a ?b) [?b :name ?n]] [:name "a"])
+      (agree '[:find ?b ?n :in $ % ?a :where (same ?a ?b) [?b :name ?n]] :the/c)
+      (agree '[:find ?b ?n :in $ % ?a :where (same ?a ?b) [?b :name ?n]] [:name "a"])
+      (agree '[:find ?b :in $ % ?a :where (reach ?a ?b)] :the/c)
+      (agree '[:find ?b ?n :in $ % [?a ...] :where (reach ?a ?b) [?b :name ?n]] [:the/c 1 [:name "b"]])
+      (agree '[:find ?k ?n :in $ % :where [_ :kind ?k] (same ?k ?l) [?l :name ?n]])
+      ;; `(identity 3)` is not `:the/c`
+      (doseq [b [:the/c [:name "a"] 3]]
+        (agree '[:find ?a :in $ % ?b :where (reach ?a ?b)] b)
+        (agree '[:find ?a ?n :in $ % ?b :where (reach ?a ?b) [?b :name ?n]] b)
+        (agree '[:find ?a ?b :in $ % ?b :where [?a :name _] [(identity ?a) ?b]] b)
+        (agree '[:find ?a :in $ % ?c :where (edge ?a ?b) [(identity ?b) ?c]] b))
+      (agree '[:find ?a :in $ % :where (reach ?a :the/c)]))))
+
+(deftest scans-that-share-one-value-are-not-crossed
+  ;; `?k` has one value, so it does not connect the scans of ?a and ?b. Side by side
+  ;; they are 2,250,000 rows; through the rule there are never more than 1,500.
+  (let [n 1500
+        db (d/db-with (db/empty-db {:from {:db/valueType :db.type/ref} :kind {:db/valueType :db.type/ref}})
+                      (cons {:db/id 1 :name "k"} (for [i (range 2 (+ 2 n))] {:db/id i :kind 1 :from (inc i)})))
+        rules '[[(back ?b ?a) [?b :from ?a]] [(back ?b ?a) [?b :over ?a]]]]
+    (binding [resource/*max-intermediate-slots* 200000]
+      (doseq [[query & args] '[[[:find ?a ?b :in $ % ?k :where (back ?b ?a) [?a :kind ?k] [?b :kind ?k]] 1]
+                               [[:find ?a ?b :in $ % :where (back ?b ?a) [?a :kind 1] [?b :kind 1]]]
+                               [[:find ?a ?b :in $ % :where [?k :name "k"] (back ?b ?a) [?a :kind ?k] [?b :kind ?k]]]
+                               [[:find ?a ?b :in $ % ?k :where (or [?b :from ?a] [?b :over ?a]) [?a :kind ?k] [?b :kind ?k]] 1]]]
+        (is (= (dec n) (count (apply d/q query db rules args))) (str query))))))

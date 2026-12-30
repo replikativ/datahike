@@ -478,13 +478,22 @@
             (sum-rel a)
             (sum-rel b))))))
 
+(defn exact-tuple-key-fn
+  "A key for the columns `attrs` of a tuple, see `datahike.array/exact-key`."
+  [attrs]
+  (let [idxs (vec (vals attrs))]
+    (if (= 1 (count idxs))
+      (let [idx (first idxs)] #(arr/exact-key (tget % idx)))
+      (fn [tuple] (mapv #(arr/exact-key (tget tuple %)) idxs)))))
+
 (defn distinct-rel
-  "Retain one tuple per visible binding, even when tuples have hidden fields."
+  "Retain one tuple per visible binding, even when tuples have hidden fields.
+   Bindings that can be told apart stay, even if they are equal."
   [{:keys [attrs tuples] :as relation}]
   (if (< (count tuples) 2)
     relation
     (let [key-width (count attrs)
-          key-fn (tuple-key-fn (map (fn [idx] #(tget % idx)) (vals attrs)))
+          key-fn (exact-tuple-key-fn attrs)
           account (resource/account :relation-distinct)
           tick (when cancel/*cancel* (cancel/ticker))]
       (resource/check-size! :relation-distinct-key key-width)
@@ -574,9 +583,8 @@
 
 (defn sub-context
   "The context a SUB-PLAN runs in: everything non-relational the caller had —
-   `:sources`, `:consts`, `:cancel`, `:settings`, `:rules`, the rule
-   accumulators and the rule demand sink — with exactly the relations the
-   caller chose to expose.
+   `:sources`, `:consts`, `:cancel`, `:settings`, `:rules` — with exactly the
+   relations the caller chose to expose.
 
    NOTE the key list is an ALLOW-LIST: a new non-relational context key is
    dropped from every sub-plan until it is added here, and dropping one fails
@@ -593,15 +601,8 @@
    — this names the non-relational part they all need, it does not claim to be
    the only way a sub-plan may be constructed."
   [context rels]
-  (-> (select-keys context [:sources :consts :cancel :settings :rules :literal-values
-                            :rule-accumulators :entity-filters
-                            #?@(:cljs [:datahike.query.execute/rule-inputs])
-                            ;; The recursive fixpoint's demand sink: a
-                            ;; `:rule-lookup` inside a branch SUB-PLAN is where
-                            ;; demand is harvested, so dropping it here loses
-                            ;; every demand tuple and the fixpoint silently
-                            ;; stops after the base case (#918).
-                            :rule-demand-sink])
+  (-> (select-keys context [:sources :consts :cancel :settings :rules :relational-rules
+                            :literal-values :entity-filters])
       (assoc :rels (vec rels))))
 
 ;; ---------------------------------------------------------------------------

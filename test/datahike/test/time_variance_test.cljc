@@ -6,6 +6,7 @@
    [datahike.api :as d]
    #?(:cljs [datahike.cljs :refer [Throwable]])
    [datahike.constants :as const]
+   [datahike.query :as dq]
    [datahike.test.utils :as du]
    [datahike.db.interface :as dbi]
    [datahike.test.async #?(:clj :refer :cljs :refer-macros) [deftest-async]])
@@ -520,4 +521,79 @@
         conn (<! (du/setup-db-async cfg))]
     (is (thrown-with-msg? Throwable #"Invalid transaction ID. Must be bigger than 536870912."
                           (d/as-of @conn 42)))
+    (d/release conn)))
+
+(deftest-async a-view-is-read-in-index-order
+  ;; Assembling an as-of or since view lost the order of the index.
+  (let [cfg (-> cfg-template
+                (assoc-in [:store :id] #uuid "71000000-0000-0000-0000-000000000008")
+                (assoc :initial-tx [{:db/ident :n :db/valueType :db.type/long :db/index true
+                                     :db/cardinality :db.cardinality/one}
+                                    {:db/ident :m :db/valueType :db.type/long :db/index true
+                                     :db/cardinality :db.cardinality/many}]))
+        conn (<! (du/setup-db-async cfg))
+        t0 (:max-tx @conn)
+        _ (<! (d/transact! conn (vec (for [i (range 12)]
+                                       {:db/id (+ 100 i) :n (mod (* 7 i) 12) :m [i (- i) 50]}))))
+        then @conn
+        _ (<! (d/transact! conn (vec (for [i (range 0 12 2)] {:db/id (+ 100 i) :n (+ 20 i)}))))
+        _ (<! (d/transact! conn [[:db/retract 103 :m 50]]))
+        as-of (d/as-of @conn (:max-tx then))
+        since (d/since @conn t0)
+        fields (fn [datoms] (mapv (juxt :e :a :v :tx) datoms))
+        reads {"datoms, eavt"       #(d/datoms % :eavt)
+               "datoms, aevt"       #(d/datoms % :aevt :n)
+               "datoms, avet"       #(d/datoms % :avet :m)
+               "seek-datoms, eavt"  #(d/seek-datoms % :eavt 103)
+               "seek-datoms, avet"  #(d/seek-datoms % :avet :n 5)
+               "rseek-datoms, eavt" #(d/rseek-datoms % :eavt 108)
+               "rseek-datoms, aevt" #(d/rseek-datoms % :aevt :n 105)
+               "rseek-datoms, avet" #(d/rseek-datoms % :avet :n 5)
+               "index-range"        #(d/index-range % {:attrid :n :start 2 :end 30})}
+        ours (fn [datoms] (filterv #(<= 100 (first %) 111) (fields datoms)))]
+    (doseq [[name read] reads]
+      (testing name
+        (is (= (fields (read then)) (fields (read as-of))) "as-of: like the database at that time")
+        (is (= (ours (read @conn)) (ours (read since))) "since the first transaction: like the current one")))
+    (d/release conn)))
+
+(deftest-async a-lookup-by-transaction-in-a-view
+  ;; An as-of or since view is assembled from all datoms of an attribute. The
+  ;; lookup took only those of the given transaction, so it missed that a later
+  ;; one inside the view had replaced the value. A history holds the retraction
+  ;; too, but a slice for one [e a v tx] began after it.
+  (let [cfg (assoc-in cfg-template [:store :id] #uuid "71000000-0000-0000-0000-000000000007")
+        conn (<! (du/setup-db-async cfg))
+        t0 (:max-tx @conn)
+        alice (:db/id (d/entity @conn [:name "Alice"]))
+        bob (:db/id (d/entity @conn [:name "Bob"]))
+        _ (<! (d/transact! conn [{:db/id alice :age 30}]))
+        t1 (:max-tx @conn)
+        _ (<! (d/transact! conn [{:db/id bob :age 40}]))
+        fields (fn [datoms] (mapv (juxt :e :v :tx :added) datoms))
+        both (fn [query & args]
+               (let [[a b] (mapv #(binding [dq/*disable-planner* %] (set (apply d/q query args)))
+                                 [false true])]
+                 (is (= a b) "the engines agree")
+                 a))
+        as-of (d/as-of @conn t1)
+        since (d/since @conn (dec t0))
+        history (d/history @conn)]
+    (testing "queries"
+      (is (= #{[bob]} (both '[:find ?e :in $ ?tx :where [?e :age _ ?tx]] as-of t0)))
+      (is (= #{[alice]} (both '[:find ?e :in $ ?tx :where [?e :age _ ?tx]] as-of t1)))
+      (is (= #{["Bob"]} (both '[:find ?n :in $ [?tx ...] :where [?e :name ?n] [?e :age _ ?tx]] as-of [t0])))
+      (is (= #{[alice]} (both '[:find ?e :in $ ?tx :where [?e :name _] (not [?e :age _ ?tx])] as-of t0)))
+      (is (= #{} (both '[:find ?e :in $ ?tx :where [?e :age _ ?tx]] since t0)))
+      (is (= #{[false]} (both '[:find ?op :in $ ?e ?tx :where [?e :age 25 ?tx ?op]] history alice t1)))
+      (is (= #{[true]} (both '[:find ?op :in $ ?e ?tx :where [?e :age 25 ?tx ?op]] history alice t0))))
+    (testing "datoms"
+      (is (= [] (fields (d/datoms as-of :eavt alice :age 25 t0))))
+      (is (= [[alice 30 t1 true]] (fields (d/datoms as-of :eavt alice :age 30 t1))))
+      (is (= [[bob 35 t0 true]] (fields (d/datoms as-of :aevt :age bob 35 t0))))
+      (is (= [[alice 25 t1 false]] (fields (d/datoms history :eavt alice :age 25 t1))))
+      (is (= [[alice 25 t0 true]] (fields (d/datoms history :eavt alice :age 25 t0)))))
+    (testing "seeking backwards from a transaction"
+      (is (not-any? #{[alice 25 t0 true]} (fields (d/rseek-datoms as-of :eavt alice :age 25 t0))))
+      (is (some #{[alice 30 t1 true]} (fields (d/rseek-datoms as-of :eavt alice :age 30 t1)))))
     (d/release conn)))

@@ -133,6 +133,24 @@
       [{:db/id 2 :_friends [[:name "Ivan"] [:name "Oleg"]]}]
       {:db/id 1 :name "Ivan" :friends #{{:db/id 2}}})))
 
+;; A pair of values looks like a lookup ref when its first keyword happens to
+;; name a unique attribute.
+(deftest pairs-of-keywords-are-not-lookup-refs
+  (let [db (d/db-with (db/empty-db {:name    {:db/unique :db.unique/identity}
+                                    :tags    {:db/cardinality :db.cardinality/many}
+                                    :friends {:db/valueType   :db.type/ref
+                                              :db/cardinality :db.cardinality/many}})
+                      [{:db/id 1 :name "Ivan"}])
+        tags (fn [value] (:tags (d/entity (d/db-with db [{:db/id 2 :tags value}]) 2)))]
+    (doseq [value [[:name :age] #{:name :age} (list :name :age) [:name :age :name]]]
+      (is (= #{:name :age} (tags value))))
+    (is (= #{:name} (tags [:name]) (tags :name)))
+    (testing "unlike in a ref, in either direction"
+      (is (= [1] (map :v (d/datoms (d/db-with db [{:db/id 2 :friends [:name "Ivan"]}])
+                                   :eavt 2 :friends))))
+      (is (= [2] (map :v (d/datoms (d/db-with db [{:db/id 2 :_friends [:name "Ivan"]}])
+                                   :eavt 1 :friends)))))))
+
 (deftest lookup-refs-index-access
   (let [db (d/db-with (db/empty-db {:name    {:db/unique :db.unique/identity}
                                     :friends {:db/valueType :db.type/ref

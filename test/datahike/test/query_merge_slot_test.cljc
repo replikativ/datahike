@@ -209,3 +209,126 @@
       ;; x/t 7 is no boolean, so nothing can satisfy both patterns
       (is (= #{} (both '[:find ?e :where [?e :x/t ?p] [?e :x/s _ _ ?p]] db)))
       (is (= #{} (both '[:find ?e ?p :where [?e :x/s _ _ ?p] [?e :x/t ?p]] history))))))
+
+(defn- permutations [xs]
+  (if (empty? xs)
+    [[]]
+    (for [i (range (count xs))
+          more (permutations (concat (take i xs) (drop (inc i) xs)))]
+      (into [(nth xs i)] more))))
+
+(defn- in-every-order
+  "The answer to `:find find :where clauses`, after checking that the planner and
+   the reference engine agree on it for every order of the clauses."
+  [find clauses & args]
+  (let [answers (into #{}
+                      (map (fn [order]
+                             (apply both (vec (concat [:find] find [:where] order)) args)))
+                      (permutations clauses))]
+    (is (= 1 (count answers)) (str "the clause order changes the answer to " (pr-str clauses)))
+    (first answers)))
+
+(deftest two-groups-joined-by-any-slot
+  ;; The entity `?p` has a second pattern, and only that one has the variable
+  ;; shared with `?r`. The producing group handed on the VALUE of that pattern
+  ;; whichever slot the variable was in.
+  (let [{:keys [db history tx1 tx2]} (setup)
+        ids (into {} (d/q '[:find ?k ?e :where [?e :x/k ?k]] db))]
+    (doseq [[label d] [["current" db] ["history" history]]]
+      (testing label
+        (testing "a transaction variable"
+          (doseq [second-pattern '[[?p :x/k ?k] [?p :x/i 1] [?p :x/k "a"]]]
+            ;; a's t is from tx2, as are c's t and d's s 5
+            (is (= #{[(ids "a")] [(ids "c")]}
+                   (in-every-order '[?r] [second-pattern '[?p :x/t _ ?tx] '[?r :x/t 7 ?tx]] d)))
+            (is (= #{[tx2]}
+                   (in-every-order '[?tx] [second-pattern '[?p :x/t _ ?tx] '[?r :x/t _ ?tx]] d)))
+            (is (= #{[(ids "d") tx2]}
+                   (in-every-order '[?r ?tx] [second-pattern '[?p :x/t _ ?tx] '[?r :x/s 5 ?tx]] d)))))
+        (testing "the transaction as the entity of the other group"
+          (is (= 1 (count (in-every-order '[?when] '[[?p :x/k "a"] [?p :x/t _ ?tx]
+                                                     [?tx :db/txInstant ?when]] d)))))
+        (testing "a value variable was right and stays so"
+          (is (= #{[(ids "a")] [(ids "c")]}
+                 (in-every-order '[?r] '[[?p :x/k "a"] [?p :x/t ?v] [?r :x/t ?v]] d))))
+        (testing "the entity"
+          (is (= #{[7]} (in-every-order '[?v] '[[?p :x/k "a"] [?p :x/i 1] [?p :x/t ?v]] d))))
+        (testing "a disjunction, a rule and an aggregate over the join"
+          (is (= #{[(ids "a")] [(ids "c")]}
+                 (both '[:find ?r :where (or-join [?r]
+                                                  (and [?p :x/k "a"] [?p :x/t _ ?tx] [?r :x/t 7 ?tx]))] d)
+                 (both '[:find ?r :in $ % :where (beside ?r)] d
+                       '[[(beside ?r) [?p :x/k "a"] [?p :x/t _ ?tx] [?r :x/t 7 ?tx]]])))
+          (is (= #{[(ids "b")] [(ids "d")]}
+                 (both '[:find ?e :where [?e :x/k _]
+                         (not-join [?e] [?p :x/k "a"] [?p :x/t _ ?tx] [?e :x/t 7 ?tx])] d)))
+          (is (= [[2]] (vec (both '[:find (count ?r) :where [?p :x/k "a"] [?p :x/t _ ?tx]
+                                    [?r :x/t _ ?tx]] d)))))))
+    (testing "an added variable"
+      ;; c's `s 9` is the only one retracted beside d's `s 4`
+      (is (= #{[true]} (in-every-order '[?op] '[[?p :x/k "a"] [?p :x/s _ _ ?op] [?r :x/s _ _ ?op]] db)))
+      (is (= #{[true]} (in-every-order '[?op] '[[?p :x/k "a"] [?p :x/s _ _ ?op] [?r :x/s _ _ ?op]] history)))
+      (is (= #{[true] [false]}
+             (in-every-order '[?op] '[[?p :x/k "c"] [?p :x/s _ _ ?op] [?r :x/s _ _ ?op]] history)))
+      (is (= #{[(ids "c") 9] [(ids "d") 4]}
+             (in-every-order '[?r ?v] '[[?p :x/k "c"] [?p :x/s _ _ ?op] [?r :x/s ?v _ ?op]
+                                        [(false? ?op)]] history))))
+    (testing "as of and since, where the views hold different transactions"
+      (is (= #{} (in-every-order '[?r] '[[?p :x/k "a"] [?p :x/t _ ?tx] [?r :x/t 7 ?tx]] (d/as-of db tx1))))
+      (is (= #{[(ids "a")] [(ids "c")]}
+             (in-every-order '[?r] '[[?p :x/k ?k] [?p :x/t _ ?tx] [?r :x/t 7 ?tx]] (d/as-of db tx2))
+             (in-every-order '[?r] '[[?p :x/s ?v] [?p :x/s _ ?tx] [?r :x/t 7 ?tx]] (d/since db tx1)))))))
+
+(deftest several-groups-joined-to-one-by-the-same-variable
+  ;; Each further group restricts the join. Their matches were collected one
+  ;; after the other, which answers with the union.
+  (let [{:keys [db history]} (setup)
+        ids (into {} (d/q '[:find ?k ?e :where [?e :x/k ?k]] db))]
+    (doseq [[label d] [["current" db] ["history" history]]]
+      (testing label
+        (testing "s 4 is a's in both, s 5 is d's; no i is 4, 5 or 9"
+          (is (= #{} (in-every-order '[?v] '[[?a :x/s ?v] [?b :x/s ?v] [?c :x/i ?v]] d)))
+          (is (= #{} (in-every-order '[?v] '[[?a :x/i ?v] [?b :x/s ?v] [?c :x/i ?v]] d))))
+        (testing "through the transaction"
+          ;; s 5 and t are of tx2, k and i of tx1
+          (is (= #{} (in-every-order '[?tx] '[[?a :x/s _ ?tx] [?b :x/t _ ?tx] [?c :x/i _ ?tx]] d)))
+          (is (= 1 (count (in-every-order '[?tx] '[[?a :x/s 5 ?tx] [?b :x/t _ ?tx] [?c :x/s _ ?tx]] d)))))
+        (testing "through the entity, with two variables on the producer"
+          (is (= #{} (in-every-order '[?e] '[[?e :x/i 1 ?tx] [?a :x/t _ ?tx] [?b :x/k _ ?tx]] d)))
+          (is (= #{[(ids "a")] [(ids "b")] [(ids "c")]}
+                 (in-every-order '[?e] '[[?e :x/i 1 ?tx] [?a :x/s 4 ?tx] [?b :x/k _ ?tx]] history))))))))
+
+(deftest two-scans-that-share-an-attribute-variable
+  ;; Each waited for the other to bind `?a`, so neither was runnable. What went
+  ;; first was then up to the hash order of the clauses, thus to the names of
+  ;; the variables, and a predicate that went first dropped every row.
+  (let [{:keys [db]} (setup)]
+    (doseq [i (range 20)]
+      (let [[e f a v w] (map #(symbol (str % i)) ["?e" "?f" "?a" "?v" "?w"])]
+        (is (= #{[4 5] [5 4]}
+               (both [:find v w :where [e a v] [f a w] [f :x/i '_] [e :x/s '_] [f :x/s '_]
+                      [(list 'not= v w)] [(list '< 3 v 6)] [(list '< 3 w 6)]] db)))))))
+
+(deftest a-history-scan-in-value-order
+  ;; The scan of an indexed value range, or one driven by the values of another
+  ;; group, visits the entities in the order of their values. The further
+  ;; patterns were read with a cursor that only moves forward through the
+  ;; entities, so an entity after a larger one was lost.
+  (let [cfg {:store {:backend :memory :id (random-uuid)}
+             :schema-flexibility :write :keep-history? true}
+        _ (d/create-database cfg)
+        conn (d/connect cfg)
+        _ (d/transact conn schema)
+        _ (d/transact conn (vec (for [i (range 30)] {:x/k (str "k" i) :x/i (- 30 i) :x/t i})))]
+    (doseq [[label d] [["current" @conn] ["history" (d/history @conn)]]]
+      (testing label
+        (is (= (set (for [i (range 30)] [(- 30 i) i]))
+               (both '[:find ?i ?t :where [?e :x/i ?i] [?e :x/t ?t] [(>= ?i 1)]] d)))
+        (is (= (set (for [i (range 21)] [(- 30 i) (str "k" i)]))
+               (both '[:find ?i ?k :where [?e :x/i ?i] [?e :x/k ?k] [(>= ?i 10)]] d)))
+        ;; f's t is e's i, for 1 to 29
+        (is (= (set (for [i (range 1 30)] [(str "k" i) i (str "k" (- 30 i))]))
+               (both '[:find ?k ?t ?l :where [?f :x/k ?k] [?f :x/t ?t] [?e :x/i ?t] [?e :x/k ?l]] d)))
+        (is (= #{["k28" "k2"] ["k3" "k27"]}
+               (both '[:find ?k ?l :in $ [?k ...]
+                       :where [?f :x/k ?k] [?f :x/t ?t] [?e :x/i ?t] [?e :x/k ?l]] d ["k28" "k3"])))))))

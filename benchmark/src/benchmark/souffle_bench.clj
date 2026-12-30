@@ -118,7 +118,7 @@ tc(x, y) :- tc(x, z), follows(z, y).
   []
   (alter-var-root #'q/*query-result-cache?* (constantly false))
   (println "\n=== RECURSIVE RULE BENCHMARKS: Datahike vs Soufflé ===")
-  (println (str "  Query planner: " (System/getenv "DATAHIKE_QUERY_PLANNER")))
+  (println (str "  Query planner: " (if q/*disable-planner* "off" "on")))
 
   (let [rule-query '[:find ?e ?e2
                       :in $ %

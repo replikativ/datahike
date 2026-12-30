@@ -54,6 +54,12 @@
                    (<! (d/create-database cfg))
                    (<! (d/connect cfg {:sync? false}))))))
 
+(deftest leaves-out-vector-chunks
+  (is (not (w/replicate-key? [:vectors :chunk (rand-uuid)] nil)))
+  (is (not (w/replicate-key? [:edges :chunk (rand-uuid)] nil)))
+  (doseq [k [:db :branches (rand-uuid) [:vectors :other 1] [:schema :chunk 1] "k"]]
+    (is (w/replicate-key? k nil) (pr-str k))))
+
 (deftest-async walk-follows-store-refs
   (let [cfg   {:store {:backend :file :path (tmp-path (rand-uuid)) :id (rand-uuid)}
                :schema-flexibility :write :keep-history? false}

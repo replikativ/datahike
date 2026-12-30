@@ -346,6 +346,26 @@
             "warmed via components: the avet scan is served from cache")
         (finally (d/release conn))))))
 
+(deftest warm-datoms-covers-every-component-prefix
+  ;; A component that is left out is nil in the bounds. The tree orders nil like a
+  ;; value, so the walk has to compare as the scan does.
+  (let [cfg (config 8 :keep-history? true)
+        id  (let [conn (fresh-db 400 8 cfg), e (:db/id (d/entity @conn [:item/id 150]))]
+              (d/release conn) e)]
+    (doseq [[idx components] [[:eavt []] [:eavt [id]] [:eavt [id :item/name]] [:eavt [id :item/name "item-150"]]
+                              [:aevt [:item/name]] [:aevt [:item/name id]] [:aevt [:item/name id "item-150"]]
+                              [:avet [:item/id]] [:avet [:item/id 150]] [:avet [:item/id 150 id]]]
+            unbounded? [false true]
+            :let [scan #(count ((if unbounded? d/seek-datoms d/datoms) % {:index idx :components components}))
+                  run  (fn [warm? scan?]
+                         (let [conn (d/connect cfg), db @conn]
+                           (try (reads-during db idx #(do (when warm? (warm/warm-datoms! db idx components {:depth :with-leaves :budget 100000 :unbounded? unbounded?}))
+                                                          (when scan? (scan db))))
+                                (finally (d/release conn)))))
+                  cold (run false true)]]
+      (is (pos? cold))
+      (is (= [cold cold] [(run true false) (run true true)]) (pr-str idx components {:unbounded? unbounded?})))))
+
 (deftest unbounded-warm-datoms-is-readahead-not-a-range
   (testing ":unbounded? gives seek-datoms' end-of-index upper bound, so :budget is the only bound"
     ;; What `warm-seek!` used to assert, on the flag that absorbed it.

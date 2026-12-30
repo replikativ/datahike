@@ -18,6 +18,7 @@
 (def delete-key ::delete!)
 (def cancel-delete-key ::cancel-delete!)
 (def stored-store-key ::stored-store)
+(def named-config-key ::named-config)
 (def conn-key ::conn)
 (def listeners-key ::listeners)
 
@@ -270,6 +271,20 @@
   [conn]
   (mapv #(pull-entry conn %) (entry-refs conn)))
 
+(defn active-entry
+  "The active catalog entry with this name, or nil."
+  [conn name]
+  (some->> (entry-refs conn)
+           (filter #(and (= :active (:state %)) (= name (:name %))))
+           first
+           (pull-entry conn)))
+
+(defn name-taken?
+  "Whether a catalog entry has this name, also one of a deleted database, which
+   keeps it."
+  [conn name]
+  (some? (d/entity @conn [:datahike.system.database/name name])))
+
 (defn- visible? [config principal {:keys [store-id]}]
   (if-let [authorize (:authorize config)]
     (authorize {:op :read
@@ -277,6 +292,18 @@
                 :db {:store-id (parse-uuid store-id) :branch :db}
                 :payload nil})
     true))
+
+(defn named-config
+  "The config of the active database called `name`, if the principal may read it.
+   Of a store that needs access the catalog does not have, only the id: the
+   deployment has to say where it is."
+  [conn config principal name]
+  (when-let [entry (active-entry conn name)]
+    (when (visible? config principal entry)
+      (let [config (:config entry)]
+        (cond-> (dissoc config ::store-access-required?)
+          (::store-access-required? config)
+          (assoc :store (credentials/managed-store (get-in config [:store :id]))))))))
 
 (defn visible-entries
   "Active catalog entries the principal may read."
@@ -346,7 +373,8 @@
                  prepare-delete-key (partial prepare-delete! conn listeners)
                  delete-key (partial mark-deleted! conn listeners)
                  cancel-delete-key (partial cancel-delete! conn listeners)
-                 stored-store-key (partial stored-store conn))))
+                 stored-store-key (partial stored-store conn)
+                 named-config-key (partial named-config conn))))
     config))
 
 (defn close! [config]

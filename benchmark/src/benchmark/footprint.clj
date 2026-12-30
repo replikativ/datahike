@@ -115,7 +115,7 @@
   [conn ^String path]
   (let [db @conn
         res (@#'gc/reachable-in-branch (:store db) (get-in db [:config :branch]) far-future
-                                       (:config db) (atom {}) {:sync? true :require-head? true})
+                                       (:config db) (@#'gc/new-walk-state) {:sync? true :require-head? true})
         ks (conj (into (:reachable res) (:store-refs res)) :branches)]
     {:objects (count ks)
      :bytes (transduce (map #(.length (key-file path %))) + 0 ks)}))

@@ -165,8 +165,7 @@
       @result)))
 
 (deftest standalone-broadcasts-http-and-kabel-writes-once
-  (let [http-port (free-port)
-        kabel-port (free-port)
+  (let [kabel-port (free-port)
         server-id (random-uuid)
         client-id (random-uuid)
         store-id (random-uuid)
@@ -179,7 +178,8 @@
         _ (d/create-database store-config)
         server (http-server/start-server
                 {:host "127.0.0.1"
-                 :port http-port
+                 ;; Jetty binds after Kabel. Two free-port calls can return the same port.
+                 :port 0
                  :join? false
                  :metrics false
                  :token "http-kabel-token"

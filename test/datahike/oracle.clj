@@ -103,7 +103,7 @@
 ;; may depend on that order.
 
 (defn- all-datoms [db]
-  (mapv (fn [d] [(:e d) (:a d) (:v d)]) (d/datoms db :eavt)))
+  (mapv (fn [d] [(:e d) (:a d) (:v d) (:tx d) (:added d)]) (d/datoms db :eavt)))
 
 (defn- stored-attribute [db attr]
   (if (and (:attribute-refs? (dbi/-config db)) (keyword? attr))
@@ -315,7 +315,7 @@
 (declare eval-clauses eval-clause)
 
 (defn- eval-pattern
-  "[?e :attr ?v] — the nested loop. For each env, for each datom, unify."
+  "[?e :attr ?v ?tx ?added] — the nested loop. For each env, for each datom, unify."
   [ctx envs clause]
   (let [[src clause] (if (src-var? (first clause))
                        [(first clause) (vec (rest clause))]
@@ -324,8 +324,8 @@
         datoms (get (:datoms-of ctx) src)
         refs? (:attribute-refs? (dbi/-config db))
         ident-attr (stored-attribute db :db/ident)
-        pat (into clause (repeat (- 3 (count clause)) '_))
-        [e a v] pat
+        pat (into clause (repeat (- 5 (count clause)) '_))
+        [e a v tx added] pat
         e (resolve-e db e)
         v (resolve-v db a v)
         entity-slot (fn [value]
@@ -348,10 +348,12 @@
     (if (or (= no-match e) (= no-match v))
       []
       (for [env envs
-            [de da dv] datoms
+            [de da dv dtx dadded] datoms
             :let [env (bind env e de entity-slot)
                   env (when env (bind env a da attribute-slot))
-                  env (when env (bind env v dv (if (dbu/ref? db da) entity-slot identity)))]
+                  env (when env (bind env v dv (if (dbu/ref? db da) entity-slot identity)))
+                  env (when env (bind env tx dtx identity))
+                  env (when env (bind env added dadded identity))]
             :when env]
         env))))
 

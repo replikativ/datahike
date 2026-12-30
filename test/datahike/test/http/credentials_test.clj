@@ -12,7 +12,7 @@
             [datahike.http.client :as client]
             [datahike.http.kabel :as http-kabel]
             [datahike.http.routes :as routes]
-            [datahike.http.pg :as pg]
+            [datahike.http.catalog :as catalog]
             [datahike.http.server :as server]
             [datahike.http.system :as system]
             [datahike.http.writer]
@@ -209,8 +209,8 @@
     (is (= [{:store-id id :branch :db}] (routes/databases [remote])))
     (testing "the pg listener resolves a managed catalog entry locally"
       (is (= {:backend :memory :id id}
-             (:store (#'pg/effective-config {:resolve-store (constantly {:backend :memory})}
-                                            {:config remote})))))
+             (:store (catalog/effective-config {:resolve-store (constantly {:backend :memory})}
+                                               {:config remote})))))
     (doseq [resolver [nil (constantly nil) (constantly {:backend :memory :id (random-uuid)})
                       (fn [_] (throw (ex-info password {})))]]
       (let [e (error-of #(credentials/resolve-store resolver store))]
@@ -233,11 +233,11 @@
     (doseq [store [(credentials/managed-store id) {:backend :file :id id :path "/old"}]]
       (let [entry {:name "app" :store-id (str id)
                    :config {:store store ::system/store-access-required? true}}
-            result (#'pg/effective-config policy entry)]
+            result (catalog/effective-config policy entry)]
         (is (= target (:store result)))
         (is (= 77 (:store-cache-size result)))
         (is (= :datahike.http/store-refused
-               (:type (ex-data (error-of #(#'pg/effective-config
+               (:type (ex-data (error-of #(catalog/effective-config
                                            (assoc policy :resolve-store (constantly nil)) entry))))))))))
 
 (defn- tls-fixture []

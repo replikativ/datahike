@@ -2,7 +2,7 @@
   (:require #?(:cljs [cljs.test :as t :refer-macros [is deftest testing]]
                :clj  [clojure.test :as t :refer [is deftest testing]])
             [datahike.versioning :refer
-             [branch-history branch! delete-branch! merge! force-branch! branch-as-db parent-commit-ids
+             [branch-history branch! delete-branch! merge! merge-async! force-branch! branch-as-db parent-commit-ids
               commit-id commit-as-db]]
             [datahike.db.utils :refer [db?]]
             [datahike.api :as d]
@@ -55,3 +55,83 @@
         (is (= (k/get store :branches nil {:sync? true})
                #{:db :foo2})))
       (d/release conn))))
+
+#?(:clj
+   (defn- with-feature-branch
+     "Calls `(f conn feature)` with connections to two branches of a new store."
+     [ownership f]
+     (let [cfg {:store {:backend :memory :id (random-uuid)}
+                :schema-flexibility :read
+                :writer {:backend :self :writer-ownership ownership}}]
+       (d/create-database cfg)
+       (let [conn (d/connect cfg)]
+         (d/transact conn [{:name "a"}])
+         (branch! conn :db :feature)
+         (let [feature (d/connect (assoc cfg :branch :feature))]
+           (try
+             (d/transact feature [{:name "b"}])
+             (f conn feature)
+             (finally
+               (d/release feature)
+               (d/release conn)
+               (d/delete-database cfg))))))))
+
+#?(:clj
+   (deftest merge-with-an-unknown-parent-fails-alone
+     (doseq [ownership [:shared :exclusive]]
+       (testing (name ownership)
+         (with-feature-branch ownership
+           (fn [conn _]
+             (let [head (commit-id @conn)
+                   refused #(try (merge! conn % [{:name "refused"}])
+                                 :merged
+                                 (catch Exception e (:type (ex-data e))))]
+               (is (= :parent-does-not-exist-in-store (refused #{:nope})))
+               (is (= :parent-does-not-exist-in-store (refused #{:feature :nope})))
+               (is (= :parent-cannot-be-nil (refused #{nil})))
+               (is (= head (commit-id @conn)) "Nothing was committed")
+               (d/transact conn [{:name "c"}])
+               (merge! conn #{:feature} [{:name "b"}])
+               (is (= #{"a" "b" "c"}
+                      (set (d/q '[:find [?n ...] :where [_ :name ?n]] @conn)))))))))))
+
+#?(:clj
+   (deftest only-the-merge-commit-has-the-merged-parents
+     (doseq [ownership [:shared :exclusive]]
+       (testing (name ownership)
+         (with-feature-branch ownership
+           (fn [conn feature]
+             (let [head (commit-id @conn)
+                   merged (commit-id @feature)
+                   report (merge! conn #{:feature} [{:name "b"}])
+                   merge-commit (commit-id @conn)]
+               (is (= #{head merged} (parent-commit-ids @conn)))
+               (is (not (contains? report :datahike/merge-parents)))
+               ;; What follows on the other branch was not merged.
+               (d/transact feature [{:name "later"}])
+               (d/transact conn [{:name "c"}])
+               (is (= #{merge-commit} (parent-commit-ids @conn))))))))))
+
+#?(:clj
+   (deftest merges-that-share-a-commit-keep-all-their-parents
+     (doseq [ownership [:shared :exclusive]]
+       (testing (name ownership)
+         (with-feature-branch ownership
+           (fn [conn feature]
+             (branch! conn :db :other)
+             (let [other (d/connect (assoc (:config @conn) :branch :other))]
+               (try
+                 (d/transact other [{:name "o"}])
+                 (let [parents #{(commit-id @conn) (commit-id @feature) (commit-id @other)}
+                       replies [(merge-async! conn #{:feature} [{:name "b"}])
+                                (merge-async! conn #{:other} [{:name "o"}])
+                                (d/transact! conn [{:name "c"}])]]
+                   (run! deref replies)
+                   ;; One commit or several, depending on the timing.
+                   (is (= parents
+                          (into #{}
+                                (comp (map #(get-in % [:meta :datahike/parents]))
+                                      cat
+                                      (filter parents))
+                                (<?? S (branch-history conn))))))
+                 (finally (d/release other))))))))))
