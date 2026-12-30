@@ -52,6 +52,7 @@
    'delete-branch! ["conn" "branch"]
    'force-branch! ["db" "branch" "parents"]
    'fast-forward! ["conn" "target"]
+   'compare-and-fast-forward! ["conn" "expectedHead" "target"]
    'merge-db! ["conn" "parents" "tx" "txMeta"]
    'commit-id ["db"]
    'parent-commit-ids ["db"]
@@ -110,6 +111,7 @@
     (and (= fn-name 'branch!) (= idx 1)) "VersionRef"
     (and (= fn-name 'force-branch!) (= idx 2)) "VersionRef[]"
     (and (= fn-name 'fast-forward!) (= idx 1)) "VersionRef"
+    (and (= fn-name 'compare-and-fast-forward!) (= idx 2)) "VersionRef"
     (and (= fn-name 'merge-db!) (= idx 1)) "VersionRef[]"
     (and (= fn-name 'merge-db!) (= idx 3)) "unknown"
     (and (#{'commit-as-db 'branch-as-db} fn-name) (= idx 0))
@@ -150,6 +152,7 @@
     transact! "TransactionReport"
     merge-db! "TransactionReport"
     fast-forward! "TransactionReport"
+    compare-and-fast-forward! "TransactionReport"
     branch! "unknown"
     delete-branch! "unknown"
     parent-commit-ids "UuidValue[] | null"

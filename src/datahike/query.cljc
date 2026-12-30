@@ -6997,9 +6997,16 @@
                      components)
         post-filters (vec (keep-indexed
                            (fn [i _] (when (nth post-filter? i) i))
-                           clauses))]
-    {:components components
-     :post-filters post-filters}))
+                           clauses))
+        compared (into #{} (mapcat #(nth clause-vars %)) post-filters)
+        ;; A component that is only compared with the others asks whether there
+        ;; is a solution. The planner stops at the first, a product has all.
+        asked? (fn [{:keys [vars find-vars]}] (and (empty? find-vars) (some compared vars)))]
+    (if (and (next components) (some asked? components))
+      {:components [{:indices (range (count clauses)) :vars (into #{} (mapcat :vars) components) :find-vars (vec find-vars)}]
+       :post-filters []}
+      {:components components
+       :post-filters post-filters})))
 
 ;; ============================================================================
 ;; Cartesian merge and post-filter evaluation
@@ -7319,7 +7326,7 @@
         context-out (if fused-rel
                       (update context-in :rels collapse-rels fused-rel)
                       (#?(:clj (requiring-resolve 'datahike.query.execute/execute-plan)
-                          :cljs execute/execute-plan) plan context-in db))]
+                          :cljs execute/execute-plan) plan context-in db (set all-vars)))]
     (finish-planned-relation context-in context-out query qfind find-elements all-vars
                              result-arity lookup-ref-reverse-map order-spec offset limit stats? qreturnmaps)))
 
@@ -7803,8 +7810,9 @@
                            component-inputs (some-> carried-inputs (dissoc :fn-counts))
                            sub-results
                            (mapv
-                            (fn [{:keys [indices]} sub-find]
-                              (let [sub-q (-> query
+                            (fn [{:keys [indices find-vars]} sub-find]
+                              (let [asks? (and (empty? find-vars) (not-any? post-filter-vars sub-find))
+                                    sub-q (-> query
                                               (assoc :find sub-find)
                                               (assoc :where (mapv where indices)))
                                     sub-input (-> query-map
@@ -7814,7 +7822,9 @@
                                                   (dissoc :offset :limit :order-by)
                                                   ;; stats? applies to the top-level
                                                   ;; query only.
-                                                  (dissoc :stats?))]
+                                                  (dissoc :stats?)
+                                                  ;; one row says that it has a solution
+                                                  (cond-> asks? (assoc :limit 1)))]
                                 {:tuples (raw-q* sub-input component-inputs)
                                  :vars   sub-find}))
                             components extended-find)
