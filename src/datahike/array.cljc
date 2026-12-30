@@ -264,8 +264,8 @@ compared element-wise; a mismatched pair falls back to a stable class ordering."
 ;; ---------------------------------------------------------------------------
 ;; KEYS. Hashing a datahike VALUE needs a representation whose `=`/`hash` are
 ;; the value's, not the reference's — and WHICH representation depends on the
-;; container, which is why there are exactly two and they live together here
-;; rather than one per call site.
+;; container and the purpose, which is why they live together here rather than
+;; one per call site.
 ;;
 ;;   `value-key`  for containers that use CLOJURE equality — a hash-map, a set,
 ;;                a transient, `group-by`. The wrapper record/deftype is enough,
@@ -278,7 +278,11 @@ compared element-wise; a mismatched pair falls back to a stable class ordering."
 ;;                nothing but a primitive will, so the key is a STRING built
 ;;                from the wrapper's kind and canonicalised elements.
 ;;
-;; Both guard with `value-array?` before wrapping: that guard is one `getClass`
+;;   `exact-key`  for LEAVING OUT rows that say the same as another one. `=` is
+;;                too coarse there: 2.5M and 2.50M are equal, but an index or a
+;;                function can tell them apart.
+;;
+;; The first two guard with `value-array?` before wrapping: that guard is one `getClass`
 ;; plus three `identical?` on final classes, where `wrap-comparable` opens with
 ;; a `bytes?` costing a `getClass` plus a `getComponentType` on every scalar
 ;; key — and these run per tuple.
@@ -313,7 +317,11 @@ compared element-wise; a mismatched pair falls back to a stable class ordering."
        (int? x) (long x)
        (integer? x) (let [n (biginteger x)]
                       (if (< (.bitLength n) 64) (.longValue n) n))
-       (vector? x) (mapv native-key x)
+       ;; `equals` also tells scales, signs of zero and widths apart.
+       (instance? Double x) (+ 0.0 (double x))
+       (instance? Float x) (+ 0.0 (double x))
+       (decimal? x) (.stripTrailingZeros ^BigDecimal x)
+       (sequential? x) (mapv native-key x)
        (value-array? x) (wrap-comparable x)
        :else x)
      :cljs
@@ -321,6 +329,25 @@ compared element-wise; a mismatched pair falls back to a stable class ordering."
        (let [w (wrap-comparable x)]
          (apply str (name (:kind w)) "|" (interpose "," (map str (:vals w)))))
        x)))
+
+(defn exact-key
+  "Key for a container that uses Clojure equality, equal only for values that
+   nothing can tell apart: not for equal numbers of different types, scales or
+   signs of zero, or for a vector and a list with the same elements."
+  [x]
+  (cond
+    (or (nil? x) (string? x) (keyword? x) (boolean? x) (uuid? x) (symbol? x)
+        #?(:clj (instance? Long x))) x
+    (map? x) [(type x) (into #{} (map (fn [[k v]] [(exact-key k) (exact-key v)])) x)]
+    (set? x) [(type x) (into #{} (map exact-key) x)]
+    (sequential? x) [(type x) (mapv exact-key x)]
+    (value-array? x) (wrap-comparable x)
+    #?@(:clj [(instance? Double x) [Double (Double/doubleToLongBits x)]
+              (instance? Float x) [Float (Float/floatToIntBits x)]
+              (decimal? x) [BigDecimal (.unscaledValue ^BigDecimal x) (.scale ^BigDecimal x)]
+              :else [(class x) x]]
+        :cljs [(number? x) (if (js/Object.is x -0.0) ::negative-zero x)
+               :else [(type x) x]])))
 
 (defn- same-array-kind?
   "Are `a` and `b` the same primitive-array kind?"

@@ -417,10 +417,22 @@
             :op op
             :supported (set (keys write-fn-map))}))
 
+(declare default-write-fn-map)
+
+(defn- failure-context
+  "Only fixed diagnostics go to the log. A remote caller can supply the
+   operation name, and a transaction function can put its input in the error."
+  [stage op e]
+  (cond-> {:stage stage
+           :error-class #?(:clj (.getName (class e))
+                           :cljs (if (ex-data e) "ExceptionInfo" "Error"))}
+    op (assoc :op (or (some-> (find default-write-fn-map op) key) :other))))
+
 (defn- report-write-error!
   "Log that an operation failed and tell its caller."
-  [connection {:keys [op args callback] :as invocation} e]
-  (log/error :datahike/write-error {:invocation (dissoc invocation :bindings) :error e :args args})
+  [connection {:keys [op callback] :as invocation} e]
+  (log/error :datahike/write-error "Writer operation failed. See the caller's exception for details"
+             (failure-context :invoke op e))
   (put! callback
         #?(:cljs e
            ;; An NPE from INSIDE an op is still most often a
@@ -763,7 +775,7 @@
                                             (:datahike/attempt invocation) (count retry-queue-buffer)
                                             :else 0)
                               install? (= op 'try-install-avet-build!)
-                              fast-forward? (= op 'fast-forward!)
+                              fast-forward? (or (= op 'fast-forward!) (= op 'compare-and-fast-forward!))
                               drain? (and (or install? fast-forward?) (pos? pending))
                               _ (when drain?
                                   (loop [n pending]
@@ -833,7 +845,8 @@
                                               :cljs reloaded))
                                          (catch #?(:clj Throwable :cljs js/Error) e
                                            (log/error :datahike/head-reload-failed
-                                                      {:invocation (dissoc invocation :bindings) :error e})
+                                                      "Could not reload the shared head before applying the operation"
+                                                      (failure-context :reload op e))
                                            (put! callback e)
                                            #?(:clj (when (instance? Error e)
                                                      (crash-writer! writer-down? deferred transaction-queue retry-queue
@@ -966,7 +979,8 @@
                                   ;; operation may build on a head that is not
                                   ;; known. What is queued finds the queues closed.
                                   (when (= :fast-forward/outcome-unknown (:type (ex-data v)))
-                                    (log/error :datahike/writer-shutdown {:error v})
+                                    (log/error :datahike/writer-shutdown "Fast-forward outcome unknown. Check the head before retrying"
+                                               (failure-context :fast-forward op v))
                                     (reset! writer-down? true)
                                     (close! commit-queue)
                                     (close! transaction-queue)
@@ -1164,7 +1178,8 @@
                               (and (not @committed?)
                                    (= :datahike/fencing-unavailable (:type (ex-data e))))
                               (do
-                                (log/warn :datahike/commit-admission-rejected {:branch (:branch (:config db)) :error e})
+                                (log/warn :datahike/commit-admission-rejected "Branch head lacks the required fencing revision"
+                                          (assoc (failure-context :admission nil e) :transactions (count txs)))
                                 (doseq [[_ callback] txs]
                                   (put! callback e)))
 
@@ -1220,7 +1235,9 @@
                                 (fail-queued-invocations! retry-queue e)
                                 (doseq [[_ callback] txs]
                                   (put! callback e))
-                                (log/error :datahike/writer-shutdown {:error e})
+                                (log/error :datahike/writer-shutdown "Commit loop stopped. Check the head before retrying"
+                                           (assoc (failure-context (if @committed? :publish :commit) nil e)
+                                                  :transactions (count txs)))
                             ;; Re-throw Errors (AssertionError, OutOfMemoryError, etc.) to crash the writer
                                 #?(:clj (when (instance? Error e)
                                           (throw e))))))
@@ -1311,6 +1328,7 @@
                            'merge! #?(:clj (with-tx-pred w/merge-writer!) :cljs suspendable-merge)
                            ;; runs the tx-preds itself, before it writes the head
                            'fast-forward! w/fast-forward!
+                           'compare-and-fast-forward! w/compare-and-fast-forward!
                            ;; bulk import: indexes built outside, substituted here.
                            ;; NOT wrapped — its :tx-data is empty by construction,
                            ;; so a tx-pred has nothing to judge (see w/publish-built-db!)
@@ -1865,13 +1883,9 @@
   [connection arg-map]
   (dispatch-operation! connection 'merge! [arg-map] map?))
 
-(defn fast-forward!
-  "Make the existing commit `target`, a commit id or a branch, the head of the
-   connection's branch. See `datahike.versioning/fast-forward!`."
-  [connection target]
+(defn- submit-fast-forward! [connection invocation]
   (let [p (throwable-promise)
         writer (:writer @(:wrapped-atom connection))
-        invocation {:op 'fast-forward! :args [target]}
         ;; As in transact!: enqueued before returning, so that transactions
         ;; submitted next are applied after it.
         submitted (when (instance? LocalWriter writer) (dispatch! writer invocation))]
@@ -1885,6 +1899,17 @@
           (notify-transaction-listeners! connection report))
         (#?(:clj deliver :cljs put!) p report)))
     p))
+
+(defn fast-forward!
+  "See `datahike.versioning/fast-forward!`."
+  [connection target]
+  (submit-fast-forward! connection {:op 'fast-forward! :args [target]}))
+
+(defn compare-and-fast-forward!
+  "See `datahike.versioning/compare-and-fast-forward!`."
+  [connection expected-head target]
+  ;; A server without this operation must reject the request.
+  (submit-fast-forward! connection {:op 'compare-and-fast-forward! :args [expected-head target]}))
 
 (defn gc-storage! [conn & args]
   (dispatch-operation! conn 'gc-storage! (vec args) nil))

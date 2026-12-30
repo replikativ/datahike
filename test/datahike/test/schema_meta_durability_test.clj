@@ -21,6 +21,7 @@
             [datahike.writing :as dw]
             [datahike.schema-cache :as sc]
             [datahike.gc :as gc]
+            [hasch.core :as hasch]
             [konserve.core :as k]
             [superv.async :refer [<?? S]]
             [clojure.core.cache.wrapped :as cw]))
@@ -168,6 +169,27 @@
         (testing "a collection withdraws the proof, so the next commit re-earns it"
           (sc/forget-schema-meta-durable! store)
           (is (some? (first (dw/db->stored @conn false)))))
+        (d/release conn))
+      (d/delete-database config))))
+
+(deftest the-key-of-an-unchanged-schema-is-computed-once
+  (testing "Hashing a schema of some hundred attributes costs more than the rest of a
+            small commit. This also pins the literal keyword in datahike.store to
+            schema-cache/key-cell-key."
+    (let [config (cfg "dh-smd-key" #uuid "5c4e3a00-0000-0000-0000-000000000109")
+          hashed (fn [db] (hasch/uuid (select-keys db [:schema :rschema :system-entities :ident-ref-map :ref-ident-map])))]
+      (fresh! config)
+      (let [conn (d/connect config)
+            known #(deref (get (:store @conn) sc/key-cell-key))]
+        (d/transact conn [attr-x])
+        (let [before (known)]
+          (is (some? before))
+          (dotimes [i 5] (d/transact conn [{:x (long i)}]))
+          (is (identical? before (known)) "data alone computes no new key")
+          (is (= (:key before) (:schema-meta-key (head conn)) (hashed @conn)))
+          (d/transact conn [attr-y])
+          (is (not= (:key before) (:key (known))) "a new attribute does")
+          (is (= (:key (known)) (:schema-meta-key (head conn)) (hashed @conn))))
         (d/release conn))
       (d/delete-database config))))
 

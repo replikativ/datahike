@@ -478,13 +478,22 @@
             (sum-rel a)
             (sum-rel b))))))
 
+(defn exact-tuple-key-fn
+  "A key for the columns `attrs` of a tuple, see `datahike.array/exact-key`."
+  [attrs]
+  (let [idxs (vec (vals attrs))]
+    (if (= 1 (count idxs))
+      (let [idx (first idxs)] #(arr/exact-key (tget % idx)))
+      (fn [tuple] (mapv #(arr/exact-key (tget tuple %)) idxs)))))
+
 (defn distinct-rel
-  "Retain one tuple per visible binding, even when tuples have hidden fields."
+  "Retain one tuple per visible binding, even when tuples have hidden fields.
+   Bindings that can be told apart stay, even if they are equal."
   [{:keys [attrs tuples] :as relation}]
   (if (< (count tuples) 2)
     relation
     (let [key-width (count attrs)
-          key-fn (tuple-key-fn (map (fn [idx] #(tget % idx)) (vals attrs)))
+          key-fn (exact-tuple-key-fn attrs)
           account (resource/account :relation-distinct)
           tick (when cancel/*cancel* (cancel/ticker))]
       (resource/check-size! :relation-distinct-key key-width)
