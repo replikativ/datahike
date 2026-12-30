@@ -830,6 +830,18 @@
                  :code "(fast-forward! conn #uuid \"...\")"}]
      :impl datahike.api.impl/fast-forward!}
 
+    compare-and-fast-forward!
+    {:args [:=> [:cat :datahike/SConnection :uuid :any] :any]
+     :ret :any
+     :categories [:versioning :write :async]
+     :stability :experimental
+     :supports-remote? true
+     :referentially-transparent? false
+     :doc "Fast-forward to a commit ID or branch only if the durable head still equals expected-head, a commit UUID. The writer checks even when already at the target. A mismatch raises :fast-forward/stale-head. Requires conditional writes. Returns the same report as fast-forward! (a channel in ClojureScript)."
+     :examples [{:desc "Publish an approved commit from its reviewed base"
+                 :code "(compare-and-fast-forward! conn base-id target-id)"}]
+     :impl datahike.api.impl/compare-and-fast-forward!}
+
     commit-id
     {:args [:=> [:cat :datahike/SDB] [:maybe :uuid]]
      :ret [:maybe :uuid]

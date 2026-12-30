@@ -113,7 +113,9 @@
 ;; ---------------------------------------------------------------------------
 ;; Clause classification
 
-(defn- source? [sym]
+(defn source?
+  "Whether a symbol names a source, such as `$` or `$2`."
+  [sym]
   (and (symbol? sym)
        #?(:clj (.startsWith (name sym) "$")
           :cljs (= (subs (name sym) 0 1) "$"))))

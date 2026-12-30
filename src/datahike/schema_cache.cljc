@@ -1,5 +1,5 @@
 (ns datahike.schema-cache
-  "Two caches over `schema-meta` — the out-of-line `{:schema :rschema
+  "Caches over `schema-meta` — the out-of-line `{:schema :rschema
    :system-entities :ident-ref-map :ref-ident-map}` blob every commit record
    names through `:schema-meta-key`.
 
@@ -7,6 +7,10 @@
    `(uuid schema-meta)`, so it is content-addressed and the same key always
    denotes the same bytes — sharing one cache across every store in the process
    is sound, and a stale entry is impossible by construction.
+
+   KEY (`key-of`): the key itself, remembered per store for as long as the
+   head's schema is made of the same objects. Hashing it takes longer than the rest
+   of a small commit once a database has some hundred attributes.
 
    WRITE side (`schema-meta-durable?` / `mark-schema-meta-durable!`): NOT a
    cache. It records PROOF that a given key is durable in a given store, so a
@@ -24,6 +28,7 @@
   (:require #?(:clj [clojure.core.cache.wrapped :as cw]
                :cljs [cljs.cache.wrapped :as cw])
             [datahike.config :as dc]
+            [hasch.core :refer [uuid]]
             [konserve.utils :as ku])
   #?(:clj (:import [java.util Date])))
 
@@ -38,6 +43,34 @@
 
 (defn cache-miss [schema-meta-key schema-meta]
   (cw/miss schema-meta-cache schema-meta-key schema-meta))
+
+;; =============================================================================
+;; The key of a schema
+;; =============================================================================
+
+(def key-cell-key
+  "Where the last computed key hangs on the konserve store map: an atom of
+   `{:of schema-meta :key uuid}`, or nil. One entry is enough, for the reason given
+   at `new-durable-cell`."
+  :datahike/schema-meta-key)
+
+(def ^:private parts
+  [:schema :rschema :system-entities :ident-ref-map :ref-ident-map])
+
+(defn key-of
+  "`(uuid schema-meta)`, without hashing again what the last commit of `store` hashed.
+
+   It compares the parts by identity: they are immutable, and a transaction that
+   changes no schema passes them on as they are. Equal parts that are other
+   objects are hashed again and give the same key."
+  [store schema-meta]
+  (let [cell (get store key-cell-key)
+        {:keys [of key]} (some-> cell deref)]
+    (if (and key (every? #(identical? (get of %) (get schema-meta %)) parts))
+      key
+      (let [key (uuid schema-meta)]
+        (when cell (reset! cell {:of schema-meta :key key}))
+        key))))
 
 ;; =============================================================================
 ;; Durability proof

@@ -59,10 +59,10 @@
             (is (= #{[10] [11]} (d/q query source)))))))))
 
 #?(:clj
-   (deftest native-probe-keys-preserve-integer-equivalence
+   (deftest native-probe-keys-preserve-equivalence
      (let [values [(byte 1) (short 1) (int 1) (long 1) 1N (biginteger 1)
-                   (double 1) 1.0M 1/2
-                   [1N] [(int 1)] (dec' Long/MIN_VALUE)
+                   (double 1) (float 1) 1.0M 1.00M 1/2 0.0 -0.0 0M 0.00M
+                   [1N] [(int 1)] (list 1) [1.0M] [1.00M] [0.0] [-0.0] (dec' Long/MIN_VALUE)
                    Long/MIN_VALUE (bigint Long/MIN_VALUE) Long/MAX_VALUE
                    (bigint Long/MAX_VALUE) (inc' Long/MAX_VALUE)
                    (biginteger (inc' Long/MAX_VALUE))]]
@@ -82,6 +82,25 @@
        (doseq [legacy? [false true]]
          (binding [q/*disable-planner* legacy? q/*query-result-cache?* false]
            (is (= #{[1 10] [2 10]} (d/q query db))))))))
+
+#?(:clj
+   (deftest equal-numbers-of-other-forms-join
+     (doseq [[a b] [[2.5M 2.50M] [0.0 -0.0] [1.0 (float 1.0)] [[1.0M] [1.00M]]]
+             relational? [false true]
+             query '[[:find ?a ?b :where [?a :w ?x] [?b :w ?x]]
+                     [:find ?a ?b :where [?a :w ?x] [?a :k ?k] [?b :w ?x] [?b :k ?l]]
+                     [:find ?a ?b :where [?a :w ?x] [?b :w ?x] [(<= 0 ?a ?b 2)] (or-join [?a ?b] [(<= ?a ?b)] [(< ?b ?a)])]]
+             :let [db (d/db-with (db/empty-db) [{:db/id 1 :w a :k 1} {:db/id 2 :w b :k 2}])]]
+       (binding [q/*disable-planner* relational? q/*query-result-cache?* false]
+         (is (= (if (some #{'(<= 0 ?a ?b 2)} (tree-seq coll? seq query)) #{[1 1] [1 2] [2 2]} #{[1 1] [1 2] [2 1] [2 2]})
+                (d/q query db))
+             (pr-str a b relational? query))))
+     (testing "rows that are only equal are not left out before a function sees them"
+       (let [db (d/db-with (db/empty-db) [{:db/id 1 :w 2.5M :g 1} {:db/id 2 :w 2.50M :g 1} {:db/id 3 :h 1} {:db/id 4 :h 1}])]
+         (doseq [relational? [false true]]
+           (binding [q/*disable-planner* relational? q/*query-result-cache?* false]
+             (is (= #{["2.5"] ["2.50"]}
+                    (d/q '[:find ?s :where [?a :w ?w] [?a :g ?g] [?o :h ?g] [(str ?w) ?s]] db)))))))))
 
 (deftest prepared-non-point-programs-fall-back-to-the-direct-join
   (let [source (d/db-with (db/empty-db)
