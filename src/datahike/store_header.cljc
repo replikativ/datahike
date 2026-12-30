@@ -359,6 +359,19 @@
                       [k {:header (get fixed k) :config given}]))))
           settings-keys)))
 
+(defn refuse-conflicts!
+  "Throw the config-mismatch error of `type` if `supplied` names create-time
+   settings with other values than the header (`settings-conflicts`)."
+  [supplied header type]
+  (when-let [conflicts (not-empty (settings-conflicts supplied header))]
+    (throw (ex-info (str "Configuration does not match the store header's create-time settings "
+                         (pr-str (vec (keys conflicts)))
+                         ". They are fixed when the database is created; omit them or give the "
+                         "stored values (:allow-unsafe-config does not change them).")
+                    {:type type
+                     :error :datahike.store/header-settings-mismatch
+                     :conflicts conflicts}))))
+
 (defn adopt-settings
   "`config` with the header's create-time settings: the rule every connection
    (local, reused, Kabel replica) applies before anything is built from the
@@ -368,17 +381,8 @@
    supplied with another value (`settings-conflicts`) is refused with the
    config-mismatch error, whatever `:allow-unsafe-config` says."
   [config supplied header]
-  (let [fixed (header-settings header)
-        conflicts (settings-conflicts supplied header)]
-    (when (seq conflicts)
-      (throw (ex-info (str "Configuration does not match the store header's create-time settings "
-                           (pr-str (vec (keys conflicts)))
-                           ". They are fixed when the database is created; omit them or give the "
-                           "stored values (:allow-unsafe-config does not change them).")
-                      {:type :config-does-not-match-stored-db
-                       :error :datahike.store/header-settings-mismatch
-                       :conflicts conflicts})))
-    (merge config fixed)))
+  (refuse-conflicts! supplied header :config-does-not-match-stored-db)
+  (merge config (header-settings header)))
 
 ;; =============================================================================
 ;; Legacy (0.8) stores
