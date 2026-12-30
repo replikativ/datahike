@@ -17,6 +17,16 @@ When something is added, it's typically marked *Experimental*. When the API cont
   100 commits takes 0.5 seconds instead of 1.4. Do not use `force-branch!` during a
   collection with a database value that no branch or root retains. (0.8.NNNN, [#1348])
 
+- **Garbage collection keeps a branch whose name is used again** — if a branch was
+  deleted and its name used again while the collector deleted, the new branch could be
+  deleted instead of the old one. On stores that can delete conditionally (memory, file,
+  IndexedDB and tiered stores) the collector now deletes only what it listed. (0.8.NNNN, [#1350])
+
+- **boring 0.1.46** — remote connections and dumps in CBOR return a `java.time.Instant`
+  as an `Instant` instead of a `Date` cut to milliseconds, and keep both parts of a
+  keyword or symbol with a slash in its namespace. An older boring returns these two as
+  tagged data: update the reading side first if you send them. (0.8.NNNN, [#1350])
+
 - **Fast-forward from an expected commit** — *Experimental.* The writer checks
   the branch head before `datahike.api/compare-and-fast-forward!`
   publishes a descendant. A stale caller leaves the branch untouched even when
