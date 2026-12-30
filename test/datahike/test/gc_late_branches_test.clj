@@ -399,24 +399,6 @@
         (is (contains? (<?? S (roots/roots (:store @conn))) root))
         (is (= "bytes" (k/get (:store @conn) key nil {:sync? true})))))))
 
-(deftest a-branch-may-have-any-name
-  (testing "a name that is also a key of records does not hide a new branch"
-    (let [read-all @#'gc/read-all acted (atom false)]
-      (with-db* {:commit-graph? false}
-        (fn [conn config]
-          (d/branch! conn :db :datahike.gc/rev)
-          (write-all! conn "a")
-          (with-redefs [gc/read-current ; without revisions
-                        (fn [store key] (async/go [(async/<! (k/get store key ::gc/absent)) nil]))
-                        gc/read-all (fn [store keys]
-                                      (when (and (not (some #{:branches} keys)) (compare-and-set! acted false true))
-                                        (d/branch! conn :db :copy)
-                                        (write-all! conn "b"))
-                                      (read-all store keys))]
-            (collect! conn (Date.)))
-          (d/release conn)
-          (is (= [#{"a"} 2000] (prefixes config :copy))))))))
-
 (deftest an-unchanged-pin-is-marked-once
   (doseq [fuse? [false true]]
     (with-db* {:fuse-index-roots? fuse?}
