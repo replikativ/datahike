@@ -6,6 +6,11 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **Fast-forward from an expected commit** — *Experimental.* The writer checks
+  the branch head before `datahike.api/compare-and-fast-forward!`
+  publishes a descendant. A stale caller leaves the branch untouched even when
+  an ordinary fast-forward would succeed. (0.8.NNNN, [#1345])
+
 - **Commits no longer slow down with the size of the schema** — every commit hashed the
   whole schema to find out that it had not changed. The hash is now kept until the schema
   changes. A small transaction in a database with 600 attributes takes 1.6 milliseconds

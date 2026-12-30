@@ -51,6 +51,14 @@ export function commitId(...args: unknown[]): Promise<any> {
 }
 
 /**
+ * Fast-forward to a commit ID or branch only if the durable head still equals expected-head, a commit UUID. The writer checks even when already at the target. A mismatch raises :fast-forward/stale-head. Requires conditional writes. Returns the same report as fast-forward! (a channel in ClojureScript).
+ */
+export function compareAndFastForward(conn: Connection, expectedHead: DatahikeUuid, target: VersionRef): Promise<TransactionReport>;
+export function compareAndFastForward(...args: unknown[]): Promise<any> {
+  return request("compare-and-fast-forward", false, args, false);
+}
+
+/**
  * Connects to a Datahike database via configuration map.
  */
 export function connect(config: DatabaseConfig): Promise<Connection>;
