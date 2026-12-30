@@ -49,6 +49,10 @@
   (some #(re-find #"datahike\.gc\$reachable_in_branch" (.getClassName ^StackTraceElement %))
         (.getStackTrace (Throwable.))))
 
+(defn- in-capture? []
+  (some #(re-find #"datahike\.gc\$read_current" (.getClassName ^StackTraceElement %))
+        (.getStackTrace (Throwable.))))
+
 (defn- closed-chan [] (doto (async/chan) async/close!))
 
 (defn- gc-error [conn]
@@ -90,7 +94,7 @@
                                         (closed-chan)
                                         (apply orig store key more)))]
                   (gc-error conn))]
-          (assert-untouched cfg conn before e :gc-branches-unreadable))
+          (assert-untouched cfg conn before e :gc-unanswered-read))
         (finally (d/release conn))))))
 
 (deftest an-unreadable-branch-head-does-not-sweep
@@ -100,11 +104,11 @@
           orig k/get]
       (try
         (let [e (with-redefs [k/get (fn [store key & more]
-                                      (if (and (= key :db) (in-mark?))
+                                      (if (and (= key :db) (in-capture?))
                                         (closed-chan)
                                         (apply orig store key more)))]
                   (gc-error conn))]
-          (assert-untouched cfg conn before e :gc-branch-head-unreadable))
+          (assert-untouched cfg conn before e :gc-unanswered-read))
         (finally (d/release conn))))))
 
 (deftest a-healthy-collection-still-collects

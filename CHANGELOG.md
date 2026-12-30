@@ -9,12 +9,12 @@ When something is added, it's typically marked *Experimental*. When the API cont
 - **Garbage collection keeps branches that are created while it runs** — a branch that was
   copied after the collector had listed the branches could lose its data, if its source
   was then deleted and the name used again, also when all history was kept. Without
-  commit records it was enough that the source moved on. The collector now marks what the
-  branches and GC roots name at one moment, and reads that moment from the backend of a
-  tiered store. If they do not rest long enough, or a read is not answered, it deletes
-  nothing. Shared history is marked once: a collection with 20 branches of 100 commits
-  takes 0.6 seconds instead of 1.4. Replacing branch heads with `force-branch!` during a
-  collection is still better avoided. (0.8.NNNN, [#1348])
+  commit records it was enough that the source moved on. The collector now reads all
+  branches and GC roots at one moment, from the backend of a tiered store, and marks
+  that. It deletes nothing if they are created or deleted too fast to be read, or if a
+  read is not answered. Shared history is marked once: a collection with 20 branches of
+  100 commits takes 0.5 seconds instead of 1.4. Do not use `force-branch!` during a
+  collection with a database value that no branch or root retains. (0.8.NNNN, [#1348])
 
 - **Fast-forward from an expected commit** — *Experimental.* The writer checks
   the branch head before `datahike.api/compare-and-fast-forward!`
