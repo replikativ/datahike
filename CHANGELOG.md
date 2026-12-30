@@ -13,7 +13,7 @@ When something is added, it's typically marked *Experimental*. When the API cont
   branches again after marking, as it did for GC roots. Shared history is marked once: a
   collection with 20 branches of 100 commits takes 1.0 seconds instead of 4.9.
   Replacing branch heads with `force-branch!` during a collection is still better
-  avoided. (0.8.NNNN, [#TODO])
+  avoided. (0.8.NNNN, [#1348])
 
 - **Fast-forward from an expected commit** — *Experimental.* The writer checks
   the branch head before `datahike.api/compare-and-fast-forward!`
