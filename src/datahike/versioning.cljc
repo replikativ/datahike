@@ -2,12 +2,14 @@
   "Git-like versioning tools for Datahike.
    All operations support both synchronous (CLJ default) and asynchronous modes."
   (:require [konserve.core :as k]
+            [datahike.connector :as connector]
             [datahike.connections :refer [delete-connection!]]
             [datahike.gc :as gc]
             [datahike.gc-guard :as guard]
             [datahike.gc-roots :as roots]
             [datahike.schema-cache :as sc]
             [datahike.store :as ds]
+            [datahike.registry :as registry]
             [datahike.writing :refer [stored->db-read-only db->stored stored-db?
                                       commit! create-commit-id get-and-clear-pending-kvs!
                                       write-pending-kvs!
@@ -85,47 +87,9 @@
     result
     [result nil]))
 
-(defn- update-branches!
-  "Apply `f` to the shared branch registry without losing a concurrent branch
-   creation/deletion. Conditional stores retry from the new value after a CAS
-   miss; stores without revisions retain the historical best-effort update."
-  [store f opts]
-  (let [fenced? (some? (k/conditional-write-domain store))]
-    (async+sync (:sync? opts) *default-sync-translation*
-                (go-try-
-                 (if-not fenced?
-                   (second (<?- (k/update store :branches #(f (set %)) opts)))
-                   (loop [attempt 0]
-                     (let [raw (<?- (k/get store :branches nil
-                                           (revisioned-read-opts store opts)))
-                           [branches revision] (unpack-revisioned store raw)
-                           updated (f (set branches))
-                           ;; A nil revision is a key written before konserve had
-                           ;; revisions — an upgraded-in-place database. konserve
-                           ;; REFUSES `:expected-revision nil` (loudly, by design),
-                           ;; and nothing else ever rewrites `:branches`, so passing
-                           ;; it through made every branch operation on a legacy
-                           ;; database fail forever, with no write that could heal
-                           ;; it. Write unconditionally ONCE instead: the write
-                           ;; mints a revision and the registry is fenceable from
-                           ;; then on — the same self-healing discipline commit!
-                           ;; applies to a legacy branch head.
-                           result (try
-                                    (<?- (k/assoc store :branches updated
-                                                  (cond-> opts
-                                                    revision (assoc :expected-revision revision))))
-                                    updated
-                                    (catch #?(:clj Throwable :cljs :default) e
-                                      (if (revision-mismatch? e)
-                                        ::retry
-                                        (throw e))))]
-                       (if (= ::retry result)
-                         (if (< attempt 63)
-                           (recur (inc attempt))
-                           (throw (ex-info "Branch registry kept changing; conditional update did not converge."
-                                           {:type :datahike/branch-registry-contention
-                                            :attempts (inc attempt)})))
-                         result))))))))
+(defn- update-branches! [store f opts]
+  (registry/change! store :branches #(f (set %)) opts
+                    :datahike/branch-registry-contention))
 
 (defn- read-current
   "`[value revision]` of a mutable `key` as the store itself holds it. A tiered
@@ -280,6 +244,23 @@
                        reachable))
                    reachable))))
 
+(defn- publish-branch! [store branch record revision opts]
+  (async+sync
+   (:sync? opts) *default-sync-translation*
+   (go-try-
+    ;; A second creator could have observed our head before we registered it.
+    ;; Recheck membership under the name turn before replacing any orphan.
+    (let [[branches] (<?- (read-current store :branches opts))]
+      (when (contains? (set branches) branch)
+        (branch-exists! branch)))
+    (<?- (create-head! store branch record revision opts))
+    (<?- (update-branches! store
+                           (fn [branches]
+                             (when (contains? branches branch)
+                               (branch-exists! branch))
+                             (conj branches branch))
+                           opts)))))
+
 (defn branch!
   "Create a new branch from commit-id or existing branch as new-branch.
    Secondary indices copy their immutable generation addresses from the source
@@ -298,7 +279,9 @@
                   ;; `:branches` names it. Until then no published root names that
                   ;; record, so a concurrent collector could sweep it. The commit
                   ;; it is made from is old and needs a root of its own.
-                  (let [db       @conn
+                  ;; A shared writer refreshes on deref. Blocking a go
+                  ;; thread there can starve the pending backend reads.
+                  (let [db       (if (:sync? opts) @conn (<?- (connector/db-async conn)))
                         store    (:store db)
                         gc-sid   (ds/canonical-store-id store (get-in db [:config :store]))
                         gc-token (guard/writing! gc-sid)]
@@ -336,14 +319,9 @@
                                                        (update :config ds/head-config (:config db) new-branch)
                                                        (dissoc :secondary-index-keys))
                                              (seq branched-sec-keys) (assoc :secondary-index-keys branched-sec-keys))]
-                            (<?- (create-head! store new-branch updated-db revision opts))
-                            ;; :branches is the POINTER — written last (barrier invariant)
-                            (<?- (update-branches! store
-                                                   (fn [branches]
-                                                     (when (contains? branches new-branch)
-                                                       (branch-exists! new-branch))
-                                                     (conj branches new-branch))
-                                                   opts)))
+                            (<?- (registry/ordered!
+                                  [gc-sid :branch new-branch] (:sync? opts)
+                                  #(publish-branch! store new-branch updated-db revision opts))))
                           (finally
                             (try (<?- (roots/release! db root-id opts))
                                  (catch #?(:clj Throwable :cljs :default) e
@@ -351,6 +329,20 @@
                                    (log/warn :datahike/branch-root-not-released
                                              {:id root-id :error e}))))))
                       (finally (guard/done! gc-sid gc-token)))))))))
+
+(defn- remove-branch! [store config branch opts]
+  (async+sync
+   (:sync? opts) *default-sync-translation*
+   (go-try-
+    (<?- (update-branches!
+          store
+          (fn [branches]
+            (when-not (contains? branches branch)
+              (log/raise "Branch does not exist." {:type :branch-does-not-exist
+                                                   :branch branch}))
+            (disj branches branch))
+          opts))
+    (delete-connection! [(ds/store-identity config) branch]))))
 
 (defn delete-branch!
   "Removes this branch from set of known branches. The branch will still be
@@ -361,19 +353,30 @@
      (log/raise "Cannot delete main :db branch. Delete database instead."
                 {:type :cannot-delete-main-db-branch}))
    (let [opts (select-keys opts [:sync?])]
-     (async+sync (:sync? opts) *default-sync-translation*
-                 (go-try-
-                  (let [store (:store @conn)]
-                    (<?- (update-branches!
-                          store
-                          (fn [branches]
-                            (when-not (contains? branches branch)
-                              (log/raise "Branch does not exist." {:type :branch-does-not-exist
-                                                                   :branch branch}))
-                            (disj branches branch))
-                          opts))
-                    (delete-connection!
-                     [(ds/store-identity (get-in @conn [:config :store])) branch])))))))
+     (async+sync
+      (:sync? opts) *default-sync-translation*
+      (go-try-
+       (let [db (if (:sync? opts) @conn (<?- (connector/db-async conn)))
+             store (:store db)
+             config (get-in db [:config :store])
+             sid (ds/canonical-store-id store config)]
+         (<?- (registry/ordered!
+               [sid :branch branch] (:sync? opts)
+               #(remove-branch! store config branch opts)))))))))
+
+(defn- publish-forced! [store branch record batch schema-key issued? opts]
+  (async+sync
+   (:sync? opts) *default-sync-translation*
+   (go-try-
+    ;; Only the head (or a single atomic batch) remains. An ambiguous head
+    ;; must stay discoverable by GC. Never compensate by removing a name
+    ;; that another writer may already have taken over.
+    (<?- (update-branches! store #(conj % branch) opts))
+    (reset! issued? true)
+    (if batch
+      (do (<?- (k/multi-assoc store (conj batch [branch record]) opts))
+          (when schema-key (sc/mark-schema-meta-durable! store schema-key)))
+      (<?- (assoc-current! store branch record opts))))))
 
 (defn force-branch!
   "Force the branch to point to the provided db value. Branch will be created if
@@ -404,10 +407,7 @@
                         preparations* (atom {})
                         primary-commit-id* (atom nil)
                         secondary-index-keys* (atom nil)
-                        head-write-issued? (atom false)
-                        registry-published? (atom false)
-                        branch-was-registered? (atom nil)
-                        head-before-registration (atom ::not-read)]
+                        head-write-issued? (atom false)]
                     (try
                       (let [preparation-result
                             #?(:clj
@@ -445,56 +445,30 @@
                             pending-kvs (get-and-clear-pending-kvs! store)
                         ;; Same opt-out as datahike.writing/commit!: no
                         ;; commit-graph store → no separate cid record.
-                            commit-graph? (get (:config prepared-db) :commit-graph? true)]
-
-                  ;; Register the logical root while the GC guard is held. If
-                  ;; the following head write has an ambiguous outcome, GC can
-                  ;; resolve whichever head is actually present instead of
-                  ;; sweeping a landed generation hidden behind an unregistered
-                  ;; branch name.
-                        (let [registered (set (first (<?- (read-current store :branches opts))))
-                              [old-head] (<?- (read-current store branch opts))]
-                          (reset! branch-was-registered? (contains? registered branch))
-                          (reset! head-before-registration old-head)
-                          (<?- (update-branches! store #(conj % branch) opts))
-                          (reset! registry-published? true))
-
-                  ;; Write all data. The branch head is a MUTABLE pointer and goes LAST,
-                  ;; after every value it names — the barrier invariant, as in commit!.
-                        (if (multi-key-capable? store)
-                      ;; ORDERED vec, not a map: konserve applies a [k v] seq in sequence
-                      ;; order, and a map batch makes NO ordering promise (konserve.core/
-                      ;; multi-assoc). The batch is atomic here, so this is not about torn
-                      ;; writes — it is so a konserve-sync subscriber RELAYS the batch in
-                      ;; the order it was committed, instead of possibly landing the head
-                      ;; on a replica before the nodes it references. Mirrors commit!.
-                          (let [fenced? (some? (k/conditional-write-domain store))
-                                writes (cond-> (vec pending-kvs)
-                                         schema-meta-kv-to-write (conj [(first schema-meta-kv-to-write)
-                                                                        (second schema-meta-kv-to-write)])
-                                         commit-graph?           (conj [cid db-to-store])
-                                         (not fenced?)           (conj [branch db-to-store]))]
-                            (when-not fenced?
-                              (reset! head-write-issued? true))
-                            (when (seq writes)
-                              (<?- (k/multi-assoc store writes opts))
-                              (when schema-meta-kv-to-write
-                                (sc/mark-schema-meta-durable! store (first schema-meta-kv-to-write))))
-                            ;; Conditional heads cannot live in multi-assoc: its
-                            ;; per-key locks cannot make check-all/write-all one
-                            ;; atomic operation. Values land first, then the head.
-                            (when fenced?
-                              (reset! head-write-issued? true)
-                              (<?- (assoc-current! store branch db-to-store opts))))
-                          (do
-                            (<?- (write-pending-kvs! store pending-kvs sync?))
-                            (when schema-meta-kv-to-write
-                              (<?- (k/assoc store (first schema-meta-kv-to-write) (second schema-meta-kv-to-write) opts))
-                              (sc/mark-schema-meta-durable! store (first schema-meta-kv-to-write)))
-                            (when commit-graph?
-                              (<?- (k/assoc store cid db-to-store opts)))
-                            (reset! head-write-issued? true)
-                            (<?- (assoc-current! store branch db-to-store opts))))
+                            commit-graph? (get (:config prepared-db) :commit-graph? true)
+                            schema-key (first schema-meta-kv-to-write)
+                            ;; Keep the head last for ordered replication. Only
+                            ;; unfenced stores can include it in the atomic batch.
+                            batch (when (multi-key-capable? store)
+                                    (cond-> (vec pending-kvs)
+                                      schema-key (conj [schema-key (second schema-meta-kv-to-write)])
+                                      commit-graph? (conj [cid db-to-store])))
+                            atomic-head? (and batch (not (k/conditional-write-domain store)))]
+                        (when-not atomic-head?
+                          (if batch
+                            (when (seq batch)
+                              (<?- (k/multi-assoc store batch opts)))
+                            (do
+                              (<?- (write-pending-kvs! store pending-kvs sync?))
+                              (when schema-key
+                                (<?- (k/assoc store schema-key (second schema-meta-kv-to-write) opts)))
+                              (when commit-graph?
+                                (<?- (k/assoc store cid db-to-store opts)))))
+                          (when schema-key (sc/mark-schema-meta-durable! store schema-key)))
+                        (<?- (registry/ordered!
+                              [gc-sid :branch branch] sync?
+                              #(publish-forced! store branch db-to-store (when atomic-head? batch)
+                                                schema-key head-write-issued? opts)))
 
                         #?(:clj
                            (let [released (release-secondary-generations!
@@ -533,19 +507,7 @@
                                        :cause e}))]
                                (if sync?
                                  (take-lifecycle!! released)
-                                 (<?- released))))
-                          ;; Registration precedes the head only to make an
-                          ;; ambiguous landed head discoverable to GC. Undo our
-                          ;; newly-added registry entry on a definitive failure,
-                          ;; but only while the head is still exactly what we
-                          ;; observed. A concurrent force that moved it owns the
-                          ;; now-live branch and must keep the entry.
-                          (when (and definitive-abort?
-                                     @registry-published?
-                                     (false? @branch-was-registered?)
-                                     (= @head-before-registration
-                                        (first (<?- (read-current store branch opts)))))
-                            (<?- (update-branches! store #(disj % branch) opts))))
+                                 (<?- released)))))
                         #?(:clj
                            (throw (ex-info (.getMessage ^Throwable e)
                                            (assoc (or (ex-data e) {})

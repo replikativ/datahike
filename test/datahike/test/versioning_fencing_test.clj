@@ -1,5 +1,8 @@
 (ns datahike.test.versioning-fencing-test
-  (:require [clojure.test :refer [deftest is testing]]
+  (:require [clojure.core.async :as a]
+            [datahike.registry :as registry]
+            [datahike.gc-roots :as roots]
+            [clojure.test :refer [deftest is testing]]
             [datahike.api :as d]
             [datahike.versioning :as v]
             [konserve.core :as k])
@@ -195,3 +198,160 @@
         (is (not (contains? (set (v/branches (:store @(:wrapped-atom conn)))) :feature))
             "as does deleting one — the registry now carries a revision")
         (finally (d/release conn))))))
+
+(deftest failed-force-cannot-unregister-a-concurrent-winner
+  (let [config {:store {:backend :memory :id (random-uuid)}
+                :schema-flexibility :read :keep-history? true :commit-graph? true}
+        _ (d/create-database config)
+        conn (d/connect config)
+        batch k/multi-assoc
+        first? (atom true)
+        writing (promise)
+        resume (promise)]
+    (try
+      (let [before @conn
+            _ (d/transact conn [{:item "winner"}])
+            after @conn
+            publish #(v/force-branch! % :candidate #{(d/commit-id %)})]
+        (with-redefs [k/multi-assoc
+                      (fn [& args]
+                        (if (compare-and-set! first? true false)
+                          (do (deliver writing true)
+                              (await-result resume)
+                              (throw (ex-info "failed values" {:type ::failed-values})))
+                          (apply batch args)))]
+          (let [failed (future (call-result #(publish before)))]
+            (try
+              (is (true? (await-result writing)))
+              (is (= #{:db} (v/branches conn)) "nothing to roll back before values land")
+              (is (= ::ok (await-result (future (call-result #(publish after))))))
+              (finally (deliver resume true)))
+            (is (= ::failed-values (:type (ex-data (await-result failed)))))
+            (is (= #{:candidate :db} (v/branches conn)))
+            (is (= (d/commit-id after) (d/commit-id @conn)))
+            (is (some? (k/get (:store @conn) :candidate nil {:sync? true}))))))
+      (finally (d/release conn true) (d/delete-database config)))))
+
+(defn- async-result [ch]
+  (let [[result src] (a/alts!! [ch (a/timeout 30000)])]
+    (cond
+      (not= ch src) (throw (ex-info "Async operation timed out" {}))
+      (instance? Throwable result) (throw result)
+      :else result)))
+
+(deftest queued-writers-share-a-turn-until-completion
+  (let [key (random-uuid)
+        wait (a/chan)
+        started (promise)
+        events (atom [])
+        leader (registry/ordered! key false #(do (deliver started true) wait))
+        follower (registry/ordered! key false #(do (swap! events conj :second)
+                                                   (a/go (ex-info "failed" {}))))
+        last-op (future (registry/ordered! key true #(swap! events conj :last)))]
+    (try
+      (is (true? (await-result started)))
+      (is (= :independent (await-result
+                           (future (registry/ordered! (random-uuid) true (constantly :independent))))))
+      (is (empty? @events))
+      (finally (a/close! wait)))
+    (is (nil? (async-result leader)))
+    (is (thrown-with-msg? Exception #"failed" (async-result follower)))
+    (is (= [:second :last] (await-result last-op)))))
+
+(deftest local-contention-and-an-independent-writer
+  (doseq [[config n] [[{:store {:backend :memory :id (random-uuid)}} 128]
+                      [(cfg "mixed") 12]]]
+    (d/create-database config)
+    (let [conn (d/connect config)
+          base (d/commit-id @conn)
+          store (:store @conn)
+          names (mapv #(keyword (str "job-" %)) (range n))
+          run (fn [jobs]
+                (let [start (promise)
+                      tasks (mapv (fn [i [f branch]]
+                                    (future
+                                      (await-result start)
+                                      (call-result
+                                       #(if (even? i)
+                                          (f branch {:sync? true})
+                                          (async-result (f branch {:sync? false}))))))
+                                  (range) jobs)]
+                  (deliver start true)
+                  (is (= {::ok (count jobs)} (frequencies (map await-result tasks))))))
+          create #(v/branch! conn :db %1 %2)
+          drop-branch #(v/delete-branch! conn %1 %2)
+          jobs #(map (partial vector %1) %2)
+          [left right] (split-at (quot n 2) names)]
+      (try
+        (run (jobs create left))
+        (is (= (conj (set left) :db) (v/branches conn)))
+        (run (interleave (jobs create right) (jobs drop-branch left)))
+        (is (= (conj (set right) :db) (v/branches conn)))
+        ;; Bypass local admission with a backend write between read and CAS.
+        (let [write k/assoc
+              injected? (atom false)]
+          (with-redefs [k/assoc (fn [s key & args]
+                                  (when (and (= :branches key)
+                                             (compare-and-set! injected? false true))
+                                    (write s :external (k/get s :db nil {:sync? true}) {:sync? true})
+                                    (write s key (conj (set right) :db :external) {:sync? true}))
+                                  (apply write s key args))]
+            (v/delete-branch! conn (first right)))
+          (is @injected?))
+        (run (jobs drop-branch (rest right)))
+        (is (= #{:db :external} (v/branches conn)))
+        (is (= {} (roots/roots store {:sync? true})))
+        (is (= base (d/commit-id @conn)))
+        (finally (d/release conn true) (d/delete-database config))))))
+
+(deftest interrupted-waiter-cannot-release-the-next-writer-early
+  (let [key (random-uuid)
+        blocker (a/chan)
+        leader (registry/ordered! key false (constantly blocker))
+        cancelled (future
+                    (.interrupt (Thread/currentThread))
+                    (try (registry/ordered! key true (constantly :unexpected))
+                         (catch InterruptedException _ :cancelled)))
+        _ (is (= :cancelled (await-result cancelled)))
+        next-op (registry/ordered! key false #(a/go :done))]
+    (try
+      (is (= :waiting (let [[value source] (a/alts!! [next-op (a/timeout 100)])]
+                        (if (= source next-op) value :waiting))))
+      (finally (a/close! blocker)))
+    (is (nil? (async-result leader)))
+    (is (= :done (async-result next-op)))))
+
+(deftest creator-sees-an-unregistered-head
+  (let [config {:store {:backend :memory :id (random-uuid)} :schema-flexibility :read}
+        _ (d/create-database config)
+        conn (d/connect config)
+        store (:store @conn)
+        write k/assoc
+        read-key k/get
+        installed (promise)
+        observed (promise)
+        resume (promise)]
+    (try
+      (v/branch! conn :db :old)
+      (d/transact conn [{:value "new"}])
+      (with-redefs [k/assoc (fn [s key & args]
+                              (let [result (apply write s key args)]
+                                (when (and (= key :same) (not (realized? installed)))
+                                  (deliver installed result)
+                                  (await-result resume))
+                                result))
+                    k/get (fn [s key & args]
+                            (let [result (apply read-key s key args)]
+                              (when (and (= key :same) (realized? installed))
+                                (deliver observed true))
+                              result))]
+        (let [creator (future (call-result #(v/branch! conn :db :same)))
+              _ (is (not= ::timed-out (await-result installed)))
+              other (future (call-result #(v/branch! conn :old :same)))]
+          (try (is (true? (await-result observed)))
+               (finally (deliver resume true)))
+          (is (= ::ok (await-result creator)))
+          (is (= :branch-already-exists (:type (ex-data (await-result other)))))
+          (is (= (d/commit-id @conn)
+                 (get-in (k/get store :same nil {:sync? true}) [:meta :datahike/commit-id])))))
+      (finally (d/release conn true) (d/delete-database config)))))

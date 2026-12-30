@@ -62,6 +62,7 @@
    the loss is detected at the holder's next renewal."
   (:require [datahike.gc-guard :as guard]
             [datahike.store :as ds]
+            [datahike.registry :as registry]
             [konserve.core :as k]
             [replikativ.logging :as log]
             #?(:clj  [konserve.utils :as ku :refer [async+sync *default-sync-translation*]]
@@ -104,39 +105,9 @@
   #?(:clj (java.util.UUID/randomUUID) :cljs (random-uuid)))
 
 ;; ---------------------------------------------------------------------------
-;; Registry updates. The same conditional-write discipline `versioning` applies
-;; to `:branches`: CAS with retry where the store fences, one unconditional
-;; write to mint a revision on a legacy key, best-effort `k/update` elsewhere.
-
-(defn- revision-mismatch? [e]
-  (= :konserve/revision-mismatch (:type (ex-data e))))
-
-(defn- update-registry!
-  [store f opts]
-  (let [fenced? (some? (k/conditional-write-domain store))]
-    (async+sync (:sync? opts) *default-sync-translation*
-                (go-try-
-                 (if-not fenced?
-                   (second (<?- (k/update store registry-key #(f (or % {})) opts)))
-                   (loop [attempt 0]
-                     (let [raw (<?- (k/get store registry-key nil
-                                           (assoc opts :with-revision? true)))
-                           [current revision] raw
-                           updated (f (or current {}))
-                           result (try
-                                    (<?- (k/assoc store registry-key updated
-                                                  (cond-> opts
-                                                    revision (assoc :expected-revision revision))))
-                                    updated
-                                    (catch #?(:clj Throwable :cljs :default) e
-                                      (if (revision-mismatch? e) ::retry (throw e))))]
-                       (if (= ::retry result)
-                         (if (< attempt 63)
-                           (recur (inc attempt))
-                           (throw (ex-info "GC root registry kept changing; conditional update did not converge."
-                                           {:type :datahike/gc-root-registry-contention
-                                            :attempts (inc attempt)})))
-                         result))))))))
+(defn- update-registry! [store f opts]
+  (registry/change! store registry-key #(f (or % {})) opts
+                    :datahike/gc-root-registry-contention))
 
 ;; ---------------------------------------------------------------------------
 ;; Reading

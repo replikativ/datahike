@@ -381,7 +381,13 @@ When something is added, it's typically marked *Experimental*. When the API cont
   `(release conn {:sync? true})`, or `{:sync? false}` for a channel; the options
   also take `:release-all?`. (0.8.NNNN, [#1299])
 
-- **`branch!` is safe next to other writers and collections** — with a tiered
+- **Concurrent branch creation and cleanup** share a local queue for each
+  registry, so busy local writers no longer exhaust one another's retries.
+  A failed value write in `force-branch!` cannot unregister a concurrent
+  winner. Coordinate the lifecycle of a given name in one process.
+  (0.8.NNNN, [#1300])
+
+- **`branch!` checks the stored source and protects it during collection** — with a tiered
   store it could copy an outdated head, and take the name of a branch that
   another process had created, losing that branch's transactions. The same could
   happen to two callers creating the same branch at once. A garbage collection
