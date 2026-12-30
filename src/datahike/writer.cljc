@@ -416,10 +416,22 @@
             :op op
             :supported (set (keys write-fn-map))}))
 
+(declare default-write-fn-map)
+
+(defn- failure-context
+  "Only fixed diagnostics go to the log. A remote caller can supply the
+   operation name, and a transaction function can put its input in the error."
+  [stage op e]
+  (cond-> {:stage stage
+           :error-class #?(:clj (.getName (class e))
+                           :cljs (if (ex-data e) "ExceptionInfo" "Error"))}
+    op (assoc :op (or (some-> (find default-write-fn-map op) key) :other))))
+
 (defn- report-write-error!
   "Log that an operation failed and tell its caller."
-  [connection {:keys [op args callback] :as invocation} e]
-  (log/error :datahike/write-error {:invocation (dissoc invocation :bindings) :error e :args args})
+  [connection {:keys [op callback] :as invocation} e]
+  (log/error :datahike/write-error "Writer operation failed. See the caller's exception for details"
+             (failure-context :invoke op e))
   (put! callback
         #?(:cljs e
            ;; An NPE from INSIDE an op is still most often a
@@ -826,7 +838,8 @@
                                               :cljs reloaded))
                                          (catch #?(:clj Throwable :cljs js/Error) e
                                            (log/error :datahike/head-reload-failed
-                                                      {:invocation (dissoc invocation :bindings) :error e})
+                                                      "Could not reload the shared head before applying the operation"
+                                                      (failure-context :reload op e))
                                            (put! callback e)
                                            #?(:clj (when (instance? Error e)
                                                      (crash-writer! writer-down? deferred transaction-queue retry-queue
@@ -959,7 +972,8 @@
                                   ;; operation may build on a head that is not
                                   ;; known. What is queued finds the queues closed.
                                   (when (= :fast-forward/outcome-unknown (:type (ex-data v)))
-                                    (log/error :datahike/writer-shutdown {:error v})
+                                    (log/error :datahike/writer-shutdown "Fast-forward outcome unknown. Check the head before retrying"
+                                               (failure-context :fast-forward op v))
                                     (reset! writer-down? true)
                                     (close! commit-queue)
                                     (close! transaction-queue)
@@ -1157,7 +1171,8 @@
                               (and (not @committed?)
                                    (= :datahike/fencing-unavailable (:type (ex-data e))))
                               (do
-                                (log/warn :datahike/commit-admission-rejected {:branch (:branch (:config db)) :error e})
+                                (log/warn :datahike/commit-admission-rejected "Branch head lacks the required fencing revision"
+                                          (assoc (failure-context :admission nil e) :transactions (count txs)))
                                 (doseq [[_ callback] txs]
                                   (put! callback e)))
 
@@ -1213,7 +1228,9 @@
                                 (fail-queued-invocations! retry-queue e)
                                 (doseq [[_ callback] txs]
                                   (put! callback e))
-                                (log/error :datahike/writer-shutdown {:error e})
+                                (log/error :datahike/writer-shutdown "Commit loop stopped. Check the head before retrying"
+                                           (assoc (failure-context (if @committed? :publish :commit) nil e)
+                                                  :transactions (count txs)))
                             ;; Re-throw Errors (AssertionError, OutOfMemoryError, etc.) to crash the writer
                                 #?(:clj (when (instance? Error e)
                                           (throw e))))))
