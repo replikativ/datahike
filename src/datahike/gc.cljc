@@ -124,12 +124,30 @@
                   :walked (count walked)}))
     walked))
 
+(defn- answered
+  "`value`, or a refusal to collect if it is nil. Reads of the mark pass
+   `::absent` for a key that is not there, so nil means that the read died and
+   its channel closed empty (see `require-complete-mark`)."
+  [value key]
+  (when (nil? value)
+    (log/raise "A read of the garbage collection mark was not answered; refusing to sweep."
+               {:type :gc-unanswered-read :key key}))
+  value)
+
 (defn- new-walk-state []
   {;; The schema is content-addressed, so every commit that did not change it
    ;; names the SAME object.
    :schema-cache (atom {})
    ;; The key-maps of the secondary generations that are marked already.
-   :marked-secondaries (atom #{})})
+   :marked-secondaries (atom #{})
+   ;; The commits a walk has taken on. Branches share most of their history.
+   :commits (atom #{})})
+
+(defn- take-on!
+  "Whether `commit-id` is still to be walked. It is then the caller's to walk."
+  [commits commit-id]
+  (let [[before _] (swap-vals! commits conj commit-id)]
+    (not (contains? before commit-id))))
 
 (defn- mark-secondary!
   "The keys of a secondary generation, or nil if this collection has marked it
@@ -142,22 +160,32 @@
       reachable)))
 
 (defn- reachable-in-branch
-  "`walk-state` is what the walks of one collection share, see `new-walk-state`."
-  [store branch after-date config {:keys [schema-cache marked-secondaries]} opts]
+  "Walk from the record under the key `branch`, a branch head or a GC root, or
+   from the `:record` in `opts` in its place.
+   `walk-state` is what the walks of one collection share, see `new-walk-state`.
+   Only together do their results name everything that is reachable."
+  [store branch after-date config {:keys [schema-cache marked-secondaries commits]} opts]
   (async+sync
    (:sync? opts) *default-sync-translation*
    (go-try-
-    (let [head-cid (<?- (k/get-in store [branch :meta :datahike/commit-id] nil opts))]
+    (let [seed (or (:record opts) (<?- (k/get store branch nil (dissoc opts :record))))
+          opts (dissoc opts :record)
+          head-cid (get-in seed [:meta :datahike/commit-id])]
       (loop [[to-check & r] [branch]
              visited        #{}
-             reachable      #{branch head-cid}
+             reachable      (hash-set branch head-cid)
              refs           #{}
              external-roots #{}
              building-secondary? false]
         (if to-check
-          (if (visited to-check) ;; skip
+          (if (or (visited to-check)
+                  (and (uuid? to-check) (not= to-check branch)
+                       (not (take-on! commits to-check))))
             (recur r visited reachable refs external-roots building-secondary?)
-            (if-let [record (<?- (k/get store to-check nil opts))]
+            (if-let [record (if (= to-check branch)
+                              seed
+                              (let [record (answered (<?- (k/get store to-check ::absent opts)) to-check)]
+                                (when (not= ::absent record) record)))]
               (let [{:keys                         [eavt-key avet-key aevt-key
                                                     temporal-eavt-key temporal-avet-key temporal-aevt-key
                                                     eavt-root aevt-root avet-root
@@ -443,6 +471,128 @@
 (defn- end-cutoff! [store-id]
   (swap! cutoff-runs update-in [store-id :active] dec))
 
+(defn- version
+  "What tells whether the record of a branch or root was replaced. Not its value:
+   a record holds index roots, and two reads of the same one can be unequal."
+  [record]
+  (or (:datahike.gc/rev record) ; each rewrite of a checkpoint
+      (get-in record [:meta :datahike/commit-id])
+      record))
+
+(defn- read-current
+  "`[value revision]` of the mutable `key`, past the frontend of a tiered store,
+   which can be behind. Without conditional writes the revision is nil."
+  [store key]
+  (go-try S
+          (let [revisioned? (some? (k/conditional-write-domain store))
+                answer (<? S (k/get store key ::absent
+                                    (cond-> {:sync? false} revisioned? (assoc :with-revision? true))))
+                [value :as current] (if revisioned? answer [answer nil])]
+            (answered value key)
+            current)))
+
+(defn- read-all
+  "`{key [value revision]}` of the mutable `keys`, read in parallel."
+  [store keys]
+  (go-try S
+          (->> keys
+               (map (fn [key]
+                      (go-try S {key (answered (<? S (read-current store key)) key)})))
+               async/merge
+               (<<? S)
+               (require-complete-mark keys)
+               (into {}))))
+
+(defn- same-commit? [record record']
+  (let [commit-id (get-in record [:meta :datahike/commit-id])]
+    (and (some? commit-id) (= commit-id (get-in record' [:meta :datahike/commit-id])))))
+
+(defn- commits-between
+  "What a branch named from the head `before` to the head `after`, both
+   included, or nil if that cannot be told: the commit records in between are
+   gone or were never kept, or a commit has several parents."
+  [store before after]
+  (go-try S
+          (loop [record after commits [after] n 0]
+            (let [parents (get-in record [:meta :datahike/parents])
+                  parent (first parents)]
+              (cond
+                (not (and (= 1 (count parents)) (uuid? parent) (< n 100))) nil
+                (= parent (get-in before [:meta :datahike/commit-id])) (conj commits before)
+                :else (let [record (answered (<? S (k/get store parent ::absent {:sync? false})) parent)]
+                        (when (not= ::absent record)
+                          (recur record (conj commits record) (inc n)))))))))
+
+(defn- capture
+  "Records that together name everything that the branches and GC roots retained
+   at ONE moment, as `{:branches names :records [[key record]]}`, or nil if there
+   is no such moment.
+
+   We read the lists of branches and roots, the record of each, the records a
+   second time and then the lists. Between the two readings of the records lies
+   the moment: a record that both times is the same was so then. A branch that
+   has moved on named one of the commits in between, and we take them all.
+   Otherwise a value could be handed from a branch that is yet to be read to one
+   that was read already, and be dropped by the first before its turn comes. A
+   list or a checkpoint that has changed does not tell what it was, so we start
+   again. So we do after a `force-branch!`, whose parents need not tell what the
+   branch named before.
+
+   A single branch without roots has nobody to hand a value to, so one reading
+   is enough.
+
+   Without revisions we cannot tell that a value was replaced and restored."
+  [store]
+  (go-try S
+          (loop [attempt 0]
+            (let [lists (answered (<? S (read-all store [roots/registry-key :branches])) :branches)
+                  [registry] (get lists roots/registry-key)
+                  [branches] (get lists :branches)
+                  branches (set (require-branches (when (not= ::absent branches) branches)))
+                  ;; expired roots as well: what `reap-expired!` left can be renewed
+                  root-keys (when (not= ::absent registry)
+                              (into #{} (map roots/record-key) (keys registry)))
+                  records (answered (<? S (read-all store (into branches root-keys))) :branches)
+                  single? (= 1 (count records))
+                  again (when-not single? (answered (<? S (read-all store (keys records))) :branches))
+                  ;; last: `force-branch!` writes the list before the head
+                  lists-again (answered (<? S (read-all store (keys lists))) :branches)
+                  same? (fn [[value revision] [value' revision'] same-value?]
+                          (if (or revision revision')
+                            (= revision revision')
+                            (same-value? value value')))
+                  seeds (when (every? (fn [[key before]] (same? before (get lists-again key) =)) lists)
+                          (loop [[[key [record :as before]] & more] (seq records)
+                                 seeds []]
+                            (let [[record' :as after] (get again key)
+                                  branch? (contains? branches key)]
+                              (cond
+                                (nil? key) seeds
+
+                                (= ::absent record)
+                                (if branch?
+                                  (recur more (conj seeds [key nil])) ; the walk refuses it
+                                  (answered nil key))
+
+                                (or single? (same? before after #(= (version %1) (version %2))))
+                                (recur more (conj seeds [key record]))
+
+                                (and branch? (not= ::absent record') (not (same-commit? record record')))
+                                (when-let [[head & commits] (<? S (commits-between store record record'))]
+                                  (recur more (-> (conj seeds [key head])
+                                                  (into (map (juxt #(get-in % [:meta :datahike/commit-id]) identity))
+                                                        commits))))
+
+                                :else nil))))]
+              (cond
+                seeds {:branches branches :records seeds}
+
+                (< attempt 16)
+                (do (<? S (async/timeout (* 2 attempt)))
+                    (recur (inc attempt)))
+
+                :else nil)))))
+
 (defn gc-storage!
   "Invokes garbage collection on the database by whitelisting currently known branches.
   All db snapshots on these branches before remove-before date will also be
@@ -506,7 +656,12 @@
   but deliberately skips the sweep. This is a durable cross-process fence: it
   pauses reclamation, never the writer, and disappears with the ready commit. A
   future durable Konserve lease or adapter checkpoint can make that conservative
-  deferral unnecessary."
+  deferral unnecessary.
+
+  It also skips the sweep if branches and roots change so fast that it cannot
+  read them all in between, with the warning `:datahike/gc-deferred-unsettled`.
+  Commits do not count, unless there are several branches or roots and no commit
+  records (`:commit-graph? false`)."
   ([db] (gc-storage! db (#?(:clj Date. :cljs js/Date.) 0) nil))
   ([db remove-before] (gc-storage! db remove-before nil))
   ([db remove-before {:keys [min-age-ms]}]
@@ -552,23 +707,22 @@
                  ;; per collection, and repairs the key retroactively for every
                  ;; commit naming it if anything outside datahike removed it.
                      _ (sc/forget-schema-meta-durable! store)
-                     branches (require-branches (<? S (k/get store :branches)))
-                     _ (log/trace :datahike/gc-retain-branches {:branches branches})
                  ;; Durable roots (see `datahike.gc-roots`): reap what has expired
                  ;; FIRST so a dead holder's record is not marked in this cycle,
                  ;; then walk each surviving root's record exactly like a branch
                  ;; head — same seed shape, same walk.
                      live-roots (<? S (roots/reap-expired! store {:sync? false}))
-                     root-keys (mapv roots/record-key (keys live-roots))
-                 ;; Snapshot each root's RECORD as well as its id: a checkpoint
-                 ;; is rewritten in place as its build advances, and content the
-                 ;; mark never saw must be re-walked exactly like a new root.
-                     record-snapshot (loop [ks (seq root-keys) acc {}]
-                                       (if (nil? ks)
-                                         acc
-                                         (recur (next ks)
-                                                (assoc acc (first ks)
-                                                       (<? S (k/get store (first ks)))))))
+                 ;; MARK WHAT WAS THERE AT ONE MOMENT. A new branch or root is made
+                 ;; from something that a branch or root retains, or from what was
+                 ;; written since. So everything retained later is retained in this
+                 ;; capture, or too new for `cutoff`, which was taken before it.
+                 ;; Reading each head when its turn comes covers no moment: copy a
+                 ;; branch that is still to be marked, delete it and use its name
+                 ;; again, and nothing marks the copy. See `capture`.
+                     captured (<? S (capture store))
+                     {:keys [branches records]} captured
+                     _ (log/trace :datahike/gc-retain-branches {:branches branches})
+                     record-snapshot (into {} (remove (fn [[key]] (contains? branches key))) records)
                      _ (when (seq live-roots)
                          (log/trace :datahike/gc-retain-roots {:root-count (count live-roots)}))
                      walk-state (new-walk-state)
@@ -578,15 +732,12 @@
                  ;; omitting it called a 6-arg function with 5 and broke the
                  ;; collector, which is how `background-gc-test` started hanging.
                      walked (require-complete-mark
-                             (concat branches root-keys)
-                             (->> (concat
-                                   (map #(reachable-in-branch store % remove-before config
-                                                              walk-state
-                                                              {:sync? false :require-head? true})
-                                        branches)
-                                   (map #(reachable-in-branch store % remove-before config
-                                                              walk-state {:sync? false})
-                                        root-keys))
+                             records
+                             (->> records
+                                  (map (fn [[key record]]
+                                         (reachable-in-branch store key remove-before config walk-state
+                                                              {:sync? false :record record
+                                                               :require-head? (contains? branches key)})))
                                   async/merge
                                   (<<? S)))
                  ;; A root declared AFTER the registry was read above — by this
@@ -600,19 +751,23 @@
                      walked (loop [walked walked
                                    snapshot record-snapshot
                                    attempt 0]
-                              (let [late (<? S (roots/live-roots store {:sync? false}))
+                              (let [late (answered (<? S (roots/live-roots store {:sync? false}))
+                                                   roots/registry-key)
                                     late-keys (mapv roots/record-key (keys late))
                                     current (loop [ks (seq late-keys) acc {}]
                                               (if (nil? ks)
                                                 acc
                                                 (recur (next ks)
-                                                       (assoc acc (first ks)
-                                                              (<? S (k/get store (first ks)))))))
+                                                       ;; absent: released since
+                                                       (let [record (answered (<? S (k/get store (first ks) ::absent))
+                                                                              (first ks))]
+                                                         (cond-> acc
+                                                           (not= ::absent record) (assoc (first ks) record))))))
                                 ;; New id OR rewritten record — either way the
                                 ;; mark has not seen this content.
                                     stale-keys (into []
                                                      (keep (fn [[k rec]]
-                                                             (when (not= rec (get snapshot k)) k)))
+                                                             (when (not= (version rec) (version (get snapshot k))) k)))
                                                      current)]
                                 (cond
                                   (empty? stale-keys) walked
@@ -629,8 +784,8 @@
                                             (require-complete-mark
                                              stale-keys
                                              (->> stale-keys
-                                                  (map #(reachable-in-branch store % remove-before config
-                                                                             walk-state {:sync? false}))
+                                                  (map #(reachable-in-branch store % remove-before config walk-state
+                                                                             {:sync? false :record (get current %)}))
                                                   async/merge
                                                   (<<? S)))))
                                   :else
@@ -639,8 +794,8 @@
                                                    (require-complete-mark
                                                     stale-keys
                                                     (->> stale-keys
-                                                         (map #(reachable-in-branch store % remove-before config
-                                                                                    walk-state {:sync? false}))
+                                                         (map #(reachable-in-branch store % remove-before config walk-state
+                                                                                    {:sync? false :record (get current %)}))
                                                          async/merge
                                                          (<<? S))))
                                              current
@@ -658,11 +813,20 @@
                      building-secondary? (boolean (some :building-secondary? walked))]
                  (log/trace :datahike/gc-reachable {:reachable-count (count reachable)
                                                     :cutoff cutoff})
-                 (if building-secondary?
+                 (cond
+                   (nil? captured)
+                   (do
+                     (log/warn :datahike/gc-deferred-unsettled
+                               {:reason :branches-or-roots-kept-changing})
+                     #{})
+
+                   building-secondary?
                    (do
                      (log/debug :datahike/gc-deferred-secondary-build
                                 {:reason :secondary-index-backfill-in-progress})
                      #{})
+
+                   :else
                    (<? S (sweep! store reachable cutoff))))
                (finally (when cutoff-run? (end-cutoff! store-id))))))))
 
