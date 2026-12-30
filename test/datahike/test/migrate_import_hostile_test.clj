@@ -250,23 +250,24 @@
         (finally (release! src a b))))))
 
 ;; ---------------------------------------------------------------------------
-;; 3. the schema is never consulted about the data
+;; 3. what the schema says about the data
 
-(deftest value-not-conforming-to-its-declared-type-is-stored-and-verified
-  (testing "TODAY: a string under a :db.type/long attribute is stored verbatim,
-            import reports :verified? true, and `verify` reports :ok? true at
-            every tier — because the dump and the database agree with each other
-            and neither is compared against the schema."
+(deftest value-not-conforming-to-its-declared-type-is-refused
+  (testing "a string under a :db.type/long attribute stops the import, on both
+            paths, and the error names the attribute and the value"
     (let [src (small-db!)
           dir (dump-of src (fn [rs] (conj (vec rs) [7 :score "not-a-long" (+ c/tx0 4) true])))
-          conn (conn! (cfg true))]
+          a (conn! (cfg true))
+          b (conn! (cfg true))]
       (try
-        (let [res (import-into! conn dir {})]
-          (is (true? (:verified? (:report res))))
-          (is (some #(= "not-a-long" (nth % 2)) (current conn)))
-          (is (true? (:ok? (m/verify dir))) "verify 1-arity: intact")
-          (is (true? (:ok? (m/verify-against @conn dir))) "verify 2-arity: equivalent — and both are right"))
-        (finally (release! src conn))))))
+        (is (true? (:ok? (m/verify dir))) "the dump itself is intact")
+        (doseq [[conn opts] [[a {}] [b {:build-indexes? true}]]
+                :let [{:keys [report threw data]} (import-into! conn dir opts)]]
+          (is (nil? report))
+          (is (re-find #"\"not-a-long\" of :score is not one of its declared type :db.type/long" (str threw)))
+          (is (= [:transact/schema :score "not-a-long"] ((juxt :error :attribute :value) data)))
+          (is (not-any? #(= "not-a-long" (nth % 2)) (current conn))))
+        (finally (release! src a b))))))
 
 (deftest attribute-absent-from-the-schema-is-stored-under-write-flexibility
   (testing "TODAY: `:schema-flexibility :write` refuses an undeclared attribute
