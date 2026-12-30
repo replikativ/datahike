@@ -265,7 +265,8 @@
                 :let [{:keys [report threw data]} (import-into! conn dir opts)]]
           (is (nil? report))
           (is (re-find #"\"not-a-long\" of :score is not one of its declared type :db.type/long" (str threw)))
-          (is (= [:transact/schema :score "not-a-long"] ((juxt :error :attribute :value) data)))
+          (is (= [:import/corrupt-datom :transact/schema :score "not-a-long"]
+                 ((juxt :error :cause-error :attribute :value) data)))
           (is (not-any? #(= "not-a-long" (nth % 2)) (current conn))))
         (finally (release! src a b))))))
 

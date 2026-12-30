@@ -1655,6 +1655,18 @@
   (let [e (dt/ex-error ex)]
     (and (keyword? e) (contains? record-fault-namespaces (namespace e)))))
 
+(defn- recorded-value
+  "The value of `record` as its attribute stores it. A value the attribute cannot
+   hold aborts the import like a record that fails to be transacted."
+  [schema record]
+  (try (ds/recorded-value schema (nth record 1) (nth record 2))
+       (catch #?(:clj Exception :cljs :default) ex
+         (throw (ex-info (str "Import aborted: " (ex-message ex))
+                         (assoc (ex-data ex)
+                                :error :import/corrupt-datom
+                                :cause-error (dt/ex-error ex))
+                         ex)))))
+
 (defn- abort-not-a-record-fault!
   "Refuse to file a systemic failure as a bad datom.
 
@@ -3523,7 +3535,7 @@
                                                (ids/apply-mapping mapping source-schema record)
                                                record)
                                            r (if (and typed? (keyword? (nth r 1)))
-                                               (assoc r 2 (ds/recorded-value source-schema (nth r 1) (nth r 2)))
+                                               (assoc r 2 (recorded-value source-schema r))
                                                r)
                                            n (inc (long (:n acc)))
                                            e (nth r 0) a (nth r 1) v (nth r 2) t (nth r 3)]
