@@ -9,7 +9,7 @@ When something is added, it's typically marked *Experimental*. When the API cont
 - **Fast-forward from an expected commit** — *Experimental.* The writer checks
   the branch head before `datahike.versioning/compare-and-fast-forward!`
   publishes a descendant. A stale caller leaves the branch untouched even when
-  an ordinary fast-forward would succeed. (unreleased)
+  an ordinary fast-forward would succeed. (0.8.NNNN, [#1345])
 
 - **Commits no longer slow down with the size of the schema** — every commit hashed the
   whole schema to find out that it had not changed. The hash is now kept until the schema
