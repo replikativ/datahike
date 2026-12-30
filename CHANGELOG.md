@@ -13,7 +13,7 @@ When something is added, it's typically marked *Experimental*. When the API cont
   branches and GC roots name at one moment, and reads that moment from the backend of a
   tiered store. If they do not rest long enough, or a read is not answered, it deletes
   nothing. Shared history is marked once: a collection with 20 branches of 100 commits
-  takes 1.0 seconds instead of 4.9. Replacing branch heads with `force-branch!` during a
+  takes 0.6 seconds instead of 1.4. Replacing branch heads with `force-branch!` during a
   collection is still better avoided. (0.8.NNNN, [#1348])
 
 - **Fast-forward from an expected commit** — *Experimental.* The writer checks
