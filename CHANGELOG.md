@@ -6,6 +6,15 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **Garbage collection keeps branches that are created while it runs** — a branch that was
+  copied after the collector had listed the branches could lose its data, if its source
+  was then deleted and the name used again, also when all history was kept. Without
+  commit records it was enough that the source moved on. The collector now looks at the
+  branches again after marking, as it did for GC roots. Shared history is marked once: a
+  collection with 20 branches of 100 commits takes 1.0 seconds instead of 4.9.
+  Replacing branch heads with `force-branch!` during a collection is still better
+  avoided. (0.8.NNNN, [#TODO])
+
 - **Fast-forward from an expected commit** — *Experimental.* The writer checks
   the branch head before `datahike.api/compare-and-fast-forward!`
   publishes a descendant. A stale caller leaves the branch untouched even when

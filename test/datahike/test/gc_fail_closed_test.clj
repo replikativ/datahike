@@ -69,12 +69,12 @@
   (testing "an Error escaping a branch walk (the server's AssertionError)"
     (let [[cfg conn] (fresh-conn "dh-gc-fail-closed-error")
           before (store-keys conn)
-          orig k/get-in]
+          orig k/get]
       (try
-        (let [e (with-redefs [k/get-in (fn [store ks & more]
-                                         (if (in-mark?)
-                                           (throw (AssertionError. "No more than 1024 pending takes are allowed on a single channel."))
-                                           (apply orig store ks more)))]
+        (let [e (with-redefs [k/get (fn [store key & more]
+                                      (if (in-mark?)
+                                        (throw (AssertionError. "No more than 1024 pending takes are allowed on a single channel."))
+                                        (apply orig store key more)))]
                   (gc-error conn))]
           (assert-untouched cfg conn before e :gc-incomplete-mark))
         (finally (d/release conn))))))
