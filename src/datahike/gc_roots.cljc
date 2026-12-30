@@ -120,9 +120,13 @@
                  (if-not fenced?
                    (second (<?- (k/update store registry-key #(f (or % {})) opts)))
                    (loop [attempt 0]
-                     (let [raw (<?- (k/get store registry-key nil
-                                           (assoc opts :with-revision? true)))
-                           [current revision] raw
+                     (let [[current revision] (<?- (k/get store registry-key nil
+                                                          (assoc opts :with-revision? true)))
+                           ;; An empty channel, here or further down. {} would
+                           ;; drop all roots. A missing registry has a revision.
+                           _ (when (and (nil? current) (nil? revision))
+                               (log/raise "The registry of GC roots could not be read."
+                                          {:type :gc-roots-unreadable}))
                            updated (f (or current {}))
                            result (try
                                     (<?- (k/assoc store registry-key updated
@@ -147,7 +151,14 @@
   ([store] (roots store {:sync? false}))
   ([store opts]
    (async+sync (:sync? opts) *default-sync-translation*
-               (go-try- (or (<?- (k/get store registry-key nil opts)) {})))))
+               (go-try-
+                (let [registry (<?- (k/get store registry-key ::absent opts))]
+                  (cond
+                    (= ::absent registry) {}
+                    (some? registry) registry
+                    ;; an empty channel: "no roots" would let a collection sweep them
+                    :else (log/raise "The registry of GC roots could not be read."
+                                     {:type :gc-roots-unreadable})))))))
 
 (defn expired?
   "Past `:expires-at` by the entry's own TTL again. A permanent root
