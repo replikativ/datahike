@@ -119,12 +119,13 @@
                  (if-not fenced?
                    (second (<?- (k/update store registry-key #(f (or % {})) opts)))
                    (loop [attempt 0]
-                     (let [raw (or (<?- (k/get store registry-key nil
-                                               (assoc opts :with-revision? true)))
-                                   ;; an empty channel; {} would drop all roots
-                                   (log/raise "The registry of GC roots could not be read."
-                                              {:type :gc-roots-unreadable}))
-                           [current revision] raw
+                     (let [[current revision] (<?- (k/get store registry-key nil
+                                                          (assoc opts :with-revision? true)))
+                           ;; An empty channel, here or further down. {} would
+                           ;; drop all roots. A missing registry has a revision.
+                           _ (when (and (nil? current) (nil? revision))
+                               (log/raise "The registry of GC roots could not be read."
+                                          {:type :gc-roots-unreadable}))
                            updated (f (or current {}))
                            result (try
                                     (<?- (k/assoc store registry-key updated

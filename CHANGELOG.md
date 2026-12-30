@@ -11,8 +11,9 @@ When something is added, it's typically marked *Experimental*. When the API cont
   was then deleted and the name used again, also when all history was kept. Without
   commit records it was enough that the source moved on. The collector now reads all
   branches and GC roots at one moment, from the backend of a tiered store, and marks
-  that. It deletes nothing if they are created or deleted too fast to be read, or if a
-  read is not answered. Shared history is marked once: a collection with 20 branches of
+  that. It deletes nothing if they change too fast to be read, or if a read is not
+  answered. Commits do not count, unless there are several branches or roots and no
+  commit records. Shared history is marked once: a collection with 20 branches of
   100 commits takes 0.5 seconds instead of 1.4. Do not use `force-branch!` during a
   collection with a database value that no branch or root retains. (0.8.NNNN, [#1348])
 

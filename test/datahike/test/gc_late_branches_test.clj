@@ -162,7 +162,7 @@
   (let [read-all @#'gc/read-all
         attempts (atom 0)]
     (with-redefs [gc/read-all (fn [store keys]
-                                (when (some #{:db} keys) (action (swap! attempts inc)))
+                                (when-not (some #{:branches} keys) (action (swap! attempts inc)))
                                 (read-all store keys))]
       (let [deleted (collect! conn (Date.))]
         [@attempts deleted]))))
@@ -197,7 +197,7 @@
         (with-redefs [gc/read-all (fn [store keys]
                                     (async/thread
                                       (let [records (async/<!! (read-all store keys))]
-                                        (when (some #{:db} keys) (swap! reads inc) @rewrite)
+                                        (when-not (some #{:branches} keys) (swap! reads inc) @rewrite)
                                         records)))]
           (collect! conn (Date.)))
         (is (= 2 @reads))))))
@@ -214,18 +214,153 @@
         (is (set/subset? before (stored)))
         (is (seq (collect! conn (Date.))) "until they rest")))))
 
+(defn- reading-one-by-one
+  "Like `collect!`, but reads the records of an attempt one after the other in
+   the order of `order`, and calls `(action n key)` after each of the first
+   reading. Yields the number of attempts and what was deleted."
+  [conn remove-before order action]
+  (let [read-all @#'gc/read-all
+        attempts (atom 0)]
+    (with-redefs [gc/read-all (fn [store keys]
+                                (if (some #{:branches} keys)
+                                  (read-all store keys)
+                                  (let [n (swap! attempts inc)]
+                                    (async/thread
+                                      (reduce (fn [records key]
+                                                (let [record (async/<!! (read-all store [key]))]
+                                                  (action n key)
+                                                  (merge records record)))
+                                              {} (sort-by #(.indexOf ^java.util.List order %) keys))))))]
+      (let [deleted (collect! conn remove-before)]
+        [@attempts deleted]))))
+
 (deftest a-busy-writer-does-not-stop-collections
-  (doseq [[description options] modes]
-    (testing description
+  (doseq [[description options] modes
+          branches [1 2]
+          ;; two branches without commit records have to rest, see below
+          :when (or (= 1 branches) (not (false? (:commit-graph? options))))]
+    (testing (str description ", " branches " branches")
       (with-db* options
         (fn [conn config]
           (write-all! conn "a")
           (write-all! conn "b")
-          (let [[attempts deleted] (while-reading-heads conn (fn [_] (write-all! conn "c")))]
+          (when (= 2 branches) (d/branch! conn :db :other))
+          (let [[attempts deleted]
+                (reading-one-by-one conn (Date.) [:db]
+                                    (fn [_ key] (when (= :db key) (dotimes [_ 3] (write-all! conn "c")))))]
             (is (= 1 attempts))
             (is (seq deleted)))
           (d/release conn)
-          (is (= [#{"c"} 2000] (prefixes config :db))))))))
+          (is (= [#{"c"} 2000] (prefixes config :db)))
+          (when (= 2 branches) (is (= [#{"b"} 2000] (prefixes config :other)))))))))
+
+(deftest a-blob-is-handed-to-a-branch-that-was-read-already
+  (doseq [options [{:keep-history? false} {:keep-history? false :commit-graph? false}]
+          from [:branch :checkpoint]
+          ;; without commit records nothing tells the first of two commits, and
+          ;; a checkpoint never tells what it was
+          :let [attempts* (if (and (= :branch from) (not (false? (:commit-graph? options)))) 1 2)]]
+    (testing (str options from)
+      (with-db* (merge {:schema-flexibility :write} options)
+        (fn [conn config]
+          (d/transact conn [{:db/ident :blob :db/valueType :db.type/store-ref
+                             :db/cardinality :db.cardinality/one}])
+          (let [blob (random-uuid)
+                _ (k/assoc (:store @conn) blob "bytes" {:sync? true})
+                root (when (= :checkpoint from)
+                       (<?? S (roots/root! @conn {:kind :checkpoint :record {:datahike.gc/keys #{blob}}})))]
+            (when (= :branch from)
+              (d/branch! conn :db :source)
+              (on-branch config :source #(d/transact % [{:db/id 1000 :blob blob}])))
+            (Thread/sleep 5)
+            (let [[attempts] (reading-one-by-one
+                              conn (Date.) [:db]
+                              (fn [n key]
+                                (when (= [1 :db] [n key])
+                                  (d/transact conn [{:db/id 1000 :blob blob}])
+                                  (d/transact conn [{:db/id 1001 :blob (random-uuid)}])
+                                  (if root
+                                    (<?? S (roots/set-record! @conn root {:datahike.gc/keys #{}}))
+                                    (on-branch config :source #(d/transact % [[:db/retract 1000 :blob blob]])))
+                                  (Thread/sleep 5))))]
+              (is (= attempts* attempts)))
+            (is (= "bytes" (k/get (:store @conn) blob nil {:sync? true})))))))))
+
+(deftest a-blob-that-a-branch-held-in-between
+  (testing "a branch that is read first holds it when all records are read, and
+            has handed it on when they are read again"
+    (with-db* {:schema-flexibility :write :keep-history? false}
+      (fn [conn config]
+        (d/transact conn [{:db/ident :blob :db/valueType :db.type/store-ref
+                           :db/cardinality :db.cardinality/one}])
+        (let [blob (random-uuid)
+              add! #(d/transact % [{:db/id 1000 :blob blob}])
+              drop! #(d/transact % [[:db/retract 1000 :blob blob]])]
+          (k/assoc (:store @conn) blob "bytes" {:sync? true})
+          (doseq [branch [:source :target]] (d/branch! conn :db branch))
+          (on-branch config :source add!)
+          (Thread/sleep 5)
+          (let [reads (atom 0)
+                [attempts _]
+                (let [read-all @#'gc/read-all]
+                  (with-redefs [gc/read-all
+                                (fn [store keys]
+                                  (async/thread
+                                    (let [one #(async/<!! (read-all store [%]))
+                                          act (fn [records] (Thread/sleep 5) records)]
+                                      (if-not (some #{:db} keys)
+                                        (async/<!! (read-all store keys))
+                                        (case (int (swap! reads inc))
+                                          1 (let [records (one :db)]
+                                              (add! conn)
+                                              (on-branch config :source drop!)
+                                              (act (merge records (one :source) (one :target))))
+                                          2 (let [records (merge (one :target) (async/<!! (read-all store (remove #{:db :target} keys))))]
+                                              (on-branch config :target add!)
+                                              (drop! conn)
+                                              (act (merge records (one :db))))
+                                          (async/<!! (read-all store keys)))))))]
+                    [nil (collect! conn (Date.))]))]
+            (is (nil? attempts))
+            (is (= 2 @reads))
+            (is (= "bytes" (k/get (:store @conn) blob nil {:sync? true})))))))))
+
+(deftest a-root-that-expired-since-the-reaping-can-be-renewed
+  (with-db* {}
+    (fn [conn _]
+      (let [key (random-uuid)
+            _ (k/assoc (:store @conn) key "bytes" {:sync? true})
+            root (<?? S (roots/root! @conn {:kind :checkpoint :record {:datahike.gc/keys #{key}}}))
+            reap roots/reap-expired!
+            late? (atom false)
+            expired? roots/expired?]
+        (Thread/sleep 5)
+        (with-redefs [roots/reap-expired! (fn [& args]
+                                            (async/go (let [remaining (async/<! (apply reap args))]
+                                                        (reset! late? true)
+                                                        remaining)))
+                      roots/expired? (fn [& args] (or @late? (apply expired? args)))]
+          (collect! conn (Date.)))
+        (is (contains? (<?? S (roots/roots (:store @conn))) root))
+        (is (= "bytes" (k/get (:store @conn) key nil {:sync? true})))))))
+
+(deftest a-branch-may-have-any-name
+  (testing "a name that is also a key of records does not hide a new branch"
+    (let [read-all @#'gc/read-all acted (atom false)]
+      (with-db* {:commit-graph? false}
+        (fn [conn config]
+          (d/branch! conn :db :datahike.gc/rev)
+          (write-all! conn "a")
+          (with-redefs [gc/read-current ; without revisions
+                        (fn [store key] (async/go [(async/<! (k/get store key ::gc/absent)) nil]))
+                        gc/read-all (fn [store keys]
+                                      (when (and (not (some #{:branches} keys)) (compare-and-set! acted false true))
+                                        (d/branch! conn :db :copy)
+                                        (write-all! conn "b"))
+                                      (read-all store keys))]
+            (collect! conn (Date.)))
+          (d/release conn)
+          (is (= [#{"a"} 2000] (prefixes config :copy))))))))
 
 (deftest an-unchanged-pin-is-marked-once
   (doseq [fuse? [false true]]
