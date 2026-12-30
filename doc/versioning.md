@@ -64,7 +64,7 @@ The versioning API provides the following operations:
 - `branch!` - Create a new branch from an existing branch
 - `merge!` - Merge changes from one or more branches
 - `fast-forward!` - Move a branch to an existing commit that descends from its head
-- `datahike.versioning/compare-and-fast-forward!` - Require the branch to still be at a particular commit
+- [`compare-and-fast-forward!`](#publishing-from-an-expected-commit) - Move the branch only if its head still matches the approved base
 - `force-branch!` - Create a branch from any in-memory DB value
 - `delete-branch!` - Remove a branch
 - `branch-history` - View commit history for a branch
@@ -72,7 +72,7 @@ The versioning API provides the following operations:
 - `branch-as-db` - Load the current state of a branch
 - `parent-commit-ids` - Get parent commits (for merge commits)
 
-All operations work with the connection's configured storage backend—no special setup required.
+Use `datahike.versioning` for `compare-and-fast-forward!`. It requires a backend with conditional writes and is unavailable through `datahike.api`.
 
 ## Example Use Cases
 
@@ -258,13 +258,15 @@ turn.
 ### Publishing from an expected commit
 
 If you prepared a change against a specific commit, pass that commit's UUID
-to the writer along with the target. For example, after branching from
-`base` and making changes on `feature-conn`, publish the reviewed commit with
+to the writer along with the target. For example, save the commit ID from
+`feature-conn` at review time and publish that exact ID after approval.
 
 ```clojure
 (require '[datahike.versioning :as v])
 
-(v/compare-and-fast-forward! conn base (d/commit-id @feature-conn))
+(def target (d/commit-id @feature-conn))
+;; After approval of base and target
+(v/compare-and-fast-forward! conn base target)
 ```
 
 On a history A → B → C, a caller expecting A cannot publish C once the branch
