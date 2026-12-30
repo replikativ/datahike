@@ -49,6 +49,10 @@
   (some #(re-find #"datahike\.gc\$reachable_in_branch" (.getClassName ^StackTraceElement %))
         (.getStackTrace (Throwable.))))
 
+(defn- in-capture? []
+  (some #(re-find #"datahike\.gc\$read_current" (.getClassName ^StackTraceElement %))
+        (.getStackTrace (Throwable.))))
+
 (defn- closed-chan [] (doto (async/chan) async/close!))
 
 (defn- gc-error [conn]
@@ -69,12 +73,12 @@
   (testing "an Error escaping a branch walk (the server's AssertionError)"
     (let [[cfg conn] (fresh-conn "dh-gc-fail-closed-error")
           before (store-keys conn)
-          orig k/get-in]
+          orig k/get]
       (try
-        (let [e (with-redefs [k/get-in (fn [store ks & more]
-                                         (if (in-mark?)
-                                           (throw (AssertionError. "No more than 1024 pending takes are allowed on a single channel."))
-                                           (apply orig store ks more)))]
+        (let [e (with-redefs [k/get (fn [store key & more]
+                                      (if (in-mark?)
+                                        (throw (AssertionError. "No more than 1024 pending takes are allowed on a single channel."))
+                                        (apply orig store key more)))]
                   (gc-error conn))]
           (assert-untouched cfg conn before e :gc-incomplete-mark))
         (finally (d/release conn))))))
@@ -90,7 +94,7 @@
                                         (closed-chan)
                                         (apply orig store key more)))]
                   (gc-error conn))]
-          (assert-untouched cfg conn before e :gc-branches-unreadable))
+          (assert-untouched cfg conn before e :gc-unanswered-read))
         (finally (d/release conn))))))
 
 (deftest an-unreadable-branch-head-does-not-sweep
@@ -100,11 +104,11 @@
           orig k/get]
       (try
         (let [e (with-redefs [k/get (fn [store key & more]
-                                      (if (and (= key :db) (in-mark?))
+                                      (if (and (= key :db) (in-capture?))
                                         (closed-chan)
                                         (apply orig store key more)))]
                   (gc-error conn))]
-          (assert-untouched cfg conn before e :gc-branch-head-unreadable))
+          (assert-untouched cfg conn before e :gc-unanswered-read))
         (finally (d/release conn))))))
 
 (deftest a-healthy-collection-still-collects
