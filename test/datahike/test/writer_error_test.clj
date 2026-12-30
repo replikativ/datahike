@@ -8,7 +8,8 @@
   (:require [datahike.api :as d]
             [datahike.writing :as dw]
             [datahike.writer :as dwriter]
-            [clojure.core.async :refer [<!!]]
+            [clojure.core.async :refer [<!! poll! promise-chan]]
+            [taoensso.trove :as trove]
             [clojure.test :refer [deftest is testing]]))
 
 (deftest fatal-error-in-commit-fails-loudly
@@ -98,3 +99,18 @@
 
       (d/release conn)
       (d/delete-database cfg))))
+
+(deftest writer-reports-the-stage-without-copying-the-invocation
+  (doseq [[op expected] [['transact! 'transact!] ['private-operation :other]]]
+    (let [events (atom [])
+          cb (promise-chan)
+          e (ex-info "private failure" {:type :private :tx-data ["private"]})
+          invocation {:op op :args [{:tx-data ["private"]}] :callback cb :bindings {:key "private"}}]
+      (binding [trove/*log-fn* (fn [_ _ level id event]
+                                 (swap! events conj [level id @event]))]
+        (#'dwriter/report-write-error! nil invocation e))
+      (is (identical? e (poll! cb)))
+      (is (= [[:error :datahike/write-error
+               {:stage :invoke :op expected :error-class "clojure.lang.ExceptionInfo"}]]
+             (mapv (fn [[level id event]] [level id (:data event)]) @events)))
+      (is (not (re-find #"private" (pr-str @events)))))))
