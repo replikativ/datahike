@@ -528,13 +528,15 @@
    at ONE moment, as `{:branches names :records [[key record]]}`, or nil if there
    is no such moment.
 
-   We read the lists of branches and roots and then the record of each, and all
-   of it a second time. Between the two readings lies the moment: a record that
-   both times is the same was so then. A branch that has moved on named one of
-   the commits in between, and we take them all. Otherwise a value could be
-   handed from a branch that is yet to be read to one that was read already, and
-   be dropped by the first before its turn comes. A list or a checkpoint that
-   has changed does not tell what it was, so we start again.
+   We read the lists of branches and roots, the record of each, the records a
+   second time and then the lists. Between the two readings of the records lies
+   the moment: a record that both times is the same was so then. A branch that
+   has moved on named one of the commits in between, and we take them all.
+   Otherwise a value could be handed from a branch that is yet to be read to one
+   that was read already, and be dropped by the first before its turn comes. A
+   list or a checkpoint that has changed does not tell what it was, so we start
+   again. So we do after a `force-branch!`, whose parents need not tell what the
+   branch named before.
 
    A single branch without roots has nobody to hand a value to, so one reading
    is enough.
@@ -552,13 +554,14 @@
                               (into #{} (map roots/record-key) (keys registry)))
                   records (answered (<? S (read-all store (into branches root-keys))) :branches)
                   single? (= 1 (count records))
-                  again (answered (<? S (read-all store (concat (keys lists) (when-not single? (keys records)))))
-                                  :branches)
+                  again (when-not single? (answered (<? S (read-all store (keys records))) :branches))
+                  ;; last: `force-branch!` writes the list before the head
+                  lists-again (answered (<? S (read-all store (keys lists))) :branches)
                   same? (fn [[value revision] [value' revision'] same-value?]
                           (if (or revision revision')
                             (= revision revision')
                             (same-value? value value')))
-                  seeds (when (every? (fn [[key before]] (same? before (get again key) =)) lists)
+                  seeds (when (every? (fn [[key before]] (same? before (get lists-again key) =)) lists)
                           (loop [[[key [record :as before]] & more] (seq records)
                                  seeds []]
                             (let [[record' :as after] (get again key)
