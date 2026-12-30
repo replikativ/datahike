@@ -61,7 +61,7 @@ Both rely on the same persistent data structures, but serve different purposes.
 
 The versioning API provides the following operations:
 
-- `branch!` - Create a new branch from an existing branch
+- `branch!` - Create a new branch from an existing branch or commit id. From the id of an older commit it is refused while a garbage collection with a cutoff runs (`:type :branch/gc-running`)
 - `merge!` - Merge changes from one or more branches
 - `fast-forward!` - Move a branch to an existing commit that descends from its head
 - [`compare-and-fast-forward!`](#publishing-from-an-expected-commit) - Move the branch only if its head still matches the approved base
@@ -73,6 +73,33 @@ The versioning API provides the following operations:
 - `parent-commit-ids` - Get parent commits (for merge commits)
 
 `compare-and-fast-forward!` requires a backend with conditional writes.
+
+### Concurrent branch operations
+
+Use one process to manage a given branch name, including creation, forced
+replacement, deletion and reuse. Release its writers before deleting or
+reusing it. Within that process the name is reserved during publication.
+A second creator cannot replace a head while its name is being registered.
+Creation from a branch reads its current stored head, even on tiered stores.
+
+The branch registry and the GC root registry each have their own queue
+per physical store. Both synchronous and asynchronous calls use it. On
+ClojureScript use async calls when operations overlap. A synchronous call
+that would have to wait throws `:datahike/registry-busy`.
+
+Across processes a revisioned backend detects conflicting registry writes
+and retries only that metadata update. After 64 attempts the operation
+reports `:datahike/branch-registry-contention` or
+`:datahike/gc-root-registry-contention`. The head and registry are separate
+keys. This fence does not coordinate the lifecycle of the same name across
+processes. Use a single writer for unrevisioned stores and while upgrading
+legacy keys. Keep collections with a cutoff in the writer process when
+branching from older commits.
+
+A forced write publishes its values before registering a new name, except
+when an atomic batch includes the head. A lost response during publication
+may leave the name registered so GC can find a head that landed. Reconcile
+the stored head and membership before retrying or cleaning up.
 
 ## Example Use Cases
 

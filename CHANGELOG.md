@@ -381,6 +381,27 @@ When something is added, it's typically marked *Experimental*. When the API cont
   `(release conn {:sync? true})`, or `{:sync? false}` for a channel; the options
   also take `:release-all?`. (0.8.NNNN, [#1299])
 
+- **Concurrent branch creation and cleanup** share a local queue for each
+  registry, so busy local writers no longer exhaust one another's retries.
+  A failed value write in `force-branch!` cannot unregister a concurrent
+  winner. Coordinate the lifecycle of a given name in one process.
+  (0.8.NNNN, [#1300])
+
+- **`branch!` checks the stored source and protects it during collection** — with a tiered
+  store it could copy an outdated head, and take the name of a branch that
+  another process had created, losing that branch's transactions. The same could
+  happen to two callers creating the same branch at once. A garbage collection
+  with a cutoff could delete the data of the commit being branched from. Now the
+  store itself is asked, the second creator gets `:branch-already-exists`, and
+  the source is kept. While a collection with a cutoff runs in the same process,
+  branching from the id of an older commit fails with
+  `:type :branch/gc-running`. (0.8.NNNN, [#1300])
+
+- **Heads made from copied commits can be opened** — `branch!` and
+  `fast-forward!` kept the `:store :id` of the store in which the commit was
+  written. If its objects had been copied from another store, `connect` then
+  refused the branch with `:store-identity-mismatch`. (0.8.NNNN, [#1300])
+
 - Async `commit-as-db`, `branch-as-db` and branch history now await cold schema metadata, enabling immutable snapshot reads on async-only stores such as IndexedDB. (0.8.NNNN, [#1291])
 
 - **`:db.type/bigint` indexes order by value on ClojureScript** — a
@@ -2342,6 +2363,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1273]: https://github.com/replikativ/datahike/issues/1273
 [#1274]: https://github.com/replikativ/datahike/pull/1274
 [#1286]: https://github.com/replikativ/datahike/pull/1286
+[#1300]: https://github.com/replikativ/datahike/pull/1300
 [#1303]: https://github.com/replikativ/datahike/pull/1303
 [#1304]: https://github.com/replikativ/datahike/pull/1304
 [#1307]: https://github.com/replikativ/datahike/pull/1307

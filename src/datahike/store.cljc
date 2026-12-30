@@ -111,6 +111,15 @@
     (cond-> (apply dissoc config process-local-config-keys)
       (contains? config :store) (update :store store-config->stored))))
 
+(defn head-config
+  "What the head of `branch` keeps of `config` when it is made from a stored
+   record. The record can have been written in another store and copied here,
+   so the store is the one `own-config` connects to; `connect` compares them."
+  [config own-config branch]
+  (-> (config->stored config)
+      (update :store merge (select-keys (:store own-config) [:backend :id]))
+      (assoc :branch branch)))
+
 (defn- apply-compressor
   "`raw-store` writing new values with the compressor `store-config` names for
   the store as a whole. konserve applies a compressor it is connected with
