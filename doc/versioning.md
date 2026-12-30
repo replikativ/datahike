@@ -64,6 +64,7 @@ The versioning API provides the following operations:
 - `branch!` - Create a new branch from an existing branch
 - `merge!` - Merge changes from one or more branches
 - `fast-forward!` - Move a branch to an existing commit that descends from its head
+- `datahike.versioning/compare-and-fast-forward!` - Require the branch to still be at a particular commit
 - `force-branch!` - Create a branch from any in-memory DB value
 - `delete-branch!` - Remove a branch
 - `branch-history` - View commit history for a branch
@@ -253,6 +254,31 @@ turn.
   `:commit-graph? false`.
 - It is not available over the HTTP writer (`:datahike-server`). Call it through
   the HTTP client API or where the writer runs.
+
+### Publishing from an expected commit
+
+If you prepared a change against a specific commit, pass that commit's UUID
+to the writer along with the target. For example, after branching from
+`base` and making changes on `feature-conn`, publish the reviewed commit with
+
+```clojure
+(require '[datahike.versioning :as v])
+
+(v/compare-and-fast-forward! conn base (d/commit-id @feature-conn))
+```
+
+On a history A → B → C, a caller expecting A cannot publish C once the branch
+is at B. The writer checks the stored head after earlier transactions finish,
+even if the branch already names the target. A mismatch returns an error with
+`:type :fast-forward/stale-head`, `:expected-head` and `:actual-head`.
+Matching the expected head still requires the usual ancestry check.
+
+The writer uses the revision from that same read to protect the final write.
+A concurrent update raises `:datahike/head-conflict`. Stores without
+conditional writes fail with `:datahike/fencing-unavailable`. The comparison
+is by commit ID, so moving away from A and back to A before the check counts
+as a match. The result and asynchronous option `{:sync? false}` follow
+`datahike.versioning/fast-forward!`.
 
 ## Query Pattern: Extracting Branch Differences
 

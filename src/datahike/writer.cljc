@@ -762,7 +762,7 @@
                                             (:datahike/attempt invocation) (count retry-queue-buffer)
                                             :else 0)
                               install? (= op 'try-install-avet-build!)
-                              fast-forward? (= op 'fast-forward!)
+                              fast-forward? (or (= op 'fast-forward!) (= op 'compare-and-fast-forward!))
                               drain? (and (or install? fast-forward?) (pos? pending))
                               _ (when drain?
                                   (loop [n pending]
@@ -1304,6 +1304,7 @@
                            'merge! #?(:clj (with-tx-pred w/merge-writer!) :cljs suspendable-merge)
                            ;; runs the tx-preds itself, before it writes the head
                            'fast-forward! w/fast-forward!
+                           'compare-and-fast-forward! w/compare-and-fast-forward!
                            ;; bulk import: indexes built outside, substituted here.
                            ;; NOT wrapped — its :tx-data is empty by construction,
                            ;; so a tx-pred has nothing to judge (see w/publish-built-db!)
@@ -1830,13 +1831,9 @@
   [connection arg-map]
   (dispatch-operation! connection 'merge! [arg-map] map?))
 
-(defn fast-forward!
-  "Make the existing commit `target`, a commit id or a branch, the head of the
-   connection's branch. See `datahike.versioning/fast-forward!`."
-  [connection target]
+(defn- submit-fast-forward! [connection invocation]
   (let [p (throwable-promise)
         writer (:writer @(:wrapped-atom connection))
-        invocation {:op 'fast-forward! :args [target]}
         ;; As in transact!: enqueued before returning, so that transactions
         ;; submitted next are applied after it.
         submitted (when (instance? LocalWriter writer) (dispatch! writer invocation))]
@@ -1850,6 +1847,17 @@
           (notify-transaction-listeners! connection report))
         (#?(:clj deliver :cljs put!) p report)))
     p))
+
+(defn fast-forward!
+  "See `datahike.versioning/fast-forward!`."
+  [connection target]
+  (submit-fast-forward! connection {:op 'fast-forward! :args [target]}))
+
+(defn compare-and-fast-forward!
+  "See `datahike.versioning/compare-and-fast-forward!`."
+  [connection expected-head target]
+  ;; A server without this operation must reject the request.
+  (submit-fast-forward! connection {:op 'compare-and-fast-forward! :args [expected-head target]}))
 
 (defn gc-storage! [conn & args]
   (dispatch-operation! conn 'gc-storage! (vec args) nil))

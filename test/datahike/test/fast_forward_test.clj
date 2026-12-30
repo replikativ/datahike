@@ -178,7 +178,8 @@
 
 (deftest a-foreign-commit-is-not-overwritten
   (testing "the branch moves between the check and the head write"
-    (let [config (cfg :file :shared)]
+    (doseq [guarded? [false true]
+            :let [config (cfg :file :shared)]]
       (with-db [conn config]
         (d/transact conn [{:name "a"}])
         (d/branch! conn :db :feature)
@@ -194,7 +195,9 @@
                                                 {:sync? true}))
                                     (apply original s key value args))]
               (is (= :datahike/head-conflict
-                     (error-type #(d/fast-forward! conn :feature)))))
+                     (error-type #(if guarded?
+                                    (v/compare-and-fast-forward! conn (d/commit-id @conn) :feature)
+                                    (d/fast-forward! conn :feature))))))
             (is @raced?)
             (is (= #{"a"} (names @conn)))
             (d/fast-forward! conn :feature)
@@ -268,6 +271,55 @@
                   (txp/unregister-tx-pred! store-id)))))
 
 (defn- fast-forward? [report] (contains? (:datahike/tx-ops report) :db/fast-forward))
+
+(deftest checks-expected-head-in-writer-order
+  (doseq [[backend ownership] variants]
+    (testing (str backend " " ownership)
+      (let [config (cfg backend ownership)]
+        (with-db [conn config]
+          (d/transact conn [{:name "a"}])
+          (d/branch! conn :db :feature)
+          (with-branch [feature config :feature]
+            (d/transact feature [{:name "b"}])
+            (let [a (d/commit-id @conn)
+                  b (d/commit-id @feature)
+                  c (d/commit-id (:db-after (d/transact feature [{:name "c"}])))]
+              ;; Both callers observe A. Pause the first before its write so a
+              ;; caller-side check would accept both A -> B and A -> C.
+              (with-paused-pred* config fast-forward?
+                (fn [entered go-on!]
+                  (let [first-move (v/compare-and-fast-forward! conn a b {:sync? false})]
+                    (is (true? (deref entered 15000 false)))
+                    (is (= a (d/commit-id @conn)))
+                    (let [second-move (v/compare-and-fast-forward! conn a c {:sync? false})]
+                      (go-on! nil)
+                      (is (= b (d/commit-id (:db-after (answer first-move)))))
+                      (is (= {:type :fast-forward/stale-head :branch :db
+                              :expected-head a :actual-head b}
+                             (ex-data (answer second-move))))))))
+              (is (= b (d/commit-id @conn)))
+              (is (= :fast-forward/stale-head
+                     (error-type #(v/compare-and-fast-forward! conn a b))) "even at target")
+              (is (= :fast-forward/invalid-expected-head
+                     (error-type #(v/compare-and-fast-forward! conn nil c))))
+              (is (= :fast-forward/diverged
+                     (error-type #(v/compare-and-fast-forward! conn b a))))
+              (let [report (v/compare-and-fast-forward! conn b c)]
+                (is (= b (d/commit-id (:db-before report))))
+                (is (= c (d/commit-id (:db-after report)) (d/commit-id @conn)))
+                (is (= #{b} (d/parent-commit-ids @conn))))
+              (let [{:keys [db-before db-after]} (v/compare-and-fast-forward! conn c c)]
+                (is (identical? db-before db-after)))
+              (d/transact conn [{:name "later"}])
+              (is (= #{c} (d/parent-commit-ids @conn))))))))))
+
+(deftest guarded-fast-forward-requires-a-revision
+  (let [config (cfg :memory :exclusive)]
+    (with-db [conn config]
+      (let [head (d/commit-id @conn)]
+        (with-redefs [k/conditional-write-domain (constantly nil)]
+          (is (= :datahike/fencing-unavailable
+                 (error-type #(v/compare-and-fast-forward! conn head head)))))))))
 
 (deftest a-released-connection-does-not-overwrite-its-successor
   (let [config (cfg :file :exclusive)]
