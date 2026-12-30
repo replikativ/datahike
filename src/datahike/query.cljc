@@ -5232,10 +5232,15 @@
 
 (defn- scoped-ident-uses
   "Trace a variable through clauses and rule heads. Each pattern use carries the
-   source that interprets its slots. An unqualified child inherits its caller."
+   source that interprets its slots. An unqualified child inherits its caller.
+   What a rule does with its arguments is the same for all callers, so with
+   `:rule-argument-uses` in the context it is worked out once. With `:copies?` a
+   copy `[(identity ?x) ?v]` is used as ?x is. That is right for what clauses
+   produce, but not for an input: an ident given for ?v equals no entity id."
   [db context-in clauses v]
   (let [rules (:rules context-in)
-        seen (volatile! #{})]
+        memo (let [memo (:rule-argument-uses context-in)]
+               (if (and memo (identical? db (:db @memo))) memo (volatile! {:db db})))]
     (letfn [(mentions? [form v] (some #(= v %) (tree-seq coll? seq form)))
             (value-use [db a]
               (cond
@@ -5262,20 +5267,27 @@
             (rule-uses [source clause v]
               (let [rule-name (first clause)
                     args (vec (rest clause))]
-                (if-let [branches (get rules rule-name)]
-                  (into #{}
-                        (mapcat
-                         (fn [i]
-                           (when (and (= v (nth args i))
-                                      (not (contains? @seen [source rule-name i])))
-                             (vswap! seen conj [source rule-name i])
-                             (mapcat (fn [[head & body]]
-                                       (let [params (vec (analyze/rule-params head))]
-                                         (when (< i (count params))
-                                           (walk source body (nth params i)))))
-                                     branches))))
+                (if (get rules rule-name)
+                  (into #{} (keep (fn [i] (when (= v (nth args i)) [source ::argument rule-name i])))
                         (range (count args)))
                   #{[source :raw]})))
+            (argument-uses [[source _ rule-name i :as argument]]
+              (or (get @memo argument)
+                  (let [found (into #{}
+                                    (mapcat (fn [[head & body]]
+                                              (let [params (vec (analyze/rule-params head))]
+                                                (when (< i (count params))
+                                                  (walk source body (nth params i))))))
+                                    (get rules rule-name))]
+                    (vswap! memo assoc argument found)
+                    found)))
+            (follow [found]
+              (loop [[use & more] (seq found), seen #{}, uses #{}]
+                (cond
+                  (nil? use) uses
+                  (not= ::argument (second use)) (recur more seen (conj uses use))
+                  (contains? seen use) (recur more seen uses)
+                  :else (recur (into more (argument-uses use)) (conj seen use) uses))))
             (uses [source clause v]
               (cond
                 (not (mentions? clause v)) #{}
@@ -5305,9 +5317,21 @@
               (if (analyze/branch-group? c)
                 (walk source c v)
                 (uses source c v)))
+            (copied [clause v]
+              ;; `[(identity ?x) ?v]`, which a rule head that repeats ?x becomes
+              (when (and (:copies? context-in) (vector? clause) (= 2 (count clause)) (= v (second clause)) (seq? (first clause)))
+                (let [[f x & more] (first clause)]
+                  (when (and (= 'identity f) (nil? more) (free-var? x) (not= x v)) x))))
             (walk [source clauses v]
-              (into #{} (mapcat #(uses source % v)) clauses))]
-      (walk nil clauses v))))
+              (let [clause (some #(when (copied % v) %) clauses)
+                    others (when clause (remove #{clause} clauses))
+                    ;; A copy has the representation of what it copies, if the
+                    ;; same scope tells that one.
+                    original (when clause (into #{} (mapcat #(uses source % (copied clause v))) others))]
+                (if (some (comp #{:entity :attribute :value-slot} second) original)
+                  (into original (mapcat #(uses source % v)) others)
+                  (into #{} (mapcat #(uses source % v)) clauses))))]
+      (follow (walk nil clauses v)))))
 
 (defn- ident-uses
   "Project scoped uses onto the input binding's database. Entity IDs and
@@ -5329,7 +5353,8 @@
             (let [db (get (:sources context) source)
                   uses (into #{} (mapcat (fn [[head & body]]
                                            (let [params (analyze/rule-params head)]
-                                             (scoped-ident-uses db context body (nth params i nil)))))
+                                             ;; a literal is an input, see `:copies?`
+                                             (scoped-ident-uses db (dissoc context :copies? :rule-argument-uses) body (nth params i nil)))))
                              (get (:rules context) rule))
                   roles (into #{} (map second) uses)
                   consumers (into #{} (keep (fn [[src role]]
@@ -5588,9 +5613,10 @@
     (if (and #?@(:cljs [(not (::scope context-in))])
              (not multi-source?) (paired-input-scan? db context-in clauses))
       {:context (assoc context-in :input-pattern-scan? true)}
-      (let [slot (planner-slot-requirement db context-in '$ clauses)
+      (let [remembering (assoc context-in :rule-argument-uses (volatile! {:db db}) :copies? true)
+            slot (planner-slot-requirement db context-in '$ clauses)
             order-sensitive? (or (= :keyword-as-entity slot)
-                                 (binding-order-sensitive? db context-in clauses))
+                                 (binding-order-sensitive? db remembering clauses))
             ordered? (and order-sensitive? (ordered-binding-scope? db context-in clauses))
             local-reason (or (when (and multi-source? #?@(:cljs [(not (::scope context-in))])
                                         (some #(and (dbu/db? %) (nil? (logical/planning-db %)))
@@ -5602,12 +5628,12 @@
                                "a binding's representation depends on clause order"))
             scope (when-not local-reason
                     (nested-planner-scope
-                     context-in clauses
+                     remembering clauses
                      (fn [source body]
                        (let [source-db (get (:sources context-in) source)]
                          (or (when (dbu/db? source-db)
                                (or (slot-requirement-reason (planner-slot-requirement source-db context-in source body))
-                                   (when (binding-order-sensitive? source-db context-in body)
+                                   (when (binding-order-sensitive? source-db remembering body)
                                      "a nested binding's representation depends on clause order"))))))))
             reason (or local-reason (:reason scope))
             context-in (cond-> context-in

@@ -364,6 +364,66 @@
              (<! (d/delete-database cfg))
              (done)))))
 
+(deftest arrays-roundtrip-test
+  ;; Without compression, what is read is a `Buffer`, whose `.slice` is a view.
+  (async done
+         (go
+           (doseq [compressor [:none :zstd]]
+             (let [cfg    {:store {:backend :file :path (tmp-dir) :id (random-uuid)
+                                   :config {:encoding {:compressor {:type compressor}}}}
+                           :schema-flexibility :write}
+                   arrays {:v/bytes   (js/Uint8Array. #js [0 1 255])
+                           :v/floats  (js/Float32Array. #js [1 -2.5])
+                           :v/doubles (js/Float64Array. #js [0.1 -1e300])}]
+               (try
+                 (<! (d/create-database cfg))
+                 (let [conn (<! (d/connect cfg {:sync? false}))]
+                   (<! (d/transact! conn (vec (for [[a t] {:v/bytes :db.type/bytes :v/floats :db.type/float-array
+                                                           :v/doubles :db.type/double-array}]
+                                                {:db/ident a :db/valueType t :db/cardinality :db.cardinality/one}))))
+                   (is (:db-after (<! (d/transact! conn [arrays]))))
+                   (d/release conn))
+                 (let [conn (<! (d/connect cfg {:sync? false}))]
+                   (doseq [[a v] arrays
+                           :let [stored (:v (first (d/datoms @conn :aevt a)))]]
+                     (is (identical? (.-constructor v) (.-constructor stored)) (str compressor a))
+                     (is (= (vec v) (vec stored)) (str compressor a)))
+                   (d/release conn))
+                 (catch :default e (is false (str compressor " " (.-message e)))))
+               (<! (d/delete-database cfg))))
+           (done))))
+
+(deftest byte-arrays-are-stored-as-uint8-test
+  (async done
+         (go
+           (doseq [mode [:write :read]]
+             (let [cfg    {:store {:backend :file :path (tmp-dir) :id (random-uuid)} :schema-flexibility mode}
+                   signed (fn [] (js/Int8Array. #js [-1 0 1]))
+                   stored (fn [conn] (mapv :v (d/datoms @conn :aevt :v/bytes)))
+                   same?  (fn [vs] (and (= 1 (count vs))
+                                        (identical? js/Uint8Array (.-constructor (first vs)))
+                                        (= [255 0 1] (vec (first vs)))))]
+               (try
+                 (<! (d/create-database cfg))
+                 (let [conn (<! (d/connect cfg {:sync? false}))]
+                   (<! (d/transact! conn [{:db/ident :v/bytes :db/valueType :db.type/bytes
+                                           :db/cardinality :db.cardinality/many}]))
+                   (<! (d/transact! conn [[:db/add 1000 :v/bytes (signed)]
+                                          [:db/add 1000 :v/bytes (js/Uint8ClampedArray. #js [255 0 1])]]))
+                   (is (same? (stored conn)) (str mode))
+                   (when (= :write mode)
+                     (is (instance? js/Error (<! (d/transact! conn [[:db/add 1000 :v/bytes (js/Float32Array. #js [1])]])))
+                         "elements wider than a byte"))
+                   (d/release conn))
+                 (let [conn (<! (d/connect cfg {:sync? false}))]
+                   (is (same? (stored conn)) (str mode " reopened"))
+                   (<! (d/transact! conn [[:db/retract 1000 :v/bytes (signed)]]))
+                   (is (empty? (stored conn)) (str mode " retracted"))
+                   (d/release conn))
+                 (catch :default e (is false (str mode " " (.-message e)))))
+               (<! (d/delete-database cfg))))
+           (done))))
+
 (deftest roundtrip-test
   (let [dir (tmp-dir)
         store-id (random-uuid)

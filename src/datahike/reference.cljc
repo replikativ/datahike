@@ -78,7 +78,9 @@
    correct behaviour at a permission boundary."
   (:refer-clojure :exclude [resolve])
   (:require [clojure.string :as str]
+            [clojure.walk :as walk]
             [datahike.api :as d]
+            [datahike.time :as time]
             #?(:clj [clojure.edn :as edn] :cljs [cljs.reader :as reader])
             #?(:cljs [goog.crypt.base64 :as gb64]))
   #?(:clj (:import [java.net URLEncoder URLDecoder])))
@@ -148,8 +150,15 @@
 (defn- parse-inst [s]
   #?(:clj (java.util.Date/from (java.time.Instant/parse s)) :cljs (js/Date. s)))
 
+(defn- time->literal [v]
+  (cond (time/timestamp? v) (tagged-literal 'datahike/timestamp (str v))
+        (time/date? v)      (tagged-literal 'datahike/date (str v))
+        :else               v))
+
 (defn- read-edn [s]
-  #?(:clj (edn/read-string s) :cljs (reader/read-string s)))
+  (let [opts {:readers {'datahike/timestamp time/parse-timestamp
+                        'datahike/date      time/parse-date}}]
+    #?(:clj (edn/read-string opts s) :cljs (reader/read-string opts s))))
 
 ;; base64url (url-safe alphabet, no padding) so a bytes value drops straight
 ;; into a URL path segment. CLJ: java.util.Base64; CLJS: goog.crypt.base64 over
@@ -180,12 +189,13 @@
     (string? v)    (str "str:" (url-encode v))
     (keyword? v)   (str "kw:" (url-encode (subs (str v) 1)))
     (boolean? v)   (str "bool:" v)
-    (inst? v)      (str "inst:" (inst-str v))
+    (and (inst? v) (not (time/timestamp? v)))
+    (str "inst:" (inst-str v))
     (bytes-val? v) (str "b64:" (b64url-encode v))
     #?@(:clj [(instance? Long v)  (str "long:" v)   ; also carries :db/id eids
               (instance? Float v) (str "flt:" v)]
         :cljs [(and (number? v) (js/Number.isSafeInteger v)) (str "long:" v)])
-    :else (str "edn:" (url-encode (pr-str v)))))
+    :else (str "edn:" (url-encode (pr-str (walk/postwalk time->literal v))))))
 
 (defn- decode-value [s]
   (cond

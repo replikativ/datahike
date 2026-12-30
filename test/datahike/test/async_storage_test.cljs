@@ -21,7 +21,10 @@
             [datahike.index.persistent-set :as dip]
             [datahike.test.async :refer-macros [deftest-async]]
             [konserve.core :as k]
-            [org.replikativ.persistent-sorted-set.impl.storage :as storage]))
+            [org.replikativ.persistent-sorted-set.impl.storage :as storage]
+            [org.replikativ.persistent-sorted-set.leaf :as leaf]))
+
+(def ^:private node (leaf/->Leaf #js [] nil nil))
 
 (defn- run-async
   "Invoke a partial-cps async expression NOW. Returns
@@ -35,8 +38,8 @@
      :result-atom result}))
 
 (defn- fresh-storage
-  "Create a memory-store db, return its eavt CachedStorage with a marker
-   value stored under a fresh address (restore is agnostic to node contents —
+  "Create a memory-store db, return its eavt CachedStorage with a node
+   stored under a fresh address (restore is agnostic to node contents —
    konserve get + LRU admit)."
   []
   (go
@@ -49,7 +52,7 @@
                                       :db/cardinality :db.cardinality/one}]))
             stor (.-storage (:eavt @conn))
             addr (random-uuid)]
-        (<! (k/assoc (:store stor) addr {:marker :node} {:sync? false}))
+        (<! (k/assoc (:store stor) addr node {:sync? false}))
         {:stor stor :addr addr}))))
 
 (defn- evict! [stor]
@@ -93,7 +96,7 @@
           (is (false? sync-completed?)
               "channel-adapted miss defers instead of blocking")
           (<! (a/timeout 10))
-          (is (= {:marker :node} @result-atom)
+          (is (identical? node @result-atom)
               "…and resolves with the stored value on a later tick")
           (is (true? (:await-read-through? @async-opts))
               "CachedStorage forwards operation options to the async backend read"))))))
@@ -112,6 +115,13 @@
                                (orig-get store key default opts))))]
         (is (thrown-with-msg? js/Error #"requires asynchronous store access"
                               (storage/restore stor addr {:sync? true})))))))
+
+(deftest-async a-stored-value-that-is-no-node-is-refused
+  (let [{:keys [stor addr]} (<! (fresh-storage))]
+    (<! (k/assoc (:store stor) addr {:not "a node"} {:sync? false}))
+    (is (thrown-with-msg? js/Error #"not an index node" (storage/restore stor addr {:sync? true})))
+    (is (= :datahike.cbor/invalid-node
+           (-> (run-async (storage/restore stor addr {:sync? false})) :value second ex-data :type)))))
 
 (deftest-async delta-walk-completes-without-listing
   (let [cfg {:store {:backend :memory :id (random-uuid)}

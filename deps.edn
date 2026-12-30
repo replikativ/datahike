@@ -119,8 +119,9 @@
         ;; the same bytes.
         ;; 0.1.44 and 0.1.45 refuse what they cannot read back as an equal value
         ;; (boring#42), and add `java.time.Instant` and the comparison konserve
-        ;; checks its writes with (boring#43).
-        org.replikativ/boring                      {:mvn/version "0.1.45"}
+        ;; checks its writes with (boring#43). 0.1.46 reads the arrays of an
+        ;; uncompressed blob right on Node (boring#44).
+        org.replikativ/boring                      {:mvn/version "0.1.46"}
         ;; partial-cps moved to org.replikativ (namespaces unchanged:
         ;; is.simm.partial-cps.*). 0.1.82 runs a step its caller dropped
         ;; inside a running trampoline (partial-cps#25) and stops expanding a
@@ -269,6 +270,20 @@
                    :ns-default build}
 
            :deploy {:extra-deps {slipset/deps-deploy {:mvn/version "0.2.5"}}}
+
+           ;; Databases with a Geschichte repository, served to Git clients by
+           ;; the HTTP server: `:git` in its config.
+           :git-server {:extra-deps {org.replikativ/geschichte {:mvn/version "0.1.98"
+                                                                :exclusions [org.replikativ/datahike]}
+                                     org.replikativ/lesart {:mvn/version "0.1.8"}
+                                      ;; For Markdown files
+                                      com.vladsch.flexmark/flexmark {:mvn/version "0.64.8"}
+                                      com.vladsch.flexmark/flexmark-ext-tables {:mvn/version "0.64.8"}
+                                      com.vladsch.flexmark/flexmark-ext-gfm-tasklist {:mvn/version "0.64.8"}
+                                      com.vladsch.flexmark/flexmark-ext-gfm-strikethrough {:mvn/version "0.64.8"}
+                                      com.vladsch.flexmark/flexmark-ext-footnotes {:mvn/version "0.64.8"}
+                                      com.vladsch.flexmark/flexmark-ext-wikilink {:mvn/version "0.64.8"}
+                                      clj-commons/clj-yaml {:mvn/version "1.0.29"}}}
 
            :http-server {:extra-paths ["http-server"
                                        ;; the Kabel listener's handlers live in src-kabel

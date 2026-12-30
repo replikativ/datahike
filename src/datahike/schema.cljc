@@ -24,9 +24,7 @@
                           :cljs #(or (integer? %)
                                      (= js/BigInt (type %)))))
 (s/def :db.type/boolean boolean?)
-(s/def :db.type/bytes #?(:clj bytes?
-                         :cljs #(and (some->> (.-buffer %) (instance? js/ArrayBuffer))
-                                     (some->> (.-byteLength %) (number?)))))
+(s/def :db.type/bytes arr/bytes?)
 (s/def :db.type/double double?)
 (s/def :db.type/float float?)
 (s/def :db.type/number number?)
@@ -333,6 +331,7 @@
        nil)
      :cljs
      (case value-type
+       :db.type/bytes (when (arr/bytes? v) (arr/plain-bytes v))
        :db.type/float (when (and (number? v) (or (js/isNaN v) (== v (js/Math.fround v)))) v)
        :db.type/instant   (time/->instant v)
        :db.type/timestamp (time/->timestamp v)
@@ -342,14 +341,11 @@
 (def ^:private converted-types
   #?(:clj  #{:db.type/long :db.type/double :db.type/float :db.type/bigint :db.type/bigdec :db.type/number
              :db.type/instant :db.type/timestamp :db.type/date}
-     :cljs #{:db.type/float :db.type/instant :db.type/timestamp :db.type/date}))
+     :cljs #{:db.type/bytes :db.type/float :db.type/instant :db.type/timestamp :db.type/date}))
 
 (defn declared-type [a-ident schema]
-  (get-in (if (or (meta-attr? a-ident) (schema-attr? a-ident) (entity-spec-attr? a-ident)
-                  (secondary-index-attr? a-ident) (reference-attr? a-ident))
-            implicit-schema-spec
-            schema)
-          [a-ident :db/valueType]))
+  (or (:db/valueType (get implicit-schema-spec a-ident))
+      (:db/valueType (get schema a-ident))))
 
 (defn conform-value
   "`v` as an attribute of `value-type` stores it, or nil if it is not a value of
@@ -372,10 +368,39 @@
    value stays as given; `datahike.db.transaction/check-tuple` refuses it."
   [attr-schema v]
   (if-let [types (slot-types attr-schema (count v))]
-    (into (empty v)
+    ;; not `(empty v)`: a vector of primitives would convert the slots back
+    (into []
           (map (fn [t x] (let [c (conform-value t x)] (if (nil? c) x c)))
                types v))
     v))
+
+(defn stored-form
+  "`v` as attribute `a-ident` holds it in an index, or nil if it cannot hold it.
+   For values that are looked up or were recorded earlier: only representations
+   are converted, whether `v` suits the attribute otherwise is not checked."
+  [schema a-ident v]
+  (let [form       (fn [t x] (if (contains? converted-types t) (convert t x) x))
+        value-type (declared-type a-ident schema)]
+    (if (and (= :db.type/tuple value-type) (vector? v))
+      (let [{:keys [db/tupleAttrs] :as attr-schema} (get schema a-ident)
+            types (or (slot-types attr-schema (count v))
+                      (when (= (count v) (count tupleAttrs))
+                        (map #(declared-type % schema) tupleAttrs)))
+            slots (if types (mapv form types v) v)]
+        (when-not (some true? (map (fn [x slot] (and (some? x) (nil? slot))) v slots))
+          slots))
+      (form value-type v))))
+
+(defn recorded-value
+  "`stored-form` of a value recorded in a datom or dump. Throws if there is none."
+  [schema a-ident v]
+  (let [stored (stored-form schema a-ident v)]
+    (when (nil? stored)
+      (throw (ex-info (str "The recorded value " (pr-str v) " of " a-ident " is not one of its declared type "
+                           (declared-type a-ident schema) ", which would store another value.")
+                      {:error :transact/schema :attribute a-ident :value v
+                       :db/valueType (declared-type a-ident schema)})))
+    stored))
 
 (defn instant? [db ^Datom datom schema]
   (let [a-ident (if (:attribute-refs? (:config db))

@@ -1143,13 +1143,16 @@
 
 (defn- build-group-join-graph
   "Build adjacency map for groups connected by shared variables.
-   Returns {[i j] → #{shared-vars}} for all pairs with shared vars."
-  [groups]
+   Returns {[i j] → #{shared-vars}} for all pairs with shared vars.
+   A var in `constants` has one value, so it connects nothing: groups that share
+   no other are a cross product."
+  [groups constants]
   (let [n (count groups)
         gvars (mapv (fn [g]
-                      (if (= :entity-group (:op g))
-                        (:output-vars g)
-                        (:vars g)))
+                      (into #{} (remove constants)
+                            (if (= :entity-group (:op g))
+                              (:output-vars g)
+                              (:vars g))))
                     groups)]
     (into {}
           (for [i (range n)
@@ -1168,10 +1171,10 @@
   "Greedy Operator Ordering (GOO) for large group counts.
    At each step, pick the cheapest group that connects to the partial plan.
    O(n²) — equivalent to DuckDB's approximate fallback."
-  [groups]
+  [groups constants]
   (let [n (count groups)
         cards (long-array (map group-effective-card groups))
-        edges (build-group-join-graph groups)
+        edges (build-group-join-graph groups constants)
         adj (mapv (fn [i]
                     (into #{}
                           (keep (fn [j]
@@ -1275,16 +1278,17 @@
    When `db` is supplied, the per-step join estimate is BOUND-AWARE (see
    bound-aware-join-rows): a selective probe reduces the carried row count instead
    of the old (max rows i-card) lower bound. Passing nil db preserves the prior
-   purely-cardinality behaviour."
+   purely-cardinality behaviour. `constants` are vars that have one value."
   ([groups] (dp-order-groups groups nil))
-  ([groups db]
+  ([groups db] (dp-order-groups groups db #{}))
+  ([groups db constants]
    (let [n (count groups)]
      (cond
        (<= n 1) (vec (range n))
-       (> n dp-group-threshold) (greedy-order-groups groups)
+       (> n dp-group-threshold) (greedy-order-groups groups constants)
        :else
        (let [cards (long-array (map group-effective-card groups))
-             edges (build-group-join-graph groups)
+             edges (build-group-join-graph groups constants)
             ;; Precompute adjacency: for each group i, which groups share vars?
              adj (mapv (fn [i]
                          (into #{}
@@ -1902,6 +1906,18 @@
            [[] seed-bound]
            ordered)))
 
+(defn- joined-cost
+  "`cost` of running `op` after others that bound `linked`. Each of its rows meets
+   those that have the same value of a shared var: all of them, if there is no such
+   var or only one value, which is a cross product."
+  [op cost linked var-cards]
+  (if (or (zero? (long cost)) (= max-cost cost) (empty? var-cards))
+    cost
+    (let [rows (double (reduce max 1 (vals var-cards)))
+          values (transduce (comp (filter linked) (map #(double (get var-cards % rows)))) max 1.0
+                            (or (:output-vars op) (:vars op)))]
+      (long (min 1e15 (/ (* (double cost) rows) (min rows (double values))))))))
+
 (defn- order-ops
   "Order plan operations using DP for entity-group ordering and greedy
    interleaving for dependency-constrained ops (predicates, functions, etc.).
@@ -1918,8 +1934,10 @@
    bound will be marked unrunnable and surface as `Insufficient
    bindings` even though they're well-formed at execute time. Top-
    level callers (lower's outer scope) pass `nil` / omit and we treat
-   the outer scope as empty."
-  ([ops outer-bound-vars db]
+   the outer scope as empty.
+
+   `constants` are those of `outer-bound-vars` that have a single value."
+  ([ops outer-bound-vars db constants]
    (let [;; Correlated variable-attribute driving scans get :requires-bound so
         ;; they leave the DP producer pool and wait for their (attr, value) —
         ;; see mark-correlated-var-attr-scans.
@@ -1983,7 +2001,7 @@
                     (merge-with min var-cards (op-output-cards chosen-op))
                     (conj ordered chosen-op)))))
       ;; DP-order groups, then greedily interleave non-group ops
-       (let [dp-order (dp-order-groups groups db)
+       (let [dp-order (dp-order-groups groups db constants)
              ordered-groups (mapv #(nth groups %) dp-order)]
          (if (empty? non-groups)
            ordered-groups
@@ -2007,7 +2025,9 @@
               ;; gates correctness (op-required-vars); among ready actions we
               ;; now order purely by cost. Groups are preferred on ties since
               ;; they bind producer vars that can unlock/cheapen pending ops.
-               (let [ready    (filterv (fn [op] (< (op-cost op bound-vars var-cards) max-cost)) remaining)
+               (let [linked   (reduce disj bound-vars constants)
+                     cost-now (fn [op cost] (if (seq result) (joined-cost op cost linked var-cards) cost))
+                     ready    (filterv (fn [op] (< (op-cost op bound-vars var-cards) max-cost)) remaining)
                      ;; One cost model: op-cost = rows × per-unit for every op.
                      ;; This statically DEFERS an expensive function behind both
                      ;; row-reducing joins and cheaper functions (correct), and
@@ -2016,10 +2036,10 @@
                      ;; runtime (execute.cljc/hoist-expensive-fn), since whether a
                      ;; join expands or reduces is not knowable statically.
                      best-ng  (when (seq ready)
-                                (apply min-key #(op-cost % bound-vars var-cards) ready))
-                     ng-cost  (when best-ng (long (op-cost best-ng bound-vars var-cards)))
+                                (apply min-key #(cost-now % (op-cost % bound-vars var-cards)) ready))
+                     ng-cost  (when best-ng (long (cost-now best-ng (op-cost best-ng bound-vars var-cards))))
                      next-g   (first group-q)
-                     g-cost   (when next-g (long (group-effective-card next-g)))
+                     g-cost   (when next-g (long (cost-now next-g (group-effective-card next-g))))
                      ;; choose :group | :non-group | :force
                      choice   (cond
                                 (and best-ng next-g) (if (< ng-cost g-cost) :non-group :group)
@@ -2058,11 +2078,13 @@
   "Order plan operations (see `order-ops`), then fit the plans nested in them
    to the positions they were given (see `settle-nested-plans`).
 
-   `outer-bound-vars` is a set of vars or a map of var to cardinality."
+   `outer-bound-vars` is a set of vars or a map of var to cardinality, and
+   `constants` a set of those that are known to have a single value."
   ([ops] (order-plan-ops ops nil nil))
   ([ops outer-bound-vars] (order-plan-ops ops outer-bound-vars nil))
-  ([ops outer-bound-vars db]
-   (settle-nested-plans (order-ops ops outer-bound-vars db)
+  ([ops outer-bound-vars db] (order-plan-ops ops outer-bound-vars db #{}))
+  ([ops outer-bound-vars db constants]
+   (settle-nested-plans (order-ops ops outer-bound-vars db constants)
                         (if (map? outer-bound-vars)
                           (set (keys outer-bound-vars))
                           (set outer-bound-vars))

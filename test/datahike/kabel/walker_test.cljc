@@ -86,3 +86,27 @@
             "nothing names it now — no reason to replicate it")))
     (d/release conn)
     #?(:clj (d/delete-database cfg) :cljs (<! (d/delete-database cfg)))))
+
+(deftest-async does-not-walk-a-head-without-a-store-header
+  (let [cfg   {:store {:backend :memory :id (rand-uuid)} :schema-flexibility :read}
+        conn  (<! (fresh-conn cfg))
+        store (:store @conn)]
+    (<! (d/transact! conn [{:name "Ada"}]))
+    (<! (k/dissoc store [:header] {:sync? false}))
+    (<! (k/dissoc store :branches {:sync? false}))
+    (is (= :datahike.store/legacy-format (:type (ex-data (<! (w/datahike-walk-fn store {})))))
+        "the head under :main alone shows that the store is not empty")
+    (d/release conn)))
+
+(deftest-async does-not-pass-over-what-is-not-an-index-node
+  (let [cfg   {:store {:backend :file :path (tmp-path (rand-uuid)) :id (rand-uuid)} :schema-flexibility :read
+               :index-config {:branching-factor 8}}
+        conn  (<! (fresh-conn cfg))
+        store (:store @conn)]
+    (<! (d/transact! conn (mapv (fn [n] {:n n}) (range 100))))
+    (let [node (first (filter uuid? (<! (w/datahike-walk-fn store {}))))]
+      (<! (k/assoc store node {:not "a node"} {:sync? false}))
+      (is (= :datahike.cbor/invalid-node (:type (ex-data (<! (w/datahike-walk-fn store {})))))
+          "its subtree would be missing without a word"))
+    (d/release conn)
+    #?(:clj (d/delete-database cfg) :cljs (<! (d/delete-database cfg)))))

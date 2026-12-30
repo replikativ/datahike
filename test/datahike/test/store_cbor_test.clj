@@ -12,7 +12,8 @@
             [konserve.store :as ks]
             [superv.async :refer [<?? S]])
   (:import [java.io File FileInputStream]
-           [java.util Date]))
+           [java.util Date]
+           [org.replikativ.persistent_sorted_set Branch]))
 
 (use-fixtures :each scratch/fixture)
 
@@ -48,6 +49,45 @@
    :db.type/uuid    [(random-uuid)]
    :db.type/keyword [:a :b/c]
    :db.type/symbol  ['a 'b/c]})
+
+(deftest arrays-and-tuples-keep-type-and-content
+  (let [cfg (config)
+        arrays {:v/bytes [byte-array [[] [0 1 -1 127 -128]]]
+                :v/floats [float-array [[1.0 -0.1 Float/NaN]]]
+                :v/doubles [double-array [[0.1 -0.0 Double/MIN_VALUE]]]}
+        tuple [1 "a" :k (Date. 5) 1.5]]
+    (d/create-database cfg)
+    (with-conn [conn cfg]
+      (d/transact conn (into [{:db/ident :v/tuple :db/valueType :db.type/tuple :db/cardinality :db.cardinality/one
+                               :db/tupleTypes [:db.type/long :db.type/string :db.type/keyword :db.type/instant :db.type/double]}]
+                             (for [[a t] {:v/bytes :db.type/bytes :v/floats :db.type/float-array
+                                          :v/doubles :db.type/double-array}]
+                               {:db/ident a :db/valueType t :db/cardinality :db.cardinality/many})))
+      (d/transact conn (into [[:db/add "e" :v/tuple tuple]]
+                             (for [[a [make contents]] arrays, c contents] [:db/add "e" a (make c)]))))
+    (with-conn [conn cfg]
+      (is (= [tuple] (map :v (d/datoms @conn :aevt :v/tuple))))
+      (doseq [[a [make contents]] arrays
+              :let [stored (map :v (d/datoms @conn :aevt a))]]
+        (is (= #{(class (make 0))} (set (map class stored))))
+        ;; printed, NaN and -0.0 are told apart
+        (is (= (set (map (comp pr-str vec make) contents)) (set (map (comp pr-str vec) stored))))))
+    (d/delete-database cfg)))
+
+(deftest a-node-of-an-unknown-name-is-not-read-as-an-empty-one
+  (let [cfg (config :index-config {:branching-factor 8})]
+    (d/create-database cfg)
+    (with-conn [conn cfg]
+      (d/transact conn [{:db/ident :n :db/valueType :db.type/long :db/cardinality :db.cardinality/one}])
+      (d/transact conn (mapv (fn [n] {:n n}) (range 100)))
+      (let [store (:store @conn)]
+        (doseq [{:keys [key]} (k/keys store {:sync? true})
+                :when (and (uuid? key) (instance? Branch (k/get store key nil {:sync? true})))]
+          (k/assoc store key (data/tagged-value 27 ["datahike.index/BrancX" {:level 1}]) {:sync? true}))))
+    (is (= :datahike.cbor/invalid-node
+           (try (with-conn [conn cfg] (count (d/datoms @conn :eavt)))
+                (catch Throwable e (:type (ex-data e))))))
+    (d/delete-database cfg)))
 
 (deftest values-keep-type-and-content
   (let [cfg (config)

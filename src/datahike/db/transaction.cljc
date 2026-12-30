@@ -23,6 +23,7 @@
    [datahike.tools :refer [get-date date->epoch-ms]]
    [replikativ.logging :as log]
    [datahike.schema :as ds]
+   [datahike.time :as time]
    [datahike.store :as store]
    [datahike.index.secondary :as sec]
    ;; The id-mapping vocabulary. `migrated-eid`/`remember-eid` below serve
@@ -82,7 +83,20 @@
           (not (identical? v v-ident))   v
           (= :db.type/tuple value-type)  (ds/conform-tuple (dbu/attr-schema db a-ident) conformed)
           :else                          conformed))
-      v)))
+      (arr/plain-bytes v))))
+
+(defn- moments->instants
+  "Transaction metadata with its moments as `:db.type/instant` holds them."
+  [tx-meta]
+  (reduce (fn [m k] (if-let [d (some-> (get m k) time/->instant)] (assoc m k d) m))
+          tx-meta [:db/txInstant :db.valid/from :db.valid/to]))
+
+(defn- as-stored
+  "`v` as attribute `a` holds it, or `v` itself if it cannot hold it."
+  [db a v]
+  (let [stored (when (dbu/typed? db)
+                 (ds/stored-form (dbi/-schema db) (dbu/attr-ident db a) v))]
+    (if (nil? stored) (arr/plain-bytes v) stored)))
 
 (defn- current-tx [report]
   (inc (get-in report [:db-before :max-tx])))
@@ -1979,7 +1993,7 @@
                      {:error :transact/cas, :old (if (dbu/multival? db a) datoms (first datoms)), :expected ov, :new nv}))
         (let [ov (if (dbu/ref? db a)
                    (pa/await (dbu/entid-strict db ov #?@(:cljs [nil opts])))
-                   (or (ds/conform-value (ds/declared-type (dbu/attr-ident db a) (dbi/-schema db)) ov) ov))]
+                   (as-stored db a ov))]
           (conform-val nv op-vec db)
           (if (dbu/multival? db a)
           ;; `a=`: CAS asks "is the stored value the one I expected", and the
@@ -3056,6 +3070,7 @@
                         initial-es)
           #?@(:cljs [stamp (pa/await (tx-instant db-before opts))])
           initial-report (-> initial-report
+                             (update :tx-meta moments->instants)
                            ;; marked again by the caller when finished
                              (update :db-after db/without-snapshot)
                              (update :db-after tracking/enroll (:track-dependencies tx-options))
@@ -3229,14 +3244,17 @@
                   derived? (and tuple? (some? (:db/tupleAttrs (dbu/attr-schema db a))))]
               (when (and added tuple? (not derived?))
                 (check-tuple db [:db/add e a v]))
+              ;; an assertion is converted when it is added
               ;; Installing a composite through a raw schema datom needs
               ;; the same flush boundaries as an explicit schema add.
               (if (and added (= :db/tupleAttrs (dbu/attr-ident db a)))
                 (recur report (cons [:db/add e a v tx] entities))
                 (let [report (cond
-                               derived? (assoc-in report [::recorded-tuples e (dbu/attr-ident db a) added] entity)
+                               derived? (assoc-in report [::recorded-tuples e (dbu/attr-ident db a) added]
+                                                  (datom e a (as-stored db a v) tx added))
                                added (pa/await (transact-add report [:db/add e a v tx] #?@(:cljs [opts])))
-                               :else (pa/await (transact-retract-datom report entity true #?@(:cljs [opts]))))]
+                               :else (pa/await (transact-retract-datom report (datom e a (as-stored db a v) tx false) true
+                                                                       #?@(:cljs [opts]))))]
                   (recur report (replay-tail report entity entities)))))
 
             :else
@@ -3286,6 +3304,9 @@
                       " in the range the importer allocates from; name every id, or none above"
                       " the target's :max-eid.")
                  {:error :import/eid-collision :source-id e :target-id mapped :allocated-to owner}))))
+
+(defn- recorded [db a-ident v]
+  (if (dbu/typed? db) (ds/recorded-value (dbi/-schema db) a-ident v) v))
 
 (defn transact-entities-directly
   "Load `initial-es` (raw `[e a v t op]` records) into `(:db-after
@@ -3396,7 +3417,7 @@
           ;; meta entity
           (ds/meta-attr? a-ident)
           (let [new-t (or (get-in migration-state [:tids t]) (source-tid migration-state t max-tid))
-                new-datom (dd/datom new-t a v new-t op)
+                new-datom (dd/datom new-t a (recorded db a-ident v) new-t op)
                 new-e (.-e new-datom)
                 upsert? (not (dbu/multival? db a-ident))]
             (recur (-> (transact-report report new-datom upsert?)
@@ -3485,7 +3506,7 @@
                                       ;; not an import (`load-entities`): the
                                       ;; value is already this database's.
                                       v)
-                                    :else v)
+                                    :else (recorded db a-ident v))
                                   (get-in migration-state [:tids t])
                                   op)
                 upsert? (and (not (dbu/multival? db a-ident))

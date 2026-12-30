@@ -8,7 +8,9 @@
             [datahike.migrate.cbor :as mcbor]
             [datahike.schema :as ds]
             [datahike.time :as time]
-            [datahike.api :as d]))
+            [datahike.api :as d]
+            #?(:clj [datahike.migrate])
+            #?(:cljs [fress.impl.bigdec :as fbd])))
 
 (deftest float-attributes-refuse-what-a-float-cannot-hold
   (is (= 0.5 #?(:clj (double (ds/conform-value :db.type/float 0.5))
@@ -89,6 +91,12 @@
            (is (= 1 (count (d/datoms @conn :avet :x/pair [1.0 2N]))))
            (is (thrown? Exception (d/transact conn [{:db/id 5000 :x/point [0.5 0.1]}])))
            (is (thrown? Exception (d/transact conn [{:db/id 5000 :x/pair [1.0 2.5]}]))))
+         (testing "slots of a vector of primitives"
+           (d/transact conn [{:db/id 5000 :x/pair (vector-of :long 3 4)}])
+           (is (= [Double clojure.lang.BigInt] (map class (v 5000 :x/pair)))))
+         (testing "compare-and-swap of a tuple"
+           (d/transact conn [[:db/cas 5000 :x/pair [3 4] [5 6]]])
+           (is (= [5.0 6N] (v 5000 :x/pair))))
          (testing "a refused value says what to do"
            (is (thrown-with-msg? Exception #"declare the attribute :db.type/double"
                                  (d/transact conn [{:db/id 5000 :x/floats 0.1}]))))
@@ -142,6 +150,72 @@
            (is (= day (:t/day (d/entity @conn 5001)))))
          (finally (d/release conn) (d/delete-database cfg))))))
 
+#?(:clj
+   (defmacro ^:private with-attributes
+     "A connection to a new database with attributes of the given types."
+     [[conn config types] & body]
+     `(let [cfg# (merge {:store {:backend :memory :id (random-uuid)} :schema-flexibility :write} ~config)]
+        (d/create-database cfg#)
+        (let [~conn (d/connect cfg#)]
+          (try (d/transact ~conn (vec (for [[a# t#] ~types]
+                                        (merge {:db/ident a# :db/cardinality :db.cardinality/one}
+                                               (if (map? t#) t# {:db/valueType t#})))))
+               ~@body
+               (finally (d/release ~conn) (d/delete-database cfg#)))))))
+
+#?(:clj
+   (deftest a-lookup-finds-only-the-same-value
+     (with-attributes [conn {} {:x/name :db.type/string
+                                :x/key {:db/valueType :db.type/double :db/unique :db.unique/identity}
+                                :x/a :db.type/double
+                                :x/b :db.type/long
+                                :x/a+b {:db/valueType :db.type/tuple :db/tupleAttrs [:x/a :x/b]
+                                        :db/unique :db.unique/identity}}]
+       ;; 2^53 + 1 is no double; compared as doubles the two are equal
+       (d/transact conn [{:db/id 5000 :x/key 9007199254740992.0 :x/a 9007199254740992.0 :x/b 1}])
+       (doseq [[found lookup] [[5000 [:x/key 9007199254740992]] [nil [:x/key 9007199254740993]]
+                               [5000 [:x/a+b [9007199254740992 1]]] [nil [:x/a+b [9007199254740993 1]]]
+                               [nil [:x/key "x"]]]]
+         (is (= found (:db/id (d/entity @conn lookup))) (pr-str lookup)))
+       (is (thrown? Exception (d/transact conn [[:db/add [:x/key 9007199254740993] :x/name "wrong"]])))
+       (is (thrown? Exception (d/transact conn [[:db/add "new" :x/key 9007199254740993]
+                                                [:db/add "new" :x/name "wrong"]])))
+       (is (nil? (:x/name (d/entity @conn 5000)))))))
+
+#?(:clj
+   (deftest recorded-datoms-are-converted-too
+     (with-attributes [conn {:keep-history? true} {:x/d :db.type/double
+                                                   :x/f :db.type/float
+                                                   :x/pair {:db/valueType :db.type/tuple
+                                                            :db/tupleTypes [:db.type/double :db.type/bigint]}}]
+       (let [t (inc (:max-tx @conn))]
+         @(d/load-entities conn [[5000 :x/d 7 t true] [5000 :x/f 0.5 t true] [5000 :x/pair [1 2] t true]])
+         (let [stored (into {} (map (juxt :a :v)) (filter #(#{:x/d :x/f :x/pair} (:a %)) (d/datoms @conn :eavt)))]
+           (is (= [7.0 (float 0.5) [1.0 2N]] (map stored [:x/d :x/f :x/pair])))
+           (is (= [Double Float] (map (comp class stored) [:x/d :x/f]))))
+         (is (thrown-with-msg? Exception #"would store another value"
+                               @(d/load-entities conn [[5001 :x/f 0.1 (inc (:max-tx @conn)) true]]))))
+       (testing "a retraction names the value as history has it"
+         (let [e (:e (first (d/datoms @conn :aevt :x/d)))]
+           (d/transact conn [(datom/datom e :x/d 7 (inc (:max-tx @conn)) false)])
+           (is (= #{[true Double] [false Double]}
+                  (set (map (juxt :added (comp class :v)) (d/datoms (d/history @conn) :aevt :x/d))))))))))
+
+#?(:clj
+   (deftest without-declared-types-nothing-is-converted
+     (with-attributes [conn {:schema-flexibility :read} {:x/d :db.type/double}]
+       (d/transact conn [[:db/add 5000 :x/d 7]])
+       (d/transact conn [[:db/cas 5000 :x/d 7 8]])
+       (is (= 8 (:x/d (d/entity @conn 5000)))))))
+
+#?(:clj
+   (deftest valid-time-takes-instants
+     (with-attributes [conn {:keep-history? true} {:x/d :db.type/double}]
+       (let [at #(java.time.Instant/ofEpochSecond %)
+             tx (fn [from to] (d/transact conn {:tx-data [{:x/d 1.0}] :tx-meta {:db.valid/from from :db.valid/to to}}))]
+         (is (= (java.util.Date. 1000) (:db.valid/from (:tx-meta (tx (at 1) (at 2))))))
+         (is (thrown-with-msg? Exception #"Invalid valid-time window" (tx (at 2) (at 1))))))))
+
 (deftest times-as-values
   (doseq [text ["2026-12-26T10:00:00.123456Z" "2026-12-26T10:00:00Z" "1969-12-31T23:59:59.000000001Z"
                 "0001-01-01T00:00:00Z"
@@ -151,6 +225,11 @@
     (is (= text (str (time/parse-date text)))))
   (is (thrown? #?(:clj Exception :cljs js/Error) (time/parse-date "2026-02-30")))
   (is (thrown? #?(:clj Exception :cljs js/Error) (time/parse-timestamp "yesterday")))
+  (is (thrown? #?(:clj Exception :cljs js/Error) (time/parse-timestamp "2026-02-30T00:00:00Z")))
+  (doseq [[seconds nanos] [[0 1000000000] [0 -1] [0.5 0] #?(:cljs [8640000000000 1])]]
+    (is (thrown? #?(:clj Exception :cljs js/Error) (time/of-epoch seconds nanos)) [seconds nanos]))
+  (is (thrown? #?(:clj Exception :cljs js/Error) (time/of-epoch-day 0.5)))
+  #?(:cljs (is (thrown? js/Error (time/of-epoch-day 100000001))))
   (let [a (time/parse-timestamp "2026-12-26T10:00:00.000000001Z")
         b (time/parse-timestamp "2026-12-26T10:00:00.000000001Z")
         c (time/parse-timestamp "2026-12-26T10:00:00.000000002Z")
@@ -169,13 +248,25 @@
       (is (nil? (ds/conform-value :db.type/timestamp "2026-12-26T10:00:00Z"))))
     (testing "an index orders both classes by time"
       (is (= [d a c] (sort datom/compare-value [c d a])))
+      (testing "next to values of any other type"
+        (let [vs [d a c (time/parse-date "2026-12-26") "text" :keyword 7 'symbol (random-uuid) true]]
+          (doseq [x vs y vs z vs
+                  :when (and (neg? (datom/compare-value x y)) (neg? (datom/compare-value y z)))]
+            (is (neg? (datom/compare-value x z)) (pr-str x y z)))))
       (is (neg? (datom/compare-value (time/parse-date "2026-12-25") (time/parse-date "2026-12-26")))))))
 
 (deftest times-in-a-dump
   (doseq [v [(time/parse-timestamp "2026-12-26T10:00:00.123456789Z") (time/parse-date "1969-12-31")
-             [(time/parse-date "2026-12-26") 1]]
+             [(time/parse-date "2026-12-26") 1]
+             #?(:clj 1.250M :cljs (fbd/bigdec (js/BigInt 1250) 3))]
           :let [record [1 :a v 536870913 true]]]
     (is (= record (mcbor/decode-record (mcbor/encode-record record))))))
+
+#?(:clj
+   (deftest a-resumed-import-tells-times-apart
+     (let [digest @#'datahike.migrate/digest-of]
+       (is (apply distinct? (map digest [(time/of-epoch 0 1) (time/of-epoch 0 2) (time/of-epoch 0 0)
+                                         (java.util.Date. 0) (time/of-epoch-day 0)]))))))
 
 #?(:clj
    (deftest times-in-json
@@ -188,5 +279,7 @@
        (doseq [text ["2026-12-26T10:00:00.123456789Z" "1969-12-31T23:59:59.000000001Z"]]
          (is (= (time/parse-timestamp text)
                 (ds/conform-value :db.type/timestamp (.from (.-Instant js/Temporal) text)))))
-       (is (= (time/parse-date "2024-02-29")
-              (ds/conform-value :db.type/date (.from (.-PlainDate js/Temporal) "2024-02-29")))))))
+       (doseq [[text iso] [["2024-02-29" "2024-02-29"] ["0001-01-01" "0001-01-01"]
+                           ["2024-02-29[u-ca=hebrew]" "2024-02-29"]]]
+         (is (= (time/parse-date iso)
+                (ds/conform-value :db.type/date (.from (.-PlainDate js/Temporal) text))))))))

@@ -90,9 +90,18 @@
   #?(:clj  (and (some? v) (identical? Date (class v)))
      :cljs (instance? js/Date v)))
 
+(defn- out-of-range [what data]
+  (throw (ex-info (str "No " what " has these fields.") (assoc data :type :datahike.time/out-of-range))))
+
+;; JavaScript's `Date` and Temporal end 100,000,000 days from 1970.
+#?(:cljs (def ^:private max-day 100000000))
+
 (defn of-epoch
   "The timestamp `seconds` and `nanos` (0 to 999,999,999) after 1970."
   [seconds nanos]
+  (when-not (and (int? seconds) (int? nanos) (<= 0 nanos 999999999)
+                 #?(:cljs (<= (* -86400 max-day) seconds (- (* 86400 max-day) (if (zero? nanos) 0 1)))))
+    (out-of-range "timestamp" {:seconds seconds :nanos nanos}))
   #?(:clj  (Instant/ofEpochSecond (long seconds) (long nanos))
      :cljs (Timestamp. seconds nanos)))
 
@@ -105,6 +114,8 @@
   #?(:clj (.getNano ^Instant t) :cljs (.-nanos ^Timestamp t)))
 
 (defn of-epoch-day [days]
+  (when-not (and (int? days) #?(:cljs (<= (- max-day) days max-day)))
+    (out-of-range "calendar date" {:days days}))
   #?(:clj (LocalDate/ofEpochDay (long days)) :cljs (CalendarDate. days)))
 
 (defn epoch-day [d]
@@ -155,7 +166,12 @@
   (cond
     (date? v) v
     #?@(:cljs [(temporal? v "PlainDate")
-               (CalendarDate. (/ (js/Date.UTC (.-year ^js v) (dec (.-month ^js v)) (.-day ^js v)) 86400000))])))
+               ;; Its fields are those of its own calendar. `Date.UTC` would take
+               ;; the years 0 to 99 for 1900 to 1999.
+               (let [iso (.withCalendar ^js v "iso8601")
+                     ms  (.setUTCFullYear (js/Date. 0) (.-year ^js iso) (dec (.-month ^js iso)) (.-day ^js iso))]
+                 (when-not (js/isNaN ms)
+                   (CalendarDate. (/ ms 86400000))))])))
 
 (defn compare-times
   "Order two moments by time alone, whatever their classes. nil if one of them is
@@ -171,9 +187,11 @@
   #?(:clj  (Instant/parse s)
      :cljs (let [[_ whole fraction] (re-matches #"(.+T\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?Z" s)
                  ms (when whole (.getTime (js/Date. (str whole "Z"))))]
-             (when (or (nil? ms) (js/isNaN ms))
+             ;; Date moves February 30 to March
+             (when-not (and ms (not (js/isNaN ms))
+                            (= (str whole "Z") (.toString (Timestamp. (/ ms 1000) 0))))
                (throw (ex-info (str "Not a timestamp: " s) {:type :datahike.time/parse :value s})))
-             (Timestamp. (/ ms 1000) (js/parseInt (.padEnd (or fraction "") 9 "0") 10)))))
+             (of-epoch (/ ms 1000) (js/parseInt (.padEnd (or fraction "") 9 "0") 10)))))
 
 (defn parse-date
   "Read an ISO 8601 calendar date."

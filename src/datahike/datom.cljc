@@ -313,6 +313,8 @@
   #?(:clj (identical? (class a) (class b))
      :cljs (identical? (type a) (type b))))
 
+(def ^:private date-class-name (class-name #?(:clj (java.util.Date.) :cljs (js/Date.))))
+
 (defn- class-order
   "Order two values of DIFFERENT types by type name.
 
@@ -321,9 +323,13 @@
    types differ — for two values of the same type it returns 0, which a sorted
    set reads as \"the same datom\". That is what `safe-compare` did for every
    incomparable pair, and it is why a card-many attribute holding four maps
-   stored one."
+   stored one.
+
+   A timestamp has the place of a `Date`: the two are ordered by time among each
+   other, so any other type must come before or after both."
   [a b]
-  (compare (class-name a) (class-name b)))
+  (letfn [(place [x] (if (time/timestamp? x) date-class-name (class-name x)))]
+    (compare (place a) (place b))))
 
 (defn- hash-order
   "Order two values of the same type that have no order of their own.

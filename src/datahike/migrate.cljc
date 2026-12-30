@@ -39,6 +39,7 @@
             [datahike.db.utils :as dbu]
             [datahike.db.transaction :as dbt]
             [datahike.schema :as ds]
+            [datahike.time :as time]
             [datahike.tools :as dt]
             [datahike.gc-guard :as guard]
             [replikativ.logging :as log]
@@ -2095,6 +2096,8 @@
     (map? x) (into [::map] (sort-by first (map (fn [[k v]] [(pr-str (canonical k)) (canonical v)]) x)))
     (set? x) (into [::set] (sort (map #(pr-str (canonical %)) x)))
     (sequential? x) (mapv canonical x)
+    (time/timestamp? x) [::timestamp (str x)]
+    (time/date? x) [::date (str x)]
     (inst? x) [::inst (inst-ms x)]
     :else x))
 
@@ -3500,6 +3503,7 @@
                     schema?  (fn [record] (let [a (nth record 1)]
                                             (or (ds/schema-attr? a) (ds/entity-spec-attr? a))))
                     ref?     (fn [a] (= :db.type/ref (:db/valueType (get source-schema a))))
+                    typed?   (dbu/typed? db0)
                     tuple-slots (memoize #(ids/tuple-ref-slots source-schema %))
                     ;; No `try/finally` around the fold to close the spool. In
                     ;; async mode the fold IS a channel, so a `finally` would
@@ -3518,6 +3522,9 @@
                                      (let [r (if mapping
                                                (ids/apply-mapping mapping source-schema record)
                                                record)
+                                           r (if (and typed? (keyword? (nth r 1)))
+                                               (assoc r 2 (ds/recorded-value source-schema (nth r 1) (nth r 2)))
+                                               r)
                                            n (inc (long (:n acc)))
                                            e (nth r 0) a (nth r 1) v (nth r 2) t (nth r 3)]
                                        ;; `tx0` PARTITIONS the id space — entity ids below

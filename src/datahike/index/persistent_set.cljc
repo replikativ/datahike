@@ -691,6 +691,11 @@
                   (log/raise "Node not found in storage." {:type :node-not-found
                                                            :address address
                                                            :store store}))
+                ;; A record of an unknown name comes back as such, not as an error.
+                (when-not #?(:clj  (instance? ANode node)
+                             :cljs (or (instance? Leaf node) (instance? Branch node)))
+                  (log/raise "What is stored here is not an index node."
+                             {:type :datahike.cbor/invalid-node :address address}))
                 (swap! stats update :reads inc)
                 (wrapped/miss cache address node)
                 node)]
@@ -720,7 +725,7 @@
              (try
                (admit! (k/get store address nil (assoc opts :sync? true)))
                (catch :default e
-                 (if (= :node-not-found (:type (ex-data e)))
+                 (if (#{:node-not-found :datahike.cbor/invalid-node :datahike.cbor/invalid-value} (:type (ex-data e)))
                    (throw e)
                    (throw (ex-info "This read requires asynchronous store access; the synchronous API cannot serve it. Use the async query API, or ensure the data is synced into a synchronous tier (memory frontend) first."
                                    {:error :storage/sync-read-unavailable

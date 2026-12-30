@@ -230,7 +230,12 @@
     {1 s -9 (* 1000000 ms)}))
 
 (defn- time->date [t]
-  (elements/time->moment {1 (get t 1) -3 (quot (get t -9 0) 1000000)}))
+  (let [ns (when (map? t) (get t -9))]
+    (elements/time->instant
+     (if (and (int? ns) (zero? (rem ns 1000000)))
+       (-> t (dissoc -9) (assoc -3 (quot ns 1000000)))
+       ;; no form of a date, and refused as one
+       {:not-a-date t}))))
 
 (def registry
   "The dump registry. Only SysRef needs registering: boring emits a defrecord's
@@ -245,8 +250,9 @@
       (boring/register-record sysref-name map->SysRef)
       (boring/register-record attr-ref-name map->AttrRef)
       (boring/register-tag 1001 nil nil time->date)
+      elements/install-decimals
       ;; `:db.type/date`, as days since 1970 (RFC 8943)
-      (boring/register-tag 100 time/date-type time/epoch-day time/of-epoch-day)
+      (boring/register-tag 100 time/date-type time/epoch-day elements/day->date)
       ;; `:db.type/timestamp` is boring's own form of `java.time.Instant`
       #?@(:cljs [(boring/register-tag 27 time/Timestamp
                                       (fn [t] ["java/instant" [(time/epoch-seconds t) (time/epoch-nanos t)]])
