@@ -196,7 +196,7 @@
                                     (apply original s key value args))]
               (is (= :datahike/head-conflict
                      (error-type #(if guarded?
-                                    (v/compare-and-fast-forward! conn (d/commit-id @conn) :feature)
+                                    (d/compare-and-fast-forward! conn (d/commit-id @conn) :feature)
                                     (d/fast-forward! conn :feature))))))
             (is @raced?)
             (is (= #{"a"} (names @conn)))
@@ -299,16 +299,16 @@
                              (ex-data (answer second-move))))))))
               (is (= b (d/commit-id @conn)))
               (is (= :fast-forward/stale-head
-                     (error-type #(v/compare-and-fast-forward! conn a b))) "even at target")
+                     (error-type #(d/compare-and-fast-forward! conn a b))) "even at target")
               (is (= :fast-forward/invalid-expected-head
                      (error-type #(v/compare-and-fast-forward! conn nil c))))
               (is (= :fast-forward/diverged
-                     (error-type #(v/compare-and-fast-forward! conn b a))))
-              (let [report (v/compare-and-fast-forward! conn b c)]
+                     (error-type #(d/compare-and-fast-forward! conn b a))))
+              (let [report (d/compare-and-fast-forward! conn b c)]
                 (is (= b (d/commit-id (:db-before report))))
                 (is (= c (d/commit-id (:db-after report)) (d/commit-id @conn)))
                 (is (= #{b} (d/parent-commit-ids @conn))))
-              (let [{:keys [db-before db-after]} (v/compare-and-fast-forward! conn c c)]
+              (let [{:keys [db-before db-after]} (d/compare-and-fast-forward! conn c c)]
                 (is (identical? db-before db-after)))
               (d/transact conn [{:name "later"}])
               (is (= #{c} (d/parent-commit-ids @conn))))))))))
@@ -319,7 +319,7 @@
       (let [head (d/commit-id @conn)]
         (with-redefs [k/conditional-write-domain (constantly nil)]
           (is (= :datahike/fencing-unavailable
-                 (error-type #(v/compare-and-fast-forward! conn head head)))))))))
+                 (error-type #(d/compare-and-fast-forward! conn head head)))))))))
 
 (deftest a-released-connection-does-not-overwrite-its-successor
   (let [config (cfg :file :exclusive)]

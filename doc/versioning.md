@@ -72,7 +72,7 @@ The versioning API provides the following operations:
 - `branch-as-db` - Load the current state of a branch
 - `parent-commit-ids` - Get parent commits (for merge commits)
 
-Use `datahike.versioning` for `compare-and-fast-forward!`. It requires a backend with conditional writes and is unavailable through `datahike.api`.
+`compare-and-fast-forward!` requires a backend with conditional writes.
 
 ## Example Use Cases
 
@@ -262,11 +262,11 @@ to the writer along with the target. For example, save the commit ID from
 `feature-conn` at review time and publish that exact ID after approval.
 
 ```clojure
-(require '[datahike.versioning :as v])
+(require '[datahike.api :as d])
 
 (def target (d/commit-id @feature-conn))
 ;; After approval of base and target
-(v/compare-and-fast-forward! conn base target)
+(d/compare-and-fast-forward! conn base target)
 ```
 
 On a history A → B → C, a caller expecting A cannot publish C once the branch
@@ -279,8 +279,9 @@ The writer uses the revision from that same read to protect the final write.
 A concurrent update raises `:datahike/head-conflict`. Stores without
 conditional writes fail with `:datahike/fencing-unavailable`. The comparison
 is by commit ID, so moving away from A and back to A before the check counts
-as a match. The result and asynchronous option `{:sync? false}` follow
-`datahike.versioning/fast-forward!`.
+as a match. The result follows `d/fast-forward!`. For an asynchronous JVM
+call use `datahike.versioning/compare-and-fast-forward!` with a fourth
+argument of `{:sync? false}`.
 
 ## Query Pattern: Extracting Branch Differences
 

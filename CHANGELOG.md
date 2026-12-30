@@ -7,7 +7,7 @@ When something is added, it's typically marked *Experimental*. When the API cont
 ## 0.8
 
 - **Fast-forward from an expected commit** — *Experimental.* The writer checks
-  the branch head before `datahike.versioning/compare-and-fast-forward!`
+  the branch head before `datahike.api/compare-and-fast-forward!`
   publishes a descendant. A stale caller leaves the branch untouched even when
   an ordinary fast-forward would succeed. (0.8.NNNN, [#1345])
 

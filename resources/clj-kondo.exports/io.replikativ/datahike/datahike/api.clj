@@ -12,6 +12,7 @@
      (defn cancel-avet-build! "Cancel the exact UUID generation of a local JVM AVET build. Returns a throwable promise for its committed cancellation report. A stale generation is rejected without canceling its replacement." ([connection generation] (datahike.api.impl/cancel-avet-build! connection generation)))
      (defn commit-as-db "Load the database at a specific commit. First argument can be a connection, db value, or raw store." ([conn-or-store cid] (datahike.api.impl/commit-as-db conn-or-store cid)))
      (defn commit-id "Retrieve the commit-id for this database value." ([db] (datahike.api.impl/commit-id db)))
+     (defn compare-and-fast-forward! "Fast-forward to a commit ID or branch only if the durable head still equals expected-head, a commit UUID. The writer checks even when already at the target. A mismatch raises :fast-forward/stale-head. Requires conditional writes. Returns the same report as fast-forward! (a channel in ClojureScript)." ([conn expected-head target] (datahike.api.impl/compare-and-fast-forward! conn expected-head target)))
      (defn connect "Connects to a Datahike database via configuration map." ([] (datahike.connector/connect)) ([config] (datahike.connector/connect config)) ([config opts] (datahike.connector/connect config opts)))
      (defn create-database "Creates a database via configuration map." ([& args] (apply datahike.api.impl/create-database args)))
      (defn database-exists? "Checks if a database exists via configuration map." ([config] (datahike.api.impl/database-exists? config)))
