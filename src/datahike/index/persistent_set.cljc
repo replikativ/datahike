@@ -1,5 +1,6 @@
 (ns ^:no-doc datahike.index.persistent-set
   (:require [clojure.string]
+            [konserve.memory #?@(:cljs [:refer [MemoryStore]])]
             [konserve.utils :as ku]
             [org.replikativ.persistent-sorted-set :as psset]
             #?(:cljs [org.replikativ.persistent-sorted-set.btset :as btset :refer [BTSet]])
@@ -28,6 +29,7 @@
             [replikativ.logging :as log])
   #?(:cljs (:require-macros [datahike.index.persistent-set :refer [generate-slice-comparator-constructor]]))
   #?(:clj (:import [datahike.datom Datom]
+                   [konserve.memory MemoryStore]
                    [org.fressian.handlers WriteHandler ReadHandler]
                    [org.replikativ.persistent_sorted_set PersistentSortedSet IStorage Leaf Branch ANode Settings]
                    [java.util List])))
@@ -293,18 +295,40 @@
               (recur (into pending (map #(vector % nil)) children) acc)))))
       (persistent! acc))))
 
+(defn- resident-mark
+  "Walk a memory commit's resident tree up to its stored children. An edited
+   path loses its address but its siblings can still name stored subtrees.
+   At each address switch to the durable walk, just as for a stored root:
+   cached children can differ from the anchors a cold read depends on."
+  [pset store]
+  (let [addresses (atom #{})]
+    (psset/walk-addresses
+     pset (fn [address]
+            (swap! addresses into (durable-walk store address nil))
+            false)) ; stop PSS descent here, the durable walk covered this subtree
+    @addresses))
+
 (defn mark [pset]
-  ;; The flushed root address is `_address` on the JVM PersistentSortedSet but
-  ;; `address` on the cljs BTSet (see -merkle-root below) — reading the bare
-  ;; JVM field on cljs always saw nil and wrongly threw here, so GC never ran
-  ;; on ClojureScript.
   (let [address #?(:clj (.-_address ^PersistentSortedSet pset) :cljs (.-address pset))
-        storage #?(:clj (.-_storage ^PersistentSortedSet pset) :cljs (.-storage pset))]
-    (when-not address
-      (throw (ex-info "Index needs to be properly flushed before marking."
-                      {:type :flush-before-marking})))
-    (if-let [store (durable-store storage)]
+        storage #?(:clj (.-_storage ^PersistentSortedSet pset) :cljs (.-storage pset))
+        store (durable-store storage)]
+    (cond
+      ;; db->stored* deliberately skips flushing on the native memory store.
+      ;; Require both the actual reader and a resident root before accepting
+      ;; an addressless index. Detached and dirty persistent indexes still fail.
+      (nil? address)
+      (let [root #?(:clj (.-_root ^PersistentSortedSet pset) :cljs (.-root pset))]
+        (if (and (= :memory (get-in storage [:config :store :backend]))
+                 (instance? MemoryStore store)
+                 (or (instance? Leaf root) (instance? Branch root)))
+          (resident-mark pset store)
+          (throw (ex-info "Index needs to be properly flushed before marking."
+                          {:type :flush-before-marking}))))
+
+      store
       (durable-walk store address #?(:clj #(.root ^PersistentSortedSet pset) :cljs #(.-root pset)))
+
+      :else
       (let [addresses (atom #{})]
         (psset/walk-addresses pset (fn [address] (swap! addresses conj address)))
         @addresses))))
