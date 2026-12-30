@@ -78,11 +78,20 @@ datahike.search.cache.size  | DATAHIKE_SEARCH_CACHE_SIZE
 datahike.store.cache.size   | DATAHIKE_STORE_CACHE_SIZE
 datahike.index.config       | DATAHIKE_INDEX_CONFIG
 datahike.max.db.caches      | DATAHIKE_MAX_DB_CACHES
+datahike.metrics.scope      | DATAHIKE_METRICS_SCOPE
 schema.meta.cache.size      | SCHEMA_META_CACHE_SIZE
 
 Only the settings listed above are collected; unrelated process environment and
 JVM properties are ignored. Do not use `:` in keyword strings for environment
 variables—it will be added automatically.
+
+If a process creates many short-lived branches, set `DATAHIKE_METRICS_SCOPE=database`
+before starting it. Commit timings, transaction and datom counts, head conflicts
+and active connection leases then omit the branch label. The registry retains
+one series per database and conflict outcome regardless of branch count.
+Each store ID still has its own metrics. By default metrics include the full
+branch name. This setting leaves database identity, storage and the operator
+page's live branch listing unchanged.
 
 ### Backend Configuration Examples
 

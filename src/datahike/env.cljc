@@ -27,6 +27,7 @@
     :datahike-search-cache-size
     :datahike-store-cache-size
     :datahike-index-config
+    :datahike-metrics-scope
     :datahike-max-db-caches})
 
 (defn normalize-key
