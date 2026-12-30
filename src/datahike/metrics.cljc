@@ -4,8 +4,9 @@
    Recording is intentionally independent of exposition: the writer records
    durable commits and branch-head conflicts into `replikativ.metrics`, while
    a host may snapshot and expose that registry however it chooses. Labels use
-   the stable store id and branch, never storage paths or credentials."
-  (:require [datahike.store :as store]
+   the stable store id and optionally the branch, never paths or credentials."
+  (:require [datahike.env :as env]
+            [datahike.store :as store]
             [replikativ.metrics :as metrics]))
 
 (def descriptions
@@ -98,11 +99,18 @@
     (str keyword-namespace "/" (name k))
     (name k)))
 
+(defn- database-scope? []
+  (= "database" (:datahike-metrics-scope env/env)))
+
+(defn- store-labels [id branch]
+  (cond-> {:database (some-> id str)}
+    (not (database-scope?)) (assoc :branch (keyword-label (or branch :db)))))
+
 (defn db-labels
-  "Low-cardinality labels for the database `config` describes."
+  "Labels for durable writes. With DATAHIKE_METRICS_SCOPE=database, group
+   before recording so abandoned branches leave no series in the registry."
   [config]
-  {:database (some-> (store/store-identity (:store config)) str)
-   :branch   (keyword-label (:branch config :db))})
+  (store-labels (store/store-identity (:store config)) (:branch config)))
 
 (defn commit!
   "Record one durable writer batch.
@@ -209,15 +217,19 @@
    Reservations whose `:conn` is nil are omitted. The value is the registry's
    reference count: one for its base lease plus any additional callers."
   [connections]
-  (let [{:keys [type help]} (:datahike_connections descriptions)]
-    (for [[[store-id branch] {:keys [conn count]}] @connections
-          :when conn]
+  (let [{:keys [type help]} (:datahike_connections descriptions)
+        leases (reduce-kv
+                (fn [totals [store-id branch] {:keys [conn count]}]
+                  (if conn
+                    (update totals (store-labels store-id branch) (fnil + 0) (or count 1))
+                    totals))
+                {} @connections)]
+    (for [[labels n] leases]
       {:name   :datahike_connections
        :type   type
        :help   help
-       :labels {:database (str store-id)
-                :branch   (keyword-label (or branch :db))}
-       :value  (or count 1)})))
+       :labels labels
+       :value  n})))
 
 #?(:clj
    (do

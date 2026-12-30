@@ -1,6 +1,7 @@
 (ns datahike.test.metrics-test
   (:require #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer [deftest is testing]])
+            [datahike.env :as env]
             [datahike.metrics :as dhm]
             [datahike.query :as query]
             [datahike.lru :as lru]
@@ -23,6 +24,29 @@
 (deftest labels-preserve-the-full-branch-identity
   (is (= {:database (str test-id) :branch "tenant/audit"}
          (dhm/db-labels (assoc test-config :branch :tenant/audit)))))
+
+(deftest database-scope-bounds-branch-series
+  (with-redefs [env/env (env/merge-sources {"DATAHIKE_METRICS_SCOPE" "database"})]
+    (fresh-registry!)
+    (let [other (random-uuid)
+          connections (atom {[test-id :db] {:conn ::a :count 3}
+                             [test-id :draft] {:conn ::b}
+                             [other :db] {:conn ::c :count 2}
+                             [other :draft] {:conn nil :count 5}})
+          db {:database (str test-id)}]
+      (dotimes [i 100]
+        (let [config (assoc test-config :branch (keyword "work" (str i)))]
+          (dhm/commit! config 125 2 3)
+          (dhm/head-conflict! config (if (odd? i) :retried :failed))))
+      (let [series #(get-in (metrics/snapshot) [% :series])
+            samples (dhm/connection-samples connections)]
+        (is (= {db 200} (series :datahike_transactions_total)))
+        (is (= {db 300} (series :datahike_transacted_datoms_total)))
+        (is (= {db 100} (update-vals (series :datahike_commit_seconds) :count)))
+        (is (= {(assoc db :outcome "retried") 50 (assoc db :outcome "failed") 50}
+               (series :datahike_head_conflicts_total)))
+        (is (= 2 (count samples)))
+        (is (= {db 4 {:database (str other)} 2} (into {} (map (juxt :labels :value)) samples)))))))
 
 (deftest descriptions-can-be-restored-after-a-registry-reset
   (fresh-registry!)

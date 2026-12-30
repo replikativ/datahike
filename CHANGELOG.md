@@ -6,6 +6,10 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **Database-level metrics** — Set `DATAHIKE_METRICS_SCOPE=database` to keep
+  short-lived branches from accumulating separate writer metrics. Active
+  connection counts use the same grouping. (0.8, [#1349])
+
 - **Fast-forward from an expected commit** — *Experimental.* The writer checks
   the branch head before `datahike.api/compare-and-fast-forward!`
   publishes a descendant. A stale caller leaves the branch untouched even when
@@ -2380,3 +2384,4 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1290]: https://github.com/replikativ/datahike/pull/1290
 [#1293]: https://github.com/replikativ/datahike/pull/1293
 [#1295]: https://github.com/replikativ/datahike/pull/1295
+[#1349]: https://github.com/replikativ/datahike/pull/1349
