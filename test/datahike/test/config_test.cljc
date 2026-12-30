@@ -213,7 +213,7 @@
          (d/create-database file-start)
          (d/connect file-start)
          (is (thrown-with-msg? Throwable
-                               #"create-time settings that differ from the store header's"
+                               #"does not match the store header's create-time settings \[:keep-history\?\]"
                                (d/connect file-other)))))))
 
 (deftest self-only-writer-options-are-refused-on-remote-writers
