@@ -438,12 +438,7 @@
    header is the authority, whatever `:allow-unsafe-config` says. A fresh
    connect refuses the same conflicts (`sh/adopt-settings`)."
   [supplied header]
-  (let [conflicts (sh/settings-conflicts supplied header)]
-    (when (seq conflicts)
-      (throw (ex-info "The config names create-time settings that differ from the store header's."
-                      {:error :datahike.store/header-settings-mismatch
-                       :type :config-does-not-match-existing-connections
-                       :conflicts conflicts})))))
+  (sh/refuse-conflicts! supplied header :config-does-not-match-existing-connections))
 
 (declare release*)
 
