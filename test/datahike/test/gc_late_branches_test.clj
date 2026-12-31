@@ -169,7 +169,7 @@
       (with-db* options
         (fn [conn config]
           (write-all! conn "a")
-          (d/branch! conn :db :again)
+          (d/branch! conn :main :again)
           (on-branch config :again #(write-all! % "b"))
           (d/delete-branch! conn :again)
           (Thread/sleep 5)
@@ -179,7 +179,7 @@
                                                (async/thread
                                                  (let [listed (async/<!! (apply list-keys args))]
                                                    (when (= 1 (swap! made inc))
-                                                     (d/branch! conn :db :again))
+                                                     (d/branch! conn :main :again))
                                                    listed)))]
                           (collect! conn (remove-before)))]
             (is (= 1 @made))
