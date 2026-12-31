@@ -80,10 +80,12 @@
          (loop [i 0]
            (when (< i (arrays/alength addresses))
              (when-let [addr (arrays/aget addresses i)]
-               (swap! collected conj addr)
-                ;; Recursively walk child node
-               (let [child (<?- (k/get store addr))]
-                 (<?- (walk-node-async store child collected))))
+               ;; Trees share nodes, and one that is collected has been walked.
+               (when-not (contains? @collected addr)
+                 (swap! collected conj addr)
+                 ;; Recursively walk child node
+                 (let [child (<?- (k/get store addr))]
+                   (<?- (walk-node-async store child collected)))))
              (recur (inc i)))))))))
 
 (defn- get-btset-address
@@ -97,7 +99,7 @@
      :cljs (.-address btset)))
 
 (defn- collect-btset-addresses-async
-  "Collect all addresses from a BTSet by walking the tree.
+  "Collect all addresses from a BTSet in the atom `collected` by walking the tree.
    Fetches nodes from the store to discover all nested addresses.
 
    `root` is the index's root node if the record holds the change of it only
@@ -105,50 +107,45 @@
    address it would be nil, and the walk would end there without any of the
    subtree. Its children are ordinary objects, so the rest of the tree is
    discovered as usual, and its address is not emitted."
-  [store btset root]
+  [store btset root collected]
   (go-try-
-   (let [collected (atom #{})
-         root-addr (get-btset-address btset)]
+   (let [root-addr (get-btset-address btset)]
      (cond
        root       (<?- (walk-node-async store root collected))
 
-       root-addr  (do (swap! collected conj root-addr)
-                      (let [root-node (<?- (k/get store root-addr))]
-                        (<?- (walk-node-async store root-node collected)))))
-     @collected)))
+       (and root-addr (not (contains? @collected root-addr)))
+       (do (swap! collected conj root-addr)
+           (let [root-node (<?- (k/get store root-addr))]
+             (<?- (walk-node-async store root-node collected))))))))
 
 ;; ============================================================================
 ;; Main Walker Function
 ;; ============================================================================
 
 (defn- walk-stored-db-async
-  "Collect all BTSet node addresses reachable from a single stored-db value.
-   Returns a channel that delivers a set of konserve keys (BTSet addresses
-   + the schema-meta key, if any). Used by `datahike-walk-fn` to traverse
-   one branch at a time."
-  [store stored-db]
+  "Collect all BTSet node addresses reachable from a single stored-db value in the atom
+   `nodes`, and what else it needs in the atom `others`. The roots of its checkpoint are among
+   the others: they are sent, but not walked, so another record that has them as its own roots
+   must not find them in `nodes`. Used by `datahike-walk-fn` to traverse one branch at a time.
+   Yields the commits the record builds on."
+  [store stored-db nodes others]
   (go-try-
-   (let [collected (atom #{})
-         stored-db (when stored-db
-                     (<?- (delta/resolve-roots store stored-db {:sync? false})))]
-     (when stored-db
-       (doseq [[idx-key root-key] delta/index->root]
-         (when-let [btset (get stored-db idx-key)]
-           (let [addrs (<?- (collect-btset-addresses-async
-                             store btset (get stored-db root-key)))]
-             (swap! collected into addrs))))
-       ;; What the peer needs to work the roots out itself.
-       (swap! collected into (delta/dependencies stored-db))
-       ;; Schema meta
-       (when-let [schema-key (get stored-db :schema-meta-key)]
-         (swap! collected conj schema-key))
-       ;; Blob keys named by :db.type/store-ref VALUES. NOT discoverable by walking
-       ;; the index trees above — the walk sees node addresses, never a datom's
-       ;; value — so a blob would silently never replicate. These are content-
-       ;; addressed immutable objects, so they belong in the NODE portion (unioned
-       ;; here), ahead of the mutable pointer cells `datahike-walk-fn` appends last.
-       (swap! collected into (<?- (gc/record-store-refs store stored-db))))
-     @collected)))
+   (let [stored-db (<?- (delta/resolve-roots store stored-db {:sync? false}))]
+     (doseq [[idx-key root-key] delta/index->root]
+       (when-let [btset (get stored-db idx-key)]
+         (<?- (collect-btset-addresses-async store btset (get stored-db root-key) nodes))))
+     ;; What the peer needs to work the roots out itself.
+     (swap! others into (delta/dependencies stored-db))
+     ;; Schema meta
+     (when-let [schema-key (get stored-db :schema-meta-key)]
+       (swap! others conj schema-key))
+     ;; Blob keys named by :db.type/store-ref VALUES. NOT discoverable by walking
+     ;; the index trees above — the walk sees node addresses, never a datom's
+     ;; value — so a blob would silently never replicate. These are content-
+     ;; addressed immutable objects, so they belong in the NODE portion (unioned
+     ;; here), ahead of the mutable pointer cells `datahike-walk-fn` appends last.
+     (swap! others into (<?- (gc/record-store-refs store stored-db)))
+     (:gap (:delta stored-db)))))
 
 (defn replicate-key?
   "The `:filter-fn` for `register-store!`: whether a write is sent on to the
@@ -201,7 +198,8 @@
    - the branch HEAD key (e.g. `:main`, `:foo` …),
    - all BTSet node addresses reachable from its eavt/aevt/avet indices
      (live + temporal), its `:schema-meta-key`, and the blob keys named by any
-     `:db.type/store-ref` datom values (so referenced objects replicate too).
+     `:db.type/store-ref` datom values (so referenced objects replicate too),
+   - the commits it builds on (`datahike.commit-delta`), each with all of that.
 
    Note on scoping: walking ALL branches was added so `(d/branch-as-db conn
    :foo)` resolves locally on a subscriber. Scoping narrows that back to the
@@ -243,24 +241,29 @@
                     (coll? scope)                    (filter (set all-branches) scope)
                     :else                            all-branches)
          ;; NODES only here — the mutable pointer cells are appended LAST, below.
-         nodes (atom [])]
+         nodes (atom #{})
+         others (atom #{})]
      (loop [bs (seq branches)]
        (when bs
          (let [branch-key (first bs)]
            (when-let [stored-db (<?- (k/get store branch-key))]
-             (let [addrs (<?- (walk-stored-db-async store stored-db))]
-               (swap! nodes into addrs)))
+             ;; The commits a head builds on come with their trees, as a collection keeps
+             ;; them. Whoever finds the record of a commit on a replica can read it.
+             (loop [cids (seq (<?- (walk-stored-db-async store stored-db nodes others)))]
+               (when cids
+                 (when-let [record (<?- (k/get store (first cids)))]
+                   (<?- (walk-stored-db-async store record nodes others)))
+                 (recur (next cids)))))
            (recur (next bs)))))
      ;; The store header travels with the nodes, ahead of every head, so a
      ;; replica is a store a plain `connect` can check (0.9 format).
-     (when header
-       (swap! nodes conj sh/header-key))
      ;; Reachable index nodes FIRST, mutable pointer cells LAST: `:branches` (the
      ;; branch-name set, so a subscriber learns every branch EXISTS even when it
      ;; didn't sync that branch's nodes) and then each in-scope branch HEAD. A head
      ;; is only ever applied once every node it references has been — see the
      ;; docstring.
-     (-> (vec (distinct @nodes))
+     (-> (into (vec @nodes) (remove @nodes) @others)
+         (into (when header [sh/header-key]))
          (conj :branches)
          (into branches)))))
 

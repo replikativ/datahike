@@ -11,6 +11,7 @@
    [datahike.db :as db #?@(:cljs [:refer [HistoricalDB]])]
    [datahike.array :as arr]
    [datahike.backfill.effects :as effects]
+   [datahike.commit-delta :as delta]
    #?(:clj [datahike.backfill.admission :as admission])
    [datahike.attr-preds :as ap]
    [datahike.db.interface :as dbi]
@@ -804,6 +805,7 @@
               keep-history? (update :hash + (hash prim))
               (and keep-history? indexing?) (write-index :temporal-avet di/-temporal-insert opts removing :avet op-count)
               (and keep-history? indexing?) (write-index :temporal-avet di/-temporal-insert opts prim :avet (inc op-count))
+              (not keep-history?) delta/removed-without-history
               true (update :op-count + (if (or keep-history? indexing?) 2 1))))
           db))))))
 
@@ -918,6 +920,10 @@
       ;; Secondary indices: retract old, assert new (full value)
         (and has-secondary? old-datom) (update-secondary-indices a-ident old-datom false tx-meta)
         has-secondary? (update-secondary-indices a-ident datom true tx-meta)
+
+        (and old-datom (not keep-history?)
+             (not (zero? (dd/compare-value (.-v ^Datom old-datom) (.-v prim)))))
+        delta/removed-without-history
 
         true    (update :op-count inc)
         true    (advance-max-eid (.-e datom))
@@ -2283,9 +2289,8 @@
                   "Purge entity is only available in temporal databases.")
                 {:error :transact/purge :operation op :tx-data op-vec}))
    (let [history (HistoricalDB. db (volatile! nil))
-         ;; For the commit: what is erased here may still be in recent commit records,
-         ;; see `datahike.commit-delta/delta?`.
-         report (assoc-in report [:db-after :datahike/purged-tx] (current-tx report))]
+         ;; For the commit: what is erased here may still be in recent commit records.
+         report (assoc-in report [:db-after delta/erases-key] :now)]
      (if (= :db.history.purge/before op)
        (pa/await (purge-before db report eid #?@(:cljs [opts])))
        (if-some [e (pa/await (dbu/entid history eid #?@(:cljs [nil opts])))]

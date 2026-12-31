@@ -82,6 +82,9 @@
       (testing "retract the datom and the blob drops out of the walk"
         (let [eid (d/q '[:find ?e . :where [?e :issue/title "sync me"]] @conn)]
           (<! (d/transact! conn [[:db/retractEntity eid]])))
+        (is (contains? (set (<! (w/datahike-walk-fn store {}))) blob)
+            "as long as the head builds on the commit before, which can be read")
+        (<! (d/transact! conn [{:issue/title "the fourth commit builds on the first"}]))
         (is (not (contains? (set (<! (w/datahike-walk-fn store {}))) blob))
             "nothing names it now — no reason to replicate it")))
     (d/release conn)

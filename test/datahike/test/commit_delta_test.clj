@@ -16,6 +16,7 @@
             [datahike.gc :as gc]
             [datahike.gc-roots :as roots]
             [datahike.index.interface :as di]
+            [datahike.kabel.walker :as walker]
             [datahike.migrate.fs :as fs]
             [datahike.versioning :as v]
             [datahike.writing :as dw]
@@ -110,7 +111,10 @@
      [1 (gen/tuple (gen/return :purge) (gen/choose 1 120))]
      [2 (gen/return [:reopen])]
      [1 (gen/return [:gc])]
-     [1 (gen/return [:forget])]])
+     [1 (gen/return [:forget])]
+     [2 (gen/return [:branch])]
+     [2 (gen/tuple (gen/return :switch) (gen/choose 0 9))]
+     [1 (gen/tuple (gen/return :merge) (gen/choose 0 9))]])
    5 25))
 
 (defn- tx-data [db ops]
@@ -133,31 +137,52 @@
     (.clear ^Reference root))
   (reset! (-> db :store :storage :cache) @(di/make-node-cache 10)))
 
+(defn- as-a-new-reader
+  "The store of `db` for a reader that has neither nodes nor what the writer knows of commits."
+  [db]
+  (let [store (:store db)
+        cache (atom @(di/make-node-cache 1000))]
+    (-> store
+        (assoc delta/states-key (delta/new-states))
+        (assoc :storage (assoc (:storage store) :cache cache)))))
+
 (defn- run-steps
   "Runs `steps` and checks after each that what is stored is what the connection has, and
-   that every commit since the last collection still reads as it was. Returns true or what
-   was wrong."
+   that every head, and every commit since the last collection, still reads as it was.
+   Returns true or what was wrong."
   [extra steps]
   (let [result (atom true)]
     (with-db* extra
       (fn [conn cfg]
-        (let [graph? (:commit-graph? cfg true)]
-          (loop [[[op arg] & steps] steps, commits {}, n 0]
+        (let [graph? (:commit-graph? cfg true)
+              others (fn [heads branch n] (when-let [bs (seq (remove #{branch} (keys heads)))] (nth (sort bs) (mod n (count bs)))))]
+          (loop [[[op arg] & steps] steps, commits {}, heads {}, branch :main, n 0]
             (if op
-              (do
+              (let [to (case op
+                         :branch (when graph? (keyword (str "b" n)))
+                         :switch (others heads branch arg)
+                         nil)
+                    now (or to branch)]
                 (case op
                   :transact (d/transact @conn (tx-data @@conn arg))
                   :many (d/transact @conn (mapv (fn [i] {:db/id (+ 1000 i) :n (+ arg i) :s (str arg)}) (range 120)))
                   :purge (when (and (:keep-history? cfg true) (first (d/datoms (d/history @@conn) :eavt (+ 1000 arg))))
                            (d/transact @conn [[:db.purge/entity (+ 1000 arg)]]))
-                  :reopen (reopen! conn cfg)
+                  :reopen (reopen! conn (assoc cfg :branch branch))
                   :gc (collect! @conn (Date.))
-                  :forget (forget-nodes! @(:wrapped-atom @conn)))
+                  :forget (forget-nodes! @(:wrapped-atom @conn))
+                  :branch (when to
+                            (v/branch! @conn branch to)
+                            (reopen! conn (assoc cfg :branch to)))
+                  :switch (when to (reopen! conn (assoc cfg :branch to)))
+                  :merge (when-let [other (and graph? (others heads branch arg))]
+                           (v/merge! @conn #{branch other} (tx-data @@conn [[:add (inc arg) n]]))))
                 (let [db @@conn
                       was (content db)
                       cid (get-in db [:meta :datahike/commit-id])
                       commits (cond (= :gc op) {} (and graph? (not= :purge op)) (assoc commits cid was) :else commits)
-                      cold (v/branch-as-db (:store db) :main)
+                      heads (assoc heads now was)
+                      cold (v/branch-as-db (:store db) now)
                       bad (cond
                             (not= was (content cold)) :head
                             (not= (count (:eavt db)) (count (:eavt cold))) :count
@@ -167,10 +192,15 @@
                             :audit)]
                   (if bad
                     (reset! result [bad op n])
-                    (recur steps commits (inc n)))))
-              (doseq [[cid was] commits]
-                (when (not= was (content (v/commit-as-db (:store @@conn) cid)))
-                  (reset! result [:old-commit cid]))))))))
+                    (recur steps commits heads now (inc n)))))
+              (let [db @(:wrapped-atom @conn)]
+                (doseq [[cid was] commits
+                        store [(:store db) (as-a-new-reader db)]]
+                  (when (not= was (content (v/commit-as-db store cid)))
+                    (reset! result [:old-commit cid])))
+                (doseq [[head was] heads]
+                  (when (not= was (content (v/branch-as-db (as-a-new-reader db) head)))
+                    (reset! result [:other-head head])))))))))
     @result))
 
 (def ^:dynamic *runs*
@@ -184,10 +214,10 @@
                  {:index-config {:branching-factor 8 :diff-buf-size 32} :commit-graph? false}
                  {:index-config {:branching-factor 64 :diff-buf-size 32} :keep-history? false
                   :writer {:backend :self :writer-ownership :shared}}]
-          limits [{:commits 4} {:commits 50 :weight 3000} {:commits 12 :buffer 6}]]
+          limits [{:commits 4} {:commits 64 :weight 3000} {:commits 16 :buffer 6}]]
     (testing (pr-str extra limits)
       (with-redefs [delta/max-commits (:commits limits)
-                    delta/max-weight (:weight limits 262144)
+                    delta/max-weight (:weight limits 131072)
                     delta/root-buffer (:buffer limits 8192)]
         (let [r (tc/quick-check *runs* (prop/for-all [steps gen-steps]
                                                      (= true (run-steps extra steps)))
@@ -196,23 +226,50 @@
               (pr-str (:seed r) (get-in r [:shrunk :smallest])
                       (some->> (get-in r [:shrunk :smallest]) first (run-steps extra)))))))))
 
-(deftest a-checkpoint-comes-after-the-limit
-  (with-redefs [delta/max-commits 5]
+(deftest a-commit-builds-on-one-record-for-each-bit-of-its-number
+  (with-redefs [delta/max-commits 16]
     (with-db* {:index-config {:branching-factor 16 :diff-buf-size 64}}
       (fn [conn cfg]
         (fill! @conn)
-        (let [gaps (vec (for [_ (range 12)]
-                          (do (small-writes! @conn 1)
-                              (some-> (record @conn) :delta :gap count))))]
-          (is (= 5 (count (distinct gaps))) (pr-str gaps))
-          (is (some nil? gaps))
-          (is (= 3 (apply max (remove nil? gaps)))))
-        (testing "reopening does not start over"
-          (let [gap #(some-> (record @conn) :delta :gap count)
-                before (do (while (not= 1 (gap)) (small-writes! @conn 1)) (gap))]
+        (while (:delta (record @conn)) (small-writes! @conn 1))
+        (let [step (fn [] (small-writes! @conn 1)
+                     (let [{:keys [delta meta]} (record @conn)]
+                       [(:datahike/commit-id meta) (:commits delta 0) (:gap delta)]))
+              by-number (loop [seen {}]
+                          (let [[cid n gap] (step)]
+                            (if (zero? n) seen (recur (assoc seen n [cid gap])))))
+              numbers (fn [gap] (mapv (into {} (map (fn [[n [cid _]]] [cid n])) by-number) gap))]
+          (is (= (range 1 16) (sort (keys by-number))))
+          (is (= {1 [] 2 [] 3 [2] 4 [] 5 [4] 6 [4] 7 [4 6] 8 [] 11 [8 10] 15 [8 12 14]}
+                 (select-keys (update-vals by-number (comp numbers second)) [1 2 3 4 5 6 7 8 11 15])))
+          (is (zero? (second [nil (:commits (:delta (record @conn)) 0)])) "commit 16 is the next checkpoint")
+          (testing "reopening does not start over"
+            (dotimes [_ 5] (step))
             (reopen! conn cfg)
-            (small-writes! @conn 1)
-            (is (= (inc before) (gap)))))))))
+            (let [[_ n gap] (step)]
+              (is (= 6 n))
+              (is (= 1 (count gap))))))))))
+
+(deftest a-commit-opens-in-two-round-trips
+  ;; The reads of a round trip are issued together, so none may follow from another one.
+  (doseq [crypto? [false true]]
+    (with-redefs [delta/max-commits 64]
+      (with-db* {:index-config {:branching-factor 16 :diff-buf-size 64} :crypto-hash? crypto?}
+        (fn [conn _]
+          (fill! @conn)
+          (while (:delta (record @conn)) (small-writes! @conn 1))
+          (let [cids (vec (for [_ (range 63)] (do (small-writes! @conn 1) (get-in @@conn [:meta :datahike/commit-id]))))
+                read-all @#'delta/read-all]
+            (doseq [n [1 2 7 32 33 62 63]
+                    :let [cid (nth cids (dec n))
+                          store (as-a-new-reader @(:wrapped-atom @conn))
+                          rec (k/get store cid nil {:sync? true})
+                          rounds (atom [])]]
+              (is (= n (:commits (:delta rec))))
+              (with-redefs [delta/read-all (fn [store ks opts] (when (seq ks) (swap! rounds conj (set ks))) (read-all store ks opts))]
+                (delta/resolve-roots store rec {:sync? true}))
+              (is (= [(delta/dependencies rec)] @rounds) "all of it at once")
+              (is (= (Long/bitCount n) (inc (count (:gap (:delta rec)))))))))))))
 
 (deftest a-large-commit-is-a-checkpoint
   (with-db* {:index-config {:branching-factor 16 :diff-buf-size 64}}
@@ -333,11 +390,104 @@
           (collect! @conn (Date.))
           (is (zero? (files-with cfg secret))))))))
 
+(def ^:private uncompressed
+  {:store {:backend :file :path nil :id nil :config {:encoding {:compressor {:type :none}}}}})
+
+(defn- with-readable-files* [extra f]
+  (with-db* (assoc extra :store (assoc (:store uncompressed)
+                                       :path (fs/temp-store-path! "dh-commit-delta-purge") :id (random-uuid)))
+    f))
+
+(deftest a-checkpoint-erases-what-an-attribute-without-history-had
+  (doseq [change [[{:db/id 1007 :quiet "another value"}]
+                  [[:db/retract 1007 :quiet "a-value-to-erase"]]
+                  [[:db/retractEntity 1007]]]
+          reopen? [false true]]
+    (testing (pr-str change reopen?)
+      (with-redefs [delta/max-commits 8]
+        (with-readable-files* {}
+          (fn [conn cfg]
+            (d/transact @conn [{:db/ident :quiet :db/valueType :db.type/string :db/cardinality :db.cardinality/one
+                                :db/noHistory true}])
+            (let [secret "a-value-to-erase"
+                  marked? #(:erases? (:delta (record @conn)))]
+              (d/transact @conn (mapv (fn [i] {:db/id (+ 1000 i) :n i :quiet (if (= i 7) secret (str "entity " i))}) (range 3000)))
+              (checkpoint! @conn)
+              (small-writes! @conn 1)
+              (is (not (marked?)))
+              (d/transact @conn change)
+              (is (marked?))
+              (small-writes! @conn 1)
+              (is (marked?) "until the next checkpoint")
+              (when reopen? (reopen! conn cfg))
+              (checkpoint! @conn)
+              (collect! @conn (Date.))
+              (is (zero? (files-with cfg secret)))
+              (small-writes! @conn 1)
+              (is (not (marked?)) "and not after it"))))))))
+
+(deftest a-purge-erases-whatever-its-commit-is-put-on
+  ;; The value comes from an older commit than the one that is given as its parent, whose
+  ;; transactions are later than the purge.
+  (with-redefs [delta/max-commits 4]
+    (with-readable-files* {}
+      (fn [conn cfg]
+        (let [secret "a-value-to-erase"
+              head #(get-in @@conn [:meta :datahike/commit-id])]
+          (d/transact @conn (mapv (fn [i] {:db/id (+ 1000 i) :n i}) (range 3000)))
+          (checkpoint! @conn)
+          (let [before (head)]
+            (d/transact @conn (mapv (fn [i] {:db/id (+ 1000 i) :s (if (= i 7) secret (str "entity " i))}) (range 3000)))
+            (checkpoint! @conn)
+            (let [store (:store @@conn)
+                  old (v/commit-as-db store (head))
+                  _ (small-writes! @conn 6)
+                  purged (:db-after (d/with old [[:db/purge 1007 :s secret] [:db/add 1007 :s "another value"]]))]
+              (v/force-branch! purged :clean #{(head)})
+              (is (nil? (:delta (record @conn :clean))))
+              (v/force-branch! (v/commit-as-db store before) :main #{before})
+              (reopen! conn cfg)
+              (collect! @conn (Date.))
+              (is (zero? (files-with cfg secret)))
+              (is (= 3000 (count (d/datoms (v/branch-as-db (:store @@conn) :clean) :aevt :s)))))))))))
+
+(deftest a-replica-can-read-and-collect-the-commits-it-gets
+  (with-redefs [delta/max-commits 16]
+    (with-db* {:index-config {:branching-factor 16 :diff-buf-size 64}}
+      (fn [conn cfg]
+        (fill! @conn)
+        (checkpoint! @conn)
+        ;; A branch whose head is the checkpoint itself, on which the other builds.
+        (v/branch! @conn :main :at-checkpoint)
+        (d/transact @conn (mapv (fn [i] {:db/id (+ 3000 i) :n i}) (range 40)))
+        (d/transact @conn [{:db/ident :later :db/valueType :db.type/long :db/cardinality :db.cardinality/one}])
+        (while (not= 6 (:commits (:delta (record @conn)))) (small-writes! @conn 1))
+        ;; It replaces leaves that the commits it builds on have.
+        (d/transact @conn (mapv (fn [i] {:db/id (+ 3000 i) :n (- i)}) (range 40)))
+        (let [store (:store @@conn)
+              was (content @@conn)
+              other (content (v/branch-as-db store :at-checkpoint))
+              gap (:gap (:delta (record @conn)))
+              sent (set (async/<!! (walker/datahike-walk-fn store {:branches [:main :at-checkpoint]})))]
+          (is (= 7 (:commits (:delta (record @conn)))))
+          (is (= 2 (count gap)))
+          ;; what the store of a replica holds after its first synchronisation
+          (doseq [{:keys [key]} (k/keys store {:sync? true}) :when (not (sent key))]
+            (k/dissoc store key {:sync? true}))
+          (reopen! conn cfg)
+          (is (= was (content @@conn)))
+          (is (= other (content (v/branch-as-db (:store @@conn) :at-checkpoint))))
+          (doseq [cid gap]
+            (is (pos? (count (:eavt (content (v/commit-as-db (as-a-new-reader @(:wrapped-atom @conn)) cid)))))))
+          (is (every? #(pos? (count (content %))) (<?? S (v/branch-history @conn))))
+          (collect! @conn (Date. 0))
+          (is (= was (content @@conn))))))))
+
 (deftest a-collection-keeps-what-a-commit-builds-on
   (with-db* {:index-config {:branching-factor 16 :diff-buf-size 64}}
     (fn [conn cfg]
       (fill! @conn)
-      (small-writes! @conn 5)
+      (while (not= 7 (:commits (:delta (record @conn)))) (small-writes! @conn 1))
       (v/branch! @conn :main :other)
       (small-writes! @conn 4)
       (let [was (content @@conn)
@@ -415,7 +565,7 @@
   (with-db* {:index-config {:branching-factor 16 :diff-buf-size 64} :crypto-hash? true}
     (fn [conn cfg]
       (fill! @conn)
-      (small-writes! @conn 4)
+      (while (not= 7 (:commits (:delta (record @conn)))) (small-writes! @conn 1))
       (let [store (:store @@conn)
             {:keys [delta] :as head} (record @conn)
             status #(get-in (audit/verify-chain @@conn nil {:deep? true}) [:deep :status])
@@ -607,22 +757,24 @@
       (fn [conn cfg]
         (fill! @conn)
         (small-writes! @conn 5)
-        (while (not= 2 (count (:gap (:delta (record @conn))))) (small-writes! @conn 1))
+        (while (not= 3 (:commits (:delta (record @conn)))) (small-writes! @conn 1))
         (let [store (:store @@conn)
               {:keys [delta meta]} (record @conn)
               cid (:datahike/commit-id meta)
-              checkpoint (first (get-in (record @conn (first (:gap delta))) [:meta :datahike/parents]))
+              parent #(first (get-in (record @conn %) [:meta :datahike/parents]))
+              skipped (parent (first (:gap delta)))
+              checkpoint (parent skipped)
               older (first (get-in (record @conn checkpoint) [:meta :datahike/parents]))
               was (content @@conn)
               id (<?? S (roots/pin! @@conn {}))
               there? #(k/exists? store % {:sync? true})]
-          (is (= [true true] (mapv there? [checkpoint older])))
+          (is (= [true true true] (mapv there? [skipped checkpoint older])))
           (Thread/sleep 5)
           (small-writes! @conn 20)
           (collect! @conn (Date.))
           (is (every? there? (delta/dependencies {:delta delta})))
           (is (= was (content (v/commit-as-db store cid))))
-          (is (= [false false] (mapv there? [checkpoint older])))
+          (is (= [false false false] (mapv there? [skipped checkpoint older])))
           (<?? S (roots/release! @@conn id))
           (collect! @conn (Date.))
           (is (not-any? there? (:gap delta))))))))

@@ -761,6 +761,7 @@
         {:secondary-index-keys secondary-index-keys})
       (when (seq sec-indices)
         {:secondary-indices sec-indices})
+      (delta/erases-mark stored-db)
      ;; Runtime-only identity for cid-less legacy heads. db->stored deliberately
      ;; does not include this field.
       (when-not (get-in stored-db [:meta :datahike/commit-id])
@@ -1283,14 +1284,14 @@
 (defn ^:no-doc carry-indexes
   "`db` with the indexes that `flushed` has for those of `unflushed`, which it was made from.
    A commit that writes new nodes for an index leaves the one it was given as it is, for its
-   readers; the next transaction has to go on from the new one, see `datahike.writer`."
+   readers; the next transaction has to go on from the new one, see `datahike.writer`. If all
+   of them are carried, nothing is left to erase that `flushed` has erased."
   [db unflushed flushed]
-  (reduce (fn [db k]
-            (let [index (get db k)]
-              (if (and index (identical? index (get unflushed k)))
-                (assoc db k (get flushed k))
-                db)))
-          db primary-index-keys))
+  (let [same (filterv #(identical? (get db %) (get unflushed %)) primary-index-keys)
+        db   (reduce (fn [db k] (cond-> db (get db k) (assoc k (get flushed k)))) db same)]
+    (cond-> db
+      (and (= same primary-index-keys) (not (delta/erases? flushed)))
+      (dissoc delta/erases-key))))
 
 (defn ^:no-doc flush-record
   "Flush `db` and make the record of its commit. Yields the flushed `:db`, `:cid`, `:record`,
@@ -1305,7 +1306,7 @@
         parent (delta/known-state store (get-in db [:meta :datahike/parents]))
         opts (cond-> {:durable-roots (set (vals (:base parent)))}
                state (assoc :hold-root? true :root-buffer delta/root-buffer)
-               (not (or state (delta/erases? parent db))) (assoc :root-buffer (delta/checkpoint-buffer config)))
+               (not (or state (delta/erases? db))) (assoc :root-buffer (delta/checkpoint-buffer config)))
         copies? #?(:clj apart? :cljs (or apart? (not sync?)))]
     (async+sync sync? *default-sync-translation*
                 (go-try-
@@ -1324,11 +1325,14 @@
                          record (-> stored
                                     (assoc-in [:meta :datahike/commit-id] cid)
                                     (update :config sh/record-config))
+                         ;; A checkpoint has just erased what there was to erase.
+                         db (cond-> db (not state) (dissoc delta/erases-key))
                          {:keys [record state]}
                          (cond
                            state (dt/delivered!
                                   (<?- (delta/describe store state record (roots-of db di/-root-node) cid
-                                                       {:sync? sync? :commit-graph? commit-graph?}))
+                                                       {:sync? sync? :commit-graph? commit-graph?
+                                                        :erases? (delta/erases? db)}))
                                   {:op :commit/describe})
                            (durable-trees? config)
                            {:record record :state (delta/checkpoint-state record (roots-of db di/-root-node) cid)}
@@ -1346,17 +1350,17 @@
   "Whether `db` has an index that is stored already, but not as the commit with `state` has
    it: one that was built outside the writer. Its root is a node in the store, which the
    commit can name and need not describe."
-  [db {:keys [addresses]}]
+  [db {:keys [steps]}]
   (boolean
    (some (fn [[index root-key]]
            (when-let [index (get db index)]
              (when-let [address (audit/-merkle-root index)]
-               (and (not= address (get addresses root-key))
+               (and (not= address (get (:addresses (peek steps)) root-key))
                     (nil? (di/-held-root index))))))
          index-roots)))
 
 (defn- prepare-commit
-  "`flush-record` of `db` as a change to the commit before it, or as a checkpoint if it has
+  "`flush-record` of `db` as a change to an earlier commit, or as a checkpoint if it has
    to be one. A change can turn out too large only when it is there; the checkpoint is made
    of it then."
   [db key-maps sync?]
@@ -1365,7 +1369,7 @@
                (let [parent (delta/known-state (:store db) (get-in db [:meta :datahike/parents]))
                      change (when (and parent (delta/delta? parent db) (not (stored-elsewhere? db parent)))
                               (<?- (flush-record db key-maps {:state parent} sync?)))]
-                 (if (and change (<= (:weight (:state change)) delta/max-weight))
+                 (if (and change (<= (:weight (peek (:steps (:state change)))) delta/max-weight))
                    change
                    (-> (<?- (flush-record (if change (:db change) db) key-maps nil sync?))
                        (update :writes #(into (vec (:writes change)) %))))))))
