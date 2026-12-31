@@ -142,6 +142,16 @@
   "Returns the default index configuration."
   (fn [index-name] index-name))
 
+(defmulti fixed-index-config
+  "The complete create-time index configuration of `index-name` for the
+   configured `index-config`: every default the index applies when a key is
+   absent made explicit. This is what a store header records, so that an
+   absent key and its default are one value everywhere."
+  (fn [index-name _index-config] index-name))
+
+(defmethod fixed-index-config :default [index-name index-config]
+  (merge (default-index-config index-name) index-config))
+
 (defmulti with-storage
   "Return `index` bound to `storage` as a shallow copy sharing the
    (immutable) node tree. Storage is connection-scoped context, not part

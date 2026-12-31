@@ -7,6 +7,7 @@
             [datahike.db :as db]
             [datahike.index.interface :as di]
             [datahike.schema-cache :as sc]
+            [datahike.store-header :as sh]
             [datahike.test.async :refer-macros [deftest-async]]
             [datahike.test.cold-index :as cold]
             [datahike.test.read-parity :as parity]
@@ -68,7 +69,10 @@
                            source [:eavt :aevt :avet])
             [[key schema] stored] (writing/db->stored source true)]
         (is (not (instance? js/Error (<! (writing/flush-pending-nodes! store false)))))
-        (doseq [[k v] [[key schema] [id stored] [:db stored]]]
+        ;; A store is only read with its header in place; one without is a
+        ;; 0.8 store and refused.
+        (doseq [[k v] [[sh/header-key (sh/make-header (:config source) "test" #{})]
+                       [key schema] [id stored] [:db stored]]]
           (is (not (instance? js/Error (<! (k/assoc store k v {:sync? false}))))))
         (doseq [open [#(d/commit-as-db % id) #(d/branch-as-db % :db)]]
           (cw/evict sc/schema-meta-cache key)

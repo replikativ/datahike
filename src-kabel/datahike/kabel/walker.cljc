@@ -20,6 +20,7 @@
    - Server: pass `datahike-walk-fn` to `konserve-sync`'s `register-store!` `:walk-fn`.
    - Client: pass it (or `make-tiered-walk-fn`) to `perform-walk-sync`."
   (:require [datahike.gc :as gc]
+            [datahike.store-header :as sh]
             [konserve.core :as k]
             [org.replikativ.persistent-sorted-set.arrays :as arrays]
             #?@(:clj [[superv.async :refer [go-try- <?-]]]
@@ -209,6 +210,8 @@
    store whose keys don't fit the guess).
 
    The returned vector always includes:
+   - the store header `[:header]`, when the store has one, ahead of the pointer
+     cells;
    - `:branches` (the set of branch names) — so a subscriber knows every branch
      EXISTS via `(d/branches conn)` even when it didn't sync that branch's nodes.
    And for each IN-SCOPE branch:
@@ -235,7 +238,17 @@
        opts)"
   [store opts]
   (go-try-
-   (let [;; Read the branch set, falling back to {:db} if absent so a
+   (let [;; The store header is read and checked BEFORE any head is read: a
+         ;; walker that does not know the store's format must not walk it.
+         ;; A store without one is walked only if it holds nothing yet, or as
+         ;; a 0.8 store under the internal legacy opt-in.
+         header (<?- (sh/read-header store {:sync? false}))
+         _ (if header
+             (sh/check-header! header)
+             (when (and (<?- (sh/legacy-store? store nil {:sync? false}))
+                        (not (sh/legacy-store-allowed?)))
+               (throw (sh/legacy-store-error nil))))
+         ;; Read the branch set, falling back to {:db} if absent so a
          ;; fresh store still walks trunk before `:branches` has ever
          ;; been initialized.
          all-branches (or (<?- (k/get store :branches))
@@ -256,6 +269,10 @@
              (let [addrs (<?- (walk-stored-db-async store stored-db))]
                (swap! nodes into addrs)))
            (recur (next bs)))))
+     ;; The store header travels with the nodes, ahead of every head, so a
+     ;; replica is a store a plain `connect` can check (0.9 format).
+     (when header
+       (swap! nodes conj sh/header-key))
      ;; Reachable index nodes FIRST, mutable pointer cells LAST: `:branches` (the
      ;; branch-name set, so a subscriber learns every branch EXISTS even when it
      ;; didn't sync that branch's nodes) and then each in-scope branch HEAD. A head

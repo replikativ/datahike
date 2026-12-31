@@ -182,6 +182,22 @@
                                (catch Exception e (:type (ex-data e))))))
           (is (= conn (#'routes/reused! nil conn))))))))
 
+(deftest a-uri-connect-through-the-route-supplies-only-the-store
+  ;; The route used to load the URI's config before handing it to the API,
+  ;; turning every default into a setting the client "supplied".
+  (let [uri (str "datahike:mem://route-uri-" (random-uuid))
+        store (:store (#'routes/client-config {} uri))
+        cfg {:store store :keep-history? false :schema-flexibility :read}]
+    (is (= [:store] (keys (#'routes/client-config {} uri))))
+    (d/create-database cfg)
+    (try
+      (let [conn (d/connect (#'routes/client-config {} uri))]
+        (try
+          (is (false? (get-in @conn [:config :keep-history?])))
+          (is (= :read (get-in @conn [:config :schema-flexibility])))
+          (finally (d/release conn))))
+      (finally (d/delete-database cfg)))))
+
 (deftest legacy-destination-checks
   (testing "a legacy catalog marker says nothing about the location"
     (let [id (random-uuid)
@@ -474,3 +490,26 @@
       (is (not (str/includes? text "url-secret")))
       (is (contains? (:remotes (ex-data e)) {:backend :datahike-server :url "https://a.invalid"}))
       (is (not (contains-password? (ex-data e)))))))
+
+(deftest internal-connect-options-through-the-route-are-ignored
+  ;; The route hands the caller's options on to `connect`; Datahike's
+  ;; internal option keys among them must not select anything.
+  (let [cfg {:store {:backend :memory :id (random-uuid)} :keep-history? false
+             :allow-index-backfill? true}
+        bare {:store (:store cfg)}
+        handler (#'routes/generic-handler {} (#'routes/new-state (atom {})) :connect false #'d/connect)
+        connect (fn [config opts]
+                  (handler {:parameters {:body [config opts]} :headers {} :params {}
+                            :request-method :post}))]
+    (d/create-database cfg)
+    (try
+      (testing "no option adopts the head's configuration"
+        (let [resp (connect bare {:datahike.connector/adopt-stored-config? true})]
+          (is (= 500 (:status resp)))
+          (is (= :config-does-not-match-stored-db (get-in resp [:body :ex-data :type])))))
+      (testing "what the caller supplied cannot be injected"
+        (let [resp (connect (assoc bare :keep-history? true :allow-index-backfill? true)
+                            {:datahike.store-header/supplied {}})]
+          (is (= 500 (:status resp)))
+          (is (= :datahike.store/header-settings-mismatch (get-in resp [:body :ex-data :error])))))
+      (finally (d/delete-database cfg)))))

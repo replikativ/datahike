@@ -1,5 +1,5 @@
 (ns datahike.kabel.subscription-test
-  (:require [clojure.test :refer [deftest is]]
+  (:require [clojure.test :refer [deftest is testing]]
             [clojure.core.async :as a]
             [datahike.kabel.subscription :as sub]
             [kabel.pubsub :as pubsub]
@@ -230,3 +230,58 @@
              (let [op (take! started)]
                (head! op {:commit :fresh}) (drain! op)
                (is (= :ready (:status (take! retry))))))))))))
+
+(deftest an-unanswered-header-fetch-releases-the-gate-on-timeout
+  (fixture
+   (fn [{:keys [controller started]}]
+     (let [late (a/promise-chan)
+           answers (atom [late (a/go {:header :current})]) ; the first answers late
+           calls (atom []) applied (atom [])
+           controller (assoc controller
+                             :fetch-header (fn [timeout-ms]
+                                             (swap! calls conj timeout-ms)
+                                             (let [answer (first @answers)] (swap! answers rest) answer))
+                             :apply-header! #(swap! applied conj %))]
+       (is (= :kabel-handshake-timeout
+              (:type (ex-data (take! (sub/subscribe! controller {:epoch 1 :handshake-timeout-ms 200}))))))
+       (sub/subscribe! controller {:epoch 2 :handshake-timeout-ms 1000})
+       (is (some? (take! started)) "a later epoch subscribes: the gate was released")
+       (is (= [200 1000] @calls) "the fetch is bounded by the operation's timeout")
+       (testing "a late answer to the abandoned fetch is not applied"
+         (a/put! late {:error (ex-info "Refused late" {})})
+         (Thread/sleep 100)
+         (is (= [{:header :current}] @applied)))))))
+
+(deftest close-during-the-header-fetch-proceeds
+  (fixture
+   (fn [{:keys [controller started]}]
+     (let [fetching (a/promise-chan) answer (a/promise-chan) applied (atom [])
+           controller (assoc controller
+                             :fetch-header (fn [_] (a/put! fetching true) answer)
+                             :apply-header! #(swap! applied conj %))
+           result (sub/subscribe! controller {:epoch 1 :handshake-timeout-ms 60000})]
+       (take! fetching)
+       (is (true? (take! (sub/close! controller))) "close! does not wait for the server's header")
+       (is (= :datahike.kabel/sync-cancelled (:type (ex-data (take! result)))))
+       (a/put! answer {:header :late})
+       (Thread/sleep 100)
+       (is (empty? @applied) "the answer arriving after close! is dropped")
+       (is (nil? (a/poll! started)) "nothing was subscribed")))))
+
+(deftest a-superseded-strategy-never-reaches-the-guard
+  (fixture
+   (fn [{:keys [controller started]}]
+     (let [checked (atom [])
+           controller (assoc controller :check-key! (fn [key value] (swap! checked conj [key value]) true))]
+       (sub/subscribe! controller {:epoch 1 :handshake-timeout-ms 1000})
+       (let [old-op (take! started)]
+         (sub/subscribe! controller {:epoch 2 :handshake-timeout-ms 1000})
+         (let [new-op (take! started)]
+           (testing "a superseded generation's strategy, still installed, delivers keys"
+             ((get-in old-op [:strategy :opts :on-key-update]) [:header] {:epoch 9} :assoc)
+             (head! old-op {:conflicting true})
+             (is (empty? @checked) "neither the header key nor the head reached the guard"))
+           (testing "the current generation's keys do"
+             ((get-in new-op [:strategy :opts :on-key-update]) [:header] {:epoch 0} :assoc)
+             (head! new-op {:max-tx 1})
+             (is (= [[[:header] {:epoch 0}] [:db {:max-tx 1}]] @checked)))))))))

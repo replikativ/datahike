@@ -13,6 +13,8 @@
             [datahike.kabel.subscription :as subscription]
             [datahike.kabel.cleanup :as cleanup]
             [datahike.store :as ds]
+            [datahike.store-header :as sh]
+            [kabel.remote :as remote]
             [datahike.writer :as w]
             [datahike.writing :as dw]
             [kabel.pubsub :as pubsub]
@@ -21,8 +23,8 @@
             [konserve.core :as k]
             [konserve.store :as ks]
             [konserve.tiered :as kt]
-            #?(:clj [clojure.core.async :refer [promise-chan put! alts! timeout]]
-               :cljs [clojure.core.async :refer [promise-chan put! alts! timeout] :include-macros true])
+            #?(:clj [clojure.core.async :refer [go promise-chan put! alts! timeout]]
+               :cljs [clojure.core.async :refer [go promise-chan put! alts! timeout] :include-macros true])
             #?(:clj [superv.async :refer [go-try- <?-]]
                :cljs [superv.async :refer [go-try- <?-] :include-macros true])
             #?(:clj [replikativ.logging :as log]
@@ -88,6 +90,73 @@
        result))))
 
 ;; =============================================================================
+;; Store header
+;; =============================================================================
+
+(defn fetch-remote-header
+  "The server's store header, fetched and checked BEFORE anything of the store
+   is synchronized or decoded: a replica of a format or capability this
+   process does not understand is refused up front. Bounded by `timeout-ms`:
+   kabel bounds reaching a remote server and its reply only when asked, and
+   not at all when `peer-id` is the local peer (it then runs the handler
+   directly), so the whole operation is bounded too, a moment later, to let
+   kabel's own timeout report first where it applies. Changes no shared
+   state."
+  [local-peer peer-id store-id timeout-ms]
+  (go-try-
+   (let [call (remote/invoke local-peer peer-id 'datahike.kabel/store-header
+                             {:store-id store-id} {:timeout-ms timeout-ms})
+         [header port] (alts! [call (timeout (+ timeout-ms 1000))])]
+     (when-not (= port call)
+       (throw (ex-info "The server's store header did not arrive in time."
+                       {:type :kabel-handshake-timeout
+                        :error :datahike.kabel/header-timeout
+                        :store-id store-id :timeout-ms timeout-ms})))
+     (when (instance? #?(:clj Throwable :cljs js/Error) header)
+       (throw header))
+     (when-not header
+       (throw (ex-info "The server sent no store header."
+                       {:error :datahike.store/no-header :store-id store-id})))
+     (sh/check-header! header))))
+
+(defn- header-guard
+  "What a replica knows about its store's header: the checked header, and the
+   first refusal, which is final for this connection (reconnect)."
+  [header]
+  (atom {:header header :error nil}))
+
+(defn- refuse! [guard e]
+  (swap! guard update :error #(or % e))
+  (log/error :datahike.kabel/replica-header-refused {:error (ex-message e)})
+  false)
+
+(defn- guard-admits?
+  "Check one synchronized `key`/`value` against `guard`. A new header must be
+   readable and not have raised its epoch; a branch head must agree with the
+   header's create-time settings. True only for a head that may be published."
+  [guard key value branch]
+  (try
+    (cond
+      (:error @guard) false
+
+      (= key sh/header-key)
+      (let [h (sh/check-unchanged! (:header @guard) (sh/check-header! value))]
+        (swap! guard assoc :header h)
+        false)
+
+      (= key branch)
+      (do (sh/check-head-settings! (:header @guard) (:config value))
+          true)
+
+      :else false)
+    (catch #?(:clj Exception :cljs :default) e
+      (refuse! guard e))))
+
+(defn- assert-guard! [guard]
+  (when-let [e (:error @guard)]
+    (throw e)))
+
+;; =============================================================================
 ;; Connection
 ;; =============================================================================
 
@@ -117,9 +186,13 @@
    network sync. Caller must take from the channel to get the connection."
   [raw-config opts]
   (log/info "connect-kabel called" {:store-backend (get-in raw-config [:store :backend])
-                                    :opts opts})
+                                    :opts (sh/without-internal-opts opts)})
   (go-try-
-   (let [config (dissoc (dc/load-config raw-config) :initial-tx :remote-peer :name)
+   (let [;; What the caller supplied, as `datahike.connector/connect` captured
+         ;; it before loading; `raw-config` itself when called directly.
+         supplied (get opts sh/supplied-key (sh/supplied-settings raw-config))
+         opts (sh/without-internal-opts opts)
+         config (dissoc (dc/load-config raw-config) :initial-tx :remote-peer :name)
          conn-id [(ds/store-identity (:store config)) (or (:branch config) :db)]
          lease (reserve-connection! conn-id)
          ;; What this connect has set up so far, for a failure to undo.
@@ -135,6 +208,7 @@
          ;; Extract store UUID for kabel topic from store config
              store-id (:id store-config)
              {:keys [peer-id local-peer]} (:writer config)
+             handshake-timeout-ms (or (:handshake-timeout-ms opts) 120000)
              is-tiered? (= :tiered (:backend store-config))
              _ (log/trace "Connecting via KabelWriter" {:store-id store-id
                                                         :peer-id peer-id
@@ -146,10 +220,15 @@
                  (log/raise "KabelWriter requires :local-peer in writer config"
                             {:type :kabel-missing-local-peer
                              :config (:writer config)}))
+             _ (when-not peer-id
+                 (log/raise "KabelWriter requires :peer-id in writer config"
+                            {:type :kabel-missing-peer-id
+                             :config (:writer config)}))
              _ (when-not store-id
                  (log/raise "KabelWriter requires :id in store config"
                             {:type :kabel-missing-store-id
                              :store-config store-config}))
+             _ (sh/check-branch-name! branch)
 
           ;; `:populate-on-connect? false` is REFUSED rather than ignored, and
           ;; before the store is created or opened, so a refused connect leaves
@@ -169,6 +248,16 @@
                                       "handshake depends on. Remove the option.")
                                  {:type :store/tiered-populate-required :writer :kabel})))
 
+          ;; 0. The server's store header, checked before anything of the store
+          ;; is opened, synchronized or decoded. Its create-time settings are
+          ;; the authority for this replica's config, as for a local connect.
+             remote-header (<?- (fetch-remote-header local-peer peer-id store-id
+                                                     handshake-timeout-ms))
+             guard (header-guard remote-header)
+             ;; only the settings the caller supplied can conflict; the
+             ;; defaults config loading filled in are replaced by the header's
+             config (sh/adopt-settings config supplied remote-header)
+
           ;; 1. Create or connect to store with Datahike handlers
           ;; For initial connection, store may not exist yet (create-store)
           ;; For reconnection after release, store exists (connect-store)
@@ -185,6 +274,13 @@
                                                                :backend (:backend store-config)
                                                                :id (:id store-config)}))
              _ (swap! opened assoc :store raw-store :store-config store-config)
+          ;; A warm local cache keeps the header it last synchronized, in its
+          ;; authoritative tier. It must be readable too before any cached head
+          ;; is walked; the server's header stays the one this replica follows.
+             local-header (<?- (sh/read-header raw-store opts))
+             _ (when local-header (sh/check-header! local-header))
+             ;; The handle `opened` releases stays the one konserve returned.
+             raw-store (sh/mark-opened raw-store remote-header)
              store (ds/add-cache-and-handlers raw-store config)
              _ (swap! opened assoc :store store :store-config store-config)
              _ (log/trace "Store ready, adding handlers...")
@@ -227,7 +323,7 @@
           ;; Replace server config with client config in cached value
              cached-stored-db (when is-tiered?
                                 (when-let [cached (<?- (k/get store branch))]
-                                  (assoc cached :config config)))
+                                  (assoc (sh/check-head! store cached) :config config)))
              _ (when cached-stored-db
                  (log/trace "Found cached branch key" {:branch branch
                                                        :max-tx (:max-tx cached-stored-db)}))
@@ -258,7 +354,8 @@
                                 :on-key-update
                                 (fn [key value _op]
                                   (with-initial-lock initial-active? (fn []
-                                                                       (when (and @initial-active? (= key branch))
+                                                                       (when (and @initial-active?
+                                                                                  (guard-admits? guard key value branch))
                                ;; Replace server config with client config in synced stored-db
                                ;; The server's stored-db contains :backend :file which doesn't exist in browser
                                                                          (let [value-with-client-config (assoc value :config config)]
@@ -319,12 +416,14 @@
          ;; Bounded: a handshake the server retired (kabel logs
          ;; :pubsub/subscription-retired-before-ready) never completes, and a
          ;; connect must fail then, not wait forever.
-             handshake-timeout-ms (or (:handshake-timeout-ms opts) 120000)
              [_ port] (alts! [handshake-complete-ch (timeout handshake-timeout-ms)])
              _ (when (not= port handshake-complete-ch)
                  (log/raise "KabelWriter store handshake did not complete in time"
                             {:type :kabel-handshake-timeout :store-id store-id :branch branch
                              :timeout-ms handshake-timeout-ms}))
+          ;; A header or head the guard refused during the handshake ends the
+          ;; connect here, before any db is built.
+             _ (assert-guard! guard)
              stored-db (or @stored-db-atom
                            (log/raise "Handshake drained but no :db head is present"
                                       {:type :kabel-no-head :store-id store-id :branch branch}))
@@ -384,7 +483,29 @@
                :walk-fn (fn [store opts]
                           (go-try-
                            (vec (remove #{branch} (<?- ((branch-walk-fn branch) store opts))))))
-               :publish! #(kw/on-db-sync! conn (assoc % :config config))})
+               ;; A resubscription fetches and checks the server's header again
+               ;; first; it must not have raised its epoch.
+               ;; The fetch is pure; the guard changes only in
+               ;; `:apply-header!`, which the controller calls while the
+               ;; resubscription is still current.
+               :fetch-header (fn [timeout-ms]
+                               (go
+                                 (try {:header (<?- (fetch-remote-header local-peer peer-id store-id
+                                                                         timeout-ms))}
+                                      (catch #?(:clj Throwable :cljs :default) e
+                                        {:error e}))))
+               :apply-header! (fn [{:keys [header error]}]
+                                (assert-guard! guard)
+                                (when error (throw error))
+                                (try (sh/check-unchanged! (:header @guard) header)
+                                     (catch #?(:clj Exception :cljs :default) e
+                                       (refuse! guard e)
+                                       (throw e)))
+                                (swap! guard assoc :header header))
+               :check-key! (fn [key value] (guard-admits? guard key value branch))
+               :publish! (fn [head]
+                           (assert-guard! guard)
+                           (kw/on-db-sync! conn (assoc head :config config)))})
              writer (assoc (w/create-writer writer-config conn)
                            :sync-subscription sync-controller
                            :sync-close! #(subscription/close! sync-controller))

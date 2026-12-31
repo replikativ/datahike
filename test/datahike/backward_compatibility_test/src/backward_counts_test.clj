@@ -22,6 +22,14 @@
                        {:db/ident :v :db/valueType :db.type/string
                         :db/cardinality :db.cardinality/one :db/index true}]})
 
+(defn- reading-released-stores
+  "Run `f` with the internal opt-in that lets this code open stores written by
+   a released 0.8 Datahike: 0.9 refuses them otherwise. Resolved at run time,
+   so this file still loads under the released code that writes the fixtures."
+  [f]
+  (with-bindings {(requiring-resolve 'datahike.store-header/*open-legacy-stores*) true}
+    (f)))
+
 (def batches 12)
 (def batch-size 300)
 
@@ -43,7 +51,12 @@
 (defn- total [f census]
   (reduce + (map f (vals (:indices census)))))
 
-(defn verify-current [_]
+(declare verify-current*)
+
+(defn verify-current [opts]
+  (reading-released-stores #(verify-current* opts)))
+
+(defn- verify-current* [_]
   (let [census (requiring-resolve 'datahike.index.recount/census)
         recount! (requiring-resolve 'datahike.index.recount/recount!)
         q '[:find (count ?e) . :where [?e :k ?k] [(< ?k 1000)] [?e :v "x7"]]

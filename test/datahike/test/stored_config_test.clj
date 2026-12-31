@@ -163,8 +163,8 @@
       (is (= :config-does-not-match-stored-db
              (try (d/connect (assoc cfg :keep-history? false)) nil
                   (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))))
-    (testing "a conflicting create-time-fixed index setting is refused"
-      (is (= :create-time-fixed-index-config-mismatch
+    (testing "a conflicting create-time-fixed index setting is refused, by the store header"
+      (is (= :config-does-not-match-stored-db
              (try (d/connect (assoc cfg :index-config {:branching-factor 128})) nil
                   (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))))
     (testing "an unspecified create-time-fixed setting is adopted"

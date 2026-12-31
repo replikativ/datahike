@@ -986,6 +986,12 @@
 (defmethod di/konserve-backend :datahike.index/persistent-set [_index-name store]
   store)
 
+(defmethod di/fixed-index-config :datahike.index/persistent-set [_index-name index-config]
+  ;; the fallbacks `add-konserve-handlers` applies, made explicit
+  (merge {:branching-factor DEFAULT_BRANCHING_FACTOR
+          :diff-buf-size 0}
+         index-config))
+
 (defmethod di/default-index-config :datahike.index/persistent-set [_index-name]
   ;; branching-factor and diff-buf-size are NOT defaulted into the stored config — they're read with
   ;; fallbacks (DEFAULT_BRANCHING_FACTOR / 0) in add-konserve-handlers, so an unset config stays {}
