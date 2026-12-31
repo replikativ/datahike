@@ -9,6 +9,7 @@
    [clojure.string :as str]
    [clojure.test :refer [deftest is testing]]
    [datahike.api :as d]
+   [datahike.db.utils :as dbu]
    [datahike.query :as q])
   (:import [java.util Date UUID]))
 
@@ -662,3 +663,28 @@
                 (is (= (set legacy) (set planner)) "engines agree"))))
           (finally (d/release conn))))
       (finally (d/delete-database cfg)))))
+
+(deftest an-entity-bound-by-in-reads-only-its-own-history
+  (testing "the plan names an index for a variable entity; once `:in` binds it,
+            the scan of that index is as narrow as the entity"
+    (let [cfg (fresh-cfg)]
+      (d/create-database cfg)
+      (try
+        (let [conn (d/connect cfg)]
+          (try
+            (d/transact conn [{:db/ident :p :db/valueType :db.type/long
+                               :db/cardinality :db.cardinality/one}])
+            (d/transact conn (mapv (fn [i] {:db/id (+ 1000 i) :p i}) (range 500)))
+            (d/transact conn [{:db/id 1200 :p 0}])
+            (let [read (atom 0)
+                  merge-trees dbu/distinct-datoms
+                  ask (fn [db] (binding [q/*disable-planner* false]
+                                 (d/q '[:find ?v ?op :in $ ?e :where [?e :p ?v _ ?op]] db 1200)))]
+              (is (= #{[200 true] [200 false] [0 true]} (ask (d/history @conn))))
+              (with-redefs [dbu/distinct-datoms (fn [db index current history]
+                                                  (swap! read + (count current) (count history))
+                                                  (merge-trees db index current history))]
+                (is (= #{[200 true]} (ask (d/as-of @conn (dec (:max-tx @conn)))))))
+              (is (<= 1 @read 20) (str "datoms read: " @read)))
+            (finally (d/release conn))))
+        (finally (d/delete-database cfg))))))

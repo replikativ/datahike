@@ -6,6 +6,7 @@
    #?(:cljs [is.simm.partial-cps.sequence :as ps :include-macros true])
    [clojure.walk :refer [postwalk]]
    #?(:clj [clojure.pprint :as pp])
+   [datahike.array :as arr]
    [datahike.config :as dc]
    [datahike.constants :as c :refer [ue0 e0 tx0 utx0 emax txmax system-schema]]
    [datahike.datom :as dd :refer [datom datom-tx datom-added]]
@@ -206,17 +207,18 @@
               ambiguous (volatile! nil)
               surviving (reduce (fn [cur ^Datom d]
                                   (if (datom-added d)
-                                    (assoc cur (.-v d) d)
-                                    (let [^Datom prev (get cur (.-v d))]
+                                    (assoc cur (arr/value-key (.-v d)) d)
+                                    (let [k (arr/value-key (.-v d))
+                                          ^Datom prev (get cur k)]
                                       (when (and prev (= (datom-tx prev) (datom-tx d)))
                                         (vswap! ambiguous conj prev))
-                                      (dissoc cur (.-v d)))))
+                                      (dissoc cur k))))
                                 {}
                                 ordered)
               ambiguous @ambiguous
               revived (when ambiguous
                         (reduce (fn [m ^Datom d]
-                                  (if (live? db d) (assoc m (.-v d) d) m))
+                                  (if (live? db d) (assoc m (arr/value-key (.-v d)) d) m))
                                 {} ambiguous))]
           (vals (if revived (merge surviving revived) surviving)))
        ;; Cardinality-one, same rule but PER VALUE. The group is keyed by
@@ -226,10 +228,10 @@
        ;; VALUE may be suppressed by it.
         (let [last-ea-tx (apply max (map datom-tx datoms))
               at-last (filter #(= last-ea-tx (datom-tx %)) datoms)
-              retracted-at-last (set (map #(.-v ^Datom %) (remove datom-added at-last)))
+              retracted-at-last (set (map #(arr/value-key (.-v ^Datom %)) (remove datom-added at-last)))
               added-at-last (filter datom-added at-last)
              ;; an assertion whose own value was not retracted in the same tx
-              survivor (first (remove #(contains? retracted-at-last (.-v ^Datom %))
+              survivor (first (remove #(contains? retracted-at-last (arr/value-key (.-v ^Datom %)))
                                       added-at-last))]
           (if survivor
             [survivor]
