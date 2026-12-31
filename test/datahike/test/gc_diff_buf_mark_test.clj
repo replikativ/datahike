@@ -60,13 +60,13 @@
                     pin (roots/pin! old {:ttl-ms nil} {:sync? true})
                     old-values (d/q '[:find ?e ?n :where [?e :n ?n]] old)
                     old-t (:max-tx old)]
-                (v/branch! conn :db :retained)
+                (v/branch! conn :main :retained)
                 (doseq [round (range 8)]
                   (d/transact conn (mapv (fn [j] {:db/id (nth ids (mod (+ (* round 17) (* j 7)) 600))
                                                   :n (+ 10000 (* round 32) j)}) (range 32))))
                 (d/transact conn (mapv #(vector :db/retractEntity %) (take 20 (drop 10 ids))))
                 (let [expected (d/q '[:find ?e ?n :where [?e :n ?n]] @conn)]
-                  (doseq [branch [:db :retained]
+                  (doseq [branch [:main :retained]
                           {:keys [oracle marked]} (record-marks store (k/get store branch nil {:sync? true}))]
                     (is (= oracle marked)))
                   (is (= 580 (count expected)))

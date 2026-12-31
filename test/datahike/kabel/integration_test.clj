@@ -485,7 +485,7 @@
             (is (= head (d/commit-id (:db-after result))))
             (is (re-find #"no longer at the expected commit" (str (ex-message stale))))
             (is (= head (d/commit-id @server-conn) (d/commit-id @client-conn)))))
-        (branch! server-conn :db :feature)
+        (branch! server-conn :main :feature)
         (let [feature-conn (d/connect (assoc server-config :branch :feature))]
           (try
             (d/transact feature-conn [{:person/name "Feature" :person/age 1}])
@@ -767,8 +767,8 @@
       (println "\n=== Files in backend after first connection: ===")
       (doseq [f (sort (.listFiles (java.io.File. client-backend-path)))]
         (println "  " (.getName f) " - " (.length f) " bytes"))
-      ;; Also check what :db key hashes to
-      (println "  :db hashes to:" (str (hasch/uuid :db) ".ksv"))
+      ;; Also check what :main key hashes to
+      (println "  :main hashes to:" (str (hasch/uuid :main) ".ksv"))
       (println "=================================================\n")
 
       ;; =====================================================================
@@ -919,7 +919,7 @@
                                      (catch Throwable e e)))]
             (is (instance? Throwable result))
             (is (= :invalid-create-branch (:type (ex-data result))))
-            (is (nil? (handlers/get-connection-for-store store-id :db)) "nothing was registered")))
+            (is (nil? (handlers/get-connection-for-store store-id :main)) "nothing was registered")))
         (testing "a remote create omitting :keep-history? gets the local create's default"
           ;; one non-default setting, the rest omitted
           (is (:success (within 60000 "remote create-database"
@@ -1001,7 +1001,7 @@
           _ (d/transact server-conn [{:person/name "Trunk" :person/age 1}])
 
           ;; FORK BEFORE the client connects → exercises the handshake walker
-          _ (branch! server-conn :db :pre-fork)
+          _ (branch! server-conn :main :pre-fork)
           pre-conn (d/connect (assoc server-config :branch :pre-fork))
           _ (d/transact pre-conn [{:person/name "PreFork" :person/age 10}])
 
@@ -1040,7 +1040,7 @@
           (release pre)))
 
       (testing "INCREMENTAL: a fork created AFTER connect propagates (key-sort root-last gate)"
-        (branch! server-conn :db :post-fork)
+        (branch! server-conn :main :post-fork)
         (let [post-conn (d/connect (assoc server-config :branch :post-fork))]
           (d/transact post-conn [{:person/name "PostFork" :person/age 20}]))
         (is (await-key client-store :post-fork 8000) ":post-fork head synced incrementally")

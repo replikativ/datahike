@@ -55,7 +55,7 @@
                             :index-config {}
                             :schema-flexibility :write
                             :crypto-hash? false
-                            :branch :db
+                            :branch :main
                             :writer c/self-writer
                             :search-cache-size c/*default-search-cache-size*
                             :store-cache-size c/*default-store-cache-size*}]

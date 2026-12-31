@@ -129,7 +129,7 @@ Refactor Datahike's store identity system to use konserve's UUID-based `:id` fie
 (store-identity config) ;; => #uuid "550e8400-..."
 
 ;; Connection ID = [store-id branch]
-[#uuid "550e8400-..." :db]
+[#uuid "550e8400-..." :main]
 ```
 
 **Rationale:**
@@ -416,7 +416,7 @@ store-topic store-id  ;; Not (keyword (str store-id))
             (throw (ex-info "Store :id is required" ...)))
 
         ;; Load stored-db from konserve
-        stored-db (<?- (k/get store :db))
+        stored-db (<?- (k/get store :main))
         stored-config (:config stored-db)
 
         ;; Merge user :id into stored config if missing

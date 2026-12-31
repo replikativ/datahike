@@ -104,7 +104,7 @@
           orig k/get]
       (try
         (let [e (with-redefs [k/get (fn [store key & more]
-                                      (if (and (= key :db) (in-capture?))
+                                      (if (and (= key :main) (in-capture?))
                                         (closed-chan)
                                         (apply orig store key more)))]
                   (gc-error conn))]

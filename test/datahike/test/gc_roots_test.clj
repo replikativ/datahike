@@ -207,7 +207,7 @@
     (let [[conn c] (fresh-conn (name kind))]
       (try
         (d/transact conn [{:name "main" :n 0}])
-        (d/branch! conn :db :side)
+        (d/branch! conn :main :side)
         (let [side (d/connect (assoc c :branch :side))]
           (d/transact side [{:name "side-1" :n 1}])
           (let [x1 (get-in (d/db side) [:meta :datahike/commit-id])]

@@ -421,10 +421,10 @@ async function testVersioningAndGc() {
     throw new Error('gcStorage should return an array of reclaimed store keys');
   }
 
-  await d.branch(conn, ':db', ':feature');
+  await d.branch(conn, ':main', ':feature');
   const names = await d.branches(conn);
-  if (!names.includes(':db') || !names.includes(':feature')) {
-    throw new Error(`Expected :db and :feature branches, got ${names}`);
+  if (!names.includes(':main') || !names.includes(':feature')) {
+    throw new Error(`Expected :main and :feature branches, got ${names}`);
   }
 
   const featureDb = await d.branchAsDb(conn, ':feature');

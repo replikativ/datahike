@@ -446,7 +446,7 @@ that moved would silently change what the merge means.
 Branch lifecycle operations use the same store capability directly. Creating a
 branch conditionally publishes its head; creating, deleting or forcing a branch
 updates the shared `:branches` GC whitelist with a CAS loop; and database
-creation conditionally claims the initial `:db` head. Stores without revisions
+creation conditionally claims the initial `:main` head. Stores without revisions
 retain the historical best-effort behavior. `force-branch!` remains a deliberate
 reset operation: it retries until its overwrite can be linearized, so use it as
 exclusive administration rather than ordinary application traffic.
@@ -483,7 +483,7 @@ Access specific database branches (git-like versioning):
 
 ```clojure
 {:store {:backend :file :path "/var/db"}
- :branch :staging}  ;; Default branch is :db
+ :branch :staging}  ;; Default branch is :main
 ```
 
 Create and merge branches for testing, staging, or experiments. See [Versioning](./versioning.md) for the branching API.
@@ -538,7 +538,7 @@ Convenient for testing or deploying databases with predefined schema.
  :writer {:backend :datahike-server
           :url "http://writer.example.com:4444"
           :token "secure-token"}
- :branch :db}
+ :branch :main}
 ```
 
 ## Migration and Compatibility

@@ -64,13 +64,13 @@
 
 (deftest connection-samples-omit-reservations-and-preserve-branches
   (let [samples (dhm/connection-samples
-                 (atom {[test-id :db]           {:conn ::db :count 3}
+                 (atom {[test-id :main]           {:conn ::db :count 3}
                         [test-id :tenant/audit] {:conn ::audit :count 1}
-                        [(random-uuid) :db]      {:conn nil :count 0}}))]
+                        [(random-uuid) :main]      {:conn nil :count 0}}))]
     (is (= #{{:name   :datahike_connections
               :type   :gauge
               :help   "Connection leases held in this process, by database and branch."
-              :labels {:database (str test-id) :branch "db"}
+              :labels {:database (str test-id) :branch "main"}
               :value  3}
              {:name   :datahike_connections
               :type   :gauge
@@ -81,7 +81,7 @@
 
 #?(:clj
    (deftest runtime-snapshot-uses-only-live-state-and-the-metrics-snapshot
-     (let [connections (atom {[test-id :db]
+     (let [connections (atom {[test-id :main]
                               {:conn {:wrapped-atom (atom {:max-tx 42})}
                                :count 2}})
            snapshot {:datahike_query_sample_every
@@ -117,7 +117,7 @@
               (:node status)))
        (is (= {:loaded? true
                :leases 2
-               :branches ["db"]
+               :branches ["main"]
                :basis-t 42
                :transactions 3
                :transacted-datoms 7
@@ -128,7 +128,7 @@
 
 #?(:clj
    (deftest a-real-transaction-records-the-durable-result
-     (let [config (assoc test-config :branch :db)]
+     (let [config (assoc test-config :branch :main)]
        (when (d/database-exists? config)
          (d/delete-database config))
        (d/create-database config)
@@ -139,7 +139,7 @@
            (fresh-registry!)
            (let [report   (d/transact conn [{:name "Ada"} {:name "Grace"}])
                  expected (count (:tx-data report))
-                 labels   {:database (str test-id) :branch "db"}
+                 labels   {:database (str test-id) :branch "main"}
                  snapshot (metrics/snapshot)]
              (is (= 1 (get-in snapshot [:datahike_commit_seconds :series labels :count])))
              (is (= 1 (get-in snapshot [:datahike_transactions_total :series labels])))
@@ -152,7 +152,7 @@
 #?(:clj
    (deftest queries-report-result-and-plan-cache-dispositions
      (let [config (-> test-config
-                      (assoc :branch :db)
+                      (assoc :branch :main)
                       (assoc-in [:store :id] (random-uuid)))]
        (when (d/database-exists? config)
          (d/delete-database config))

@@ -121,12 +121,12 @@
       (ks/delete-store (get-in c [:store :frontend-config]))
       (let [conn (d/connect c)
             {:keys [frontend-store backend-store]} (:store @conn)
-            head (k/get backend-store :db nil {:sync? true})]
+            head (k/get backend-store :main nil {:sync? true})]
         (try
-          (k/dissoc frontend-store :db {:sync? true})
+          (k/dissoc frontend-store :main {:sync? true})
           (<?? S (d/gc-storage conn (java.util.Date.)))
           (Thread/sleep 200)
-          (is (contains? #{nil head} (k/get frontend-store :db nil {:sync? true}))
+          (is (contains? #{nil head} (k/get frontend-store :main nil {:sync? true}))
               "the frontend holds the whole branch head or nothing")
           (finally (d/release conn))))
       (let [conn (d/connect c)]

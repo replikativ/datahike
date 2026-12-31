@@ -43,7 +43,7 @@
               "no record persisted under the head cid")
           (is (nil? (k/get store parent nil {:sync? true}))
               "no record persisted under the parent cid")
-          (is (= cid (get-in (k/get store :db nil {:sync? true})
+          (is (= cid (get-in (k/get store :main nil {:sync? true})
                              [:meta :datahike/commit-id]))
               "branch head carries the cid"))
         (is (= 5 (d/q '[:find (count ?e) . :where [?e :id _]] @conn)))
@@ -79,7 +79,7 @@
       (d/transact conn schema-tx)
       (d/transact conn [{:id 1 :score 1}])
       (testing "branch! from a branch keyword works without commit records"
-        (v/branch! conn :db :fork)
+        (v/branch! conn :main :fork)
         (let [fork-conn (d/connect (assoc cfg :branch :fork))]
           (is (= 1 (d/q '[:find (count ?e) . :where [?e :id _]] @fork-conn)))
           (d/transact fork-conn [{:id 2 :score 2}])

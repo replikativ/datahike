@@ -394,8 +394,8 @@ The JavaScript API exposes Datahike's commit graph and branch operations as
 Promises. Branch and merge parent collections are ordinary JavaScript arrays:
 
 ```javascript
-await d.branch(conn, ':db', ':feature');
-const branchNames = await d.branches(conn); // [':db', ':feature']
+await d.branch(conn, ':main', ':feature');
+const branchNames = await d.branches(conn); // [':main', ':feature']
 
 const featureDb = await d.branchAsDb(conn, ':feature');
 const commit = await d.commitId(featureDb); // UUID output is a string

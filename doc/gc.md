@@ -308,7 +308,7 @@ For maximum performance during bulk imports where no concurrent readers exist:
              :max-batch 10000}         ;; Large batch (only for delete fallback)
  :commit-graph? false                 ;; Required: commit records keep old trees
  :crypto-hash? false                  ;; Required for recycling
- :branch :db}                         ;; Single branch only
+ :branch :main}                         ;; Single branch only
 
 ;; Example bulk import
 (let [cfg {:store {:backend :file :path "/data/bulk-import"}
@@ -326,7 +326,7 @@ For maximum performance during bulk imports where no concurrent readers exist:
 **Bulk import best practices:**
 1. Set `:grace-period-ms 0` (no concurrent readers to protect)
 2. Use `:crypto-hash? false` (enables address recycling)
-3. Stay on single branch (`:branch :db`)
+3. Stay on single branch (`:branch :main`)
 4. Increase `:max-batch` for efficiency (only affects delete fallback)
 5. Monitor freed address counts to verify recycling is working
 

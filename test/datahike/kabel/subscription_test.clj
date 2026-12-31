@@ -22,7 +22,7 @@
                                         (a/put! started {:strategy strategy :opts opts})
                                         (a/go {:ok topics})))]
       (let [controller (sub/controller
-                        {:peer :peer :topic :topic :store store :branch :db :walk-fn identity
+                        {:peer :peer :topic :topic :store store :branch :main :walk-fn identity
                          :strategy (get-in @registry [:topic :strategy])
                          :retire-initial! #(reset! retired true)
                          :publish! #(swap! published conj %)
@@ -72,7 +72,7 @@
        (is (= 2 @attempts))))))
 
 (defn- head! [op head]
-  ((get-in op [:strategy :opts :on-key-update]) :db head :assoc))
+  ((get-in op [:strategy :opts :on-key-update]) :main head :assoc))
 
 (defn- drain! [op]
   ((get-in op [:opts :on-handshake-complete]) :topic))
@@ -284,4 +284,4 @@
            (testing "the current generation's keys do"
              ((get-in new-op [:strategy :opts :on-key-update]) [:header] {:epoch 0} :assoc)
              (head! new-op {:max-tx 1})
-             (is (= [[[:header] {:epoch 0}] [:db {:max-tx 1}]] @checked)))))))))
+             (is (= [[[:header] {:epoch 0}] [:main {:max-tx 1}]] @checked)))))))))

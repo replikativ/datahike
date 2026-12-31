@@ -147,7 +147,7 @@
       (d/create-database cfg))
     (let [main (client/connect (assoc cfg :remote-peer remote-peer))]
       (try
-        (client/branch! main :db :feature)
+        (client/branch! main :main :feature)
         (let [branch (client/connect (assoc cfg :branch :feature :remote-peer remote-peer))
               stream (open-stream url store-id {:branch :feature
                                                 :since (:commit-id @branch)})]
@@ -179,7 +179,7 @@
     (let [main (client/connect (assoc cfg :remote-peer remote-peer))]
       (try
         (client/transact main [{:name "a"}])
-        (client/branch! main :db :feature)
+        (client/branch! main :main :feature)
         (let [branch (client/connect (assoc cfg :branch :feature :remote-peer remote-peer))
               target (client/commit-id (:db-after (client/transact branch [{:name "b"}])))
               stream (open-stream url store-id {:since (:commit-id @main)})]

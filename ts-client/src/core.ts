@@ -446,7 +446,7 @@ function connectionParts(conn: Connection): { peer: RemotePeer; store: string; b
     throw new Error("listen requires a remote connection handle.");
   }
   const storeId = decodeValue(conn[rawSymbol], conn[peerSymbol]);
-  const [store, branch = ":db"] = Array.isArray(storeId) ? storeId : [storeId, ":db"];
+  const [store, branch = ":main"] = Array.isArray(storeId) ? storeId : [storeId, ":main"];
   return { peer: conn[peerSymbol]!, store: String(store), branch: String(branch).replace(/^:/, "") };
 }
 

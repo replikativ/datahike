@@ -3,7 +3,8 @@
 
    nREPL remains an arbitrary-code interface; these functions make common
    read-only inspection explicit without pretending to be a security boundary."
-  (:require [datahike.http.system :as system]
+  (:require [datahike.constants :as c]
+            [datahike.http.system :as system]
             [datahike.metrics :as metrics]))
 
 (def ^:dynamic *context* nil)
@@ -35,6 +36,6 @@
   []
   (mapv (fn [[[store-id branch] {:keys [count]}]]
           {:store-id (str store-id)
-           :branch (or branch :db)
+           :branch (or branch c/main-branch)
            :leases (or count 1)})
         @(:connections (context))))

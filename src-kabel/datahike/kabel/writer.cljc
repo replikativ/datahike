@@ -15,6 +15,7 @@
   (:require [datahike.writer :as writer :refer [PWriter]]
             [datahike.writing :as dw]
             [datahike.credentials :as credentials]
+            [datahike.constants :as c]
             [datahike.connections :refer [invalidate-store-connections!]]
             [datahike.store :as dstore]
             [datahike.tools :refer [throwable-promise]]
@@ -232,7 +233,7 @@
 ;; =============================================================================
 
 (defn on-sync-update!
-  "Called by konserve-sync when the :db key is updated.
+  "Called by konserve-sync when the branch head is updated.
    Resolves any pending transactions that are now synced.
 
    Parameters:
@@ -249,7 +250,7 @@
         (put! ch :synced)))))
 
 (defn on-db-sync!
-  "Called by konserve-sync when the :db key is updated.
+  "Called by konserve-sync when the branch head is updated.
    Updates the connection's database and resolves pending transactions.
 
    This is the main sync handler that should be used in the :on-key-update
@@ -316,12 +317,12 @@
    Parameters:
    - peer-id: UUID of the remote peer that owns the database
    - store-id: UUID identifying the store/database (extracted from store :id)
-   - branch: branch whose head the remote writer must advance (default :db)
+   - branch: branch whose head the remote writer must advance (default :main)
    - store-config: Store identity/configuration (registry lifetime is branch-shared)
 
    Returns a KabelWriter instance."
   ([peer-id store-id store-config]
-   (kabel-writer peer-id store-id :db store-config))
+   (kabel-writer peer-id store-id c/main-branch store-config))
   ([peer-id store-id branch store-config]
    (kabel-writer peer-id nil store-id branch store-config))
   ([peer-id local-peer store-id branch store-config]
@@ -345,7 +346,7 @@
   (let [store-id (:id store-config)
         branch (or branch
                    (some-> connection :wrapped-atom deref :config :branch)
-                   :db)]
+                   c/main-branch)]
     (kabel-writer peer-id local-peer store-id branch store-config)))
 
 (defmethod writer/create-database :kabel

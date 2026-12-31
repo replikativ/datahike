@@ -78,7 +78,7 @@
         (testing "and it precedes the mutable pointer cells, so it arrives before the head"
           (is (< (index-of v blob) (index-of v :branches))
               "content-addressed blobs belong with the nodes, ahead of :branches/:db")
-          (is (contains? (set walked) :db) "the branch head is walked")))
+          (is (contains? (set walked) :main) "the branch head is walked")))
       (testing "retract the datom and the blob drops out of the walk"
         (let [eid (d/q '[:find ?e . :where [?e :issue/title "sync me"]] @conn)]
           (<! (d/transact! conn [[:db/retractEntity eid]])))
@@ -86,3 +86,14 @@
             "nothing names it now — no reason to replicate it")))
     (d/release conn)
     #?(:clj (d/delete-database cfg) :cljs (<! (d/delete-database cfg)))))
+
+(deftest-async does-not-walk-a-head-without-a-store-header
+  (let [cfg   {:store {:backend :memory :id (rand-uuid)} :schema-flexibility :read}
+        conn  (<! (fresh-conn cfg))
+        store (:store @conn)]
+    (<! (d/transact! conn [{:name "Ada"}]))
+    (<! (k/dissoc store [:header] {:sync? false}))
+    (<! (k/dissoc store :branches {:sync? false}))
+    (is (= :datahike.store/legacy-format (:type (ex-data (<! (w/datahike-walk-fn store {})))))
+        "the head under :main alone shows that the store is not empty")
+    (d/release conn)))

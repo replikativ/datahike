@@ -46,7 +46,7 @@
   (let [data-id   #uuid "7bea093b-af2e-49a2-a02e-7cf4be87a77b"
         data-conn (connector/conn-from-db {:store ::data-store})
         auth-conn (connector/conn-from-db {:store ::auth-store})
-        connections (atom {[data-id :db] {:conn data-conn :count 1}})
+        connections (atom {[data-id :main] {:conn data-conn :count 1}})
         probed      (atom [])]
     (with-redefs [system/configure
                   #(assoc % system/conn-key auth-conn)
@@ -84,9 +84,9 @@
 (deftest readiness-checks-all-stores-and-hides-failure-details
   (let [healthy-id #uuid "df41d1cc-0ef3-4894-b00f-77334d09c3b0"
         broken-id  #uuid "d5190805-a171-4eb4-83a8-d184f9a82a43"
-        connections (atom {[healthy-id :db] {:conn (connector/conn-from-db {:store ::healthy}) :count 1}
-                           [broken-id :db]  {:conn (connector/conn-from-db {:store ::broken}) :count 1}
-                           [(random-uuid) :db] {:conn nil :count 0}})
+        connections (atom {[healthy-id :main] {:conn (connector/conn-from-db {:store ::healthy}) :count 1}
+                           [broken-id :main]  {:conn (connector/conn-from-db {:store ::broken}) :count 1}
+                           [(random-uuid) :main] {:conn nil :count 0}})
         probed      (atom [])]
     (with-redefs [k/get
                   (fn [store _key _not-found _opts]
@@ -133,7 +133,7 @@
                       :writer (reify writer/PWriter
                                 (-dispatch! [_ _] nil)
                                 (-shutdown [_] nil))})
-        connections (atom {[remote-id :db] {:conn remote-conn :count 1}})]
+        connections (atom {[remote-id :main] {:conn remote-conn :count 1}})]
     (with-redefs [k/get (fn [& _] nil)]
       (let [handler (server/app {:token token :metrics false} connections)]
         (is (= 200 (:status (request handler "/health/ready"))))))))

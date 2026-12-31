@@ -414,7 +414,7 @@
                                      (fn [db & args]
                                        (if (pos? @left)
                                          (do (swap! left dec)
-                                             (throw (ex-info "forced" {:type :konserve/revision-mismatch :key :db})))
+                                             (throw (ex-info "forced" {:type :konserve/revision-mismatch :key :main})))
                                          (apply orig db args)))]
                          (d/transact conn [{:db/id -1 :name "a"}]))]
             (is (map? r) "the caller got a tx-report, not an error")
@@ -441,7 +441,7 @@
                                    (fn [db & args]
                                      (if (pos? @left)
                                        (do (swap! left dec)
-                                           (throw (ex-info "forced" {:type :konserve/revision-mismatch :key :db})))
+                                           (throw (ex-info "forced" {:type :konserve/revision-mismatch :key :main})))
                                        (apply orig db args)))]
                        (->> (range n)
                             (mapv (fn [i] (future (d/transact conn [{:db/id -1 :name (str i)}]))))
@@ -464,7 +464,7 @@
           ;; Exhaust the retries, so every caller must get exactly one error.
           (let [rs (with-redefs [dw/commit!
                                  (fn [& _] (throw (ex-info "forced"
-                                                           {:type :konserve/revision-mismatch :key :db})))]
+                                                           {:type :konserve/revision-mismatch :key :main})))]
                      (->> (range n)
                           (mapv (fn [i] (future (try (d/transact conn [{:db/id -1 :name (str i)}])
                                                      ::committed
@@ -487,7 +487,7 @@
         (try
           (d/transact conn [{:db/id -1 :name "revision"}])
           (let [runtime-db @(:wrapped-atom conn)
-                stored-db  (k/get (:store runtime-db) :db nil {:sync? true})]
+                stored-db  (k/get (:store runtime-db) :main nil {:sync? true})]
             (is (some? (::dw/head-revision runtime-db))
                 "the next commit retains the revision it must fence against")
             (is (nil? (::dw/head-revision stored-db))
@@ -510,7 +510,7 @@
                 r      (with-redefs [dw/commit! (fn [& _]
                                                   (swap! calls inc)
                                                   (throw (ex-info "forced"
-                                                                  {:type :konserve/revision-mismatch :key :db})))]
+                                                                  {:type :konserve/revision-mismatch :key :main})))]
                          (try (d/transact conn [{:db/id -1 :name "x"}]) ::committed
                               (catch Throwable e (ex-data e))))]
             (is (= 1 @calls) "exactly one commit attempt: no replay")
@@ -1175,8 +1175,8 @@
             enforced at all today (fixing that is its own change). Rebinding
             self-writer takes the branch that the eventual fix will take, and
             pins that runtime writer choices must not make the pair mismatch there."
-    (let [conf   {:branch :db :writer {:backend :self :writer-ownership :exclusive}}
-          stored {:branch :db :writer {:backend :self :streaming? false}}]
+    (let [conf   {:branch :main :writer {:backend :self :writer-ownership :exclusive}}
+          stored {:branch :main :writer {:backend :self :streaming? false}}]
       (with-redefs [dc/self-writer conf]
         (is (nil? (dcon/ensure-stored-config-consistency conf stored)))))))
 
@@ -1220,7 +1220,7 @@
                                  (fn [& _]
                                    (swap! calls inc)
                                    (throw (ex-info "forced conflict"
-                                                   {:type :konserve/revision-mismatch :key :db})))]
+                                                   {:type :konserve/revision-mismatch :key :main})))]
                      (let [chs (mapv #(dispatch-tx! conn [{:db/id -1 :name (str %)}]) (range n))]
                        (mapv #(await-ch % 30000) chs)))]
             (is (empty? (filter #{::timed-out} rs))

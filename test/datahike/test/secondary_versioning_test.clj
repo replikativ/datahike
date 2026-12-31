@@ -80,7 +80,7 @@
           (with-redefs [k/multi-assoc (fn [& _] (throw failure))]
             (is (thrown-with-msg? clojure.lang.ExceptionInfo
                                   #"injected value batch failure"
-                                  (dv/force-branch! @conn :never-published #{:db}))))
+                                  (dv/force-branch! @conn :never-published #{:main}))))
           (is (not (contains? (dv/branches conn) :never-published))
               "the provisional GC root is removed on a definitive abort")
           (is (nil? (k/get (:store @conn) :never-published nil {:sync? true}))))
@@ -114,7 +114,7 @@
               historical-key-map (get-in (k/get store historical-cid nil {:sync? true})
                                          [:secondary-index-keys :idx/historical])]
           (d/transact conn [{:person/name "Charlie"}])
-          (let [head-key-map (get-in (k/get store :db nil {:sync? true})
+          (let [head-key-map (get-in (k/get store :main nil {:sync? true})
                                      [:secondary-index-keys :idx/historical])]
             (is (not= historical-key-map head-key-map)
                 "the test must distinguish the historical index from the live head")
@@ -163,7 +163,7 @@
               "Main should find 1 'machine' result (Alice)"))
 
         ;; Step 2: Branch
-        (dv/branch! conn :db :feature)
+        (dv/branch! conn :main :feature)
         (let [feat-conn (d/connect (assoc cfg :branch :feature))]
           (try
             (Thread/sleep 1500)
@@ -237,7 +237,7 @@
                            :db/cardinality :db.cardinality/one}])
         (d/transact conn [{:item/name "Apple"}])
 
-        (dv/branch! conn :db :alt)
+        (dv/branch! conn :main :alt)
         (let [alt-conn (d/connect (assoc cfg :branch :alt))]
           (try
             (d/transact alt-conn [{:item/name "Banana"}])

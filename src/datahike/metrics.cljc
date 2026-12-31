@@ -5,7 +5,8 @@
    durable commits and branch-head conflicts into `replikativ.metrics`, while
    a host may snapshot and expose that registry however it chooses. Labels use
    the stable store id and branch, never storage paths or credentials."
-  (:require [datahike.store :as store]
+  (:require [datahike.constants :as c]
+            [datahike.store :as store]
             [replikativ.metrics :as metrics]))
 
 (def descriptions
@@ -102,7 +103,7 @@
   "Low-cardinality labels for the database `config` describes."
   [config]
   {:database (some-> (store/store-identity (:store config)) str)
-   :branch   (keyword-label (:branch config :db))})
+   :branch   (keyword-label (:branch config c/main-branch))})
 
 (defn commit!
   "Record one durable writer batch.
@@ -216,7 +217,7 @@
        :type   type
        :help   help
        :labels {:database (str store-id)
-                :branch   (keyword-label (or branch :db))}
+                :branch   (keyword-label (or branch c/main-branch))}
        :value  (or count 1)})))
 
 #?(:clj
@@ -273,7 +274,7 @@
                           (-> by-database
                               (update-in [database :leases] (fnil + 0) (or count 1))
                               (update-in [database :branches] (fnil conj #{})
-                                         (keyword-label (or branch :db)))
+                                         (keyword-label (or branch c/main-branch)))
                               (cond-> basis-t
                                 (update-in [database :basis-t] #(max (or % basis-t) basis-t)))))))
                     {}

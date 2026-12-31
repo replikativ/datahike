@@ -64,7 +64,7 @@
 
         (let [main-db (d/db main)
               store (:store main-db)
-              main-key (stored-key-map main-db :db)
+              main-key (stored-key-map main-db :main)
               main-root (:dataset-commit-id main-key)]
           (testing "the primary key-map names an exact generation, not a native ref"
             (is (uuid? main-root))
@@ -76,7 +76,7 @@
                            [:datasets :commits main-root])))
 
           (testing "a Datahike branch initially shares that generation O(1)"
-            (dv/branch! main :db :feature)
+            (dv/branch! main :main :feature)
             (is (= main-key (stored-key-map main-db :feature)))
             (is (nil? (ss/list-dataset-branches store))))
 

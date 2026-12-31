@@ -495,7 +495,7 @@
             (is (= :building
                    (get-in (d/db conn) [:schema :idx/slow :db.secondary/status])))
             (let [store (:store @conn)
-                  head (k/get store :db nil {:sync? true})
+                  head (k/get store :main nil {:sync? true})
                   pins (vals (<?? S (roots/roots store)))
                   pinned (when (= 1 (count pins))
                            (k/get store (:record-key (first pins)) nil {:sync? true}))]
@@ -766,7 +766,7 @@
             (Thread/sleep 10)
             (recur deadline)))
         (let [store (:store @conn)
-              stored (k/get store :db nil {:sync? true})
+              stored (k/get store :main nil {:sync? true})
               stored-schema (:schema
                              (k/get store (:schema-meta-key stored) nil
                                     {:sync? true}))

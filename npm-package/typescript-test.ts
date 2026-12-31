@@ -108,7 +108,7 @@ async function typescriptTest() {
 
   // Versioning and GC use ordinary JavaScript arrays/objects at the boundary.
   const branchNames: d.BranchName[] = await d.branches(conn);
-  await d.branch(conn, ':db', ':feature');
+  await d.branch(conn, ':main', ':feature');
   const commitOutput: d.UuidValue | null = await d.commitId(db);
   if (commitOutput) {
     const committedDb: d.Database | null = await d.commitAsDb(conn, d.uuid(commitOutput));

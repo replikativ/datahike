@@ -54,11 +54,11 @@ def test_create_list_delete_branch():
     cfg = _config()
     create_database(cfg)
     try:
-        # The default :db branch is always present.
+        # The default :main branch is always present.
         names = _unwrap(branches(cfg, output_format='json'))
         assert 'db' in names
 
-        # Branch :feature from :db
+        # Branch :feature from :main
         branch_bang(cfg, 'db', 'feature')
         names = _unwrap(branches(cfg, output_format='json'))
         assert 'feature' in names
@@ -116,7 +116,7 @@ def test_load_db_at_branch_via_input_format():
         feature_skus = {row[0] for row in _unwrap(result)}
         assert feature_skus == {'A', 'B'}
 
-        # :db remains untouched
+        # :main remains untouched
         main_result = q('[:find ?sku :where [?e :widget/sku ?sku]]',
                         [('db', cfg)],
                         output_format='json')
@@ -186,7 +186,7 @@ def test_merge_records_multi_parent_commit():
         head_cid = _unwrap(commit_id(cfg, output_format='json'))
         assert merge_cid == head_cid
 
-        # :db now sees both rows
+        # :main now sees both rows
         result = q('[:find ?sku :where [?e :widget/sku ?sku]]',
                    [('db', cfg)],
                    output_format='json')

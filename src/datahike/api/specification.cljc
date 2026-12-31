@@ -757,7 +757,7 @@
      :referentially-transparent? false
      :doc "Create a new branch from an existing branch or commit. Secondary indices are CoW-branched automatically."
      :examples [{:desc "Branch from main"
-                 :code "(branch! conn :db :experiment)"}
+                 :code "(branch! conn :main :experiment)"}
                 {:desc "Branch from specific commit"
                  :code "(branch! conn #uuid \"...\" :hotfix)"}]
      :impl datahike.api.impl/branch!}
@@ -783,7 +783,7 @@
      :referentially-transparent? false
      :doc "Force a branch to point to the provided db value. WARNING: This deliberately replaces the branch head, like git reset --hard. On revisioned stores the replacement is conditionally retried so it cannot clobber an update that lands between its read and write. Existing connections to this branch will see stale state and must be released and reconnected."
      :examples [{:desc "Force branch to current db"
-                 :code "(force-branch! @conn :experiment #{:db})"}]
+                 :code "(force-branch! @conn :experiment #{:main})"}]
      :impl datahike.api.impl/force-branch!}
 
     merge-db

@@ -45,10 +45,10 @@
                                              (<= (.incrementAndGet reads) 2))
                                     (.await barrier 30 TimeUnit/SECONDS))
                                   result))]
-            (let [a (future (call-result #(v/branch! conn :db :a)))
-                  b (future (call-result #(v/branch! conn :db :b)))]
+            (let [a (future (call-result #(v/branch! conn :main :a)))
+                  b (future (call-result #(v/branch! conn :main :b)))]
               (is (= [::ok ::ok] [(await-result a) (await-result b)]))))
-          (is (= #{:db :a :b} (k/get store :branches nil {:sync? true})))
+          (is (= #{:main :a :b} (k/get store :branches nil {:sync? true})))
           (is (some? (k/get store :a nil {:sync? true})))
           (is (some? (k/get store :b nil {:sync? true})))
           (finally
@@ -75,14 +75,14 @@
                                                    (<= (.incrementAndGet reads) 2))
                                           (.await barrier 30 TimeUnit/SECONDS))
                                         result))]
-                  (let [a (future (call-result #(v/branch! conn :db :same)))
-                        b (future (call-result #(v/branch! conn :db :same)))]
+                  (let [a (future (call-result #(v/branch! conn :main :same)))
+                        b (future (call-result #(v/branch! conn :main :same)))]
                     [(await-result a) (await-result b)]))
                 errors (remove #{::ok} results)]
             (is (= 1 (count (filter #{::ok} results))))
             (is (= 1 (count errors)))
             (is (= :branch-already-exists (:type (ex-data (first errors))))))
-          (is (= #{:db :same} (k/get store :branches nil {:sync? true})))
+          (is (= #{:main :same} (k/get store :branches nil {:sync? true})))
           (finally
             (d/release conn)
             (d/delete-database c)))))))
@@ -94,7 +94,7 @@
       (d/create-database c)
       (let [conn (d/connect c)
             store (:store @conn)]
-        (v/branch! conn :db :old)
+        (v/branch! conn :main :old)
         (let [orig-get k/get
               reads (AtomicInteger.)
               barrier (CyclicBarrier. 2)]
@@ -106,17 +106,17 @@
                                                (<= (.incrementAndGet reads) 2))
                                       (.await barrier 30 TimeUnit/SECONDS))
                                     result))]
-              (let [created (future (call-result #(v/branch! conn :db :new)))
+              (let [created (future (call-result #(v/branch! conn :main :new)))
                     deleted (future (call-result #(v/delete-branch! conn :old)))]
                 (is (= [::ok ::ok]
                        [(await-result created) (await-result deleted)]))))
-            (is (= #{:db :new} (k/get store :branches nil {:sync? true})))
+            (is (= #{:main :new} (k/get store :branches nil {:sync? true})))
             (finally
               (d/release conn)
               (d/delete-database c))))))))
 
 (deftest concurrent-database-creation-has-one-winner
-  (testing "the initial :db head is claimed with an absent-key CAS"
+  (testing "the initial :main head is claimed with an absent-key CAS"
     (let [c (cfg "database")
           orig-get k/get
           reads (AtomicInteger.)
@@ -126,7 +126,7 @@
         (let [results
               (with-redefs [k/get (fn [s key & args]
                                     (let [result (apply orig-get s key args)]
-                                      (when (and (= key :db)
+                                      (when (and (= key :main)
                                                  (nil? result)
                                                  (<= (.incrementAndGet reads) 2))
                                         (.await barrier 30 TimeUnit/SECONDS))
@@ -138,7 +138,7 @@
           (is (= 1 (count (filter #{::ok} results))))
           (is (= 1 (count errors)))
           ;; Filestore may refuse the second store creator before Datahike
-          ;; reaches its :db CAS. Object stores let both connect and the CAS is
+          ;; reaches its :main CAS. Object stores let both connect and the CAS is
           ;; the arbiter. Either is a safe, explicit loser.
           (is (or (= :db-already-exists (:type (ex-data (first errors))))
                   (re-find #"File store already exists" (ex-message (first errors))))
@@ -157,7 +157,7 @@
     (d/delete-database c)
     (try
       (with-redefs [k/assoc (fn [store key value & args]
-                              (when (= key :db)
+                              (when (= key :main)
                                 (reset! db-opts (last args)))
                               (apply orig-assoc store key value args))]
         (d/create-database c))
@@ -184,11 +184,11 @@
           store (:store @(:wrapped-atom conn))]
       (try
         ;; make the store look exactly like an upgraded-in-place database
-        (doseq [key [:branches :db]]
+        (doseq [key [:branches :main]]
           (swap! (:state store) update key (fn [[m v]] [(dissoc m :revision) v])))
         (is (some? @(d/transact! conn {:tx-data [{:legacy/n 1}]}))
             "transacting a legacy head self-heals (first commit unfenced)")
-        (is (contains? (v/branch! conn :db :feature) :feature)
+        (is (contains? (v/branch! conn :main :feature) :feature)
             "and creating a branch on the legacy registry heals the same way")
         (is (contains? (set (v/branches (:store @(:wrapped-atom conn)))) :feature))
         (v/delete-branch! conn :feature)

@@ -153,7 +153,7 @@
         (is (= #{[25] [30]}
                (d/q query-with-< history-db [:name "Alice"] date)))))
     (testing "print DB"
-      (is (= "#datahike/HistoricalDB {:origin #datahike/DB {:store-id [#uuid \"71000000-0000-0000-0000-000000000002\" :db] :commit-id :REPLACED :max-tx 536870915 :max-eid 4}}"
+      (is (= "#datahike/HistoricalDB {:origin #datahike/DB {:store-id [#uuid \"71000000-0000-0000-0000-000000000002\" :main] :commit-id :REPLACED :max-tx 536870915 :max-eid 4}}"
              (replace-commit-id (pr-str (d/history @conn))))))
     (d/release conn)))
 
@@ -175,9 +175,9 @@
     (testing "print DB"
       (let [as-of-str (pr-str (d/as-of @conn tx-id))
             origin-str (pr-str (dbi/-origin (d/as-of @conn tx-id)))]
-        (is (= "#datahike/AsOfDB {:origin #datahike/DB {:store-id [#uuid \"71000000-0000-0000-0000-000000000003\" :db] :commit-id :REPLACED :max-tx 536870913 :max-eid 4} :time-point 536870914}"
+        (is (= "#datahike/AsOfDB {:origin #datahike/DB {:store-id [#uuid \"71000000-0000-0000-0000-000000000003\" :main] :commit-id :REPLACED :max-tx 536870913 :max-eid 4} :time-point 536870914}"
                (replace-commit-id as-of-str)))
-        (is (= "#datahike/DB {:store-id [#uuid \"71000000-0000-0000-0000-000000000003\" :db] :commit-id :REPLACED :max-tx 536870913 :max-eid 4}"
+        (is (= "#datahike/DB {:store-id [#uuid \"71000000-0000-0000-0000-000000000003\" :main] :commit-id :REPLACED :max-tx 536870913 :max-eid 4}"
                (replace-commit-id origin-str)))
         (is (not= as-of-str origin-str))))
     (testing "retraction"
@@ -211,7 +211,7 @@
         (is (= #{[new-age]}
                (d/q query (d/since @conn tx-id))))))
     (testing "print DB"
-      (is (= "#datahike/SinceDB {:origin #datahike/DB {:store-id [#uuid \"71000000-0000-0000-0000-000000000004\" :db] :commit-id :REPLACED :max-tx 536870914 :max-eid 4} :time-point 536870913}"
+      (is (= "#datahike/SinceDB {:origin #datahike/DB {:store-id [#uuid \"71000000-0000-0000-0000-000000000004\" :main] :commit-id :REPLACED :max-tx 536870914 :max-eid 4} :time-point 536870913}"
              (replace-commit-id (pr-str (d/since @conn tx-id))))))
     (d/release conn)))
 

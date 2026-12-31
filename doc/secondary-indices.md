@@ -346,7 +346,7 @@ branch pointer:
 (require '[datahike.versioning :as dv])
 
 ;; Branch — secondary indices are forked automatically
-(dv/branch! conn :db :experiment)
+(dv/branch! conn :main :experiment)
 
 ;; Connect to the branch — indices are restored from durable storage
 (def exp-conn (d/connect (assoc cfg :branch :experiment)))

@@ -11,6 +11,7 @@
    arguments go by POST."
   (:refer-clojure :exclude [filter])
   (:require [clojure.string :as str]
+            [datahike.constants :as c]
             #?@(:clj [[babashka.http-client :as http]
                       [cognitect.transit :as transit]
                       [jsonista.core :as j]
@@ -404,7 +405,7 @@
           (assoc (select-keys head [:max-tx :max-eid :commit-id])
                  :store-id (if (sequential? (:store-id head))
                              (:store-id head)
-                             [(:store-id head) (:branch head :db)])))))
+                             [(:store-id head) (:branch head c/main-branch)])))))
 
      (defn- invoke-listener-callback! [{:keys [callback]} report]
        (try
@@ -478,7 +479,7 @@
        (let [{:keys [url]} (:remote-peer conn)
              [store-id branch] (if (sequential? (:store-id conn))
                                  (:store-id conn)
-                                 [(:store-id conn) :db])]
+                                 [(:store-id conn) c/main-branch])]
          {:url (str url "/listen")
           :query-params (cond-> {"store" (str store-id)
                                  "branch" (name branch)}
@@ -697,7 +698,7 @@
           (assoc (select-keys head [:max-tx :max-eid :commit-id])
                  :store-id (if (sequential? (:store-id head))
                              (:store-id head)
-                             [(:store-id head) (:branch head :db)])))))
+                             [(:store-id head) (:branch head c/main-branch)])))))
 
      (defn- invoke-listener-callback! [{:keys [callback]} report]
        (try
@@ -795,7 +796,7 @@
        (let [{:keys [url]} (:remote-peer conn)
              [store-id branch] (if (sequential? (:store-id conn))
                                  (:store-id conn)
-                                 [(:store-id conn) :db])
+                                 [(:store-id conn) c/main-branch])
              since @last-commit]
          (str url "/listen?store=" (js/encodeURIComponent (str store-id))
               "&branch=" (js/encodeURIComponent (name branch))

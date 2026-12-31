@@ -84,13 +84,13 @@
       (with-db* options
         (fn [conn config]
           (write-all! conn "a")
-          (d/branch! conn :db :source)
+          (d/branch! conn :main :source)
           (on-branch config :source #(write-all! % "b"))
           (collect-with conn (remove-before) nil
                         (fn []
                           (d/branch! conn :source :copy)
                           (d/delete-branch! conn :source)
-                          (d/branch! conn :db :source)))
+                          (d/branch! conn :main :source)))
           (d/release conn)
           (is (= [#{"b"} 2000] (prefixes config :copy)))
           (is (= [#{"a"} 2000] (prefixes config :source))))))
@@ -101,11 +101,11 @@
             (write-all! conn "a")
             (collect-with conn (remove-before) nil
                           (fn []
-                            (d/branch! conn :db :copy)
+                            (d/branch! conn :main :copy)
                             (dotimes [_ times] (write-all! conn "b"))))
             (d/release conn)
             (is (= [#{"a"} 2000] (prefixes config :copy)))
-            (is (= [#{"b"} 2000] (prefixes config :db)))))))))
+            (is (= [#{"b"} 2000] (prefixes config :main)))))))))
 
 (deftest a-marked-branch-is-replaced
   (doseq [[description options remove-before] modes
@@ -119,15 +119,15 @@
       (with-db* options
         (fn [conn config]
           (write-all! conn "a")
-          (d/branch! conn :db :target)
-          (d/branch! conn :db :source)
+          (d/branch! conn :main :target)
+          (d/branch! conn :main :source)
           (on-branch config :source #(write-all! % "b"))
           ;; b descends from a and is as old. In the end only :target names it.
           (collect-with conn (remove-before) :target
                         (fn []
                           (replace! conn)
                           (d/delete-branch! conn :source)
-                          (d/branch! conn :db :source)))
+                          (d/branch! conn :main :source)))
           (d/release conn)
           (is (= [#{"b"} 2000] (prefixes config :target)))
           (is (= [#{"a"} 2000] (prefixes config :source))))))))
@@ -139,10 +139,10 @@
                          :db/cardinality :db.cardinality/one}])
       (let [blob (random-uuid)]
         (k/assoc (:store @conn) blob "bytes" {:sync? true})
-        (d/branch! conn :db :source)
+        (d/branch! conn :main :source)
         (on-branch config :source #(d/transact % [{:blob blob}]))
         (Thread/sleep 5)
-        (collect-with conn (Date. 0) :db
+        (collect-with conn (Date. 0) :main
                       (fn []
                         (d/transact conn [{:blob blob}])
                         (d/delete-branch! conn :source)))
@@ -152,7 +152,7 @@
   (with-db* {}
     (fn [conn _]
       (write-all! conn "a")
-      (d/branch! conn :db :gone)
+      (d/branch! conn :main :gone)
       (write-all! conn "b")
       (collect-with conn (Date.) nil #(d/delete-branch! conn :gone))
       (Thread/sleep 5)
@@ -169,7 +169,7 @@
       (with-db* options
         (fn [conn config]
           (write-all! conn "a")
-          (d/branch! conn :db :again)
+          (d/branch! conn :main :again)
           (on-branch config :again #(write-all! % "b"))
           (d/delete-branch! conn :again)
           (Thread/sleep 5)
@@ -179,7 +179,7 @@
                                                (async/thread
                                                  (let [listed (async/<!! (apply list-keys args))]
                                                    (when (= 1 (swap! made inc))
-                                                     (d/branch! conn :db :again))
+                                                     (d/branch! conn :main :again))
                                                    listed)))]
                           (collect! conn (remove-before)))]
             (is (= 1 @made))
@@ -218,14 +218,14 @@
       (with-db* options
         (fn [conn config]
           (write-all! conn "a")
-          (d/branch! conn :db :target)
+          (d/branch! conn :main :target)
           (on-branch config :target #(write-all! % "b"))
           (let [[attempts] (while-reading-heads
                             conn (fn [n]
                                    (when (= 1 n)
                                      (d/branch! conn :target :saved)
                                      (d/delete-branch! conn :target)
-                                     (d/branch! conn :db :target))))]
+                                     (d/branch! conn :main :target))))]
             (is (= 2 attempts)))
           (d/release conn)
           (is (= [#{"b"} 2000] (prefixes config :saved)))
@@ -255,14 +255,14 @@
       (write-all! conn "b")
       (let [stored #(set (map :key (k/keys (:store @conn) {:sync? true})))
             before (stored)
-            [_ deleted] (while-reading-heads conn #(d/branch! conn :db (keyword (str "n" %))))]
+            [_ deleted] (while-reading-heads conn #(d/branch! conn :main (keyword (str "n" %))))]
         (is (= #{} deleted) "nothing is deleted")
         (is (set/subset? before (stored)))
         (is (seq (collect! conn (Date.))) "until they rest")))))
 
 (defn- reading-one-by-one
   "Like `collect!`, but reads the records of an attempt one after the other,
-   `:db` first, and calls `(action n key)` after each of the first reading.
+   `:main` first, and calls `(action n key)` after each of the first reading.
    Yields the number of attempts and what was deleted."
   [conn remove-before action]
   (let [read-all @#'gc/read-all
@@ -276,7 +276,7 @@
                                                 (let [record (async/<!! (read-all store [key]))]
                                                   (action n key)
                                                   (merge records record)))
-                                              {} (sort-by #(not= :db %) keys))))))]
+                                              {} (sort-by #(not= :main %) keys))))))]
       (let [deleted (collect! conn remove-before)]
         [(attempt) deleted]))))
 
@@ -290,14 +290,14 @@
         (fn [conn config]
           (write-all! conn "a")
           (write-all! conn "b")
-          (when (= 2 branches) (d/branch! conn :db :other))
+          (when (= 2 branches) (d/branch! conn :main :other))
           (let [[attempts deleted]
                 (reading-one-by-one conn (Date.)
-                                    (fn [_ key] (when (= :db key) (dotimes [_ 3] (write-all! conn "c")))))]
+                                    (fn [_ key] (when (= :main key) (dotimes [_ 3] (write-all! conn "c")))))]
             (is (= 1 attempts))
             (is (seq deleted)))
           (d/release conn)
-          (is (= [#{"c"} 2000] (prefixes config :db)))
+          (is (= [#{"c"} 2000] (prefixes config :main)))
           (when (= 2 branches) (is (= [#{"b"} 2000] (prefixes config :other)))))))))
 
 (deftest a-blob-is-handed-to-a-branch-that-was-read-already
@@ -315,13 +315,13 @@
                 root (when (= :checkpoint from)
                        (<?? S (roots/root! @conn {:kind :checkpoint :record {:datahike.gc/keys #{blob}}})))]
             (when (= :branch from)
-              (d/branch! conn :db :source)
+              (d/branch! conn :main :source)
               (on-branch config :source #(d/transact % [{:db/id 1000 :blob blob}])))
             (Thread/sleep 5)
             (let [[attempts] (reading-one-by-one
                               conn (heads-only)
                               (fn [n key]
-                                (when (= [1 :db] [n key])
+                                (when (= [1 :main] [n key])
                                   (d/transact conn [{:db/id 1000 :blob blob}])
                                   (d/transact conn [{:db/id 1001 :blob (random-uuid)}])
                                   (if root
@@ -342,7 +342,7 @@
               add! #(d/transact % [{:db/id 1000 :blob blob}])
               drop! #(d/transact % [[:db/retract 1000 :blob blob]])]
           (k/assoc (:store @conn) blob "bytes" {:sync? true})
-          (doseq [branch [:source :target]] (d/branch! conn :db branch))
+          (doseq [branch [:source :target]] (d/branch! conn :main branch))
           (on-branch config :source add!)
           (Thread/sleep 5)
           (let [reads (atom 0)
@@ -355,14 +355,14 @@
                                 (if (some #{:branches} keys)
                                   (async/<!! (read-all store keys))
                                   (case (int (swap! reads inc))
-                                    1 (let [records (one :db)]
+                                    1 (let [records (one :main)]
                                         (add! conn)
                                         (on-branch config :source drop!)
                                         (act (merge records (one :source) (one :target))))
                                     2 (let [records (merge (one :target) (one :source))]
                                         (on-branch config :target add!)
                                         (drop! conn)
-                                        (act (merge records (one :db)))))))))]
+                                        (act (merge records (one :main)))))))))]
               (collect! conn (heads-only)))
             (is (= 2 @reads) "one attempt")
             (is (= "bytes" (k/get (:store @conn) blob nil {:sync? true})))))))))
@@ -381,7 +381,7 @@
               second? (atom false)
               read-all @#'gc/read-all]
           (k/assoc store blob "bytes" {:sync? true})
-          (doseq [branch [:a :source :target]] (d/branch! conn :db branch))
+          (doseq [branch [:a :source :target]] (d/branch! conn :main branch))
           (on-branch config :source add!)
           (Thread/sleep 5)
           (with-redefs [gc/read-all
@@ -400,7 +400,7 @@
                                   (let [records (rest*)
                                         before (get-in (k/get store :a nil {:sync? true}) [:meta :datahike/parents])]
                                     (on-branch config :target add!)
-                                    (dv/force-branch! (dv/branch-as-db store :db) :a before)
+                                    (dv/force-branch! (dv/branch-as-db store :main) :a before)
                                     (Thread/sleep 5)
                                     (merge records (one :a)))
                                   :else (async/<!! (read-all store keys)))))))]
@@ -440,7 +440,7 @@
                                                  (swap! walks conj key)
                                                  (apply walk store key args))]
             (collect! conn (Date.)))
-          (is (= {:db 1 (roots/record-key root) 1} (frequencies @walks))))))))
+          (is (= {:main 1 (roots/record-key root) 1} (frequencies @walks))))))))
 
 (deftest a-stale-frontend-is-not-asked
   (let [id (random-uuid)]
@@ -451,9 +451,9 @@
       (fn [conn config]
         (write-all! conn "a")
         (let [store (:store @conn)
-              stale (into {} (map (fn [key] [key (k/get store key nil {:sync? true})])) [:db :branches])]
+              stale (into {} (map (fn [key] [key (k/get store key nil {:sync? true})])) [:main :branches])]
           (is (every? some? (vals stale)))
-          (d/branch! conn :db :copy)
+          (d/branch! conn :main :copy)
           (write-all! conn "b")
           (Thread/sleep 5)
           ;; as if another process had done it
@@ -461,7 +461,7 @@
           (collect! conn (Date.)))
         (d/release conn)
         (is (= [#{"a"} 2000] (prefixes config :copy)))
-        (is (= [#{"b"} 2000] (prefixes config :db)))))))
+        (is (= [#{"b"} 2000] (prefixes config :main)))))))
 
 (deftest an-unanswered-read-stops-the-collection
   (with-db* {}
@@ -471,7 +471,7 @@
             root (<?? S (roots/pin! @conn {}))
             get* k/get
             stored #(set (map :key (k/keys (:store @conn) {:sync? true})))]
-        (d/branch! conn :db :other)
+        (d/branch! conn :main :other)
         (write-all! conn "b")
         (doseq [dead [shared (roots/record-key root) roots/registry-key :branches :other]
                 how [:closed :error]]

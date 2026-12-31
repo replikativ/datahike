@@ -63,13 +63,13 @@
                 (let [eid (get-in (d/transact main [{:db/id -1
                                                      :doc/body "main revision"}])
                                   [:tempids -1])
-                      main-key (stored-key-map (d/db main) :db)
+                      main-key (stored-key-map (d/db main) :main)
                       main-marks
                       (sec/mark-from-key-map main-key (:store (d/db main)))]
                   (is (= :scriptum (:type main-key)))
                   (is (uuid? (:snapshot-address main-key)))
                   (is (all-present? (:store (d/db main)) main-marks))
-                  (dv/branch! main :db :feature)
+                  (dv/branch! main :main :feature)
                   (let [feature (d/connect (assoc cfg :branch :feature))]
                     (try
                       (d/transact feature
