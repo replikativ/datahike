@@ -19,8 +19,13 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 - **Garbage collection keeps a branch whose name is used again** — if a branch was
   deleted and its name used again while the collector deleted, the new branch could be
-  deleted instead of the old one. On stores that can delete conditionally (memory, file,
-  IndexedDB and tiered stores) the collector now deletes only what it listed. (0.8.NNNN, [#1350])
+  deleted instead of the old one. On stores that can delete conditionally the collector
+  now deletes only what it listed. These are the memory, file, IndexedDB and tiered
+  stores, S3 at Amazon, Google Cloud Storage, Azure, DynamoDB, Redis, JDBC, RocksDB and
+  LMDB. For other services that speak S3, set `:conditional-delete? true` in the store
+  configuration if they honour `If-Match` on a delete. Index nodes are still deleted in
+  batches. Backends that you add yourself must be updated together with Datahike:
+  RocksDB to 0.2.31, LMDB to 0.1.28. (0.8.NNNN, [#1350], [#1352])
 
 - **boring 0.1.46** — remote connections and dumps in CBOR return a `java.time.Instant`
   as an `Instant` instead of a `Date` cut to milliseconds, and keep both parts of a
@@ -2393,6 +2398,9 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1339]: https://github.com/replikativ/datahike/pull/1339
 [#1342]: https://github.com/replikativ/datahike/pull/1342
 [#1344]: https://github.com/replikativ/datahike/pull/1344
+[#1352]: https://github.com/replikativ/datahike/pull/1352
+[#1350]: https://github.com/replikativ/datahike/pull/1350
+[#1348]: https://github.com/replikativ/datahike/pull/1348
 [#1341]: https://github.com/replikativ/datahike/pull/1341
 [#1330]: https://github.com/replikativ/datahike/pull/1330
 [#1299]: https://github.com/replikativ/datahike/pull/1299
