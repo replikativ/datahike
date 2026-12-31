@@ -47,6 +47,8 @@ The feature maps runtime values to Datahike types according to this conversion:
 | Symbol | `:db.type/symbol` | `:db.cardinality/one` |
 | UUID | `:db.type/uuid` | `:db.cardinality/one` |
 | Date | `:db.type/instant` | `:db.cardinality/one` |
+| Moment with nanoseconds (`java.time.Instant`) | `:db.type/timestamp` | `:db.cardinality/one` |
+| Calendar date (`java.time.LocalDate`) | `:db.type/date` | `:db.cardinality/one` |
 | Map | `:db.type/ref` | `:db.cardinality/one` |
 | Vector/List (with values) | Based on first value | `:db.cardinality/many` |
 | Empty Vector/List | No schema generated until values exist | - |

@@ -56,6 +56,15 @@
           (number? (.-byteLength x))
           (= 1 (.-BYTES_PER_ELEMENT x)))))
 
+(defn plain-bytes
+  "The byte array `x` as it is stored and read back: a `byte[]`, in JavaScript a
+   `Uint8Array` over the same bytes. Any other value is returned unchanged."
+  [x]
+  #?(:clj  x
+     :cljs (if (and (bytes? x) (not (instance? js/Uint8Array x)))
+             (js/Uint8Array. (.-buffer x) (.-byteOffset x) (.-byteLength x))
+             x)))
+
 #?(:clj (def ^:private byte-array-class (Class/forName "[B")))
 #?(:clj (def ^:private float-array-class (Class/forName "[F")))
 #?(:clj (def ^:private double-array-class (Class/forName "[D")))

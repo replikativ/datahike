@@ -39,6 +39,7 @@
             [datahike.db.utils :as dbu]
             [datahike.db.transaction :as dbt]
             [datahike.schema :as ds]
+            [datahike.time :as time]
             [datahike.tools :as dt]
             [datahike.gc-guard :as guard]
             [replikativ.logging :as log]
@@ -1654,6 +1655,18 @@
   (let [e (dt/ex-error ex)]
     (and (keyword? e) (contains? record-fault-namespaces (namespace e)))))
 
+(defn- recorded-value
+  "The value of `record` as its attribute stores it. A value the attribute cannot
+   hold aborts the import like a record that fails to be transacted."
+  [schema record]
+  (try (ds/recorded-value schema (nth record 1) (nth record 2))
+       (catch #?(:clj Exception :cljs :default) ex
+         (throw (ex-info (str "Import aborted: " (ex-message ex))
+                         (assoc (ex-data ex)
+                                :error :import/corrupt-datom
+                                :cause-error (dt/ex-error ex))
+                         ex)))))
+
 (defn- abort-not-a-record-fault!
   "Refuse to file a systemic failure as a bad datom.
 
@@ -2095,6 +2108,8 @@
     (map? x) (into [::map] (sort-by first (map (fn [[k v]] [(pr-str (canonical k)) (canonical v)]) x)))
     (set? x) (into [::set] (sort (map #(pr-str (canonical %)) x)))
     (sequential? x) (mapv canonical x)
+    (time/timestamp? x) [::timestamp (str x)]
+    (time/date? x) [::date (str x)]
     (inst? x) [::inst (inst-ms x)]
     :else x))
 
@@ -3500,6 +3515,7 @@
                     schema?  (fn [record] (let [a (nth record 1)]
                                             (or (ds/schema-attr? a) (ds/entity-spec-attr? a))))
                     ref?     (fn [a] (= :db.type/ref (:db/valueType (get source-schema a))))
+                    typed?   (dbu/typed? db0)
                     tuple-slots (memoize #(ids/tuple-ref-slots source-schema %))
                     ;; No `try/finally` around the fold to close the spool. In
                     ;; async mode the fold IS a channel, so a `finally` would
@@ -3518,6 +3534,9 @@
                                      (let [r (if mapping
                                                (ids/apply-mapping mapping source-schema record)
                                                record)
+                                           r (if (and typed? (keyword? (nth r 1)))
+                                               (assoc r 2 (recorded-value source-schema r))
+                                               r)
                                            n (inc (long (:n acc)))
                                            e (nth r 0) a (nth r 1) v (nth r 2) t (nth r 3)]
                                        ;; `tx0` PARTITIONS the id space — entity ids below

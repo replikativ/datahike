@@ -6,6 +6,7 @@
             [clojure.test :refer [deftest is]]
             [datahike.cbor.elements :as elements]
             [datahike.cbor.nodes :as nodes]
+            [datahike.time :as time]
             #?(:cljs [fress.impl.bigdec :as fbd])))
 
 (def ^:private opts
@@ -29,6 +30,11 @@
                          [(date -1)             "d903e9a20120221903e7"]
                          ;; the last date of JavaScript, far after the year 9999
                          [(date 8640000000000000) "d903e9a2011b000007dba82180002200"]
+                         [(time/of-epoch 1766700000 123456789) "d903e9a2011a694db3e0281a075bcd15"]
+                         ;; the fraction is there even if it is zero: it says the type
+                         [(time/of-epoch -1 0)  "d903e9a201202800"]
+                         [(time/parse-date "2026-12-26") "d86419514d"]
+                         [(time/parse-date "1969-12-31") "d86420"]
                          [(decimal "12345" 2)   "c48221193039"]
                          [(decimal "-5" 0)      "c4820024"]
                          [(decimal "7" -3)      "c4820307"]
@@ -43,9 +49,10 @@
        (catch #?(:clj Throwable :cljs :default) e (:type (ex-data e)))))
 
 (deftest other-forms-of-a-date-or-decimal-are-refused
-  (doseq [form [{1 0} {1 0 -9 1} {1 0 -3 1000} {1 0 -3 -1} {1 0.5 -3 0} {1 0 -3 0 2 0} [0 0] "2026"
+  (doseq [form [{1 0} {1 0 -9 -1} {1 0 -9 1000000000} {1 0 -9 0 -3 0} {1 0 -3 1000} {1 0 -3 -1} {1 0.5 -3 0} {1 0 -3 0 2 0} [0 0] "2026"
                 #?(:clj {1 9223372036854775 -3 808})]]
     (is (= :datahike.cbor/invalid-value (refusal (bdata/tagged-value 1001 form))) (pr-str form)))
+  (is (= :datahike.cbor/invalid-value (refusal (bdata/tagged-value 100 "2026-12-27"))))
   (doseq [parts [[0 123 456] [0 "123"] [0.5 123] [0]]]
     (is (#{:datahike.cbor/invalid-value :boring/bad-tag-content} (refusal (bdata/tagged-value 4 parts)))
         (pr-str parts))))

@@ -72,6 +72,16 @@
     :encode #(jt/encode-str (.getTime ^java.util.Date %1) %2)
     :decode #(java.util.Date. (Long/parseLong %))}
 
+   java.time.Instant
+   {:tag    "!timestamp"
+    :encode jt/encode-str
+    :decode #(java.time.Instant/parse %)}
+
+   java.time.LocalDate
+   {:tag    "!calendardate"
+    :encode jt/encode-str
+    :decode #(java.time.LocalDate/parse %)}
+
    ;; JSON has no list type. Without a tag the call `(count ?v)` in a query
    ;; arrived as the vector `[count ?v]`, which is not a call (#1145). The
    ;; other list classes are registered by `tagged-module`.

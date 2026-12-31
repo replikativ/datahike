@@ -796,8 +796,8 @@
         schema-count 11                                     ;; amount of user schema datoms in temporal eavt index
         temporal-count 10                                   ;; amount of user data datoms in temporal eavt index when using schema-on-write
         temporal-avet-count 9                               ;; amount of user data datoms in temporal avet index when using schema-on write
-        sys-attr-count 124                                  ;; system schema datoms in temporal eavt index under attribute-refs
-        sys-attr-avet-count 70                              ;; of which in the avet index
+        sys-attr-count 126                                  ;; system schema datoms in temporal eavt index under attribute-refs
+        sys-attr-avet-count 72                              ;; of which in the avet index
         update-for-schema-on-write
         (fn [metrics]
           (-> (update metrics :count #(+ % 11))

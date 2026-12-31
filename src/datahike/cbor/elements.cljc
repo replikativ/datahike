@@ -4,6 +4,7 @@
    client) can read and write datoms without loading the index code."
   (:require [boring.core :as boring]
             [datahike.datom :as dd]
+            [datahike.time :as time]
             #?@(:cljs [[boring.data :as bdata]
                        [fress.impl.bigdec :as fbd]]))
   #?(:clj (:import [datahike.datom Datom]
@@ -43,7 +44,7 @@
              {1 s -3 (- ms (* 1000 s))})))
 
 (defn time->instant
-  "The date `t` is the extended time of. Throws for any other form, also for one
+  "The `Date` `t` is the extended time of. Throws for any other form, also for one
    whose fraction a date cannot hold."
   [t]
   (let [s (when (map? t) (get t 1))
@@ -62,6 +63,25 @@
                                  {:type :datahike.cbor/date-out-of-range :seconds s})))
                d))))
 
+(defn timestamp->time
+  "Extended time with the nanoseconds of the second (-9), which tells a timestamp
+   from an instant."
+  [t]
+  {1 (time/epoch-seconds t) -9 (time/epoch-nanos t)})
+
+(defn- time->moment [t]
+  (let [s (when (map? t) (get t 1))
+        ns (when (map? t) (get t -9))]
+    (cond
+      (nil? ns) (time->instant t)
+      (and (int? s) (int? ns) (<= 0 ns 999999999) (= 2 (count t))) (time/of-epoch s ns)
+      :else (invalid "a timestamp" t))))
+
+(defn day->date
+  "The calendar date of tag 100 (RFC 8943): days since 1970-01-01."
+  [day]
+  (if (int? day) (time/of-epoch-day day) (invalid "a calendar date" day)))
+
 #?(:cljs
    (defn- parts->decimal [parts]
      (let [[exponent mantissa] (when (vector? parts) parts)]
@@ -72,16 +92,24 @@
          (invalid "a decimal" parts))
        (fbd/bigdec (js/BigInt mantissa) (- 0 exponent)))))
 
+(defn install-decimals
+  "In ClojureScript a decimal is fress's `Bigdec`, as `:db.type/bigdec` asks.
+   Returns a NEW registry."
+  [reg]
+  #?(:clj  reg
+     :cljs (boring/register-tag reg 4 fbd/Bigdec
+                                (fn [d]
+                                  (let [scale (fbd/->scale d)]
+                                    [(- 0 scale)
+                                     (:mantissa (bdata/decimal-from-unscaled (fbd/->unscaled d) scale))]))
+                                parts->decimal)))
+
 (defn install-value-handlers
   "Values whose form in a store and between peers is not boring's own. Returns a
    NEW registry."
   [reg]
   (-> reg
-      (boring/register-tag 1001 #?(:clj Date :cljs js/Date) instant->time time->instant)
-      ;; A decimal is fress's `Bigdec` in ClojureScript, as `:db.type/bigdec` asks.
-      #?(:cljs (boring/register-tag 4 fbd/Bigdec
-                                    (fn [d]
-                                      (let [scale (fbd/->scale d)]
-                                        [(- 0 scale)
-                                         (:mantissa (bdata/decimal-from-unscaled (fbd/->unscaled d) scale))]))
-                                    parts->decimal))))
+      (boring/register-tag 1001 time/timestamp-type timestamp->time nil)
+      (boring/register-tag 1001 #?(:clj Date :cljs js/Date) instant->time time->moment)
+      (boring/register-tag 100 time/date-type time/epoch-day day->date)
+      install-decimals))

@@ -2,6 +2,7 @@
   (:require [datahike.connections :refer [lookup-connection *connections*]]
             [datahike.writing :as dw]
             [datahike.datom :refer [datom] :as dd]
+            [datahike.time]
             #?(:cljs [datahike.db :refer [HistoricalDB AsOfDB SinceDB]])
             [datahike.impl.entity :as de]
             [datahike.core :refer [init-db] :as dc]
@@ -57,7 +58,9 @@
              (clojure.edn/read-string {:readers data-readers} \"...\")
              ```"}
   edn-readers
-  {'datahike/Datom        datahike.readers/datom-from-reader
+  {'datahike/timestamp    datahike.time/parse-timestamp
+   'datahike/date         datahike.time/parse-date
+   'datahike/Datom        datahike.readers/datom-from-reader
    'datahike/DB           datahike.readers/db-from-reader
    'datahike/HistoricalDB datahike.readers/history-from-reader
    'datahike/SinceDB      datahike.readers/since-from-reader

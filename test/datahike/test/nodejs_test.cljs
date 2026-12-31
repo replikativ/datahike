@@ -23,6 +23,7 @@
             ;; covers them too.
             [datahike.test.index-test]
             [datahike.test.cbor-values-test]
+            [datahike.test.value-types-test]
             [datahike.test.cljs-tiered-storage-test]
             [datahike.test.cljs-pattern-scan-test]
             [datahike.test.optimistic-test]
@@ -389,6 +390,37 @@
                      (is (= (vec v) (vec stored)) (str compressor a)))
                    (d/release conn))
                  (catch :default e (is false (str compressor " " (.-message e)))))
+               (<! (d/delete-database cfg))))
+           (done))))
+
+(deftest byte-arrays-are-stored-as-uint8-test
+  (async done
+         (go
+           (doseq [mode [:write :read]]
+             (let [cfg    {:store {:backend :file :path (tmp-dir) :id (random-uuid)} :schema-flexibility mode}
+                   signed (fn [] (js/Int8Array. #js [-1 0 1]))
+                   stored (fn [conn] (mapv :v (d/datoms @conn :aevt :v/bytes)))
+                   same?  (fn [vs] (and (= 1 (count vs))
+                                        (identical? js/Uint8Array (.-constructor (first vs)))
+                                        (= [255 0 1] (vec (first vs)))))]
+               (try
+                 (<! (d/create-database cfg))
+                 (let [conn (<! (d/connect cfg {:sync? false}))]
+                   (<! (d/transact! conn [{:db/ident :v/bytes :db/valueType :db.type/bytes
+                                           :db/cardinality :db.cardinality/many}]))
+                   (<! (d/transact! conn [[:db/add 1000 :v/bytes (signed)]
+                                          [:db/add 1000 :v/bytes (js/Uint8ClampedArray. #js [255 0 1])]]))
+                   (is (same? (stored conn)) (str mode))
+                   (when (= :write mode)
+                     (is (instance? js/Error (<! (d/transact! conn [[:db/add 1000 :v/bytes (js/Float32Array. #js [1])]])))
+                         "elements wider than a byte"))
+                   (d/release conn))
+                 (let [conn (<! (d/connect cfg {:sync? false}))]
+                   (is (same? (stored conn)) (str mode " reopened"))
+                   (<! (d/transact! conn [[:db/retract 1000 :v/bytes (signed)]]))
+                   (is (empty? (stored conn)) (str mode " retracted"))
+                   (d/release conn))
+                 (catch :default e (is false (str mode " " (.-message e)))))
                (<! (d/delete-database cfg))))
            (done))))
 
@@ -1120,6 +1152,7 @@
                'datahike.test.nodejs-test
                'datahike.test.index-test
                'datahike.test.cbor-values-test
+               'datahike.test.value-types-test
                'datahike.test.cljs-tiered-storage-test
                'datahike.test.cljs-pattern-scan-test
                'datahike.test.optimistic-test

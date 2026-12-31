@@ -278,7 +278,7 @@
     (let [conn (tx/connect {:schema-flexibility :write})]
       (tx/transact conn [{:db/ident       :driver/live-location
                           :db/valueType   :db.type/tuple
-                          :db/tupleTypes  [:db.type/instant :db.type/float :db.type/float]
+                          :db/tupleTypes  [:db.type/instant :db.type/double :db.type/double]
                           :db/cardinality :db.cardinality/one}
                          {:db/ident       :driver/uuid
                           :db/valueType   :db.type/uuid

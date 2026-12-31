@@ -10,6 +10,7 @@
    [clojure.core.async :as a :refer [<!]]
    [datahike.api :as d]
    [datahike.reference :as ref]
+   [datahike.time :as time]
    [datahike.test.async #?(:clj :refer :cljs :refer-macros) [deftest-async]]))
 
 (defn- rand-uuid []
@@ -92,6 +93,9 @@
       (is (same? 'my.ns/sym))                              ; symbol → edn:
       (is (same? [1 "a" :k]))                              ; tuple → edn:
       (is (same? #inst "2026-01-01T12:30:00.000-00:00"))   ; instant → inst:
+      (is (same? (time/parse-timestamp "2026-01-01T12:30:00.000000001Z")))
+      (is (same? (time/parse-date "2026-01-01")))
+      (is (same? [(time/parse-date "2026-01-01") 1]))      ; tuple → edn:
       (testing "bytes → b64: (base64url; java.util.Base64 / goog.crypt.base64)"
         (let [b   #?(:clj (byte-array [1 2 3 4]) :cljs (js/Uint8Array. #js [1 2 3 4]))
               out (:value (rt b))]

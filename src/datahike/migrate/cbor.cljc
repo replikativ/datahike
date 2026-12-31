@@ -47,6 +47,7 @@
             [boring.data :as bdata]
             [clojure.walk :as walk]
             [datahike.cbor.elements :as elements]
+            [datahike.time :as time]
             [hasch.core :as hasch]))
 
 ;; Resolved once. `Class/forName` is a classloader lookup, and `norm-val` runs
@@ -248,7 +249,15 @@
   (-> (boring/tag-registry)
       (boring/register-record sysref-name map->SysRef)
       (boring/register-record attr-ref-name map->AttrRef)
-      (boring/register-tag 1001 nil nil time->date)))
+      (boring/register-tag 1001 nil nil time->date)
+      elements/install-decimals
+      ;; `:db.type/date`, as days since 1970 (RFC 8943)
+      (boring/register-tag 100 time/date-type time/epoch-day elements/day->date)
+      ;; `:db.type/timestamp` is boring's own form of `java.time.Instant`
+      #?@(:cljs [(boring/register-tag 27 time/Timestamp
+                                      (fn [t] ["java/instant" [(time/epoch-seconds t) (time/epoch-nanos t)]])
+                                      nil)
+                 (boring/register-record "java/instant" (fn [[s ns]] (time/of-epoch s ns)))])))
 
 (def opts
   "Encode/decode options. `:archival` plus the registry; nothing else is set,

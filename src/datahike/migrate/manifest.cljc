@@ -945,7 +945,7 @@
      the index-build path: `:verified? true` over a database whose current state
      differs from the dump's.
 
-   `some? v` — a nil value reaches the indexes on both paths. `validate-val`
+   `some? v` — a nil value reaches the indexes on both paths. `conform-val`
      (which would reject it) is on the transact path only; `with-datom` calls
      `validate-datom`, which checks uniqueness and not much else.
 

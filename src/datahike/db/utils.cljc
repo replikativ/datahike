@@ -214,8 +214,16 @@
                  {:error :entity-id/missing
                   :entity-id eid})))
 
+(defn typed?
+  "Does `db` hold values in the representation of their attribute's type?"
+  [db]
+  (= :write (:schema-flexibility (dbi/-config db))))
+
 (defn lookup-entid
-  "A unique ref may itself be named by a lookup ref. Resolve it on the
+  "The value is looked up as its attribute stores it; one the attribute cannot
+   store names no entity.
+
+   A unique ref may itself be named by a lookup ref. Resolve it on the
    original view before the physical index builds its two slice bounds."
   [db eid error-code read-opts]
   (async+sync #?(:clj true :cljs (not (false? (:sync? read-opts))))
@@ -225,10 +233,13 @@
                   (let [[a v] target
                         key (if (and (ref? db a) (not (numeric-entid? v)))
                               [a (require-entid v (pa/await (lookup-entid db v nil read-opts)) nil)]
-                              target)
-                        datoms (pa/await (dbi/datoms db :avet key
-                                                     #?@(:cljs [(when read-opts (assoc read-opts :limit 1))])))]
-                    (:e (first datoms)))))))
+                              (let [stored (if (typed? db)
+                                             (ds/stored-form (dbi/-schema db) (attr-ident db a) v)
+                                             v)]
+                                (when (some? stored) [a stored])))]
+                    (when key
+                      (:e (first (pa/await (dbi/datoms db :avet key
+                                                       #?@(:cljs [(when read-opts (assoc read-opts :limit 1))])))))))))))
 
 (defn entid
   ([db eid] (entid db eid nil))
