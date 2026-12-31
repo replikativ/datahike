@@ -35,8 +35,11 @@
                        {:db/ident :v :db/valueType :db.type/string
                         :db/cardinality :db.cardinality/one :db/index true}]
           ;; small nodes: a few thousand datoms give three levels, so there are
-          ;; branches below the root to lose their counts
-          :index-config {:branching-factor 16}}
+          ;; branches below the root to lose their counts. No buffered changes, as
+          ;; in the databases this repairs: the count of a branch with a buffered
+          ;; change above it is known without the branch, and storing the tree
+          ;; replaces more nodes than the recount did.
+          :index-config {:branching-factor 16 :diff-buf-size 0}}
          extra))
 
 (defn- pss? [conn]
@@ -103,7 +106,7 @@
           (finally (trove/set-log-fn! previous#)))))
 
 (deftest a-new-database-is-complete-and-quiet
-  (let [cfg (cfg {})]
+  (let [cfg (cfg {:index-config {:branching-factor 16}})]
     (d/create-database cfg)
     (with-warnings warnings
       (let [conn (d/connect cfg)]

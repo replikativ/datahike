@@ -57,7 +57,8 @@
                                  :meta (assoc (meta (get source avet-key)) :index-type :avet)
                                  :branching-factor (get store :datahike/branching-factor 512)
                                  :ref-type :weak
-                                 :diff-buf-size 0})]
+                                 ;; the transactions after the installation go on from it
+                                 :diff-buf-size (get store :datahike/diff-buf-size 0)})]
           (storage/flush! private)
           (di/with-storage :datahike.index/persistent-set tree private))))))
 
@@ -75,7 +76,7 @@
 
    Sort and storage options retain their own documented budgets; source decoding,
    the builder frontier and caller-retained DBs are outside those buffer limits.
-   Requires the private storage capability (JVM PSS, non-crypto, no diff buffers)."
+   Requires the private storage capability (JVM PSS, non-crypto)."
   ([source attrs] (build! source attrs nil))
   ([source attrs options]
    (when-not (and (or (nil? options) (map? options))

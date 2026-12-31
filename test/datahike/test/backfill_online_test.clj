@@ -6,12 +6,14 @@
             [datahike.backfill.avet :as avet]
             [datahike.connections :as connections]
             [datahike.gc-roots :as roots]
+            [datahike.migrate.fs :as fs]
             [datahike.test.utils :as utils]
             [datahike.tx-preds :as predicates]
             [datahike.writer :as writer]
             [datahike.writing :as writing]
             [konserve.core :as k]
-            [superv.async :refer [<?? S]]))
+            [superv.async :refer [<?? S]])
+  (:import [org.replikativ.persistent_sorted_set Branch PersistentSortedSet]))
 
 (defn- invoke! [conn op & args]
   (if (contains? #{'begin-avet-build! 'cancel-avet-build!} op)
@@ -279,3 +281,63 @@
         (await! #(ready? conn))
         (is (= [2 9] (mapv :v (d/datoms @conn :avet :score))))
         (settled! conn)))))
+
+(defn- buffered
+  "How many changes the root of the index holds for the nodes below it, nil for a leaf."
+  [conn index]
+  (let [root (.root ^PersistentSortedSet (get @conn index))]
+    (when (instance? Branch root) (.bufEntries ^Branch root))))
+
+(deftest a-build-reads-and-gives-trees-that-buffer-changes
+  ;; The trees of the source are of several levels, and between two checkpoints the store has
+  ;; neither their roots nor the changes these hold.
+  (doseq [keep-history? [true false], reopen? [false true]]
+    (let [config {:store {:backend :file :id (random-uuid) :path (fs/temp-store-path! "dh-backfill-buffered")}
+                  :crypto-hash? false :schema-flexibility :write :keep-history? keep-history?
+                  :index-config {:branching-factor 16 :diff-buf-size 64}
+                  :writer {:backend :self :writer-ownership :shared :require-fencing :process}}
+          _ (d/create-database config)
+          conn (atom (d/connect config))
+          reopen! (fn [] (d/release @conn) (reset! conn (d/connect config)))
+          write! (fn [i] (d/transact @conn [{:db/id (+ 1000 (mod (* 37 i) 600)) :score (- i) :other (* 2 i)}]))
+          rows (fn [index attribute]
+                 (set (map #(vec (seq %)) (filter #(= attribute (:a %)) (get @@conn index)))))
+          check! (fn []
+                   (is (= (rows :eavt :score) (rows :avet :score)))
+                   (is (= (rows :eavt :other) (rows :avet :other)))
+                   (is (= (count (:avet @@conn)) (count (seq (:avet @@conn)))))
+                   (is (= (sort (map #(nth % 2) (rows :eavt :score)))
+                          (map :v (d/datoms @@conn :avet :score))))
+                   (when keep-history?
+                     (is (= (rows :temporal-eavt :score) (rows :temporal-avet :score)))
+                     (is (= (rows :temporal-eavt :other) (rows :temporal-avet :other)))))]
+      (try
+        (d/transact @conn [{:db/ident :score :db/valueType :db.type/long :db/cardinality :db.cardinality/one}
+                           {:db/ident :other :db/valueType :db.type/long :db/cardinality :db.cardinality/one
+                            :db/index true}])
+        (d/transact @conn (mapv (fn [i] {:db/id (+ 1000 i) :score i :other i}) (range 600)))
+        (dotimes [i 60] (write! i))
+        (when reopen? (reopen!))
+        (is (pos? (buffered @conn :aevt)))
+        (let [entered (promise) proceed (promise) build avet/build!]
+          (with-redefs [avet/build! (fn [& args]
+                                      (deliver entered true)
+                                      (deref proceed 10000 ::timeout)
+                                      (apply build args))]
+            (try
+              (invoke! @conn 'begin-avet-build! {:score {:db/index true}})
+              (is (true? (deref entered 10000 false)))
+              (doseq [i (range 60 70)] (write! i))
+              (deliver proceed true)
+              (await! #(#{:ready :failed} (get-in @@conn [:avet-build-result :status])))
+              (finally (deliver proceed true)))))
+        (is (= :ready (get-in @@conn [:avet-build-result :status])) (str (:avet-build-result @@conn)))
+        (check!)
+        (settled! @conn)
+        (doseq [i (range 70 90)] (write! i))
+        (is (pos? (buffered @conn :avet)) "the new tree buffers changes too")
+        (check!)
+        (<?? S (d/gc-storage @conn (java.util.Date.)))
+        (reopen!)
+        (check!)
+        (finally (d/release @conn) (d/delete-database config))))))
