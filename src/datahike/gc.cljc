@@ -7,7 +7,6 @@
             [datahike.gc-roots :as roots]
             [datahike.index.interface :refer [-mark -seed-root! -slice with-storage]]
             [datahike.index.secondary :as sec]
-            [datahike.online-gc :as online-gc]
             [datahike.schema :as schema]
             [datahike.store :as ds]
             [konserve.core :as k]
@@ -143,37 +142,6 @@
    :marked-secondaries (atom #{})
    ;; The commits a walk has taken on. Branches share most of their history.
    :commits (atom #{})})
-
-(defn- random-uuid?
-  "Whether `key` is a UUID of random bits (version 4), also with a time in front
-   as `hasch.core/squuid` makes it. Hashes of content have version 5."
-  [key]
-  (and (uuid? key)
-       #?(:clj  (= 4 (.version ^java.util.UUID key))
-          :cljs (= "4" (nth (str key) 14)))))
-
-(defn- write-once-pred
-  "Which keys the sweep may delete without checking that they are still what it
-   listed (`:write-once?` of `konserve.gc/sweep!`): those of index nodes, which
-   get a new random address with every write. They are nearly all that a sweep
-   deletes, and deleted on their own they cost a remote store two requests each.
-
-   Not where a random key can be written again:
-   - Online GC gives the address of a freed node to another one. A process that
-     collects does not know whether another one has it enabled.
-   - Applications choose the keys of the objects they store. What they are is only
-     known to attributes that refer to them, and to `:datahike.gc/keys`.
-
-   Hashes, heads and the records of commits always keep the check."
-  [config {:keys [schema-cache]} walked]
-  (if (or (empty? (online-gc/unsafe-retainers config))
-          (some (comp seq :store-refs) walked)
-          (some (fn [{:keys [schema]}]
-                  (some #(contains? schema/key-bearing-value-types (:db/valueType %))
-                        (vals schema)))
-                (vals @schema-cache)))
-    (constantly false)
-    random-uuid?))
 
 (defn- take-on!
   "Whether `commit-id` is still to be walked. It is then the caller's to walk."
@@ -859,8 +827,7 @@
                      #{})
 
                    :else
-                   (<? S (sweep! store reachable cutoff 1000
-                                 {:write-once? (write-once-pred config walk-state walked)}))))
+                   (<? S (sweep! store reachable cutoff))))
                (finally (when cutoff-run? (end-cutoff! store-id))))))))
 
 (defn reachable-store-refs

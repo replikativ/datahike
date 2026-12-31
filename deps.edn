@@ -53,10 +53,10 @@
         ;; (konserve#219, #220) and the owned IndexedDB connection closed on
         ;; release (konserve#218). 0.9.424 honors IndexedDB payload offsets in
         ;; the shared binary reader (konserve#222). 0.9.429 deletes a key only if
-        ;; it still holds what the collector listed (konserve#226). 0.9.430 lets
-        ;; the collector name keys that need no such check, and asks the backend
-        ;; for the capability in another way (konserve#228): the backends below
-        ;; must be of the same time or newer.
+        ;; it still holds what the collector listed (konserve#226). 0.9.430 asks the
+        ;; backend for that capability in another way (konserve#228): the backends
+        ;; below must be of the same time or newer. `:write-once?` of its sweep is
+        ;; NOT for index nodes: a konserve-sync subscriber can write one again.
         org.replikativ/konserve                     {:mvn/version "0.9.430"
                                                      :exclusions [org.msgpack/msgpack-core]}
 

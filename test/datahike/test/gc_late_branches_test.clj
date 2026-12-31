@@ -188,52 +188,6 @@
           (d/release conn)
           (is (= [#{"a"} 2000] (prefixes config :again))))))))
 
-(defn- deletes
-  "Collect and yield the deleted keys, those under `true` with the condition that
-   they are still what was listed."
-  [conn remove-before]
-  (let [dissoc-key k/dissoc
-        seen (atom [])]
-    (with-redefs [k/dissoc (fn [store key & [opts :as args]]
-                             (swap! seen conj [(contains? opts :expected-revision) key])
-                             (apply dissoc-key store key args))]
-      (is (= (collect! conn remove-before) (set (map second @seen)))))
-    (-> (group-by first @seen)
-        (update-vals #(set (map second %))))))
-
-;; On a remote store a delete with a condition costs a read and a delete, one
-;; without is part of a batch.
-(deftest only-nodes-of-the-index-are-deleted-without-a-condition
-  (testing "their addresses are used once"
-    (with-db* {}
-      (fn [conn _]
-        (write-all! conn "a")
-        (d/branch! conn :db :gone)
-        (write-all! conn "b")
-        (d/delete-branch! conn :gone)
-        (Thread/sleep 5)
-        (let [commit (get-in @conn [:meta :datahike/commit-id])
-              _ (write-all! conn "c")
-              {conditional true others false} (deletes conn (Date.))]
-          (is (every? #(and (uuid? %) (= 4 (.version ^java.util.UUID %))) others))
-          (is (< (count conditional) (count others)))
-          (is (contains? conditional commit))
-          (is (contains? conditional :gone))))))
-  (testing "online GC of another process may use them again"
-    (with-db* {:commit-graph? false}
-      (fn [conn _]
-        (write-all! conn "a")
-        (write-all! conn "b")
-        (is (= [true] (keys (deletes conn (Date.))))))))
-  (testing "an application may write its objects again"
-    (with-db* {}
-      (fn [conn _]
-        (d/transact conn [{:db/ident :blob :db/valueType :db.type/store-ref
-                           :db/cardinality :db.cardinality/one}])
-        (write-all! conn "a")
-        (write-all! conn "b")
-        (is (= [true] (keys (deletes conn (Date.)))))))))
-
 (defn- first-readings
   "Counts the attempts of `capture`: whether a call of `read-all` with `keys`
    is the first reading of the records in an attempt, and which."

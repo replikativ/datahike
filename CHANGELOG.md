@@ -20,12 +20,13 @@ When something is added, it's typically marked *Experimental*. When the API cont
 - **Garbage collection keeps a branch whose name is used again** — if a branch was
   deleted and its name used again while the collector deleted, the new branch could be
   deleted instead of the old one. On stores that can delete conditionally the collector
-  now deletes only what it listed. These are the memory, file, IndexedDB and tiered
-  stores, S3 at Amazon, Google Cloud Storage, Azure, DynamoDB, Redis, JDBC, RocksDB and
-  LMDB. For other services that speak S3, set `:conditional-delete? true` in the store
-  configuration if they honour `If-Match` on a delete. Index nodes are still deleted in
-  batches. Backends that you add yourself must be updated together with Datahike:
-  RocksDB to 0.2.31, LMDB to 0.1.28. (0.8.NNNN, [#1350], [#1352])
+  now keeps a key that was written again after it was listed. These are the memory,
+  file, IndexedDB and tiered stores, S3 at Amazon, Google Cloud Storage, Azure, DynamoDB,
+  Redis, JDBC, RocksDB and LMDB. There each deleted key costs a read and a delete, where
+  up to 1000 went in one batch: on a remote store a collection that deletes much takes
+  longer. For other services that speak S3, set `:conditional-delete? true` in the store
+  configuration if they honour `If-Match` on a delete. If you add a backend yourself,
+  update it together with Datahike: RocksDB to 0.2.31, LMDB to 0.1.28. (0.8.NNNN, [#1350], [#1352])
 
 - **boring 0.1.46** — remote connections and dumps in CBOR return a `java.time.Instant`
   as an `Instant` instead of a `Date` cut to milliseconds, and keep both parts of a
