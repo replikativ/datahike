@@ -5,10 +5,14 @@
    history), GC over fused records, crypto-hash audit, and connect-time
    adoption of the stored flag."
   (:require [datahike.api :as d]
+            [boring.core :as boring]
             [datahike.audit :as audit]
+            [datahike.cbor :as cbor]
             [datahike.gc :as gc]
             [datahike.index.interface :as di]
+            [datahike.writing :as dw]
             [konserve.core :as k]
+            [org.replikativ.persistent-sorted-set.impl.nodes :as nodes]
             [superv.async :refer [<?? S]]
             [clojure.test :refer [deftest is testing]])
   (:import [java.lang.ref Reference]
@@ -60,7 +64,81 @@
           (str "fusion writes fewer objects (" g-on " vs " g-off ")"))
       ;; at the default branching-factor every index is a single leaf root, so
       ;; fusion inlines the whole index: net growth = the commit-id record only
-      (is (= 20 g-on) "single-leaf indexes fully inline: 1 object (the cid) per commit"))))
+      (is (= 20 g-on) "single-leaf indexes fully inline: 1 object (the cid) per commit")
+      (is (= [20 true] (run {:fuse-index-roots? true :crypto-hash? true}))
+          "and with :crypto-hash? as well"))))
+
+(def ^:private roots
+  {:eavt-key :eavt-root, :aevt-key :aevt-root, :avet-key :avet-root
+   :temporal-eavt-key :temporal-eavt-root, :temporal-aevt-key :temporal-aevt-root
+   :temporal-avet-key :temporal-avet-root})
+
+(defn- deep-status [conn]
+  (get-in (audit/verify-chain @conn nil {:deep? true}) [:deep :status]))
+
+(deftest an-inlined-root-is-the-stored-node
+  (doseq [diff-buf-size [0 64]]
+    (let [cfg (mk-cfg "salt" {:fuse-index-roots? true :crypto-hash? true
+                              :index-config {:diff-buf-size diff-buf-size :branching-factor 16}})]
+      (d/create-database cfg)
+      (let [conn (d/connect cfg)]
+        (build! conn)
+        ;; leaves some indexes unchanged, whose roots the record inlines again
+        (d/transact conn [{:db/id 1 :other 1}])
+        (is (= :ok (:status (audit/verify-chain @conn nil {:deep? true}))) "on the open connection")
+        (let [store (:store @conn)
+              record (k/get store :main nil {:sync? true})]
+          (doseq [[k root] roots]
+            (is (some? (nodes/salt (get record root))) root)
+            ;; nothing is indexed: AVET is as `create-database` wrote it, with its root
+            (when-not (#{:avet-key :temporal-avet-key} k)
+              (is (not (k/exists? store (get-in record [:merkle-roots k]) {:sync? true}))
+                  "it has no object of its own")))
+          (testing "a change to an inlined root is found, though the connection holds the original"
+            (let [cid (get-in record [:meta :datahike/commit-id])
+                  root (:eavt-root record)
+                  blob (nodes/node->blob root)
+                  forged (nodes/blob->branch (nodes/reader-context {})
+                                             (update blob :subtree-count inc))]
+              (is (nodes/branch? root))
+              (k/assoc store cid (assoc record :eavt-root forged) {:sync? true})
+              (is (= :mismatch (deep-status conn)))
+              (k/assoc store cid record {:sync? true})
+              (is (= :ok (deep-status conn))))))
+        (d/release conn))
+      (let [conn (d/connect cfg)]
+        (is (check-data @conn))
+        (is (= :ok (deep-status conn)) "after a reopen")
+        (d/transact conn [{:db/id 1 :other 2}])
+        (is (= :ok (deep-status conn)) "and a commit from restored roots")
+        (d/release conn))
+      (d/delete-database cfg))))
+
+(deftest a-database-sent-to-a-peer-brings-its-inlined-roots
+  (doseq [crypto? [false true]]
+    (let [cfg (mk-cfg "wire" {:fuse-index-roots? true :crypto-hash? crypto?
+                              :index-config {:branching-factor 16}})
+          _ (d/create-database cfg)
+          conn (d/connect cfg)
+          reg (cbor/registry)
+          _ (build! conn)
+          sent (boring/encode @conn {:registry reg})
+          report (boring/encode (d/transact conn [{:db/id 1 :n 7}]) {:registry reg})
+          ;; a later commit, so that no record holds the roots that were sent as its head
+          _ (d/transact conn [{:db/id 1 :n 8}])
+          _ (d/release conn)
+          peer (d/connect cfg)
+          store (:store @peer)]
+      (cbor/register-store! (:store cfg) store)
+      (try
+        (is (check-data (boring/decode sent {:registry reg})))
+        (let [{:keys [db-before db-after]} (boring/decode report {:registry reg})
+              n #(d/q '[:find ?n . :where [1 :n ?n]] (dw/stored->db % store))]
+          (is (= [1000 7] [(n db-before) (n db-after)])))
+        (finally
+          (cbor/unregister-store! (:store cfg))
+          (d/release peer)
+          (d/delete-database cfg))))))
 
 (deftest fusion-gc-and-crypto-audit
   (testing "GC walks fused records; crypto deep audit verifies the inlined root"

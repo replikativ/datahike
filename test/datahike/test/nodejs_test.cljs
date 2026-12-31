@@ -1039,8 +1039,8 @@
                (finally
                  (done)))))))
 
-;; diff-buf phase-3 gate: cljs MERKLE AUDIT (crypto-hash). Validates the cljs port of
-;; branch-crypto-uuid/canon/walk-pss + -recompute-merkle-root, exercised via the real
+;; diff-buf phase-3 gate: cljs MERKLE AUDIT (crypto-hash). Validates
+;; `salted-address`, the walk and -recompute-merkle-root on cljs, exercised via the real
 ;; datahike.audit/verify-chain :deep? API (which re-derives every node's content hash from
 ;; storage and confirms it matches its address). Covers baseline crypto AND crypto+diff-buf
 ;; (branch hash folds the slots), warm and after a cold reopen (projection-on-read). Also

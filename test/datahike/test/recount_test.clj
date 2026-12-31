@@ -5,6 +5,7 @@
   (:require [clojure.core.async :as async]
             [clojure.test :refer [deftest is testing]]
             [datahike.api :as d]
+            [datahike.audit :as audit]
             [datahike.index.recount :as recount]
             [datahike.migrate.fs :as fs]
             [datahike.tools :as dt]
@@ -356,10 +357,7 @@
       (is (thrown-with-msg? Exception #"released" (recount/census conn))))
     (d/delete-database cfg)))
 
-(deftest a-content-addressed-store-is-recounted-in-place
-  ;; Under :crypto-hash? an address is the hash of a node's content, which does not
-  ;; include its count: the rewritten branches keep their addresses and their blobs
-  ;; are overwritten.
+(deftest a-crypto-hash-store-can-be-recounted
   (let [cfg (cfg {:crypto-hash? true})]
     (d/create-database cfg)
     (let [conn (d/connect cfg)
@@ -373,8 +371,9 @@
                 roots (mapv #(.-_address ^PersistentSortedSet (get @conn %)) [:eavt :aevt])
                 datoms (vec (d/datoms @conn :eavt))]
             (is (= erased (unknown (recount/recount! conn))))
-            (is (= roots (mapv #(.-_address ^PersistentSortedSet (get @conn %)) [:eavt :aevt]))
-                "the roots keep their addresses")
+            (is (not-any? (set roots) (mapv #(.-_address ^PersistentSortedSet (get @conn %)) [:eavt :aevt]))
+                "an address covers the count, so the rewritten roots have new ones")
+            (is (= :ok (get-in (audit/verify-chain @conn nil {:deep? true}) [:deep :status])))
             (is (not= commit-id (get-in @conn [:meta :datahike/commit-id])) "and it is a commit of its own")
             (d/transact conn [{:k 99999 :v "after"}])
             (d/release conn)

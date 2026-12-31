@@ -321,6 +321,24 @@
     :aevt dd/cmp-datoms-aevt-replace
     :avet dd/cmp-datoms-av-only))
 
+(defn- keep-salted-root!
+  "`pset`, just stored. With :crypto-hash? the storage keeps salted copies of the nodes
+   (see `CachedStorage`) and the set its own; the root that root fusion inlines into the
+   commit record has to be the stored one. Without a new root there is nothing to do: the
+   set has the stored one already."
+  [^PersistentSortedSet pset]
+  (let [storage #?(:clj (.-_storage pset) :cljs (.-storage pset))
+        {:keys [crypto-hash? fuse-index-roots?]} (:config storage)]
+    (when (and crypto-hash? fuse-index-roots?)
+      (let [address #?(:clj (.-_address pset) :cljs (.-address pset))]
+        ;; From the end, where a flush leaves its root; a flush of another version through
+        ;; the same storage can have added to the queue, or emptied it.
+        (when-let [node (or (some (fn [[a node]] (when (= a address) node))
+                                  (rseq @(:pending-writes storage)))
+                            (wrapped/lookup (:cache storage) address))]
+          (di/-seed-root! pset node))))
+    pset))
+
 ;; BTSet implements both arities on its prototype. ^not-native lets CLJS
 ;; call the options arity directly without a second protocol dispatch.
 
@@ -387,12 +405,12 @@
   (-flush
     ([^PersistentSortedSet pset _]
      (psset/store pset)
-     pset)
+     (keep-salted-root! pset))
     #?(:cljs
        ([pset _ opts]
         (async+sync (not (false? (:sync? opts)))
                     (do (pa/await (psset/store pset opts))
-                        pset)))))
+                        (keep-salted-root! pset))))))
   (-transient [^PersistentSortedSet pset]
     (transient pset))
   (-persistent! [^PersistentSortedSet pset]
@@ -418,8 +436,9 @@
     ;; address.
     ;;
     ;; The consequence is bounded: the only caller is root fusion
-    ;; (`writing/db->stored`), and the restore side is presence-based
-    ;; (`cond-> ... root (-seed-root! root)`), so a nil here costs one storage
+    ;; (`writing/fused-roots`), and the restore side is presence-based
+    ;; (`cond-> ... root (-seed-root! root)`). An address-rooted set comes from a
+    ;; streaming build, which wrote its root, so a nil here costs one storage
     ;; read for the root and nothing else. Deliberately NOT "fixed" by
     ;; restoring here: on ClojureScript a sync restore can raise
     ;; :storage/sync-read-unavailable, which would turn a graceful loss of an
@@ -447,36 +466,21 @@
     (sequential? x) (mapv canon x)
     :else x))
 
-(defn- branch-content-uuid
-  "Content-addressed UUID of a Branch. Baseline (no diff-buf slots): hash of the
-   child-address vector — UNCHANGED from pre-diff-buf stores. With buffered slots,
-   the durable representation is (anchors + per-child diffs), so the slots must
-   fold into the hash: two logically different trees can share identical anchor
-   addresses and differ only in their diffs, and a tampered slot diff would
-   otherwise be invisible to the merkle audit. Slot data is canonicalized via
-   `canon` so live and restored nodes hash identically. Representation-dependent
-   by design: the same logical content hashes differently under different
-   :diff-buf-size settings (which are create-time-fixed per store)."
-  [^Branch node]
-  (let [addrs #?(:clj (vec (.addresses ^Branch node))
-                 :cljs (vec (.-addresses node)))
-        slots #?(:clj (.slotsForStorage ^Branch node)
-                 :cljs (branch/slots-for-storage node))]
-    (if (seq slots)
-      (uuid [addrs (canon slots)])
-      (uuid addrs))))
+(defn- salted-address
+  "The address of `node` in a :crypto-hash? store: a hash over the salt the node carries and
+   everything a reader takes from its blob, the separator keys and element counts of a branch
+   included. An address names a node's content, its children by address, so the root address
+   covers the tree.
 
-(defn- leaf-content-uuid
-  "Content-addressed UUID of a Leaf: hash of its datoms in vector form."
+   The salt is random, so no two writes share an address and none returns: root fusion and
+   the collectors treat these addresses like any other. The same content in another store, or
+   written twice, has another address.
+
+   `:ref-type` is left out, it belongs to the process that reads. So are the measures, which
+   a node may fill in later and which datom indexes do not have."
   [node]
-  (uuid (mapv (comp vec seq) #?(:clj (.keys ^Leaf node) :cljs (.-keys node)))))
-
-(defn- gen-address [#?(:clj ^ANode node :cljs node) crypto-hash?]
-  (if crypto-hash?
-    (if (instance? Branch node)
-      (branch-content-uuid node)
-      (leaf-content-uuid node))
-    (squuid)))  ;; Sequential UUID for better index locality
+  (uuid [(pss-nodes/salt node)
+         (canon (dissoc (pss-nodes/node->blob node) :salt :ref-type :measure :child-measures))]))
 
 (declare walk-pss-node!)
 
@@ -516,18 +520,13 @@
 (defn- walk-pss-node!
   "Like walk-pss-address! but for a node already in hand — used for a FUSED
    root, which is inlined in the db-record and therefore not a separate
-   konserve object. Recomputes the node's content UUID (same projections as
-   gen-address: a Branch folds its diff-buf slots, so a tampered buffered
-   diff is detected like any other content), confirms it equals `address`,
-   and recurses into its children (which ARE separate objects) via
-   walk-pss-address!."
+   konserve object. Recomputes the node's address (`salted-address`), confirms
+   it equals `address`, and recurses into its children (which ARE separate
+   objects) via walk-pss-address!."
   [store node address verified errors]
   (when-not (contains? @verified address)
-    (let [recomputed (cond
-                       (instance? Branch node)
-                       (branch-content-uuid node)
-                       (instance? Leaf node)
-                       (leaf-content-uuid node))]
+    (let [recomputed (when (or (instance? Branch node) (instance? Leaf node))
+                       (salted-address node))]
       (cond
         (nil? recomputed)
         (swap! errors conj {:type :audit/unknown-node-class
@@ -551,9 +550,8 @@
 (extend-type #?(:clj PersistentSortedSet :cljs BTSet)
   IAuditable
   (-merkle-root [pset]
-    ;; gen-address (above) makes every node UUID a recursive content
-    ;; hash of its datoms under :crypto-hash?, so the root address
-    ;; captures the whole tree. Set by psset/store during -flush.
+    ;; Under :crypto-hash? the root address covers the whole tree, see
+    ;; `salted-address`. Set by psset/store during -flush.
     ;; Returns nil when unflushed; never throws.
     #?(:clj (.-_address ^PersistentSortedSet pset) :cljs (.-address pset)))
   (-recompute-merkle-root [pset]
@@ -562,8 +560,8 @@
     ;; content on read, so without this walk a tampered .ksv file would
     ;; round-trip undetected — only the in-memory address would still
     ;; look correct. Returns a result map; never throws on mismatch.
-    ;; Cross-platform: the walk/recompute (branch-content-uuid + canon +
-    ;; uuid) is shared, so hashes match cross-host.
+    ;; Cross-platform: the walk and `salted-address` are shared, so hashes match
+    ;; cross-host.
     (let [address #?(:clj (.-_address ^PersistentSortedSet pset) :cljs (.-address pset))
           storage #?(:clj (.-_storage ^PersistentSortedSet pset) :cljs (.-storage pset))
           store   (some-> storage :store)]
@@ -619,53 +617,25 @@
   (store [_ node #?(:cljs opts)]
     (@cost-center-fn :store)
     (swap! stats update :writes inc)
-    (let [;; Only reuse addresses when not using crypto-hash (content-addressed storage
-          ;; requires the address to match the content)
-          reused (when-not (:crypto-hash? config)
-                   (freelist-pop! freelist))
-          address (or reused (gen-address node (:crypto-hash? config)))
-          _ (log/trace :datahike/index-write {:address address :reused (boolean reused) :crypto-hash (:crypto-hash? config)})]
+    (let [crypto-hash? (:crypto-hash? config)
+          ;; The salt stays with the stored node: one read back is written again by a
+          ;; replica or inlined into a commit, and has to keep the address it has.
+          node (if crypto-hash? (pss-nodes/with-salt node (random-uuid)) node)
+          ;; An address that covers the content cannot be reused for another node.
+          reused (when-not crypto-hash? (freelist-pop! freelist))
+          address (cond
+                    crypto-hash? (salted-address node)
+                    reused       reused
+                    :else        (squuid)) ; sequential, for index locality
+          _ (log/trace :datahike/index-write {:address address :reused (boolean reused) :crypto-hash crypto-hash?})]
       ;; Evict old cached value when reusing an address
       (when reused
         (wrapped/evict cache address))
-      ;; UN-FREE. An address we are publishing is LIVE, whatever an earlier
-      ;; supersession said about it. PSS reports a free at MUTATION time — the old
-      ;; root address goes to markFreed inside `cons`/`disjoin`, before store has
-      ;; decided anything — and `IStorage.markFreed` is explicit that this is "a HINT,
-      ;; not a reachability claim", leaving it to us to establish that no live version
-      ;; needs an address before acting on it. We did not.
-      ;;
-      ;; Under `:crypto-hash?` an address is a pure function of content, so any commit
-      ;; that ends with content it started with republishes the very address it just
-      ;; superseded. Measured on a file store, bf 8, one `{:a 12345}` transacted and
-      ;; then retractEntity'd: freed-set 14, reachable 39, OVERLAP 6 — six live nodes
-      ;; marked freed, where the seed phase had overlap 0.
-      ;;
-      ;; That is not benign here. `freelist-pop!` above is already gated off for
-      ;; crypto-hash, but online-gc's OTHER branch is `delete-freed-addresses!`
-      ;; (online_gc.cljc:199/:219 select it precisely when crypto-hash? is on), so
-      ;; those six blobs are deleted once the grace period expires — while the current
-      ;; db still points at them.
-      ;;
-      ;; Not a concern with the default squuid addressing, where every write gets a
-      ;; fresh address and a freed one is dead forever.
-      ;;
-      ;; This closes free-then-write, which is the order PSS actually produces. The
-      ;; reverse (write, then free the same address later in one commit) would need a
-      ;; per-commit written-set to catch; the one site that could produce it —
-      ;; Branch.store freeing a flushed child's anchor — cannot, because a child with a
-      ;; non-empty diff has different content from its anchor and so a different
-      ;; address.
-      (when (contains? @freed-set address)
-        (log/trace :datahike/index-unfreed {:address address})
-        (swap! freed-set disj address)
-        (swap! freed-addresses (fn [pairs] (filterv #(not= address (first %)) pairs))))
       (swap! pending-writes conj [address node])
       (wrapped/miss cache address node)
       ;; The write itself is synchronous either way — it buffers onto
-      ;; `pending-writes` and the address is derived from the node's content, so
-      ;; no IO happens here. But a caller running under `:sync? false` AWAITS
-      ;; what this returns, and awaiting a raw address is a type error, not a
+      ;; `pending-writes`, so no IO happens here. But a caller running under
+      ;; `:sync? false` AWAITS what this returns, and awaiting a raw address is a type error, not a
       ;; no-op. `restore` just below already honours the flag the same way; this
       ;; did not, which is why a ClojureScript streaming build failed with
       ;; "fexpr.call is not a function" the moment it stored its first node.

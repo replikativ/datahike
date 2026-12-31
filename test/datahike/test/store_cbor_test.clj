@@ -155,7 +155,7 @@
 (deftest nodes-with-other-settings-survive
   (doseq [[what cfg] {"small nodes, buffered writes" (config :index-config {:branching-factor 8 :diff-buf-size 16})
                       "roots in the head" (config :fuse-index-roots? true)
-                      "content addresses" (config :crypto-hash? true)
+                      "salted addresses" (config :crypto-hash? true)
                       "attribute ids" (config :attribute-refs? true)}]
     (testing what
       (d/create-database cfg)

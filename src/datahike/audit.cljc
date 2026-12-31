@@ -14,6 +14,7 @@
    datahike commit itself)."
   (:require [datahike.db.utils :as dbu]
             [datahike.index.audit :as idx-audit]
+            [datahike.index.interface :as di]
             [datahike.writing :as dw]
             [konserve.core :as k]
             [superv.async #?(:clj :refer :cljs :refer-macros) [go-try- <?-]]
@@ -71,8 +72,8 @@
 ;; head snapshot and compare with the cached roots.
 
 (defn- deep-verify-head
-  "Walk every live index in `db` and ask each to recompute its merkle
-   root. Compare against the stored roots. Returns
+  "Walk every index of `stored-head`, and every secondary index of `db`, and ask
+   each to recompute its merkle root. Compare against the stored roots. Returns
    `{:status :ok|:mismatch, :diffs […], :unsupported […]}`.
 
    Diffs are genuine mismatches (the impl recomputed something and it
@@ -84,6 +85,14 @@
    so this function only dispatches on :status."
   [db stored-head]
   (let [stored-roots (:merkle-roots stored-head)
+        ;; The indexes the record names, with the roots it inlines (root fusion): those
+        ;; have no object of their own, and the ones of an open connection are not what
+        ;; is stored.
+        index (fn [idx-key root-key]
+                (cond-> (di/with-storage (get-in stored-head [:config :index])
+                          (get stored-head idx-key)
+                          (get-in db [:store :storage]))
+                  (get stored-head root-key) (di/-seed-root! (get stored-head root-key))))
         check (fn [idx-key stored live]
                 (let [result (idx-audit/-recompute-merkle-root live)]
                   (case (:status result)
@@ -96,21 +105,21 @@
                                   :stored stored :errors (:errors result)
                                   :recomputed (:root result)})))
         primary (keep identity
-                      [(check :eavt-key (:eavt-key stored-roots) (:eavt db))
-                       (check :aevt-key (:aevt-key stored-roots) (:aevt db))
-                       (check :avet-key (:avet-key stored-roots) (:avet db))
+                      [(check :eavt-key (:eavt-key stored-roots) (index :eavt-key :eavt-root))
+                       (check :aevt-key (:aevt-key stored-roots) (index :aevt-key :aevt-root))
+                       (check :avet-key (:avet-key stored-roots) (index :avet-key :avet-root))
                        (when (:keep-history? (:config db))
                          (check :temporal-eavt-key
                                 (:temporal-eavt-key stored-roots)
-                                (:temporal-eavt db)))
+                                (index :temporal-eavt-key :temporal-eavt-root)))
                        (when (:keep-history? (:config db))
                          (check :temporal-aevt-key
                                 (:temporal-aevt-key stored-roots)
-                                (:temporal-aevt db)))
+                                (index :temporal-aevt-key :temporal-aevt-root)))
                        (when (:keep-history? (:config db))
                          (check :temporal-avet-key
                                 (:temporal-avet-key stored-roots)
-                                (:temporal-avet db)))])
+                                (index :temporal-avet-key :temporal-avet-root)))])
         sec-stored (:secondary stored-roots)
         secondary (when (seq sec-stored)
                     (let [live-indices (:secondary-indices db)
