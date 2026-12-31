@@ -5,6 +5,7 @@
             [clojure.test :refer [deftest is testing]]
             [datahike.api :as d]
             [datahike.connections :as connections]
+            [datahike.connector :as connector]
             [datahike.tx-preds :as txp]
             [datahike.versioning :as v]))
 
@@ -201,3 +202,38 @@
           (is (map? (answer slow)))
           (answer deleted)
           (is (false? (d/database-exists? config))))))))
+
+(deftest exact-waits-ignore-unrelated-closing-branches
+  (let [id [:store :review]
+        conn (connections/closable! (connector/->Connection (atom {})) id)
+        ch (::connections/closed (meta conn))
+        sibling (async/promise-chan)
+        pending {id {ch nil sibling nil} [:store :unrelated] {(async/promise-chan) nil}}
+        ;; Refuse a linear walk even if the requested key would be first.
+        direct (reify clojure.lang.ILookup
+                 (valAt [_ k] (get pending k))
+                 (valAt [_ k missing] (get pending k missing))
+                 clojure.lang.Seqable
+                 (seq [_] (throw (AssertionError. "scanned closing branches"))))]
+    (binding [connections/*connections* (atom (with-meta {} {::connections/closing direct}))]
+      (is (nil? (connections/closing-branch [:store :new])))
+      (is (nil? (connections/closing (constantly false) conn)))
+      (let [both (connections/closing-branch id)
+            one (connections/closing any? conn)]
+        (is (some? one))
+        (is (some? both))
+        (async/close! ch)
+        (is (true? (async/<!! one)))
+        (is (nil? (async/poll! both)))
+        (async/close! sibling)
+        (is (true? (async/<!! both)))))
+    ;; An older handle may refer to the same branch with a different
+    ;; completion channel. A store-wide wait still covers other branches.
+    (let [other (async/promise-chan)
+          registry {id {other nil}}]
+      (binding [connections/*connections* (atom (with-meta {} {::connections/closing registry}))]
+        (is (nil? (connections/closing any? conn)))
+        (let [all (connections/closing #(= :store (first %)))]
+          (is (some? all))
+          (async/close! other)
+          (is (true? (async/<!! all))))))))
