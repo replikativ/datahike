@@ -428,19 +428,18 @@
         (is (= "bytes" (k/get (:store @conn) key nil {:sync? true})))))))
 
 (deftest an-unchanged-pin-is-marked-once
-  (doseq [fuse? [false true]]
-    (with-db* {:fuse-index-roots? fuse?}
-      (fn [conn _]
-        (write-all! conn "a")
-        (let [root (<?? S (roots/pin! @conn {}))
-              walk @#'gc/reachable-in-branch
-              walks (atom [])]
-          (write-all! conn "b")
-          (with-redefs [gc/reachable-in-branch (fn [store key & args]
-                                                 (swap! walks conj key)
-                                                 (apply walk store key args))]
-            (collect! conn (Date.)))
-          (is (= {:main 1 (roots/record-key root) 1} (frequencies @walks))))))))
+  (with-db* {}
+    (fn [conn _]
+      (write-all! conn "a")
+      (let [root (<?? S (roots/pin! @conn {}))
+            walk @#'gc/reachable-in-branch
+            walks (atom [])]
+        (write-all! conn "b")
+        (with-redefs [gc/reachable-in-branch (fn [store key & args]
+                                               (swap! walks conj key)
+                                               (apply walk store key args))]
+          (collect! conn (Date.)))
+        (is (= {:main 1 (roots/record-key root) 1} (frequencies @walks)))))))
 
 (deftest a-stale-frontend-is-not-asked
   (let [id (random-uuid)]

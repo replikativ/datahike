@@ -4,6 +4,7 @@
   (:require [clojure.test :refer [deftest is testing]]
             [clojure.set :as set]
             [datahike.api :as d]
+            [datahike.commit-delta :as delta]
             [datahike.gc :as gc]
             [datahike.gc-roots :as roots]
             [datahike.index.interface :as idx]
@@ -42,12 +43,12 @@
         families))
 
 (deftest warm-mark-covers-cold-closure-and-survives-sweep
-  (doseq [budget [1 4 64] fused? [false true]]
-    (testing (str "diff-buf-size " budget " fused " fused?)
+  (doseq [budget [0 1 64]]
+    (testing (str "diff-buf-size " budget)
       (let [id (random-uuid)
             cfg {:store {:backend :file :id id :path (str "/tmp/dh-diff-buf-mark-" id)}
                  :schema-flexibility :write :keep-history? true :crypto-hash? true
-                 :fuse-index-roots? fused? :index-config {:branching-factor 8 :diff-buf-size budget}}]
+                 :index-config {:branching-factor 8 :diff-buf-size budget}}]
         (d/create-database cfg)
         (try
           (let [conn (d/connect cfg) released? (atom false)]
@@ -67,7 +68,8 @@
                 (d/transact conn (mapv #(vector :db/retractEntity %) (take 20 (drop 10 ids))))
                 (let [expected (d/q '[:find ?e ?n :where [?e :n ?n]] @conn)]
                   (doseq [branch [:main :retained]
-                          {:keys [oracle marked]} (record-marks store (k/get store branch nil {:sync? true}))]
+                          {:keys [oracle marked]} (record-marks store (delta/resolve-roots store (k/get store branch nil {:sync? true})
+                                                                                           {:sync? true}))]
                     (is (= oracle marked)))
                   (is (= 580 (count expected)))
                   ;; Collapse history: only the current head and the :retained head stay roots.

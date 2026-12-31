@@ -142,11 +142,11 @@
   `[:config :store :id]`, which is kept, and connections replace the config
   with their own.
 
-  With root fusion it carries the roots of its indexes, as a stored record does:
-  they have no object in the store the peer could read."
+  It carries the roots its indexes hold: there may be no object for them in the
+  store, where the peer would read the others."
   [db]
   (-> (second (dw/db->stored db false))
-      (merge (dw/fused-roots (:config db) db))
+      (merge (dw/held-roots db))
       (update :config ds/config->stored)))
 
 (defn- tx-report->wire

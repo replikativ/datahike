@@ -92,7 +92,7 @@
           (is (= {:keep-history? true :schema-flexibility :write :attribute-refs? false
                   :index :datahike.index/persistent-set
                   :index-config {:branching-factor 512 :diff-buf-size 0}
-                  :crypto-hash? false :commit-graph? true :fuse-index-roots? false
+                  :crypto-hash? false :commit-graph? true
                   :max-string-length 0 :max-bytes-length 0 :max-float-array-length 0
                   :max-double-array-length 0 :max-tuple-string-length 0}
                  (:settings h))
@@ -779,12 +779,11 @@
       (finally (teardown cfg)))))
 
 (deftest unsafe-config-does-not-add-an-absent-setting
-  ;; created without :commit-graph?, :fuse-index-roots? or :index-config
+  ;; created without :commit-graph? or :index-config
   (let [cfg (mem-cfg)]
     (try
       (d/create-database cfg)
       (doseq [[k v] [[:commit-graph? false]
-                     [:fuse-index-roots? true]
                      [:index-config {:branching-factor 64}]
                      [:index-config {:diff-buf-size 8}]]]
         (testing (pr-str k v)

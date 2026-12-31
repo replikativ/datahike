@@ -2282,7 +2282,10 @@
                   :db.purge/attribute "Purge attribute is only available in temporal databases."
                   "Purge entity is only available in temporal databases.")
                 {:error :transact/purge :operation op :tx-data op-vec}))
-   (let [history (HistoricalDB. db (volatile! nil))]
+   (let [history (HistoricalDB. db (volatile! nil))
+         ;; For the commit: what is erased here may still be in recent commit records,
+         ;; see `datahike.commit-delta/delta?`.
+         report (assoc-in report [:db-after :datahike/purged-tx] (current-tx report))]
      (if (= :db.history.purge/before op)
        (pa/await (purge-before db report eid #?@(:cljs [opts])))
        (if-some [e (pa/await (dbu/entid history eid #?@(:cljs [nil opts])))]

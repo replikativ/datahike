@@ -5129,7 +5129,7 @@
    removed) and one computed from the commit's own trees, per node and
    memoized by node address, so its cost follows the nodes the commit wrote;
    each node not seen before is confirmed in the store (one existence call
-   per node; a root a fused record embeds has none; a tiered store may answer
+   per node; a root that a record holds as a change has none; a tiered store may answer
    from its frontend). A `psset/diff` difference that mismatches or throws is
    retried with the canonical scan, and a base chosen by size is chosen again
    with canonical differences; a second mismatch fails the export. Heads and

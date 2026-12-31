@@ -6,10 +6,11 @@
    Every retention assertion has its control — the same sweep with the root
    released, or with it expired — so a passing test cannot be one where nothing
    was collectable to begin with."
-  (:require [clojure.test :refer [deftest is testing]]
+  (:require [clojure.test :refer [deftest is testing use-fixtures]]
             [clojure.set :as set]
             [datahike.api :as d]
             [datahike.blob :as blob]
+            [datahike.commit-delta :as delta]
             [datahike.gc :as gc]
             [datahike.gc-guard :refer [with-unreferenced-writes]]
             [datahike.gc-roots :as roots]
@@ -17,6 +18,11 @@
             [konserve.core :as k]
             [superv.async :refer [<?? S]])
   (:import [java.util Date]))
+
+(use-fixtures :each
+  ;; Every commit is a checkpoint. Otherwise a collection keeps the commits that a kept one
+  ;; builds on, see `commit-delta-test`.
+  (fn [f] (with-redefs [delta/max-commits 1] (f))))
 
 (sec/register-index-type!
  :test/external-generation

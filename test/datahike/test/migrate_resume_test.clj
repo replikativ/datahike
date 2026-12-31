@@ -17,6 +17,7 @@
             [clojure.core.async :as async]
             [datahike.api :as d]
             [datahike.blob :as blob]
+            [datahike.commit-delta :as delta]
             [datahike.constants :as const]
             [datahike.gc-guard :refer [with-unreferenced-writes]]
             [datahike.migrate :as m]
@@ -146,10 +147,10 @@
         (f)))))
 
 (defn- fail-konserve-write
-  "Let `after` commits (on a multi-key store), or `node-after` index-node writes
-   (on a per-key store such as `:file`), through, then tear the next commit:
-   write the first half of its keys — index nodes, which a commit writes before
-   the head — and fail. A store that went away in the middle of a commit, after
+  "Let `after` commits (on a multi-key store), or `node-after` writes of
+   immutable values (on a per-key store such as `:file`), through, then tear the
+   next commit: write the first half of its keys — index nodes and the commit's
+   record, which a commit writes before the head — and fail. A store that went away in the middle of a commit, after
    some of its nodes landed and before the head moved. Covers both commit paths:
    one `multi-assoc` per commit on a multi-key store, one `assoc` per key
    otherwise."
@@ -184,6 +185,11 @@
                          (orig-assoc store key val meta opts))))]
         (f)))))
 
+(defn- checkpoints-only
+  "`inject` with every commit writing its index nodes."
+  [inject]
+  (fn [f] (with-redefs [delta/max-commits 1] (inject f))))
+
 (defn- injected-xform
   "A stateless transducer that throws at raw record `k` — the batcher dies with
    records buffered but not flushed."
@@ -203,7 +209,8 @@
     (doseq [eids [:preserve :offset]
             [label inject fresh?] [["between commits (batch 3)" (fail-writer-call 3) false]
                                    ["between commits (batch 1): nothing committed" (fail-writer-call 1) true]
-                                   ["inside a commit" (fail-konserve-write 3 40) false]]]
+                                   ["inside a commit that holds its change" (fail-konserve-write 3 3) false]
+                                   ["inside a commit that writes its nodes" (checkpoints-only (fail-konserve-write 3 40)) false]]]
       (testing (str eids ", " label)
         (let [ref (reference dump {:eids eids})
               r (interrupted-then-resumed dump {:eids eids} inject {})]

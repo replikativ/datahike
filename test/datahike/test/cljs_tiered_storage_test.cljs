@@ -11,6 +11,7 @@
   (:require [cljs.test :refer [deftest is async]]
             [cljs.cache.wrapped :as cw]
             [datahike.api :as d]
+            [datahike.commit-delta :as delta]
             [datahike.schema-cache :as sc]
             [datahike.test.async :refer-macros [deftest-async]]
             [datahike.tx-preds :as txp]
@@ -124,7 +125,7 @@
                      :backend-config file}
              :writer {:backend :self :write-fn-map {'transact! writer/suspendable-transact}}
              :store-cache-size 1 :index-config {:branching-factor 8}
-             :fuse-index-roots? false :schema-flexibility :read :keep-history? true}
+             :schema-flexibility :read :keep-history? true}
         opts {:sync? false}]
     (<! (d/create-database cfg))
     (try
@@ -182,7 +183,7 @@
                              :backend-config file}
                      :writer {:backend :self :write-fn-map {'transact! writer/suspendable-transact}}
                      :store-cache-size 1 :index-config {:branching-factor 8 :diff-buf-size (if buffered? 4 0)}
-                     :fuse-index-roots? buffered? :schema-flexibility :write :keep-history? true}
+                     :schema-flexibility :write :keep-history? true}
                 opts {:sync? false}
                 schema [{:db/ident :amount :db/valueType :db.type/long
                          :db/cardinality :db.cardinality/one}]
@@ -224,9 +225,7 @@
           (when buffered?
             (let [db @conn
                   head (<! (k/get (:store db) (get-in db [:config :branch]) nil opts))]
-              (is (every? #(some? (get head %))
-                          [:eavt-root :aevt-root :avet-root
-                           :temporal-eavt-root :temporal-aevt-root :temporal-avet-root]))))
+              (is (some? (:delta head)))))
           (is (= :db.unique/value (get-in @conn [:schema :amount :db/unique])))
           (is (= (vec (range 33)) (mapv :v (d/datoms @conn :avet :amount))))
           (is (= #{100 132} (set (map :e (d/datoms (d/history @conn) :avet :amount 0)))))
@@ -241,7 +240,7 @@
                      :backend-config file}
              :writer {:backend :self :write-fn-map {'transact! writer/suspendable-transact}}
              :store-cache-size 1 :index-config {:branching-factor 8}
-             :fuse-index-roots? false :schema-flexibility :write :keep-history? true}
+             :schema-flexibility :write :keep-history? true}
         plain (-> cfg (assoc :store file) (dissoc :writer))
         opts {:sync? false}
         schema (mapv #(merge {:db/cardinality :db.cardinality/one :db/valueType :db.type/long} %)
@@ -322,7 +321,7 @@
              :writer {:backend :self :writer-ownership :exclusive
                       :write-fn-map {'transact! writer/suspendable-transact}}
              :store-cache-size 1 :index-config {:branching-factor 8 :diff-buf-size 4}
-             :fuse-index-roots? false :schema-flexibility :write :keep-history? false}
+             :schema-flexibility :write :keep-history? false}
         seed (into [{:db/ident :n :db/valueType :db.type/long :db/cardinality :db.cardinality/one}]
                    (map #(hash-map :db/id (+ 10001 %) :n %) (range 80)))
         rows #(into {} (map (juxt :e :v)) (d/datoms % :aevt :n))
@@ -331,8 +330,8 @@
                           (map #(second (first (buffered-delete %))) (range 1 (inc n)))))]
     (try
       (is (map? (<! (d/create-database cfg))))
-      ;; These merges leave two partly filled branches. After cold
-      ;; restoration, deletion 39 merges their slots over the budget.
+      ;; The roots of these commits hold changes of nodes below them. Commit 39 is a
+      ;; checkpoint, which has to read those nodes to write them.
       (doseq [ops (cons seed (map buffered-delete (range 1 39)))]
         (let [conn (d/connect cfg)]
           (try (is (some? (:db-after (<! (d/transact! conn ops)))))
@@ -345,7 +344,9 @@
             db @(:wrapped-atom conn)
             storage (get-in db [:store :storage])
             state #(mapv (fn [k] (deref (get storage k))) [:pending-writes :freed-addresses :freed-set])
-            before (state)]
+            before (state)
+            max-commits delta/max-commits]
+        (set! delta/max-commits 1)
         (try
           (let [first-write (d/transact! conn (buffered-delete 39))
                 [address port] (a/alts! [started (a/timeout 5000)])]
@@ -360,20 +361,27 @@
               (is (= :writer-shut-down (:type (ex-data (<! queued)))))
               (is (= before (state)))
               (is (= (:max-tx db) (:max-tx @(:wrapped-atom conn))))))
-          (finally (a/close! gate) (d/release conn true))))
+          (finally
+            (set! delta/max-commits max-commits)
+            (a/close! gate)
+            (d/release conn true))))
       (let [conn (d/connect cfg)]
         (try
           (is (= (expected 38) (rows @conn)))
           (finally (d/release conn true))))
       ;; Retry from a fresh reader. Queue another deletion behind the
       ;; suspended flush and verify both against the durable backend.
-      (let [conn (d/connect cfg)]
+      (let [conn (d/connect cfg)
+            max-commits delta/max-commits]
+        (set! delta/max-commits 1)
         (try
           (let [a (d/transact! conn (buffered-delete 39))
                 b (d/transact! conn (buffered-delete 40))]
             (is (some? (:db-after (<! a))))
             (is (some? (:db-after (<! b)))))
-          (finally (d/release conn true))))
+          (finally
+            (set! delta/max-commits max-commits)
+            (d/release conn true))))
       (let [conn (d/connect (dissoc cfg :writer))]
         (try
           (is (= (expected 40) (rows @conn)))

@@ -51,8 +51,6 @@
 (def ^:private settings
   [["commit-graph" {}]
    ["crypto" {:crypto-hash? true}]
-   ["fuse" {:commit-graph? false :fuse-index-roots? true}]
-   ["both" {:fuse-index-roots? true}]
    ["safe in 0.8" {:commit-graph? false}]
    ["unsafe-config" {:commit-graph? false :allow-unsafe-config true}]])
 

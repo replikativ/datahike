@@ -147,15 +147,11 @@
 (defn unsafe-retainers
   "What, besides the branch head, keeps naming the nodes online GC frees under the
    datahike `config`: `:commit-graph?` when commit records are written (an absent key
-   means they are; each record names its whole tree) and `:fuse-index-roots?` when
-   index roots are fused (a recycled address taken by a fused root leaves a stale node
-   at that address, which the GC mark prefers). Online GC is sound only when this is
-   empty. On test/online-gc-repros these made older commits read another tree's
+   means they are; each record names its whole tree). Online GC is sound only when this
+   is empty. On test/online-gc-repros these made older commits read another tree's
    datoms or fail, and let gc-storage! delete the live database."
   [config]
-  (cond-> []
-    (not (false? (:commit-graph? config))) (conj :commit-graph?)
-    (:fuse-index-roots? config) (conj :fuse-index-roots?)))
+  (if (false? (:commit-graph? config)) [] [:commit-graph?]))
 
 (defn assert-safe-config!
   "Refuse a `config` that enables online GC where `unsafe-retainers` is not empty.
@@ -176,7 +172,7 @@
                     :remedy    (str "Set :online-gc {:enabled? false} and collect with offline GC:"
                                     " (datahike.gc/start-background-gc! conn {:history-window-ms ...})"
                                     " keeps the store bounded. Online GC is only safe on a database"
-                                    " created with :commit-graph? false and without :fuse-index-roots?.")
+                                    " created with :commit-graph? false.")
                     :config    config}))))
   config)
 
@@ -296,7 +292,7 @@
                          :diff-buf-size diff-buf})
               0)
 
-          ;; Commit records or fused roots name the nodes too; see `unsafe-retainers`.
+          ;; Commit records name the nodes too; see `unsafe-retainers`.
           ;; Connect and create refuse this, so here it is a direct call or a
           ;; background loop started on such a database.
             (skip-unsafe store)

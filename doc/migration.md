@@ -899,9 +899,8 @@ branch names on one commit give one entry.
 * **Every node is in the store** (`:check-node-existence?`, default true).
   Each node the digest has not seen before is checked with `konserve/exists?`
   against the store, because the storage's own node cache can still serve a
-  node a collection has deleted. A root that a record embeds
-  (`:fuse-index-roots?`) has no key of its own and is not checked; its stored
-  descendants are. The check asks konserve, so for a tiered store it can be
+  node a collection has deleted. A root that a commit record holds as a change
+  has no key of its own and is not checked; its stored descendants are. The check asks konserve, so for a tiered store it can be
   answered by the frontend: there it proves the frontend holds the node, not
   the durable backend. It costs one existence call per node not seen before;
   on a local file store that is a file-system lookup, on a remote store a

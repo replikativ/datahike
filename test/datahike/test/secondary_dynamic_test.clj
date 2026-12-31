@@ -421,6 +421,8 @@
                           (fn [& args]
                             (when (compare-and-set! blocked? false true)
                               (deliver commit-entered true)
+                              ;; transactions go on only once the indexes are flushed
+                              ((last args) (first args))
                               (when (= ::timeout (deref commit-release 10000 ::timeout))
                                 (throw (ex-info "test commit gate timed out" {}))))
                             (apply commit! args))

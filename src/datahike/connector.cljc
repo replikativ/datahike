@@ -318,11 +318,10 @@
 
 (def store-fixed-record-keys
   "Top-level config keys that describe how records in the store are laid out
-   and are therefore fixed when the database is created: :fuse-index-roots?
-   (index roots inlined into the db record) and :commit-graph? (whether each
-   commit persists an immutable cid record). Adopted at connect like the
+   and are therefore fixed when the database is created: :commit-graph? (whether
+   each commit persists an immutable cid record). Adopted at connect like the
    create-time-fixed :index-config sub-keys."
-  #{:fuse-index-roots? :commit-graph?})
+  #{:commit-graph?})
 
 (defn- adopt-compressor
   "`config` taking the compressor the database was created with, when its own
@@ -380,7 +379,7 @@
 
 (defn- check-online-gc-compatible
   "Refuse online GC at connect where it frees nodes something else still names:
-   under diff-buf (below), with a commit graph, or with fused roots (in the body).
+   under diff-buf (below) or with a commit graph (in the body).
    Warn once that online GC is deprecated.
 
    Online GC reclaims blobs from persistent-sorted-set's `markFreed` stream, which pss
@@ -413,8 +412,8 @@
                   :diff-buf-size  dbs
                   :remedy         "Set :online-gc {:enabled? false}, or create the database with :diff-buf-size 0, or run d/gc-storage instead."
                   :config         config}))
-    ;; Commit records and fused roots keep naming nodes online GC frees; both are
-    ;; create-time fixed, so an existing database cannot be made safe.
+    ;; Commit records keep naming nodes online GC frees; that is create-time fixed,
+    ;; so an existing database cannot be made safe.
     (online-gc/assert-safe-config! config)
     (when (and enabled? (compare-and-set! online-gc-deprecation-warned? false true))
       (log/warn :datahike/online-gc-deprecated
@@ -429,7 +428,7 @@
   ;; are guarded on the fresh-connect path, not here. The value-size caps live
   ;; only in the stored config and are ignored for normalization too.
   (apply dissoc cfg :writer :store :store-cache-size :search-cache-size
-         :index-config :fuse-index-roots? :commit-graph?
+         :index-config :commit-graph?
          (cons :value-caps (keys dc/default-value-caps))))
 
 (defn- check-header-fixed-settings!

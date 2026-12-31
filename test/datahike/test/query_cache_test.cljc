@@ -308,13 +308,15 @@
 
 #?(:clj
    (deftest heads-whose-datoms-hash-alike-do-not-share-results
-     (let [cfg {:store {:backend :memory :id (random-uuid)}
-                :keep-history? false :schema-flexibility :write}
-           _ (d/create-database cfg)
-           conn (d/connect cfg)
-           q '[:find ?n :where [_ :c/note ?n]]
-           on-x (fn [] (let [c (d/connect (assoc cfg :branch :x))]
-                         (try (d/q q @c) (finally (d/release c)))))]
+     (doseq [crypto-hash? [false true]
+             :let [cfg {:store {:backend :memory :id (random-uuid)}
+                        :crypto-hash? crypto-hash?
+                        :keep-history? false :schema-flexibility :write}
+                   _ (d/create-database cfg)
+                   conn (d/connect cfg)
+                   q '[:find ?n :where [_ :c/note ?n]]
+                   on-x (fn [] (let [c (d/connect (assoc cfg :branch :x))]
+                                 (try (d/q q @c) (finally (d/release c)))))]]
        (try
          (d/transact conn label-schema)
          (d/transact conn [{:c/id "t1"}])

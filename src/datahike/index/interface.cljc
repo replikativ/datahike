@@ -67,16 +67,31 @@
   (-count-slice [index from to cmp] #?@(:cljs [[index from to cmp opts]])
     "Count elements in [from, to] with the given comparator. O(log n) with subtree counts.")
   (-has-subtree-counts? [index] "Returns true if count-slice is O(log n). False means counts are missing and count-slice would degrade to O(n).")
-  (-flush [index backend] #?@(:cljs [[index backend opts]])
-    "Flush and return the index. Resolving buffered changes can require cold reads.")
+  (-flush [index backend] [index backend opts]
+    "Queue what is not stored yet for writing and return the index. Afterwards everything
+     that its root reaches is in the store or in the queue, the root included, and no node
+     holds changes of others. This may read nodes, unless `:sync? false` is given in
+     ClojureScript, which returns an async expression.
+
+     `:root-buffer n` in `opts` is for a commit that holds the root itself, as a change to
+     the one before (`datahike.commit-delta`): the root may hold up to `n` changes of the
+     nodes below, and is not queued. The index holds it from then on, see `-held-root`.
+
+     `:durable-roots` are addresses of roots known to be in the store. A flush without
+     `:root-buffer` queues the root of an index that did not change as well, if the index
+     holds it and it is not one of them. If that takes new nodes, they are in a new index,
+     which is returned: others may be reading this one.")
   (-transient [index] "Returns a transient version of the index")
   (-persistent! [index] "Returns a persistent version of the index")
   (-mark [index] "Return konserve addresses that should be whitelisted for mark and sweep gc.")
-  (-root-node [index] "Returns the in-memory root node of a flushed index, for root fusion (inlining the root into the db-record).")
+  (-root-node [index] "The root node of a flushed index.")
+  (-held-root [index]
+    "The root node, if the index holds it itself so that it cannot be dropped and read
+     again: nothing in the store may have it, as after a flush with `:root-buffer`. Else nil.")
   (-warm! [index opts] "EXPERIMENTAL. Prefetch this index's upper levels into whatever node cache it keeps, breadth-first, so a cold reader does not discover them one blocking round trip at a time. See `datahike.index.persistent-set.warm` for the rationale and the option map, and `datahike.warm` for the db-level entry points.
 
    An index type that has no node cache, or no way to learn a level's addresses before fetching it, implements this as a NO-OP returning `(zero-warm-report opts)` — the point of the protocol is that such a type stays usable through `datahike.api/warm-db` rather than having to be special-cased there. Clojure protocols have no true defaults, so every implementation must say which it is; a type that omits the method entirely will throw, exactly as it does for `-root-node` and `-has-subtree-counts?`.")
-  (-seed-root! [index root-node] "Seeds the in-memory root node after restoring a db-record that inlined it (root fusion). MUTATES the index — call it only on an OWNED, unpublished copy (e.g. the with-storage copy made at attach), never on a stored record's index: records may be shared through the store's cache by every reader of that key. The exception is an index's own root, which this makes it hold strongly. Returns the index."))
+  (-seed-root! [index root-node] "Seeds the in-memory root node after restoring a db-record that does not have it in the store. MUTATES the index — call it only on an OWNED, unpublished copy (e.g. the with-storage copy made at attach), never on a stored record's index: records may be shared through the store's cache by every reader of that key. The exception is an index's own root, which this makes it hold strongly. Returns the index."))
 
 (def default-warm-budget
   "EXPERIMENTAL. Nodes a warm may fetch before it stops. See

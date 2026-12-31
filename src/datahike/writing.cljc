@@ -2,6 +2,7 @@
   "Manage all state changes and access to state of durable store."
   (:require #?(:cljs [is.simm.partial-cps.async :as pa :include-macros true])
             [datahike.connections :refer [invalidate-store-connections! closing]]
+            [datahike.commit-delta :as delta]
             [datahike.constants :as c]
             [datahike.db :as db]
             [datahike.dependency-tracking :as tracking]
@@ -57,11 +58,9 @@
 
    Current heads carry a commit id. Older heads do not, so a shared writer needs
    a complete non-persistent comparison token to retain an unchanged live
-   secondary generation without becoming blind to a foreign update. Fused root
-   values are excluded: their content-derived keys already name them."
-  [:eavt-key :aevt-key :avet-key
-   :temporal-eavt-key :temporal-aevt-key :temporal-avet-key
-   :schema-meta-key :secondary-index-keys
+   secondary generation without becoming blind to a foreign update. The primary
+   indexes are compared by the addresses of their roots."
+  [:merkle-roots :schema-meta-key :secondary-index-keys
    :schema :rschema :system-entities :ref-ident-map :ident-ref-map
    :max-tx :max-eid :op-count :hash :meta :avet-build :avet-build-result])
 
@@ -320,36 +319,40 @@
               false)))
         false))))
 
-(defn- fuse-index-roots? [config]
-  (and (:fuse-index-roots? config)
-       (= (:index config) :datahike.index/persistent-set)))
+(defn- durable-trees?
+  "Whether the primary indexes of `config` are trees that a commit writes to a store."
+  [config]
+  (and (= :datahike.index/persistent-set (:index config))
+       (not= :memory (get-in config [:store :backend]))))
 
-(defn ^:no-doc fused-roots
-  "The root nodes of the flushed `indexes`, under the keys a commit record inlines them
-   (root fusion); nil when `config` does not fuse. Usually nothing else in the store has
-   these nodes, so whoever hands the indexes on has to hand the roots on with them.
+(def ^:private index-roots
+  "The primary indexes of a database, and where a record has the root of each."
+  {:eavt :eavt-root, :aevt :aevt-root, :avet :avet-root
+   :temporal-eavt :temporal-eavt-root
+   :temporal-aevt :temporal-aevt-root
+   :temporal-avet :temporal-avet-root})
 
-   Each index keeps its root strongly from here: it holds a stored root softly, and once
-   that is collected and out of the node cache an open database could not read its index
-   again."
-  [config indexes]
-  (when (fuse-index-roots? config)
-    (into {}
-          (keep (fn [[index root-key]]
-                  (when-let [idx (get indexes index)]
-                    (when-let [root (di/-root-node idx)]
-                      (di/-seed-root! idx root)
-                      [root-key root]))))
-          (cond-> {:eavt :eavt-root, :aevt :aevt-root, :avet :avet-root}
-            (:keep-history? config)
-            (assoc :temporal-eavt :temporal-eavt-root
-                   :temporal-aevt :temporal-aevt-root
-                   :temporal-avet :temporal-avet-root)))))
+(defn- roots-of
+  "`{:eavt-root node …}` with what `root-of` has for the indexes of `db`."
+  [db root-of]
+  (into {}
+        (keep (fn [[index root-key]]
+                (when-let [root (some-> (get db index) root-of)] [root-key root])))
+        index-roots))
+
+(defn ^:no-doc held-roots
+  "The roots that the indexes of `db` hold themselves, as a resolved commit record has them
+   (`datahike.commit-delta`). The store need not have an object for them, so whoever hands
+   the indexes on has to hand these on with them."
+  [db]
+  (when (durable-trees? (:config db))
+    (roots-of db di/-held-root)))
 
 (defn- db->stored*
   "Maps memory db to storage layout. Durable secondary key-maps must already
-   have been prepared; serialization never invokes an adapter."
-  [db flush? prepared-secondary-index-keys #?@(:cljs [primary-flushed?])]
+   have been prepared; serialization never invokes an adapter. The primary indexes are
+   stored as they are: `flush-record` flushes them first."
+  [db flush? prepared-secondary-index-keys]
   (when-not (dbu/db? db)
     (log/raise "Argument is not a database."
                {:type     :argument-is-not-a-db
@@ -363,9 +366,6 @@
                      :ident-ref-map ident-ref-map
                      :ref-ident-map ref-ident-map}
         schema-meta-key (sc/key-of store schema-meta)
-        backend                                           (di/konserve-backend (:index config) store)
-        not-in-memory?                                    (not= :memory (-> config :store :backend))
-        flush! (and flush? not-in-memory? #?@(:cljs [(not primary-flushed?)]))
         ;; Prepare schema meta KV pair for writing, but don't write it here —
         ;; and do NOT record it as written here either. This function is called
         ;; on paths that never write at all (`datahike.cbor` projects a db onto
@@ -379,18 +379,10 @@
                                   [schema-meta-key schema-meta])]
     (when-not (sc/cache-has? schema-meta-key)
       (sc/cache-miss schema-meta-key schema-meta))
-    (let [;; Flush primary indices, capturing the post-flush instances so
-          ;; we can both serialize their storage keys and ask each for a
-          ;; merkle-root via the IAuditable protocol.
-          eavt'          (cond-> eavt flush! (di/-flush backend))
-          aevt'          (cond-> aevt flush! (di/-flush backend))
-          avet'          (cond-> avet flush! (di/-flush backend))
-          temporal-eavt' (when (:keep-history? config)
-                           (cond-> temporal-eavt flush! (di/-flush backend)))
-          temporal-aevt' (when (:keep-history? config)
-                           (cond-> temporal-aevt flush! (di/-flush backend)))
-          temporal-avet' (when (:keep-history? config)
-                           (cond-> temporal-avet flush! (di/-flush backend)))
+    (let [history? (:keep-history? config)
+          temporal-eavt (when history? temporal-eavt)
+          temporal-aevt (when history? temporal-aevt)
+          temporal-avet (when history? temporal-avet)
           ;; Secondary indices manage their own storage (Lucene files,
           ;; konserve, mmap) so they must always be flushed regardless of
           ;; the primary store backend.
@@ -478,13 +470,13 @@
                                              (get secondary-index-keys idx-ident))))))
                              {} (:secondary-indices db))))
           merkle-roots
-          (cond-> {:eavt-key (safe-root eavt')
-                   :aevt-key (safe-root aevt')
-                   :avet-key (safe-root avet')}
+          (cond-> {:eavt-key (safe-root eavt)
+                   :aevt-key (safe-root aevt)
+                   :avet-key (safe-root avet)}
             (:keep-history? config)
-            (assoc :temporal-eavt-key (safe-root temporal-eavt')
-                   :temporal-aevt-key (safe-root temporal-aevt')
-                   :temporal-avet-key (safe-root temporal-avet'))
+            (assoc :temporal-eavt-key (safe-root temporal-eavt)
+                   :temporal-aevt-key (safe-root temporal-aevt)
+                   :temporal-avet-key (safe-root temporal-avet))
             sec-roots
             (assoc :secondary sec-roots))
           ;; Detach index roots before they enter the store: a stored value
@@ -493,22 +485,7 @@
           ;; same invariant hold for identity-preserving stores (tiered
           ;; memory frontend), which would otherwise cache the live root
           ;; with this connection's storage inside. stored->db rebinds.
-          detach (fn [idx] (di/with-storage (:index config) idx nil))
-          ;; Root fusion (EXPERIMENTAL, opt-in): inline each flushed index's
-          ;; root NODE into the db-record; `commit!` then skips writing those
-          ;; roots as separate objects (fused-root-addresses). Nodes carry no
-          ;; storage handle, so no detach is needed. Under crypto-hash? the
-          ;; inlined root carries its salt, and the audit verifies it before
-          ;; recursing into its separately-stored children. PSS-only (the protocol methods
-          ;; are implemented for the persistent-set index).
-          fuse? (and #?(:clj flush! :cljs (and flush? not-in-memory?))
-                     (fuse-index-roots? config))
-          fused-roots (when fuse?
-                        (fused-roots config
-                                     {:eavt eavt' :aevt aevt' :avet avet'
-                                      :temporal-eavt temporal-eavt'
-                                      :temporal-aevt temporal-aevt'
-                                      :temporal-avet temporal-avet'}))]
+          detach (fn [idx] (di/with-storage (:index config) idx nil))]
       [schema-meta-kv-to-write
        (merge
         {:schema-meta-key  schema-meta-key
@@ -519,25 +496,25 @@
          :max-eid         max-eid
          :op-count        op-count
          :merkle-roots    merkle-roots
-         :eavt-key        (detach eavt')
-         :aevt-key        (detach aevt')
-         :avet-key        (detach avet')}
+         :eavt-key        (detach eavt)
+         :aevt-key        (detach aevt)
+         :avet-key        (detach avet)}
         (when (:keep-history? config)
-          {:temporal-eavt-key (detach temporal-eavt')
-           :temporal-aevt-key (detach temporal-aevt')
-           :temporal-avet-key (detach temporal-avet')})
+          {:temporal-eavt-key (detach temporal-eavt)
+           :temporal-aevt-key (detach temporal-aevt)
+           :temporal-avet-key (detach temporal-avet)})
         ;; Only durable job metadata crosses this boundary. Local journal paths,
         ;; cursors, pending effects, candidate roots and leases stay process-local.
         (select-keys db [:avet-build :avet-build-result])
         (when secondary-index-keys
-          {:secondary-index-keys secondary-index-keys})
-        fused-roots)])))
+          {:secondary-index-keys secondary-index-keys}))])))
 
 (defn db->stored
-  "Maps memory db to storage layout. Index flushes add [k v] pairs to pending-writes."
-  ([db flush?] (db->stored* db flush? nil #?@(:cljs [false])))
+  "Maps memory db to storage layout. `flush?` says that it is for storing. The primary
+   indexes have to be flushed already then."
+  ([db flush?] (db->stored* db flush? nil))
   ([db flush? prepared-secondary-index-keys]
-   (db->stored* db flush? prepared-secondary-index-keys #?@(:cljs [false]))))
+   (db->stored* db flush? prepared-secondary-index-keys)))
 
 (def ^:dynamic *on-secondary-restore-failure*
   "What to do when a secondary index that EXISTS in storage cannot be restored.
@@ -741,15 +718,13 @@
         ;; (tiered memory frontend) return the stored object as-is — so
         ;; binding must happen here, at materialization, for every backend.
         ;;
-        ;; Root fusion: seed an inlined root into the COPY, never into the
-        ;; stored record's index — the record may be shared through the
-        ;; store's cache by every reader of this key, and shared objects are
-        ;; read-only (the cross-version projection lesson, persistent-sorted-set
-        ;; #19). The with-storage copy is owned and unpublished, so the
-        ;; seed mutation is single-threaded by construction; root() then
-        ;; returns the fused root with no storage round-trip (deeper
-        ;; children stay lazy). Presence-based, so fused and legacy records
-        ;; both restore — no reader config needed.
+        ;; A root the record has itself (`delta/resolve-roots`, or a db sent by
+        ;; a peer) goes into the COPY, never into the stored record's index —
+        ;; the record may be shared through the store's cache by every reader
+        ;; of this key, and shared objects are read-only (the cross-version
+        ;; projection lesson, persistent-sorted-set #19). The with-storage copy
+        ;; is owned and unpublished, so the seed mutation is single-threaded by
+        ;; construction.
         attach (fn [idx root]
                  (cond-> (di/with-storage (:index config) idx (:storage store))
                    root (di/-seed-root! root)))]
@@ -791,25 +766,35 @@
         {::stored-head-identity (stored-head-identity stored-db)})
       runtime-schema-meta))))
 
+(defn- writable-snapshot
+  "The db of `stored-db`, on which a commit can build: what that needs to know of the record
+   is kept with the store."
+  [stored-db store opts]
+  (async+sync (:sync? opts) *default-sync-translation*
+              (go-try-
+               (let [schema-meta (<?- (read-schema-meta store stored-db opts))
+                     resolved    (<?- (delta/resolve-roots store stored-db opts))]
+                 (delta/remember! store (delta/state resolved) nil)
+                 (materialize-db resolved store schema-meta)))))
+
 (defn stored->db
   "Constructs in-memory db instance from stored map value."
   [stored-db store]
-  (materialize-db stored-db store (read-schema-meta store stored-db {:sync? true})))
+  (writable-snapshot stored-db store {:sync? true}))
 
 #?(:cljs
    (defn load-stored-db
-     "Await schema metadata before materializing a writable snapshot."
+     "`stored->db` for a store that has to be awaited."
      [stored-db store sync?]
-     (async+sync sync? *default-sync-translation*
-                 (go-try-
-                  (materialize-db stored-db store (<?- (read-schema-meta store stored-db {:sync? sync?})))))))
+     (writable-snapshot stored-db store {:sync? sync?})))
 
 (defn- read-only-snapshot [stored-db store sync?]
   (async+sync sync? *default-sync-translation*
               (go-try-
-               (let [schema-meta (<?- (read-schema-meta store stored-db {:sync? sync?}))]
+               (let [schema-meta (<?- (read-schema-meta store stored-db {:sync? sync?}))
+                     resolved    (<?- (delta/resolve-roots store stored-db {:sync? sync?}))]
                  (binding [*on-secondary-restore-failure* :drop]
-                   (materialize-db stored-db store schema-meta))))))
+                   (materialize-db resolved store schema-meta))))))
 
 (defn stored->db-read-only
   "`stored->db` for a db that can never be written back — a historical commit, a
@@ -895,8 +880,7 @@
   (async+sync sync? *default-sync-translation*
               (go-try-
                (let [walk-opts {:sync? sync? :await-read-through? true}
-                     schema-meta (<?- (read-schema-meta store stored walk-opts))
-                     new-db (materialize-db (assoc stored :config (:config old)) store schema-meta)]
+                     new-db (<?- (writable-snapshot (assoc stored :config (:config old)) store walk-opts))]
                  #?(:clj
                     (doseq [index-key primary-index-keys]
                       (let [old-index (get old index-key)
@@ -1080,38 +1064,18 @@
 
    In audit-grade mode, returns a content-addressed UUID-5 over the
    stored `:merkle-roots` map + schema-meta-key + max-tx + max-eid +
-   meta. Otherwise falls back to `[hash max-tx max-eid meta]`, wrapped
-   in `squuid` when `:crypto-hash?` is off."
+   meta. Otherwise the id is unique and says nothing about the content:
+   `:hash` is additive and collides, so an id made from it could name two
+   different commits."
   ([db] (create-commit-id db nil))
   ([db stored-db]
-   (let [{:keys [hash max-tx max-eid meta config]} db
-         content (if (audit-grade? config stored-db)
-                   [(:merkle-roots stored-db)
-                    (:schema-meta-key stored-db)
-                    max-tx max-eid
-                    (dissoc meta :datahike/commit-id)]
-                   [hash max-tx max-eid meta])
-         content-uuid (uuid content)]
-     (if (:crypto-hash? config)
-       content-uuid
-       (squuid content-uuid)))))
-
-(defn- fused-root-addresses
-  "When root fusion is enabled, the addresses of the index root nodes that
-  `db->stored` inlined into the record. These must be excluded from the
-  pending-writes drain so they are not also written as separate objects.
-  Each index's root address == its post-flush `_address` — exactly the value
-  `db->stored` captured in `:merkle-roots`, and exactly its pending-writes
-  key. Exact-by-address: deeper dirty nodes stay. No other node refers to a
-  root, since every write has an address of its own."
-  [config db-to-store]
-  (when (fuse-index-roots? config)
-    (->> (select-keys (:merkle-roots db-to-store)
-                      [:eavt-key :aevt-key :avet-key
-                       :temporal-eavt-key :temporal-aevt-key :temporal-avet-key])
-         vals
-         (remove nil?)
-         set)))
+   (let [{:keys [max-tx max-eid meta config]} db]
+     (if (audit-grade? config stored-db)
+       (uuid [(:merkle-roots stored-db)
+              (:schema-meta-key stored-db)
+              max-tx max-eid
+              (dissoc meta :datahike/commit-id)])
+       (squuid)))))
 
 (defn write-pending-kvs!
   "Writes a collection of key-value pairs to the store.
@@ -1222,10 +1186,7 @@
    and reading it fails with `:node-not-found`. The build passes a store with
    its OWN buffer (see `with-own-pending-writes`): the connection's buffer
    holds the nodes of a transaction committing beside it, which only that
-   commit may write. Same guard contract as `bulk-flush-fn`. Under root fusion
-   the commit would have inlined the roots rather than written them; written
-   here, they are also separate objects that nothing names, which the GC
-   reclaims. Written as one ordered batch on a store that takes one, the way
+   commit may write. Same guard contract as `bulk-flush-fn`. Written as one ordered batch on a store that takes one, the way
    the commit would have written them."
   [store sync?]
   (let [kvs (get-and-clear-pending-kvs! store)]
@@ -1256,46 +1217,144 @@
   [db]
   (boolean (get-in db [:config :writer :require-fencing])))
 
-#?(:cljs
-   (defn- bind-primary-storage [db storage]
-     (reduce (fn [db k]
-               (if-let [tree (get db k)]
-                 (assoc db k (di/with-storage :datahike.index/persistent-set tree storage))
-                 db))
-             db primary-index-keys)))
+(defn- bind-primary-storage [db storage]
+  (reduce (fn [db k]
+            (if-let [tree (get db k)]
+              (assoc db k (di/with-storage :datahike.index/persistent-set tree storage))
+              db))
+          db primary-index-keys))
+
+(defn- attempt-storage [storage]
+  (assoc storage :pending-writes (atom []) :freed-addresses (atom [])
+         :freed-set (atom #{})))
 
 #?(:cljs
-   (defn- attempt-storage [storage]
-     (assoc storage :pending-writes (atom []) :freed-addresses (atom [])
-            :freed-set (atom #{}))))
+   (defn ^:no-doc suspending-flush?
+     "Whether the flush of a commit may have to read: a root that takes up changes of its
+      children, or gives them to them, restores those children."
+     [db]
+     (durable-trees? (:config db))))
 
 #?(:cljs
-   (defn ^:no-doc buffered-flush? [db]
-     ;; A branch merge can exceed the buffer budget and restore an
-     ;; unchanged child during store. This setting is fixed at creation.
-     (let [{:keys [config store]} db]
-       (and (= :datahike.index/persistent-set (:index config))
-            (not= :memory (get-in config [:store :backend]))
-            (not (get-in config [:online-gc :enabled?]))
-            (or (pos? (get-in config [:index-config :diff-buf-size] 0))
-                (pos? (:datahike/diff-buf-size store 0)))))))
-
-#?(:cljs
-   (defn- flush-buffered [db]
-     ;; Do not expose partial flushes to the connection's pending queue.
-     ;; Rebind the addressed roots before returning them to the writer.
+   (defn- flush-suspending [db backend opts]
      (pa/async
-      (let [store (:store db)
-            storage (:storage store)
-            attempt (attempt-storage storage)
-            backend (di/konserve-backend (:index (:config db)) store)
-            staged (bind-primary-storage db attempt)]
-        (loop [ks (seq primary-index-keys)]
-          (when-let [k (first ks)]
-            (when-let [index (get staged k)]
-              (pa/await (di/-flush index backend {:sync? false})))
-            (recur (next ks))))
-        [(bind-primary-storage staged storage) @(:pending-writes attempt)]))))
+      (loop [db db, ks (seq primary-index-keys)]
+        (if-let [k (first ks)]
+          (recur (if-let [index (get db k)]
+                   (assoc db k (pa/await (di/-flush index backend (assoc opts :sync? false))))
+                   db)
+                 (next ks))
+          db)))))
+
+(defn- flush-indexes
+  "`[db writes]`: `db` with its primary indexes flushed, and what they queued.
+
+   With `apart?` that is done on copies, and the queue of the connection never holds a part
+   of it: for a flush that suspends, or runs beside the writer."
+  [db opts apart? sync?]
+  (let [{:keys [store config]} db
+        storage (:storage store)
+        attempt (if apart? (attempt-storage storage) storage)
+        backend (di/konserve-backend (:index config) store)
+        bind    (fn [db storage] (cond-> db apart? (bind-primary-storage storage)))
+        db      (bind db attempt)]
+    (async+sync sync? *default-sync-translation*
+                (go-try-
+                 (let [flushed (if #?(:clj true :cljs sync?)
+                                 (reduce (fn [db k]
+                                           (cond-> db (get db k) (update k di/-flush backend opts)))
+                                         db primary-index-keys)
+                                 #?(:cljs (<?- (dt/pcps->chan (flush-suspending db backend opts) :commit/flush))))]
+                   [(bind flushed storage) (get-and-clear-pending-kvs! {:storage attempt})])))))
+
+(defn ^:no-doc carry-indexes
+  "`db` with the indexes that `flushed` has for those of `unflushed`, which it was made from.
+   A commit that writes new nodes for an index leaves the one it was given as it is, for its
+   readers; the next transaction has to go on from the new one, see `datahike.writer`."
+  [db unflushed flushed]
+  (reduce (fn [db k]
+            (let [index (get db k)]
+              (if (and index (identical? index (get unflushed k)))
+                (assoc db k (get flushed k))
+                db)))
+          db primary-index-keys))
+
+(defn ^:no-doc flush-record
+  "Flush `db` and make the record of its commit. Yields the flushed `:db`, `:cid`, `:record`,
+   `:writes` for the nodes, `:schema-write`, and the `:state` for the next commit
+   (`datahike.commit-delta`), nil when the store has no trees for the indexes.
+
+   `:state` in `opts` is that of the parent if this commit is to hold its change against it.
+   `:apart?` is for a commit outside the writer, see `flush-indexes`."
+  [db key-maps {:keys [state apart?]} sync?]
+  (let [{:keys [store config]} db
+        commit-graph? (get config :commit-graph? true)
+        parent (delta/known-state store (get-in db [:meta :datahike/parents]))
+        opts (cond-> {:durable-roots (set (vals (:base parent)))}
+               state (assoc :root-buffer delta/root-buffer))
+        copies? #?(:clj apart? :cljs (or apart? (not sync?)))]
+    (async+sync sync? *default-sync-translation*
+                (go-try-
+                 (try
+                   (let [[db writes] (if (durable-trees? config)
+                                       (dt/delivered! (<?- (flush-indexes db opts copies? sync?))
+                                                      {:op :commit/flush})
+                                       [db nil])
+                         ;; A bulk build leaves its last nodes in the queue of the connection.
+                         writes (cond->> writes
+                                  (not apart?) (into (vec (get-and-clear-pending-kvs! store))))
+                         [schema-write stored] (db->stored* db true key-maps)
+                         cid    (create-commit-id db stored)
+                         ;; The record keeps no store credentials or process-local
+                         ;; settings (`ds/config->stored`); the cid never covered config.
+                         record (-> stored
+                                    (assoc-in [:meta :datahike/commit-id] cid)
+                                    (update :config ds/config->stored))
+                         {:keys [record state]}
+                         (cond
+                           state (dt/delivered!
+                                  (<?- (delta/describe store state record (roots-of db di/-root-node) cid
+                                                       {:sync? sync? :commit-graph? commit-graph?}))
+                                  {:op :commit/describe})
+                           (durable-trees? config)
+                           {:record record :state (delta/checkpoint-state record (roots-of db di/-root-node) cid)}
+                           :else {:record record})]
+                     {:db db
+                      :cid cid
+                      :record record
+                      :state state
+                      :schema-write schema-write
+                      :writes writes})
+                   (catch #?(:clj Throwable :cljs :default) e
+                     (throw (delta/deliverable e))))))))
+
+(defn- stored-elsewhere?
+  "Whether `db` has an index that is stored already, but not as the commit with `state` has
+   it: one that was built outside the writer. Its root is a node in the store, which the
+   commit can name and need not describe."
+  [db {:keys [addresses]}]
+  (boolean
+   (some (fn [[index root-key]]
+           (when-let [index (get db index)]
+             (when-let [address (audit/-merkle-root index)]
+               (and (not= address (get addresses root-key))
+                    (nil? (di/-held-root index))))))
+         index-roots)))
+
+(defn- prepare-commit
+  "`flush-record` of `db` as a change to the commit before it, or as a checkpoint if it has
+   to be one. A change can turn out too large only when it is there; the checkpoint is made
+   of it then."
+  [db key-maps sync?]
+  (async+sync sync? *default-sync-translation*
+              (go-try-
+               (let [parent (delta/known-state (:store db) (get-in db [:meta :datahike/parents]))
+                     change (when (and parent (delta/delta? parent db) (not (stored-elsewhere? db parent)))
+                              (<?- (flush-record db key-maps {:state parent} sync?)))]
+                 (if (and change (<= (:weight (:state change)) delta/max-weight))
+                   change
+                   (-> (<?- (flush-record (if change (:db change) db) key-maps nil sync?))
+                       (update :writes #(into (vec (:writes change)) %))))))))
 
 #?(:cljs
    (defn- acknowledged-head-revision [result fenced?]
@@ -1316,6 +1375,11 @@
    (commit! db parents sync? nil))
   ([db parents sync? known-head-cid] (commit! db parents sync? known-head-cid nil))
   ([db parents sync? known-head-cid head-revision]
+   (commit! db parents sync? known-head-cid head-revision (fn [_db])))
+  ([db parents sync? known-head-cid head-revision on-flushed]
+   ;; `on-flushed` is called with the database once its indexes are as the commit has them.
+   ;; What is derived from others must not be committed after it: see `new-turn` in
+   ;; `datahike.writer`.
    ;; Set by whichever write path runs; read after, to stamp the db we return.
    (when (and (nil? head-revision) (fencing-required? db))
      ;; A nil revision means "write unconditionally", which is right for a store
@@ -1416,30 +1480,13 @@
                             db            (assoc-in db [:meta :datahike/parents] parents)
                       ;; Flush first → cid sees post-flush storage
                       ;; addresses (true merkle leaves under crypto-hash?).
-                            #?@(:cljs [buffered? (and (not sync?) (buffered-flush? db))
-                                       [db staged-kvs] (if buffered?
-                                                         (<?- (dt/pcps->chan (flush-buffered db) :commit/flush))
-                                                         [db nil])])
-                            [schema-meta-kv-to-write db-to-store-pre]
-                            #?(:clj (db->stored db true key-maps)
-                               :cljs (db->stored* db true key-maps buffered?))
-                            cid           (create-commit-id db db-to-store-pre)
+                            {db :db, cid :cid, db-to-store :record, pending-kvs :writes
+                             schema-meta-kv-to-write :schema-write, commit-state :state}
+                            (<?- (prepare-commit db key-maps sync?))
+                            db            (assoc-in db [:meta :datahike/commit-id] cid)
                             _             (reset! primary-commit-id* cid)
                             _             (reset! secondary-index-keys* key-maps)
-                            db            (assoc-in db [:meta :datahike/commit-id] cid)
-                      ;; The record keeps no store credentials or process-local
-                      ;; settings (`ds/config->stored`); the cid never covered config.
-                            db-to-store   (-> db-to-store-pre
-                                              (assoc-in [:meta :datahike/commit-id] cid)
-                                              (update :config ds/config->stored))
-                      ;; Root fusion: roots are inlined in db-to-store, so drop
-                      ;; them from the separate-object writes.
-                            fused-addrs   (fused-root-addresses config db-to-store)
-                            pending-kvs   (cond->> #?(:clj (get-and-clear-pending-kvs! store)
-                                                      :cljs (cond-> (get-and-clear-pending-kvs! store)
-                                                              buffered? (into staged-kvs)))
-                                            (seq fused-addrs)
-                                            (remove (fn [[k _]] (contains? fused-addrs k))))
+                            _             (on-flushed db)
                         ;; Commit graph (opt-out): the immutable cid record is
                         ;; the provenance chain (audit, ancestry, ?commit=
                         ;; refs). With :commit-graph? false only the branch
@@ -1486,10 +1533,10 @@
                                                    (remove #(= % branch-key))
                                                    (map (fn [k] [k {:immutable? true}])))
                                              writes)]
-                            ;; With root fusion and no commit graph, a small fenced
-                            ;; commit can have nothing to write before the head: the
-                            ;; roots are embedded in `db-to-store`, there is no cid
-                            ;; record, and the head deliberately left this batch.
+                            ;; Without a commit graph, a small fenced commit can have
+                            ;; nothing to write before the head: `db-to-store` holds the
+                            ;; change of the roots, there is no cid record, and the head
+                            ;; deliberately left this batch.
                             ;; Some transactional backends (DynamoDB in particular)
                             ;; reject an empty transaction, so do not issue one.
                             (when (seq writes)
@@ -1572,6 +1619,8 @@
                       ;; storage paths return only after the mutable primary
                       ;; branch head has landed, which is the publication point.
                         (reset! head-published? true)
+                        (when commit-state
+                          (delta/remember! store commit-state parents))
 
                       ;; The primary head now names each prepared generation.
                       ;; Release is cleanup/reconciliation only; failures may not
@@ -1655,7 +1704,8 @@
                                     {:branch (get-in db [:config :branch])
                                      :attempt-id attempt-id
                                      :error e}))
-                        #?(:clj  (if (instance? Error e)
+                        #?(:clj  (if (or (instance? Error e)
+                                         (= :datahike/fatal-error (:type (ex-data e))))
                                    (throw (ex-info "Fatal error during commit."
                                                    {:type :fatal-commit-error
                                                     :datahike/attempt-id attempt-id}

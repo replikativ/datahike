@@ -4,6 +4,7 @@
             [cljs.test :refer-macros [is]]
             [clojure.core.async :as a :refer [<!]]
             [datahike.api :as d]
+            [datahike.commit-delta :as delta]
             [datahike.schema-cache :as sc]
             [datahike.test.async :refer-macros [deftest-async]]
             [datahike.test.cold-index :as cold]
@@ -16,7 +17,7 @@
         cfg {:store {:backend :tiered :id id
                      :frontend-config {:backend :memory :id id}
                      :backend-config {:backend :indexeddb :id id :name name}}
-             :schema-flexibility :write :keep-history? true :fuse-index-roots? false
+             :schema-flexibility :write :keep-history? true
              :store-cache-size 1 :index-config {:branching-factor 8 :diff-buf-size 4}}
         ;; Memory tiers with an id remain registered across release and deletion.
         ;; Check eviction before each reopen so a warm cache cannot mask a failed commit.
@@ -30,12 +31,17 @@
     (try
       (is (map? (<! (d/create-database (assoc cfg :initial-tx schema)))))
       (let [conn (<! (d/connect cfg opts))
+            max-commits delta/max-commits
             schema-key (try
+                         ;; a checkpoint, whose roots are read when they are needed
+                         (set! delta/max-commits 1)
                          (let [data (mapv #(hash-map :db/id % :amount %) (range 100 140))
                                db (:db-after (<! (d/transact! conn data)))]
                            (is (some? db))
                            (:schema-meta-key (<! (k/get (:backend-store (:store db)) :main nil opts))))
-                         (finally (<! (d/release conn opts))))
+                         (finally
+                           (set! delta/max-commits max-commits)
+                           (<! (d/release conn opts))))
             ;; These transactions keep the same schema. Its process-wide cache
             ;; survives deletion of the memory frontend.
             reopen! (fn []

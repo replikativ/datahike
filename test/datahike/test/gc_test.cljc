@@ -5,6 +5,7 @@
    [clojure.set :as set]
    [superv.async :refer [<?? S]]
    [datahike.api :as d]
+   [datahike.commit-delta :as delta]
    [datahike.index.interface :refer [-mark]]
    [datahike.versioning :refer [branch! delete-branch! merge!
                                 branch-history]]
@@ -15,6 +16,11 @@
   (:import [java.util Date]))
 
 #?(:cljs (def Throwable js/Error))
+
+(t/use-fixtures :each
+  ;; Every commit is a checkpoint. Otherwise a collection keeps the commits that a kept one
+  ;; builds on, see `commit-delta-test`.
+  (fn [f] (with-redefs [delta/max-commits 1] (f))))
 
 (defn- count-store [db]
   (count (k/keys (:store db) {:sync? true})))

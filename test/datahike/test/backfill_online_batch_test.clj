@@ -41,21 +41,24 @@
         (let [local-writer (:writer @conn)
               commit-queue (:commit-queue local-writer)
               coordinator (:avet-coordinator local-writer)
-              original-poll async/poll!
+              original-turn @#'writer/take-turn!
               original-put async/put!]
           (with-redefs
-           [async/poll!
-            (fn [channel]
+           [;; the transaction loop is not to wait for that
+            writer/commit-first! (fn [_turn])
+            writer/take-turn!
+            (fn [turn loop-id]
                ;; The commit loop already owns the install as its first report,
                ;; but has not drained following reports yet. Block ONLY this
-               ;; exact queue and only once, leaving the tx loop free to enqueue.
-              (when (and (identical? channel commit-queue)
+               ;; loop and only once, before its turn, leaving the tx loop free
+               ;; to enqueue.
+              (when (and (= :commit loop-id)
                          (some #(= :awaiting-commit (:phase @%)) (vals (:jobs @(:state coordinator))))
                          (compare-and-set! gate-taken? false true))
                 (deliver drain-entered true)
                 (when (= ::timeout (deref allow-drain 10000 ::timeout))
                   (throw (ex-info "Batch test drain gate timed out" {}))))
-              (original-poll channel))
+              (original-turn turn loop-id))
             async/put!
             (fn [channel value & args]
                ;; The shared writer closes a batch as soon as its input queue
@@ -123,15 +126,18 @@
                         {:db/ident :second :db/valueType :db.type/long :db/cardinality :db.cardinality/one}
                         {:db/id 10000 :first 1 :second 2}])
       (let [local-writer (:writer @conn) commit-queue (:commit-queue local-writer)
-            original-poll async/poll! original-put async/put!]
+            original-turn @#'writer/take-turn! original-put async/put!]
         (with-redefs
-         [async/poll! (fn [channel]
-                        (when (and (identical? channel commit-queue) @injected?
-                                   (compare-and-set! gate-taken? false true))
-                          (deliver drain-entered true)
-                          (when (= ::timeout (deref allow-drain 10000 ::timeout))
-                            (throw (ex-info "Request group gate timed out" {}))))
-                        (original-poll channel))
+         [;; the transaction loop is not to wait for that
+          writer/commit-first! (fn [_turn])
+          writer/take-turn!
+          (fn [turn loop-id]
+            (when (and (= :commit loop-id) @injected?
+                       (compare-and-set! gate-taken? false true))
+              (deliver drain-entered true)
+              (when (= ::timeout (deref allow-drain 10000 ::timeout))
+                (throw (ex-info "Request group gate timed out" {}))))
+            (original-turn turn loop-id))
           async/put!
           (fn [channel value & args]
             (let [commit-report? (and (identical? channel commit-queue) (vector? value))

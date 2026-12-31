@@ -18,6 +18,7 @@
      :clj  (:require [clojure.test :as t :refer [is deftest testing]]
                      [datahike.api :as d]
                      [datahike.audit :as audit]
+                     [datahike.commit-delta :as delta]
                      [datahike.datom :as dd]
                      [datahike.index.audit :as idx-audit]
                      [konserve.core :as k]
@@ -387,7 +388,8 @@
 #?(:clj
    (defn- bootstrap-pss-deep
      "Build a file-backed db with enough datoms to force a multi-level
-      PSS B-tree (root Branch + child Leaves) under :crypto-hash?.
+      PSS B-tree (root Branch + child Leaves) under :crypto-hash?. Every commit is
+      a checkpoint, so that the roots are nodes in the store.
       Returns [conn cfg]."
      []
      (let [cfg (file-cfg true)]
@@ -396,8 +398,9 @@
          (d/transact conn [{:db/ident :name :db/valueType :db.type/string
                             :db/cardinality :db.cardinality/one}])
          ;; ~5000 datoms across batches → branching factor 512 forces a Branch root
-         (doseq [batch (partition-all 1000 (range 5000))]
-           (d/transact conn (vec (for [i batch] {:name (str "u" i)}))))
+         (with-redefs [delta/max-commits 1]
+           (doseq [batch (partition-all 1000 (range 5000))]
+             (d/transact conn (vec (for [i batch] {:name (str "u" i)})))))
          [conn cfg]))))
 
 #?(:clj

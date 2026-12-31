@@ -244,7 +244,7 @@
 
 (defn copy-index!
   "Bind a durable source tree to private read storage without sharing mutable
-   node topology or touching live storage/cache. A resident (including fused)
+   node topology or touching live storage/cache. A resident
    root is projected/copied under the node admission limit; a cold root loads
    privately. Never flushes the source. Nonempty unflushed trees are refused
    unless :resident-source? opts into a streaming private materialization; the

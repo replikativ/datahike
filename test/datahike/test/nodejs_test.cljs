@@ -8,7 +8,9 @@
             [clojure.string :as str]
             [datahike.index.audit :as ia]
             [datahike.audit :as audit]
+            [datahike.gc :as gc]
             [datahike.online-gc :as online-gc]
+            [datahike.versioning :as v]
             [datahike.writing :as dw]
             [datahike.tx-preds :as txp]
             [datahike.writer :as writer]
@@ -785,7 +787,7 @@
   (let [cfg {:store {:backend :file :path (tmp-dir) :id (random-uuid)}
              :writer {:backend :self :write-fn-map {'transact! resident-transact}}
              :online-gc {:enabled? false}
-             :commit-graph? false :fuse-index-roots? false
+             :commit-graph? false
              :crypto-hash? false :keep-history? false :schema-flexibility :write}]
     (try
       (is (map? (<! (d/create-database cfg))))
@@ -806,6 +808,54 @@
             (is (= #{"Alice" "Bob"} (set (d/q '[:find [?n ...] :where [_ :name ?n]] @conn)))))
           (finally (d/release conn true))))
       (finally (<! (d/delete-database cfg))))))
+
+(deftest-async commits-between-checkpoints-hold-their-change
+  ;; More commits than fit between two checkpoints (`datahike.commit-delta`), with both
+  ;; evaluators: the one flushes the connection's indexes, the other copies of them.
+  (doseq [transact [resident-transact writer/suspendable-transact], crypto? [false true]]
+    (let [cfg {:store {:backend :file :path (tmp-dir) :id (random-uuid)}
+               :writer {:backend :self :write-fn-map {'transact! transact}}
+               :crypto-hash? crypto? :keep-history? true :schema-flexibility :write
+               :index-config {:branching-factor 8 :diff-buf-size 16}}
+          content (fn [db] (mapv #(mapv (juxt :e :a :v :tx :added) (get db %))
+                                 [:eavt :aevt :avet :temporal-eavt :temporal-aevt :temporal-avet]))]
+      (<! (d/create-database cfg))
+      (try
+        (loop [conn (d/connect cfg), i 0, changes 0]
+          (let [report (<! (d/transact! conn (if (zero? i)
+                                               (into [{:db/ident :n :db/valueType :db.type/long
+                                                       :db/cardinality :db.cardinality/one :db/index true}]
+                                                     (map (fn [e] {:db/id (+ 1000 e) :n e})) (range 60))
+                                               [{:db/id (+ 1000 (mod (* 7 i) 60)) :n (+ 100 i)}])))
+                record (<! (k/get (:store @conn) :main nil {:sync? false}))]
+            (is (some? (:db-after report)) (str report))
+            ;; a forced branch stores the roots of a checkpoint again, as they are
+            (when (and (pos? i) (nil? (:delta record)))
+              (let [cid (get-in record [:meta :datahike/commit-id])
+                    forced (<! (v/force-branch! @conn :copy #{cid} {:sync? false}))]
+                (is (nil? forced) (str forced)))
+              (is (= (content @conn) (content (<! (v/branch-as-db (:store @conn) :copy {:sync? false})))))
+              (when crypto?
+                (is (= :ok (get-in (<! (audit/verify-chain @conn nil {:deep? true :limit 1 :sync? false}))
+                                   [:deep :status])))))
+            (if (< i 70)
+              (recur (if (zero? (mod i 20)) (do (d/release conn true) (d/connect cfg)) conn)
+                     (inc i) (cond-> changes (:delta record) inc))
+              (let [was (content @conn)]
+                (is (< 60 changes 70) "most commits, but not all")
+                (is (some? (:db-after (<! (d/transact! conn [{:db/id 1000 :n 1000}])))))
+                (<! (gc/gc-storage! @conn (js/Date.) {:min-age-ms 0}))
+                (d/release conn true)
+                (let [conn (d/connect cfg)
+                      parent (first (get-in @conn [:meta :datahike/parents]))
+                      before (<! (v/commit-as-db (:store @conn) parent {:sync? false}))]
+                  (is (= 1000 (:n (d/entity @conn 1000))))
+                  (is (= was (content before)))
+                  (when crypto?
+                    (is (= :ok (get-in (<! (audit/verify-chain @conn nil {:deep? true :limit 1 :sync? false}))
+                                       [:deep :status]))))
+                  (d/release conn true))))))
+        (finally (<! (d/delete-database cfg)))))))
 
 ;; diff-buf phase-1 gate: read a JVM-written diff-buf store from cljs and verify the
 ;; buffered-leaf projection (Branch.child) reconstructs identical datoms cross-host.
