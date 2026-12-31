@@ -6,6 +6,11 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **Garbage collection works after writes to a memory database** — the collector now
+  follows resident index trees and any stored children they still need. Previously
+  `gc-storage` stopped with `:flush-before-marking` after a transaction and could
+  never reclaim deleted branches. (0.8.NNNN, [#1351])
+
 - **Garbage collection keeps branches that are created while it runs** — a branch that was
   copied after the collector had listed the branches could lose its data, if its source
   was then deleted and the name used again, also when all history was kept. Without

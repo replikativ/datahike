@@ -464,9 +464,7 @@
 
 (deftest asynchronous-backfill-replays-concurrent-deltas
   (testing "the writer remains available and immutable index updates are not lost"
-    ;; A file store, not :memory: the collector is exercised DURING the scan
-    ;; below, and a :memory store's index roots are never flushed, so its mark
-    ;; cannot run at all ("Index needs to be properly flushed before marking").
+    ;; Exercise collection of stored index nodes during the scan.
     (let [cfg {:store {:backend :file
                        :id (random-uuid)
                        :path (fs/temp-store-path! "datahike-sec-deltas-")}

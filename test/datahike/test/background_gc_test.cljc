@@ -28,9 +28,6 @@
                      [datahike.migrate.fs :as fs]
                      [konserve.gc-guard :as guard]
                      [datahike.test.async :refer-macros [deftest-async]]
-                     ;; register the :file backend on Node (the smoke test needs a
-                     ;; FLUSHING store — GC's mark walk requires stored index nodes,
-                     ;; so :memory, which keeps the tree inline, does not apply).
                      [konserve.node-filestore]
                      [konserve.core :as k]
                      [clojure.core.async :as a :refer [<!] :refer-macros [go]])))
@@ -44,10 +41,23 @@
 (defn- tmp-path [id] (fs/temp-store-path! (str "dh-bgc-portable-" id "-")))
 
 ;; ---------------------------------------------------------------------------
-;; Portable smoke test — JVM + Node cljs (file backend, since GC needs a
-;; flushing store). Proves gc-storage! and start-background-gc! are invocable
-;; on both platforms, collect garbage, and leave data intact.
+;; Portable smoke tests for both native memory and file storage.
 ;; ---------------------------------------------------------------------------
+
+(deftest-async collect-resident-indexes
+  (let [cfg {:store {:backend :memory :id (random-uuid)}
+             :writer {:backend :self :writer-ownership :exclusive}
+             :schema-flexibility :read}
+        _ #?(:clj (d/create-database cfg) :cljs (<! (d/create-database cfg)))
+        conn #?(:clj (d/connect cfg) :cljs (<! (d/connect cfg {:sync? false})))]
+    (try
+      (<! (d/transact! conn [{:n 1}]))
+      (let [swept (<! (gc/gc-storage! @conn (now-date)))]
+        (is (set? swept) (str swept))
+        (is (= 1 (d/q '[:find ?n . :where [_ :n ?n]] @conn))))
+      (finally
+        (d/release conn)
+        #?(:clj (d/delete-database cfg) :cljs (<! (d/delete-database cfg)))))))
 
 (deftest-async background-gc-invokable-cross-platform
   (let [id   #?(:clj (java.util.UUID/randomUUID) :cljs (random-uuid))
