@@ -70,11 +70,9 @@ project the buffered diffs back onto the durable nodes as they are loaded.
   it is fixed when the database is created and adopted automatically from the
   store on reconnect. Passing a conflicting value on connect raises (override
   with `:allow-unsafe-config`).
-- **Works with `:crypto-hash?`.** A node's content address folds in its buffered
-  diffs, so the merkle audit (`datahike.audit/verify-chain`) detects a tampered
-  buffered diff like any other content change. The content hash is
-  representation-dependent by design: the same logical data hashes differently
-  under different `:diff-buf-size` settings.
+- **Works with `:crypto-hash?`.** A node's address covers its buffered diffs, so
+  the merkle audit (`datahike.audit/verify-chain`) detects a tampered buffered
+  diff like any other content change.
 - **Reader requirement.** The on-disk format needs persistent-sorted-set ≥
   0.4.126 (older readers refuse a diff-buffered store via the version guard);
   correct concurrent reads require ≥ 0.4.137, and the supported floor is ≥ 0.5.140,
@@ -103,12 +101,8 @@ fusion inlines the entire index — the commit collapses to just its records.
   diffs.
 - **Presence-based restore.** A fused record and a legacy (unfused) record both
   restore correctly; the flag is adopted from the store on reconnect.
-- **Under `:crypto-hash?`, fusion still saves the GET but not the PUT.** With
-  content-addressed nodes, a root's address can coincide with an interior child
-  of another index, so the root object is kept to avoid dangling that shared
-  reference. The root is still inlined in the record (saving the cold-open GET);
-  it is simply also written as an object. Without crypto-hash, addresses are
-  unique per node and the root PUT is dropped outright.
+- **Works with `:crypto-hash?`.** The merkle audit verifies the inlined root like
+  any other node.
 
 ## Commit-graph opt-out
 

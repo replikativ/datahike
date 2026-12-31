@@ -320,6 +320,32 @@
               false)))
         false))))
 
+(defn- fuse-index-roots? [config]
+  (and (:fuse-index-roots? config)
+       (= (:index config) :datahike.index/persistent-set)))
+
+(defn ^:no-doc fused-roots
+  "The root nodes of the flushed `indexes`, under the keys a commit record inlines them
+   (root fusion); nil when `config` does not fuse. Usually nothing else in the store has
+   these nodes, so whoever hands the indexes on has to hand the roots on with them.
+
+   Each index keeps its root strongly from here: it holds a stored root softly, and once
+   that is collected and out of the node cache an open database could not read its index
+   again."
+  [config indexes]
+  (when (fuse-index-roots? config)
+    (into {}
+          (keep (fn [[index root-key]]
+                  (when-let [idx (get indexes index)]
+                    (when-let [root (di/-root-node idx)]
+                      (di/-seed-root! idx root)
+                      [root-key root]))))
+          (cond-> {:eavt :eavt-root, :aevt :aevt-root, :avet :avet-root}
+            (:keep-history? config)
+            (assoc :temporal-eavt :temporal-eavt-root
+                   :temporal-aevt :temporal-aevt-root
+                   :temporal-avet :temporal-avet-root)))))
+
 (defn- db->stored*
   "Maps memory db to storage layout. Durable secondary key-maps must already
    have been prepared; serialization never invokes an adapter."
@@ -471,29 +497,18 @@
           ;; Root fusion (EXPERIMENTAL, opt-in): inline each flushed index's
           ;; root NODE into the db-record; `commit!` then skips writing those
           ;; roots as separate objects (fused-root-addresses). Nodes carry no
-          ;; storage handle, so no detach is needed. Works under crypto-hash?:
-          ;; the root's address is still its content hash and the audit walk
-          ;; verifies the inlined root (walk-pss-node!) before recursing into
-          ;; its separately-stored children. PSS-only (the protocol methods
+          ;; storage handle, so no detach is needed. Under crypto-hash? the
+          ;; inlined root carries its salt, and the audit verifies it before
+          ;; recursing into its separately-stored children. PSS-only (the protocol methods
           ;; are implemented for the persistent-set index).
           fuse? (and #?(:clj flush! :cljs (and flush? not-in-memory?))
-                     (:fuse-index-roots? config)
-                     (= (:index config) :datahike.index/persistent-set))
-          ;; Nothing else in the store has these nodes, and an index holds a
-          ;; stored root softly: once that is collected and out of the node
-          ;; cache, this open database could not read its index again.
-          fuse-root (fn [idx]
-                      (when-let [root (di/-root-node idx)]
-                        (di/-seed-root! idx root)
-                        root))
+                     (fuse-index-roots? config))
           fused-roots (when fuse?
-                        (cond-> {:eavt-root (fuse-root eavt')
-                                 :aevt-root (fuse-root aevt')
-                                 :avet-root (fuse-root avet')}
-                          (:keep-history? config)
-                          (assoc :temporal-eavt-root (fuse-root temporal-eavt')
-                                 :temporal-aevt-root (fuse-root temporal-aevt')
-                                 :temporal-avet-root (fuse-root temporal-avet'))))]
+                        (fused-roots config
+                                     {:eavt eavt' :aevt aevt' :avet avet'
+                                      :temporal-eavt temporal-eavt'
+                                      :temporal-aevt temporal-aevt'
+                                      :temporal-avet temporal-avet'}))]
       [schema-meta-kv-to-write
        (merge
         {:schema-meta-key  schema-meta-key
@@ -1087,19 +1102,10 @@
   pending-writes drain so they are not also written as separate objects.
   Each index's root address == its post-flush `_address` — exactly the value
   `db->stored` captured in `:merkle-roots`, and exactly its pending-writes
-  key. Exact-by-address: deeper dirty nodes stay.
-
-  NOT under :crypto-hash?: content-derived addresses dedup across trees, so a
-  root's address can also be referenced as an interior CHILD of another
-  index's tree (e.g. a temporal leaf identical to the current index's whole
-  single-leaf root); excluding the object would dangle that reference. squuid
-  addresses are minted uniquely per stored node, so exclusion is exact there.
-  Under crypto the roots stay separate objects (fusion still saves the
-  per-index cold-open GET via the inlined copy, just not the PUT)."
+  key. Exact-by-address: deeper dirty nodes stay. No other node refers to a
+  root, since every write has an address of its own."
   [config db-to-store]
-  (when (and (:fuse-index-roots? config)
-             (not (:crypto-hash? config))
-             (= (:index config) :datahike.index/persistent-set))
+  (when (fuse-index-roots? config)
     (->> (select-keys (:merkle-roots db-to-store)
                       [:eavt-key :aevt-key :avet-key
                        :temporal-eavt-key :temporal-aevt-key :temporal-avet-key])
@@ -1112,7 +1118,7 @@
   Handles synchronous and asynchronous writes.
   Assumes it's called within a go-try- block if sync? is false."
   [store kvs sync?]
-  ;; pending-kvs are content-addressed index nodes (write-once) → mark immutable so a sync
+  ;; pending-kvs are index nodes (write-once) → mark immutable so a sync
   ;; peer can skip re-storing/re-publishing a node it already holds (anti-entropy/echo).
   (if sync?
     (doseq [[k v] kvs]
@@ -2917,12 +2923,7 @@
    persistent-sorted-set -- one whose writes would store branches without counts
    under the mark.
 
-   On a :crypto-hash? store a node's address is the hash of its content, and the
-   count is not part of that content: a rewritten branch has the address it had,
-   and its blob is overwritten in place with the same content plus the count. The
-   hints taken back below matter doubly there -- the freed addresses are the
-   very ones just rewritten. A replica that already holds a blob keeps its copy,
-   which is correct and merely uncounted."
+   A rewritten branch gets a new address, on a :crypto-hash? store as well."
   [old]
   #?(:cljs
      (throw (ex-info "Index counts can only be rewritten from the JVM."

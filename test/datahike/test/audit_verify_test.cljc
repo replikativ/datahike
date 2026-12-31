@@ -20,7 +20,8 @@
                      [datahike.audit :as audit]
                      [datahike.datom :as dd]
                      [datahike.index.audit :as idx-audit]
-                     [konserve.core :as k])))
+                     [konserve.core :as k]
+                     [org.replikativ.persistent-sorted-set.impl.nodes :as nodes])))
 
 #?(:clj
    (defn- temp-store-path []
@@ -548,3 +549,46 @@
                      "every commit verifies cleanly with audit-grade scriptum")
                  (is (= :ok (get-in report [:deep :status]))))
                (finally (cleanup conn cfg)))))))))
+
+#?(:clj
+   (deftest an-address-covers-the-whole-node
+     (let [[conn cfg] (bootstrap-pss-deep)]
+       (try
+         (let [db     (d/db conn)
+               store  (:store db)
+               status #(get-in (audit/verify-chain db nil {:deep? true}) [:deep :status])
+               addr   (idx-audit/-merkle-root (:eavt db))
+               node   (k/get store addr nil {:sync? true})
+               blob   (nodes/node->blob node)
+               ;; written past the storage, under the address the original has
+               store! (fn [blob]
+                        (k/assoc store addr (nodes/blob->branch (nodes/reader-context {}) blob)
+                                 {:sync? true}))]
+           (is (nodes/branch? node))
+           (is (uuid? (nodes/salt node)))
+           (doseq [[what changed]
+                   {"a separator key" (update blob :keys update 0
+                                              (fn [d] (dd/datom (dec (:e d)) (:a d) (:v d) (:tx d) (:added d))))
+                    "a child's address" (update blob :addresses assoc 0 (peek (:addresses blob)))
+                    "the count of elements" (update blob :subtree-count inc)
+                    "the branching factor" (assoc blob :branching-factor 8)
+                    "the salt" (assoc blob :salt (random-uuid))}]
+             (testing what
+               (store! changed)
+               (is (= :mismatch (status)))))
+           (store! blob)
+           (is (= :ok (status)) "and the original is accepted again"))
+         (finally (cleanup conn cfg))))))
+
+#?(:clj
+   (deftest equal-content-has-its-own-address-each-time
+     (let [[a cfg-a] (bootstrap true)
+           [b cfg-b] (bootstrap true)]
+       (try
+         (let [roots (fn [conn] (map #(idx-audit/-merkle-root (get @conn %)) [:eavt :aevt]))
+               before (roots a)]
+           (is (not-any? (set before) (roots b)) "in two stores")
+           (d/transact a [{:db/id 9999 :name "x"}])
+           (d/transact a [[:db/retractEntity 9999]])
+           (is (not-any? (set before) (roots a)) "and when a database returns to it"))
+         (finally (cleanup a cfg-a) (cleanup b cfg-b))))))

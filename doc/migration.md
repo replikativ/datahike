@@ -1227,8 +1227,8 @@ addresses on a freelist, so a later write can **reuse an address with different
 content**, and a slow reader can then read the wrong node rather than fail. For
 peers that read the store directly:
 
-- prefer `:crypto-hash? true`, where addresses are content hashes and are never
-  reused, so a deleted node is a loud miss, not a silent wrong answer; or
+- prefer `:crypto-hash? true`, where an address is a hash of the node and a random
+  value and is never reused, so a deleted node is a loud miss, not a silent wrong answer; or
 - keep online GC off and run `d/gc-storage` periodically with `:min-age-ms`
   above your longest read; or
 - have each long reader hold a durable `:pin` root on its snapshot

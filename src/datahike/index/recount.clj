@@ -70,10 +70,7 @@
    processes commit to the same branch the two can describe different heads.
 
    LIMITS. JVM, persistent-set indices, and a connection with a local writer. It
-   refuses a database with an AVET build running. On a :crypto-hash? store the
-   addresses do not cover the counts, so the blobs are overwritten in place under
-   the addresses they have; a replica that already holds them keeps uncounted
-   copies until it fetches them again. With :diff-buf-size > 0 a branch
+   refuses a database with an AVET build running. With :diff-buf-size > 0 a branch
    whose count is supplied by a buffered edit above it counts as known."
   [conn]
   (let [db @(:wrapped-atom conn)

@@ -81,8 +81,8 @@
         (str (count fails) " generative trial(s) diverged from model: " (pr-str (vec (take 6 fails)))))))
 
 (deftest diff-buf-crypto-audit
-  ;; Under diff-buf a Branch's content UUID folds its buffered slot diffs
-  ;; (branch-content-uuid): the durable representation is (anchors + diffs), so
+  ;; Under diff-buf a Branch's address folds its buffered slot diffs
+  ;; (`salted-address`): the durable representation is (anchors + diffs), so
   ;; the hash must cover both. This guards the two properties that make that
   ;; sound: (1) a live node and its cold-deserialized twin hash identically
   ;; (verify-chain :deep? recomputes every node hash from stored bytes and
