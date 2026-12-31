@@ -85,7 +85,8 @@
             (is (= {:name "Alice"}
                    (:value (<! (cold/run (d/pull snapshot {:selector [:name] :eid 1 :sync? false}))))))))
         (cw/evict sc/schema-meta-cache key)
-        (let [conn (atom {:store (attach raw) :config {:branch :main}})
+        (let [conn (atom {:store (sh/mark-opened (attach raw) (sh/make-header (:config source) "test" #{}))
+                          :config {:branch :main}})
               history (<! (versioning/branch-history conn))]
           (is (= [cid] (mapv d/commit-id history)))
           (is (sc/cache-has? key)))

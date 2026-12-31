@@ -507,8 +507,8 @@
               ;; Compared by index roots, not commit-id: the db a writer op
               ;; receives can carry a lagging :meta, and what the pin must
               ;; protect is the trees the scan reads.
-              (is (= (select-keys head [:eavt-key :aevt-key :avet-key])
-                     (select-keys pinned [:eavt-key :aevt-key :avet-key]))
+              (is (some? (get-in head [:indexes :eavt])))
+              (is (= (:indexes head) (:indexes pinned))
                   "and the root names the very trees the scan is reading")
               ;; The snapshot pin protects the READ side. The adapter's private
               ;; Konserve writes are not yet named by a durable checkpoint, so

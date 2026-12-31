@@ -99,11 +99,10 @@
               "every create-time setting, the defaults made explicit")
           (is (= (:settings h) (select-keys (sh/settings {}) sh/settings-keys))
               "an absent setting and its default are one")))
-      (testing "the first head carries exactly the header's settings"
+      (testing "the first head does not repeat them"
         (let [s (raw-store cfg)]
           (try
-            (is (= (:settings (raw-header cfg))
-                   (select-keys (:config (k/get s :main nil {:sync? true})) sh/settings-keys)))
+            (is (= {} (select-keys (:config (k/get s :main nil {:sync? true})) sh/settings-keys)))
             (finally (release-raw cfg s)))))
       (testing "a second create neither succeeds nor writes a second header"
         (let [before (raw-header cfg)]
@@ -723,9 +722,20 @@
 (defn- header-of [conn]
   (:header (sh/opened (:store @(:wrapped-atom conn)))))
 
-(defn- stored-settings [conn branch]
+(defn- repeated-settings
+  "The settings of the header that the record of `branch` holds: none, see `sh/record-config`."
+  [conn branch]
   (select-keys (:config (k/get (:store @(:wrapped-atom conn)) branch nil {:sync? true}))
                sh/settings-keys))
+
+(defn- settings-read
+  "The settings of a database read from the record of `branch`."
+  [conn branch]
+  (select-keys (:config (d/branch-as-db (:store @(:wrapped-atom conn)) branch)) sh/settings-keys))
+
+(defn- only-the-headers? [conn branch]
+  (and (= {} (repeated-settings conn branch))
+       (= (:settings (header-of conn)) (settings-read conn branch))))
 
 (def ^:private long-string (apply str (repeat 5000 "x")))
 
@@ -744,7 +754,7 @@
             (d/transact conn schema)
             (d/transact conn [{:name long-string}])
             (is (= 0 (get-in @conn [:config :max-string-length])))
-            (is (= (:settings (header-of conn)) (stored-settings conn :main)))
+            (is (only-the-headers? conn :main))
             (finally (d/release conn))))
         (let [conn (d/connect cfg)]
           (is (= 1 (count (d/q '[:find ?e :where [?e :name]] @conn))))
@@ -798,12 +808,12 @@
                    (select-keys (:config @conn) sh/settings-keys)))
             (d/transact conn schema)
             (d/transact conn [{:name "a"}])
-            (is (= (:settings (header-of conn)) (stored-settings conn :main)))
+            (is (only-the-headers? conn :main))
             (finally (d/release conn))))
         ;; (0.8 also persists :allow-unsafe-config itself, so the next open
         ;; needs it again.)
         (let [conn (d/connect (assoc cfg :allow-unsafe-config true))]
-          (is (= (:settings (header-of conn)) (stored-settings conn :main)))
+          (is (only-the-headers? conn :main))
           (d/release conn)))
       (finally (teardown cfg)))))
 
@@ -828,7 +838,7 @@
             (testing "a db value lacking a setting publishes the header's"
               (d/force-branch! (update @conn :config dissoc :commit-graph? :max-string-length :index-config)
                                :forced #{:main})
-              (is (= (:settings (header-of conn)) (stored-settings conn :forced)))))
+              (is (only-the-headers? conn :forced))))
           (finally (d/release conn))))
       (finally (teardown cfg)))))
 
@@ -864,7 +874,7 @@
                        {:sync? true})
               (d/fast-forward! conn :feature)
               (is (= (get-in intact [:meta :datahike/commit-id]) (d/commit-id @conn)))
-              (is (= (:settings (header-of conn)) (stored-settings conn :main)))))
+              (is (only-the-headers? conn :main))))
           (finally (d/release conn))))
       (finally (teardown cfg)))))
 

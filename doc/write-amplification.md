@@ -30,7 +30,8 @@ commit id) and the mutable branch head. They name the roots of all indexes, and
 these roots change with almost every commit. So most commits do not store them.
 Their record holds how each root differs from the one in the commit before. Now
 and then a commit is a **checkpoint**, which stores the roots as nodes and
-starts over.
+starts over. The root of an index then still holds up to 2,048 changes for the
+nodes below it (256 with `:crypto-hash?`); if there are more, the nodes with the most changes are written.
 
 A reader fetches the record, then the checkpoint's roots together with the
 records in between, and applies the changes. That takes two round trips however
@@ -42,6 +43,10 @@ A commit is a checkpoint when
 - the changes since then add up to about 256 KB,
 - it purges data, so that no later commit builds on a record with that data, or
 - the process does not know the parent's roots, as after `force-branch!`.
+
+After a purge, and at every checkpoint of a database without history, the roots
+hold no changes: all of them are in their nodes, and nothing refers to the nodes
+with the old values any more.
 
 There is nothing to configure. What you may notice is that a commit needs the
 records back to its checkpoint, so [garbage collection](./gc.md) keeps these
@@ -59,21 +64,20 @@ Instead of rewriting a small commit's entire root-to-leaf path, diff buffering
 records the **content-only change** as a compact diff *inside* the nearest
 ancestor node that has to be rewritten anyway, and re-points that child at its
 existing durable node rather than writing a fresh one. The buffered diffs
-accumulate in the ancestor up to a byte budget (`:diff-buf-size`); when a child's
-buffered change grows past what fits, or a structural change (a node split or
+accumulate there; when they are too many, or a structural change (a node split or
 merge) occurs, that child is flushed to its own object as usual.
 
-The changes a root holds for the nodes below it go into the commit record with
-the root's own change, so a stream of small commits writes **hardly any nodes**
-until the next checkpoint. Reads transparently project the buffered diffs back
-onto the durable nodes as they are loaded.
+In a Datahike index only the root buffers changes. They go into the commit record
+with the root's own change, so a stream of small commits writes **hardly any
+nodes** until the next checkpoint. Reads transparently project the buffered diffs
+back onto the durable nodes as they are loaded.
 
 **Tradeoffs and behaviour**
 
 - **Point lookups and counts are unaffected** — counts stay exact, and a point
   lookup projects only the nodes on its path.
-- **Rarely worth changing.** In our measurements every step up to 128 wrote
-  clearly less, and 256 wrote less only for some workloads but took longer.
+- **On or off.** Any value but 0 has the same effect: how many changes a root
+  holds is described [above](#checkpoints-and-changes).
 - **Cold full-range scans do more work** — the first scan over a subtree has to
   project the buffered diffs, roughly doubling that scan's node work versus an
   unbuffered store. Warm scans are unaffected.

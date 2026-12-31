@@ -361,36 +361,45 @@
 
 (defn- flush-index
   "See `di/-flush`."
-  [pset {:keys [root-buffer durable-roots] :as opts}]
+  [pset {:keys [hold-root? root-buffer durable-roots] :as opts}]
   (let [sync? (not (false? (:sync? opts)))
-        #?@(:cljs [io {:sync? sync?}])]
+        root-buffer (or root-buffer 0)
+        store-opts {:root-buffer root-buffer #?@(:cljs [:sync? sync?])}]
     (async+sync
      sync?
      (cond
-       root-buffer
+       hold-root?
        (do (when (nil? (address-of pset))
-             #?(:clj  (psset/store pset {:root-buffer root-buffer})
-                :cljs (pa/await (psset/store pset (assoc io :root-buffer root-buffer))))
+             #?(:clj  (psset/store pset store-opts)
+                :cljs (pa/await (psset/store pset store-opts)))
              (hold-root! pset))
            pset)
 
        (nil? (address-of pset))
-       (do #?(:clj  (psset/store pset {:root-buffer 0})
-              :cljs (pa/await (psset/store pset (assoc io :root-buffer 0))))
+       (do #?(:clj  (psset/store pset store-opts)
+              :cljs (pa/await (psset/store pset store-opts)))
            (stored! pset))
 
-       ;; Stored, and its root can be read again.
-       (or (contains? durable-roots (address-of pset)) (nil? (held-root pset)))
-       pset
-
        :else
-       (let [settled #?(:clj (psset/unbuffer pset) :cljs (pa/await (psset/unbuffer pset io)))]
-         (if (identical? settled pset)
-           (do (swap! (pending-of pset) conj [(address-of pset) (held-root pset)])
-               pset)
-           (do #?(:clj  (psset/store settled {:root-buffer 0})
-                  :cljs (pa/await (psset/store settled (assoc io :root-buffer 0))))
-               (stored! settled))))))))
+       (let [stored? (or (contains? durable-roots (address-of pset)) (nil? (held-root pset)))]
+         (if (and stored? (pos? root-buffer))
+           pset
+           ;; Its root is held and has to be stored. Or it is stored, but may have changes in
+           ;; it that are not in its nodes yet, and none may stay.
+           (let [settled #?(:clj  (psset/unbuffer pset)
+                            :cljs (pa/await (psset/unbuffer pset {:sync? sync?})))]
+             (cond
+               (not (identical? settled pset))
+               (do #?(:clj  (psset/store settled store-opts)
+                      :cljs (pa/await (psset/store settled store-opts)))
+                   (stored! settled))
+
+               stored?
+               pset
+
+               :else
+               (do (swap! (pending-of pset) conj [(address-of pset) (held-root pset)])
+                   pset)))))))))
 
 ;; BTSet implements both arities on its prototype. ^not-native lets CLJS
 ;; call the options arity directly without a second protocol dispatch.
@@ -980,6 +989,18 @@
        (BTSet. (.-root pset) (.-cnt pset) (.-comparator pset) (.-meta pset)
                nil storage (.-address pset) (.-settings pset))
        pset)))
+
+(defmethod di/stored-index :datahike.index/persistent-set [_index-name store index-type address count]
+  (pss-nodes/blob->root
+   (pss-nodes/reader-context
+    {:resolve-storage (constantly (:storage store))
+     :resolve-cmp     (fn [m] (index-type->cmp-quick (:index-type m) false))
+     :default-bf      DEFAULT_BRANCHING_FACTOR})
+   {:meta             (root-meta store index-type)
+    :address          address
+    :count            count
+    :branching-factor (:datahike/branching-factor store)
+    :diff-buf-size    (:datahike/diff-buf-size store)}))
 
 (defmethod di/konserve-backend :datahike.index/persistent-set [_index-name store]
   store)

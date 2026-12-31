@@ -13,6 +13,7 @@
    tampering on a secondary's external storage that doesn't change the
    datahike commit itself)."
   (:require [datahike.commit-delta :as delta]
+            [datahike.store-header :as sh]
             [datahike.db.utils :as dbu]
             [datahike.index.audit :as idx-audit]
             [datahike.index.interface :as di]
@@ -32,14 +33,14 @@
    that lack it (or have nil primary roots) get advisory."
   [stored]
   (let [config (:config stored)
-        roots (:merkle-roots stored)]
+        roots (delta/merkle-roots stored)]
     (and (:crypto-hash? config)
          (not= :memory (get-in config [:store :backend]))
          (every? some? (vals (select-keys roots [:eavt-key :aevt-key :avet-key]))))))
 
 (defn- classify [stored cid recomputed]
   (let [config (:config stored)
-        roots (:merkle-roots stored)
+        roots (delta/merkle-roots stored)
         sec-roots (:secondary roots)]
     (cond
       (not (:crypto-hash? config))
@@ -59,7 +60,7 @@
   [store cid sync?]
   (async+sync sync? *default-sync-translation*
               (go-try-
-               (when-let [stored (<?- (k/get store cid nil {:sync? sync?}))]
+               (when-let [stored (sh/with-header-settings store (<?- (k/get store cid nil {:sync? sync?})))]
                  (let [recomputed (dw/create-commit-id stored stored)
                        stored-cid (get-in stored [:meta :datahike/commit-id])
                        parents    (get-in stored [:meta :datahike/parents] #{})
@@ -85,7 +86,7 @@
    The protocol returns a result map (`{:status :ok|:mismatch|:unsupported …}`)
    so this function only dispatches on :status."
   [db stored-head]
-  (let [stored-roots (:merkle-roots stored-head)
+  (let [stored-roots (delta/merkle-roots stored-head)
         ;; The indexes the record names, with the roots it holds itself: those have no
         ;; object of their own, and the ones of an open connection are not what is stored.
         index (fn [idx-key root-key]
@@ -198,7 +199,7 @@
                         miss @missing
                         adv  (some (comp #{:advisory} :status) es)
                         deep (when deep?
-                               (let [head-stored (<?- (k/get store head nil {:sync? sync?}))]
+                               (let [head-stored (sh/with-header-settings store (<?- (k/get store head nil {:sync? sync?})))]
                                  (when head-stored
                                    (deep-verify-head db (<?- (delta/resolve-roots store head-stored {:sync? sync?}))))))
                         base-status (cond (seq mism) :mismatch

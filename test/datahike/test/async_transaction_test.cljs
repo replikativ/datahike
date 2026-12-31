@@ -163,7 +163,8 @@
     (is (= :parent-does-not-exist-in-store
            (-> (<! (w/resolve-parents store [:missing] {})) ex-data :type)))
     (is (= :schema-meta-missing
-           (-> (<! (w/load-stored-db {:schema-meta-key key} store false)) ex-data :type)))
+           (-> (<! (w/load-stored-db {:schema-meta-key key :config {:index :datahike.index/persistent-set}}
+                                     store false)) ex-data :type)))
     (is (= [[:foreign false] [:missing false] [key false]] @requests))))
 
 (deftest-async resident-only-operations-are-refused-even-when-warm

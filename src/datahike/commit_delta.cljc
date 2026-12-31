@@ -1,5 +1,12 @@
 (ns ^:no-doc datahike.commit-delta
-  "The roots of the primary indexes in commit records.
+  "The primary indexes in commit records.
+
+   A record names an index by the address of its root and the number of its elements:
+
+       {:indexes {:eavt [address count] …} …}
+
+   Everything else about it is in the store header. `with-indexes` gives the record with the
+   indexes themselves, under `:eavt-key` and so on.
 
    Between two checkpoints a commit writes no index root. Its record holds how each root
    differs from the one of the commit before it, under `:delta`:
@@ -31,6 +38,7 @@
   (:require #?(:clj  [clojure.core.async :as async]
                :cljs [clojure.core.async :as async :refer [go <!]])
             [datahike.datom #?@(:cljs [:refer [Datom]])]
+            [datahike.index.interface :as di]
             #?@(:clj  [[clojure.core.cache.wrapped :as wrapped]]
                 :cljs [[cljs.cache.wrapped :as wrapped]])
             [konserve.core :as k]
@@ -48,6 +56,60 @@
    :temporal-eavt-key :temporal-eavt-root
    :temporal-aevt-key :temporal-aevt-root
    :temporal-avet-key :temporal-avet-root})
+
+;; ---------------------------------------------------------------------------
+;; Indexes
+
+(def ^:private layout
+  "What a record calls an index, the key of the index itself, and the order of its elements."
+  [[:eavt :eavt-key :eavt]
+   [:aevt :aevt-key :aevt]
+   [:avet :avet-key :avet]
+   [:temporal-eavt :temporal-eavt-key :eavt]
+   [:temporal-aevt :temporal-aevt-key :aevt]
+   [:temporal-avet :temporal-avet-key :avet]])
+
+(def ^:private index-keys (mapv second layout))
+
+(defn without-indexes
+  "`record` as it is stored, see the namespace: of its flushed indexes only what names them."
+  [record]
+  (let [named (into {} (keep (fn [[index index-key _]]
+                               (when-let [tree (get record index-key)]
+                                 (let [{:keys [address count]} (nodes/root->blob tree)]
+                                   [index [address count]]))))
+                    layout)
+        other (not-empty (reduce dissoc (:merkle-roots record) index-keys))]
+    (cond-> (assoc (reduce dissoc record (cons :merkle-roots index-keys)) :indexes named)
+      other (assoc :merkle-roots other))))
+
+(defn merkle-roots
+  "The roots that the id of an audited commit covers: the addresses of its primary indexes,
+   and what `:secondary` has for the others."
+  [{:keys [indexes merkle-roots]}]
+  (reduce (fn [roots [index index-key _]]
+            (if-let [[address] (get indexes index)] (assoc roots index-key address) roots))
+          merkle-roots
+          layout))
+
+(defn with-indexes
+  "`record` with its indexes, bound to the storage of `store`. A record that has them already
+   is returned as it is."
+  [store record]
+  (if-let [named (:indexes record)]
+    (reduce (fn [record [index index-key order]]
+              (if-let [[address count] (get named index)]
+                (assoc record index-key
+                       (di/stored-index :datahike.index/persistent-set store order address count))
+                record))
+            (-> record (dissoc :indexes) (assoc :merkle-roots (merkle-roots record)))
+            layout)
+    record))
+
+(defn history?
+  "Whether `record` has the indexes of a database with history."
+  [record]
+  (some? (or (:temporal-eavt-key record) (get-in record [:indexes :temporal-eavt]))))
 
 ;; ---------------------------------------------------------------------------
 ;; Patches
@@ -96,12 +158,31 @@
       [1 removed added]
       [0 new])))
 
+(defn- unchanged?
+  "Whether `patch` would find nothing. Most of what a root holds is like that from one commit
+   to the next, and seeing it this way is much faster than making an empty patch of it."
+  [old new]
+  (cond
+    (same? old new)
+    true
+    (and (map? old) (map? new))
+    (and (= (count old) (count new))
+         (reduce-kv (fn [_ k v] (or (unchanged? (get old k ::none) v) (reduced false))) true new))
+    (and (vector? old) (vector? new))
+    (let [n (count old)]
+      (and (= n (count new))
+           (loop [i 0]
+             (or (= i n)
+                 (and (unchanged? (nth old i) (nth new i)) (recur (inc i)))))))
+    :else
+    false))
+
 (defn- patch [old new]
   (cond
     (and (map? old) (map? new))
     (let [changed (reduce-kv (fn [m k v]
                                (let [o (get old k ::none)]
-                                 (cond (same? o v) m
+                                 (cond (unchanged? o v) m
                                        (identical? ::none o) (assoc m k [0 v])
                                        :else (let [p (patch o v)]
                                                (if (contains? #{[2 {}] [1 [] []]} p) m (assoc m k p))))))
@@ -226,16 +307,24 @@
    limits above come first; it then writes the nodes with the most changes."
   8192)
 
+(defn checkpoint-buffer
+  "The most changes the root of one index holds after a checkpoint. Without any, a checkpoint
+   writes every node that the commits since the last one changed, often for one datom each.
+   With `:crypto-hash?` every commit hashes the whole root, changes included."
+  [config]
+  (if (:crypto-hash? config) 256 2048))
+
 (def ^:private datom-weight
   "What one datom adds to the changes of a commit, about: it is in up to three indexes."
   150)
 
 (defn root-addresses
   "`{:eavt-root address …}`: the roots that a record's indexes name."
-  [{:keys [merkle-roots]}]
-  (into {} (keep (fn [[index-key root-key]]
-                   (when-let [a (get merkle-roots index-key)] [root-key a])))
-        index->root))
+  [record]
+  (let [roots (merkle-roots record)]
+    (into {} (keep (fn [[index-key root-key]]
+                     (when-let [a (get roots index-key)] [root-key a])))
+          index->root)))
 
 (defn state
   "What a writer needs to put the next commit on top of `record`, which `resolve-roots`
@@ -249,6 +338,15 @@
            :max-tx (:max-tx record) :op-count (:op-count record)
            :base addresses :addresses addresses
            :gap [] :commits 0 :weight 0 :blobs {}}))))
+
+(defn erases?
+  "Whether the commit of `db` on top of the one with `state` has to write all changes into
+   their nodes, because what they replaced must not stay in the store: for a purge, and
+   without history for whatever was retracted."
+  [{:keys [max-tx]} db]
+  (or (nil? max-tx)
+      (not (get-in db [:config :keep-history?] true))
+      (< max-tx (:datahike/purged-tx db 0))))
 
 (defn delta?
   "Whether the commit of `db` can hold its change against `state`, that of its parent, or has
@@ -342,10 +440,10 @@
              blobs patches))
 
 (defn resolve-roots
-  "`record` with the roots that changed since its checkpoint, under `:eavt-root` and so on,
-   when it is one that holds only their change. Any other record has all of them in the store
-   and is returned as it is. Everything that reads the indexes of a commit record goes
-   through here first.
+  "`record` with its indexes (`with-indexes`), and with the roots that changed since its
+   checkpoint, under `:eavt-root` and so on, when it is one that holds only their change. Any
+   other record has all of them in the store. Everything that reads the indexes of a commit
+   record goes through here first.
 
    The result has the `state` for a commit on top of it in its metadata.
 
@@ -356,7 +454,7 @@
               (go-try-
                (try
                  (if (or (nil? delta) (get (meta record) state-key))
-                   record
+                   (with-indexes store record)
                    (let [opts  (dissoc opts :seen)
                          {:keys [base gap roots]} delta
                          gap   (vec gap)
@@ -399,7 +497,7 @@
                                      {:base base
                                       :states (into (if (= base (:base s)) (:states s) {})
                                                     (map vector (conj todo cid) (rest states)))})))
-                     (-> (merge record (roots->nodes store blobs))
+                     (-> (merge (with-indexes store record) (roots->nodes store blobs))
                          (vary-meta assoc state-key
                                     {:cid       cid
                                      :max-tx    (:max-tx record)
