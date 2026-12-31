@@ -318,6 +318,32 @@
               false)))
         false))))
 
+(defn- fuse-index-roots? [config]
+  (and (:fuse-index-roots? config)
+       (= (:index config) :datahike.index/persistent-set)))
+
+(defn ^:no-doc fused-roots
+  "The root nodes of the flushed `indexes`, under the keys a commit record inlines them
+   (root fusion); nil when `config` does not fuse. Usually nothing else in the store has
+   these nodes, so whoever hands the indexes on has to hand the roots on with them.
+
+   Each index keeps its root strongly from here: it holds a stored root softly, and once
+   that is collected and out of the node cache an open database could not read its index
+   again."
+  [config indexes]
+  (when (fuse-index-roots? config)
+    (into {}
+          (keep (fn [[index root-key]]
+                  (when-let [idx (get indexes index)]
+                    (when-let [root (di/-root-node idx)]
+                      (di/-seed-root! idx root)
+                      [root-key root]))))
+          (cond-> {:eavt :eavt-root, :aevt :aevt-root, :avet :avet-root}
+            (:keep-history? config)
+            (assoc :temporal-eavt :temporal-eavt-root
+                   :temporal-aevt :temporal-aevt-root
+                   :temporal-avet :temporal-avet-root)))))
+
 (defn- db->stored*
   "Maps memory db to storage layout. Durable secondary key-maps must already
    have been prepared; serialization never invokes an adapter."
@@ -475,23 +501,13 @@
           ;; its separately-stored children. PSS-only (the protocol methods
           ;; are implemented for the persistent-set index).
           fuse? (and #?(:clj flush! :cljs (and flush? not-in-memory?))
-                     (:fuse-index-roots? config)
-                     (= (:index config) :datahike.index/persistent-set))
-          ;; Nothing else in the store has these nodes, and an index holds a
-          ;; stored root softly: once that is collected and out of the node
-          ;; cache, this open database could not read its index again.
-          fuse-root (fn [idx]
-                      (when-let [root (di/-root-node idx)]
-                        (di/-seed-root! idx root)
-                        root))
+                     (fuse-index-roots? config))
           fused-roots (when fuse?
-                        (cond-> {:eavt-root (fuse-root eavt')
-                                 :aevt-root (fuse-root aevt')
-                                 :avet-root (fuse-root avet')}
-                          (:keep-history? config)
-                          (assoc :temporal-eavt-root (fuse-root temporal-eavt')
-                                 :temporal-aevt-root (fuse-root temporal-aevt')
-                                 :temporal-avet-root (fuse-root temporal-avet'))))]
+                        (fused-roots config
+                                     {:eavt eavt' :aevt aevt' :avet avet'
+                                      :temporal-eavt temporal-eavt'
+                                      :temporal-aevt temporal-aevt'
+                                      :temporal-avet temporal-avet'}))]
       [schema-meta-kv-to-write
        (merge
         {:schema-meta-key  schema-meta-key
