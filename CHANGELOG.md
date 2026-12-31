@@ -9,7 +9,7 @@ When something is added, it's typically marked *Experimental*. When the API cont
 - **A database with `:fuse-index-roots?` can be sent to another process** — over Kabel it
   arrived without the index roots that are kept in the commit record, and reading it
   failed with "Node not found in storage". They are sent along now, which makes such
-  messages larger. (0.8.NNNN, [#NNNN])
+  messages larger. (0.8.NNNN, [#1356])
 
 - **Garbage collection works after writes to a memory database** — the collector now
   follows resident index trees and any stored children they still need. Previously
