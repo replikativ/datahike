@@ -52,8 +52,9 @@
         ;; between them, conditional writes with a system-managed revision
         ;; (konserve#219, #220) and the owned IndexedDB connection closed on
         ;; release (konserve#218). 0.9.424 honors IndexedDB payload offsets in
-        ;; the shared binary reader (konserve#222).
-        org.replikativ/konserve                     {:mvn/version "0.9.424"
+        ;; the shared binary reader (konserve#222). 0.9.429 deletes a key only if
+        ;; it still holds what the collector listed (konserve#226).
+        org.replikativ/konserve                     {:mvn/version "0.9.429"
                                                      :exclusions [org.msgpack/msgpack-core]}
 
         ;; 0.3.57 no longer declares the ClojureScript compiler (superv.async#34).
@@ -115,7 +116,11 @@
         ;; literal. Both ends of a CBOR wire must be on 0.1.31+.
         ;; 0.1.42 (with konserve's) brings boring to Jolt; the JVM codec writes
         ;; the same bytes.
-        org.replikativ/boring                      {:mvn/version "0.1.42"}
+        ;; 0.1.44 and 0.1.45 refuse what they cannot read back as an equal value
+        ;; (boring#42), and add `java.time.Instant` and the comparison konserve
+        ;; checks its writes with (boring#43). 0.1.46 reads the arrays of an
+        ;; uncompressed blob right on Node (boring#44).
+        org.replikativ/boring                      {:mvn/version "0.1.46"}
         ;; partial-cps moved to org.replikativ (namespaces unchanged:
         ;; is.simm.partial-cps.*). 0.1.82 runs a step its caller dropped
         ;; inside a running trampoline (partial-cps#25) and stops expanding a
