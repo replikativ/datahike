@@ -80,14 +80,6 @@
 (defn- sort-eavt [records]
   (sort-by (fn [r] [(nth r 0) (str (nth r 1)) (str (nth r 2)) (nth r 3)]) records))
 
-(defn- excluded-attr-pred
-  "The attributes whose LIVE datom never reaches the temporal trees."
-  [db]
-  (let [rschema (:rschema db)
-        no-history (set (:db/noHistory rschema))
-        multival (set (:db.cardinality/many rschema))]
-    (fn [a] (or (contains? no-history a) (contains? multival a)))))
-
 (defn- diff [expected actual]
   {:missing (sort (set/difference expected actual))
    :spurious (sort (set/difference actual expected))})
@@ -106,8 +98,7 @@
           actual-current (set (map tup (seq (:eavt db))))
           actual-temporal (set (map tup (seq (:temporal-eavt db))))
           built-current (set (map vec (mh/current-from-eavt-sorted sorted)))
-          built-temporal (set (map vec (mh/temporal-from-eavt-sorted
-                                        (excluded-attr-pred db) sorted)))]
+          built-temporal (set (map vec (mh/temporal-from-eavt-sorted sorted)))]
       (testing "precondition: the generator produced all three populations"
         (is (pos? (count records)))
         (is (pos? (count actual-current)))
@@ -126,38 +117,27 @@
             (str "temporal " (count actual-temporal) " vs records " (count records))))
       (teardown conn))))
 
-(deftest only-the-final-record-of-a-run-is-dropped
-  (testing "the rule drops the last record of an `[e a v]` run when it is a live
-            assertion on an excluded attribute — NOT every assertion in that run.
-
-            The difference is reachable and was measured: a card-many value
-            retracted and then re-asserted has an earlier assertion that datahike
-            DOES keep in temporal, because the retraction put it there. The
-            weaker reading loses it. This pins the distinction directly, so a
-            future simplification back to the wrong rule fails here rather than
-            silently shrinking a temporal tree."
+(deftest an-earlier-assertion-of-a-current-value-stays-in-history
+  (testing "only the last assertion of an `[e a v]` run is current. A value that
+            was retracted and asserted again has an earlier one, which its
+            retraction put into history: a fold that leaves out every assertion
+            of a current value loses it."
     (let [conn (adversarial-conn)
           db @conn
           records (vec (mman/export-records db {:history? true}))
           sorted (sort-eavt records)
-          excluded? (excluded-attr-pred db)
-          built (set (map vec (mh/temporal-from-eavt-sorted excluded? sorted)))
+          built (set (map vec (mh/temporal-from-eavt-sorted sorted)))
           ;; the WRONG reading, spelled out so the test states what it excludes
           live (set (map (fn [r] [(nth r 0) (nth r 1) (nth r 2)])
                          (mh/current-from-eavt-sorted sorted)))
           wrong (set (remove (fn [r]
                                (and (nth r 4)
-                                    (contains? live [(nth r 0) (nth r 1) (nth r 2)])
-                                    (excluded? (nth r 1))))
+                                    (contains? live [(nth r 0) (nth r 1) (nth r 2)])))
                              (map vec records)))
           actual-temporal (set (map tup (seq (:temporal-eavt db))))]
-      (is (= {:missing () :spurious ()} (diff actual-temporal built))
-          "the run-final rule matches the database")
-      (is (not= wrong actual-temporal)
-          "precondition: the generator actually contains the separating shape —
-           if this passes vacuously the retract/re-assert case has been lost")
-      (is (= 1 (count (set/difference actual-temporal wrong)))
-          "and it separates them by exactly the re-asserted card-many datom")
+      (is (= {:missing () :spurious ()} (diff actual-temporal built)))
+      (is (contains? (set (map second (set/difference actual-temporal wrong))) :tag)
+          "precondition: the generator has a value asserted again")
       (teardown conn))))
 
 (deftest no-history-attributes-are-absent-from-temporal-entirely
@@ -179,26 +159,17 @@
           "but it IS in the current tree — the asymmetry this rule is about")
       (teardown conn))))
 
-(deftest live-card-many-datoms-are-absent-from-temporal
-  (testing "a plain card-many assertion goes through `with-datom`'s added branch,
-            which touches only the current indexes. So a live card-many datom is
-            in `eavt` and not in `temporal-eavt` — the second of the two classes
-            `distinct-datoms` unions back."
+(deftest the-two-trees-have-no-datom-in-common
+  (testing "a current datom is in the current trees only, whatever its attribute;
+            a retracted one is in the history trees, with its retraction"
     (let [conn (adversarial-conn)
-          db @conn
-          current (set (map tup (seq (:eavt db))))
-          temporal (set (map tup (seq (:temporal-eavt db))))
-          live-tags (filter (fn [r] (= :tag (nth r 1))) current)]
-      (is (pos? (count live-tags)) "precondition: there are live :tag datoms")
-      (doseq [t live-tags]
-        (is (not (contains? temporal t))
-            (str "live card-many datom must not be in temporal: " (pr-str t))))
-      (testing "while a RETRACTED card-many value is in temporal, with its marker"
-        (let [tag-temporal (filter (fn [r] (= :tag (nth r 1))) temporal)]
-          (is (pos? (count tag-temporal))
-              "precondition: some :tag history reached temporal")
-          (is (some (fn [r] (false? (nth r 4))) tag-temporal)
-              "including at least one retraction marker")))
+          db @conn]
+      (doseq [[current temporal] [[:eavt :temporal-eavt] [:aevt :temporal-aevt] [:avet :temporal-avet]]]
+        (is (empty? (set/intersection (set (map tup (seq (get db current))))
+                                      (set (map tup (seq (get db temporal))))))))
+      (is (= #{true false}
+             (set (keep (fn [r] (when (= :tag (nth r 1)) (nth r 4)))
+                        (map tup (seq (:temporal-eavt db)))))))
       (teardown conn))))
 
 (deftest the-folds-hold-for-every-index-family
@@ -212,16 +183,14 @@
     (let [conn (adversarial-conn)
           db @conn
           records (vec (mman/export-records db {:history? true}))
-          excluded? (excluded-attr-pred db)
-          reference (set (map vec (mh/temporal-from-eavt-sorted
-                                   excluded? (sort-eavt records))))
+          reference (set (map vec (mh/temporal-from-eavt-sorted (sort-eavt records))))
           ref-current (set (map vec (mh/current-from-eavt-sorted (sort-eavt records))))]
       (doseq [[family key-fn]
               {:aevt (fn [r] [(str (nth r 1)) (nth r 0) (str (nth r 2)) (nth r 3)])
                :avet (fn [r] [(str (nth r 1)) (str (nth r 2)) (nth r 0) (nth r 3)])}]
         (testing (name family)
           (let [sorted (sort-by key-fn records)]
-            (is (= reference (set (map vec (mh/temporal-from-eavt-sorted excluded? sorted))))
+            (is (= reference (set (map vec (mh/temporal-from-eavt-sorted sorted))))
                 "temporal fold agrees across families")
             (is (= ref-current (set (map vec (mh/current-from-eavt-sorted sorted))))
                 "currentness fold agrees across families"))))
@@ -236,7 +205,7 @@
 
             This is the component test `bulk.clj` never had. It is what makes the
             two defects above reachable from outside: the temporal comparison
-            fails if the noHistory/card-many rule is wrong, in any family."
+            fails if the rule of what is current is wrong, in any family."
     (let [conn (adversarial-conn)
           db @conn
           rschema (:rschema db)
@@ -254,7 +223,7 @@
             (let [sorted-file (init/sort-family! records family 1000000 tmp)
                   {:keys [current temporal]}
                   (init/build-family! store :datahike.index/persistent-set
-                                      family sorted-file index-config rschema)]
+                                      family sorted-file index-config)]
               (is (= {:missing () :spurious ()}
                      (diff (set (map tup (seq (get db current-key))))
                            (set (map tup (seq current)))))
@@ -284,7 +253,7 @@
                   (catch clojure.lang.ExceptionInfo e (:error (ex-data e)))))
           (str "sort-family! must refuse " (pr-str f)))
       (is (= :init/unknown-index-family
-             (try (init/build-family! nil :datahike.index/persistent-set f nil {} {}) nil
+             (try (init/build-family! nil :datahike.index/persistent-set f nil {}) nil
                   (catch clojure.lang.ExceptionInfo e (:error (ex-data e)))))
           (str "build-family! must refuse " (pr-str f))))
     (testing "and the three real families are accepted"
@@ -308,7 +277,7 @@
       (try
         (let [f (init/sort-family! records :eavt 1000000 tmp)
               built (init/build-family! (:store db) :datahike.index/persistent-set
-                                        :eavt f index-config (:rschema db) false)]
+                                        :eavt f index-config false)]
           (is (contains? built :current) "the current tree is still built")
           (is (not (contains? built :temporal))
               "and there is no :temporal key at all, empty or otherwise")

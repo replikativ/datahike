@@ -2,33 +2,10 @@
   "`as-of` must reconstruct the database as it stood after a transaction, and
    agree with the current indices when asked about the latest one.
 
-   The hard case is a value asserted and retracted within ONE transaction. Both
-   history entries then carry the same `tx`, and `assemble-datoms-xform` sorted
-   by `tx` alone — a stable sort preserves input order on ties, and that order
-   comes from the temporal index, where `added` sorts false before true. So the
-   assertion always won and `as-of` reported a fact the current indices said was
-   retracted.
-
-   Two ingredients fix it, and neither is sufficient alone:
-
-   1. Assertions fold before retractions within a transaction, so the retraction
-      wins on a tie. A temporal assertion and retraction sharing a `tx` can only
-      mean the datom was created and removed inside that transaction.
-   2. That would be wrong for the opposite order — retract-then-assert, where
-      the re-assertion is live and must survive. It is not in the temporal index
-      at all; it arrives from the current indices through `distinct-datoms`, and
-      only a current-index probe tells the two apart.
-
-   The probe is confined to the ambiguous case: the fold reports which values it
-   dropped because of a retraction at the SAME tx as their assertion, and only
-   those are looked up. An ordinary retraction — assertion and retraction at
-   different transactions — is already resolved by the fold and costs nothing.
-
-   The cardinality-one branch needs the same rule PER VALUE rather than per
-   attribute: a transaction that retracts one value and asserts another has both
-   an assertion and a retraction at the latest tx, and only the retracted value
-   may be suppressed. `time-variance-test/test-filter-current-values-of-same-transaction`
-   covers that shape and caught exactly this error."
+   The hard case is one transaction that both asserts and retracts a value. An
+   assertion that its own transaction ends is not written to history, so an
+   assertion and a retraction with the same `tx` mean that the value ended and was
+   set again: the assertion counts."
   (:require [clojure.test :refer [deftest testing is]]
             [datahike.api :as d]
             [datahike.test.utils :as utils]))

@@ -236,14 +236,6 @@
    Reads the file TWICE — once through the temporal filter, once through the
    currentness fold. Two streams, one sort.
 
-   `rschema` is the SOURCE database's reverse schema, and it is taken whole
-   rather than as a pre-extracted `{:keys [no-history multival]}` on purpose.
-   The previous signature read `:no-history` out of `index-config`, which
-   NOTHING in datahike ever puts there — `db.cljc`'s two index-config
-   constructors do not — so the filter it guarded was a permanent no-op and the
-   temporal trees were built from every record. Taking the map that actually
-   holds the data makes that failure unrepresentable rather than merely fixed.
-
    `:avet` holds only indexed attributes, but that filter is NOT applied here:
    `di/init-index-sorted` already applies it from `index-config`'s `:indexed`,
    and applying it twice was redundant.
@@ -265,20 +257,16 @@
    `build-index!` on why those are two flags. The sorted file is read with `fs`
    synchronous primitives on BOTH runtimes (`readSync` on Node), so the reads
    stay a lazy seq; only the tree BUILD is ever asynchronous."
-  ([store index-name index-type sorted-file index-config rschema]
-   (build-family! store index-name index-type sorted-file index-config rschema true true))
-  ([store index-name index-type sorted-file index-config rschema temporal?]
-   (build-family! store index-name index-type sorted-file index-config rschema temporal? true))
-  ([store index-name index-type sorted-file index-config rschema temporal? sync?]
+  ([store index-name index-type sorted-file index-config]
+   (build-family! store index-name index-type sorted-file index-config true true))
+  ([store index-name index-type sorted-file index-config temporal?]
+   (build-family! store index-name index-type sorted-file index-config temporal? true))
+  ([store index-name index-type sorted-file index-config temporal? sync?]
    (check-family! index-type)
    (async+sync
     sync? *default-sync-translation*
     (go-try-
-     (let [no-history (set (:db/noHistory rschema))
-           multival   (set (:db.cardinality/many rschema))
-          ;; the two classes a live datom of which never reaches temporal
-           excluded?  (fn [a] (or (contains? no-history a) (contains? multival a)))
-           ;; SEQUENTIAL, and not merely for tidiness: both builds write nodes
+     (let [;; SEQUENTIAL, and not merely for tidiness: both builds write nodes
            ;; through the same `pending-writes` buffer and the same `:flush-fn`,
            ;; which is not written to be entered twice concurrently.
            ;;
@@ -302,7 +290,7 @@
            temporal (when temporal?
                       (<?- (build-index! index-name store
                                          (->> (msort/read-sorted-file sorted-file)
-                                              (mh/temporal-from-eavt-sorted excluded?)
+                                              mh/temporal-from-eavt-sorted
                                               (map record->datom))
                                          index-type index-config sync?)))]
        (cond-> {:current current}
@@ -449,10 +437,10 @@
 
    `async+sync` on `sync?` — the CALLER's shape. The builder's own mode travels
    in `index-config`; see `build-index!` on why those are two flags."
-  ([store index-name index-config rschema keep-history? records-fn run-size tmp-dir]
-   (build-indexes! store index-name index-config rschema keep-history? records-fn
+  ([store index-name index-config keep-history? records-fn run-size tmp-dir]
+   (build-indexes! store index-name index-config keep-history? records-fn
                    run-size tmp-dir true))
-  ([store index-name index-config rschema keep-history? records-fn run-size tmp-dir sync?]
+  ([store index-name index-config keep-history? records-fn run-size tmp-dir sync?]
    (async+sync
     sync? *default-sync-translation*
     (go-try-
@@ -477,7 +465,7 @@
                                    (records-fn))
                                  family run-size tmp-dir)
                  {:keys [current temporal]}
-                 (<?- (build-family! store index-name family f index-config rschema
+                 (<?- (build-family! store index-name family f index-config
                                      (boolean keep-history?) sync?))
                  ;; Checkpoint seam: a completed family is hours of work whose
                  ;; nodes nothing names until the publishing commit. The caller

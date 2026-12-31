@@ -344,12 +344,32 @@
     :aevt (resolve-datom db c1 c0 c2 c3 default-e default-tx)
     :avet (resolve-datom db c2 c0 c1 c3 default-e default-tx)))
 
-(defn merge-datoms [index-type a b]
-  (if index-type
-    (merge-distinct-sorted-seqs
-     (index-type->cmp-quick index-type false)
-     a b)
-    (concat a (lazy-seq (remove (set a) b)))))
+#?(:clj
+   (deftype MergingIterator [^java.util.Comparator cmp ^java.util.Iterator as ^java.util.Iterator bs
+                             ^:unsynchronized-mutable a ^:unsynchronized-mutable b]
+     java.util.Iterator
+     (hasNext [_] (or (some? a) (some? b)))
+     (next [_]
+       (cond
+         (and (nil? a) (nil? b)) (throw (java.util.NoSuchElementException.))
+         (or (nil? b) (and (some? a) (neg? (.compare cmp a b))))
+         (let [x a] (set! a (when (.hasNext as) (.next as))) x)
+         :else
+         (let [x b] (set! b (when (.hasNext bs) (.next bs))) x)))))
+
+(defn merge-datoms
+  "Lazily merges `a` and `b`, which have no datom in common, in the order of an
+   index; without `index-type` in no particular order."
+  [index-type a b]
+  (cond
+    (empty? a) b
+    (empty? b) a
+    (nil? index-type) (concat a b)
+    :else
+    (let [cmp (index-type->cmp-quick index-type false)]
+      #?(:cljs (merge-distinct-sorted-seqs cmp a b)
+         :clj (let [as (.iterator ^Iterable a) bs (.iterator ^Iterable b)]
+                (iterator-seq (MergingIterator. cmp as bs (.next as) (.next bs))))))))
 
 (defn distinct-sorted-datoms? [index-type datoms]
   (when index-type
@@ -357,18 +377,15 @@
      (index-type->cmp-quick index-type false)
      datoms)))
 
-(defn history-reads-current? [db attr]
-  (or (no-history? db attr) (multival? db attr)))
-
 (defn distinct-datoms
-  ([db index-type current-datoms history-datoms]
-   (if  (dbi/-keep-history? db)
-     (merge-datoms
-      index-type
-      (filter #(history-reads-current? db (:a %))
-              current-datoms)
-      history-datoms)
-     current-datoms)))
+  "The history view of an index: `current-datoms` and `history-datoms`, slices of
+   the two trees. A history index holds what the current one no longer holds, the
+   assertions that ended and the retractions that ended them, so the two have no
+   datom in common."
+  [db index-type current-datoms history-datoms]
+  (if (dbi/-keep-history? db)
+    (merge-datoms index-type current-datoms history-datoms)
+    current-datoms))
 
 (defn distinct-datoms-desc
   "Like `distinct-datoms`, but for DESCENDING inputs. `current-datoms`
@@ -383,8 +400,7 @@
           rcmp (fn [a b] (cmp b a))]
       (merge-distinct-sorted-seqs
        rcmp
-       (filter #(history-reads-current? db (:a %))
-               current-datoms)
+       current-datoms
        history-datoms))
     current-datoms))
 

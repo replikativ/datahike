@@ -149,9 +149,9 @@
                 (str "keep-history? " keep-history?
                      ": re-asserting the same value moved the sum"))))))))
 
-(deftest a-datom-dated-ahead-is-not-the-next-transactions-own
+(deftest a-datom-dated-ahead-counts-while-it-is-there
   (testing "a database that replays another's datoms can hold one dated to its
-            own next transaction. Overwriting it there drops nothing from the sum"
+            own next transaction, which then ends it as one of its own"
     (with-conn true
       (fn [conn]
         (d/transact conn [{:name "a" :score 0}])
@@ -164,7 +164,8 @@
               tx-datoms (d/datoms db-after :eavt (:max-tx db-after))]
           (is (= ahead (:max-tx db-after)))
           (is (= (:hash db-after)
-                 (reduce + before (map hash (concat added tx-datoms))))))))))
+                 (reduce + (- before (hash (datom/datom e :score 1)))
+                         (map hash (concat added tx-datoms))))))))))
 
 (deftest the-sum-does-not-depend-on-insertion-order
   (testing "`hash-datom` ignores tx and `+` is commutative, so the same datoms

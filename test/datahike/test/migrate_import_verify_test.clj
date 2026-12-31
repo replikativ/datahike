@@ -14,6 +14,7 @@
   (:require [clojure.edn :as edn]
             [clojure.test :refer [deftest testing is]]
             [datahike.api :as d]
+            [datahike.datom :as dd]
             [datahike.migrate :as m]
             [datahike.gc-guard :as guard]
             [datahike.migrate.manifest :as mman]
@@ -83,10 +84,10 @@
         (teardown conn)))))
 
 (defn- old-dump!
-  "Export `conn` with history the way an exporter before the netting did: each
-   same-transaction pair as stored."
-  [conn path]
-  (with-redefs [mman/net-same-tx-pairs (fn [_] identity)]
+  "Export `conn` with history as an exporter before the netting did, which wrote
+   what the database held; `stored` is a transducer that adds to it."
+  [conn path stored]
+  (with-redefs [mman/without-lone-retractions stored]
     (m/export-db @conn path {:history? true})))
 
 (defn- dump-path [] (str (System/getProperty "java.io.tmpdir") "/dh-import-verify-" (random-uuid)))
@@ -105,7 +106,7 @@
                                      [1001 :tag :x t2 false]
                                      [1001 :tag :x t2 true]])
             path (dump-path)
-            _ (old-dump! src path)
+            _ (old-dump! src path identity)
             conn (target attr-refs? true (:build-indexes? opts))
             report (m/import-db conn path (dissoc opts :schema))]
         (is (true? (:verified? report)))
@@ -125,11 +126,16 @@
                                   :db/cardinality :db.cardinality/many}])
               _ @(d/load-entities src [[t1 :db/txInstant #inst "2021-01-01" t1 true]
                                        [1001 :tag :y t1 true]
-                                       [t2 :db/txInstant #inst "2021-02-01" t2 true]
-                                       [1001 :tag :x t2 true]
-                                       [1001 :tag :x t2 false]])
+                                       [t2 :db/txInstant #inst "2021-02-01" t2 true]])
               path (dump-path)
-              _ (old-dump! src path)
+              tx (:max-tx @src)
+              ;; a value that its own transaction ended, which old versions stored
+              _ (old-dump! src path (mapcat (fn [dm]
+                                              (if (= :y (:v dm))
+                                                [(dd/datom (:e dm) (:a dm) :x tx false)
+                                                 (dd/datom (:e dm) (:a dm) :x tx true)
+                                                 dm]
+                                                [dm]))))
               conn (target attr-refs? true false)
               err (try (m/import-db conn path) nil
                        (catch clojure.lang.ExceptionInfo e e))]

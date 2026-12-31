@@ -434,6 +434,11 @@
     ;; case dispatch rather than warm anything.
     (let [cfg  (config 8 :keep-history? true)
           conn (fresh-db 400 8 cfg)
+          ;; the temporal indices hold what is no longer current
+          _    (d/transact conn (mapv (fn [e] [:db/retractEntity e])
+                                      (map :e (d/datoms @conn :aevt :item/name))))
+          _    (d/release conn)
+          conn (d/connect cfg)
           db   @conn]
       (try
         (let [r (warm/warm-datoms! db :temporal-eavt [300] {:depth :with-leaves :budget 100000})]

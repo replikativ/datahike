@@ -793,11 +793,6 @@
         conn                (utils/setup-db cfg)
         schema-on-write? (= (:schema-flexibility (.-config @conn)) :write)
         attribute-refs? (:attribute-refs? (:config @conn))
-        schema-count 11                                     ;; amount of user schema datoms in temporal eavt index
-        temporal-count 10                                   ;; amount of user data datoms in temporal eavt index when using schema-on-write
-        temporal-avet-count 9                               ;; amount of user data datoms in temporal avet index when using schema-on write
-        sys-attr-count 126                                  ;; system schema datoms in temporal eavt index under attribute-refs
-        sys-attr-avet-count 72                              ;; of which in the avet index
         update-for-schema-on-write
         (fn [metrics]
           (-> (update metrics :count #(+ % 11))
@@ -813,33 +808,17 @@
                                                                   5          2
                                                                   6          3}})))))
         update-for-history
-        (fn [metrics schema-on-write? attribute-refs?]
+        (fn [metrics schema-on-write?]
           (->> (update metrics :count #(+ % 4))
                (merge-with merge {:per-attr-counts     {:db/txInstant 4}
                                   :per-entity-counts   {(+ tx0 1) 1
                                                         (+ tx0 2) 1
                                                         (+ tx0 3) 1
                                                         (+ tx0 4) 1}
-                                  ; 10 == 11 minus 1 parent datom that wouldn't get added unless retracted
-                                  :temporal-count      (+ schema-count
-                                                          (if schema-on-write?
-                                                            (if attribute-refs?
-                                                              (+ temporal-count sys-attr-count)
-                                                              temporal-count)
-                                                            (if attribute-refs?
-                                                              (+ temporal-count sys-attr-count)
-                                                              ;; schema-on-read: `:parents` is
-                                                              ;; cardinality-one there, and the
-                                                              ;; transaction that sets it to 1 and
-                                                              ;; then 2 records only the 2
-                                                              -2)))
-                                  :temporal-avet-count (if schema-on-write?
-                                                         (if attribute-refs?
-                                                           sys-attr-avet-count
-                                                           temporal-avet-count)
-                                                         (if attribute-refs?
-                                                           sys-attr-avet-count
-                                                           0))})))
+                                  ;; the retracted entity: its name and age, and with
+                                  ;; the schema the reference to it, asserted and retracted
+                                  :temporal-count      (if schema-on-write? 6 4)
+                                  :temporal-avet-count (if schema-on-write? 4 0)})))
         update-for-attr-refs
         (fn [metrics]
           (let [update-counts (fn [coll] (reduce (fn [m counted] (update m counted #(if % (inc %) 1)))
@@ -885,7 +864,7 @@
                                                  3 3}
                            :avet-count          0}
                     schema-on-write?  update-for-schema-on-write
-                    (dbi/-keep-history? @conn) (update-for-history schema-on-write? attribute-refs?)
+                    (dbi/-keep-history? @conn) (update-for-history schema-on-write?)
                     (:attribute-refs? (.-config @conn)) update-for-attr-refs))
     (d/release conn)))
 

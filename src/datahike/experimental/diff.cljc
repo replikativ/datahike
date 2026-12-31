@@ -36,11 +36,9 @@
    it left. The temporal index holds both the superseded assertion and the
    retraction marker, so the union is complete.
 
-   The union is then filtered to `(before's max-tx, after's max-tx]`. That
-   filter is not cosmetic: the temporal index also receives NEW assertions from
-   card-one upserts, so it is not merely \"the retracted things\", and without
-   the filter a diff would report datoms belonging to transactions outside the
-   window.
+   The union is then filtered to `(before's max-tx, after's max-tx]`: an
+   assertion that ended in the window carries the transaction that made it, which
+   can be older.
 
    **`tx-range` therefore requires `:keep-history? true`** and refuses without
    it. On a history-free database a retraction leaves no trace beyond the datom's
@@ -171,29 +169,6 @@
             :else v))))
       out)))
 
-(defn- distinct-datoms
-  "Dedupe on the FULL `[e a v tx added]` tuple, preserving order.
-
-   `distinct` is wrong here and quietly so: Datom equality is `[e a v]` only —
-   `equiv-datom` compares nothing else and `hash-datom` hashes nothing else — so
-   `distinct` collapses an assertion together with its own retraction, and
-   collapses an assertion in one transaction with its retraction in a later one.
-   Measured: an entity asserted and retracted inside one transaction lost two of
-   its three datoms, and the tx that asserted the superseded value lost its
-   retraction to the tx that later removed it.
-
-   The two trees genuinely do overlap — a card-one upsert writes the new
-   assertion to both the current and the temporal index — so the dedupe is
-   needed; it just has to be on the whole datom."
-  [ds]
-  (second (reduce (fn [[seen out] d]
-                    (let [k [(:e d) (:a d) (:v d) (:tx d) (:added d)]]
-                      (if (contains? seen k)
-                        [seen out]
-                        [(conj seen k) (conj out d)])))
-                  [#{} []]
-                  ds)))
-
 (defn- index-pair
   "The `[before after]` trees for one index key, or nil when either side lacks
    it. A history-free database has no temporal trees at all — absent, not empty
@@ -284,12 +259,10 @@
                           :cljs (if sync?
                                   (dip/diff-index a b opts)
                                   (<?- (dip/diff-index a b opts)))))]
+            ;; The two trees of one database have no datom in common.
             (->> (concat (:added cur) (:added temp))
-                 ;; the temporal index also takes new assertions from card-one
-                 ;; upserts, so it is not "the retracted things" and this window
-                 ;; filter is load-bearing, not cosmetic
+                 ;; an assertion that ended in the window can be older
                  (filter (fn [d] (let [t (long (:tx d))] (and (> t lo) (<= t hi)))))
-                 distinct-datoms
                  (group-by :tx)
                  (sort-by key)
                  (mapv (fn [[t ds]] {:t t :data (vec ds)})))))))))))

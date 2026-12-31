@@ -58,6 +58,7 @@
                           {:db/ident :old :db/valueType :db.type/long :db/cardinality :db.cardinality/one :db/index true}
                           {:db/id 10000 :old 1 :target 10} {:db/id 10001 :old 3}])
         (d/transact conn [[:db/add 10000 :old 2]])
+        (d/transact conn [[:db/add 10000 :old 6]])
         (d/transact conn [[:db/add (dbu/entid @conn :old) :db/index false]])
         (is (empty? (rows @conn :avet :old)))
         (is (seq (rows @conn :temporal-avet :old)))
@@ -69,7 +70,7 @@
            (is (not (contains? (get-in @conn [:avet-build :attrs]) :old)))
            (d/transact conn [[:db/purge 10000 :old 1]
                              [:db.purge/attribute 10001 :old]
-                             [:db/retract 10000 :old 2]
+                             [:db/retract 10000 :old 6]
                              [:db/add 10000 :target 11]])
            (rows @conn :temporal-avet :old))
          (fn [expected]

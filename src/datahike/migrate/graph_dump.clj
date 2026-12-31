@@ -821,11 +821,15 @@
 
 (defn- write-superseded!
   "Report the historical assertions `datoms` of `:db.secondary/only`
-   attributes that are not current in `eavt`: a full state cannot carry their
-   values (the secondary keeps current values only). `ident-of` names a
-   stored attribute for the report."
-  [{:keys [write! report secondary-part-size]} ident-of cid eavt datoms]
-  (doseq [part (partition-all secondary-part-size (remove #(current? eavt %) datoms))]
+   attributes whose values this entry cannot carry: the secondary keeps current
+   values only, and they are not current in `eavt`. One among `removed`, the
+   datoms that are no longer current since the entry this one builds on, was
+   exported there. `ident-of` names a stored attribute for the report."
+  [{:keys [write! report secondary-part-size]} ident-of cid eavt removed datoms]
+  (doseq [:let [eavt-of (fn [^Datom d] [(.-e d) (.-a d) (.-v d) (dd/datom-tx d)])
+                exported (into #{} (map eavt-of) removed)]
+          part (partition-all secondary-part-size
+                              (remove #(or (current? eavt %) (contains? exported (eavt-of %))) datoms))]
     (write! {:t :secondary-only-lost :id cid
              :items (mapv (fn [^Datom d]
                             (note! report :secondary-only-unexported
@@ -1094,7 +1098,7 @@
         (when (seq sec-attrs)
           (write-secondary-only! ctx db-delay cid (sec-of (get-in d [:eavt :added])))
           (when history?
-            (write-superseded! ctx ident-of cid (:eavt sets)
+            (write-superseded! ctx ident-of cid (:eavt sets) (sec-of (get-in d [:eavt :removed]))
                                (filter #(dd/datom-added %) (sec-of (get-in d [:temporal-eavt :added]))))))
         (write! {:t :end :id cid :counts counts
                  :digest (state-digest (:eavt run) (:temporal-eavt run) sh (:max-tx rec) (:max-eid rec))}))
@@ -1663,7 +1667,8 @@
                                                 (:sec-attrs bstate))
                                    :counts {:eavt+ 0 :eavt- 0 :temporal-eavt+ 0 :temporal-eavt- 0}
                                    :seen {}
-                                   :required #{} :historical #{} :provided #{} :lost #{}}))))
+                                   :required #{} :historical #{} :exported #{}
+                                   :provided #{} :lost #{} :superseded {}}))))
         in-entry? (fn [id what]
                     (or (= id (get-in @cur [:header :id]))
                         (do (mismatch! {:entry id :reason :part-outside-its-entry :item what}) false)))
@@ -1696,8 +1701,8 @@
                                     (let [^java.util.Set o (get-in @cur [:seen [index other]])]
                                       (when o (some (fn [[t b]] (when (.contains o b) t))
                                                     (map vector datoms encoded)))))
-                            sec (fn [pred] (keep (fn [[e a v _ added]]
-                                                   (when (and (contains? sec-attrs a) (pred added)) [e a v]))
+                            sec (fn [pred] (keep (fn [[e a v tx added]]
+                                                   (when (and (contains? sec-attrs a) (pred added)) [e a v tx]))
                                                  datoms))]
                         (when clash
                           (mismatch! {:entry id :reason :added-and-removed :index index :tuple clash}))
@@ -1713,12 +1718,16 @@
                                                        (.addAll ^java.util.Set s ^java.util.Collection encoded)
                                                        s)))
                                         (and (= :eavt index) (= :add op) (seq sec-attrs))
-                                        (update :required into (sec (constantly true)))
+                                        (update :required into (map pop) (sec (constantly true)))
                                         ;; every entry's: a difference can assert
                                         ;; a value it also supersedes (two
                                         ;; transactions batched into one commit)
                                         (and (= :temporal-eavt index) (= :add op) (seq sec-attrs))
-                                        (update :historical into (sec true?))))))))))
+                                        (update :historical into (sec true?))
+                                        ;; current in the entry this one builds
+                                        ;; on, which has the value
+                                        (and (= :eavt index) (= :remove op) (seq sec-attrs))
+                                        (update :exported into (sec (constantly true)))))))))))
         values! (fn [{:keys [id values]}]
                   (when (in-entry? id :secondary-only)
                     (doseq [[h v] values]
@@ -1732,17 +1741,16 @@
                       (mismatch! {:entry id :reason :invalid-loss :item item})
                       (let [[e a h reason] item
                             eah [e a h]
-                            {:keys [required historical]} @cur]
-                        (if (= :superseded reason)
-                          (when-not (and (contains? historical eah) (not (contains? required eah)))
-                            (mismatch! {:entry id :reason :secondary-only-loss-unmatched :item item}))
-                          (when-not (contains? required eah)
-                            (mismatch! {:entry id :reason :secondary-only-loss-unmatched :item item})))
+                            superseded? (= :superseded reason)]
+                        ;; the superseded ones are compared when the entry ends
+                        (when-not (or superseded? (contains? (:required @cur) eah))
+                          (mismatch! {:entry id :reason :secondary-only-loss-unmatched :item item}))
                         (vswap! st update :losses inc)
-                        (when-not (= :superseded reason)
+                        (if superseded?
+                          (vswap! cur update-in [:superseded eah] (fnil inc 0))
                           (vswap! cur update :lost conj eah)))))))
         finish! (fn [{:keys [id digest counts]}]
-                  (let [{:keys [header required provided lost] :as c} @cur
+                  (let [{:keys [header required provided lost superseded historical exported] :as c} @cur
                         k (long (:entries @st))]
                     (vreset! cur nil)
                     (vswap! st update :entries inc)
@@ -1755,6 +1763,13 @@
                           (mismatch! {:entry id :reason :fold :stated digest :folded folded}))
                         (when-not (= counts (:counts c))
                           (mismatch! {:entry id :reason :entry-counts :stated counts :found (:counts c)}))
+                        ;; the past values neither this entry nor the one it
+                        ;; builds on can carry, and no others
+                        (let [due (frequencies (into [] (comp (remove exported) (map pop) (remove required)) historical))]
+                          (when-not (= due superseded)
+                            (mismatch! {:entry id :reason :secondary-only-loss-unmatched
+                                        :unreported (vec (take 10 (remove (set superseded) due)))
+                                        :unfounded (vec (take 10 (remove (set due) superseded)))})))
                         (when-let [absent (seq (remove (fn [[_ _ h :as eah]]
                                                          (or (contains? provided h) (contains? lost eah)))
                                                        required))]

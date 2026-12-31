@@ -560,7 +560,7 @@
         expr (dbi/datoms hidden :aevt [:name] {:sync? false :limit 1 :check! check!})]
     (is (= ::stop (-> (<! (cold/run expr)) :error ex-data :error)))
     (is (= 3 @seen)))
-  (let [reader (cold/restore-db (cold/snapshot-db! (graph)))
+  (let [reader (cold/restore-db (cold/snapshot-db! (d/db-with (graph) [[:db/retract 1 :tags "a"]])))
         view (d/filter (d/history (:db reader)) (constantly true))
         expr (d/pull view {:selector [:name] :eid 1 :sync? false})]
     (is (= {:inline? false :value {:name "Ada"}} (<! (cold/run expr))))
