@@ -167,8 +167,7 @@
 
 (def ^:private derived-fields
   ;; :op-count is excluded for the reason `migrate-init-import-test` records: it
-  ;; is inert for persistent-set, and hitchhiker-tree — the only index that reads
-  ;; it — is refused. :max-tx is excluded because it differs BY DESIGN and is
+  ;; is inert. :max-tx is excluded because it differs BY DESIGN and is
   ;; asserted separately.
   [:hash :schema :rschema :max-eid])
 

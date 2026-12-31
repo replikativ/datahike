@@ -58,7 +58,7 @@ Once your konserve backend is available, use it with Datahike by specifying the 
 
 While less common than implementing backends, you can also implement custom index data structures for Datahike. This allows exploring different index algorithms optimized for specific use cases.
 
-Datahike uses **persistent-set** as the default index. The **hitchhiker-tree** index (`:datahike.index/hitchhiker-tree`) is available for backwards compatibility and can be useful for certain workloads.
+Datahike uses **persistent-set** as the default index.
 
 To implement a custom index:
 
@@ -71,7 +71,7 @@ Example configuration with custom index:
 ```clojure
 (def cfg {:store {:backend :memory
                   :id #uuid "550e8400-e29b-41d4-a716-446655440000"}
-          :index :datahike.index/hitchhiker-tree  ; or your custom index
+          :index :my.index/custom
           :schema-flexibility :write})
 ```
 

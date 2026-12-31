@@ -3018,7 +3018,7 @@
      data that is already there. A complement, not a temporary gap.
 
    a non-persistent-set index — `di/init-index-sorted` is implemented for
-     persistent-set only; hitchhiker-tree is deprecated.
+     persistent-set only.
 
    `:attribute-refs? true` — a fresh database of that shape already holds
      implicit system datoms. `export-records` filters them out of the dump,
@@ -3687,10 +3687,8 @@
                                     {:max-eid (:max-eid state)
                                      :max-tx  (:max-tx state)
                                      :hash    (:hash state)
-                                     ;; inert for persistent-set (every index op
-                                     ;; takes it as `_op-count`), and
-                                     ;; hitchhiker-tree — the only index that
-                                     ;; reads it — is refused above.
+                                     ;; inert: every index op takes it as
+                                     ;; `_op-count`.
                                      :op-count (:n state)})
                     ;; ---- verified BEFORE the publish ----
                     ;; The database the publish would commit, counted while

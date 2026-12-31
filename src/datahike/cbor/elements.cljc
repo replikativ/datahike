@@ -3,7 +3,9 @@
    from `datahike.cbor` so that a peer holding no store (the thin HTTP
    client) can read and write datoms without loading the index code."
   (:require [boring.core :as boring]
-            [datahike.datom :as dd])
+            [datahike.datom :as dd]
+            #?@(:cljs [[boring.data :as bdata]
+                       [fress.impl.bigdec :as fbd]]))
   #?(:clj (:import [datahike.datom Datom]
                    [java.util Date])))
 
@@ -24,31 +26,62 @@
                            nil)
       (boring/register-record datom-name dd/datom-from-reader)))
 
+(defn- invalid [what form]
+  (throw (ex-info (str "The stored form of " what " is damaged or not one Datahike writes.")
+                  {:type :datahike.cbor/invalid-value :form form})))
+
 (defn instant->time
-  "Extended time (RFC 9581, tag 1001): 1 is the seconds since 1970, -9 the
-   nanoseconds of that second. Text, boring's own form, ends with the year 9999."
+  "Extended time (RFC 9581, tag 1001): 1 is the seconds since 1970, -3 the
+   milliseconds of that second. Text, boring's own form, ends with the year 9999."
   [d]
   #?(:clj  (let [ms (.getTime ^Date d)]
-             {1 (Math/floorDiv ms 1000) -9 (* 1000000 (Math/floorMod ms 1000))})
+             {1 (Math/floorDiv ms 1000) -3 (Math/floorMod ms 1000)})
      :cljs (let [ms (.getTime ^js/Date d)
                  s  (js/Math.floor (/ ms 1000))]
              (when (js/isNaN ms)
                (throw (ex-info "An invalid date cannot be stored." {:type :datahike.cbor/invalid-date})))
-             {1 s -9 (* 1000000 (- ms (* 1000 s)))})))
+             {1 s -3 (- ms (* 1000 s))})))
 
-(defn time->instant [t]
-  (let [s (get t 1) ns (get t -9 0)]
-    ;; unchecked: the seconds of the earliest date times 1000 leave the range of
-    ;; a long, and the milliseconds bring the sum back
-    #?(:clj  (Date. (unchecked-add (unchecked-multiply (long s) 1000) (quot (long ns) 1000000)))
-       :cljs (let [d (js/Date. (+ (* 1000 s) (js/Math.floor (/ ns 1000000))))]
+(defn time->instant
+  "The date `t` is the extended time of. Throws for any other form, also for one
+   whose fraction a date cannot hold."
+  [t]
+  (let [s (when (map? t) (get t 1))
+        ms (when (map? t) (get t -3))]
+    (when-not (and (int? s) (int? ms) (<= 0 ms 999) (= 2 (count t)))
+      (invalid "a date" t))
+    #?(:clj  ;; unchecked: the seconds of the earliest date times 1000 leave the
+             ;; range of a long, and the milliseconds bring the sum back
+       (let [d (Date. (unchecked-add (unchecked-multiply (long s) 1000) (long ms)))]
+         (when-not (= t (instant->time d))
+           (invalid "a date" t))
+         d)
+       :cljs (let [d (js/Date. (+ (* 1000 s) ms))]
                (when (js/isNaN (.getTime d))
                  (throw (ex-info "JavaScript has no date this far from 1970."
                                  {:type :datahike.cbor/date-out-of-range :seconds s})))
                d))))
 
+#?(:cljs
+   (defn- parts->decimal [parts]
+     (let [[exponent mantissa] (when (vector? parts) parts)]
+       (when-not (and (= 2 (count parts))
+                      ;; the scale is an int on the JVM
+                      (int? exponent) (<= -2147483647 exponent 2147483648)
+                      (or (int? mantissa) (= "bigint" (goog/typeOf mantissa))))
+         (invalid "a decimal" parts))
+       (fbd/bigdec (js/BigInt mantissa) (- 0 exponent)))))
+
 (defn install-value-handlers
-  "Every date as extended time. For the scratch files of a build; a dump writes
-   text where it can (`datahike.migrate.cbor/encodable`). Returns a NEW registry."
+  "Values whose form in a store and between peers is not boring's own. Returns a
+   NEW registry."
   [reg]
-  (boring/register-tag reg 1001 #?(:clj Date :cljs js/Date) instant->time time->instant))
+  (-> reg
+      (boring/register-tag 1001 #?(:clj Date :cljs js/Date) instant->time time->instant)
+      ;; A decimal is fress's `Bigdec` in ClojureScript, as `:db.type/bigdec` asks.
+      #?(:cljs (boring/register-tag 4 fbd/Bigdec
+                                    (fn [d]
+                                      (let [scale (fbd/->scale d)]
+                                        [(- 0 scale)
+                                         (:mantissa (bdata/decimal-from-unscaled (fbd/->unscaled d) scale))]))
+                                    parts->decimal))))

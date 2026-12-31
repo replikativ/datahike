@@ -898,8 +898,7 @@
 
 ;; The engine below this boundary is synchronous. Hydrate only
 ;; the immutable PSS frontier introduced by a foreign head,
-;; then publish the new db. The legacy hitchhiker index cannot
-;; expose that structural delta and retains the full tier sync.
+;; then publish the new db.
 (defn- materialize-head
   "The live db of `stored`, a record other than the one `old` was built from."
   [old stored store sync?]
@@ -1695,7 +1694,7 @@
                       store-exists? (<?- (ks/store-exists? store-config {:sync? false}))]
                   (if store-exists?
                     ;; Store exists, now check if it contains a database
-                    (let [raw-store (<?- (ks/connect-store store-config {:sync? false}))
+                    (let [raw-store (<?- (ks/connect-store (ds/cbor-config store-config) {:sync? false}))
                           store (ds/add-cache-and-handlers raw-store config)
                           ;; Existence only: the head is not decoded, so this
                           ;; answers for a store of any format. A store whose
@@ -1824,8 +1823,8 @@
              ;; create-store refuses an existing memory or file store).
              store-existed? (<?- (ks/store-exists? store-config opts))
              raw-store (if store-existed?
-                         (<?- (ks/connect-store store-config opts))
-                         (<?- (ks/create-store store-config opts)))
+                         (<?- (ks/connect-store (ds/cbor-config store-config) opts))
+                         (<?- (ks/create-store (ds/cbor-config store-config) opts)))
              _ (vreset! opened* raw-store)
              ;; The header first, through the raw store: no Datahike handler is
              ;; needed to read it, and nothing else is decoded before it is checked.
@@ -1838,7 +1837,7 @@
              raw-store (if (and store-existed? (nil? existing-header))
                          (do (vreset! opened* nil)
                              (<?- (ks/release-store store-config raw-store opts))
-                             (<?- (ks/create-store store-config opts)))
+                             (<?- (ks/create-store (ds/cbor-config store-config) opts)))
                          raw-store)
              _ (vreset! opened* raw-store)
              config (ds/with-default-compressor config raw-store)

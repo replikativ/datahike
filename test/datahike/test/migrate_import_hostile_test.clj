@@ -18,11 +18,7 @@
    The dumps are built by rewriting a real dump's chunks and recomputing the
    per-chunk SHA-256, the counts and the semantic digest, so every dump here is
    INTERNALLY CONSISTENT. Nothing below is caught by tier-0 integrity, because
-   there is nothing wrong with the bytes — only with what they say.
-
-   Everything pins `:index :datahike.index/persistent-set` explicitly: the suite
-   runs each namespace a second time under `:clj-hht` with `*default-index*`
-   rebound, and `:build-indexes?` is refused for anything else."
+   there is nothing wrong with the bytes — only with what they say."
   (:require [clojure.test :refer [deftest testing is]]
             [clojure.core.async :as async]
             [clojure.edn :as edn]

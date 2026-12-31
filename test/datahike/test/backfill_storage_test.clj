@@ -23,7 +23,7 @@
 (deftest unsupported-and-invalid-options-have-no-io
   (with-redefs [k/assoc (fn [& _] (throw (AssertionError. "Unexpected write")))
                 k/get (fn [& _] (throw (AssertionError. "Unexpected read")))]
-    (doseq [config [{:index :datahike.index/hitchhiker-tree :crypto-hash? false}
+    (doseq [config [{:index :another/index :crypto-hash? false}
                     {:index :datahike.index/persistent-set :crypto-hash? true}]]
       (is (= :backfill.storage/unsupported (error-type #(storage/create! {} config)))))
     (doseq [options [false {:unknown 1} {:pending-node-limit 0}

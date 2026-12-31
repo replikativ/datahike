@@ -66,12 +66,12 @@
   (:require [boring.core :as boring]
             [konserve.secret.cbor :as secret-cbor]
             [datahike.cbor.elements :as elements]
+            [datahike.cbor.nodes :as nodes]
             [datahike.datom :as dd]
             [datahike.db.utils :as dbu]
             [datahike.writing :as dw]
             [datahike.store :as ds]
             [datahike.store-registry :as store-registry]
-            [org.replikativ.persistent-sorted-set.cbor :as pss-cbor]
             [org.replikativ.persistent-sorted-set.impl.nodes :as pss-nodes]
             #?(:cljs [datahike.db :refer [DB TxReport]]))
   #?(:clj (:import [datahike.datom Datom]
@@ -187,21 +187,20 @@
   "The full datahike CBOR registry: PSS nodes and roots, plus datahike's own
   element and record handlers. Returns a NEW registry.
 
-  `opts` are `pss-cbor/install`'s. The wire default resolves storage and
+  `opts` are `datahike.cbor.nodes/install`'s. The wire default resolves storage and
   comparator through the shared registry, which is what a peer wants; a
   single-store serializer passes lexical closures instead."
   ([reg] (install reg {}))
   ([reg opts]
    (-> reg
        secret-cbor/install
-       (pss-cbor/install
+       (nodes/install
         (merge {:default-bf      DEFAULT_BRANCHING_FACTOR
                 :resolve-storage (fn [m] (some-> (pss-nodes/registered-storage
                                                   (get m pss-nodes/storage-id-key))
                                                  :storage))
                 :resolve-cmp     (fn [m] (dd/index-type->cmp-quick (:index-type m) false))}
                opts))
-       install-element-handlers
        install-db-handlers)))
 
 (defn registry

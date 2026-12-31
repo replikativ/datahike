@@ -221,6 +221,21 @@
   "As `sysref-name`, derived for the same reason."
   (bdata/record-type-name (map->AttrRef {})))
 
+(defn- date->time
+  "A far date in a dump: extended time with a fraction in nanoseconds, as 0.8
+   writes and reads it. A store has milliseconds there."
+  [d]
+  (let [{s 1 ms -3} (elements/instant->time d)]
+    {1 s -9 (* 1000000 ms)}))
+
+(defn- time->date [t]
+  (let [ns (when (map? t) (get t -9))]
+    (elements/time->instant
+     (if (and (int? ns) (zero? (rem ns 1000000)))
+       (-> t (dissoc -9) (assoc -3 (quot ns 1000000)))
+       ;; no form of a date, and refused as one
+       {:not-a-date t}))))
+
 (def registry
   "The dump registry. Only SysRef needs registering: boring emits a defrecord's
    type name natively via CBOR tag 27, so the WRITE side needs nothing, and the
@@ -233,7 +248,7 @@
   (-> (boring/tag-registry)
       (boring/register-record sysref-name map->SysRef)
       (boring/register-record attr-ref-name map->AttrRef)
-      (boring/register-tag 1001 nil nil elements/time->instant)))
+      (boring/register-tag 1001 nil nil time->date)))
 
 (def opts
   "Encode/decode options. `:archival` plus the registry; nothing else is set,
@@ -280,7 +295,7 @@
   [record]
   (if (far-date? record)
     (walk/postwalk #(if (and (not (coll? %)) (far-date? %))
-                      (bdata/tagged-value 1001 (elements/instant->time %))
+                      (bdata/tagged-value 1001 (date->time %))
                       %)
                    record)
     record))

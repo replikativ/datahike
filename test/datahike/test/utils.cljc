@@ -1,6 +1,5 @@
 (ns datahike.test.utils
-  (:require ;; Load hitchhiker-tree FIRST before datahike.api which loads datahike.index
-   #?(:clj [datahike.index.hitchhiker-tree])
+  (:require
    [clojure.core.async :refer [<!]]
    [datahike.api :as d]
    [datahike.db :as db]

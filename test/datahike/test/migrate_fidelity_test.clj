@@ -253,11 +253,8 @@
 
 (deftest op-count-diverges-but-is-inert
   (testing ":op-count does NOT round-trip, and that is acceptable — but only
-            because nothing supported reads it.
-
-            `persistent-set` ignores the argument entirely (`_op-count` in every
-            index op). `hitchhiker-tree` DOES use it, as the sequence number for
-            its message buffers — but that index is deprecated.
+            because nothing reads it: `persistent-set` ignores the argument
+            (`_op-count` in every index op).
 
             Recorded rather than fixed, so the reasoning is attached to the fact.
             If persistent-set ever starts using op-count, this test is where the

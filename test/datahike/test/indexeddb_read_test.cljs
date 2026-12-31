@@ -7,6 +7,7 @@
             [datahike.db :as db]
             [datahike.index.interface :as di]
             [datahike.schema-cache :as sc]
+            [datahike.store :as ds]
             [datahike.store-header :as sh]
             [datahike.test.async :refer-macros [deftest-async]]
             [datahike.test.cold-index :as cold]
@@ -16,6 +17,9 @@
             [konserve.core :as k]
             [konserve.indexeddb :as idb]))
 
+(defn- connect-store [name]
+  (idb/connect-idb-store name :config (:config (ds/cbor-config {:backend :indexeddb}))))
+
 (deftest-async reopen-indexes
   (let [id (random-uuid)
         name (str "datahike-read-" id)
@@ -23,7 +27,7 @@
                                            :store {:id id} :store-cache-size 1} %)
         [source t1] (parity/validity)]
     (try
-      (let [writer (attach (<! (idb/connect-idb-store name)))
+      (let [writer (attach (<! (connect-store name)))
             {:keys [basis roots]}
             (try
               (let [snapshot (cold/snapshot-db! source #(cold/store-root! % (:storage writer)))
@@ -31,7 +35,7 @@
                 (when (instance? js/Error written) (throw written))
                 snapshot)
               (finally (<! (.close (:backing writer)))))
-            reader (attach (<! (idb/connect-idb-store name)))
+            reader (attach (<! (connect-store name)))
             storage (:storage reader)]
         (try
           (let [reopened (db/new-snapshot
@@ -57,7 +61,7 @@
         name (str "snapshot-" id)
         attach #(di/add-konserve-handlers {:index :datahike.index/persistent-set
                                            :store {:id id} :store-cache-size 1} %)
-        raw (<! (idb/connect-idb-store name))]
+        raw (<! (connect-store name))]
     (try
       (let [store (attach raw)
             source (-> (d/db-with (db/empty-db {:name {:db/index true}} {:keep-history? false})

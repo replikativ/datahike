@@ -33,8 +33,6 @@
   (let [cfg (:config @conn)] (d/release conn) (d/delete-database cfg)))
 
 (defn- cfg
-  "Pinned to persistent-set: bulk is refused for anything else, and this suite
-   runs a second time under `:clj-hht` with `*default-index*` rebound."
   [history?]
   {:store {:backend :memory :id (java.util.UUID/randomUUID)}
    :index :datahike.index/persistent-set
@@ -83,8 +81,7 @@
 
 (def ^:private derived-fields
   ;; :op-count is excluded for the reason `migrate-fidelity-test` records: it is
-  ;; inert for persistent-set, and hitchhiker-tree — the only index that reads
-  ;; it — is refused by `build-indexes-refusal`.
+  ;; inert.
   ;; :max-tx is excluded because it differs BY DESIGN and is asserted separately.
   [:hash :schema :rschema :max-eid :system-entities :ident-ref-map :ref-ident-map
    :secondary-indices])
@@ -380,7 +377,7 @@
             one message rather than one per run.
 
             Called directly here on doctored inputs, because two of the
-            conditions — a hitchhiker-tree target and `:attribute-refs? true` —
+            conditions — another index and `:attribute-refs? true` —
             are awkward to reach through `import-db` and are properties of the
             config, which is all this reads."
     (let [conn (fn [config] (atom {:config config}))
@@ -391,7 +388,7 @@
       (is (nil? (m/build-indexes-refusal (conn pss) man {:sync? true}))
           "the ordinary case is not refused")
       (is (re-find #"persistent-set"
-                   (m/build-indexes-refusal (conn {:index :datahike.index/hitchhiker-tree})
+                   (m/build-indexes-refusal (conn {:index :another/index})
                                             man {:sync? true})))
       (is (re-find #"attribute-refs"
                    (m/build-indexes-refusal (conn (assoc pss :attribute-refs? true))

@@ -22,6 +22,7 @@
             ;; Sibling test namespaces — included so `bb node-cljs-test`
             ;; covers them too.
             [datahike.test.index-test]
+            [datahike.test.cbor-values-test]
             [datahike.test.cljs-tiered-storage-test]
             [datahike.test.cljs-pattern-scan-test]
             [datahike.test.optimistic-test]
@@ -148,9 +149,8 @@
             ;;    query-cartesian, query-cyclic-join, query-ident-input,
             ;;    query-merge-slot, query-nonground-value, query-scoped-input,
             ;;    redundant-assertion, schema-ident-rename, schema,
-            ;;    store, stress, temporal-insert, versioning
-            ;;  - JVM-only: gc (blocking <??, java.util.Date), json (jsonista),
-            ;;    upsert-impl (hitchhiker-tree internals)
+            ;;    store, stress, temporal-insert, upsert-impl, versioning
+            ;;  - JVM-only: gc (blocking <??, java.util.Date), json (jsonista)
             ;;  - cljs bug: unstructured (datahike.experimental.unstructured
             ;;    uses clojure.core/bytes?, which cljs lacks; does not compile)
             [datahike.test.attribute-refs.entity-test]
@@ -333,12 +333,12 @@
 
 (deftest bigdec-roundtrip-test
   ;; :db.type/bigdec must accept a fress `Bigdec` (unscaled js/BigInt + scale) in
-  ;; cljs and round-trip it. The spec was `(complement any?)` — it rejected EVERY
-  ;; value, so a browser datahike could not store a decimal at all. Requires fress
+  ;; cljs and round-trip it through a store. The spec was `(complement any?)` — it
+  ;; rejected EVERY value, so a browser datahike could not store a decimal at all. Requires fress
   ;; ≥ 0.4.317 (BIGDEC handlers), arriving transitively via konserve.
   (async done
          (go
-           (let [cfg    {:store {:backend :memory :id (random-uuid)}
+           (let [cfg    {:store {:backend :file :path (tmp-dir) :id (random-uuid)}
                          :schema-flexibility :write}
                  amount (fbd/bigdec (js/BigInt "12345") 2)] ;; 123.45
              (try
@@ -347,9 +347,12 @@
                  (<! (d/transact! conn [{:db/ident :price
                                          :db/valueType :db.type/bigdec
                                          :db/cardinality :db.cardinality/one}]))
-                 (let [report (<! (d/transact! conn [{:price amount}]))
-                       eid    (d/q '[:find ?e . :where [?e :price _]] @conn)]
-                   (is (:db-after report) "a :db.type/bigdec value is accepted + transacted in cljs")
+                 (is (:db-after (<! (d/transact! conn [{:price amount}])))
+                     "a :db.type/bigdec value is accepted + transacted in cljs")
+                 (d/release conn))
+               (let [conn (<! (d/connect cfg {:sync? false}))
+                     eid  (d/q '[:find ?e . :where [?e :price _]] @conn)]
+                 (testing "after reopening"
                    (is (some? eid) "the bigdec-bearing entity committed")
                    (is (fbd/bigdec? (:price (d/pull @conn [:price] eid)))
                        "the stored value reads back as a fress Bigdec")
@@ -359,6 +362,35 @@
                  (is false (str "bigdec roundtrip error: " (.-message e)))))
              (<! (d/delete-database cfg))
              (done)))))
+
+(deftest arrays-roundtrip-test
+  ;; Without compression, what is read is a `Buffer`, whose `.slice` is a view.
+  (async done
+         (go
+           (doseq [compressor [:none :zstd]]
+             (let [cfg    {:store {:backend :file :path (tmp-dir) :id (random-uuid)
+                                   :config {:encoding {:compressor {:type compressor}}}}
+                           :schema-flexibility :write}
+                   arrays {:v/bytes   (js/Uint8Array. #js [0 1 255])
+                           :v/floats  (js/Float32Array. #js [1 -2.5])
+                           :v/doubles (js/Float64Array. #js [0.1 -1e300])}]
+               (try
+                 (<! (d/create-database cfg))
+                 (let [conn (<! (d/connect cfg {:sync? false}))]
+                   (<! (d/transact! conn (vec (for [[a t] {:v/bytes :db.type/bytes :v/floats :db.type/float-array
+                                                           :v/doubles :db.type/double-array}]
+                                                {:db/ident a :db/valueType t :db/cardinality :db.cardinality/one}))))
+                   (is (:db-after (<! (d/transact! conn [arrays]))))
+                   (d/release conn))
+                 (let [conn (<! (d/connect cfg {:sync? false}))]
+                   (doseq [[a v] arrays
+                           :let [stored (:v (first (d/datoms @conn :aevt a)))]]
+                     (is (identical? (.-constructor v) (.-constructor stored)) (str compressor a))
+                     (is (= (vec v) (vec stored)) (str compressor a)))
+                   (d/release conn))
+                 (catch :default e (is false (str compressor " " (.-message e)))))
+               (<! (d/delete-database cfg))))
+           (done))))
 
 (deftest roundtrip-test
   (let [dir (tmp-dir)
@@ -1087,6 +1119,7 @@
                'datahike.test.migrate-import-source-node-test
                'datahike.test.nodejs-test
                'datahike.test.index-test
+               'datahike.test.cbor-values-test
                'datahike.test.cljs-tiered-storage-test
                'datahike.test.cljs-pattern-scan-test
                'datahike.test.optimistic-test
