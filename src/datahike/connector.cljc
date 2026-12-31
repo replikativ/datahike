@@ -1,7 +1,7 @@
 (ns ^:no-doc datahike.connector
   (:require [datahike.connections :refer [get-connection add-connection! release-lease!
                                           acquire-node-cache! abandon-reservation!
-                                          closable! closed! closing
+                                          closable! closed! closing closing-branch
                                           *connections*]]
             [datahike.readers]
             [datahike.store :as ds]
@@ -617,8 +617,8 @@
              (when (datahike.connections/draining? conn-id)
                (throw (ex-info "Previous writer is draining. Await its results or connect asynchronously."
                                {:type :writer-draining})))
-             (closing #(= conn-id %)))
-     :clj (when-let [closed (closing #(= conn-id %))]
+             (closing-branch conn-id))
+     :clj (when-let [closed (closing-branch conn-id)]
             (if sync?
               (closed-in-time! conn-id (async/<!! closed))
               closed))))
@@ -729,7 +729,7 @@
                        (vswap! pending* assoc :conn conn)
                        (let [writer (w/create-writer (:writer config) conn)
                              _ (w/attach! writer (swap! (:wrapped-atom conn) assoc :writer writer))
-                             _ (closable! conn)
+                             _ (closable! conn conn-id)
                              building (building-indices conn)
                              registered (add-connection! conn-id lease conn interchangeable?)]
                          ;; The registry or discard-unpublished! now owns the handle.

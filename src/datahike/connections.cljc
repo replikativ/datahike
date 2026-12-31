@@ -45,9 +45,10 @@
 
 (defn closable!
   "Have `conn` tracked while it closes. Its owner must call `closed!`."
-  [conn]
-  (alter-meta! (:wrapped-atom conn) assoc ::closed (async/promise-chan))
-  conn)
+  ([conn] (closable! conn nil))
+  ([conn conn-id]
+   (alter-meta! (:wrapped-atom conn) assoc ::closed (async/promise-chan) ::id conn-id)
+   conn))
 
 (defn- mark-closing [m conn-id conn]
   (if-let [ch (::closed (meta conn))]
@@ -73,22 +74,38 @@
     (async/close! ch))
   nil)
 
-(defn closing
-  "The connections under the ids for which `conn-id?` holds that are closing:
-   nil if there are none, else a channel that yields true when they have closed,
-   or false after `*close-timeout-ms*`. Given `conn`, only that one."
-  [conn-id? & [conn]]
-  (when-let [chs (->> (::closing (meta @*connections*))
-                      (filter (comp conn-id? key))
-                      (mapcat (comp keys val))
-                      (filter #(or (nil? conn) (= % (::closed (meta conn)))))
-                      seq)]
+(defn- await-closing [channels]
+  (when-let [chs (seq channels)]
     (let [expired (async/timeout *close-timeout-ms*)]
       (async/go-loop [chs chs]
         (if-let [ch (first chs)]
           (let [[_ port] (async/alts! [ch expired] :priority true)]
             (if (= port ch) (recur (next chs)) false))
           true)))))
+
+(defn closing-branch
+  "Wait for the closing writers of one branch. Unrelated branches can
+   be draining concurrently, particularly during world disposal."
+  [conn-id]
+  (await-closing (keys (get (::closing (meta @*connections*)) conn-id))))
+
+(defn closing
+  "The connections under the ids for which `conn-id?` holds that are closing:
+   nil if there are none, else a channel that yields true when they have closed,
+   or false after `*close-timeout-ms*`. Given `conn`, only that one."
+  [conn-id? & [conn]]
+  (let [pending (::closing (meta @*connections*))
+        {id ::id ch ::closed} (meta conn)]
+    (if id
+      ;; An old handle can outlive a later connection on the same branch.
+      ;; Match its own completion channel in the current registry snapshot.
+      (when (and (contains? (get pending id) ch) (conn-id? id))
+        (await-closing [ch]))
+      ;; Store-wide operations and handles without a registered id.
+      (await-closing (->> pending
+                          (filter (comp conn-id? key))
+                          (mapcat (comp keys val))
+                          (filter #(or (nil? conn) (= % ch))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Node cache
