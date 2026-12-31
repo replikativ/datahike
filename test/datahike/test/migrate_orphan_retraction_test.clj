@@ -1,9 +1,8 @@
 (ns datahike.test.migrate-orphan-retraction-test
-  "Older databases can hold a retraction without the assertion before it.
-   Narrowing cardinality before #1135 or disabling `:db/noHistory` before
-   #1217 could leave a surviving value's assertion out of history. Export
-   omits the orphan retraction so the declared count matches what replay
-   can restore."
+  "A history can hold a retraction without the assertion before it:
+   `:db.history.purge/before` removes an assertion older than its cutoff and
+   keeps a later retraction. Export omits the orphan so the declared count
+   matches what replay can restore."
   (:require [clojure.java.io :as io]
             [clojure.test :refer [deftest is testing]]
             [datahike.api :as d]
@@ -31,57 +30,35 @@
   [db]
   (set (d/q '[:find ?k ?v ?op :where [?e :tags ?v _ ?op] [?e :k ?k]] db)))
 
-(defn- legacy-schema-change! [conn change]
-  ;; Old writers updated the schema without copying open assertions into
-  ;; temporal indexes. Reproduce that gap only while applying this change.
-  (with-redefs [datahike.db.transaction/follow-history-setting (fn [db-after _ _] db-after)]
-    (d/transact conn [change])))
-
-(defn- narrowed-before-1135!
-  "a's `:x` is overwritten after the narrowing; its assertion was written under
-   cardinality many and is not in history."
+(defn- purged-between!
+  "`:x` is asserted before the cutoff of a history purge and overwritten after it."
   [conn]
-  (d/transact conn [{:db/ident :k :db/valueType :db.type/string
-                     :db/cardinality :db.cardinality/one :db/unique :db.unique/identity}
-                    {:db/ident :tags :db/valueType :db.type/keyword
-                     :db/cardinality :db.cardinality/many}])
-  (d/transact conn [{:k "a" :tags [:x :y]}])
-  (d/transact conn [[:db/retract [:k "a"] :tags :y]])
-  (legacy-schema-change! conn {:db/id [:db/ident :tags] :db/cardinality :db.cardinality/one})
-  (d/transact conn [{:k "a" :tags :q}]))
-
-(defn- switched-off-before-1217!
-  "`:x` is written under `:db/noHistory`, the flag goes off the way it did
-   before #1217 (no copy into history), and `:x` is overwritten."
-  [conn]
-  (d/transact conn [{:db/ident :k :db/valueType :db.type/string
-                     :db/cardinality :db.cardinality/one :db/unique :db.unique/identity}
-                    {:db/ident :tags :db/valueType :db.type/keyword
-                     :db/cardinality :db.cardinality/one :db/noHistory true}])
-  (d/transact conn [{:k "a" :tags :x}])
-  (legacy-schema-change! conn {:db/id [:db/ident :tags] :db/noHistory false})
-  (d/transact conn [{:k "a" :tags :q}]))
+  (let [at (fn [ms tx-data] {:tx-data tx-data :tx-meta {:db/txInstant (java.util.Date. (long ms))}})]
+    (d/transact conn (at 1000 [{:db/ident :k :db/valueType :db.type/string
+                                :db/cardinality :db.cardinality/one :db/unique :db.unique/identity}
+                               {:db/ident :tags :db/valueType :db.type/keyword
+                                :db/cardinality :db.cardinality/one}]))
+    (d/transact conn (at 2000 [{:k "a" :tags :x}]))
+    (d/transact conn (at 4000 [{:k "a" :tags :q}]))
+    (d/transact conn (at 5000 [[:db.history.purge/before (java.util.Date. 3000)]]))))
 
 (deftest a-history-export-leaves-out-a-retraction-without-its-assertion
-  (doseq [[label source!] [["narrowed to cardinality one before #1135" narrowed-before-1135!]
-                           ["noHistory switched off before #1217" switched-off-before-1217!]]]
-    (testing label
-      (let [src (fresh)
-            dst (fresh)
-            dir (dump-dir)]
-        (try
-          (source! src)
-          (is (contains? (tags (d/history @src)) ["a" :x false]))
-          (is (not (contains? (tags (d/history @src)) ["a" :x true])) "the source's own gap")
-          (m/export-db @src dir {:history? true})
-          (is (true? (:verified? (m/import-db dst dir))))
-          (is (= (tags @src) (tags @dst)))
-          (is (= (disj (tags (d/history @src)) ["a" :x false])
-                 (tags (d/history @dst)))
-              "the history less the retraction of a value it never held")
-          (finally
-            (teardown src) (teardown dst)
-            (delete-dump dir)))))))
+  (let [src (fresh)
+        dst (fresh)
+        dir (dump-dir)]
+    (try
+      (purged-between! src)
+      (is (contains? (tags (d/history @src)) ["a" :x false]))
+      (is (not (contains? (tags (d/history @src)) ["a" :x true])) "the source's own gap")
+      (m/export-db @src dir {:history? true})
+      (is (true? (:verified? (m/import-db dst dir))))
+      (is (= (tags @src) (tags @dst)))
+      (is (= (disj (tags (d/history @src)) ["a" :x false])
+             (tags (d/history @dst)))
+          "the history less the retraction of a value it never held")
+      (finally
+        (teardown src) (teardown dst)
+        (delete-dump dir)))))
 
 (deftest a-retraction-read-back-from-a-store-stays-with-its-assertion
   (testing "a tuple holding bytes, read back from a file store, is not `=` to

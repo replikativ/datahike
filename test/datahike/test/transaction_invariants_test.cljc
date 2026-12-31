@@ -86,14 +86,17 @@
   (doseq [refs? [false true] mode modes]
     (testing (pr-str refs?)
       ;; Installing an attribute leaves the transaction as written, so the
-      ;; add and the retract of one value both reach history under one tx.
+      ;; retract and the add of one value both reach history under one tx.
       (let [src (-> (basis refs?)
-                    (tx-at #inst "2027-01-02" [(attribute :extra)
-                                               [:db/add 10020 :score 5]
-                                               [:db/retract 10020 :score 5]]))
+                    (tx-at #inst "2027-01-02" [[:db/add 10020 :score 5]])
+                    (tx-at #inst "2027-01-03" [(attribute :extra)
+                                               [:db/retract 10020 :score 5]
+                                               [:db/add 10020 :score 5]])
+                    (tx-at #inst "2027-01-03T12" [[:db/retract 10020 :score 5]]))
+            again (dec (:max-tx src))
             score (dbu/attr-ref-or-ident src :score)
             {:keys [value error]} (<! (attempt mode src {:tx-data [[:db.history.purge/before #inst "2027-01-04"]]}))]
-        (is (= #{true false} (set (map :added (d/datoms (d/history src) :eavt 10020 score)))))
+        (is (= #{true false} (set (map :added (filter #(= again (:tx %)) (d/datoms (d/history src) :eavt 10020 score))))))
         (is (some? (:db-after value)) (str error))
         (when-let [after (:db-after value)]
           (is (empty? (<! (rows mode (d/history after) :eavt [10020 score])))))))))

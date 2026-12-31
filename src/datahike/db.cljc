@@ -6,6 +6,7 @@
    #?(:cljs [is.simm.partial-cps.sequence :as ps :include-macros true])
    [clojure.walk :refer [postwalk]]
    #?(:clj [clojure.pprint :as pp])
+   [datahike.array :as arr]
    [datahike.config :as dc]
    [datahike.constants :as c :refer [ue0 e0 tx0 utx0 emax txmax system-schema]]
    [datahike.datom :as dd :refer [datom datom-tx datom-added]]
@@ -155,93 +156,33 @@
   [time-point]
   (complement (as-of-pred time-point)))
 
-(defn- live-now?
-  "Is this history entry actually the LIVE datom, merged in from the current
-   tree rather than read out of a temporal one?
-
-   `distinct-datoms` unions the current datoms of card-many and `:db/noHistory`
-   attributes into the history stream, and after that merge nothing distinguishes
-   a superseded assertion from a live one — they are both `[e a v tx true]`. The
-   current tree answers it: if it holds this exact `[e a v]` at this exact `tx`,
-   this entry IS the live datom.
-
-   `=` on Datoms compares `[e a v]` only, so the tx has to be compared
-   explicitly."
-  [db ^Datom d]
-  (when-let [^Datom c (first (dbi/search db [(.-e d) (.-a d) (.-v d)]))]
-    (= (datom-tx c) (datom-tx d))))
-
 (defn assemble-datoms-xform
-  ([db] (assemble-datoms-xform db live-now?))
-  ([db live?]
-   (mapcat
-    (fn [[[_ a] datoms]]
-      (if (dbu/multival? db a)
-       ;; Sorted so that within one transaction ASSERTIONS are folded before
-       ;; RETRACTIONS, which makes the retraction win on a tie. A temporal
-       ;; assertion and retraction sharing a tx can only mean the datom was
-       ;; created and removed inside that transaction, so absent is right.
-       ;;
-       ;; That alone would be wrong for the other order — retract-then-assert,
-       ;; where the re-assertion is live and must survive. It is not in the
-       ;; temporal tree at all; it arrives from the current tree via the merge,
-       ;; and `live-now?` is what tells the two apart. Only values the fold
-       ;; dropped are probed, so the lookup is paid on retracted values only.
-       ;; The fold itself reports which values need that probe: a `dissoc` whose
-       ;; victim was asserted at the SAME tx is precisely the ambiguous case.
-       ;; Anything else the fold already resolves, so an ordinary retraction
-       ;; costs no lookup. Written with an explicit comparator and no grouping
-       ;; because both allocate per datom on a hot path — with `juxt` keys and a
-       ;; `group-by` this scan measured 30ms against a 19ms baseline.
-        (let [ordered (sort (fn [^Datom a ^Datom b]
-                              (let [c (compare (datom-tx a) (datom-tx b))]
-                                (if (zero? c)
-                                  (compare (if (datom-added a) 0 1)
-                                           (if (datom-added b) 0 1))
-                                  c)))
-                            datoms)
-             ;; a volatile rather than a tuple accumulator: the fold runs per
-             ;; datom and a `[cur amb]` pair allocated on every step, which cost
-             ;; more than the probe it was there to avoid
-              ambiguous (volatile! nil)
-              surviving (reduce (fn [cur ^Datom d]
-                                  (if (datom-added d)
-                                    (assoc cur (.-v d) d)
-                                    (let [^Datom prev (get cur (.-v d))]
-                                      (when (and prev (= (datom-tx prev) (datom-tx d)))
-                                        (vswap! ambiguous conj prev))
-                                      (dissoc cur (.-v d)))))
-                                {}
-                                ordered)
-              ambiguous @ambiguous
-              revived (when ambiguous
-                        (reduce (fn [m ^Datom d]
-                                  (if (live? db d) (assoc m (.-v d) d) m))
-                                {} ambiguous))]
-          (vals (if revived (merge surviving revived) surviving)))
-       ;; Cardinality-one, same rule but PER VALUE. The group is keyed by
-       ;; [e a], so a transaction that retracts one value and asserts another
-       ;; — `[[:db/retract e :aka "Tupen"] [:db/add e :aka "Devil"]]` — has both
-       ;; a retraction and an assertion at the latest tx, and only the retracted
-       ;; VALUE may be suppressed by it.
-        (let [last-ea-tx (apply max (map datom-tx datoms))
-              at-last (filter #(= last-ea-tx (datom-tx %)) datoms)
-              retracted-at-last (set (map #(.-v ^Datom %) (remove datom-added at-last)))
-              added-at-last (filter datom-added at-last)
-             ;; an assertion whose own value was not retracted in the same tx
-              survivor (first (remove #(contains? retracted-at-last (.-v ^Datom %))
-                                      added-at-last))]
-          (if survivor
-            [survivor]
-           ;; No assertion survived the tx on its own, so every one of them was
-           ;; also retracted in it. Such a value is still live if the retraction
-           ;; came FIRST — retract-then-assert — and only the current indices can
-           ;; say. Deliberately inside this branch: as a `let` binding it ran on
-           ;; every cardinality-one group, one index probe per group, even though
-           ;; a survivor makes the answer irrelevant. That is the common case.
-            (if-let [live (first (filter #(live? db %) added-at-last))]
-              [live]
-              []))))))))
+  "From groups of history datoms by `[e a]` to the datoms that are visible.
+
+   An assertion and a retraction of one value in the same transaction mean that
+   an earlier assertion ended and the value was set again: an assertion which its
+   own transaction ends is never written. So the assertion counts."
+  [db]
+  (mapcat
+   (fn [[[_ a] datoms]]
+     (if (dbu/multival? db a)
+       ;; an explicit comparator, since `juxt` keys allocate per datom
+       (let [ordered (sort (fn [^Datom a ^Datom b]
+                             (let [c (compare (datom-tx a) (datom-tx b))]
+                               (if (zero? c)
+                                 (compare (if (datom-added a) 1 0)
+                                          (if (datom-added b) 1 0))
+                                 c)))
+                           datoms)]
+         (vals (reduce (fn [cur ^Datom d]
+                         (if (datom-added d)
+                           (assoc cur (arr/value-key (.-v d)) d)
+                           (dissoc cur (arr/value-key (.-v d)))))
+                       {}
+                       ordered)))
+       (let [last-ea-tx (apply max (map datom-tx datoms))]
+         (when-let [d (first (filter #(and (= last-ea-tx (datom-tx %)) (datom-added %)) datoms))]
+           [d]))))))
 
 (defn temporal-datom-filter [datoms pred db]
   (let [filtered-tx-ids (dbu/filter-txInstant datoms pred db)]
@@ -259,13 +200,13 @@
   "Assembling a view groups the datoms by [e a] and loses their order. `order`,
    a comparator or nil if the caller needs none, restores it before `xform`,
    which may stop at a limit."
-  [db context datoms time-xform xform live? order]
+  [db context datoms time-xform xform order]
   (if (dbi/context-historical? context)
     (into [] (dbi/nil-comp time-xform xform) datoms)
     (let [groups (transduce time-xform
                             (group-by-step (fn [^Datom d] [(.-e d) (.-a d)]))
                             datoms)
-          assemble (assemble-datoms-xform db live?)]
+          assemble (assemble-datoms-xform db)]
       (if order
         (into [] (or xform identity) (sort order (into [] assemble groups)))
         (into [] (dbi/nil-comp assemble xform) groups)))))
@@ -285,7 +226,7 @@
 
        time-pred
        (time-selected-datoms db context datoms (temporal-datom-filter datoms time-pred db)
-                             xform live-now? order)
+                             xform order)
 
        xform (into [] xform datoms)
 
@@ -434,8 +375,6 @@
 
 #?(:cljs
    (defn- temporal-slice [db index from to context opts check-xf]
-     ;; Keep the original current slice for same-transaction ties. A
-     ;; Datom key compares EAV only, so the live tx is checked separately.
      (async
       (let [retain! (:retain! opts)
             raw-xf (if retain! (comp check-xf (map (fn [d] (retain!) d))) check-xf)
@@ -446,12 +385,10 @@
             rows (dbu/distinct-datoms db index current past)
             xf (dbi/context-xform context)]
         (if-let [pred (dbi/context-time-pred context)]
-          (let [txs (await (matching-txs db rows pred (dissoc opts :retain!)))
-                live (delay (into {} (map (juxt identity datom-tx)) current))]
+          (let [txs (await (matching-txs db rows pred (dissoc opts :retain!)))]
             (time-selected-datoms db context rows
                                   (comp check-xf (filter #(contains? txs (datom-tx %))))
-                                  xf (fn [_ d] (= (datom-tx d) (get @live d)))
-                                  (index-order index false)))
+                                  xf (index-order index false)))
           (into [] (dbi/nil-comp check-xf xf) rows))))))
 
 #?(:cljs
@@ -1351,10 +1288,15 @@
         :ident-ref-map ident-ref-map
         :meta (initial-meta index attribute-refs?)
         :op-count (if attribute-refs? (count ref-datoms) 0)}
-       (when keep-history?                                  ;; no difference for attribute references since no update possible
-         {:temporal-eavt eavt
-          :temporal-aevt aevt
-          :temporal-avet avet}))))))
+       ;; no history yet; without `ref-datoms` the current trees are empty too
+       (when keep-history?
+         (if attribute-refs?
+           {:temporal-eavt (di/empty-index index store :eavt index-config)
+            :temporal-aevt (di/empty-index index store :aevt index-config)
+            :temporal-avet (di/empty-index index store :avet index-config)}
+           {:temporal-eavt eavt
+            :temporal-aevt aevt
+            :temporal-avet avet})))))))
 
 (defn ^DB init-db
   ([datoms] (init-db datoms nil nil nil))
@@ -1437,7 +1379,8 @@
 
 (defn metrics
   "Datom counts: `:count`, `:avet-count`, `:per-attr-counts`, and with history
-   `:temporal-count` and `:temporal-avet-count` — from the indices' subtree
+   `:temporal-count` and `:temporal-avet-count`, which count what is no longer
+   current: ended assertions and their retractions — from the indices' subtree
    counts, so a large database answers in O(#attributes · log n). Pass
    `{:per-entity-counts? true}` for `:per-entity-counts` as well; that one is a
    walk over every datom, with a map entry per entity, and is off by default."

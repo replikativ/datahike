@@ -1,11 +1,8 @@
 (ns datahike.test.migrate-export-pairs-test
   "Exporting a history that holds one value both asserted and retracted under
-   one transaction id.
-
-   Databases written before a transaction recorded its net effect hold such
-   pairs, and an import cannot tell how one ended. The export can, and writes
-   the pair's net effect instead. The sources here are loaded record by record,
-   which stores them the way those transactions were written."
+   one transaction id: the value ended and was set again. An assertion that its own
+   transaction ends is not stored. The sources here are loaded record by record,
+   so nothing brings a transaction to its net effect."
   (:require [clojure.test :refer [deftest testing is]]
             [datahike.api :as d]
             [datahike.datom :as datom]
@@ -13,13 +10,15 @@
             [datahike.migrate.manifest :as manifest]
             [datahike.test.utils :as utils]))
 
-(deftest retractions-before-assertions-in-the-index
-  ;; One EAV in signed-tx order. At tx 3 the next retraction tells us the
-  ;; value ended present, so only the assertion from that pair survives.
-  (let [events [[4 false] [3 false] [2 false] [1 true] [3 true]]
-        records (map (fn [[tx added?]] (datom/datom 10 :tag :x tx added?)) events)]
-    (is (= [[1 true] [2 false] [3 true] [4 false]]
-           (into [] (comp (manifest/net-same-tx-pairs nil) (map (juxt :tx :added))) records)))))
+(deftest a-retraction-without-its-assertion-is-left-out
+  (let [exported (fn [& events]
+                   (into [] (comp manifest/without-lone-retractions (map (juxt :v :tx :added)))
+                         (map (fn [[v tx added?]] (datom/datom 10 :blob v tx added?)) events)))]
+    (is (= [[1 3 true] [1 4 false]] (exported [1 2 false] [1 3 true] [1 4 false] [1 5 false])))
+    (is (= [[1 2 true] [1 3 false] [1 3 true]] (exported [1 2 true] [1 3 false] [1 3 true])))
+    (is (= [[1 2 true]] (exported [1 2 true] [2 3 false])) "another value's assertion does not count")
+    (is (= [2 3] (map second (exported [(byte-array [1]) 2 true] [(byte-array [1]) 3 false])))
+        "values are told apart as the index does")))
 
 (def ^:private schema
   [{:db/ident :many :db/valueType :db.type/keyword :db/cardinality :db.cardinality/many}
@@ -69,7 +68,7 @@
   "name, attribute, transactions as written, and what they amount to."
   [["retracted and asserted again, then retracted for good" :many
     [[[:many :x true]] [[:many :x false] [:many :x true]] [[:many :x false]]]
-    {:current #{} :history #{[:x 0 true] [:x 2 false]}}]
+    {:current #{} :history #{[:x 0 true] [:x 1 false] [:x 1 true] [:x 2 false]}}]
    ["asserted and retracted, then asserted" :many
     [[[:many :x true] [:many :x false]] [[:many :x true]]]
     {:current #{:x} :history #{[:x 1 true]}}]
@@ -78,7 +77,7 @@
     {:current #{:y} :history #{[:y 0 true]}}]
    ["retracted and asserted again, still there" :many
     [[[:many :x true]] [[:many :x false] [:many :x true]]]
-    {:current #{:x} :history #{[:x 0 true]}}]
+    {:current #{:x} :history #{[:x 0 true] [:x 1 false] [:x 1 true]}}]
    ["a pair followed by a pair, then retracted" :many
     [[[:many :x true] [:many :x false]]
      [[:many :x true] [:many :x false] [:many :x true]]
@@ -97,16 +96,16 @@
     [[[:one 24 true]]
      [[:one 24 false] [:one 25 true] [:one 25 false] [:one 24 true]]
      [[:one 24 false] [:one 50 true]]]
-    {:current #{50} :history #{[24 0 true] [24 2 false] [50 2 true]}}]])
+    {:current #{50} :history #{[24 0 true] [24 1 false] [24 1 true] [24 2 false] [50 2 true]}}]])
 
-(deftest a-dump-carries-the-net-effect-of-every-pair
+(deftest a-dump-carries-what-every-transaction-did
   (doseq [[export-name export-opts] [["sorted export" {}] ["streaming export" {:sort? false}]]
           [import-name import-opts] [["replayed" {}] ["index build" {:build-indexes? true}]]
           [case-name a transactions expected] cases]
     (testing (str export-name ", " import-name ": " case-name)
       (let [src (source transactions)
             [report tgt] (roundtrip src export-opts import-opts)]
-        (is (= expected (picture @tgt a)))
+        (is (= expected (picture @src a) (picture @tgt a)))
         (is (true? (:verified? report)))
         (d/release src)
         (d/release tgt)))))

@@ -59,9 +59,10 @@
       (is (= fresh-count (count-store @conn)))
       (d/transact conn schema)
       (is (= 1 (count (-mark (:eavt @conn)))))
-      (is (= (+ 2 history-count fresh-count num-roots) (count-store @conn))))
+      ;; nothing ended yet: the history indexes keep the empty roots
+      (is (= (+ 2 fresh-count num-roots) (count-store @conn))))
     (testing "Delete old db with roots."
-      (is (= (+ num-roots 2) (count (<?? S (d/gc-storage conn (Date.))))))
+      (is (= 2 (count (<?? S (d/gc-storage conn (Date.))))))
       (is (= (+ history-count fresh-count) (count-store @conn))))
     (testing "Try to run on dirty index and fail."
       (is (thrown-with-msg? Throwable #"Index needs to be properly flushed before marking."

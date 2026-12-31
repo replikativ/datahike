@@ -38,7 +38,8 @@
    Verified against a database exercising card-one overwrite, card-many
    add/retract, retract-then-reassert of the same value, `retractEntity`, refs to
    retracted entities, schema added mid-history, and `:db/noHistory` — plus
-   randomised histories. See `datahike.test.migrate-history-test`.")
+   randomised histories. See `datahike.test.migrate-history-test`."
+  (:require [datahike.datom :as dd]))
 
 (defn- tx-order
   "Sort key: transaction, entity, attribute, value, then op with RETRACTION
@@ -79,6 +80,14 @@
           #{}
           (sort-by tx-order history-records)))
 
+(defn same-value?
+  "Whether the index takes `v` and `w` for one value."
+  [v w]
+  (try (zero? (dd/compare-value v w))
+       ;; values a comparator cannot order (hash-equal maps under
+       ;; `:db.type/any`) are not the same value
+       (catch #?(:clj Exception :cljs :default) _ false)))
+
 (defn- eav-runs
   "Group records sorted by `[e a v t]` into consecutive runs sharing `[e a v]`.
 
@@ -87,10 +96,17 @@
    question about the LAST record of a run and nothing else. Memory is one run,
    not a set of every live datom.
 
-   `partition-by` rather than a hand-rolled `take-while`/`drop`, which walks each
-   run twice."
+   Values are told apart as the index does: `=` compares byte arrays by
+   identity, and a retraction would start a run of its own."
   [sorted-records]
-  (partition-by (fn [r] [(nth r 0) (nth r 1) (nth r 2)]) sorted-records))
+  (lazy-seq
+   (when-let [[r & more :as records] (seq sorted-records)]
+     (let [[e a v] r
+           run (cons r (take-while (fn [x]
+                                     (and (= e (nth x 0)) (= a (nth x 1))
+                                          (same-value? v (nth x 2))))
+                                   more))]
+       (cons run (eav-runs (lazy-seq (drop (count run) records))))))))
 
 (defn current-from-eavt-sorted
   "STREAMING currentness: given records sorted by `[e a v t]`, return a lazy seq
@@ -112,48 +128,24 @@
 
 (defn temporal-from-eavt-sorted
   "STREAMING: given records sorted by `[e a v t]`, the subset the TEMPORAL trees
-   hold. `exclude-attr?` names attributes whose LIVE datom never reaches temporal.
+   hold: what is no longer current, which is every record but the one
+   `current-from-eavt-sorted` takes.
 
-   The temporal trees are NOT \"every record\", which is the obvious reading and
-   is wrong. Derived from the transactor rather than assumed — see `with-datom`
-   and `with-datom-upsert`:
-
-     - card-one goes through the upsert path, whose `temporal-upsert` conj's
-       every assertion into temporal INCLUDING the currently-live one;
-     - a plain card-many assertion touches only the current trees;
-     - a retraction puts both the removed assertion and the retraction marker
-       into temporal;
-     - a `:db/noHistory` attribute never reaches temporal at all, because
-       `keep-history?` is `(and (-keep-history? db) (not (no-history? db a)))`.
-
-   So exactly two classes are missing from temporal: the live datom of a
-   `:db/noHistory` attribute and the live datom of a card-many one. That is
-   precisely why `dbu/distinct-datoms` forms the history view as temporal UNION
-   `(current filtered to no-history? OR multival?)` — the union exists to put
-   those two classes back.
-
-   Only the FINAL record of each run is dropped, never every assertion in it.
-   The difference is reachable: a card-many value retracted and then re-asserted
-   has an EARLIER assertion which datahike does keep in temporal (the retraction
-   put it there). Dropping every live-keyed assertion loses it — measured, on a
-   database carrying that shape, as one missing datom out of 37."
-  [exclude-attr? sorted-records]
+   Only the FINAL record of each run is dropped, never every assertion in it. A
+   value that was retracted and asserted again has an earlier assertion, which
+   ended and is history."
+  [sorted-records]
   (mapcat (fn [run]
-            (let [final (last run)]
-              (if (and (nth final 4) (exclude-attr? (nth final 1)))
-                (butlast run)
-                run)))
+            (if (nth (last run) 4)
+              (butlast run)
+              run))
           (eav-runs sorted-records)))
 
 (defn split-current
   "Partition `history-records` into `{:current [...] :history [...]}`.
 
-   `:history` is every record, unchanged. NOTE that this is NOT what the temporal
-   trees hold — they omit the live datom of every `:db/noHistory` and card-many
-   attribute, for which see `temporal-from-eavt-sorted`. This function predates
-   that finding and is kept only for tests and small inputs; a bulk build that
-   fed `:history` to the temporal trees would over-count them (measured: 55
-   records against a real temporal tree of 37).
+   `:history` is every record, unchanged. That is NOT what the temporal trees
+   hold: they omit what is current, see `temporal-from-eavt-sorted`.
 
    `:current` is the subset whose `[e a v]` is currently true, keeping the record
    that ASSERTED it (the latest assertion, since a later retraction would have

@@ -159,8 +159,8 @@
             current-values (mapv :v (select-value current))
             temporal-values (mapv :v (select-value temporal))]
         (is (= (vec (concat (range 300 2300) (range 5000 5300))) current-values))
-        (is (= (vec (concat (mapcat #(repeat (if (< % 300) 2 1) %) (range 2300))
-                            (range 5000 5300))) temporal-values))
+        (is (= (vec (mapcat #(repeat 2 %) (range 300))) temporal-values)
+            "the replaced values: an assertion and a retraction each")
         (is (every? #(contains? current %) (:avet source)))
         (is (every? #(contains? temporal %) (:temporal-avet source)))
         (is (= 2000 (count (filter #(< (:v %) 5000) (select-value current)))))

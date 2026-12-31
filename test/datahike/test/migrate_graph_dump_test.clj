@@ -871,6 +871,45 @@
             (is (:ok? (m/verify-graph-dump conn dir {:verify-every 1}))))
           (finally (d/release conn) (d/delete-database cfg)))))))
 
+(deftest reports-of-superseded-values-are-verified
+  (let [reason (fn [conn dir] (get-in (m/verify-graph-dump conn dir {:verify-every 1}) [:first-mismatch :reason]))
+        report! (fn [dir f]
+                  (let [file (io/file dir "manifest.edn")]
+                    (spit file (pr-str (update (gd/read-manifest dir) :report f)))))]
+    (testing "a value that an earlier entry carries is not lost"
+      (let [[conn cfg] (secondary-only-store! true)
+            dir (temp-dir)]
+        (try
+          (export! conn dir)
+          (let [superseded (gd/reduce-items dir (gd/read-manifest dir)
+                                            (fn [acc i]
+                                              (if (and (= :datoms (:t i)) (= :temporal-eavt (:index i)))
+                                                (into acc (keep (fn [[e a v _ added]]
+                                                                  (when (and added (= :doc/body a)) [(:id i) [e a v]])))
+                                                      (:datoms i))
+                                                acc))
+                                            [])
+                [id eah] (first superseded)]
+            (is (= 1 (count superseded)))
+            (rewrite-chunk! dir (fn [items]
+                                  (vec (mapcat #(if (and (= :end (:t %)) (= id (:id %)))
+                                                  [{:t :secondary-only-lost :id id :items [(conj eah :superseded)]} %]
+                                                  [%])
+                                               items))))
+            (report! dir #(assoc % :secondary-only-unexported-count 1
+                                 :secondary-only-unexported [{:reason :superseded}]))
+            (is (= :secondary-only-loss-unmatched (reason conn dir))))
+          (finally (d/release conn) (d/delete-database cfg)))))
+    (testing "a value no entry carries is reported"
+      (let [[conn cfg] (secondary-only-store! false)
+            dir (temp-dir)]
+        (try
+          (export! conn dir)
+          (rewrite-chunk! dir (fn [items] (vec (remove #(= :secondary-only-lost (:t %)) items))))
+          (report! dir #(assoc % :secondary-only-unexported-count 0 :secondary-only-unexported []))
+          (is (= :secondary-only-loss-unmatched (reason conn dir)))
+          (finally (d/release conn) (d/delete-database cfg)))))))
+
 (deftest secondary-only-values-stream-in-batches
   (let [[conn cfg] (secondary-only-store! true)
         dir (temp-dir)]

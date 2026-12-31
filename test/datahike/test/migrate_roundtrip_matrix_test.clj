@@ -592,12 +592,7 @@
   (concat
    [{:id "A6" :outcome :fails :parts #{:history-avet}
      :note "the index build writes historical AVET by the final schema only"
-     :match {:scenario #{:index-toggle :unique-toggle} :aref? false :path :build :history? true}}
-
-   ;; renames
-    {:id "B2" :outcome :fails :parts #{:history :history-avet}
-     :note "the source keeps the intermediate ident as a pair in one transaction; the dump nets it away"
-     :match {:scenario :double-rename :path :stream :history? true}}]
+     :match {:scenario #{:index-toggle :unique-toggle} :aref? false :path :build :history? true}}]
    (d1-rules :tx-refs #{:current :history :avet :history-avet} #{:current :data-history :avet})
    (d1-rules :tx-ref-tuples #{:current :history} #{:current :data-history})))
 

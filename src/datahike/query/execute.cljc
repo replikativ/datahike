@@ -660,8 +660,10 @@
   (case index
     :eavt [(datom (or resolved-e e0) resolved-a nil tx0)
            (datom (or resolved-e emax) resolved-a nil txmax)]
-    :aevt [(datom e0 resolved-a nil tx0)
-           (datom emax resolved-a nil txmax)]
+    ;; the entity is known where the plan had a variable that `:in` binds
+    :aevt (let [e (when (and resolved-a resolved-e (<= e0 resolved-e emax)) resolved-e)]
+            [(datom (or e e0) resolved-a nil tx0)
+             (datom (or e emax) resolved-a nil txmax)])
     :avet (let [v (get clause 2)
                 literal (when-not (symbol? v) v)
                 ;; A pushed (= ?v false) has two real endpoints.
@@ -1150,91 +1152,38 @@
         :since (fn [^Datom d] (> (datom/datom-tx d) tp))
         :as-of (fn [^Datom d] (<= (datom/datom-tx d) tp))))))
 
-#?(:clj
-   (defn- fast-merge-scan
-     "Eagerly merge two PSS slices (current + temporal) into an ArrayList.
-      Handles nil slices (di/-slice returns nil when no datoms match).
-      For card-one history attrs with scan-attr, skips current index entirely."
-     ^java.util.ArrayList [^PersistentSortedSet pss-a from to
-                           ^PersistentSortedSet pss-b
-                           index-type db scan-attr]
-     (let [keep-history? (dbi/-keep-history? db)
-           scan-attr-current-ok? (if scan-attr
-                                   (or (not keep-history?)
-                                       (dbu/no-history? db scan-attr)
-                                       (dbu/multival? db scan-attr))
-                                   true)]
-       (if (and scan-attr (not scan-attr-current-ok?))
-         ;; Fast path: card-one history attr — skip current entirely
-         (let [slice-b (di/-slice pss-b from to index-type)]
-           (if slice-b
-             (let [^java.util.Iterator iter-b (.iterator ^Iterable slice-b)
-                   result (java.util.ArrayList. 4096)]
-               (while (.hasNext iter-b) (.add result (.next iter-b)))
-               result)
-             (java.util.ArrayList. 0)))
-         ;; General path: merge both iterators
-         (let [slice-a (di/-slice pss-a from to index-type)
-               slice-b (di/-slice pss-b from to index-type)]
-           (cond
-             (and (nil? slice-a) (nil? slice-b))
-             (java.util.ArrayList. 0)
-
-             (nil? slice-b)
-             (let [^java.util.Iterator iter-a (.iterator ^Iterable slice-a)
-                   result (java.util.ArrayList. 4096)]
-               (while (.hasNext iter-a)
-                 (let [^Datom d (.next iter-a)]
-                   (when (or (not keep-history?)
-                             scan-attr
-                             (dbu/no-history? db (.-a d))
-                             (dbu/multival? db (.-a d)))
-                     (.add result d))))
-               result)
-
-             (nil? slice-a)
-             (let [^java.util.Iterator iter-b (.iterator ^Iterable slice-b)
-                   result (java.util.ArrayList. 4096)]
-               (while (.hasNext iter-b) (.add result (.next iter-b)))
-               result)
-
-             :else
-             (let [cmp (.comparator pss-a)
-                   ^java.util.Iterator iter-a (.iterator ^Iterable slice-a)
-                   ^java.util.Iterator iter-b (.iterator ^Iterable slice-b)
-                   result (java.util.ArrayList. 4096)]
-               (letfn [(current-ok? [^Datom d]
-                         (or scan-attr
-                             (not keep-history?)
-                             (dbu/no-history? db (.-a d))
-                             (dbu/multival? db (.-a d))))
-                       (next-ok-a []
-                         (loop [d (when (.hasNext iter-a) (.next iter-a))]
-                           (cond (nil? d) nil
-                                 (current-ok? d) d
-                                 (.hasNext iter-a) (recur (.next iter-a))
-                                 :else nil)))]
-                 (loop [a (next-ok-a)
-                        b (when (.hasNext iter-b) (.next iter-b))]
-                   (cond
-                     (and (nil? a) (nil? b)) result
-                     (nil? a) (do (.add result b)
-                                  (while (.hasNext iter-b) (.add result (.next iter-b)))
-                                  result)
-                     (nil? b) (do (.add result a)
-                                  (while (.hasNext iter-a)
-                                    (let [d (.next iter-a)]
-                                      (when (current-ok? d) (.add result d))))
-                                  result)
-                     :else
-                     (let [c (.compare ^java.util.Comparator cmp a b)]
-                       (cond
-                         (< c 0) (do (.add result a) (recur (next-ok-a) b))
-                         (> c 0) (do (.add result b)
-                                     (recur a (when (.hasNext iter-b) (.next iter-b))))
-                         :else   (do (.add result a) ;; dedup: keep first
-                                     (recur (next-ok-a)
-                                            (when (.hasNext iter-b) (.next iter-b))))))))))))))))
+(defn- history-slice
+  "The datoms of a range over all of history, in index order: the slices of the
+   current index and of its history index, which have no datom in common, see
+   `dbu/distinct-datoms`. Merged at once on the JVM, where the lazy merge costs
+   more than the scan. `index` names the current one."
+  [origin-db index from to]
+  (let [current (di/-slice (get origin-db index) from to index)
+        ended (di/-slice (get origin-db (keyword (str "temporal-" (name index)))) from to index)]
+    #?(:cljs (dbu/distinct-datoms origin-db index current ended)
+       :clj
+       ;; -slice returns nil when no datom matches
+       (cond
+         (nil? current) ended
+         (nil? ended) current
+         :else
+         (let [^java.util.Comparator cmp (datom/index-type->cmp-quick index false)
+               iter-a (.iterator ^Iterable current)
+               iter-b (.iterator ^Iterable ended)
+               result (java.util.ArrayList.)]
+           (loop [a (.next iter-a) b (.next iter-b)]
+             (if (neg? (.compare cmp a b))
+               (do (.add result a)
+                   (if (.hasNext iter-a)
+                     (recur (.next iter-a) b)
+                     (do (.add result b)
+                         (while (.hasNext iter-b) (.add result (.next iter-b))))))
+               (do (.add result b)
+                   (if (.hasNext iter-b)
+                     (recur a (.next iter-b))
+                     (do (.add result a)
+                         (while (.hasNext iter-a) (.add result (.next iter-a))))))))
+           result)))))
 
 (defn- maybe-post-process
   "Pipe `slice` through `post-process-datoms` iff the wrapper `db`'s
@@ -1256,33 +1205,20 @@
 
 (defn- temporal-merge-slice
   "Get merged datoms for [eid attr] from current+temporal indexes.
-   For historical: merge via distinct-datoms (all versions).
+   For historical: all versions.
    For as-of/since: merge + post-process-datoms (time filter + assemble).
    For regular DB: pass through `maybe-post-process` so FilteredDB
    (and `d/valid-at`, which is `(d/filter db vt-pred)` underneath)
    actually fires."
   [origin-db from-d to-d temporal-type temporal-tx-filter db]
-  (let [current-slice (di/-slice (:eavt origin-db) from-d to-d :eavt)]
-    (case temporal-type
-      :historical
-      (let [temporal-index (:temporal-eavt origin-db)
-            merged (dbu/distinct-datoms origin-db :eavt
-                                        current-slice
-                                        (di/-slice temporal-index from-d to-d :eavt))]
-        ;; Same xform-after lift as the as-of/since branch — keeps
-        ;; FilteredDB-around-HistoricalDB working.
-        (maybe-post-process merged db origin-db))
-
-      (:as-of :since)
-      (let [temporal-index (:temporal-eavt origin-db)
-            merged (dbu/distinct-datoms origin-db :eavt
-                                        current-slice
-                                        (di/-slice temporal-index from-d to-d :eavt))
-            ctx (dbi/-search-context db)]
-        (db/post-process-datoms merged origin-db ctx))
-
-      ;; regular DB
-      (maybe-post-process current-slice db origin-db))))
+  (case temporal-type
+    ;; Same xform-after lift as the as-of/since branch — keeps
+    ;; FilteredDB-around-HistoricalDB working.
+    :historical (maybe-post-process (history-slice origin-db :eavt from-d to-d) db origin-db)
+    (:as-of :since) (db/post-process-datoms (history-slice origin-db :eavt from-d to-d)
+                                            origin-db (dbi/-search-context db))
+    ;; regular DB
+    (maybe-post-process (di/-slice (:eavt origin-db) from-d to-d :eavt) db origin-db)))
 
 (defn- visible-eavt-datom
   "Find the visible temporal EAVT datom for one card-one merge key.
@@ -1305,7 +1241,7 @@
   "Build the scan slice for execute-group-direct / execute-fused-scan-rel.
    For temporal DBs, merges current + temporal indexes.
    db is the temporal wrapper (needed for search-context), origin-db is the unwrapped DB."
-  [db db-index from-datom to-datom index temporal origin-db resolved-a]
+  [db db-index from-datom to-datom index temporal origin-db]
   (if-not temporal
     ;; Regular DB hot path: still let FilteredDB / d/valid-at fire via
     ;; the wrapper's xform-after on the search-context. No-op when
@@ -1313,31 +1249,19 @@
     (maybe-post-process (di/-slice db-index from-datom to-datom index) db origin-db)
     (let [temporal-type (:type temporal)
           as-of-at-max-tx? (and (= temporal-type :as-of)
-                                (= (:time-point temporal) (:max-tx origin-db)))
-          temporal-index-key (keyword (str "temporal-" (name index)))]
-      (case temporal-type
-        :historical
-        (let [temporal-index (get origin-db temporal-index-key)
-              raw #?(:clj (fast-merge-scan db-index from-datom to-datom
-                                           temporal-index index origin-db resolved-a)
-                     :cljs (dbu/distinct-datoms origin-db index
-                                                (di/-slice db-index from-datom to-datom index)
-                                                (di/-slice temporal-index from-datom to-datom index)))]
-          ;; Wrapper (e.g. FilteredDB-around-HistoricalDB for valid-at on history)
-          ;; still gets its xform-after applied.
-          (maybe-post-process raw db origin-db))
+                                (= (:time-point temporal) (:max-tx origin-db)))]
+      (cond
+        ;; Wrapper (e.g. FilteredDB-around-HistoricalDB for valid-at on history)
+        ;; still gets its xform-after applied.
+        (= temporal-type :historical)
+        (maybe-post-process (history-slice origin-db index from-datom to-datom) db origin-db)
 
-        (:as-of :since)
-        (if as-of-at-max-tx?
-          (maybe-post-process (di/-slice db-index from-datom to-datom index) db origin-db)
-          (let [temporal-index (get origin-db temporal-index-key)
-                merged (dbu/distinct-datoms origin-db index
-                                            (di/-slice db-index from-datom to-datom index)
-                                            (di/-slice temporal-index from-datom to-datom index))
-                ctx (dbi/-search-context db)]
-            (db/post-process-datoms merged origin-db ctx)))
+        (and (#{:as-of :since} temporal-type) (not as-of-at-max-tx?))
+        (db/post-process-datoms (history-slice origin-db index from-datom to-datom)
+                                origin-db (dbi/-search-context db))
 
-        ;; default: regular slice — still apply xform-after if set
+        ;; regular slice — still apply xform-after if set
+        :else
         (maybe-post-process (di/-slice db-index from-datom to-datom index) db origin-db)))))
 
 ;; ---------------------------------------------------------------------------
@@ -1980,156 +1904,102 @@
            (emit-tuple scan-d collect-set collect-datom-field collect-merge-idx merge-datoms
                        n-find find-source const-vals result-list))))))
 
-(defn- fast-eligible?
-  "True iff a temporal merge is the exact shape the cursor fast path handles:
-   a single, probe-less (fully unbound), card-many, temporal-only, NON-anti,
-   NON-optional merge with a pre-built ForwardCursor. Everything else (probe-bound
-   as-of, multi-merge, anti, get-else/optional, no cursor) delegates to the slow
-   path unchanged."
-  [n-merges temporal-ctx probe-set]
-  (and (== (int n-merges) 1)
-       (nil? probe-set)
-       (let [^objects tc temporal-ctx
-             ^objects merge-anti (aget tc 3)
-             ^objects merge-card-many (aget tc 4)
-             ^objects merge-temporal-only (aget tc 8)
-             ^objects temporal-cursors (aget tc 11)
-             ^objects merge-optional (when (> (alength tc) 16) (aget tc 16))]
-         (and (aget merge-card-many 0)
-              (aget merge-temporal-only 0)
-              (not (aget merge-anti 0))
-              (or (nil? merge-optional) (not (aget merge-optional 0)))
-              (some? temporal-cursors)
-              (some? (aget temporal-cursors 0))))))
-
 #?(:clj
-   (defn- execute-temporal-merge-fast
-     "Fast path for a single card-many temporal-only non-anti non-optional merge
-      with a forward cursor (already created by execute-group-direct). Replaces the
-      ~N root-anchored per-entity -slice calls (one per scanned datom) with ONE
-      monotonically advancing ForwardCursor: the scan emits entities in ascending
-      `e` and temporal-eavt is EAVT-sorted, so seekGE never re-seeks from root.
+   (defn- execute-history-merge
+     "Card-many merges over `history` with two forward cursors each, on the current
+      and on the history index, instead of a slice of each per scanned datom. The
+      scan must emit entities in ascending `e`.
 
-      Peek-ahead handles the history cartesian: a singleton entity (next scan datom
-      is a different eid) emits directly while walking the cursor (single touch); a
-      repeated entity (next scan datom is the same eid — multiple name × age
-      versions) materializes the datoms into a small replay buffer once, then
-      replays it for each repeat without moving the cursor.
-
-      The buffer is shared by every scan datom of the entity, so WHAT it may hold
-      depends on whether the merge's equality obligations read the scan datom.
-      With no such obligation (`eq-none`, or `eq-self-v`, which reads only the
-      merge datom) the match set is a function of the entity alone and the buffer
-      can be pre-filtered once. An obligation naming a scan slot (`eq-scan-v`,
-      `eq-scan-tx`, …) makes the match set vary per scan datom — over history one
-      entity has MANY scan datoms — so the buffer then holds the entity's raw
-      version list and the predicate is re-applied on every replay. Pre-filtering
-      it would freeze the first scan datom's matches and replay them for the rest:
-      `[?e :p ?x ?t] [?e :p ?y ?t]` lost every ?y from a later version, and
-      `[?e :p ?x ?t] [?e :p ?x ?u]` invented rows pairing ?x with the first
-      version's transactions."
-     [eavt-pss slice ground-filter strict-filter
+      An entity has many scan datoms over history, so its merge datoms are
+      collected once and matched for each of them: an equality obligation can read
+      the scan datom."
+     [slice ground-filter strict-filter
       probe-set probe-datom-field
       collect-set collect-datom-field collect-merge-idx
       merge-datoms n-find find-source const-vals
-      result-list max-n temporal-ctx cancel]
-     (let [^objects merge-attrs (aget ^objects temporal-ctx 0)
+      result-list max-n n-merges temporal-ctx cancel]
+     (let [n-merges (int n-merges)
+           ^objects merge-attrs (aget ^objects temporal-ctx 0)
            ^objects merge-v-ground (aget ^objects temporal-ctx 1)
            ^objects merge-v-vals (aget ^objects temporal-ctx 2)
            ^objects merge-added-filter (aget ^objects temporal-ctx 5)
            ^ints merge-eq-v (aget ^objects temporal-ctx 6)
            ^ints merge-eq-tx (aget ^objects temporal-ctx 7)
-           ^objects temporal-cursors (aget ^objects temporal-ctx 11)
-           temporal-tx-filter (aget ^objects temporal-ctx 13)
-           scan-added-val (aget ^objects temporal-ctx 14)
+           ^objects cursors (aget ^objects temporal-ctx 8)
+           temporal-tx-filter (aget ^objects temporal-ctx 10)
+           scan-added-val (aget ^objects temporal-ctx 11)
            ^objects merge-datoms merge-datoms
            ^ints find-source find-source
            ^objects const-vals const-vals
-           ra (aget merge-attrs 0)
-           vg? (aget merge-v-ground 0)
-           vgv (aget merge-v-vals 0)
-           eq-v (aget merge-eq-v 0)
-           eq-tx (aget merge-eq-tx 0)
-           added-filter (aget merge-added-filter 0)
-           ^PersistentSortedSet$ForwardCursor cur (aget temporal-cursors 0)
-           ;; Does either obligation read a field of the SCAN datom? Codes >= 0
-           ;; name scan-e/a/v/tx (4+ names an earlier merge, unreachable at
-           ;; n-merges=1); eq-none (-1) and eq-self-v (-2) do not.
-           scan-dep? (or (>= (int eq-v) 0) (>= (int eq-tx) 0))
-           buf (java.util.ArrayList.)]
+           ;; per merge, the versions its attribute has at `collected-eid`
+           ^objects versions (object-array (repeatedly n-merges #(java.util.ArrayList.)))
+           collect! (fn [^java.util.ArrayList out ^PersistentSortedSet$ForwardCursor cursor ^Datom probe one-value?]
+                      (loop [^Datom md (.seekGE cursor probe)]
+                        (when (and md (== (.-e md) (.-e probe)) (= (.-a md) (.-a probe))
+                                   (or (not one-value?) (zero? (datom/compare-value (.-v md) (.-v probe)))))
+                          (.add out md)
+                          (recur (.next cursor)))))
+           ;; false if a merge has no version at all
+           collect-entity! (fn [^long eid]
+                             (loop [mi (int 0)]
+                               (or (== mi n-merges)
+                                   (let [^java.util.ArrayList out (aget versions mi)
+                                         ^objects pair (aget cursors mi)
+                                         ;; a value the merge names bounds what is read
+                                         one-value? (boolean (aget merge-v-ground mi))
+                                         probe (datom eid (aget merge-attrs mi)
+                                                      (when one-value? (aget merge-v-vals mi)) tx0)]
+                                     (.clear out)
+                                     (collect! out (aget pair 0) probe one-value?)
+                                     (collect! out (aget pair 1) probe one-value?)
+                                     (and (pos? (.size out)) (recur (unchecked-inc-int mi)))))))
+           process (fn process [^Datom scan-d ^long mi]
+                     (if (== mi n-merges)
+                       (emit-tuple scan-d collect-set collect-datom-field collect-merge-idx merge-datoms
+                                   n-find find-source const-vals result-list)
+                       (let [mi (int mi)
+                             eid (.-e scan-d)
+                             ra (aget merge-attrs mi)
+                             vg? (aget merge-v-ground mi)
+                             vgv (aget merge-v-vals mi)
+                             eq-v (aget merge-eq-v mi)
+                             eq-tx (aget merge-eq-tx mi)
+                             added-filter (aget merge-added-filter mi)
+                             ^java.util.ArrayList out (aget versions mi)]
+                         (dotimes [i (.size out)]
+                           (let [^Datom md (.get out i)]
+                             (when (temporal-merge-datom-match? md eid ra vg? vgv eq-v eq-tx scan-d temporal-tx-filter added-filter merge-datoms)
+                               (aset merge-datoms mi md)
+                               (process scan-d (unchecked-inc mi))))))))]
        (when-let [^java.util.Iterator it (some-> ^Iterable slice .iterator)]
-         (loop [^Datom cur-d (when (.hasNext it) (.next it))
-                buffer-eid -1]
-           (when (and cur-d (or (neg? max-n) (< (result-list-size result-list) max-n)))
+         (loop [collected-eid -1 all? false]
+           (when (and (.hasNext it) (or (neg? max-n) (< (result-list-size result-list) max-n)))
              (check-cancel! cancel)
-             (let [^Datom nxt-d (when (.hasNext it) (.next it))
-                   next-eid (if nxt-d (.-e nxt-d) -1)]
-               (if (and (scan-filter-temporal cur-d ground-filter strict-filter probe-set probe-datom-field temporal-tx-filter)
-                        (or (nil? scan-added-val) (= (datom/datom-added cur-d) scan-added-val)))
-                 (let [eid (.-e cur-d)
-                       scan-d cur-d]
-                   (if (== eid buffer-eid)
-                     ;; replay buffer (same entity, cursor already consumed)
-                     (do (dotimes [bi (.size buf)]
-                           (let [^Datom md (.get buf bi)]
-                             (when (or (not scan-dep?)
-                                       (temporal-merge-datom-match? md eid ra vg? vgv eq-v eq-tx scan-d temporal-tx-filter added-filter merge-datoms))
-                               (aset merge-datoms 0 md)
-                               (emit-tuple scan-d collect-set collect-datom-field collect-merge-idx merge-datoms
-                                           n-find find-source const-vals result-list))))
-                         (recur nxt-d buffer-eid))
-                     ;; advance cursor to this entity
-                     (let [probe (datom eid ra (when vg? vgv) tx0)
-                           ^Datom d0 (.seekGE cur probe)]
-                       (if (== next-eid eid)
-                         ;; repeats follow -> materialize buffer, emit
-                         (do (.clear buf)
-                             (loop [^Datom md d0]
-                               (when (and md (== (.-e md) eid) (= (.-a md) ra))
-                                 ;; scan-dep? → keep the raw version list; the
-                                 ;; predicate is re-applied per scan datom below.
-                                 (when (or scan-dep?
-                                           (temporal-merge-datom-match? md eid ra vg? vgv eq-v eq-tx scan-d temporal-tx-filter added-filter merge-datoms))
-                                   (.add buf md))
-                                 (recur (.next cur))))
-                             (dotimes [bi (.size buf)]
-                               (let [^Datom md (.get buf bi)]
-                                 (when (or (not scan-dep?)
-                                           (temporal-merge-datom-match? md eid ra vg? vgv eq-v eq-tx scan-d temporal-tx-filter added-filter merge-datoms))
-                                   (aset merge-datoms 0 md)
-                                   (emit-tuple scan-d collect-set collect-datom-field collect-merge-idx merge-datoms
-                                               n-find find-source const-vals result-list))))
-                             (recur nxt-d eid))
-                         ;; singleton -> direct emit (single touch)
-                         (do (loop [^Datom md d0]
-                               (when (and md (== (.-e md) eid) (= (.-a md) ra))
-                                 (when (temporal-merge-datom-match? md eid ra vg? vgv eq-v eq-tx scan-d temporal-tx-filter added-filter merge-datoms)
-                                   (aset merge-datoms 0 md)
-                                   (emit-tuple scan-d collect-set collect-datom-field collect-merge-idx merge-datoms
-                                               n-find find-source const-vals result-list))
-                                 (recur (.next cur))))
-                             (recur nxt-d -1))))))
-                 ;; scan datom filtered out
-                 (recur nxt-d buffer-eid)))))))))
+             (let [^Datom scan-d (.next it)]
+               (if (and (scan-filter-temporal scan-d ground-filter strict-filter probe-set probe-datom-field temporal-tx-filter)
+                        (or (nil? scan-added-val) (= (datom/datom-added scan-d) scan-added-val)))
+                 (let [eid (long (.-e scan-d))
+                       all? (boolean (if (== eid collected-eid) all? (collect-entity! eid)))]
+                   (when all? (process scan-d 0))
+                   (recur eid all?))
+                 (recur collected-eid all?)))))))))
 
 (declare execute-temporal-merge-slow)
 
 (defn- execute-temporal-merge
-  "Temporal path 2 dispatcher: route the probe-less single card-many temporal-only
-   merge (the fully-unbound history/as-of entity-group, e.g. [?e :name ?n][?e :age ?a])
-   through the one-pass ForwardCursor fast path; every other shape runs the slow
-   path unchanged."
+  "Temporal path 2 dispatcher: `execute-history-merge` where its cursors were made,
+   see `execute-group-direct`."
   [db eavt-pss slice ground-filter strict-filter
    probe-set probe-datom-field
    collect-set collect-datom-field collect-merge-idx
    merge-datoms n-find find-source const-vals
    result-list max-n n-merges temporal-ctx cancel]
-  (if #?(:clj (fast-eligible? n-merges temporal-ctx probe-set) :cljs false)
-    #?(:clj (execute-temporal-merge-fast eavt-pss slice ground-filter strict-filter
-                                         probe-set probe-datom-field
-                                         collect-set collect-datom-field collect-merge-idx
-                                         merge-datoms n-find find-source const-vals
-                                         result-list max-n temporal-ctx cancel)
+  (if (some? (aget ^objects temporal-ctx 8))
+    #?(:clj (execute-history-merge slice ground-filter strict-filter
+                                   probe-set probe-datom-field
+                                   collect-set collect-datom-field collect-merge-idx
+                                   merge-datoms n-find find-source const-vals
+                                   result-list max-n n-merges temporal-ctx cancel)
        :cljs nil)
     (execute-temporal-merge-slow db eavt-pss slice ground-filter strict-filter
                                  probe-set probe-datom-field
@@ -2138,7 +2008,7 @@
                                  result-list max-n n-merges temporal-ctx cancel)))
 
 (defn- execute-temporal-merge-slow
-  "Temporal path 2: merge with card-many/card-one, anti-merge, cursor cache.
+  "Temporal path 2: merge with card-many/card-one and anti-merge.
    temporal-ctx packs temporal-specific arrays to stay under 20-param limit."
   [db eavt-pss slice ground-filter strict-filter
    probe-set probe-datom-field
@@ -2153,20 +2023,12 @@
         ^objects merge-added-filter (aget ^objects temporal-ctx 5)
         ^ints merge-eq-v (aget ^objects temporal-ctx 6)
         ^ints merge-eq-tx (aget ^objects temporal-ctx 7)
-        ^objects merge-temporal-only (aget ^objects temporal-ctx 8)
-        ^objects merge-cursor-cache (aget ^objects temporal-ctx 9)
-        temporal-eavt-pss (aget ^objects temporal-ctx 10)
-        ^objects temporal-cursors (aget ^objects temporal-ctx 11)
-        temporal-type (aget ^objects temporal-ctx 12)
-        temporal-tx-filter (aget ^objects temporal-ctx 13)
-        scan-added-val (aget ^objects temporal-ctx 14)
-        origin-db (aget ^objects temporal-ctx 15)
-        ;; Optional merge arrays (added for get-else on temporal DBs).
-        ;; Nil-safe so callers built before this slot was added still work.
-        ^objects merge-optional (when (> (alength ^objects temporal-ctx) 16)
-                                  (aget ^objects temporal-ctx 16))
-        ^objects merge-defaults (when (> (alength ^objects temporal-ctx) 17)
-                                  (aget ^objects temporal-ctx 17))
+        temporal-type (aget ^objects temporal-ctx 9)
+        temporal-tx-filter (aget ^objects temporal-ctx 10)
+        scan-added-val (aget ^objects temporal-ctx 11)
+        origin-db (aget ^objects temporal-ctx 12)
+        ^objects merge-optional (aget ^objects temporal-ctx 13)
+        ^objects merge-defaults (aget ^objects temporal-ctx 14)
         ^objects merge-datoms merge-datoms
         ^ints find-source find-source
         ^objects const-vals const-vals]
@@ -2190,93 +2052,58 @@
                                    card-many? (aget merge-card-many mi)
                                    added-filter (aget merge-added-filter mi)]
                                (if card-many?
-                                 (let [temporal-only? (aget merge-temporal-only mi)]
-                                   (if (and temporal-only? temporal-cursors (aget temporal-cursors mi)
-                                            anti?)
-                                   ;; Fast path: ForwardCursor on temporal index (anti-merge only).
-                                     (let [^longs cache-eid-arr (aget merge-cursor-cache mi)
-                                           cached-eid (aget cache-eid-arr 0)]
-                                       (if (== cached-eid (long eid))
-                                         (let [cached (aget merge-datoms mi)]
-                                           (when (nil? cached) (process-merges (inc mi))))
-                                         (let [probe (datom eid ra (when vg? vgv) tx0)
-                                               ^PersistentSortedSet$ForwardCursor cur (aget temporal-cursors mi)
-                                               ^Datom d (.seekGE cur probe)
-                                               found (volatile! nil)]
-                                           (do (aset cache-eid-arr 0 (long eid))
-                                               (let [eq-v (aget merge-eq-v mi)
-                                                     eq-tx (aget merge-eq-tx mi)
-                                                     match (loop [^Datom md d]
-                                                             (cond
-                                                               (or (nil? md) (not (== (.-e md) eid)) (not (= (.-a md) ra)))
-                                                               nil
-                                                               (and (or (not vg?) (val-eq? (.-v md) vgv))
-                                                                    (or (nil? added-filter) (= (datom/datom-added md) added-filter))
-                                                                    (eq-ok? eq-v (.-v md) md scan-d merge-datoms)
-                                                                    (eq-ok? eq-tx (datom/datom-tx md) md scan-d merge-datoms))
-                                                               md
-                                                               :else (recur (.next cur))))]
-                                                 (if match
-                                                   (aset merge-datoms mi match)
-                                                   (do (aset merge-datoms mi nil)
-                                                       (process-merges (inc mi)))))))))
-                                   ;; General path: slice-based merge
-                                     (let [from-d (datom eid ra (when vg? vgv) tx0)
-                                           to-d (datom eid ra (when vg? vgv) txmax)
-                                           mslice (if (aget merge-temporal-only mi)
-                                                    (di/-slice temporal-eavt-pss from-d to-d :eavt)
-                                                    (temporal-merge-slice origin-db from-d to-d temporal-type temporal-tx-filter db))
-                                           ;; PRESENCE slice. `mslice`'s bounds carry `vgv`, so
-                                           ;; asking it whether the attribute exists can only ever
-                                           ;; answer about that ONE value — judging presence from
-                                           ;; it is a no-op. An optional merge with a v-ground
-                                           ;; needs the unrestricted range.
-                                           optional? (and merge-optional (aget merge-optional mi))
-                                           pslice (if (and vg? optional?)
-                                                    (let [pf (datom eid ra nil tx0)
-                                                          pt (datom eid ra nil txmax)]
-                                                      (if (aget merge-temporal-only mi)
-                                                        (di/-slice temporal-eavt-pss pf pt :eavt)
-                                                        (temporal-merge-slice origin-db pf pt temporal-type temporal-tx-filter db)))
-                                                    mslice)
-                                           eq-v (aget merge-eq-v mi)
-                                           eq-tx (aget merge-eq-tx mi)]
-                                       (if anti?
-                                         (when (not-any? (fn [^Datom d] (temporal-merge-datom-match? d eid ra vg? vgv eq-v eq-tx scan-d temporal-tx-filter added-filter merge-datoms)) mslice)
-                                           (process-merges (inc mi)))
-                                         (if optional?
-                                           ;; An optional merge is SINGLE-VALUED on every view: `get-else` returns
-                                           ;; the FIRST version this view holds for the attribute, so the obligations
-                                           ;; are about THAT version. Judging them against every version instead
-                                           ;; answers "does SOME version equal the obligated value" — which on
-                                           ;; `history` admits a row this query's own `get-else` would never produce.
-                                           ;; `pslice` is the unrestricted range: the only one that can name the
-                                           ;; first version when the obligated value bounds `mslice`.
-                                           (let [od (first (filter (fn [d] (temporal-merge-datom-present?
-                                                                            d eid ra scan-d temporal-tx-filter added-filter))
-                                                                   pslice))]
-                                             (cond
-                                               (and od (temporal-merge-datom-match? od eid ra vg? vgv eq-v eq-tx scan-d temporal-tx-filter added-filter merge-datoms))
-                                               (do (aset merge-datoms mi od) (process-merges (inc mi)))
+                                 (let [from-d (datom eid ra (when vg? vgv) tx0)
+                                       to-d (datom eid ra (when vg? vgv) txmax)
+                                       mslice (temporal-merge-slice origin-db from-d to-d temporal-type temporal-tx-filter db)
+                                       ;; PRESENCE slice. `mslice`'s bounds carry `vgv`, so
+                                       ;; asking it whether the attribute exists can only ever
+                                       ;; answer about that ONE value — judging presence from
+                                       ;; it is a no-op. An optional merge with a v-ground
+                                       ;; needs the unrestricted range.
+                                       optional? (and merge-optional (aget merge-optional mi))
+                                       pslice (if (and vg? optional?)
+                                                (let [pf (datom eid ra nil tx0)
+                                                      pt (datom eid ra nil txmax)]
+                                                  (temporal-merge-slice origin-db pf pt temporal-type temporal-tx-filter db))
+                                                mslice)
+                                       eq-v (aget merge-eq-v mi)
+                                       eq-tx (aget merge-eq-tx mi)]
+                                   (if anti?
+                                     (when (not-any? (fn [^Datom d] (temporal-merge-datom-match? d eid ra vg? vgv eq-v eq-tx scan-d temporal-tx-filter added-filter merge-datoms)) mslice)
+                                       (process-merges (inc mi)))
+                                     (if optional?
+                                       ;; An optional merge is SINGLE-VALUED on every view: `get-else` returns
+                                       ;; the FIRST version this view holds for the attribute, so the obligations
+                                       ;; are about THAT version. Judging them against every version instead
+                                       ;; answers "does SOME version equal the obligated value" — which on
+                                       ;; `history` admits a row this query's own `get-else` would never produce.
+                                       ;; `pslice` is the unrestricted range: the only one that can name the
+                                       ;; first version when the obligated value bounds `mslice`.
+                                       (let [od (first (filter (fn [d] (temporal-merge-datom-present?
+                                                                        d eid ra scan-d temporal-tx-filter added-filter))
+                                                               pslice))]
+                                         (cond
+                                           (and od (temporal-merge-datom-match? od eid ra vg? vgv eq-v eq-tx scan-d temporal-tx-filter added-filter merge-datoms))
+                                           (do (aset merge-datoms mi od) (process-merges (inc mi)))
 
-                                               ;; present, but its value fails an obligation → drop the row
-                                               od nil
+                                           ;; present, but its value fails an obligation → drop the row
+                                           od nil
 
-                                               ;; genuinely absent: the default must satisfy the obligations a real
-                                               ;; value would have had to satisfy
-                                               :else
-                                               (let [dv (aget merge-defaults mi)
-                                                     dd (datom eid ra dv tx0)]
-                                                 (when (and (or (not vg?) (val-eq? dv vgv))
-                                                            (eq-ok? eq-v dv dd scan-d merge-datoms)
-                                                            (eq-ok? eq-tx (datom/datom-tx dd) dd scan-d merge-datoms))
-                                                   (aset merge-datoms mi dd)
-                                                   (process-merges (inc mi))))))
-                                           (doseq [^Datom d mslice]
-                                             (when (temporal-merge-datom-match? d eid ra vg? vgv eq-v eq-tx scan-d temporal-tx-filter added-filter merge-datoms)
-                                               (aset merge-datoms mi d)
-                                               (process-merges (inc mi)))))))))
-                               ;; Card-one merge
+                                           ;; genuinely absent: the default must satisfy the obligations a real
+                                           ;; value would have had to satisfy
+                                           :else
+                                           (let [dv (aget merge-defaults mi)
+                                                 dd (datom eid ra dv tx0)]
+                                             (when (and (or (not vg?) (val-eq? dv vgv))
+                                                        (eq-ok? eq-v dv dd scan-d merge-datoms)
+                                                        (eq-ok? eq-tx (datom/datom-tx dd) dd scan-d merge-datoms))
+                                               (aset merge-datoms mi dd)
+                                               (process-merges (inc mi))))))
+                                       (doseq [^Datom d mslice]
+                                         (when (temporal-merge-datom-match? d eid ra vg? vgv eq-v eq-tx scan-d temporal-tx-filter added-filter merge-datoms)
+                                           (aset merge-datoms mi d)
+                                           (process-merges (inc mi)))))))
+                                 ;; Card-one merge
                                  (if (nil? temporal-type)
                                    (let [probe (datom eid ra vgv tx0)
                                          ^Datom d (.lookupGE ^PersistentSortedSet eavt-pss probe)
@@ -2433,19 +2260,14 @@
                            (if card-many?
                              (let [from-d (datom eid ra (when vg? vgv) tx0)
                                    to-d (datom eid ra (when vg? vgv) txmax)
-                                   temporal-only? (aget merge-temporal-only mi)
-                                   mslice (if temporal-only?
-                                            (di/-slice temporal-eavt-pss from-d to-d :eavt)
-                                            (temporal-merge-slice origin-db from-d to-d temporal-type temporal-tx-filter db))
+                                   mslice (temporal-merge-slice origin-db from-d to-d temporal-type temporal-tx-filter db)
                                    ;; mslice's bounds carry vgv, so it can only answer about that
                                    ;; ONE value — presence needs the unrestricted range.
                                    optional? (and merge-optional (aget merge-optional mi))
                                    pslice (if (and vg? optional?)
                                             (let [pf (datom eid ra nil tx0)
                                                   pt (datom eid ra nil txmax)]
-                                              (if temporal-only?
-                                                (di/-slice temporal-eavt-pss pf pt :eavt)
-                                                (temporal-merge-slice origin-db pf pt temporal-type temporal-tx-filter db)))
+                                              (temporal-merge-slice origin-db pf pt temporal-type temporal-tx-filter db))
                                             mslice)
                                    eq-v (aget merge-eq-v mi)
                                    eq-tx (aget merge-eq-tx mi)]
@@ -2696,32 +2518,6 @@
                                                  (when (and (some? added) (not (symbol? added)) (boolean? added))
                                                    added)))
                                              merge-ops)))
-        temporal-eavt-pss (when (= temporal-type :historical) (:temporal-eavt index-db))
-        merge-temporal-only (when temporal
-                              (to-array (mapv (fn [op]
-                                                (and (= temporal-type :historical)
-                                                     (some? temporal-eavt-pss)
-                                                     (get-in op [:schema-info :card-one?] true)
-                                                     (not (dbu/no-history? index-db
-                                                                           (let [ma (second (:clause op))]
-                                                                             (when (and (some? ma) (not (symbol? ma)))
-                                                                               (resolve-attr index-db ma)))))))
-                                              merge-ops)))
-        temporal-cursors
-        #?(:clj (when (and temporal-eavt-pss merge-temporal-only (some true? (seq merge-temporal-only)))
-                  (let [cursors (object-array n-merges)]
-                    (dotimes [i n-merges]
-                      (when (aget merge-temporal-only i)
-                        (aset cursors i
-                              (.forwardCursor ^PersistentSortedSet temporal-eavt-pss
-                                              ^java.util.Comparator fast-cmp-ea))))
-                    cursors))
-           :cljs nil)
-        merge-cursor-cache (when temporal
-                             #?(:clj (let [cache (object-array n-merges)]
-                                       (dotimes [i n-merges] (aset cache i (long-array 1 -1)))
-                                       cache)
-                                :cljs nil))
 
         ;; Pipeline annotation
         _ (when-not temporal (assert pipeline "Plans must have :pipeline annotation"))
@@ -2834,7 +2630,7 @@
                                                            (if (== pf 2) (:avet index-db) (:eavt index-db))
                                                            from to
                                                            (if (== pf 2) :avet :eavt)
-                                                           temporal index-db resolved-a)]
+                                                           temporal index-db)]
                            (when sub-slice
                              (let [iter (.iterator ^Iterable sub-slice)]
                                (while (.hasNext iter)
@@ -2852,12 +2648,28 @@
                      :cljs nil))
                 (if temporal
                   (build-scan-slice db db-index from-datom to-datom index
-                                    temporal index-db resolved-a)
+                                    temporal index-db)
                   (di/-slice db-index from-datom to-datom index)))
-        ;; The history merge walks the temporal tree with the same kind of cursor
-        ;; and has no use for the scan's own order, so bring a scan in value
-        ;; order into entity order instead of giving up the cursor.
-        slice #?(:clj (if (and temporal-cursors (not use-cursors?))
+        ;; Merges over `history` walk two cursors each. A wrapper that filters
+        ;; needs the slices, which run its predicate.
+        history-cursors #?(:clj (when (and (= temporal-type :historical)
+                                           (pos? (int n-merges))
+                                           (every? true? merge-card-many)
+                                           (not-any? true? merge-anti)
+                                           (let [ctx (dbi/-search-context db)]
+                                             (not (or (dbi/context-xform ctx) (dbi/context-time-pred ctx)))))
+                                  (object-array
+                                   (map (fn [one-value?]
+                                          (let [cmp (if one-value? (datom/index-type->cmp-quick :eavt false) fast-cmp-ea)]
+                                            (object-array
+                                             (map (fn [index]
+                                                    (.forwardCursor ^PersistentSortedSet index ^java.util.Comparator cmp))
+                                                  [eavt-pss (:temporal-eavt index-db)]))))
+                                        merge-v-ground)))
+                           :cljs nil)
+        ;; They need entities in ascending order: a scan in value order is
+        ;; sorted for them.
+        slice #?(:clj (if (and history-cursors (not use-cursors?))
                         (in-entity-order slice)
                         slice)
                  :cljs slice)
@@ -2893,8 +2705,7 @@
                                 (object-array [merge-attrs merge-v-ground merge-v-vals merge-anti
                                                merge-card-many merge-added-filter
                                                merge-eq-v merge-eq-tx
-                                               merge-temporal-only merge-cursor-cache
-                                               temporal-eavt-pss temporal-cursors
+                                               history-cursors
                                                temporal-type temporal-tx-filter
                                                scan-added-val origin-db
                                                merge-optional merge-defaults])

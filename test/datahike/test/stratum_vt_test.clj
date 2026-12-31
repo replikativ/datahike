@@ -618,35 +618,32 @@
         (is (= base (- (:hash db) (every-assertion-once db)))))
       (finally (d/release conn)))))
 
-(deftest a-pair-stored-by-an-older-version-is-no-gap
-  (testing "older versions stored both the retraction and the assertion of a
-            value replaced by itself. A later restatement does not show that
-            the value was gone in between"
-    (with-bob
-      (fn [conn bob t1]
-        (d/transact conn [{:emp/name "Eve" :emp/salary 1}])
-        ;; dated to another transaction, so stored as given
-        (d/transact conn [(dd/datom bob :emp/salary 50000 (inc t1) false)
-                          (dd/datom bob :emp/salary 50000 (inc t1) true)])
-        (let [t (salary-at! conn bob 50000 #inst "2099-01-01")
-              exported (->> (manifest/export-datoms (d/db conn) true)
-                            (filter #(and (= bob (:e %)) (= :emp/salary (:a %))))
-                            (mapv (juxt :tx :added)))]
-          (is (= [[t1 true] [t true]] exported))))))
-  (testing "unless that transaction ended with another value"
-    (with-bob
-      (fn [conn bob t1]
-        (d/transact conn [{:emp/name "Eve" :emp/salary 1}])
-        (d/transact conn [(dd/datom bob :emp/salary 50000 (inc t1) false)
-                          (dd/datom bob :emp/salary 50000 (inc t1) true)
-                          (dd/datom bob :emp/salary 60000 (inc t1) true)])
-        (let [t (salary-at! conn bob 50000 #inst "2099-01-01")
-              exported (->> (manifest/export-datoms (d/db conn) true)
-                            (filter #(and (= bob (:e %)) (= :emp/salary (:a %))))
-                            (map (juxt :v :tx :added)))]
-          (is (= #{[50000 t1 true] [50000 (inc t1) false] [60000 (inc t1) true]
-                   [60000 t false] [50000 t true]}
-                 (set exported))))))))
+(deftest a-value-repeated-and-ended-in-one-transaction
+  (testing "the repetition moves the earlier assertion to history without a retraction,
+            which the end of the value in the same transaction supplies"
+    (doseq [[label schema-too] [["net effect" []]
+                                ["as written" [{:db/ident :other :db/valueType :db.type/long
+                                                :db/cardinality :db.cardinality/one}]]]
+            [end after] [[(fn [bob] [:db/retract bob :emp/salary 50000]) nil]
+                         [(fn [bob] [:db/add bob :emp/salary 60000]) 60000]]]
+      (testing (str label ", then " after)
+        (with-bob
+          (fn [conn bob t1]
+            (let [t2 (-> (d/transact conn {:tx-data (conj schema-too [:db/add bob :emp/salary 50000] (end bob))
+                                           :tx-meta {:db.valid/from #inst "2024-07-01"}})
+                         :db-after :max-tx)
+                  _ (d/transact conn [[:db/retract bob :emp/salary]])
+                  db (d/db conn)
+                  value (fn [t] (:v (first (d/datoms (d/as-of db t) :eavt bob :emp/salary))))]
+              (is (= [50000 after nil] (mapv value [t1 t2 (inc t2)])))
+              (is (= (cond-> #{[50000 t1 true] [50000 t2 false]}
+                       after (conj [after t2 true] [after (inc t2) false]))
+                     (set (salary-history db bob))))
+              (is (= (:hash db) (every-assertion-once db)))
+              (is (= (salary-history db bob)
+                     (->> (manifest/export-datoms db true)
+                          (filter #(and (= bob (:e %)) (= :emp/salary (:a %))))
+                          (mapv (juxt :v :tx :added))))))))))))
 
 (deftest a-cardinality-many-value-replaced-by-itself
   (let [conn (pss-conn)

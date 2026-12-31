@@ -28,6 +28,7 @@
             [datahike.migrate.blobs :as mblobs]
             [datahike.migrate.cbor :as mcbor]
             [datahike.migrate.compress :as mz]
+            [datahike.migrate.history :as mh]
             [datahike.migrate.store :as mstore]
             [clojure.edn :as edn]
             #?(:clj [datahike.tools :as dt])))
@@ -451,64 +452,7 @@
                 :else (refuse-unresolvable! attr eid stored-hash idx :not-addressable)))))))))
 
 ;; ---------------------------------------------------------------------------
-;; same-transaction pairs
-
-(defn- leaves-another-value?
-  "Does transaction `tx` assert another value for the entity and attribute of
-   `k` and not take it back?"
-  [db ^datahike.datom.Datom k tx]
-  (let [same?  (fn [^datahike.datom.Datom x ^datahike.datom.Datom y]
-                 (zero? (d/compare-value (.-v x) (.-v y))))
-        others (filter #(and (= tx (d/datom-tx %)) (not (same? k %)))
-                       (dbu/temporal-datoms db :eavt [(.-e k) (.-a k)]))
-        gone   (remove d/datom-added others)]
-    (boolean (some (fn [x] (not-any? #(same? x %) gone))
-                   (filter d/datom-added others)))))
-
-(defn- net-run
-  "One `[e a v]`'s history records, in transaction order, with every
-   same-transaction pair replaced by its net effect and every retraction of an
-   absent value left out. See `net-same-tx-pairs`."
-  [db run]
-  ;; HHT stores the signed transaction field: a retraction can precede
-  ;; its older assertion in a single EAV run. Replay reasons in logical
-  ;; transaction order, independent of the physical index comparator.
-  (let [events (partition-by d/datom-tx (sort-by d/datom-tx run))
-        pair?  (fn [event] (and (some d/datom-added event) (some (complement d/datom-added) event)))
-        ^datahike.datom.Datom k (first run)
-        ;; Can the value have been there after `event` and be asserted again? Only
-        ;; for a cardinality-one valid-time attribute not left with another value.
-        restatable? (fn [event]
-                      (and db
-                           (dbu/vt-mode-attr? db (.-a k))
-                           (not (dbu/multival? db (.-a k)))
-                           (not (leaves-another-value? db k (d/datom-tx (first event))))))]
-    (loop [events events, present? false, out []]
-      (if-let [event (first events)]
-        (if (pair? event)
-          (let [nxt   (second events)
-                after (cond
-                        ;; nothing later: the current index holds the answer
-                        (nil? nxt) (boolean
-                                    (some (fn [^datahike.datom.Datom c]
-                                            (zero? (d/compare-value (.-v k) (.-v c))))
-                                          (dbi/search db [(.-e k) (.-a k) (.-v k)])))
-                        ;; another pair, or an assertion that may repeat the
-                        ;; value: nothing settles it, taken as unchanged
-                        (or (pair? nxt)
-                            (and (d/datom-added (first nxt)) (restatable? event))) present?
-                        ;; a lone retraction needs the value there, a lone
-                        ;; assertion needs it gone
-                        :else (not (d/datom-added (first nxt))))]
-            (recur (rest events) after
-                   (cond
-                     (and after (not present?)) (conj out (first (filter d/datom-added event)))
-                     (and present? (not after)) (conj out (first (remove d/datom-added event)))
-                     :else out)))
-          (if (and (not present?) (not (d/datom-added (first event))))
-            (recur (rest events) present? out)
-            (recur (rest events) (boolean (d/datom-added (last event))) (into out event))))
-        out))))
+;; retractions without an assertion
 
 (defn- same-eav?
   "Whether datoms `p` and `dm` are records of one `[e a v]`, as the index
@@ -516,96 +460,39 @@
   [^datahike.datom.Datom p ^datahike.datom.Datom dm]
   (and (== (.-e p) (.-e dm))
        (= (.-a p) (.-a dm))
-       (try (zero? (d/compare-value (.-v p) (.-v dm)))
-            ;; values a comparator cannot order (hash-equal maps under
-            ;; `:db.type/any`) are not the same value
-            (catch #?(:clj Exception :cljs :default) _ false))))
+       (mh/same-value? (.-v p) (.-v dm))))
 
-(defn net-same-tx-pairs
-  "A transducer over a history in `:eavt` order: every value that one
-   transaction both asserted and retracted is reduced to what that transaction
-   did to it.
+(defn without-lone-retractions
+  "A transducer over a history in `:eavt` order that leaves out a retraction of a
+   value that was not there: `:db.history.purge/before` removes an assertion older
+   than its cutoff and keeps a later retraction. An import cannot store a
+   retraction of nothing, so the dump would declare a record its restore never
+   holds.
 
-   A database written before transactions recorded their net effect can hold
-   `[e a v t true]` and `[e a v t false]` side by side, and a history is a set:
-   it does not say which came last. An import cannot know either, and read every
-   such pair as \"ended present\" — wrong for a cardinality-one attribute set
-   twice in one transaction, whose passing value came back as a second current
-   value. The exporter can know, because it holds the database: what the value's
-   NEXT record needed (a lone retraction needs it present, a lone assertion
-   absent), or, when nothing follows, whether the current index holds it. So
-   the dump is written without pairs: one assertion, one retraction, or nothing.
-
-   Two cases are a guess, taken as having left the value as it found it: a pair
-   followed directly by another pair, and, for a cardinality-one valid-time
-   attribute, one followed by an assertion, which may repeat a value that is
-   still there. (Not if the transaction left the attribute with another value.)
-
-   A retraction of a value that is absent at that point is left out too. A
-   history can hold one without the assertion before it: an attribute narrowed
-   from cardinality many to one on older versions kept its earlier assertions only in
-   the current index, a value written under `:db/noHistory` before #1217 had
-   none, and `:db.history.purge/before` removes an assertion older than its
-   cutoff while keeping a later retraction. An import cannot store a
-   retraction of nothing, so the dump would declare a record its restore
-   never holds.
-
-   ONE pass, holding the records of one `[e a v]` at a time: they are adjacent
-   in `:eavt`. They are told apart as the index does (`same-eav?`), not with
-   `=`: a `##NaN`, or a tuple holding bytes, read back from a store is not `=`
-   to itself, and its retraction would start a group of its own. A value without a
-   pair, absent retraction or inversion of logical transaction order is passed
-   on as it came. Only affected runs need chronological normalization."
-  [db]
-  (fn [rf]
-    (let [run   #?(:clj (java.util.ArrayList.) :cljs (array))
-          odd?  (volatile! false)
-          size  (fn [] #?(:clj (.size ^java.util.ArrayList run) :cljs (alength run)))
-          at    (fn [i] #?(:clj (.get ^java.util.ArrayList run (int i)) :cljs (aget run i)))
-          flush (fn [acc]
-                  (let [n (size)
-                        records (if @odd? (net-run db (mapv at (range n))) nil)
-                        acc (if records
-                              (reduce (fn [acc dm] (let [r (rf acc dm)] (if (reduced? r) (reduced r) r)))
-                                      acc records)
-                              (loop [i 0, acc acc]
-                                (if (and (< i n) (not (reduced? acc)))
-                                  (recur (inc i) (rf acc (at i)))
-                                  acc)))]
-                    #?(:clj (.clear ^java.util.ArrayList run) :cljs (set! (.-length run) 0))
-                    (vreset! odd? false)
-                    acc))]
-      (fn
-        ([] (rf))
-        ([acc] (rf (unreduced (flush acc))))
-        ([acc dm]
-         (let [n (size)]
-           (if (zero? n)
-             (do (when-not (d/datom-added dm) (vreset! odd? true))
-                 #?(:clj (.add ^java.util.ArrayList run dm) :cljs (.push run dm)) acc)
-             (let [p (at (dec n))]
-               (if (same-eav? p dm)
-                 (do (when (or (> (d/datom-tx p) (d/datom-tx dm))
-                               (if (== (d/datom-tx p) (d/datom-tx dm))
-                                 ;; a same-transaction pair
-                                 (not= (d/datom-added p) (d/datom-added dm))
-                                 ;; a retraction after a retraction
-                                 (not (or (d/datom-added p) (d/datom-added dm)))))
-                       (vreset! odd? true))
-                     #?(:clj (.add ^java.util.ArrayList run dm) :cljs (.push run dm))
-                     acc)
-                 (let [acc (flush acc)]
-                   (when-not (d/datom-added dm) (vreset! odd? true))
-                   #?(:clj (.add ^java.util.ArrayList run dm) :cljs (.push run dm))
-                   acc))))))))))
+   The records of one `[e a v]` are adjacent and in the order they happened: in a
+   transaction that ended a value and set it again, the retraction is first.
+   Values are told apart as the index does (`same-eav?`), not with `=`: a
+   `##NaN`, or a tuple holding bytes, read back from a store is not `=` to itself."
+  [rf]
+  (let [previous (volatile! nil)]
+    (fn
+      ([] (rf))
+      ([acc] (rf acc))
+      ([acc dm]
+       (let [p @previous]
+         (vreset! previous dm)
+         (if (or (d/datom-added dm)
+                 (and p (d/datom-added p) (same-eav? p dm)))
+           (rf acc dm)
+           acc))))))
 
 (defn export-datoms
-  "The datoms an export of `db` reads, in `:eavt` order: the history with
-   same-transaction pairs netted when `history?`, the current datoms otherwise.
+  "The datoms an export of `db` reads, in `:eavt` order: the history when
+   `history?` (see `without-lone-retractions`), the current datoms otherwise.
    Lazy, and read from the index once."
   [db history?]
   (if history?
-    (sequence (net-same-tx-pairs db) (api/datoms (api/history db) :eavt))
+    (sequence without-lone-retractions (api/datoms (api/history db) :eavt))
     (api/datoms db :eavt)))
 
 (defn export-records
@@ -664,9 +551,9 @@
         named    (if history? identity (name-from-the-start db))
         make     (fn [dm] (datom->record db sys-ents sidents sec-read renamed (named dm)))
         datoms   (fn [] (export-datoms db history?))
-        ;; the transaction entities, from the end of `:eavt`, netted like `datoms`
+        ;; the transaction entities, from the end of `:eavt`, read like `datoms`
         tx-datoms (fn [] (if history?
-                           (sequence (net-same-tx-pairs db)
+                           (sequence without-lone-retractions
                                      (api/seek-datoms (api/history db) :eavt (inc (long c/tx0))))
                            (api/seek-datoms db :eavt (inc (long c/tx0)))))]
     (concat

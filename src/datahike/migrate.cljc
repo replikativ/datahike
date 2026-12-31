@@ -1312,17 +1312,13 @@
    `history?` the full temporal set is enumerated, matching a :history? true dump."
   ([db] (user-datom-count db false))
   ([db history?]
-   ;; netted like the export itself: a same-transaction pair the dump does
-   ;; not carry is not a record it lost
+   ;; read like the export itself: a retraction without an assertion, which the
+   ;; dump does not carry, is not a record it lost
    (count (filter #(> (d/datom-tx %) c/tx0) (mman/export-datoms db history?)))))
 
 (defn- imported-datom-count
   "Count user-transaction datoms (tx > tx0) as the database holds them, for an
-   import to compare with the records its source declares. NOT netted like
-   `user-datom-count`: replay writes one datom per record, a same-transaction
-   pair included, and a source may carry such pairs — a record source, or a dump
-   written before the export netted them. Netting only this side counted fewer
-   datoms than records and failed a complete import."
+   import to compare with the records its source declares."
   [db history?]
   (let [src (if history? (api/history db) db)]
     (count (filter #(> (d/datom-tx %) c/tx0) (api/datoms src :eavt)))))
@@ -3675,7 +3671,7 @@
                     ;; `index-config` above. Passing `build-sync?` here meant a
                     ;; JVM `:sync? false` import awaited a plain map — "No
                     ;; implementation of method: :take! of protocol: ReadPort".
-                    indexes  (<?- (init/build-indexes! own-store (:index config) index-config rschema
+                    indexes  (<?- (init/build-indexes! own-store (:index config) index-config
                                                        keep-hist?
                                                        #(init/spool-records spool-files spool-codec)
                                                        run-size tmp (:sync? opts)))

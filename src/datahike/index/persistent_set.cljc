@@ -237,20 +237,26 @@
         (pa/await (psset/conj pset datom cmp #?@(:cljs [opts]))))))))
 
 (defn temporal-upsert
+  "Close the period of `old-datom`, which `datom` replaces in the current index:
+   its assertion with its own transaction, and its retraction by `datom`'s if the
+   value changes. Nothing if both are of one transaction: the old one was never in
+   the database then. The history index does not get `datom` itself, see
+   `datahike.db.utils/distinct-datoms`."
   #?(:cljs ([pset datom index-type old-datom] (temporal-upsert pset datom index-type old-datom sync-opts)))
-  ([pset ^Datom datom index-type {old-val :v} #?@(:cljs [opts])]
+  ([pset ^Datom datom index-type ^Datom old-datom #?@(:cljs [opts])]
    (async+sync
     #?(:clj true :cljs (not (false? (:sync? opts))))
-    (let [{:keys [e a v tx added]} datom
-          ;; The same value again retracts nothing, but it is an assertion of its
-          ;; own: the current index holds it under this tx, so history does too.
-          restated? (and added (some? old-val) (zero? (dd/compare-value old-val v)))
-          pset (if (and (some? old-val) (not restated?))
-                 (pa/await (temporal-insert pset (dd/datom e a old-val tx false) index-type #?@(:cljs [opts])))
-                 pset)]
-      (if added
-        (pa/await (temporal-insert pset datom index-type #?@(:cljs [opts])))
-        pset)))))
+    (if (or (nil? old-datom) (= (dd/datom-tx old-datom) (dd/datom-tx datom)))
+      pset
+      (let [closed (pa/await (temporal-insert pset old-datom index-type #?@(:cljs [opts])))]
+        ;; The same value again, in another valid-time window, is an assertion of
+        ;; its own that retracts nothing.
+        (if (zero? (dd/compare-value (.-v old-datom) (.-v datom)))
+          closed
+          (pa/await (temporal-insert closed
+                                     (dd/datom (.-e old-datom) (.-a old-datom) (.-v old-datom)
+                                               (dd/datom-tx datom) false)
+                                     index-type #?@(:cljs [opts])))))))))
 
 (declare durable-store)
 

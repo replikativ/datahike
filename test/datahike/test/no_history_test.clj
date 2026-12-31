@@ -278,32 +278,3 @@
           (finally
             (teardown src) (teardown dst)
             (run! io/delete-file (reverse (file-seq (.getParentFile (io/file dir)))))))))))
-
-(deftest switching-it-on-and-off-again-repairs-an-older-database
-  (testing "a database switched off before this fix lacks the value in history;
-            switching the flag on and off again copies it"
-    (let [conn (fresh)]
-      (try
-        (written-under-no-history! conn)
-        (with-redefs [datahike.db.transaction/follow-history-setting (fn [db-after _ _] db-after)]
-          (d/transact conn [flag-off]))
-        (is (empty? (secrets (d/history @conn))) "as before this fix")
-        (d/transact conn [{:db/id [:db/ident :secret] :db/noHistory true}])
-        (d/transact conn [flag-off])
-        (is (= #{["s1" true]} (secrets (d/history @conn))))
-        (finally (teardown conn))))))
-
-(deftest switching-it-off-and-on-again-cleans-an-older-database
-  (doseq [card [:db.cardinality/one :db.cardinality/many]]
-    (testing (str card ": a database switched on before the cleanup moved to the
-              switch keeps the value's records; switching the flag off and on
-              again removes them, and a later overwrite leaves history clean")
-      (let [conn (fresh)]
-        (try
-          (with-redefs [datahike.db.transaction/drop-history-setting (fn [db-after _ _] db-after)]
-            (setup! conn card))
-          (d/transact conn [flag-off])
-          (d/transact conn [{:db/id [:db/ident :secret] :db/noHistory true}])
-          (d/transact conn [[:db/retract [:k "a"] :secret "s1"]])
-          (is (empty? (secrets (d/history @conn))))
-          (finally (teardown conn)))))))
