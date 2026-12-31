@@ -160,6 +160,34 @@
       (is (nil? (k/get (:store @conn) :gone nil {:sync? true})))
       (is (empty? (collect! conn (Date.)))))))
 
+;; The sweep lists all keys and then deletes those that nothing names. The head
+;; of a deleted branch is one of them. If the name is used again in between,
+;; that key holds the head of the new branch.
+(deftest a-name-is-used-again-while-the-sweep-deletes
+  (doseq [[description options remove-before] modes]
+    (testing description
+      (with-db* options
+        (fn [conn config]
+          (write-all! conn "a")
+          (d/branch! conn :db :again)
+          (on-branch config :again #(write-all! % "b"))
+          (d/delete-branch! conn :again)
+          (Thread/sleep 5)
+          (let [list-keys k/keys
+                made (atom 0)
+                deleted (with-redefs [k/keys (fn [& args]
+                                               (async/thread
+                                                 (let [listed (async/<!! (apply list-keys args))]
+                                                   (when (= 1 (swap! made inc))
+                                                     (d/branch! conn :db :again))
+                                                   listed)))]
+                          (collect! conn (remove-before)))]
+            (is (= 1 @made))
+            (is (not (contains? deleted :again)))
+            (is (seq deleted) "what only the deleted branch had is deleted"))
+          (d/release conn)
+          (is (= [#{"a"} 2000] (prefixes config :again))))))))
+
 (defn- first-readings
   "Counts the attempts of `capture`: whether a call of `read-all` with `keys`
    is the first reading of the records in an attempt, and which."
