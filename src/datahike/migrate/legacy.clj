@@ -72,25 +72,19 @@
                       {:error :import/not-a-dump :source (str path)}
                       e)))))
 
-(defn- system-overlap-hint
-  "A legacy dump carries raw ids and no record of how its source numbered its
-   system entities. From an attribute-refs database created before the system
-   schema last grew, its user entities land on this database's newer system
-   entities, and the transactor refuses that with a message about the SCHEMA.
-   Say what actually happened and what works: exporting the source again with
-   this version writes a dump that records its numbering."
-  [conn e]
-  (let [{:keys [entity-id]} (ex-data e)]
-    (if (and entity-id (:attribute-refs? (:config @conn))
-             (contains? (:system-entities @conn) entity-id))
-      (ex-info (str "This legacy dump's entity " entity-id " is a system entity in this"
-                    " database: the dump comes from an attribute-refs database that"
-                    " numbered its system entities differently, and the legacy format"
-                    " cannot say how. Export the source database again with this"
-                    " version of datahike and import that dump instead.")
-               {:error :import/legacy-system-overlap :entity-id entity-id}
-               e)
-      e)))
+(defn- refuse-numbered-attributes!
+  "A legacy dump of an attribute-refs database names its attributes and value
+   types by entity id and does not say which entity an id is. Datahike 0.9
+   numbers the system entities differently than any version that wrote such a
+   dump, so the ids would name other entities, or none."
+  [conn datoms]
+  (when (:attribute-refs? (:config @conn))
+    (when-let [datom (first (filter #(number? (:a %)) datoms))]
+      (throw (ex-info (str "This legacy dump comes from an attribute-refs database. It names"
+                           " attributes by entity id, here " (:a datom) ", and cannot say which"
+                           " attribute that is. Export the source database again with Datahike"
+                           " 0.8 and import that dump instead.")
+                      {:error :import/legacy-system-overlap :attribute (:a datom)})))))
 
 (defn import-db-legacy
   "Legacy import of an old flat CBOR dump via api/transact (unchanged behaviour).
@@ -121,14 +115,12 @@
   (let [datoms (->> (with-open [in (io/input-stream path)]
                       (doall (mcbor/decode-records in)))
                     (map #(-> (apply d/datom %) (update :v instance-to-date))))
+        _ (refuse-numbered-attributes! conn datoms)
         batches (partition-all batch-size datoms)
         n-tx (reduce (fn [n batch]
                        (let [batch (vec batch)]
                          (swap! conn update-max-tx batch)
-                         (try
-                           (api/transact conn batch)
-                           (catch clojure.lang.ExceptionInfo e
-                             (throw (system-overlap-hint conn e))))
+                         (api/transact conn batch)
                          (inc n)))
                      0
                      batches)]

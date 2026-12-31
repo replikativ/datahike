@@ -233,7 +233,7 @@
                                                    :db/tupleType :db.type/keyword
                                                    :db/cardinality :db.cardinality/one}})
 (s/def :db/helpers #{:db.install/attribute :db})
-(s/def :db.part/types #{:db.part/tx :db.part/sys :db.part/user})
+(s/def :db.part/types #{:db.part/tx :db.part/db :db.part/user})
 
 (s/def :db.meta/attributes #{:db/txInstant :db.valid/from :db.valid/to})
 

@@ -122,7 +122,7 @@
 
           source
           (let [index (cond (known? vars e) :eavt (known? vars v) :avet)]
-            (when-not (and (attrs a) index (or (variable? e) (= '_ e) (pos-int? e)))
+            (when-not (and (attrs a) index (or (variable? e) (= '_ e) (nat-int? e)))
               (reject clause "Expected a declared attribute and a bound index prefix"))
             (recur (into vars (filter variable? [e v]))
                    (conj ops [:lookup index e a v source]) more))
@@ -237,7 +237,7 @@
               key (value env (if avet? val-term entity))]
           (when-not (if avet? (matches-index-type? (:schema db) attr key) (int? key))
             (stop! :type-error))
-          (scan charge! #(when (or avet? (pos-int? key))
+          (scan charge! #(when (or avet? (nat-int? key))
                            (dbi/datoms db index (if avet? [attr key] [key attr])))
                 #(accept % entity val-term)))
 
