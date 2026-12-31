@@ -54,8 +54,9 @@
         ;; release (konserve#218). 0.9.424 honors IndexedDB payload offsets in
         ;; the shared binary reader (konserve#222).
         ;; 0.9.427 decodes every CBOR value it writes and compares it with the
-        ;; original before storing it (konserve#225).
-        org.replikativ/konserve                     {:mvn/version "0.9.427"
+        ;; original before storing it (konserve#225). 0.9.429 deletes a key only
+        ;; if it still holds what the collector listed (konserve#226).
+        org.replikativ/konserve                     {:mvn/version "0.9.429"
                                                      :exclusions [org.msgpack/msgpack-core]}
 
         ;; 0.3.57 no longer declares the ClojureScript compiler (superv.async#34).
