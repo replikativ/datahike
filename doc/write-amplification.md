@@ -26,6 +26,10 @@ one datom wrote this much new data on average, after compression:
 Each commit also overwrites the branch head, which has a copy of its record of
 about 1.5 KB.
 
+Updates cost more once the history is long and the changes hit many different
+nodes: with the default and after 120,000 updates at random places, 10 KB in 4.3
+objects, with 1 million datoms as with 4 million. A new entity took 3.0 KB.
+
 ## Checkpoints and changes
 
 Every commit writes two records: the immutable commit record (keyed by the
