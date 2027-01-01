@@ -49,6 +49,12 @@
 
 (def test-db (d/db-with ref-db (test-datoms ref-db ref-e0)))
 
+(deftest wide-attribute-refs
+  (is (= {:db/id (+ ref-e0 1) :title "Petr" :aka ["Devil"] :age 42}
+         (d/pull test-db '[:db/id [:name :as :title] (limit :aka 1) (default :age 42)
+                           :mname :sex :huh? :father :parent :children :had-birthday :weight :height :part]
+                 (+ ref-e0 1)))))
+
 (deftest test-pull-attr-spec
   (is (= {:name "Petr" :aka ["Devil" "Tupen"]}
          (d/pull test-db '[:name :aka] (+ ref-e0 1))))

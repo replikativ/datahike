@@ -306,6 +306,22 @@
                                  ['[:find ?n :where [200 1 ?n]] #{["Alice"]}]
                                  ['[:find ?a :where [200 :aid ?a] (or [200 ?a "Alice"] [300 ?a "Bob"])] #{[1]}]]))))))
 
+(deftest-async wide-pulls
+  (let [selector '[[:name :as :title] :db/id (limit :tags 2) (default :age 42)
+                   {:friend [:name]} {:_friend [:name]} :enabled :a :b :c :d :e :f :g :z]
+        db (d/db-with (graph) [{:db/id 1 :enabled false :private "omit"}
+                               {:db/id 6 :tags (mapv str (range 100)) :z "last"}])
+        ada {:db/id 1 :title "Ada" :age 42 :tags ["a" "b"] :enabled false
+             :friend [{:name "Beth"} {:name "Charles"}] :_friend [{:name "Beth"}]}]
+    ;; The middle entity exceeds the probe. Its late attribute must still
+    ;; appear, and no entity can supply a value to the next one.
+    (is (true? (<! (check-reads db
+                                [[{:selector selector :eids [1 6 3 1]}
+                                  [ada {:db/id 6 :age 42 :tags ["0" "1"] :z "last"}
+                                   {:db/id 3 :title "Charles" :age 42 :_friend [{:name "Ada"}]} ada]]
+                                 [{:selector (vec (cons :db/id (map #(keyword (str "missing" %)) (range 15)))) :eid 999}
+                                  nil]]))))))
+
 (deftest-async pull-reads
   (is (true? (<! (check-reads
                   (graph)
