@@ -11,7 +11,13 @@
    from its actual storage, and the result is compared with the root
    that was hashed into the commit-id (layer-2: catches bytes-level
    tampering on a secondary's external storage that doesn't change the
-   datahike commit itself)."
+   datahike commit itself).
+
+   Not covered: the separator keys of an index's branch nodes. A node's hash
+   covers its children's addresses and its buffered changes, but not the keys
+   that decide which child a lookup goes to. If someone changes one in the
+   store, no datom is altered, but lookups can miss datoms, and the audit
+   does not report it. Datahike 0.9 will hash the whole node."
   (:require [datahike.db.utils :as dbu]
             [datahike.index.audit :as idx-audit]
             [datahike.writing :as dw]

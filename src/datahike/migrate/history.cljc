@@ -38,7 +38,8 @@
    Verified against a database exercising card-one overwrite, card-many
    add/retract, retract-then-reassert of the same value, `retractEntity`, refs to
    retracted entities, schema added mid-history, and `:db/noHistory` — plus
-   randomised histories. See `datahike.test.migrate-history-test`.")
+   randomised histories. See `datahike.test.migrate-history-test`."
+  (:require [datahike.datom :as dd]))
 
 (defn- tx-order
   "Sort key: transaction, entity, attribute, value, then op with RETRACTION
@@ -79,6 +80,14 @@
           #{}
           (sort-by tx-order history-records)))
 
+(defn same-value?
+  "Whether the index takes `v` and `w` for one value."
+  [v w]
+  (try (zero? (dd/compare-value v w))
+       ;; values a comparator cannot order (hash-equal maps under
+       ;; `:db.type/any`) are not the same value
+       (catch #?(:clj Exception :cljs :default) _ false)))
+
 (defn- eav-runs
   "Group records sorted by `[e a v t]` into consecutive runs sharing `[e a v]`.
 
@@ -87,10 +96,17 @@
    question about the LAST record of a run and nothing else. Memory is one run,
    not a set of every live datom.
 
-   `partition-by` rather than a hand-rolled `take-while`/`drop`, which walks each
-   run twice."
+   Values are told apart as the index does: `=` compares byte arrays by
+   identity, and a retraction would start a run of its own."
   [sorted-records]
-  (partition-by (fn [r] [(nth r 0) (nth r 1) (nth r 2)]) sorted-records))
+  (lazy-seq
+   (when-let [[r & more :as records] (seq sorted-records)]
+     (let [[e a v] r
+           run (cons r (take-while (fn [x]
+                                     (and (= e (nth x 0)) (= a (nth x 1))
+                                          (same-value? v (nth x 2))))
+                                   more))]
+       (cons run (eav-runs (lazy-seq (drop (count run) records))))))))
 
 (defn current-from-eavt-sorted
   "STREAMING currentness: given records sorted by `[e a v t]`, return a lazy seq

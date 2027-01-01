@@ -651,8 +651,10 @@
   (case index
     :eavt [(datom (or resolved-e e0) resolved-a nil tx0)
            (datom (or resolved-e emax) resolved-a nil txmax)]
-    :aevt [(datom e0 resolved-a nil tx0)
-           (datom emax resolved-a nil txmax)]
+    ;; the entity is known where the plan had a variable that `:in` binds
+    :aevt (let [e (when (and resolved-a resolved-e (<= e0 resolved-e emax)) resolved-e)]
+            [(datom (or e e0) resolved-a nil tx0)
+             (datom (or e emax) resolved-a nil txmax)])
     :avet (let [v (get clause 2)
                 literal (when-not (symbol? v) v)
                 ;; A pushed (= ?v false) has two real endpoints.

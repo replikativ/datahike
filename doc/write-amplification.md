@@ -72,7 +72,9 @@ project the buffered diffs back onto the durable nodes as they are loaded.
   with `:allow-unsafe-config`).
 - **Works with `:crypto-hash?`.** A node's content address folds in its buffered
   diffs, so the merkle audit (`datahike.audit/verify-chain`) detects a tampered
-  buffered diff like any other content change. The content hash is
+  buffered diff like any other content change. It does not cover the separator
+  keys of branch nodes: a changed one can make lookups miss datoms without a
+  finding. Datahike 0.9 will hash the whole node. The content hash is
   representation-dependent by design: the same logical data hashes differently
   under different `:diff-buf-size` settings.
 - **Reader requirement.** The on-disk format needs persistent-sorted-set ≥
