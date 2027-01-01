@@ -180,7 +180,8 @@
     (is (identical? changed irrelevant))
     (is (not (identical? changed reverted)))
     (is (not (identical? initial reverted)))
-    (is (identical? reverted (deps/token after ::catalog)))
+    ;; Netting restores the original assertion after the last callback.
+    (is (not (identical? reverted (deps/token after ::catalog))))
     (is (true? (deps/valid? initial db ::catalog)))))
 
 (deftest enrollment-merges-removes-and-replaces-slots
@@ -369,3 +370,96 @@
            (when-let [conn @open-conn] (d/release conn))
            (when (d/database-exists? config) (d/delete-database config))
            (java.nio.file.Files/deleteIfExists directory))))))
+
+(deftest entity-tokens-certify-only-the-selected-row
+  (doseq [refs? [false true]]
+    (let [spec {:entity-namespaces #{"catalog"} :attributes #{:meta/flag}}
+          db (apply-tx (fixture-db refs?) [] {:track-dependencies {::rows spec}})
+          token #(deps/token % ::rows spec)
+          prior (token db)
+          left (apply-tx db [[:db/add 10000 :catalog/value 2]])
+          right (apply-tx db [[:db/add 10001 :catalog/value 3]])
+          both (apply-tx left [[:db/add 10001 :catalog/value 4]])]
+      (is (some? prior))
+      (is (deps/unchanged-entity? prior prior 10000))
+      (is (not (deps/valid? prior left ::rows spec)))
+      (is (nil? (deps/token db ::rows (dissoc spec :entity-namespaces))))
+      (is (deps/unchanged-entity? prior (token left) 10001))
+      (is (deps/unchanged-entity? prior (token right) 10000))
+      (is (not (deps/unchanged-entity? prior (token left) 10000)))
+      (is (not (deps/unchanged-entity? prior (token right) 10001)))
+      (doseq [eid [10000 10001]]
+        (is (not (deps/unchanged-entity? (token left) (token right) eid)))
+        (is (not (deps/unchanged-entity? prior (token both) eid))))
+      (is (deps/unchanged-entity? prior (token both) 10002))
+      ;; A collision causes a miss even though 10128 was untouched.
+      (is (not (deps/unchanged-entity? prior (token left) 10128)))
+      (is (not (deps/unchanged-entity? nil nil 10000)))
+      (is (not (deps/unchanged-entity? prior prior nil)))
+      (doseq [change [[:db/retract 10000 :catalog/value 0]
+                      [:db/retractEntity 10000]
+                      [:db/purge 10000 :catalog/value 0]]]
+        (is (not (deps/unchanged-entity? prior (token (apply-tx db [change])) 10000))))
+      (doseq [other [(apply-tx db [[:db/add 10000 :meta/flag 1]])
+                     (apply-tx db [{:db/ident :new/attr :db/valueType :db.type/long
+                                    :db/cardinality :db.cardinality/one}])
+                     (apply-tx (fixture-db refs?) [] {:track-dependencies {::rows spec}})
+                     (apply-tx db [] {:track-dependencies {::rows nil}})
+                     (d/history db)]]
+        (is (not (deps/unchanged-entity? prior (token other) 10001)))))))
+
+(deftest ordinary-dependencies-take-priority-over-entity-local-ones
+  (let [spec {:entity-namespaces #{"catalog"} :namespaces #{"catalog"}}
+        db (apply-tx (fixture-db) [] {:track-dependencies {::both spec}})
+        changed (apply-tx db [[:db/add 10000 :catalog/value 1]])]
+    (is (not (deps/unchanged-entity? (deps/token db ::both) (deps/token changed ::both) 10001)))))
+
+(deftest entity-tracking-in-import-and-exclusions
+  (let [spec {:entity-namespaces #{"catalog"} :exclude-attributes #{:catalog/value}
+              :namespaces #{"meta"}}
+        db (apply-tx (fixture-db) [] {:track-dependencies {::rows spec ::plain selector}})
+        imported (fn [a] (:db-after (dc/load-entities-with db [[20000 a 9 (inc (:max-tx db)) true]] nil)))
+        plain (deps/token db ::plain)
+        token #(deps/token % ::rows spec)]
+    (is (not (deps/unchanged-entity? plain plain 20000)))
+    (is (deps/valid? (token db) (imported :catalog/value) ::rows spec))
+    (is (not (deps/unchanged-entity? (token db) (token (imported :meta/flag)) 10000)))
+    (let [tracked (apply-tx db [] {:track-dependencies {::rows {:entity-namespaces #{"catalog"}}}})
+          after (:db-after (dc/load-entities-with tracked [[20000 :catalog/value 9 (inc (:max-tx tracked)) true]] nil))
+          ;; Import remaps source IDs. Check the entity in the destination.
+          eid (d/q '[:find ?e . :where [?e :catalog/value 9]] after)]
+      (is (integer? eid))
+      (is (not (deps/unchanged-entity? (deps/token tracked ::rows) (deps/token after ::rows) eid)))
+      (is (deps/unchanged-entity? (deps/token tracked ::rows) (deps/token after ::rows) (inc eid))))))
+
+(deftest netting-invalidates-intermediate-row-certificates
+  (doseq [history? [false true]]
+    (let [spec {:entity-namespaces #{"catalog"}}
+          db (apply-tx (dc/empty-db {} {:schema-flexibility :read :keep-history? history?
+                                        :attribute-refs? false})
+                       [[:db/add 10000 :catalog/value 1]] {:track-dependencies {::rows spec}})
+          observe (fn [db]
+                    (let [d (first (d/datoms db :eavt 10000 :catalog/value))]
+                      [(deps/token db ::rows spec) (:tx d) (:v d)]))
+          intermediate (atom nil)
+          after (apply-tx db [[:db/add 10000 :catalog/value 2]
+                              [:db/add 10000 :catalog/value 1.0]
+                              [:db.fn/call (fn [db] (reset! intermediate (observe db)) [])]])
+          [token tx value] @intermediate
+          [final-token final-tx final-value] (observe after)]
+      (is (= 1.0 value))
+      (is (= 1 final-value))
+      (is (not= tx final-tx))
+      (is (not (deps/unchanged-entity? token final-token 10000)))
+      (is (deps/unchanged-entity? token final-token 10001)))))
+
+(deftest selector-membership-uses-value-equality
+  (let [spec {:entity-namespaces #{"catalog"} :exclude-attributes #{:other/value}}
+        by-name (sorted-set-by #(compare (name %1) (name %2)) :other/value)
+        enrolled (assoc spec :exclude-attributes by-name)
+        db (apply-tx (fixture-db) [] {:track-dependencies {::rows enrolled}})
+        after (apply-tx db [[:db/add 10000 :catalog/value 2]])
+        token (deps/token db ::rows spec)]
+    (is (some? token))
+    (is (nil? (deps/token db ::rows (assoc spec :exclude-attributes #{:catalog/value}))))
+    (is (not (deps/unchanged-entity? token (deps/token after ::rows spec) 10000)))))

@@ -40,6 +40,40 @@ filters, joins, or ordering. Tracking a namespace also tracks new attributes in
 that namespace. Selecting `"db"` includes `:db/txInstant`, which normally changes
 on every transaction.
 
+## Reusing individual rows
+
+For a projection over many independent entities, use `:entity-namespaces`
+for attributes read from one entity at a time. Keep attributes of joined
+entities and other shared inputs in the ordinary selectors. For example,
+a page of products can depend on the product itself and any tax change.
+
+```clojure
+(def rows {:entity-namespaces #{"product"} :namespaces #{"tax"}})
+;; Enroll {::rows rows} as above. Capture one checked token per snapshot.
+(def before (deps/token old-db ::rows rows))
+(def after  (deps/token new-db ::rows rows))
+
+;; After selecting products again at new-db, decide for each numeric eid.
+(if (and (contains? old-products eid)
+         (deps/unchanged-entity? before after eid))
+  (get old-products eid)
+  (d/pull new-db [:product/name :product/price] eid))
+```
+
+A mutation in either namespace invalidates the whole-group token. A tax
+change also invalidates every row. A product change invalidates that entity
+and may invalidate others in the same bucket. Each enrolled selector with
+entity dependencies uses a persistent vector of 128 identities, regardless
+of database size. A collision costs an extra read. Ordinary selectors take
+precedence on overlap, and exclusions still win. Missing tokens and selectors
+without entity dependencies never validate an individual row.
+
+Recompute membership, ordering, reverse references and aggregates at the
+new snapshot. Checking one entity says nothing about other entities in
+the same namespace, even when a reference connects them.
+
+## Lifetime and limits
+
 Named groups belong to each immutable DB value. Ordinary transactions inherit
 them; a matching mutation replaces that group's token before any subsequent
 transaction function runs. Intermediate transaction values therefore get their

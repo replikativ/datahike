@@ -668,6 +668,10 @@
     (dd/datom (.-e datom) (.-a datom) (secondary-only-hash (.-v datom)) (.-tx datom) (datom-added datom))
     datom))
 
+(defn- schema-datom? [a-ident]
+  (or (ds/schema-attr? a-ident) (ds/entity-spec-attr? a-ident)
+      (ds/secondary-index-attr? a-ident)))
+
 (defn- with-datom
   "`removing`, for a retraction, is the current datom it removes when the
    caller has already looked it up (see `transact-report`).
@@ -686,8 +690,7 @@
     (pa/await (validate-datom db datom #?@(:cljs [opts])))
     (let [{a-ident :ident} (dbu/attr-info db (.-a datom) :error-on-missing)
           indexing? (dbu/indexing? db a-ident)
-          schema? (or (ds/schema-attr? a-ident) (ds/entity-spec-attr? a-ident)
-                      (ds/secondary-index-attr? a-ident))
+          schema? (schema-datom? a-ident)
           keep-history? (and (dbi/-keep-history? db)
                              (or as-given? (not (dbu/no-history? db a-ident))))
           op-count (:op-count db)
@@ -705,7 +708,7 @@
           (assert-secondary-only-storable! db a-ident datom sec-idx-idents)))
       (if (datom-added datom)
         (cond-> db
-          true (tracking/changed a-ident schema?)
+          true (tracking/changed a-ident schema? datom)
           true (write-index :eavt di/-insert opts prim :eavt op-count)
           (effects/enabled? db) (effects/emit a-ident :current :insert prim nil)
           true (write-index :aevt di/-insert opts prim :aevt op-count)
@@ -720,7 +723,7 @@
                                     (first (dbi/search db [(.-e prim) (.-a prim) (.-v prim)]))
                                     removing-known)]
           (cond-> db
-            true (tracking/changed a-ident schema?)
+            true (tracking/changed a-ident schema? datom)
             true (write-index :eavt di/-remove opts removing :eavt op-count)
             (effects/enabled? db) (effects/emit a-ident :current :remove removing nil)
             true (write-index :aevt di/-remove opts removing :aevt op-count)
@@ -830,7 +833,7 @@
           (assert-secondary-only-transactional! db a-ident datom sec-idx-idents)
           (assert-secondary-only-storable! db a-ident datom sec-idx-idents)))
       (cond-> db
-        true (tracking/changed a-ident (or schema? (ds/entity-spec-attr? a-ident)))
+        true (tracking/changed a-ident (or schema? (ds/entity-spec-attr? a-ident)) datom)
 
         keep-history? (write-index :temporal-eavt di/-temporal-upsert opts prim :eavt op-count old-datom)
         (and keep-history? (effects/enabled? db)) (effects/emit a-ident :temporal :temporal-upsert prim old-datom)
@@ -1503,8 +1506,7 @@
          op-count (:op-count db)
          has-secondary? (seq (get-in db [:rschema :db.secondary/index a-ident]))]
      (cond-> db
-       (or current? history?) (tracking/changed a-ident (or schema?
-                                                            (ds/secondary-index-attr? a-ident)))
+       (or current? history?) (tracking/changed a-ident (or schema? (ds/secondary-index-attr? a-ident)) datom)
        current? (write-index :eavt di/-remove opts current-datom :eavt op-count)
        (and current? (effects/enabled? db)) (effects/emit a-ident :current :remove current-datom nil)
        current? (write-index :aevt di/-remove opts current-datom :aevt op-count)
@@ -1581,6 +1583,10 @@
          db (if (and kept? (not restated?) (not= (datom-tx before) (datom-tx after)))
               (let [oc (:op-count db) oc' (inc oc)]
                 (cond-> db
+                  ;; A transaction function may have cached the intermediate
+                  ;; assertion. Restoring the earlier datom changes its tx and
+                  ;; can change the value representation as well.
+                  true (tracking/changed a-ident (schema-datom? a-ident) after)
                   true (-> (write-index :eavt di/-remove opts after :eavt oc)
                            (write-index :eavt di/-insert opts before :eavt oc'))
                   (effects/enabled? db) (effects/emit a-ident :current :remove after nil)

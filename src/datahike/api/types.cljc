@@ -81,6 +81,7 @@
              [:maybe [:map {:closed true}
                       [:attributes {:optional true} [:set :keyword]]
                       [:namespaces {:optional true} [:set :string]]
+                      [:entity-namespaces {:optional true} [:set :string]]
                       [:namespace-prefixes {:optional true} [:set :string]]
                       [:exclude-attributes {:optional true} [:set :keyword]]]]]]]])
 
