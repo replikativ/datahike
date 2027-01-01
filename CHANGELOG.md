@@ -6,6 +6,10 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **A database with `:fuse-index-roots?` can be sent to another process** — over Kabel it
+  arrived without the index roots that are kept in the commit record, and reading it
+  failed with "Node not found in storage". They are sent along now, which makes such
+  messages larger. (0.8.NNNN, [#1356])
 - **History of one entity reads only that entity** — a query over `d/history`, `d/as-of`
   or `d/since` with its entity passed through `:in`, such as
   `[:find ?v ?t :in $ ?e :where [?e :name ?v ?t]]`, read the whole attribute for every

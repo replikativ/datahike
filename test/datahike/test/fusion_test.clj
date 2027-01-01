@@ -5,9 +5,12 @@
    history), GC over fused records, crypto-hash audit, and connect-time
    adoption of the stored flag."
   (:require [datahike.api :as d]
+            [boring.core :as boring]
             [datahike.audit :as audit]
+            [datahike.cbor :as cbor]
             [datahike.gc :as gc]
             [datahike.index.interface :as di]
+            [datahike.writing :as dw]
             [konserve.core :as k]
             [superv.async :refer [<?? S]]
             [clojure.test :refer [deftest is testing]])
@@ -61,6 +64,32 @@
       ;; at the default branching-factor every index is a single leaf root, so
       ;; fusion inlines the whole index: net growth = the commit-id record only
       (is (= 20 g-on) "single-leaf indexes fully inline: 1 object (the cid) per commit"))))
+
+(deftest a-database-sent-to-a-peer-brings-its-inlined-roots
+  (doseq [crypto? [false true]]
+    (let [cfg (mk-cfg "wire" {:fuse-index-roots? true :crypto-hash? crypto?
+                              :index-config {:branching-factor 16}})
+          _ (d/create-database cfg)
+          conn (d/connect cfg)
+          reg (cbor/registry)
+          _ (build! conn)
+          sent (boring/encode @conn {:registry reg})
+          report (boring/encode (d/transact conn [{:db/id 1 :n 7}]) {:registry reg})
+          ;; a later commit, so that no record holds the roots that were sent as its head
+          _ (d/transact conn [{:db/id 1 :n 8}])
+          _ (d/release conn)
+          peer (d/connect cfg)
+          store (:store @peer)]
+      (cbor/register-store! (:store cfg) store)
+      (try
+        (is (check-data (boring/decode sent {:registry reg})))
+        (let [{:keys [db-before db-after]} (boring/decode report {:registry reg})
+              n #(d/q '[:find ?n . :where [1 :n ?n]] (dw/stored->db % store))]
+          (is (= [1000 7] [(n db-before) (n db-after)])))
+        (finally
+          (cbor/unregister-store! (:store cfg))
+          (d/release peer)
+          (d/delete-database cfg))))))
 
 (deftest fusion-gc-and-crypto-audit
   (testing "GC walks fused records; crypto deep audit verifies the inlined root"
