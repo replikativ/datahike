@@ -36,7 +36,6 @@
      GC_OFFLINE_EVERY_MS   offline-periodic cadence (default 15000)
      GC_SAMPLE_MS          store-size sample cadence (default 2000)
      GC_DIFF_BUF           :index-config {:diff-buf-size N} (default 0)
-     GC_FUSION             :fuse-index-roots? (default false)
      GC_KEEP_HISTORY       :keep-history? (default false)
      GC_GRID               EDN map overriding {:commit-sizes [..] :shapes [..] :gcs [..]}
      GC_OUT                EDN results file (default /tmp/dh-gc-stress/results.edn)"
@@ -65,7 +64,6 @@
 (def offline-every-ms (env-long "GC_OFFLINE_EVERY_MS" 15000))
 (def sample-ms        (env-long "GC_SAMPLE_MS" 2000))
 (def diff-buf         (env-long "GC_DIFF_BUF" 0))
-(def fusion?          (env-bool "GC_FUSION" false))
 (def keep-history?    (env-bool "GC_KEEP_HISTORY" false))
 (def out-file         (or (System/getenv "GC_OUT") "/tmp/dh-gc-stress/results.edn"))
 
@@ -143,7 +141,6 @@
                        :schema-flexibility :write
                        :keep-history? keep-history?}
                 (pos? diff-buf)         (assoc :index-config {:diff-buf-size diff-buf})
-                fusion?                 (assoc :fuse-index-roots? true)
                 (= gc :online-commit)   (assoc :online-gc {:enabled? true
                                                            :grace-period-ms grace-ms}))]
     (println "== cell" label "==")
@@ -210,7 +207,7 @@
         (let [wall-s (/ (- (System/currentTimeMillis) t0) 1000.0)
               res {:cell cell
                    :label label
-                   :config {:diff-buf diff-buf :fusion fusion? :keep-history keep-history?
+                   :config {:diff-buf diff-buf :keep-history keep-history?
                             :cell-ms cell-ms :grace-ms grace-ms}
                    :txs @tx-count
                    :tx-per-s (/ @tx-count wall-s)
@@ -251,14 +248,14 @@
 (defn -main [& _]
   (io/make-parents out-file)
   (println "gc-stress grid:" grid)
-  (println "cell-ms" cell-ms "| grace-ms" grace-ms "| diff-buf" diff-buf "| fusion" fusion? "| keep-history" keep-history?)
+  (println "cell-ms" cell-ms "| grace-ms" grace-ms "| diff-buf" diff-buf "| keep-history" keep-history?)
   (let [cells (for [size (:commit-sizes grid)
                     shape (:shapes grid)
                     gc (:gcs grid)]
                 {:commit-size size :shape shape :gc gc})
         results (mapv run-cell cells)]
     (spit out-file (pr-str {:grid grid
-                            :config {:diff-buf diff-buf :fusion fusion?
+                            :config {:diff-buf diff-buf
                                      :keep-history keep-history? :cell-ms cell-ms
                                      :grace-ms grace-ms :bg-interval-ms bg-interval-ms
                                      :offline-every-ms offline-every-ms}

@@ -24,6 +24,7 @@
 (def -persistent! di/-persistent!)
 (def -mark di/-mark)
 (def -root-node di/-root-node)
+(def -held-root di/-held-root)
 (def -seed-root! di/-seed-root!)
 (def -warm! di/-warm!)
 

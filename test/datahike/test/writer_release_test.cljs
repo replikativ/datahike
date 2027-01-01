@@ -40,12 +40,12 @@
                                              ([config store opts] (release config store opts)))
                           w/commit! (fn
                                       ([db parents] (commit db parents))
-                                      ([db parents sync? cid rev]
+                                      ([db parents sync? cid rev flushed]
                                        (swap! commits inc)
                                        (a/go
                                          (a/put! started true)
                                          (<! resume)
-                                         (<! (commit db parents sync? cid rev)))))]
+                                         (<! (commit db parents sync? cid rev flushed)))))]
               (let [result (d/transact! conn [[:db/add 101 :amount 42]])]
                 (is (true? (first (a/alts! [started deadline]))))
                 (d/release conn true)

@@ -69,8 +69,8 @@
                                                  (if (= fault :batch) (hit!) (batch s kvs meta opts))))
                                 w/commit! (fn
                                             ([db parents] (commit db parents))
-                                            ([db parents sync? cid rev]
-                                             (if (= fault :result) (hit!) (commit db parents sync? cid rev))))]
+                                            ([db parents sync? cid rev flushed]
+                                             (if (= fault :result) (hit!) (commit db parents sync? cid rev flushed))))]
                     (let [reply (d/transact! conn tx)]
                       (a/alts! [reply (a/timeout 5000)])))]
               (is (= 1 @hits) "the injection reached the intended write")

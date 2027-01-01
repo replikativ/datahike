@@ -55,14 +55,16 @@
         stale (atom nil)]
     (fn
       ([db parents] (commit db parents))
-      ([db parents sync? cid rev]
+      ([db parents sync? cid rev flushed]
        (if (and (= id (get-in db [:config :store :id])) (compare-and-set! held? false true))
          (do
            (when (= 2 retries) (reset! stale rev))
            (a/put! drained [(values db) rev])
+           ;; transactions go on only once the indexes are flushed
+           (flushed db)
            (a/go
              (if (first (a/alts! [resume deadline]))
-               (<! (commit db parents sync? cid rev))
+               (<! (commit db parents sync? cid rev flushed))
                (ex-info "Peer did not publish" {}))))
          ;; Force one more real revision mismatch on the first replay.
          ;; A peer writes [0]. Only our replay contains both 0 and 1.
@@ -70,7 +72,7 @@
                repeat? (and old (= id (get-in db [:config :store :id]))
                             (= [0 1] (take 2 (values db)))
                             (compare-and-set! stale old nil))]
-           (commit db parents sync? cid (if repeat? old rev))))))))
+           (commit db parents sync? cid (if repeat? old rev) flushed)))))))
 
 (defn- compete [cfg retries drained resume deadline]
   (a/go

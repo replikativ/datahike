@@ -14,6 +14,7 @@
    format."
   (:require [clojure.core.async :as async]
             [clojure.edn :as edn]
+            [datahike.commit-delta :as delta]
             [datahike.constants :as c]
             [datahike.datom :as dd]
             [datahike.db.utils :as du]
@@ -261,8 +262,8 @@
    (when set
      (let [root (.root set)
            addr (.-_address set)]
-       ;; an embedded root (`:fuse-index-roots?`) lives in the commit record
-       ;; and has no key of its own; its children are checked as usual
+       ;; the root of a commit between two checkpoints is worked out from its
+       ;; record and has no key of its own; its children are checked as usual
        (when (and addr (not embedded-root?) (nil? (.get cache addr))) (stored! addr))
        (subtree-digest (.-_storage set) root (or addr root) cache stored!)))))
 
@@ -321,17 +322,23 @@
 ;; Reading the store
 
 (defn record-sets
-  "The current and temporal EAVT of stored record `rec`, attached to
-   `store`'s storage as `datahike.writing/stored->db` attaches them (with a
-   fused root seeded), without restoring anything else."
-  [rec store]
-  (let [index (get-in rec [:config :index])
-        attach (fn [k root]
-                 (when k
-                   (cond-> (di/with-storage index k (:storage store))
-                     root (di/-seed-root! root))))]
-    {:eavt (attach (:eavt-key rec) (:eavt-root rec))
-     :temporal-eavt (attach (:temporal-eavt-key rec) (:temporal-eavt-root rec))}))
+  "The current and temporal EAVT of the stored record `rec`, attached to
+   `store`'s storage as `datahike.writing/stored->db` attaches them, without
+   restoring anything else. The `:seen` of `opts` saves reads when records of
+   one history are read one after the other, see `delta/resolve-roots`.
+   `:held` says which of the two have a root without a key in the store."
+  ([rec store] (record-sets rec store nil))
+  ([rec store {:keys [seen]}]
+   (let [index (get-in rec [:config :index])
+         rec (delta/resolve-roots store rec {:sync? true :seen seen})
+         attach (fn [k root]
+                  (when k
+                    (cond-> (di/with-storage index k (:storage store))
+                      root (di/-seed-root! root))))]
+     {:eavt (attach (:eavt-key rec) (:eavt-root rec))
+      :temporal-eavt (attach (:temporal-eavt-key rec) (:temporal-eavt-root rec))
+      :held (into #{} (keep (fn [[k root]] (when (get rec root) k)))
+                  {:eavt :eavt-root, :temporal-eavt :temporal-eavt-root})})))
 
 (defn record-schema-meta
   "A record's effective schema metadata, `{:schema :ident-ref-map}`, read as
@@ -900,7 +907,7 @@
    Returns `{:base i :rule kw :diff d}` with the difference to the base when
    rule 2 computed it. Rule 2 holds only the best difference so far and the
    one being computed; `canonical?` scores every candidate canonically."
-  [{:keys [^CommitIndex idx store fallbacks history?]} rec sets ps canonical?]
+  [{:keys [^CommitIndex idx store fallbacks history?] :as ctx} rec sets ps canonical?]
   (if (= 1 (alength ^ints ps))
     {:base (aget ^ints ps 0) :rule :only}
     (let [branch (get-in rec [:config :branch])
@@ -915,7 +922,7 @@
                                    (neg? (id-order (.uuid idx (:base a)) (.uuid idx (:base b))))))))
               best (reduce (fn [best p]
                              (let [prec (get recs p)
-                                   d (guarded-diff (record-sets prec store) sets history?
+                                   d (guarded-diff (record-sets prec store ctx) sets history?
                                                    (or canonical? (not (comparable-trees? prec rec))))
                                    cand {:base p :diff d :size (diff-size d)}]
                                (if (or (nil? best) (better? cand best)) cand best)))
@@ -971,7 +978,7 @@
    running digests: `{:d :run :match?}`, `:match?` when they equal `nodes`,
    the digests of the commit's own trees. A fast difference that throws is a
    mismatch, so that it is retried canonically."
-  [{:keys [store history? ^HashMap states ^CommitIndex idx fallbacks]} cid rec sets
+  [{:keys [store history? ^HashMap states ^CommitIndex idx fallbacks] :as ctx} cid rec sets
    {:keys [base diff]} nodes canonical?]
   (let [base-state (when base (.get states (int base)))
         base-rec (when base (read-record store fallbacks (.uuid idx base)))
@@ -981,7 +988,7 @@
         d (cond (nil? base) {:eavt {:added (:eavt sets) :removed []}
                              :temporal-eavt (when history? {:added (:temporal-eavt sets) :removed []})}
                 diff diff
-                :else (try (guarded-diff (record-sets base-rec store) sets history?
+                :else (try (guarded-diff (record-sets base-rec store ctx) sets history?
                                          (or canonical? (not (comparable-trees? base-rec rec))))
                            (catch Throwable e
                              (if (::fast-failed (ex-data e))
@@ -1043,16 +1050,16 @@
                 (fail! (str "commit " cid " vanished while the export ran "
                             "(a collection with a cutoff?). Export again.")
                        {:error :export/graph-commit-vanished :commit cid}))
-        sets (try (record-sets rec store)
+        sets (try (record-sets rec store ctx)
                   (catch Throwable e (unreadable! cid "the trees" e)))
         ps (exported-parents idx i)
         ;; review item 5: the independent digest from the commit's own nodes,
         ;; each node not seen before confirmed in the store itself
         stored! (if check-node-existence? (stored-check store cid) (fn [_] nil))
-        nodes (try {:eavt (node-digest (:eavt sets) cache stored! (some? (:eavt-root rec)))
+        nodes (try {:eavt (node-digest (:eavt sets) cache stored! (contains? (:held sets) :eavt))
                     :temporal-eavt (when history?
                                      (node-digest (:temporal-eavt sets) cache stored!
-                                                  (some? (:temporal-eavt-root rec))))}
+                                                  (contains? (:held sets) :temporal-eavt)))}
                    (catch Throwable e (unreadable! cid "a node" e)))
         [{:keys [base rule]} {:keys [d run]}] (the-difference ctx cid rec sets ps nodes)
         base-state (when base (.get states (int base)))
@@ -1299,7 +1306,7 @@
                   cache (node-cache (:node-cache-size opts))
                   ctx (merge (select-keys opts [:part-size :secondary-part-size :on-unreadable-secondary
                                                 :on-canonical-retry :check-node-existence?])
-                             {:idx idx :store store :fallbacks fallbacks :history? history?
+                             {:idx idx :store store :seen (atom nil) :fallbacks fallbacks :history? history?
                               :write! (:write! w) :states states
                               :cache cache :children children :report report
                               :verify-at (constantly false)})

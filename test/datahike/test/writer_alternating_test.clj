@@ -1258,7 +1258,7 @@
           (finally (d/release conn)))))))
 
 (deftest a-fenced-head-only-commit-does-not-issue-an-empty-multi-assoc
-  (testing "root fusion plus a disabled commit graph can leave only the fenced
+  (testing "a disabled commit graph can leave only the fenced
             branch head to write. A multi-key backend must receive that head as
             the separate conditional write, not an empty transaction before it
             (DynamoDB rejects an empty TransactWriteItems request)."
@@ -1266,7 +1266,6 @@
                      :id #uuid "a17e2a71-0000-0000-0000-000000000100"}
              :schema-flexibility :read
              :keep-history? false
-             :fuse-index-roots? true
              :commit-graph? false
              :writer {:backend :self :writer-ownership :shared}}
           original-multi-assoc k/multi-assoc]

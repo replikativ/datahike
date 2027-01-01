@@ -5,6 +5,7 @@
             [clojure.java.io :as io]
             [clojure.test :refer [deftest is testing use-fixtures]]
             [datahike.api :as d]
+            [datahike.commit-delta :as delta]
             [datahike.index.interface :as di]
             [datahike.store :as ds]
             [datahike.test.scratch :as scratch]
@@ -132,8 +133,10 @@
     (with-conn [conn cfg]
       (d/transact conn [{:db/ident :n :db/valueType :db.type/long :db/cardinality :db.cardinality/one}])
       (d/transact conn (mapv (fn [n] {:n n}) (range 2000)))
-      (d/transact conn [[:db/retract (:e (first (d/datoms @conn :eavt))) :n]
-                        [:db/retractEntity (:e (nth (d/datoms @conn :aevt :n) 7))]])
+      ;; a checkpoint, so that all rows are in nodes
+      (with-redefs [delta/max-commits 1]
+        (d/transact conn [[:db/retract (:e (first (d/datoms @conn :eavt))) :n]
+                          [:db/retractEntity (:e (nth (d/datoms @conn :aevt :n) 7))]]))
       (let [datoms #(set (map (juxt :e :a :v :tx :added) %))
             expected (into (datoms (d/datoms @conn :eavt)) (datoms (d/datoms (d/history @conn) :eavt)))
             store (ks/connect-store (:store cfg) {:sync? true})]
@@ -154,7 +157,7 @@
 
 (deftest nodes-with-other-settings-survive
   (doseq [[what cfg] {"small nodes, buffered writes" (config :index-config {:branching-factor 8 :diff-buf-size 16})
-                      "roots in the head" (config :fuse-index-roots? true)
+                      "without commit records" (config :commit-graph? false)
                       "salted addresses" (config :crypto-hash? true)
                       "attribute ids" (config :attribute-refs? true)}]
     (testing what

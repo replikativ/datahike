@@ -9,6 +9,7 @@
    what is read stays cached.)"
   (:require [clojure.test :refer [deftest is testing]]
             [datahike.api :as d]
+            [datahike.commit-delta :as delta]
             [datahike.store :as ds]
             [datahike.migrate.fs :as fs]
             [konserve.core :as k]
@@ -121,12 +122,15 @@
       (ks/delete-store (get-in c [:store :frontend-config]))
       (let [conn (d/connect c)
             {:keys [frontend-store backend-store]} (:store @conn)
-            head (k/get backend-store :main nil {:sync? true})]
+            ;; its indexes cannot be compared as sets: the record holds changes to their roots
+            read-head #(some-> (k/get % :main nil {:sync? true})
+                               (as-> head (apply dissoc head (keys delta/index->root))))
+            head (read-head backend-store)]
         (try
           (k/dissoc frontend-store :main {:sync? true})
           (<?? S (d/gc-storage conn (java.util.Date.)))
           (Thread/sleep 200)
-          (is (contains? #{nil head} (k/get frontend-store :main nil {:sync? true}))
+          (is (contains? #{nil head} (read-head frontend-store))
               "the frontend holds the whole branch head or nothing")
           (finally (d/release conn))))
       (let [conn (d/connect c)]

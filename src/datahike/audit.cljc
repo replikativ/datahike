@@ -12,7 +12,8 @@
    that was hashed into the commit-id (layer-2: catches bytes-level
    tampering on a secondary's external storage that doesn't change the
    datahike commit itself)."
-  (:require [datahike.db.utils :as dbu]
+  (:require [datahike.commit-delta :as delta]
+            [datahike.db.utils :as dbu]
             [datahike.index.audit :as idx-audit]
             [datahike.index.interface :as di]
             [datahike.writing :as dw]
@@ -85,9 +86,8 @@
    so this function only dispatches on :status."
   [db stored-head]
   (let [stored-roots (:merkle-roots stored-head)
-        ;; The indexes the record names, with the roots it inlines (root fusion): those
-        ;; have no object of their own, and the ones of an open connection are not what
-        ;; is stored.
+        ;; The indexes the record names, with the roots it holds itself: those have no
+        ;; object of their own, and the ones of an open connection are not what is stored.
         index (fn [idx-key root-key]
                 (cond-> (di/with-storage (get-in stored-head [:config :index])
                           (get stored-head idx-key)
@@ -200,7 +200,7 @@
                         deep (when deep?
                                (let [head-stored (<?- (k/get store head nil {:sync? sync?}))]
                                  (when head-stored
-                                   (deep-verify-head db head-stored))))
+                                   (deep-verify-head db (<?- (delta/resolve-roots store head-stored {:sync? sync?}))))))
                         base-status (cond (seq mism) :mismatch
                                           (seq miss) :incomplete
                                           adv        :advisory

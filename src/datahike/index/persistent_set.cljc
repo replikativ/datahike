@@ -18,6 +18,7 @@
             [boring.core :as boring]
             [org.replikativ.persistent-sorted-set.impl.nodes :as pss-nodes]
             [datahike.cbor.nodes :as cbor-nodes]
+            [datahike.commit-delta :as delta]
             [datahike.constants :refer [tx0 txmax]]
             [datahike.index.audit :as audit :refer [IAuditable]]
             [datahike.index.interface :as di :refer [IIndex]]
@@ -260,6 +261,17 @@
 
 (declare durable-store)
 
+(defn- address-of [pset]
+  #?(:clj (.-_address ^PersistentSortedSet pset) :cljs (.-address ^BTSet pset)))
+
+(defn- pending-of [pset]
+  (:pending-writes #?(:clj (.-_storage ^PersistentSortedSet pset) :cljs (.-storage ^BTSet pset))))
+
+(defn- held-root [pset]
+  (let [root #?(:clj (.-_root ^PersistentSortedSet pset) :cljs (.-root ^BTSet pset))]
+    (when #?(:clj (instance? ANode root) :cljs (some? root))
+      root)))
+
 (defn- stored-child-addresses
   "The child addresses a STORED node names: its durable anchors. Never its
    resident children, which under :diff-buf-size are the writer's newer
@@ -281,17 +293,13 @@
    connection's node cache, and following the addresses it was stored with.
    A cold read of the root projects buffered slots from exactly these anchors,
    so this is the set a cold read needs. Leaves are named, not read."
-  [store root-address inline-root]
-  (loop [pending [[root-address inline-root]] acc (transient #{})]
+  [store root-address root]
+  (loop [pending [[root-address root]] acc (transient #{})]
     (if-let [[address node] (peek pending)]
       (let [pending (pop pending)]
         (if (contains? acc address)
           (recur pending acc)
-          (let [node (if (fn? node)
-                       ;; The root: stored under its address, or fused inline
-                       ;; into the commit record (then only the seeded copy has it).
-                       (or (k/get store address nil {:sync? true}) (node))
-                       (k/get store address nil {:sync? true}))
+          (let [node (or node (k/get store address nil {:sync? true}))
                 {:keys [level children]} (stored-child-addresses node address)
                 acc (conj! acc address)]
             (if (= 1 level)
@@ -310,7 +318,7 @@
       (throw (ex-info "Index needs to be properly flushed before marking."
                       {:type :flush-before-marking})))
     (if-let [store (durable-store storage)]
-      (durable-walk store address #?(:clj #(.root ^PersistentSortedSet pset) :cljs #(.-root pset)))
+      (durable-walk store address (held-root pset))
       (let [addresses (atom #{})]
         (psset/walk-addresses pset (fn [address] (swap! addresses conj address)))
         @addresses))))
@@ -321,23 +329,68 @@
     :aevt dd/cmp-datoms-aevt-replace
     :avet dd/cmp-datoms-av-only))
 
-(defn- keep-salted-root!
-  "`pset`, just stored. With :crypto-hash? the storage keeps salted copies of the nodes
-   (see `CachedStorage`) and the set its own; the root that root fusion inlines into the
-   commit record has to be the stored one. Without a new root there is nothing to do: the
-   set has the stored one already."
-  [^PersistentSortedSet pset]
-  (let [storage #?(:clj (.-_storage pset) :cljs (.-storage pset))
-        {:keys [crypto-hash? fuse-index-roots?]} (:config storage)]
-    (when (and crypto-hash? fuse-index-roots?)
-      (let [address #?(:clj (.-_address pset) :cljs (.-address pset))]
-        ;; From the end, where a flush leaves its root; a flush of another version through
-        ;; the same storage can have added to the queue, or emptied it.
-        (when-let [node (or (some (fn [[a node]] (when (= a address) node))
-                                  (rseq @(:pending-writes storage)))
-                            (wrapped/lookup (:cache storage) address))]
-          (di/-seed-root! pset node))))
-    pset))
+(defn- queued
+  "The node the queue of writes has for the root that `pset` stored just now. With
+   :crypto-hash? the storage queues a salted copy, see `CachedStorage`: only that one
+   belongs to the address."
+  [pset kvs]
+  (let [address (address-of pset)]
+    ;; from the end, where a flush leaves its root
+    (or (some (fn [[a node]] (when (= a address) node)) (rseq kvs))
+        (throw (ex-info "The root of a flushed index is not in the queue of writes."
+                        {:type :datahike/flushed-root-missing :address address})))))
+
+(defn- hold-root!
+  "Takes the root that `pset` stored just now out of the queue of writes, and has `pset`
+   hold it."
+  [pset]
+  (let [address    (address-of pset)
+        [before _] (swap-vals! (pending-of pset)
+                               (fn [kvs]
+                                 (if (= address (first (peek kvs)))
+                                   (pop kvs)
+                                   (into [] (remove #(= address (first %))) kvs))))]
+    (di/-seed-root! pset (queued pset before))))
+
+(defn- stored!
+  "`pset`, whose root was queued just now. On the JVM it does not hold its root any more, on
+   ClojureScript it does, and that has to be the one that is stored."
+  [pset]
+  #?(:clj pset
+     :cljs (di/-seed-root! pset (queued pset @(pending-of pset)))))
+
+(defn- flush-index
+  "See `di/-flush`."
+  [pset {:keys [root-buffer durable-roots] :as opts}]
+  (let [sync? (not (false? (:sync? opts)))
+        #?@(:cljs [io {:sync? sync?}])]
+    (async+sync
+     sync?
+     (cond
+       root-buffer
+       (do (when (nil? (address-of pset))
+             #?(:clj  (psset/store pset {:root-buffer root-buffer})
+                :cljs (pa/await (psset/store pset (assoc io :root-buffer root-buffer))))
+             (hold-root! pset))
+           pset)
+
+       (nil? (address-of pset))
+       (do #?(:clj  (psset/store pset {:root-buffer 0})
+              :cljs (pa/await (psset/store pset (assoc io :root-buffer 0))))
+           (stored! pset))
+
+       ;; Stored, and its root can be read again.
+       (or (contains? durable-roots (address-of pset)) (nil? (held-root pset)))
+       pset
+
+       :else
+       (let [settled #?(:clj (psset/unbuffer pset) :cljs (pa/await (psset/unbuffer pset io)))]
+         (if (identical? settled pset)
+           (do (swap! (pending-of pset) conj [(address-of pset) (held-root pset)])
+               pset)
+           (do #?(:clj  (psset/store settled {:root-buffer 0})
+                  :cljs (pa/await (psset/store settled (assoc io :root-buffer 0))))
+               (stored! settled))))))))
 
 ;; BTSet implements both arities on its prototype. ^not-native lets CLJS
 ;; call the options arity directly without a second protocol dispatch.
@@ -403,14 +456,8 @@
     ([pset datom index-type _op-count #?@(:cljs [opts])]
      (remove-datom pset datom index-type #?@(:cljs [opts]))))
   (-flush
-    ([^PersistentSortedSet pset _]
-     (psset/store pset)
-     (keep-salted-root! pset))
-    #?(:cljs
-       ([pset _ opts]
-        (async+sync (not (false? (:sync? opts)))
-                    (do (pa/await (psset/store pset opts))
-                        (keep-salted-root! pset))))))
+    ([pset _] (flush-index pset nil))
+    ([pset _ opts] (flush-index pset opts)))
   (-transient [^PersistentSortedSet pset]
     (transient pset))
   (-persistent! [^PersistentSortedSet pset]
@@ -426,28 +473,15 @@
                        (assoc opts :cmp (slice-comparator-constructor index-type (:from opts) (:to opts)))
                        opts)))
   (-root-node [^PersistentSortedSet pset]
-    ;; In-memory top node; populated after -flush set the root/address.
-    ;;
-    ;; The two arms are NOT equivalent, and the difference is now reachable.
-    ;; `.root` on the JVM is the method, which lazily restores from the stored
-    ;; address; `.-root` on ClojureScript is the raw field, which is nil for an
-    ;; ADDRESS-ROOTED set — exactly what `init-index-sorted` produces, since a
-    ;; streaming build stores each node as it fills and keeps only the root
-    ;; address.
-    ;;
-    ;; The consequence is bounded: the only caller is root fusion
-    ;; (`writing/fused-roots`), and the restore side is presence-based
-    ;; (`cond-> ... root (-seed-root! root)`). An address-rooted set comes from a
-    ;; streaming build, which wrote its root, so a nil here costs one storage
-    ;; read for the root and nothing else. Deliberately NOT "fixed" by
-    ;; restoring here: on ClojureScript a sync restore can raise
-    ;; :storage/sync-read-unavailable, which would turn a graceful loss of an
-    ;; optimisation into a failed commit.
+    ;; The two arms are not equivalent: `.root` on the JVM restores a root that is not in
+    ;; memory, the field on ClojureScript is nil then. Not restored there, because a
+    ;; synchronous read can raise :storage/sync-read-unavailable.
     #?(:clj  (.root pset)
        :cljs (.-root pset)))
+  (-held-root [pset]
+    (when (address-of pset) (held-root pset)))
   (-seed-root! [^PersistentSortedSet pset root-node]
-    ;; Install an inlined (fused) root so root() returns it without a
-    ;; storage round-trip; deeper children stay lazy via the set's storage.
+    ;; root() returns it without a read; deeper children stay lazy via the set's storage.
     #?(:clj  (set! (.-_root pset) root-node)
        :cljs (set! (.-root pset) root-node))
     pset))
@@ -472,7 +506,7 @@
    included. An address names a node's content, its children by address, so the root address
    covers the tree.
 
-   The salt is random, so no two writes share an address and none returns: root fusion and
+   The salt is random, so no two writes share an address and none returns: commit records and
    the collectors treat these addresses like any other. The same content in another store, or
    written twice, has another address.
 
@@ -518,9 +552,8 @@
         (walk-pss-node! store node address verified errors)))))
 
 (defn- walk-pss-node!
-  "Like walk-pss-address! but for a node already in hand — used for a FUSED
-   root, which is inlined in the db-record and therefore not a separate
-   konserve object. Recomputes the node's address (`salted-address`), confirms
+  "Like walk-pss-address! but for a node already in hand, such as a root that
+   a commit record holds as a change (`datahike.commit-delta`). Recomputes the node's address (`salted-address`), confirms
    it equals `address`, and recurses into its children (which ARE separate
    objects) via walk-pss-address!."
   [store node address verified errors]
@@ -573,12 +606,11 @@
         :else
         (let [verified  (atom #{})
               errors    (atom [])
-              ;; Fused root (root fusion): inlined in the db-record, not a
-              ;; separate konserve object — a direct store read returns nil.
-              ;; Verify the seeded in-memory root instead (recomputing its
-              ;; content hash still detects db-record tampering of the root
-              ;; on a cold connection), then recurse children (separate
-              ;; objects) as usual.
+              ;; A root that a commit record holds as a change has no object of
+              ;; its own: a direct store read returns nil. Verify the one seeded
+              ;; from the record instead (its hash detects a record that was
+              ;; tampered with), then recurse children (separate objects) as
+              ;; usual.
               root-node (or (k/get store address nil {:sync? true})
                             #?(:clj (.root ^PersistentSortedSet pset) :cljs (.-root pset)))]
           (if (nil? root-node)
@@ -619,7 +651,7 @@
     (swap! stats update :writes inc)
     (let [crypto-hash? (:crypto-hash? config)
           ;; The salt stays with the stored node: one read back is written again by a
-          ;; replica or inlined into a commit, and has to keep the address it has.
+          ;; replica or made from a commit record, and has to keep the address it has.
           node (if crypto-hash? (pss-nodes/with-salt node (random-uuid)) node)
           ;; An address that covers the content cannot be reused for another node.
           reused (when-not crypto-hash? (freelist-pop! freelist))
@@ -870,7 +902,8 @@
       (let [storage (or (:storage store) (create-storage store config))]
         (reset! storage-atom storage)
         (assoc store :storage storage :datahike/store-id store-id
-               :datahike/branching-factor bf :datahike/diff-buf-size dbs))
+               :datahike/branching-factor bf :datahike/diff-buf-size dbs
+               delta/states-key (delta/new-states)))
 
       ;; Values are CBOR; `datahike.cbor.nodes` holds the form of a node. The
       ;; circular storage↔store reference is broken by
@@ -894,7 +927,8 @@
             storage (or (:storage store) (create-storage store config))]
         (reset! storage-cell storage)
         (assoc store :storage storage :datahike/store-id store-id
-               :datahike/branching-factor bf :datahike/diff-buf-size dbs)))))
+               :datahike/branching-factor bf :datahike/diff-buf-size dbs
+               delta/states-key (delta/new-states))))))
 
 (defmethod di/root-count-known? :datahike.index/persistent-set [_index-name pset]
   #?(:clj  (if (instance? PersistentSortedSet pset)

@@ -86,7 +86,7 @@
    them. An absent cap is unbounded, which the header records as `0` (the
    value that disables a cap)."
   [:keep-history? :schema-flexibility :attribute-refs? :index :index-config
-   :crypto-hash? :commit-graph? :fuse-index-roots?
+   :crypto-hash? :commit-graph?
    :max-string-length :max-bytes-length :max-float-array-length
    :max-double-array-length :max-tuple-string-length])
 
@@ -107,7 +107,6 @@
      :index-config            (di/fixed-index-config index (setting config :index-config {}))
      :crypto-hash?            (setting config :crypto-hash? dc/*default-crypto-hash?*)
      :commit-graph?           (setting config :commit-graph? true)
-     :fuse-index-roots?       (setting config :fuse-index-roots? false)
      :max-string-length       (setting config :max-string-length 0)
      :max-bytes-length        (setting config :max-bytes-length 0)
      :max-float-array-length  (setting config :max-float-array-length 0)

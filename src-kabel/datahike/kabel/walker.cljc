@@ -10,7 +10,7 @@
    subscriber would hold a live datom pointing at an object that never arrived — the
    same blind spot `gc-storage!` closes for collection, closed here for sync.
 
-   This walker owns datahike's stored-db record format (index-root keys, fusion,
+   This walker owns datahike's stored-db record format (index-root keys, changes of roots,
    schema-meta, store-refs), so it lives with datahike and versions with it, rather
    than in konserve-sync where it would chase datahike-internal changes across a repo
    boundary. konserve-sync only sees the walk-fn VALUE, via `register-store!` /
@@ -19,7 +19,8 @@
    Usage:
    - Server: pass `datahike-walk-fn` to `konserve-sync`'s `register-store!` `:walk-fn`.
    - Client: pass it (or `make-tiered-walk-fn`) to `perform-walk-sync`."
-  (:require [datahike.constants :as c]
+  (:require [datahike.commit-delta :as delta]
+            [datahike.constants :as c]
             [datahike.gc :as gc]
             [datahike.store-header :as sh]
             [konserve.core :as k]
@@ -99,25 +100,17 @@
   "Collect all addresses from a BTSet by walking the tree.
    Fetches nodes from the store to discover all nested addresses.
 
-   `fused-root` is the index's root NODE inlined in the db record, present iff the
-   store runs datahike's `:fuse-index-roots?`. It is load-bearing: under fusion the
-   root is inlined and NEVER written as its own konserve object, so `(k/get store
-   root-addr)` returns nil, `walk-node-async` walks nothing, and the walk dead-ends
-   at the root — shipping a root address that does not exist in the store while
-   discovering none of the subtree. (That is a silent under-report: a fresh
-   subscriber then syncs ~nothing and read-throughs to the backend forever.)
-
-   So when the root is fused we walk the INLINED node directly and do not emit its
-   address — there is no object to sync. The root's CHILDREN are still ordinary
-   content-addressed objects, so the rest of the tree is discovered as usual.
-   Datahike's GC does exactly this (it seeds the inlined root before marking); the
-   sync walker has to as well or the two disagree about what is reachable."
-  [store btset fused-root]
+   `root` is the index's root node if the record holds the change of it only
+   (`datahike.commit-delta`). It has no object in the store then: read by its
+   address it would be nil, and the walk would end there without any of the
+   subtree. Its children are ordinary objects, so the rest of the tree is
+   discovered as usual, and its address is not emitted."
+  [store btset root]
   (go-try-
    (let [collected (atom #{})
          root-addr (get-btset-address btset)]
      (cond
-       fused-root (<?- (walk-node-async store fused-root collected))
+       root       (<?- (walk-node-async store root collected))
 
        root-addr  (do (swap! collected conj root-addr)
                       (let [root-node (<?- (k/get store root-addr))]
@@ -135,26 +128,17 @@
    one branch at a time."
   [store stored-db]
   (go-try-
-   (let [collected (atom #{})]
+   (let [collected (atom #{})
+         stored-db (when stored-db
+                     (<?- (delta/resolve-roots store stored-db {:sync? false})))]
      (when stored-db
-       ;; Main indices. The `*-root` keys carry the INLINED root node under
-       ;; datahike's :fuse-index-roots? (absent otherwise) — see
-       ;; collect-btset-addresses-async for why passing it is not optional.
-       (doseq [[idx-key root-key] [[:eavt-key :eavt-root]
-                                   [:aevt-key :aevt-root]
-                                   [:avet-key :avet-root]]]
+       (doseq [[idx-key root-key] delta/index->root]
          (when-let [btset (get stored-db idx-key)]
            (let [addrs (<?- (collect-btset-addresses-async
                              store btset (get stored-db root-key)))]
              (swap! collected into addrs))))
-       ;; Temporal indices (when :keep-history?)
-       (doseq [[idx-key root-key] [[:temporal-eavt-key :temporal-eavt-root]
-                                   [:temporal-aevt-key :temporal-aevt-root]
-                                   [:temporal-avet-key :temporal-avet-root]]]
-         (when-let [btset (get stored-db idx-key)]
-           (let [addrs (<?- (collect-btset-addresses-async
-                             store btset (get stored-db root-key)))]
-             (swap! collected into addrs))))
+       ;; What the peer needs to work the roots out itself.
+       (swap! collected into (delta/dependencies stored-db))
        ;; Schema meta
        (when-let [schema-key (get stored-db :schema-meta-key)]
          (swap! collected conj schema-key))

@@ -46,19 +46,14 @@
 (s/def ::search-cache-size nat-int?)
 (s/def ::store-cache-size pos-int?)
 (s/def ::crypto-hash? boolean?)
-;; Root fusion (EXPERIMENTAL, opt-in): inline each index's root node into the
-;; db-record so commit! skips writing those roots as separate objects.
-;; Presence-based — not defaulted into configs; restore handles fused and
-;; legacy records alike, and connect adopts the stored value.
-(s/def ::fuse-index-roots? boolean?)
 ;; Commit graph (EXPERIMENTAL, opt-out): every commit persists an immutable
 ;; record under its commit-id, forming the provenance chain consumed by
 ;; audit/verify-chain, ancestry walks, branch!-from-cid and dh://…?commit=
 ;; references. Stores that need none of these (typical :keep-history? false
 ;; tenants) can set :commit-graph? false: commits then write only the branch
 ;; head — steady-state commits become a single PUT and the per-commit
-;; record garbage disappears. Presence-based and store-fixed like
-;; ::fuse-index-roots?; connect adopts the stored value.
+;; record garbage disappears. Presence-based and store-fixed; connect
+;; adopts the stored value.
 (s/def ::commit-graph? boolean?)
 (def writer-ownerships #{:shared :exclusive})
 (s/def ::writer-ownership writer-ownerships)
@@ -99,7 +94,6 @@
                                          ::store-cache-size
                                          ::crypto-hash?
                                          ::allow-index-backfill?
-                                         ::fuse-index-roots?
                                          ::commit-graph?
                                          ::initial-tx
                                          ::name

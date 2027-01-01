@@ -4,6 +4,7 @@
   (:require [clojure.java.io :as io]
             [clojure.test :refer [deftest is testing use-fixtures]]
             [datahike.api :as d]
+            [datahike.commit-delta :as delta]
             [datahike.db.transaction :as dbtx]
             [datahike.gc :as gc]
             [datahike.gc-guard :as guard]
@@ -133,8 +134,11 @@
 (deftest a-collection-keeps-what-commits-name
   (with-database
     (fn [conn]
-      (dotimes [i 10]
+      (dotimes [i 9]
         (d/transact conn (docs (range (* 3 i) (* 3 (inc i))))))
+      ;; The last one is a checkpoint, else a collection keeps the commits it builds on.
+      (with-redefs [delta/max-commits 1]
+        (d/transact conn (docs (range 27 30))))
       (let [old @conn
             store (:store old)
             all (range 40)]

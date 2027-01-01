@@ -8,8 +8,8 @@
             [datahike.schema-cache :as sc]
             [datahike.store :as ds]
             [datahike.store-header :as sh]
-            [datahike.writing :refer [stored->db-read-only db->stored stored-db?
-                                      commit! create-commit-id get-and-clear-pending-kvs!
+            [datahike.writing :refer [stored->db-read-only stored-db?
+                                      commit! flush-record
                                       write-pending-kvs!
                                       #?@(:clj [prepare-secondary-generations
                                                 release-secondary-generations!])]]
@@ -355,23 +355,28 @@
                         ;; proof: this branch stops naming the key it named, so a
                         ;; later collection may legitimately sweep that blob while
                         ;; a proof for it is still held. Forget first, and
-                        ;; db->stored then emits the KV unconditionally — this
+                        ;; flush-record then emits the KV unconditionally — this
                         ;; path writes the schema-meta every time, which is right
                         ;; for an operation that is rare, runs on the caller's
                         ;; thread, and carries no writer-loop state.
                             _ (sc/forget-schema-meta-durable! store)
-                            [schema-meta-kv-to-write pre-cid-store]
-                            (db->stored db-with-parents true key-maps)
-                            cid (create-commit-id db-with-parents pre-cid-store)
+                            {:keys [cid record], pending-kvs :writes, schema-meta-kv-to-write :schema-write}
+                            (<?- (flush-record db-with-parents key-maps {:apart? true} sync?))
                             _ (reset! primary-commit-id* cid)
                             _ (reset! secondary-index-keys* key-maps)
-                            db-to-store (-> pre-cid-store
-                                            (assoc-in [:meta :datahike/commit-id] cid)
-                                            (update :config ds/config->stored))
-                            pending-kvs (get-and-clear-pending-kvs! store)
                         ;; Same opt-out as datahike.writing/commit!: no
                         ;; commit-graph store → no separate cid record.
-                            commit-graph? (get (:config prepared-db) :commit-graph? true)]
+                            commit-graph? (get (:config prepared-db) :commit-graph? true)
+                        ;; With :crypto-hash? the id is that of the content, otherwise it is
+                        ;; new. The commit can be there already, and later ones build on
+                        ;; its record as it is.
+                            existing (when commit-graph? (<?- (k/get store cid nil opts)))
+                            ;; The head takes the roots of that record, but its branch and its
+                            ;; secondary generations are its own: the id covers neither.
+                            head (cond-> (or existing record)
+                                   existing (-> (assoc-in [:config :branch] branch)
+                                                (dissoc :secondary-index-keys)
+                                                (merge (select-keys record [:secondary-index-keys]))))]
 
                   ;; Register the logical root while the GC guard is held. If
                   ;; the following head write has an ambiguous outcome, GC can
@@ -398,8 +403,8 @@
                                 writes (cond-> (vec pending-kvs)
                                          schema-meta-kv-to-write (conj [(first schema-meta-kv-to-write)
                                                                         (second schema-meta-kv-to-write)])
-                                         commit-graph?           (conj [cid db-to-store])
-                                         (not fenced?)           (conj [branch db-to-store]))]
+                                         (and commit-graph? (not existing)) (conj [cid record])
+                                         (not fenced?)           (conj [branch head]))]
                             (when-not fenced?
                               (reset! head-write-issued? true))
                             (when (seq writes)
@@ -411,16 +416,16 @@
                             ;; atomic operation. Values land first, then the head.
                             (when fenced?
                               (reset! head-write-issued? true)
-                              (<?- (assoc-current! store branch db-to-store opts true))))
+                              (<?- (assoc-current! store branch head opts true))))
                           (do
                             (<?- (write-pending-kvs! store pending-kvs sync?))
                             (when schema-meta-kv-to-write
                               (<?- (k/assoc store (first schema-meta-kv-to-write) (second schema-meta-kv-to-write) opts))
                               (sc/mark-schema-meta-durable! store (first schema-meta-kv-to-write)))
-                            (when commit-graph?
-                              (<?- (k/assoc store cid db-to-store opts)))
+                            (when (and commit-graph? (not existing))
+                              (<?- (k/assoc store cid record opts)))
                             (reset! head-write-issued? true)
-                            (<?- (assoc-current! store branch db-to-store opts true))))
+                            (<?- (assoc-current! store branch head opts true))))
 
                         #?(:clj
                            (let [released (release-secondary-generations!

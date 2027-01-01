@@ -81,13 +81,12 @@
         (str (count fails) " generative trial(s) diverged from model: " (pr-str (vec (take 6 fails)))))))
 
 (deftest diff-buf-crypto-audit
-  ;; Under diff-buf a Branch's address folds its buffered slot diffs
-  ;; (`salted-address`): the durable representation is (anchors + diffs), so
-  ;; the hash must cover both. This guards the two properties that make that
-  ;; sound: (1) a live node and its cold-deserialized twin hash identically
-  ;; (verify-chain :deep? recomputes every node hash from stored bytes and
-  ;; compares to the write-time address), warm and cold; (2) substituting a
-  ;; slot-bearing branch blob is detected as a merkle mismatch.
+  ;; Under diff-buf the root of an index holds changes of the nodes below it. It is in the
+  ;; commit records then, and its address covers these changes as well (`salted-address`;
+  ;; `commit-delta-test` changes a record). This guards that (1) a live node and its
+  ;; cold-deserialized twin hash identically (verify-chain :deep? recomputes every node hash
+  ;; from stored bytes and compares to the write-time address), warm and cold; (2) swapping
+  ;; one branch for another is detected as a merkle mismatch.
   (testing "verify-chain :deep? is :ok over a diff-buf store, warm and cold; tampering detected"
     (let [cfg {:store {:backend :file
                        :path (str (System/getProperty "java.io.tmpdir") "/dh-diffbuf-crypto-audit-" (java.util.UUID/randomUUID))
@@ -105,23 +104,21 @@
             db    @conn
             store (:store db)
             ;; deep verify only walks nodes reachable from the HEAD's indexes;
-            ;; with :keep-history? the store also holds slot-bearing branches of
+            ;; with :keep-history? the store also holds branches of
             ;; older commits — the tamper victim must be head-reachable.
             reachable (into #{} (mapcat di/-mark) [(:eavt db) (:aevt db) (:avet db)])
-            slotted (vec (for [kk (k/keys store {:sync? true})
-                               :let [addr (:key kk)
-                                     v    (k/get store addr nil {:sync? true})]
-                               :when (and (instance? Branch v)
-                                          (.slotsForStorage ^Branch v))]
-                           addr))
-            victim (first (filter reachable slotted))
-            donor  (first (remove #{victim} slotted))]
+            branches (vec (for [kk (k/keys store {:sync? true})
+                                :let [addr (:key kk)
+                                      v    (k/get store addr nil {:sync? true})]
+                                :when (instance? Branch v)
+                                :let [_ (is (nil? (.slotsForStorage ^Branch v)))]]
+                            addr))
+            victim (first (filter reachable branches))
+            donor  (first (remove #{victim} branches))]
         (is (= :ok (:status (audit/verify-chain db nil {:deep? true}))) "cold deep verify")
-        (is (some? victim) "a head-reachable slot-bearing branch exists (diff-buf engaged)")
-        (is (some? donor) "a second slot-bearing branch exists to swap in")
-        ;; swap the victim's blob for another slot-bearing node: same class, valid
-        ;; blob, different (anchors + slots) content — only a slot-folding hash
-        ;; catches the substitution
+        (is (some? victim) "a head-reachable branch exists")
+        (is (some? donor) "a second branch exists to swap in")
+        ;; swap the victim's blob for another node: same class, valid blob
         (k/assoc store victim (k/get store donor nil {:sync? true}) {:sync? true})
         (let [res (audit/verify-chain db nil {:deep? true})]
           (is (= :mismatch (:status res)) "tampered store detected")

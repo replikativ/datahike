@@ -1,44 +1,56 @@
 # Reducing write amplification
 
-*Experimental. The options here are opt-in, per-store, and default to off; a
-store created without them is byte-for-byte identical to a store that never had
-them.*
+A datahike commit does not just write your new datoms. The indices are
+persistent trees, so changing one datom gives new nodes along the path from the
+touched leaf up to the root. On a local filesystem the extra objects are nearly
+free. On a **request-priced object store** (S3, R2, Tigris, GCS) every object is
+a separate network round-trip and a separate billed request, so the number of
+objects per commit, the *write amplification*, is the dominant cost and the
+dominant latency.
 
-A datahike commit does not just write your new datoms. Because the indices are
-persistent trees, changing one datom rewrites the nodes along the path from the
-touched leaf up to the root, and the commit also writes two small records (one
-under the commit id, one under the branch head). On a local filesystem the extra
-objects are nearly free. On a **request-priced object store** (S3, R2, Tigris,
-GCS) every object is a separate network round-trip and a separate billed
-request, so the number of objects per commit — the *write amplification* — is the
-dominant cost and the dominant latency.
-
-This page describes three independent, composable options that reduce that
-object count. They matter most for small, frequent commits against object
-storage; on a local filesystem they change little and can be left off.
+Datahike never writes an index root for a small commit, see below. Two options,
+both fixed when a database is created and off by default, reduce the rest:
 
 | Option | Config key | What it removes |
 |---|---|---|
-| Diff buffering | `:index-config {:diff-buf-size N}` | the interior/leaf node PUTs of a small commit |
-| Root fusion | `:fuse-index-roots? true` | one root-node PUT per index (and one GET on cold open) |
+| Diff buffering | `:index-config {:diff-buf-size N}` | the nodes below the root |
 | Commit-graph opt-out | `:commit-graph? false` | the per-commit provenance record |
 
-With all three enabled on a small commit, the write collapses toward a **single
-object write** — the new branch-head record — which is the round-trip floor for a
-durable acknowledgement.
+With both enabled, a small commit usually is a **single object write**: the
+branch head, which is the round-trip floor for a durable acknowledgement.
 
-## The baseline write
+For 50,000 entities of four attributes with history in a file store, commits of
+one datom wrote this much on average, after compression:
 
-For a commit that changes a handful of datoms, without any of these options:
+| `:diff-buf-size` | update of a value | new entity |
+|---|---|---|
+| 0 | 33 KB in 9.4 objects | 53 KB in 16.1 objects |
+| 128 | 5.1 KB in 3.2 objects | 4.6 KB in 2.5 objects |
 
-- **Per index** (`:eavt`, `:aevt`, `:avet`, and their temporal counterparts when
-  `:keep-history?` is on): roughly `depth + 1` node objects, because the whole
-  root-to-leaf path is rewritten.
-- **Two records**: the immutable commit record (keyed by the commit id) and the
-  mutable branch-head record.
+## Checkpoints and changes
 
-So a small commit on a shallow, history-off store is on the order of half a dozen
-PUTs; a deep tree or `:keep-history? true` multiplies the per-index part.
+Every commit writes two records: the immutable commit record (keyed by the
+commit id) and the mutable branch head. They name the roots of all indexes, and
+these roots change with almost every commit. So most commits do not store them.
+Their record holds how each root differs from the one in the commit before. Now
+and then a commit is a **checkpoint**, which stores the roots as nodes and
+starts over.
+
+A reader fetches the record, then the checkpoint's roots together with the
+records in between, and applies the changes. That takes two round trips however
+many records there are.
+
+A commit is a checkpoint when
+
+- 50 commits have passed since the last one,
+- the changes since then add up to about 256 KB,
+- it purges data, so that no later commit builds on a record with that data, or
+- the process does not know the parent's roots, as after `force-branch!`.
+
+There is nothing to configure. What you may notice is that a commit needs the
+records back to its checkpoint, so [garbage collection](./gc.md) keeps these
+and their trees even if they are older than its cutoff: at most 49 commits
+before each one it keeps.
 
 ## Diff buffering
 
@@ -55,9 +67,10 @@ accumulate in the ancestor up to a byte budget (`:diff-buf-size`); when a child'
 buffered change grows past what fits, or a structural change (a node split or
 merge) occurs, that child is flushed to its own object as usual.
 
-The effect is that a stream of small commits writes on the order of **one node
-object per index per commit** instead of `depth + 1`, while reads transparently
-project the buffered diffs back onto the durable nodes as they are loaded.
+The changes a root holds for the nodes below it go into the commit record with
+the root's own change, so a stream of small commits writes **hardly any nodes**
+until the next checkpoint. Reads transparently project the buffered diffs back
+onto the durable nodes as they are loaded.
 
 **Tradeoffs and behaviour**
 
@@ -77,32 +90,6 @@ project the buffered diffs back onto the durable nodes as they are loaded.
   0.4.126 (older readers refuse a diff-buffered store via the version guard);
   correct concurrent reads require ≥ 0.4.137, and the supported floor is ≥ 0.5.140,
   which carries the diff-buf and B-tree correctness pass.
-
-## Root fusion
-
-```clojure
-{:store {:backend :s3 ...}
- :fuse-index-roots? true}              ;; default off
-```
-
-Each index's **root node** changes on essentially every commit, so it is the one
-node guaranteed to be rewritten. Root fusion inlines the root node directly into
-the db-record instead of writing it as a separate object. That removes **one PUT
-per index per commit**, and on a cold connection the root arrives with the record
-so it also removes **one GET per index** on first open. Deeper children stay lazy
-and are fetched on demand as before.
-
-For a tiny tenant whose whole index is a single leaf, that leaf *is* the root, so
-fusion inlines the entire index — the commit collapses to just its records.
-
-**Tradeoffs and behaviour**
-
-- **Composes with diff buffering** — the fused root can itself carry buffered
-  diffs.
-- **Presence-based restore.** A fused record and a legacy (unfused) record both
-  restore correctly; the flag is adopted from the store on reconnect.
-- **Works with `:crypto-hash?`.** The merkle audit verifies the inlined root like
-  any other node.
 
 ## Commit-graph opt-out
 
@@ -127,7 +114,7 @@ store.
 
 **Behaviour**
 
-- Store-fixed and adopted from the store on reconnect, like the options above.
+- Store-fixed and adopted from the store on reconnect, like `:diff-buf-size`.
 - Cannot be combined with `:crypto-hash? true` (an audit chain with no persisted
   chain is rejected at creation).
 - Branching from a branch keyword still works; branching from a commit id fails
@@ -143,12 +130,10 @@ round-trip floor while keeping full query and time-independent semantics:
 {:store {:backend :s3 :bucket "tenant-42" :id tenant-id ...}
  :keep-history? false
  :index-config {:diff-buf-size 256}
- :fuse-index-roots? true
  :commit-graph? false}
 ```
 
-- Diff buffering removes the interior node PUTs of the commit.
-- Root fusion removes the per-index root PUTs and folds the roots into the record.
+- Diff buffering removes the node PUTs of the commit.
 - Commit-graph opt-out removes the provenance record.
 
 What remains is the branch-head write. Storage still grows with superseded nodes

@@ -21,7 +21,7 @@
             [datahike.tools :as dt :refer [throwable-promise get-time-ms]]
             [konserve.core :as k]
             [clojure.string :as str]
-            [clojure.core.async :refer [chan close! promise-chan put! go go-loop <! >! poll! buffer timeout]]
+            [clojure.core.async :refer [chan close! promise-chan put! go go-loop <! >! alts! poll! buffer timeout]]
             #?(:cljs [cljs.core.async.impl.channels :refer [ManyToManyChannel]]))
   #?(:clj (:import [clojure.core.async.impl.channels ManyToManyChannel]
                    [datahike.db TxReport])))
@@ -595,6 +595,68 @@
                           :attempt attempt
                           :error   e})))))))
 
+;; The transaction loop goes on from the databases it hands to the commit loop, and a commit
+;; settles the indexes of the database it writes: changes that a root held for the nodes
+;; below it go into new nodes. What was derived from an index before that still names the old
+;; nodes. If it were committed afterwards, it would bring them back when a collection may have
+;; deleted them already, because the head between the two does not need them. So the loops
+;; take turns: a transaction is applied and queued, or a commit takes all that are queued and
+;; flushes the last. The commit writes while transactions go on, from the flushed database.
+;; So the function of a transaction must not wait for another transaction.
+;;
+;; One token goes round. `:free` offers it to both loops, `:for-commit` to the commit loop.
+
+(defn- new-turn []
+  {:free (doto (chan 1) (put! true)) :for-commit (chan 1)
+   :owner (atom nil) :committing? (atom false) :flushed (atom nil)})
+
+(defn- take-turn!
+  "A channel that delivers when it is the turn of `loop-id`. Follow it with `has-turn!`."
+  [{:keys [free for-commit]} loop-id]
+  (if (= :commit loop-id)
+    (go (first (alts! [for-commit free])))
+    free))
+
+(defn- has-turn! [{:keys [owner committing?]} loop-id]
+  (when (= :commit loop-id) (reset! committing? true))
+  (reset! owner loop-id))
+
+(defn- end-turn!
+  "Ends the turn of `loop-id`. Without effect if it does not have it."
+  [{:keys [free owner]} loop-id]
+  (when (compare-and-set! owner loop-id nil)
+    (put! free true)))
+
+(defn- flushed!
+  "Ends the turn of the commit loop, which flushed `db`, with `flushed` as the result."
+  [turn db flushed]
+  (reset! (:flushed turn) [db flushed])
+  (end-turn! turn :commit))
+
+(defn- as-flushed
+  "`db` as the last commit flushed it, if it is the one."
+  [{:keys [flushed]} db]
+  (if-let [[from to] @flushed]
+    (w/carry-indexes db from to)
+    db))
+
+(defn- flush-rejected!
+  "The commit loop's last flush was not published. The nodes it wrote are of no commit and can
+   be collected, so no transaction may go on from it."
+  [{:keys [flushed]}]
+  (reset! flushed nil))
+
+(defn- commit-first!
+  "Ends the turn of the transaction loop after it queued a transaction. The next turn is the
+   commit loop's unless it is still writing a commit: a transaction is not to wait until the
+   one after it is applied."
+  [{:keys [for-commit owner committing?]}]
+  (when (and (not @committing?) (compare-and-set! owner :transact nil))
+    (put! for-commit true)))
+
+(defn- commit-ended! [{:keys [committing?]}]
+  (reset! committing? false))
+
 (defn create-thread
   "Creates new transaction thread.
 
@@ -623,9 +685,9 @@
         ;; commit, which is what makes the head cid we hand the commit loop
         ;; (below) exactly the head that transaction was applied to.
         commit-done                 (chan)
-        ;; PSS settles buffered child addresses in place. If that work
-        ;; suspends, the next evaluator must not touch the same branches.
-        #?@(:cljs [buffered? (w/buffered-flush? @(:wrapped-atom connection))
+        ;; A flush that has to wait works on copies of the indexes, so the next
+        ;; transaction has to go on from the db that was committed.
+        #?@(:cljs [buffered? (w/suspending-flush? @(:wrapped-atom connection))
                    wait-for-commit? (or shared? buffered?)])
         ;; Invocations handed BACK by the commit loop after a head conflict, for
         ;; the transaction loop to re-apply against a freshly read head. A
@@ -652,6 +714,7 @@
         ;; A fast-forward that found transactions before it in the retry queue.
         ;; Taken once those are through, before anything submitted after it.
         deferred                    (atom nil)
+        turn                        (new-turn)
         loop-state {:head head :transaction-queue transaction-queue :retry-queue retry-queue
                     :writer-down? writer-down? :retries retries :journal-owner journal-owner
                     :avet-runtime avet-runtime :avet-coordinator avet-coordinator}]
@@ -696,6 +759,7 @@
                        needs-reload? true
                        pending 0
                        replay-left 0]
+                  (end-turn! turn :transact)
                   ;; THE WHOLE BATCHING POLICY, in one place and BEFORE we can
                   ;; park on an empty queue. A batch stays open only while there
                   ;; is queued work to chain onto it and it is under the bound;
@@ -880,6 +944,18 @@
                                          (get old ::w/head-revision))
 
                               op-fn (write-fn-map op)
+                              ;; Before the turn: this is for the commit loop to catch up.
+                              _     (when (> (count commit-queue-buffer) (/ commit-queue-size 2))
+                                      (warn-queue-pressure! :datahike/commit-queue-pressure "Commit queue buffer >50% full" commit-queue-buffer commit-queue-size)
+                                      (<! (timeout 50))
+                                      ;; `put!` below must find room: with too many puts
+                                      ;; waiting it throws, and that would keep the turn.
+                                      (while (and (>= (count commit-queue-buffer) commit-queue-size)
+                                                  (not @writer-down?))
+                                        (<! (timeout 5))))
+                              _     (<! (take-turn! turn :transact))
+                              _     (has-turn! turn :transact)
+                              old   (cond->> old (not reload-failed?) (as-flushed turn))
                               res   (try
                                       ;; Nothing to apply when the head read
                                       ;; failed: `old` is only a sentinel and the
@@ -951,6 +1027,7 @@
                                 ;; further transacts whose callbacks can never be delivered — every
                                 ;; subsequent transact would hang silently instead of failing loudly.
                                         #?(:clj (when (instance? Error e)
+                                                  (end-turn! turn :transact)
                                                   (crash-writer! writer-down? deferred transaction-queue retry-queue
                                                                  [transaction-queue commit-queue commit-done retry-queue] e)))
                                         :error))]
@@ -1031,11 +1108,7 @@
                                   (recur old needs-reload? pending replay-left))
 
                                 (not= res :error)
-                                (do
-                                  (when (> (count commit-queue-buffer) (/ commit-queue-size 2))
-                                    (warn-queue-pressure! :datahike/commit-queue-pressure "Commit queue buffer >50% full" commit-queue-buffer commit-queue-size)
-                                    (<! (timeout 50)))
-                                  (cond
+                                (cond
                                     ;; Same hazard as -dispatch!, one queue further
                                     ;; in: a fatal commit error closes commit-queue
                                     ;; while transaction-queue still holds buffered
@@ -1046,8 +1119,8 @@
                                     ;; Nothing was enqueued, so nothing will be
                                     ;; signalled: leave `pending` alone rather than
                                     ;; owe a take that nothing owes back.
-                                    (not (put! commit-queue
-                                               [res callback head-cid head-rev
+                                  (not (put! commit-queue
+                                             [res callback head-cid head-rev
                                                 ;; The invocation rides along ONLY
                                                 ;; when it could actually be
                                                 ;; replayed. It holds the whole
@@ -1058,20 +1131,21 @@
                                                 ;; transaction's data alive for the
                                                 ;; depth of the commit queue, which
                                                 ;; defaults to a large number.
-                                                (when (and (pos? retries)
-                                                           (contains? retryable-ops op))
-                                                  invocation)
-                                                (and shared? needs-reload?)]))
-                                    (do #?(:clj (when-let [token (::avet-install-token res)]
-                                                  (avet-coordinator/abort-install! avet-coordinator token true)))
-                                        (put! callback
-                                              (ex-info "Writer is shut down (a previous fatal error closed it); release and reconnect."
-                                                       {:type :writer-shut-down}))
-                                        (recur old needs-reload? pending replay-left))
+                                              (when (and (pos? retries)
+                                                         (contains? retryable-ops op))
+                                                invocation)
+                                              (and shared? needs-reload?)]))
+                                  (do #?(:clj (when-let [token (::avet-install-token res)]
+                                                (avet-coordinator/abort-install! avet-coordinator token true)))
+                                      (put! callback
+                                            (ex-info "Writer is shut down (a previous fatal error closed it); release and reconnect."
+                                                     {:type :writer-shut-down}))
+                                      (recur old needs-reload? pending replay-left))
 
-                                    (not #?(:clj shared? :cljs wait-for-commit?))
-                                    (do (swap! uncommitted inc)
-                                        (recur (:db-after res) false 0 0))
+                                  (not #?(:clj shared? :cljs wait-for-commit?))
+                                  (do (commit-first! turn)
+                                      (swap! uncommitted inc)
+                                      (recur (:db-after res) false 0 0))
 
                                     ;; Chain onto this transaction's db-after
                                     ;; without re-reading the head, so a batch
@@ -1081,8 +1155,9 @@
                                     ;; they are chained. Whether the batch may stay
                                     ;; open is not decided here — see the top of
                                     ;; the loop.
-                                    :else
-                                    (recur (:db-after res) false (inc pending) replay-left)))
+                                  :else
+                                  (do (commit-first! turn)
+                                      (recur (:db-after res) false (inc pending) replay-left)))
 
                                 :else
                                 ;; Failed op: same as above — no commit, so the
@@ -1122,7 +1197,9 @@
                     #?(:clj (<?- (thread-try S (close-local-resources!
                                                 journal-owner avet-coordinator avet-runtime)))
                        :cljs nil)
-                    (let [txs (into [tx] (take-while some?) (repeatedly #(poll! commit-queue)))]
+                    (let [_ (<! (take-turn! turn :commit))
+                          _ (has-turn! turn :commit)
+                          txs (into [tx] (take-while some?) (repeatedly #(poll! commit-queue)))]
               ;; empty channel of pending transactions
                       (log/trace :datahike/batch-commit {:batch-size (count txs)})
               ;; commit latest tx to disk
@@ -1150,9 +1227,10 @@
                                                     {:type :writer-shut-down})))
                                 _ #?(:clj (check-avet-installs! avet-coordinator txs) :cljs nil)
                                 start-ts (get-time-ms)
-                                commit-db #?(:clj (<?- (w/commit! db merge-parents false last-cid head-rev))
+                                flushed   #(flushed! turn db %)
+                                commit-db #?(:clj (<?- (w/commit! db merge-parents false last-cid head-rev flushed))
                                              :cljs (dt/delivered!
-                                                    (<?- (w/commit! db merge-parents false last-cid head-rev))
+                                                    (<?- (w/commit! db merge-parents false last-cid head-rev flushed))
                                                     {:op :commit/result}))
                                 _ (reset! committed? true)
                                 finalized-txs (publish-commit! loop-state connection commit-db db txs
@@ -1162,6 +1240,7 @@
                               (>! callback tx-report)))
                           (catch #?(:clj Throwable :cljs js/Error) e
                             (when-not @committed?
+                              (flush-rejected! turn)
                               #?(:clj (reject-avet-installs! avet-runtime avet-coordinator transaction-queue txs))
                               (when shared? (vreset! rejected-batch e)))
                             (cond
@@ -1239,9 +1318,16 @@
                                            (assoc (failure-context (if @committed? :publish :commit) nil e)
                                                   :transactions (count txs)))
                             ;; Re-throw Errors (AssertionError, OutOfMemoryError, etc.) to crash the writer
+                            ;; The loop ends here, so it also answers what is still queued.
                                 #?(:clj (when (instance? Error e)
+                                          (let [queued (into [] (take-while some?) (repeatedly #(poll! commit-queue)))]
+                                            (reject-avet-installs! avet-runtime avet-coordinator transaction-queue queued)
+                                            (doseq [[_ callback] queued]
+                                              (put! callback e))
+                                            (finish-build-guards! queued))
                                           (throw e))))))
                           (finally
+                            (end-turn! turn :commit)
                             ;; A background secondary build holds a GC guard
                             ;; until the commit that publishes its ready key-map
                             ;; has either landed or definitively failed.
@@ -1265,6 +1351,7 @@
                             (put! commit-done true))
                           (swap! uncommitted - (count txs)))
                         (<! (timeout commit-wait-time))
+                        (commit-ended! turn)
                         (recur (<?- commit-queue)
                                ;; Non-throwing read, for two reasons that meet
                                ;; here: `@connection` routes through `deref-conn`,

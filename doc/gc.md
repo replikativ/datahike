@@ -120,19 +120,21 @@ Examples of long-running readers:
 
 **Branch heads are always kept** regardless of the grace period—only intermediate snapshots are removed.
 
+**So are the commits a kept commit builds on.** Most commit records hold only the change to the commit before them, back to the last [checkpoint](./write-amplification.md#checkpoints-and-changes). A collection keeps these records and their trees, at most 49 before each commit it keeps, even if they are older than the cutoff. A purge is always a checkpoint, so what it erased is not kept this way. A plain retraction is not: with `:keep-history? false`, the retracted value can stay in these records until a checkpoint follows and a later collection removes them. Use a purge where a value has to be gone.
+
 ## Online Garbage Collection (Incremental GC)
 
 > ⚠️ **DEPRECATED — removed in 0.9.** Online GC frees the nodes a commit replaced,
 > which is sound only when the head is the one thing naming them. `create-database` and
 > connect refuse it on a database that keeps commit records (`:commit-graph?`, on by
-> default) or fuses index roots (`:fuse-index-roots?`), and a direct `online-gc!` call
+> default), and a direct `online-gc!` call
 > (or `datahike.online-gc/start-background-gc!`) skips such a database: there, older
 > commits read wrong data or fail, and `gc-storage!` can delete the live database. Both
 > settings are fixed when a database is created, so for existing databases switch online
 > GC off — `:online-gc` is chosen per connect — and use offline GC instead:
 > `(datahike.gc/start-background-gc! conn {:history-window-ms ...})` keeps the store
 > bounded. Online GC remains available only on a database created with
-> `:commit-graph? false` and without `:fuse-index-roots?`.
+> `:commit-graph? false`.
 
 Online GC automatically deletes freed index nodes during transaction commits, preventing garbage accumulation during bulk imports and high-write workloads.
 
@@ -145,9 +147,9 @@ Online GC automatically deletes freed index nodes during transaction commits, pr
 
 ### How Online GC Works
 
-> Online GC has **four hard requirements**: a single branch, `:diff-buf-size 0`,
-> `:commit-graph? false` and no `:fuse-index-roots?`. All are enforced — diff-buf, the
-> commit graph and fused roots are refused at connect, and multiple branches and diff-buf
+> Online GC has **three hard requirements**: a single branch, `:diff-buf-size 0`
+> and `:commit-graph? false`. All are enforced — diff-buf and the
+> commit graph are refused at connect, and multiple branches and diff-buf
 > are skipped inside the GC itself. Use offline GC (`d/gc-storage`) otherwise; it derives
 > reachability itself instead of trusting the freed-address hint, so it is unaffected.
 >

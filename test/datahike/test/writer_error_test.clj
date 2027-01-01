@@ -22,8 +22,7 @@
       (d/create-database cfg)
       (let [conn (d/connect cfg)]
         (d/transact conn [{:db/id 1 :n 1}])
-        (let [orig dw/db->stored
-              result (with-redefs [dw/db->stored (fn [& _] (throw (AssertionError. "synthetic fatal error")))]
+        (let [result (with-redefs [dw/create-commit-id (fn [& _] (throw (AssertionError. "synthetic fatal error")))]
                        (let [f (future (try (d/transact conn [{:db/id 2 :n 2}]) :no-error
                                             (catch Exception _ :failed-loudly)
                                             (catch AssertionError _ :failed-loudly)))]
@@ -41,8 +40,7 @@
             (d/transact conn2 [{:db/id 2 :n 2}])
             (is (= 2 (d/q '[:find (count ?e) . :where [?e :n _]] @conn2))
                 "fresh connection transacts normally")
-            (d/release conn2))
-          (is (fn? orig))))
+            (d/release conn2))))
       (d/delete-database cfg))))
 
 (deftest fatal-error-in-commit-loop-fails-loudly
@@ -64,6 +62,51 @@
           (is (= :failed-loudly result) "commit-thread Error must not hang the transact"))
         (try (d/release conn) (catch Exception _)))
       (d/delete-database cfg))))
+
+(deftest a-fatal-error-answers-the-transactions-behind-the-commit
+  ;; They are applied while the commit writes, so they are in the queue when it fails.
+  (let [cfg {:store {:backend :memory :id (random-uuid)} :schema-flexibility :read
+             :writer {:backend :self :writer-ownership :exclusive}}
+        _ (d/create-database cfg)
+        conn (d/connect cfg)
+        commit! dw/commit!
+        flushed? (promise)
+        go-on (promise)
+        applied (atom 0)]
+    (try
+      (with-redefs [dw/commit! (fn [db parents sync? cid revision flushed]
+                                 (commit! db parents sync? cid revision
+                                          (fn [db] (flushed db) (deliver flushed? true) @go-on)))
+                    dwriter/publish-commit! (fn [& _] (throw (AssertionError. "synthetic error after the commit")))]
+        (let [write (fn [n] (future (try (d/transact conn {:tx-data [[:db.fn/call (fn [_] (swap! applied inc) [{:n n}])]]})
+                                         :no-error
+                                         (catch Throwable _ :failed-loudly))))
+              one (write 1)
+              _ (is (true? (deref flushed? 15000 :HUNG)))
+              more [(write 2) (write 3)]]
+          (loop [i 0]
+            (when (and (< @applied 3) (< i 300)) (Thread/sleep 50) (recur (inc i))))
+          (is (= 3 @applied))
+          (deliver go-on true)
+          (is (= [:failed-loudly :failed-loudly :failed-loudly]
+                 (mapv #(deref % 15000 :HUNG) (into [one] more))))))
+      (finally
+        (deliver go-on true)
+        (try (d/release conn) (catch Throwable _))
+        (d/delete-database cfg)))))
+
+(deftest a-full-commit-queue-does-not-stop-the-writer
+  (let [cfg {:store {:backend :memory :id (random-uuid)} :schema-flexibility :read
+             :writer {:backend :self :writer-ownership :exclusive :commit-queue-size 1}}
+        _ (d/create-database cfg)
+        conn (d/connect cfg)]
+    (try
+      (let [writes (mapv (fn [n] (d/transact! conn [{:n n}])) (range 40))]
+        (is (every? map? (map #(deref % 30000 :HUNG) writes)))
+        (is (= 40 (count (d/datoms @conn :aevt :n)))))
+      (finally
+        (d/release conn)
+        (d/delete-database cfg)))))
 
 (deftest an-unknown-op-names-itself-instead-of-blaming-the-connection
   (testing "`write-fn-map` is a plain map, so an op it does not hold gave nil

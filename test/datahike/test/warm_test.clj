@@ -154,8 +154,7 @@
 (deftest a-shallow-tree-has-no-interior
   (testing "when the root's children are leaves, :interior is correctly a no-op"
     ;; Not a degenerate case to work around — it is why a small per-tenant
-    ;; database needs no warm at all: under :fuse-index-roots? the root rides in
-    ;; the db record.
+    ;; database needs no warm at all.
     (let [conn (fresh-db 5 512)
           db   @conn]
       (try

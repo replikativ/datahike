@@ -1226,20 +1226,19 @@
 ;; ---------------------------------------------------------------------------
 ;; fix round 2
 
-(deftest fused-and-unfused-roots-on-a-file-store
-  (doseq [fuse? [false true]]
-    (testing (str ":fuse-index-roots? " fuse? ", reopened cold before the export")
+(deftest commits-that-hold-only-changes-of-roots
+  (doseq [index-config [{} {:branching-factor 8 :diff-buf-size 32}]]
+    (testing (str (pr-str index-config) ", reopened cold before the export")
       (let [cfg {:store {:backend :file :path (str (temp-root! "dh-gd-fuse-") "/db") :id (random-uuid)}
                  :keep-history? true :schema-flexibility :write
-                 :fuse-index-roots? fuse? :crypto-hash? false}
+                 :index-config index-config :crypto-hash? false}
             _ (d/create-database cfg)
             conn (d/connect cfg)
             ids (small-graph! conn cfg)
             _ (d/release conn)
             conn (d/connect cfg)]
         (try
-          (is (= fuse? (some? (:eavt-root (k/get (:store @conn) :main nil {:sync? true}))))
-              "the head record embeds its root exactly when fused")
+          (is (some? (:delta (k/get (:store @conn) :main nil {:sync? true}))))
           (let [dir (temp-dir)
                 man (export! conn dir)]
             (is (= (set (vals ids)) (set (filter (set (vals ids)) (map :id (entries dir))))))

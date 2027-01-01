@@ -1,5 +1,6 @@
 (ns datahike.gc
   (:require [clojure.set :as set]
+            [datahike.commit-delta :as delta]
             [datahike.config :as dc]
             [datahike.constants :as c]
             [datahike.datom :as dd]
@@ -142,13 +143,26 @@
    ;; The key-maps of the secondary generations that are marked already.
    :marked-secondaries (atom #{})
    ;; The commits a walk has taken on. Branches share most of their history.
-   :commits (atom #{})})
+   :commits (atom #{})
+   ;; Those taken on only because another commit builds on them, see `next-commit`.
+   :gaps (atom #{})})
 
 (defn- take-on!
   "Whether `commit-id` is still to be walked. It is then the caller's to walk."
   [commits commit-id]
   (let [[before _] (swap-vals! commits conj commit-id)]
     (not (contains? before commit-id))))
+
+(defn- next-commit
+  "The next one to visit, as `[key gap? to-walk gaps]`, or nil. `to-walk` are commits whose
+   parents are walked as well, `gaps` those that a kept commit only builds on
+   (`datahike.commit-delta`): they are kept whole, but not for that what came before them.
+   They come last, because most of them are walked anyway."
+  [to-walk gaps]
+  (if (seq to-walk)
+    [(peek to-walk) false (pop to-walk) gaps]
+    (when-let [cid (first gaps)]
+      [cid true to-walk (disj gaps cid)])))
 
 (defn- mark-secondary!
   "The keys of a secondary generation, or nil if this collection has marked it
@@ -165,28 +179,34 @@
    from the `:record` in `opts` in its place.
    `walk-state` is what the walks of one collection share, see `new-walk-state`.
    Only together do their results name everything that is reachable."
-  [store branch after-date config {:keys [schema-cache marked-secondaries commits]} opts]
+  [store branch after-date config {:keys [schema-cache marked-secondaries commits gaps]} opts]
   (async+sync
    (:sync? opts) *default-sync-translation*
    (go-try-
     (let [seed (or (:record opts) (<?- (k/get store branch nil (dissoc opts :record))))
           opts (dissoc opts :record)
+          seen (atom nil)
+          taken-gaps gaps
           head-cid (get-in seed [:meta :datahike/commit-id])]
-      (loop [[to-check & r] [branch]
+      (loop [to-walk        [branch]
+             gaps           #{}
              visited        #{}
              reachable      (hash-set branch head-cid)
              refs           #{}
              external-roots #{}
              building-secondary? false]
-        (if to-check
+        (if-let [[to-check gap? to-walk gaps] (next-commit to-walk gaps)]
           (if (or (visited to-check)
-                  (and (uuid? to-check) (not= to-check branch)
-                       (not (take-on! commits to-check))))
-            (recur r visited reachable refs external-roots building-secondary?)
-            (if-let [record (if (= to-check branch)
-                              seed
-                              (let [record (answered (<?- (k/get store to-check ::absent opts)) to-check)]
-                                (when (not= ::absent record) record)))]
+                  (if gap?
+                    (or (contains? @commits to-check) (not (take-on! taken-gaps to-check)))
+                    (and (uuid? to-check) (not= to-check branch)
+                         (not (take-on! commits to-check)))))
+            (recur to-walk gaps visited reachable refs external-roots building-secondary?)
+            (if-let [record (when-let [raw (if (= to-check branch)
+                                             seed
+                                             (let [record (answered (<?- (k/get store to-check ::absent opts)) to-check)]
+                                               (when (not= ::absent record) record)))]
+                              (<?- (delta/resolve-roots store raw (assoc opts :seen seen))))]
               (let [{:keys                         [eavt-key avet-key aevt-key
                                                     temporal-eavt-key temporal-avet-key temporal-aevt-key
                                                     eavt-root aevt-root avet-root
@@ -214,14 +234,12 @@
                               secondary-index-keys))
                           ;; Stored roots are storage-detached; bind them to
                           ;; this store's storage so -mark can walk the tree.
-                          ;; Root fusion: inlined roots aren't separate konserve
-                          ;; objects, so -mark on the lazy index would try to
-                          ;; restore the root by address and fail. Seed the
-                          ;; inlined root into the with-storage COPY (owned,
-                          ;; unpublished) — never into the stored record's
-                          ;; index, which may be shared through the store's
-                          ;; cache (mirrors stored->db) — so walk-addresses
-                          ;; uses it and only its children are fetched.
+                          ;; A root that `delta/resolve-roots` worked out has no
+                          ;; object in the store. Seed it into the with-storage
+                          ;; COPY (owned, unpublished) — never into the stored
+                          ;; record's index, which may be shared through the
+                          ;; store's cache (mirrors stored->db) — so that only
+                          ;; its children are fetched.
                           ;;
                           ;; `bind` returns that copy so the SAME seeded instance
                           ;; serves both -mark (walk the tree) and -slice (read the
@@ -309,6 +327,7 @@
                                    extra-keys)
                       new-reachable (cond-> (set/union reachable #{to-check}
                                                        extra-keys
+                                                       (delta/dependencies record)
                                                        (when schema-meta-key #{schema-meta-key}))
                                       ;; A checkpoint record may name only the
                                       ;; trees built so far; absent families are
@@ -325,8 +344,12 @@
                                       (set/union (-mark (bind temporal-avet-key temporal-avet-root)))
                                       sec-reachable
                                       (set/union sec-reachable))]
-                  (recur (concat r (when in-range? parents))
-                         (conj visited to-check)
+                  ;; The commits a record builds on stay whole, out of range or
+                  ;; not: their records are kept for this one, and one that is
+                  ;; there can be read.
+                  (recur (cond-> to-walk (and in-range? (not gap?)) (into parents))
+                         (into gaps (remove visited) (:gap (:delta record)))
+                         (cond-> visited (not gap?) (conj to-check))
                          new-reachable
                          (set/union refs record-refs)
                          (set/union external-roots sec-external-roots)
@@ -345,7 +368,7 @@
                 (log/raise "Branch head unreadable during garbage collection mark; refusing to sweep."
                            {:type :gc-branch-head-unreadable
                             :branch branch})
-                (recur r (conj visited to-check) reachable refs external-roots
+                (recur to-walk gaps (conj visited to-check) reachable refs external-roots
                        building-secondary?))))
           {:reachable reachable
            :store-refs refs
@@ -360,12 +383,12 @@
   (async+sync
    (:sync? opts) *default-sync-translation*
    (go-try-
-    (loop [[to-check & r] [branch] visited #{} external-roots #{}]
-      (if to-check
+    (loop [to-walk [branch] gaps #{} visited #{} external-roots #{}]
+      (if-let [[to-check gap? to-walk gaps] (next-commit to-walk gaps)]
         (if (visited to-check)
-          (recur r visited external-roots)
+          (recur to-walk gaps visited external-roots)
           (if-let [record (<?- (k/get store to-check nil opts))]
-            (let [{:keys [secondary-index-keys]}
+            (let [{:keys [secondary-index-keys delta]}
                   record
                   {:keys [datahike/parents
                           datahike/created-at
@@ -379,10 +402,11 @@
                         (keep (fn [[_idx-ident key-map]]
                                 (sec/external-root-from-key-map key-map)))
                         secondary-index-keys)]
-              (recur (concat r (when in-range? parents))
+              (recur (cond-> to-walk (and in-range? (not gap?)) (into parents))
+                     (into gaps (remove visited) (:gap delta))
                      (conj visited to-check)
                      (set/union external-roots record-roots)))
-            (recur r (conj visited to-check) external-roots)))
+            (recur to-walk gaps (conj visited to-check) external-roots)))
         external-roots)))))
 
 (def ^:const DEFAULT_SWEEP_MIN_AGE_MS
@@ -1009,7 +1033,8 @@
   ([store stored-db] (record-store-refs store stored-db nil))
   ([store stored-db index-type]
    (go-try S
-           (let [rec-config    (:config stored-db)
+           (let [stored-db     (<? S (delta/resolve-roots store stored-db {:sync? false}))
+                 rec-config    (:config stored-db)
                  index-type    (or index-type (:index rec-config) dc/*default-index*)
                  schema-meta   (when-let [k (:schema-meta-key stored-db)]
                                  (<? S (k/get store k)))
