@@ -66,7 +66,13 @@
           (invalid! "Dependency selector has an invalid or oversized term"))))
     (when (> (reduce + (map count (vals selector))) max-terms)
       (invalid! "Dependency selector exceeds term limit"))
-    selector))
+    ;; Membership must mean ordinary value equality, including when a caller
+    ;; supplies a sorted set whose comparator equates distinct attributes.
+    (reduce-kv (fn [m k terms]
+                 (if (instance? #?(:clj clojure.lang.PersistentHashSet :cljs cljs.core/PersistentHashSet) terms)
+                   m
+                   (assoc m k (into #{} terms))))
+               selector selector)))
 
 (defn validate-options!
   "Validate enrollment options without changing any DB value."

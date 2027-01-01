@@ -180,7 +180,8 @@
     (is (identical? changed irrelevant))
     (is (not (identical? changed reverted)))
     (is (not (identical? initial reverted)))
-    (is (identical? reverted (deps/token after ::catalog)))
+    ;; Netting restores the original assertion after the last callback.
+    (is (not (identical? reverted (deps/token after ::catalog))))
     (is (true? (deps/valid? initial db ::catalog)))))
 
 (deftest enrollment-merges-removes-and-replaces-slots
@@ -430,3 +431,35 @@
       (is (integer? eid))
       (is (not (deps/unchanged-entity? (deps/token tracked ::rows) (deps/token after ::rows) eid)))
       (is (deps/unchanged-entity? (deps/token tracked ::rows) (deps/token after ::rows) (inc eid))))))
+
+(deftest netting-invalidates-intermediate-row-certificates
+  (doseq [history? [false true]]
+    (let [spec {:entity-namespaces #{"catalog"}}
+          db (apply-tx (dc/empty-db {} {:schema-flexibility :read :keep-history? history?
+                                        :attribute-refs? false})
+                       [[:db/add 10000 :catalog/value 1]] {:track-dependencies {::rows spec}})
+          observe (fn [db]
+                    (let [d (first (d/datoms db :eavt 10000 :catalog/value))]
+                      [(deps/token db ::rows spec) (:tx d) (:v d)]))
+          intermediate (atom nil)
+          after (apply-tx db [[:db/add 10000 :catalog/value 2]
+                              [:db/add 10000 :catalog/value 1.0]
+                              [:db.fn/call (fn [db] (reset! intermediate (observe db)) [])]])
+          [token tx value] @intermediate
+          [final-token final-tx final-value] (observe after)]
+      (is (= 1.0 value))
+      (is (= 1 final-value))
+      (is (not= tx final-tx))
+      (is (not (deps/unchanged-entity? token final-token 10000)))
+      (is (deps/unchanged-entity? token final-token 10001)))))
+
+(deftest selector-membership-uses-value-equality
+  (let [spec {:entity-namespaces #{"catalog"} :exclude-attributes #{:other/value}}
+        by-name (sorted-set-by #(compare (name %1) (name %2)) :other/value)
+        enrolled (assoc spec :exclude-attributes by-name)
+        db (apply-tx (fixture-db) [] {:track-dependencies {::rows enrolled}})
+        after (apply-tx db [[:db/add 10000 :catalog/value 2]])
+        token (deps/token db ::rows spec)]
+    (is (some? token))
+    (is (nil? (deps/token db ::rows (assoc spec :exclude-attributes #{:catalog/value}))))
+    (is (not (deps/unchanged-entity? token (deps/token after ::rows spec) 10000)))))
