@@ -329,8 +329,8 @@
    `:held` says which of the two have a root without a key in the store."
   ([rec store] (record-sets rec store nil))
   ([rec store {:keys [seen]}]
-   (let [index (get-in rec [:config :index])
-         rec (delta/resolve-roots store rec {:sync? true :seen seen})
+   (let [rec (delta/resolve-roots store (sh/with-header-settings store rec) {:sync? true :seen seen})
+         index (get-in rec [:config :index])
          attach (fn [k root]
                   (when k
                     (cond-> (di/with-storage index k (:storage store))
@@ -499,7 +499,7 @@
         found {:keep-history? (boolean (get rc :keep-history? (:keep-history? expected)))
                :attribute-refs? (boolean (get rc :attribute-refs? (:attribute-refs? expected)))
                :index (get rc :index (:index expected))}
-        temporal? (some? (:temporal-eavt-key rec))]
+        temporal? (delta/history? rec)]
     (when-not (and (= found expected)
                    (= temporal? (boolean (:keep-history? expected))))
       (fail! (str "commit " cid " was written with "
@@ -1475,7 +1475,7 @@
                :commit-graph? (boolean (get c :commit-graph? (:commit-graph? settings)))
                :attribute-refs? (boolean (get c :attribute-refs? (:attribute-refs? settings)))
                :index (get c :index (:index settings))
-               :temporal-trees? (some? (:temporal-eavt-key rec))}
+               :temporal-trees? (delta/history? rec)}
         wanted (assoc settings :temporal-trees? (boolean (:history? settings)))]
     (when-not (= found wanted)
       {:found found :expected wanted})))

@@ -255,7 +255,7 @@
                               ;; holds its writer's store config; the new branch's
                               ;; record does not copy it.
                               updated-db (cond-> (-> stored-db
-                                                     (update :config ds/config->stored)
+                                                     (update :config sh/record-config)
                                                      (assoc-in [:config :branch] new-branch)
                                                      (dissoc :secondary-index-keys))
                                            (seq branched-sec-keys) (assoc :secondary-index-keys branched-sec-keys))]
@@ -320,9 +320,7 @@
                         ;; is prepared or written: the head this publishes
                         ;; carries exactly the header's settings.
                         store    (<?- (sh/checked-store! (:store db) opts))
-                        db       (sh/with-header-settings
-                                   store
-                                   (sh/check-head! store (assoc db :store store)))
+                        db       (sh/check-head! store (assoc db :store store))
                         gc-sid   (ds/canonical-store-id
                                   store (get-in db [:config :store]))
                         gc-token (guard/writing! gc-sid)

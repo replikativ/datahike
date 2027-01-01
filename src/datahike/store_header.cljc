@@ -30,6 +30,7 @@
             [datahike.config :as dc]
             [datahike.constants :as c]
             [datahike.index.interface :as di]
+            [datahike.store :as ds]
             [konserve.core :as k]
             [konserve.utils :refer [#?(:clj async+sync) *default-sync-translation*]
              #?@(:cljs [:refer-macros [async+sync]])]
@@ -646,22 +647,30 @@
                      :else
                      (throw (legacy-store-error nil))))))))
 
+(defn record-config
+  "`config` as a branch head or a commit holds it: what `ds/config->stored` keeps without the
+   settings of the header."
+  [config]
+  (apply dissoc (ds/config->stored config) settings-keys))
+
+(defn with-header-settings
+  "`stored-db`, a record or a db, with the header's create-time settings in its config: the
+   header is the authority, and a record does not repeat them (`record-config`)."
+  [store stored-db]
+  (let [header (and stored-db (:header (opened store)))
+        fixed  (some-> header header-settings)]
+    (if (or (nil? fixed) (= fixed (select-keys (:config stored-db) settings-keys)))
+      stored-db
+      (update stored-db :config merge fixed))))
+
 (defn check-head!
   "Refuse `stored-db`, a branch head or commit read through `store`, when its
    stored config disagrees with the header `store` was opened with
    (`check-head-settings!`). Every path that turns a stored head into a db
-   passes it here. Returns `stored-db`."
+   passes it here. Returns `stored-db` with the settings, which a record does not repeat
+   (`with-header-settings`)."
   [store stored-db]
   (when-let [header (:header (opened store))]
     (when stored-db
       (check-head-settings! header (:config stored-db))))
-  stored-db)
-
-(defn with-header-settings
-  "`stored-db` with the header's create-time settings over its stored config:
-   the header is the authority. `check-head!` refuses a head that disagrees,
-   so this only fills in what a head does not carry."
-  [store stored-db]
-  (if-let [header (and stored-db (:header (opened store)))]
-    (update stored-db :config merge (header-settings header))
-    stored-db))
+  (with-header-settings store stored-db))

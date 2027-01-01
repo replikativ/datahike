@@ -77,14 +77,11 @@
         (swap! n inc)))
     (k/update-in store [branch]
                  (fn [stored]
-                   (when roots?
-                     (doseq [sk root-keys
-                             :let [p (get stored sk)]
-                             :when (instance? PersistentSortedSet p)]
-                       (set! (.-_count ^PersistentSortedSet p) (int -1))))
-                   (update stored :meta #(-> %
-                                             (dissoc :datahike/index-counts)
-                                             (assoc :persistent.set/version "0.5.146"))))
+                   (-> stored
+                       (cond-> roots? (update :indexes update-vals (fn [[address _]] [address -1])))
+                       (update :meta #(-> %
+                                          (dissoc :datahike/index-counts)
+                                          (assoc :persistent.set/version "0.5.146")))))
                  {:sync? true})
     @n))
 

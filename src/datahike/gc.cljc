@@ -1033,7 +1033,7 @@
   ([store stored-db] (record-store-refs store stored-db nil))
   ([store stored-db index-type]
    (go-try S
-           (let [stored-db     (<? S (delta/resolve-roots store stored-db {:sync? false}))
+           (let [stored-db     (<? S (delta/resolve-roots store (sh/with-header-settings store stored-db) {:sync? false}))
                  rec-config    (:config stored-db)
                  index-type    (or index-type (:index rec-config) dc/*default-index*)
                  schema-meta   (when-let [k (:schema-meta-key stored-db)]

@@ -48,10 +48,10 @@
 
 (defn stored-db? [obj]
   ;; TODO use proper schema to match?
-  (let [keys-to-check [:eavt-key :aevt-key :avet-key :config
-                       :max-tx :max-eid :op-count :hash :meta]]
-    (= (count (select-keys obj keys-to-check))
-       (count keys-to-check))))
+  (let [keys-to-check [:config :max-tx :max-eid :op-count :hash :meta]]
+    (and (every? #(contains? obj %) keys-to-check)
+         (or (contains? obj :indexes)
+             (every? #(contains? obj %) [:eavt-key :aevt-key :avet-key])))))
 
 (def ^:private stored-head-identity-keys
   "Persisted fields that determine a database materialized from a legacy head.
@@ -65,7 +65,8 @@
    :max-tx :max-eid :op-count :hash :meta :avet-build :avet-build-result])
 
 (defn- stored-head-identity [stored]
-  (-> (select-keys stored stored-head-identity-keys)
+  (-> (assoc stored :merkle-roots (delta/merkle-roots stored))
+      (select-keys stored-head-identity-keys)
       (update :meta dissoc :datahike/commit-id)))
 
 (defn get-and-clear-pending-kvs!
@@ -766,13 +767,24 @@
         {::stored-head-identity (stored-head-identity stored-db)})
       runtime-schema-meta))))
 
+(defn- complete-record
+  "`stored-db` with the settings of the store header, without which it is no database."
+  [store stored-db]
+  (let [stored-db (sh/with-header-settings store stored-db)]
+    (when-not (contains? (:config stored-db) :index)
+      (log/raise "A commit record can be read only through a store that was opened with its header."
+                 {:type :datahike/record-without-settings
+                  :commit-id (get-in stored-db [:meta :datahike/commit-id])}))
+    stored-db))
+
 (defn- writable-snapshot
   "The db of `stored-db`, on which a commit can build: what that needs to know of the record
    is kept with the store."
   [stored-db store opts]
   (async+sync (:sync? opts) *default-sync-translation*
               (go-try-
-               (let [schema-meta (<?- (read-schema-meta store stored-db opts))
+               (let [stored-db   (complete-record store stored-db)
+                     schema-meta (<?- (read-schema-meta store stored-db opts))
                      resolved    (<?- (delta/resolve-roots store stored-db opts))]
                  (delta/remember! store (delta/state resolved) nil)
                  (materialize-db resolved store schema-meta)))))
@@ -791,7 +803,8 @@
 (defn- read-only-snapshot [stored-db store sync?]
   (async+sync sync? *default-sync-translation*
               (go-try-
-               (let [schema-meta (<?- (read-schema-meta store stored-db {:sync? sync?}))
+               (let [stored-db   (complete-record store stored-db)
+                     schema-meta (<?- (read-schema-meta store stored-db {:sync? sync?}))
                      resolved    (<?- (delta/resolve-roots store stored-db {:sync? sync?}))]
                  (binding [*on-secondary-restore-failure* :drop]
                    (materialize-db resolved store schema-meta))))))
@@ -1056,7 +1069,7 @@
        (not= :memory (get-in config [:store :backend]))
        (some? stored-db)
        (every? some?
-               (vals (select-keys (:merkle-roots stored-db)
+               (vals (select-keys (delta/merkle-roots stored-db)
                                   [:eavt-key :aevt-key :avet-key])))))
 
 (defn create-commit-id
@@ -1071,7 +1084,7 @@
   ([db stored-db]
    (let [{:keys [max-tx max-eid meta config]} db]
      (if (audit-grade? config stored-db)
-       (uuid [(:merkle-roots stored-db)
+       (uuid [(delta/merkle-roots stored-db)
               (:schema-meta-key stored-db)
               max-tx max-eid
               (dissoc meta :datahike/commit-id)])
@@ -1291,7 +1304,8 @@
         commit-graph? (get config :commit-graph? true)
         parent (delta/known-state store (get-in db [:meta :datahike/parents]))
         opts (cond-> {:durable-roots (set (vals (:base parent)))}
-               state (assoc :root-buffer delta/root-buffer))
+               state (assoc :hold-root? true :root-buffer delta/root-buffer)
+               (not (or state (delta/erases? parent db))) (assoc :root-buffer (delta/checkpoint-buffer config)))
         copies? #?(:clj apart? :cljs (or apart? (not sync?)))]
     (async+sync sync? *default-sync-translation*
                 (go-try-
@@ -1309,7 +1323,7 @@
                          ;; settings (`ds/config->stored`); the cid never covered config.
                          record (-> stored
                                     (assoc-in [:meta :datahike/commit-id] cid)
-                                    (update :config ds/config->stored))
+                                    (update :config sh/record-config))
                          {:keys [record state]}
                          (cond
                            state (dt/delivered!
@@ -1321,7 +1335,7 @@
                            :else {:record record})]
                      {:db db
                       :cid cid
-                      :record record
+                      :record (cond-> record (durable-trees? config) delta/without-indexes)
                       :state state
                       :schema-write schema-write
                       :writes writes})
@@ -1396,7 +1410,7 @@
          ;; the header's create-time settings: a db whose config disagrees is
          ;; refused before anything is prepared or written, and one that lacks
          ;; a setting gets the header's.
-         db (sh/with-header-settings (:store db) (sh/check-head! (:store db) db))
+         db (sh/check-head! (:store db) db)
          new-head-revision (atom nil)]
      (async+sync sync? *default-sync-translation*
                  (go-try-
@@ -1940,7 +1954,7 @@
                      :hash            hash
                      :merkle-roots    merkle-roots
                      :schema-meta-key schema-meta-key
-                     :config          (ds/config->stored
+                     :config          (sh/record-config
                                        (update config :initial-tx (comp not empty?)))
                      :meta            meta
                      :eavt-key        (detach eavt')
@@ -1952,7 +1966,8 @@
                        :temporal-avet-key (detach temporal-avet')}))
              cid (create-commit-id db pre-cid-stored)
              meta (assoc meta :datahike/commit-id cid)
-             db-to-store (assoc pre-cid-stored :meta meta)
+             db-to-store (cond-> (assoc pre-cid-stored :meta meta)
+                           (durable-trees? config) delta/without-indexes)
          ;; GC guard: same values-then-pointer sequence as commit!. A brand-new
          ;; store cannot be collected (no :branches key yet), but a store being
          ;; RE-created after delete-database can still have a background collector
@@ -2471,7 +2486,7 @@
      (when-not (and cid (or (keyword? target) (= cid target)))
        (log/raise "The target of a fast-forward is not a commit in this store."
                   {:type :fast-forward/target-not-found :target target}))
-     (sh/with-header-settings store (sh/check-head! store stored)))))
+     (sh/check-head! store stored))))
 
 (defn- check-descends-from!
   "Yields an error unless the commit `ancestor` can be reached from the record
@@ -2648,7 +2663,7 @@
                        written (<?- (write-fast-forward-head!
                                      store branch
                                      (-> stored
-                                         (update :config ds/config->stored)
+                                         (update :config sh/record-config)
                                          (assoc-in [:config :branch] branch))
                                      revision))]
                    (with-meta

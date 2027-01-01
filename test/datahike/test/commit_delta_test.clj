@@ -88,10 +88,10 @@
             (is (<= (if (false? (:commit-graph? extra)) 0 10)
                     (- (objects) before)
                     (if (false? (:commit-graph? extra)) 10 20)))
-            (let [{:keys [delta merkle-roots eavt-root]} (record @conn)]
+            (let [{:keys [delta indexes eavt-root]} (record @conn)]
               (is (some? delta))
               (is (nil? eavt-root))
-              (is (not (k/exists? (:store @@conn) (:eavt-key merkle-roots) {:sync? true}))
+              (is (not (k/exists? (:store @@conn) (first (:eavt indexes)) {:sync? true}))
                   "the root it names has no object")
               (doseq [key (delta/dependencies {:delta delta})]
                 (is (k/exists? (:store @@conn) key {:sync? true}))))
@@ -257,6 +257,82 @@
           (reopen! conn cfg)
           (is (= [] (filterv #(= secret (:v %)) (d/datoms (d/history @@conn) :eavt)))))))))
 
+(defn- buffered
+  "The numbers of buffered changes of the branches of `index`, as they are stored: that of its
+   root, and those of the branches below it."
+  [conn index]
+  (let [{:keys [store] :as db} @(:wrapped-atom conn)
+        blob #(let [node (k/get store % nil {:sync? true})]
+                (when-not (instance? org.replikativ.persistent_sorted_set.Leaf node)
+                  (nodes/node->blob node)))
+        size #(reduce + 0 (map count (vals (:slots %))))
+        root (blob (.-_address ^PersistentSortedSet (get db index)))]
+    [(size root)
+     (loop [below (:addresses root), sizes []]
+       (if-let [blobs (seq (keep blob below))]
+         (recur (mapcat :addresses blobs) (into sizes (map size) blobs))
+         sizes))]))
+
+(defn- checkpoint! [conn]
+  (loop []
+    (small-writes! conn 1)
+    (when (:delta (record conn)) (recur))))
+
+(deftest after-a-checkpoint-only-roots-hold-changes-of-others
+  (with-redefs [delta/max-commits 5]
+    (doseq [keep-history? [true false]]
+      (testing (str "history: " keep-history?)
+        (with-db* {:index-config {:branching-factor 8 :diff-buf-size 64} :keep-history? keep-history?}
+          (fn [conn _]
+            (fill! @conn)
+            (dotimes [_ 6]
+              (small-writes! @conn 7)
+              (checkpoint! @conn)
+              (doseq [index (cond->> indexes (not keep-history?) (take 3))
+                      :let [[root below] (buffered @conn index)]]
+                (is (every? zero? below) "a branch below the root")
+                (is (<= root (delta/checkpoint-buffer {})))
+                (when-not keep-history? (is (zero? root)))))
+            (when keep-history?
+              (is (pos? (first (buffered @conn :eavt))) "there is something to hold")
+              (d/transact @conn [[:db.history.purge/before (Date. 0)]])
+              (doseq [index indexes]
+                (is (zero? (first (buffered @conn index))) "a purge leaves none")))))))))
+
+(deftest a-purge-erases-what-a-root-has-replaced
+  ;; The current index does not change with this purge, and its root is stored already. It says
+  ;; that the value is not in a leaf any more which still has it.
+  (with-redefs [delta/max-commits 5]
+    (with-db* {:index-config {:branching-factor 16 :diff-buf-size 64}
+               :store {:backend :file :path (fs/temp-store-path! "dh-commit-delta-purge") :id (random-uuid)
+                       :config {:encoding {:compressor {:type :none}}}}}
+      (fn [conn cfg]
+        (let [secret "a-value-to-erase"]
+          (d/transact @conn (mapv (fn [i] {:db/id (+ 1000 i) :n i :s (if (= i 7) secret (str "entity " i))}) (range 300)))
+          (checkpoint! @conn)
+          (d/transact @conn [{:db/id 1007 :s "another value"}])
+          (checkpoint! @conn)
+          (collect! @conn (Date.))
+          (is (pos? (files-with cfg secret)))
+          (is (pos? (first (buffered @conn :eavt))))
+          (d/transact @conn [[:db.history.purge/before (Date.)]])
+          (collect! @conn (Date.))
+          (is (zero? (files-with cfg secret))))))))
+
+(deftest without-history-a-checkpoint-erases-what-was-retracted
+  (with-redefs [delta/max-commits 5]
+    (with-db* {:index-config {:branching-factor 16 :diff-buf-size 64} :keep-history? false
+               :store {:backend :file :path (fs/temp-store-path! "dh-commit-delta-purge") :id (random-uuid)
+                       :config {:encoding {:compressor {:type :none}}}}}
+      (fn [conn cfg]
+        (let [secret "a-value-to-erase"]
+          (d/transact @conn (mapv (fn [i] {:db/id (+ 1000 i) :n i :s (if (= i 7) secret (str "entity " i))}) (range 300)))
+          (checkpoint! @conn)
+          (d/transact @conn [{:db/id 1007 :s "another value"}])
+          (checkpoint! @conn)
+          (collect! @conn (Date.))
+          (is (zero? (files-with cfg secret))))))))
+
 (deftest a-collection-keeps-what-a-commit-builds-on
   (with-db* {:index-config {:branching-factor 16 :diff-buf-size 64}}
     (fn [conn cfg]
@@ -293,7 +369,7 @@
             (while (or (some? (:delta (record @conn)))) (small-writes! @conn 1))
             (d/transact @conn [{:db/id 1001 :n 9999}])
             (let [step #(d/transact @conn [{:db/id 1002 :s (str (random-uuid))}])
-                  avet #(get-in (record @conn) [:merkle-roots :avet-key])
+                  avet #(get-in (record @conn) [:indexes :avet 0])
                   held (avet)]
               (dotimes [_ 4] (step))
               (is (some? (:delta (record @conn))))

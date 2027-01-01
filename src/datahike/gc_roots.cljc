@@ -63,6 +63,7 @@
   (:require [datahike.constants :as c]
             [datahike.gc-guard :as guard]
             [datahike.store :as ds]
+            [datahike.store-header :as sh]
             [konserve.core :as k]
             [replikativ.logging :as log]
             #?(:clj  [konserve.utils :as ku :refer [async+sync *default-sync-translation*]]
@@ -239,7 +240,7 @@
         (cond-> (not= :ref kind) (update :meta dissoc :datahike/parents))
         ;; A copy of a commit written by an earlier release would carry its
         ;; writer's store credentials into a fresh key.
-        (cond-> (contains? record :config) (update :config ds/config->stored)))))
+        (cond-> (contains? record :config) (update :config sh/record-config)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Lifecycle
@@ -353,7 +354,7 @@
    ;; rewritten checkpoint could look unchanged and its new nodes go unwalked.
    (k/assoc (:store db) (record-key id)
             (cond-> (assoc record :datahike.gc/rev (new-id))
-              (contains? record :config) (update :config ds/config->stored))
+              (contains? record :config) (update :config sh/record-config))
             opts)))
 
 (defn release!

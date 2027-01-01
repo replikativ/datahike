@@ -8,6 +8,7 @@
             [datahike.index.interface :as dii]
             [datahike.writing :as dsi]
             [datahike.online-gc :as online-gc]
+            [datahike.commit-delta :as delta]
             [datahike.store-header :as sh]
             [datahike.config :as dc]
             [datahike.tools :as dt #?(:clj :refer :cljs :refer-macros) [meta-data]]
@@ -223,7 +224,8 @@
       (when (and (= :datahike.index/persistent-set index)
                  (not (dii/counts-complete? stored-db))
                  (not (contains? @counts-warned k)))
-        (let [roots (vec (for [ik [:eavt-key :aevt-key :avet-key
+        (let [stored-db (delta/with-indexes nil stored-db)
+              roots (vec (for [ik [:eavt-key :aevt-key :avet-key
                                    :temporal-eavt-key :temporal-aevt-key :temporal-avet-key]
                                :let [ix (get stored-db ik)]
                                :when (and ix (not (dii/root-count-known? index ix)))]
@@ -760,7 +762,7 @@
                                                        :config config})
                                            (log/raise "Database does not exist." {:type   :db-does-not-exist
                                                                                   :config config}))))
-                           stored-db (sh/with-header-settings store (sh/check-head! store stored-db))
+                           stored-db (sh/check-head! store stored-db)
                            [config store stored-db]
                            (let [intended-index (:index config)
                                  stored-index   (get-in stored-db [:config :index])]
@@ -771,9 +773,7 @@
                                        store     (ds/add-cache-and-handlers raw-store config)
                                        _ (vswap! pending* assoc :store store)
                                        _ (<?- (ds/ready-store (assoc store-config :opts opts) store))
-                                       stored-db (sh/with-header-settings
-                                                   store
-                                                   (sh/check-head! store (<?- (k/get store (:branch config) nil opts))))]
+                                       stored-db (sh/check-head! store (<?- (k/get store (:branch config) nil opts)))]
                                    [config store stored-db]))
                                [config store stored-db]))
                          ;; Adopt create-time-fixed index settings (:index-config
@@ -799,18 +799,14 @@
                                (= fixed config)
                                (let [store     (ds/add-cache-and-handlers raw-store config')
                                      _ (vswap! pending* assoc :store store)
-                                     stored-db (sh/with-header-settings
-                                                 store
-                                                 (sh/check-head! store (<?- (k/get store (:branch config') nil opts))))]
+                                     stored-db (sh/check-head! store (<?- (k/get store (:branch config') nil opts)))]
                                  [config' store stored-db])
 
                                :else
                                (let [store     (ds/add-cache-and-handlers raw-store config')
                                      _ (vswap! pending* assoc :store store)
                                      _ (<?- (ds/ready-store (assoc store-config :opts opts) store))
-                                     stored-db (sh/with-header-settings
-                                                 store
-                                                 (sh/check-head! store (<?- (k/get store (:branch config') nil opts))))]
+                                     stored-db (sh/check-head! store (<?- (k/get store (:branch config') nil opts)))]
                                  [config' store stored-db])))
                          ;; The runtime db is built from the connect-time config (below),
                          ;; but value-size caps live only in the *stored* config (written

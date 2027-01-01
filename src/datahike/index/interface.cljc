@@ -69,16 +69,20 @@
   (-has-subtree-counts? [index] "Returns true if count-slice is O(log n). False means counts are missing and count-slice would degrade to O(n).")
   (-flush [index backend] [index backend opts]
     "Queue what is not stored yet for writing and return the index. Afterwards everything
-     that its root reaches is in the store or in the queue, the root included, and no node
-     holds changes of others. This may read nodes, unless `:sync? false` is given in
-     ClojureScript, which returns an async expression.
+     that its root reaches is in the store or in the queue, the root included. This may read
+     nodes, unless `:sync? false` is given in ClojureScript, which returns an async
+     expression.
 
-     `:root-buffer n` in `opts` is for a commit that holds the root itself, as a change to
-     the one before (`datahike.commit-delta`): the root may hold up to `n` changes of the
-     nodes below, and is not queued. The index holds it from then on, see `-held-root`.
+     `:root-buffer n` in `opts` lets the root hold up to `n` changes of the nodes below. No
+     other node holds any. Without it the root has none either, also that of an index which
+     did not change: then no node that was replaced is left behind a change.
+
+     `:hold-root?` is for a commit that holds the root itself, as a change to the one before
+     (`datahike.commit-delta`): the root is not queued. The index holds it from then on, see
+     `-held-root`.
 
      `:durable-roots` are addresses of roots known to be in the store. A flush without
-     `:root-buffer` queues the root of an index that did not change as well, if the index
+     `:hold-root?` queues the root of an index that did not change as well, if the index
      holds it and it is not one of them. If that takes new nodes, they are in a new index,
      which is returned: others may be reading this one.")
   (-transient [index] "Returns a transient version of the index")
@@ -180,6 +184,11 @@
   (fn [index-name _index _storage] index-name))
 
 (defmethod with-storage :default [_index-name index _storage] index)
+
+(defmulti stored-index
+  "The index of `index-type` (`:eavt`, `:aevt` or `:avet`) with `count` elements whose root
+   `store` has under `address`. A `count` of -1 is one that is not known. Reads nothing."
+  (fn [index-name _store _index-type _address _count] index-name))
 
 (def counts-complete
   "What a database's `:meta` holds under `:datahike/index-counts` once every branch
