@@ -717,7 +717,7 @@
     (binding [dq/*disable-planner* false dq/*query-result-cache?* false]
       (with-redefs [metrics/query-planning! (fn [_ status _] (swap! events conj status))]
         (is (empty? (d/q query empty-target)))
-        (let [fields (select-keys built [:eavt :avet :aevt :max-eid :max-tx :hash :op-count])
+        (let [fields (select-keys built [:eavt :avet :aevt :max-t :max-tx :hash :op-count])
               published (:db-after (writing/publish-built-db! empty-target fields))]
           (is (not= (db/snapshot-id empty-target) (db/snapshot-id published)))
           (is (= 25 (count (d/q query published))))

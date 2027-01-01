@@ -9,7 +9,7 @@
    [datahike.datom :as dd]
    [datahike.constants :as const]
    [datahike.tools :as tools]
-   [datahike.test.utils]
+   [datahike.test.utils :as utils]
    [datahike.test.core-test]
    [clojure.spec.alpha :as s]
    [clojure.spec.gen.alpha :as gen]))
@@ -402,12 +402,13 @@
                                           [:db/add -2 :name "Petr"]
                                           [:db/add -2 :age 22]]})
         t2   (tx/transact conn {:tx-data [[:db/add "Serg" :name "Sergey"]
-                                          [:db/add "Serg" :age 30]]})]
-    (is (= (:tempids t1) {-1 1, -2 2, :db/current-tx (+ const/tx0 1)}))
-    (is (= (:tempids t2) {"Serg" 3, :db/current-tx (+ const/tx0 2)}))
-    (is (= #{[1 "Ivan" 19   (+ const/tx0 1)]
-             [2 "Petr" 22   (+ const/tx0 1)]
-             [3 "Sergey" 30 (+ const/tx0 2)]}
+                                          [:db/add "Serg" :age 30]]})
+        [ivan petr serg] (map #(+ const/user0 %) [2 3 5])]
+    (is (= (:tempids t1) {-1 ivan, -2 petr, :db/current-tx (+ const/tx0 1)}))
+    (is (= (:tempids t2) {"Serg" serg, :db/current-tx (+ const/tx0 4)}))
+    (is (= #{[ivan "Ivan" 19   (+ const/tx0 1)]
+             [petr "Petr" 22   (+ const/tx0 1)]
+             [serg "Sergey" 30 (+ const/tx0 4)]}
            (d/q '[:find  ?e ?n ?a ?t
                   :where [?e :name ?n ?t]
                   [?e :age ?a]] @conn)))
@@ -430,7 +431,8 @@
             :where [?e :name ?n]
             [?e :friend ?fe]
             [?fe :name ?fn]]]
-    (is (= (:tempids tx) {-1 3, -2 4, "B" 5, -3 6, :db/current-tx (+ const/tx0 2)}))
+    (is (= {-1 4, -2 5, "B" 6, -3 7, :db/current-tx (+ const/tx0 2)}
+           (utils/short-ids (:tempids tx))))
     (is (= (d/q {:query q :args [@conn "Sergey"]}) #{["Ivan"] ["Petr"]}))
     (is (= (d/q {:query q :args [@conn "Boris"]}) #{["Oleg"]}))
     (is (= (d/q {:query q :args [@conn "Oleg"]}) #{["Boris"]}))
@@ -492,17 +494,18 @@
                                               {:db/id tx-tempid, :prop1 "prop1"}
                                               [:db/add tx-tempid :prop2 "prop2"]
                                               [:db/add -1 :name "Y"]
-                                              [:db/add -1 :created-at tx-tempid]]})]
-        (is (= #{[1 :db/ident :created-at]
-                 [1 :db/valueType :db.type/ref]
-                 [2 :name "X"]
-                 [2 :created-at (+ const/tx0 1)]
+                                              [:db/add -1 :created-at tx-tempid]]})
+            [x y] (map #(+ const/user0 %) [2 3])]
+        (is (= #{[const/first-schema-id :db/ident :created-at]
+                 [const/first-schema-id :db/valueType :db.type/ref]
+                 [x :name "X"]
+                 [x :created-at (+ const/tx0 1)]
                  [(+ const/tx0 1) :prop1 "prop1"]
                  [(+ const/tx0 1) :prop2 "prop2"]
-                 [3 :name "Y"]
-                 [3 :created-at (+ const/tx0 1)]}
+                 [y :name "Y"]
+                 [y :created-at (+ const/tx0 1)]}
                (d/q '[:find ?e ?a ?v :where [?e ?a ?v]] @conn)))
-        (is (= (assoc {-1 3, :db/current-tx (+ const/tx0 1)}
+        (is (= (assoc {-1 y, :db/current-tx (+ const/tx0 1)}
                       tx-tempid (+ const/tx0 1))
                (:tempids tx1)))
         (let [tx2   (tx/transact conn {:tx-data [[:db/add tx-tempid :prop3 "prop3"]]})
@@ -511,10 +514,12 @@
                  {:prop3 "prop3"})))
         (let [tx3   (tx/transact conn {:tx-data [{:db/id tx-tempid, :prop4 "prop4"}]})
               tx-id (get-in tx3 [:tempids tx-tempid])]
-          (is (= tx-id (+ const/tx0 3)))
+          (is (= tx-id (+ const/tx0 5)))
           (is (= (into {} (d/entity @conn tx-id))
                  {:prop4 "prop4"})))
         (d/release conn)))))
+
+(def ^:private tx1 (inc const/tx0))
 
 (tx/deftest test-tx-meta
   (testing "simple test"
@@ -545,13 +550,9 @@
           _    (tx/transact conn {:tx-data [{:name "Sergey"
                                              :age  5}]
                                   :tx-meta {:db/txInstant date}})]
-      (is (= [[1 :age 5 536870913 true]
-              [1 :name "Sergey" 536870913 true]
-              [536870913
-               :db/txInstant
-               date
-               536870913
-               true]]
+      (is (= [[tx1 :db/txInstant date tx1 true]
+              [(+ const/user0 2) :age 5 tx1 true]
+              [(+ const/user0 2) :name "Sergey" tx1 true]]
              (mapv (comp #(into [] %) seq)
                    (d/datoms @conn :eavt))))
       (d/release conn)))
@@ -566,7 +567,7 @@
                    :db/valueType   :db.type/long}]
           conn (tx/connect {:initial-tx schema
                             :schema-flexibility :write})]
-      (is (thrown-with-msg? Throwable #"Bad entity attribute :foo at \[:db/add 536870914 :foo :bar 536870914\], not defined in current schema"
+      (is (thrown-with-msg? Throwable #"Bad entity attribute :foo at \[:db/add 13194139533314 :foo :bar 13194139533314\], not defined in current schema"
                             (tx/transact conn {:tx-data [{:name "Sergey"
                                                           :age  5}]
                                                :tx-meta {:foo :bar}})))
@@ -576,7 +577,7 @@
           _    (tx/transact conn {:tx-data [{:name "Sergey"
                                              :age  5}]
                                   :tx-meta {:foo :bar}})]
-      (is (= #{[536870913 :bar]}
+      (is (= #{[tx1 :bar]}
              (d/q '[:find ?e ?v
                     :where [?e :foo ?v]]
                   @conn)))
@@ -586,7 +587,7 @@
           _    (tx/transact conn {:tx-data [{:name "Sergey"
                                              :age  5}]
                                   :tx-meta {:foo :bar}})
-          _    (tx/transact conn {:tx-data [[:db/retract 536870913 :foo :bar]]})]
+          _    (tx/transact conn {:tx-data [[:db/retract tx1 :foo :bar]]})]
       (is (= #{}
              (d/q '[:find ?e ?v
                     :where [?e :foo ?v]]
@@ -597,8 +598,8 @@
           _    (tx/transact conn {:tx-data [{:name "Sergey"
                                              :age  5}]
                                   :tx-meta {:foo :bar}})
-          _    (tx/transact conn {:tx-data [{:db/id 536870913 :foo :baz}]})]
-      (is (= #{[536870913 :baz]}
+          _    (tx/transact conn {:tx-data [{:db/id tx1 :foo :baz}]})]
+      (is (= #{[tx1 :baz]}
              (d/q '[:find ?e ?v
                     :where [?e :foo ?v]]
                   @conn)))

@@ -5,6 +5,8 @@
   (:require [clojure.test :refer [deftest testing is]]
             [datomic.api :as dt]
             [datahike.api :as d]
+            [datahike.constants :as const]
+            [datahike.db.ids :as ids]
             [datahike.migrate.datomic :as dtm]
             [datahike.migrate.fs :as fs]
             [datahike.writer :as dwriter]))
@@ -44,11 +46,11 @@
 
 (defn- fingerprint [db]
   {:history (mapv (juxt :e :a :v :tx :added) (d/datoms (d/history db) :eavt))
-   :max-eid (:max-eid db) :max-tx (:max-tx db)})
+   :allocator (select-keys db ids/allocator-keys)})
 
 (defn- opts [dtm-conn]
   {:resume? true :window 2 :batch-size 8 :resume-key "pm-1"
-   :eids (dtm/partition-mapping dtm-conn {:base 1000})})
+   :eids (dtm/partition-mapping dtm-conn {:base (+ const/user0 1000)})})
 
 (deftest a-partition-mapping-import-resumes-after-a-reconnect
   (testing "the mapping's overlap check is against the target as the import
@@ -85,7 +87,7 @@
       (let [conn (d/connect cfg)
             ;; a mapping above what the first run wrote, so the overlap check
             ;; passes and the identity is what is compared
-            err (try (dtm/import-from-datomic! conn cb (assoc (opts cb) :eids (dtm/partition-mapping cb {:base 5000})))
+            err (try (dtm/import-from-datomic! conn cb (assoc (opts cb) :eids (dtm/partition-mapping cb {:base (+ const/user0 5000)})))
                      nil
                      (catch Exception e (ex-data e)))]
         (is (= :import/resume-mismatch (:error err)) (pr-str err))

@@ -30,20 +30,17 @@
    Measured, not assumed (`.internal/datomic-prototype/FINDINGS.md` has the
    probes). Two hard limits shape everything here.
 
-   **Datomic's ids do not fit datahike's.** datahike's `emax`/`txmax` are
-   `0x7FFFFFFF` = 2 147 483 647. A Datomic user eid is around 1.76e13 and a tx
-   entity id around 1.3e13 — four orders of magnitude above the ceiling. So
-   `{:eids :preserve}` is impossible against a Datomic source and is REFUSED
-   here rather than silently downgraded. Worse than impossible, it is quiet:
-   datahike does not range-check an incoming eid, it simply reallocates, so
-   passing Datomic ids through would look like it worked.
+   **Datomic's entity ids are not all ids here.** Both databases put a partition
+   above a 42-bit counter, and 0, 3 and 4 mean the same partitions in both. But
+   datahike has no other partitions, Datomic's implicit ones exceed the 53 bits
+   datahike allows, and partition 0 holds each database's own system entities
+   and attributes. So `{:eids :preserve}` is REFUSED here rather than silently
+   downgraded.
 
-   **datahike assigns its own `t`.** Measured through `import-source`: a stream
-   stamped `tx0+1000, tx0+1001` lands as `536870913, 536870914` — transaction ids
-   are assigned sequentially in source order. The source must still map `t` above
-   `tx0`, because a `t` below it is refused as `:import/malformed-record`, but the
-   value it chooses is not the value that lands. Hence `datomic-t->dh-t`, which
-   exists to satisfy the contract and to order transactions, not to be preserved.
+   **datahike assigns its own `t`.** On the streaming path transaction ids are
+   assigned in source order. The source gives a transaction the id it has in
+   Datomic, `datomic-t->dh-t`, which satisfies the contract and orders the
+   transactions, but is not the value that lands.
 
    So: entity and transaction ids are REMAPPED in both directions, transaction
    times and ordering are PRESERVED. A round trip is value-identical and
@@ -62,7 +59,7 @@
    so the question is a query rather than arithmetic:
 
      (d/q '[:find ?tx :in $ ?t :where [?tx :datomic/t ?t]] @conn 1004)
-     ;=> #{[536870917]}
+     ;=> #{[13194139533317]}
 
    This needs nothing from datahike that a dump does not already need:
    `transact-entities-directly` builds `(dd/datom new-t a v new-t op)` for a
@@ -169,18 +166,8 @@
 ;; id mapping
 
 (defn- datomic-t->dh-t
-  "Datomic's `t` into datahike's transaction space.
-
-   `t` is small and sequential (the first user transaction is 1000); datahike
-   requires a transaction id above `tx0` and refuses anything below it as
-   `:import/malformed-record`. Offsetting by `tx0` is order-preserving and
-   keeps the gaps, which matters only for readability — datahike reassigns ids
-   sequentially anyway (see the ns docstring).
-
-   Refused rather than wrapped on overflow. The headroom is
-   `txmax - tx0` = 1 610 612 735 transactions; a database past that cannot be
-   imported at all and should learn so here rather than through a silently
-   wrong id."
+  "The transaction id of Datomic's `t`, which is the same number in Datomic.
+   Refused on overflow rather than wrapped."
   [t]
   (let [t' (+ const/tx0 t)]
     (when (> t' const/txmax)
@@ -197,8 +184,7 @@
 ;; dense: they are spread over every number minted while it was in use. Three
 ;; partitions written alternately each span three times their own entity count,
 ;; so a layout of one `[min max]` region per partition needs about three times
-;; the ids — and a database with 39 partitions in concurrent use cannot be laid
-;; out that way below `tx0` at all.
+;; the ids.
 ;;
 ;; So the mapping is RANK-based: the k-th distinct id of a partition, in id
 ;; order, becomes `start + k`. The target id space is exactly the number of
@@ -551,8 +537,8 @@
 
 (defn- validate-params!
   "Regions in ascending partition order, each a well-formed id set, laid out
-   one after another without overlap, from `:base + :reserved` to `:end`, and
-   `:end` at most `tx0`."
+   one after another without overlap, from `:base + :reserved` to `:end`, all in
+   the user partition."
   [{:keys [base reserved regions end basis-t] :as params}]
   (when-not (and (nat-int? base) (nat-int? reserved) (integer? end) (integer? basis-t)
                  (sequential? regions))
@@ -573,31 +559,17 @@
                        (or (not= :range kind) (= (long count) (inc (- (long max) (long min))))))
           (refuse-params! "a region's :min/:max/:count do not describe an id set in its partition"
                           params {:region r}))
-        ;; partition 0's ids are its raw counter. From tx0 on they look like
-        ;; datahike transaction ids, which the mapping leaves to the import's
-        ;; own :tids, so such an id would land on a transaction
-        (when (and (zero? (long partition)) (>= (long max) (long const/tx0)))
-          (throw (ex-info (str "The Datomic database's partition 0 holds ids up to " max
-                               ", at or above tx0 (" const/tx0 "), where datahike's transaction"
-                               " ids begin. A partition-mapping cannot tell them from transaction"
-                               " ids.")
-                          {:error :datomic/partition-0-reaches-tx0 :max max :tx0 const/tx0})))
         (when-not (= (long start) next-start)
           (refuse-params! (str "region of partition " partition " starts at " start
                                ", not right after the previous one (" next-start ")")
                           params {:region r}))
         (recur more (long partition) (+ (long start) (long count))))))
-  (when (> (long end) (long const/tx0))
-    (throw (ex-info (str "This partition-mapping needs entity ids up to " end
-                         ", above tx0 (" const/tx0 "), where datahike's transaction ids begin."
-                         " The source has " (- (long end) (long base) (long reserved))
-                         " distinct entity ids; with :base " base " only "
-                         (- (long const/tx0) (long base) (long reserved))
-                         " fit. The ids are already packed exactly (one per entity), so the"
-                         " database cannot be imported into one datahike database as is;"
-                         " a lower :base helps only if it was raised.")
-                    {:error :datomic/partition-mapping-exceeds-tx0
-                     :end end :tx0 const/tx0})))
+  (when-not (<= const/user0 (long base) (long end) (inc const/usermax))
+    (throw (ex-info (str "This partition-mapping hands out the entity ids " base " to " end
+                         ", and some are outside the partition of user entities ("
+                         const/user0 " to " const/usermax ").")
+                    {:error :datomic/partition-mapping-outside-partition
+                     :base base :end end})))
   params)
 
 (deftype PartitionMapping [params regions]
@@ -735,17 +707,17 @@
    be written as is.
 
    Opts:
-     :base      first target id (default: just above datahike's system
-                entities). `import-from-datomic!` builds its default above the
-                target's `:max-eid` too.
+     :base      first target id (default: the first user entity).
+                `import-from-datomic!` builds its default above the ids the
+                target has allocated.
      :reserved  ids for the source's negative provenance ids (default 16)
      :basis-t   build the mapping as of this `t` (default: the db's basis)
 
-   Refused when the layout reaches `tx0` (536 870 912), where transaction ids
-   begin. `mapping-params` / `params->mapping` round-trip it."
+   Refused when the layout leaves the partition of user entities.
+   `mapping-params` / `params->mapping` round-trip it."
   ([db-or-conn] (partition-mapping db-or-conn {}))
   ([db-or-conn {:keys [base reserved basis-t]
-                :or {base (inc (long const/ue0)) reserved 16}}]
+                :or {base (inc const/user0) reserved 16}}]
    (let [[db basis] (source-db db-or-conn basis-t)
          {:keys [built params]} (layout (scan-regions db) base reserved basis)]
      (validate-params! params)
@@ -1099,7 +1071,7 @@
 
    Entity and transaction ids are remapped; transaction times and ordering are
    preserved (see the ns docstring). `:eids :preserve` and `:eids :offset` are
-   refused — Datomic ids do not fit datahike's id space, shifted or not.
+   refused — not every Datomic id is an id in datahike, shifted or not.
 
    Opts are `import-source`'s, plus `:window` and `:basis-t` (import the source
    as of that `t`; default: its basis when the call starts — the log, the
@@ -1122,31 +1094,26 @@
                not name is written as is.
 
    Transaction ids: with a `partition-mapping` (the bulk default) or any other
-   caller mapping on the bulk path they are datahike's `tx0 + t` (the source's
-   `t`, offset); on the streaming path, and on the bulk path with
-   `{:eids :allocate}`, they are sequential. `:datomic/t` records the
-   correspondence either way.
+   caller mapping they are the source's own, moved above the target's when it
+   has data already. With `:eids :allocate` (the streaming default) they are
+   new. `:datomic/t` records the correspondence either way.
 
    A `partition-mapping` passed in is checked BEFORE anything is scanned or
    written: its `:basis-t` must be the import's, its id bounds must cover the
-   source's, and its `:base` must lie above the target's `:max-eid`."
+   source's, and its `:base` must lie above the ids the target has allocated."
   ([dh-conn dtm-conn] (import-from-datomic! dh-conn dtm-conn {}))
   ([dh-conn dtm-conn {:keys [count?] :or {count? true} :as opts}]
    (when (= :preserve (:eids opts))
-     (throw (ex-info (str "{:eids :preserve} cannot be honoured for a Datomic source: Datomic entity "
-                          "ids (~1.76e13) exceed datahike's emax (" const/emax "). datahike does not "
-                          "range-check them, it silently reallocates, so preserving them is not "
-                          "merely unsupported but unobservable. Use the default :allocate, or a "
-                          "computed mapping that packs Datomic's partitions below tx0.")
-                     {:error :datomic/eids-preserve-unsupported :emax const/emax})))
-   ;; `:offset` adds a constant to ids that are already ~1.76e13, so EVERY entity
-   ;; lands above tx0. Refused here, by name, rather than at the first datom.
+     (throw (ex-info (str "{:eids :preserve} cannot be honoured for a Datomic source: Datomic has "
+                          "partitions datahike does not have, and its attributes share their ids "
+                          "with other entities of this database. Use the default :allocate, or a "
+                          "partition-mapping.")
+                     {:error :datomic/eids-preserve-unsupported})))
    (when (= :offset (:eids opts))
-     (throw (ex-info (str "{:eids :offset} cannot be honoured for a Datomic source: it shifts Datomic's "
-                          "entity ids (~1.76e13) by a constant, which puts every entity above datahike's "
-                          "tx0 (" const/tx0 "). Use the default :allocate, or a computed mapping that "
-                          "packs Datomic's partitions below tx0.")
-                     {:error :datomic/eids-offset-unsupported :tx0 const/tx0})))
+     (throw (ex-info (str "{:eids :offset} cannot be honoured for a Datomic source: shifted ids of "
+                          "Datomic's other partitions are in no partition of datahike. Use the "
+                          "default :allocate, or a partition-mapping.")
+                     {:error :datomic/eids-offset-unsupported})))
    (let [bulk?     (:build-indexes? opts)
          _         (when (and bulk? (contains? opts :schema) (nil? (:schema opts)))
                      (throw (ex-info (str "{:schema nil} with :build-indexes? would import every ref"
@@ -1180,11 +1147,11 @@
                                       (cond-> opts
                                         (or supplied (and bulk? (nil? (:eids opts))))
                                         (assoc :eids identity)))
-         floor     (inc (long (or baseline (:max-eid @dh-conn))))
+         floor     (+ const/user0 (inc (long (or baseline (:max-t @dh-conn)))))
          pm        (or supplied
                        (when (and bulk? (nil? (:eids opts)))
                          (partition-mapping db {:basis-t basis
-                                                :base (max (inc (long const/ue0)) floor)})))
+                                                :base floor})))
          _         (when pm
                      (let [base (long (:base (mapping-params pm)))]
                        (when (< base floor)
@@ -1193,7 +1160,7 @@
                                               (dec floor) "). Build it with {:base " floor
                                               "} or more.")
                                          {:error :datomic/partition-mapping-overlaps-target
-                                          :base base :target-max-eid (dec floor)}))))
+                                          :base base :target-last-eid (dec floor)}))))
                      (when supplied (check-mapping-covers! pm db)))
          opts      (cond-> (assoc opts :basis-t basis)
                      (and bulk? (not (contains? opts :schema)))

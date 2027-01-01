@@ -124,7 +124,7 @@ has one JSON object on its `data:` line, encoded with Datahike's JSON mapper:
 
 - `resync` is the first event when `since` is absent or differs from the
   current head. It carries `store-id`, `branch`, `commit-id`, `max-tx`, and
-  `max-eid`.
+  `max-t`.
 - `report` describes a subsequent commit and adds `tempids` and `tx-data`.
   Reports of at most 500 datoms include the datoms; larger reports omit them
   and carry `truncated: true`.

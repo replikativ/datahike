@@ -14,7 +14,7 @@
   konserve blobs. The two carry the same Datom, but a DB is a genuinely
   different wire type in each: over kabel it goes as `db->stored`, with index
   roots the far peer resolves through the shared storage registry, while here
-  it goes as a HANDLE — store-id, commit-id, max-tx, max-eid — that the far end
+  it goes as a HANDLE — store-id, commit-id, max-tx, max-t — that the far end
   turns back into a database by looking up a live connection. A remote peer
   holds no store, so `datahike.cbor`'s DB handlers are not merely unnecessary
   here, they are wrong. They are deliberately not installed.

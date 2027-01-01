@@ -34,6 +34,7 @@
   (:require [clojure.test :refer [deftest testing is]]
             [datahike.api :as d]
             [datahike.datom :as datom]
+            [datahike.db.ids :as ids]
             [datahike.db.interface :as dbi]
             [datahike.writing :as writing]
             [datahike.test.utils :as utils]))
@@ -156,7 +157,7 @@
       (fn [conn]
         (d/transact conn [{:name "a" :score 0}])
         (let [e (:db/id (d/entity @conn [:name "a"]))
-              ahead (+ 2 (:max-tx @conn))
+              ahead (ids/t->tx (+ 2 (:max-t @conn)))
               _ (d/transact conn [(datom/datom e :score 1 ahead true)])
               before (:hash @conn)
               {:keys [db-after]} (d/transact conn [[:db/add e :score 2]])

@@ -316,7 +316,7 @@
          min(bound-card, base) — at most this many matches across all probes.
      - Only e bound (free or ground v):
          For card-one: e-card (each entity has at most 1 match for this attr).
-         For card-many: e-card × (attr-total / max-eid) approximation.
+         For card-many: e-card × (attr-total / entities) approximation.
      - Only v bound (free e), attr indexed:
          v-card × (attr-total / distinct-v) — per-value fan-out from AVET.
      - Only v bound, attr not indexed: v-card × small-factor (capped by base).
@@ -359,8 +359,8 @@
              ;; Each bound entity contributes at most 1 datom for this attr.
              (max 1 (long (min e-card base)))
              ;; Cardinality-many: rough per-entity fan-out.
-             (let [max-eid (max 1 (long (dbi/-max-eid db)))
-                   fan-out (max 1 (long (/ base max-eid)))]
+             (let [entities (max 1 (long (dbi/-entity-count db)))
+                   fan-out (max 1 (long (/ base entities)))]
                (max 1 (long (min base (* e-card fan-out))))))
 
            ;; Value bound: per-value probes via AVET (or non-indexed fallback).

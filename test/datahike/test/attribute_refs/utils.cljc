@@ -1,5 +1,6 @@
 (ns datahike.test.attribute-refs.utils
   (:require [datahike.api :as d]
+            [datahike.constants :as const]
             [datahike.db :as db]
             [datahike.db.interface :as dbi])
   #?(:clj (:import [java.util UUID])))
@@ -93,18 +94,22 @@
       (d/transact conn test-schema)
       conn)))
 
+(defn e0
+  "An id below all that `db` still allocates to user entities."
+  [db]
+  (+ const/user0 (:max-t db)))
+
 (def test-setup
   #?(:clj
-     (let [conn (setup-new-connection)
-           max-eid (:max-eid @conn)]
-       {:conn conn :db @conn :e0 max-eid})
+     (let [conn (setup-new-connection)]
+       {:conn conn :db @conn :e0 (e0 @conn)})
      ;; cljs: create-database returns a channel, so the database cannot be
      ;; created synchronously at load time. Build the same attribute-refs db
      ;; storelessly. Writer tests create their own connections at run time.
      :cljs
      (let [db (d/db-with (db/empty-db nil (dissoc ref-config :store :writer))
                          test-schema)]
-       {:conn nil :db db :e0 (:max-eid db)})))
+       {:conn nil :db db :e0 (e0 db)})))
 
 (def ref-db (:db test-setup))
 (def ref-conn (:conn test-setup))

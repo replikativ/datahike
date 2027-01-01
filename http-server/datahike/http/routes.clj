@@ -276,7 +276,7 @@
    :branch branch
    :commit-id (get-in db [:meta :datahike/commit-id])
    :max-tx (:max-tx db)
-   :max-eid (:max-eid db)})
+   :max-t (:max-t db)})
 
 (defn- thin-report [store-id branch report]
   (let [{:keys [db-after tempids tx-data]} report

@@ -4,7 +4,7 @@
 
    The oracle is an UNINTERRUPTED import of the same source with the same
    options, compared datom for datom over the full history — entity ids,
-   transaction ids, values, added flags — plus `:max-eid`/`:max-tx` and the
+   transaction ids, values, added flags — plus the allocator's state and the
    report's verification. Each crash is injected at a different seam:
 
      between commits   the writer call for batch k throws before applying it
@@ -16,6 +16,7 @@
   (:require [clojure.test :refer [deftest testing is]]
             [clojure.core.async :as async]
             [datahike.api :as d]
+            [datahike.db.ids :as ids]
             [datahike.blob :as blob]
             [datahike.commit-delta :as delta]
             [datahike.constants :as const]
@@ -93,8 +94,7 @@
    high-water marks."
   [db]
   {:history (mapv (juxt :e :a :v :tx :added) (d/datoms (d/history db) :eavt))
-   :max-eid (:max-eid db)
-   :max-tx (:max-tx db)})
+   :allocator (select-keys db ids/allocator-keys)})
 
 (def ^:private base-opts {:sync? true :batch-size 25})
 
@@ -216,7 +216,7 @@
               r (interrupted-then-resumed dump {:eids eids} inject {})]
           (is (not= :completed (:first-run r)) "precondition: the first run really was interrupted")
           (is (= (:history ref) (:history r)) "the full history, datom for datom")
-          (is (= (select-keys ref [:max-eid :max-tx]) (select-keys r [:max-eid :max-tx])))
+          (is (= (:allocator ref) (:allocator r)))
           (is (= (:report ref) (:report r)) "verified, with the same tx-count and datom-count")
           (is (true? (get-in r [:report :verified?])))
           (if fresh?
@@ -275,7 +275,7 @@
 ;; a source that splits one transaction across batches (`hard-max`), and a
 ;; computed mapping, through `import-source`
 
-(def ^:private src-lo 13194139534312)
+(def ^:private src-lo (+ const/user0 100000))
 
 (defn- big-tx-records
   "Schema, three small transactions, then ONE transaction of 300 records — more
@@ -331,7 +331,7 @@
     (is (some? (:t-split cursor)) "precondition: the crash landed inside the split transaction")
     (is (= (:history ref) (:history (fingerprint @conn)))
         "the rest of it lands on the same target transaction")
-    (is (= (:max-tx ref) (:max-tx @conn)))
+    (is (= (:allocator ref) (:allocator (fingerprint @conn))))
     (is (true? (:verified? rep)))
     (is (= 7 (:tx-count rep)) "every source transaction counted once")
     (teardown ref-conn)
@@ -346,8 +346,6 @@
 (deftest what-cannot-be-resumed-is-refused-before-anything-is-written
   (let [dump (dump!)]
     (doseq [[label opts err] [[":allocate keeps its id map in memory only"
-                               {} :import/resume-needs-deterministic-mapping]
-                              [":eids :allocate spelled out"
                                {:eids :allocate} :import/resume-needs-deterministic-mapping]
                               ["an :xform not declared stateless"
                                {:eids :preserve :xform (map identity)} :import/resume-stateful-xform]
@@ -463,11 +461,10 @@
                    [100 :db/valueType :db.type/string t true]
                    [100 :db/cardinality :db.cardinality/one t true]
                    [7 :name "unnamed" t true]          ; allocated: the next free id
-                   [8 :name "named" t true]]            ; mapped onto that same id (101:
-                                                        ; 100 raised :max-eid to 100)
+                   [8 :name "named" t true]]            ; mapped onto that same id
           conn (create! (mem-cfg))
           err (try (m/import-source conn (m/records->chunk-src records)
-                                    {:sync? true :verify? false :eids {100 100 8 101}})
+                                    {:sync? true :verify? false :eids {100 100 8 (+ const/user0 2)}})
                    nil
                    (catch Exception e (ex-data e)))]
       (is (= :import/eid-collision (:cause-error err)))
@@ -570,19 +567,21 @@
       (is (= (:history ref) (:history (fingerprint @conn))) "and nothing was applied twice")
       (teardown conn))))
 
-(deftest offset-over-huge-ids-is-refused-on-the-streaming-path
+(deftest offset-may-not-leave-the-partition
   (let [t (inc const/tx0)
-        big 13194139534312
+        big const/usermax
         records [[t :db/txInstant #inst "2021-01-01" t true]
                  [100 :db/ident :name t true]
                  [100 :db/valueType :db.type/string t true]
                  [100 :db/cardinality :db.cardinality/one t true]
                  [big :name "huge" t true]]
         conn (create! (mem-cfg))
+        _ (d/transact conn [{:db/ident :other :db/valueType :db.type/string
+                             :db/cardinality :db.cardinality/one}])
         err (try (m/import-source conn (m/records->chunk-src records)
-                                  {:sync? true :verify? false :eids :offset})
+                                  {:sync? true :verify? false :merge? true :eids :offset})
                  nil (catch Exception e (ex-data e)))]
-    (is (= :import/eid-above-tx0 (:cause-error err)))
+    (is (= :entity-id/partition (:cause-error err)))
     (teardown conn)))
 
 ;; ---------------------------------------------------------------------------
@@ -852,10 +851,8 @@
         (teardown conn))
       (teardown src))))
 
-(deftest non-resumable-transaction-numbering-is-mains
-  (testing "a non-resumable import advances :max-tx per metadata record, as on
-            main (a transaction with two metadata attributes takes two ids);
-            the resumable path keeps the source's ids instead"
+(deftest a-transaction-with-two-metadata-attributes-takes-one-id
+  (testing "each metadata record used to advance :max-tx"
     (let [t (fn [k] (+ const/tx0 k))
           records [[(t 1) :db/txInstant #inst "2021-01-01" (t 1) true]
                    [(t 1) :db.valid/from #inst "2020-01-01" (t 1) true]
@@ -868,7 +865,7 @@
           _ (m/import-source conn (m/records->chunk-src records 100)
                              {:sync? true :verify? false :eids :preserve})
           tx-of-a (d/q '[:find ?tx . :where [_ :name "a" ?tx]] @conn)]
-      (is (= (t 3) tx-of-a))
+      (is (= (t 2) tx-of-a))
       (teardown conn))))
 
 (deftest a-split-transaction-interrupted-twice-is-counted-once

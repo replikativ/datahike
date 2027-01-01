@@ -17,6 +17,7 @@
             [datahike.datom :as dd]
             [datahike.migrate :as m]
             [datahike.gc-guard :as guard]
+            [datahike.gc-roots :as roots]
             [datahike.migrate.manifest :as mman]
             [datahike.store :as dh-store]
             [konserve.core :as k]
@@ -188,6 +189,31 @@
         (is (= max-tx-before (:max-tx @conn)) "the stored head is the empty one")
         (is (empty? (filter #(> (:tx %) max-tx-before) (d/datoms (d/history @conn) :eavt))))
         (teardown conn)))))
+
+(deftest an-index-build-checkpoints-with-empty-trees
+  (testing "a tree that holds nothing has no stored root; naming it failed the
+            write of the GC root that protects the finished trees"
+    (let [c {:store {:backend :file :id (random-uuid)
+                     :path (str (System/getProperty "java.io.tmpdir") "/dh-import-verify-" (random-uuid))}
+             :keep-history? true :schema-flexibility :write}
+          _ (d/create-database c)
+          conn (d/connect c)
+          recs [[t1 :db/txInstant #inst "2021-01-01" t1 true]
+                [100 :db/ident :tag t1 true]
+                [100 :db/valueType :db.type/keyword t1 true]
+                [100 :db/cardinality :db.cardinality/many t1 true]
+                [101 :tag :a t1 true]]
+          write! roots/set-record!
+          results (atom [])]
+      (with-redefs [roots/set-record! (fn [& args]
+                                        (try (let [r (apply write! args)] (swap! results conj :ok) r)
+                                             (catch Throwable e (swap! results conj (ex-message e)) (throw e))))]
+        (m/import-source conn (m/records->chunk-src recs)
+                         {:build-indexes? true :schema schema
+                          :source-meta {:history? true :expected-count (count recs)}}))
+      (is (seq @results))
+      (is (every? #{:ok} @results))
+      (teardown conn))))
 
 (deftest an-index-build-leaves-the-connection-s-pending-nodes-alone
   (testing "a transaction committing on the same connection while the build runs

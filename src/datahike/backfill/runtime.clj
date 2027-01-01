@@ -332,7 +332,7 @@
                        (identical? (:store database) (:store committed))
                        (every? #(= (get database %) (get committed %))
                                [:avet-build :schema :rschema :ident-ref-map :ref-ident-map
-                                :config :max-tx :max-eid :op-count :hash :system-entities
+                                :config :max-tx :max-t :max-schema-id :tx-count :op-count :hash :system-entities
                                 :secondary-indices :secondary-index-keys])
                        (every? #(identical? (get database %) (get committed %))
                                [:eavt :aevt :avet :temporal-eavt :temporal-aevt :temporal-avet]))]

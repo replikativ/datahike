@@ -1233,7 +1233,7 @@
    by `rows`):
      i-eff   — the probe's own output under the bindings (containment join
                estimate); caps `rows` at the probe size.
-     covered — rows × attribute coverage (base / max-eid), the fraction of the
+     covered — rows × attribute coverage (base / entities), the fraction of the
                entity domain that actually carries the probe attribute. This
                expresses SELECTIVITY the containment estimate cannot: a sparse
                ref-join (only 5 of 200 bound entities are :flagged) is row-reducing
@@ -1251,8 +1251,8 @@
         (Math/max (long rows) (long i-card))
         (let [i-eff (long (estimate/estimate-pattern-with-bindings
                            db pinfo sinfo bound base))
-              max-eid (max 1 (long (dbi/-max-eid db)))
-              sel (min 1.0 (/ (double base) (double max-eid)))
+              entities (max 1 (long (dbi/-entity-count db)))
+              sel (min 1.0 (/ (double base) (double entities)))
               covered (long (Math/ceil (* (double rows) sel)))]
           (max 1 (min (long rows) i-eff (max 1 covered))))))))
 

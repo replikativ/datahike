@@ -917,16 +917,6 @@
                                                                     [transaction-queue commit-queue commit-done retry-queue] e)))
                                            ::reload-failed)))
                               reload-failed? (= ::reload-failed old)
-                              ;; Legacy CBOR import can raise the connection's
-                              ;; transaction counter outside the writer. Only
-                              ;; adopt an increase: the durable connection can
-                              ;; lag this exclusive writer's queued snapshots.
-                              old (if shared?
-                                    old
-                                    (let [published-tx (:max-tx (latest-db connection head))]
-                                      (if (and published-tx (> published-tx (:max-tx old)))
-                                        (assoc old :max-tx published-tx)
-                                        old)))
                               ;; The head cid `old` was applied to. Handed to the
                               ;; commit loop so commit! records the right parent
                               ;; without reading the head a SECOND time.

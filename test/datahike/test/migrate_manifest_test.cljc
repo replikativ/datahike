@@ -74,9 +74,9 @@
             And it derived bytes-per-record from the STORED size, so turning gzip
             on silently shrank the estimate by the compression ratio. Chunks now
             carry `:raw-bytes` beside `:bytes`."
-    (let [compressed {:stats {:datom-count 1000 :max-eid 500 :max-tx 536870920}
+    (let [compressed {:stats {:datom-count 1000 :entity-count 500 :tx-count 8}
                       :chunks [{:count 1000 :bytes 1000 :raw-bytes 7000}]}
-          verbatim   {:stats {:datom-count 1000 :max-eid 500 :max-tx 536870920}
+          verbatim   {:stats {:datom-count 1000 :entity-count 500 :tx-count 8}
                       :chunks [{:count 1000 :bytes 7000 :raw-bytes 7000}]}
           ec (mman/estimate-from-manifest compressed 1000 100)
           ev (mman/estimate-from-manifest verbatim 7000 100)]
@@ -86,7 +86,7 @@
            records either way, and deriving from :bytes made it look 7x smaller")
       (is (= (:id-map-bytes ec) (:id-map-bytes ev)))
       (testing "a dump predating :raw-bytes falls back to the stored size"
-        (let [old {:stats {:datom-count 1000 :max-eid 500}
+        (let [old {:stats {:datom-count 1000 :max-eid 500} ; as 0.8 wrote it
                    :chunks [{:count 1000 :bytes 7000}]}]
           (is (pos? (:chunk-bytes (mman/estimate-from-manifest old 7000 100)))))))))
 
@@ -97,7 +97,7 @@
             under the same key name as one that measures is worse than no
             diagnostic."
     (let [e (mman/estimate-from-manifest
-             {:stats {:datom-count 10 :max-eid 5} :chunks [{:count 10 :bytes 100 :raw-bytes 100}]}
+             {:stats {:datom-count 10 :entity-count 5} :chunks [{:count 10 :bytes 100 :raw-bytes 100}]}
              100 10)]
       (is (pos? (:required-heap-bytes e)) "the requirement is computed everywhere")
       (is (string? (:required-heap e)))

@@ -509,7 +509,7 @@
 (deftest test-temporal-queries
   (let [conn (force temporal-db)
         hdb (d/history @conn)
-        tx2 (+ 536870912 2)]
+        tx2 (d/q '[:find (min ?tx) . :where [?e :name "Alice" ?tx]] hdb)]
 
     (testing "history: join with upserted card-one"
       (assert-engines-agree hdb

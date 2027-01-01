@@ -108,7 +108,7 @@
 (defn report-header [report]
   [(facts (:tx-data report)) (:tempids report) (:tx-meta report)
    (:datahike/tx-ops report)
-   (select-keys (:db-after report) [:max-tx :max-eid :op-count :hash
+   (select-keys (:db-after report) [:max-tx :max-t :op-count :hash
                                     :schema :rschema :ident-ref-map :ref-ident-map])])
 
 (defn compare-indexes

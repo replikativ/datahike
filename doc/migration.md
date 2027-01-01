@@ -135,7 +135,7 @@ flowchart TD
         │                                             │
         ▼                                             ▼
    manifest.edn written LAST ◄─ commit marker ─► manifest key written LAST
-   (stats+max-eid/max-tx, config, digest, chunk index+sha)
+   (stats+entity count/max-tx, config, digest, chunk index+sha)
         │
         ▼
    BACKUP COMPLETE   (no manifest = incomplete dump, by definition)
@@ -343,16 +343,16 @@ Two knobs matter when the heap is tight relative to the data:
   export/import buffers below.
 - **`:sort-buffer` / `:batch-size`**, sized to your heap: peak export memory is
   roughly `:sort-buffer` records plus the merge fan-in; peak import memory is one
-  `:batch-size` batch plus the O(entities) id-remap map, which the import holds
-  for its whole duration.
+  `:batch-size` batch, plus, under `:eids :allocate`, the O(entities) id map, which
+  the import holds for its whole duration.
 
   Note `:sort-buffer` has **two different defaults**, because it names two
   different sorts: **1 000 000** records for an export's external merge sort, and
   **200 000** for the scratch sort the `:build-indexes?` import runs. The import
   table below lists the latter; if you are tuning an *export*, the number to
-  start from is the former. That map is the one part that grows with entity count —
-  budget for it on very large imports, or use `:build-indexes?`, whose default
-  `:eids :preserve` needs no map at all.
+  start from is the former. That map exists only where ids are allocated
+  (`:eids :allocate`, the default of a `:merge?` import). A restore keeps the
+  source's ids and needs no map.
 
 **How much RAM to give an import.** You don't have to work this out by hand — call
 `estimate-import-memory` on the dump *before* importing:
@@ -386,13 +386,11 @@ several MB per batch and tens of MB overall, on top of the records themselves.
 It works (there is an integration test importing through a `KabelWriter`), but it
 is the slow way to do it. Restore locally, then let the store replicate.
 
-**At very large scale, the map is the problem, not the wire.** It costs about 64
-bytes per entity for the whole duration of the import, so a database with 100
-million entities wants ~6 GB of heap for bookkeeping alone — and running it
-locally does not change that. The answer there is `:build-indexes? true`, whose
-default `:eids :preserve` needs **no map at all**: source ids are kept as they
-are, which an empty target has nothing to collide with. That is the path for
-restoring a large backup into a fresh database.
+**At very large scale, a merge's map is the problem, not the wire.** `:eids
+:allocate` costs about 64 bytes per entity for the whole duration of the import,
+so a source with 100 million entities wants ~6 GB of heap for bookkeeping alone.
+`:eids :offset` needs **no map at all** and cannot collide with the target's ids
+either. A restore into a fresh database keeps the source's ids and needs no map.
 
 `import-db` does not return the mapping itself — the report carries
 `:id-map-size`, a count, so that reporting it retains nothing. If you need to
@@ -410,11 +408,10 @@ the use, since it is cheap to add as an opt-in and pointless to add by default.
 Restore into a **freshly created, empty** database whose config is compatible with
 the dump's `:source-config` (the manifest records it). Import:
 
-- runs through `load-entities`, which **remaps** entity/tx ids — a restored
-  database is *semantically equivalent*, never id-identical. (`:build-indexes? true`
-  below is the exception: from a `:history? true` dump it reproduces the
-  source's ids and `:max-tx` exactly, because it allocates the mapping up front
-  and never transacts.)
+- **keeps entity and transaction ids**, so ids stored outside the database, and
+  `as-of` points, stay valid. A dump written by 0.8 has ids of another layout:
+  entity `e` becomes `17592186044416 + e` and transaction `536870912 + n` becomes
+  `13194139533312 + n`. Pass `:eids :allocate` for new ids;
 - **refuses a non-empty target** (`:import/non-empty-target`), unless it holds
   an interrupted `:resume? true` import of the same dump — see
   [Resuming an interrupted import](#resuming-an-interrupted-import);
@@ -442,7 +439,7 @@ Options:
 | `:xform` | — | a transducer over `[e a v t op]` records |
 | `:check-refs?` | `false` | report ref values naming an entity that holds no datoms |
 | `:merge?` | `false` | add this dump to a non-empty target (append-only) |
-| `:eids` | `:allocate` | how source ids bind to target ids (`:preserve` by default under `:build-indexes?`) |
+| `:eids` | `:preserve`, with `:merge?` `:allocate` | how source ids bind to target ids |
 | `:build-indexes?` | `false` | build a fresh database from sorted input — see below |
 | `:checksums` | `:require` | `:skip` imports **without** verifying chunk hashes, and warns |
 | `:sort-buffer` | 200k | records held in memory per sort run (`:build-indexes?`, and the sort of an unsorted history dump) |
@@ -509,7 +506,7 @@ mean starting again from zero. With `:resume? true` the database itself is the
 checkpoint:
 
 ```clojure
-(def opts {:resume? true :eids :preserve})
+(def opts {:resume? true})
 (m/import-db conn "/backups/mydb" opts)
 ;; … the process dies at 57% …
 (m/import-db (d/connect cfg) "/backups/mydb" opts)   ; same dump, same options
@@ -527,14 +524,10 @@ cursor already moved past it. Each batch also compare-and-sets the cursor's
 position, so a second resumer running at the same time stops with
 `:resume/conflict` instead of applying a batch twice.
 
-**What a resumable import does differently.** It keeps the **source's
-transaction ids**, as `:build-indexes?` does, instead of numbering transactions
-afresh. That is what makes a resume exact without remembering a
-source-to-target transaction map, which would be O(transactions): a ref to an
-earlier transaction resolves to the same id before and after a resume. For a
-dump into an empty target the numbering is the same as a non-resumable import's.
-A source whose transaction ids the target already uses is refused
-(`:import/resume-tx-collision`). The resumed import ends identical to an
+Transaction ids are the source's own, or in a target that has data already, the
+source's moved above it by a fixed distance, so a ref to an earlier transaction
+resolves to the same id before and after a resume. The resumed import ends
+identical to an
 **uninterrupted resumable** import of the same source with the same options:
 datom for datom, entity and transaction ids included. It verifies against the
 same count.
@@ -542,11 +535,11 @@ same count.
 Pass `:resume? true` on the **first** run as well: an import that did not ask to
 be resumable writes no cursor and cannot be continued. Then:
 
-- **The mapping must name every id.** Use `:preserve` (the natural choice for a
-  dump into an empty target), a map, or a computed mapping (an `ILookup` or a
+- **The mapping must name every id.** Use `:preserve` (the default for a
+  dump into an empty target), `:offset`, a map, or a computed mapping (an `ILookup` or a
   function). What the importer would allocate for an unnamed id exists only in
   memory, so an unnamed id stops the import (`:import/resume-partial-mapping`),
-  and `:allocate` (the default) is refused up front
+  and `:allocate` is refused up front
   (`:import/resume-needs-deterministic-mapping`).
 - **The same source and the same options.** The cursor records SHA-256 digests
   of the source (the dump's digest and chunk list, or `:source-meta :source-id`
@@ -591,15 +584,20 @@ database's metadata afterwards. It is a few hundred bytes of digests and
 counters, carried by later commits. A finished cursor from another source does
 not block a later resumable `:merge?` import.
 
-### Entity-id headroom: `tx0`, not `emax`
+### The ids a mapping may hand out
 
-Entity ids and transaction ids share one 31-bit space, split at
-`tx0` = `0x20000000` = **536 870 912**: entities below it, transactions at or
-above. So when you size an `:eids` mapping, the limit is `tx0`, not
-`emax` = 2 147 483 647. An import that would place an entity at or above `tx0`
-is refused (`:import/eid-above-tx0`) on both paths; on the streaming path it used
-to drop such datoms and fail only the count check. The 0.9 format step moves to a Datomic-like
-53-bit layout with a 42-bit `t`, which removes this squeeze.
+An id is a partition and a number below 2^42 in it:
+
+| partition | first id | holds |
+|---|---|---|
+| 0 | 0 | the system's own entities below 2048, then attributes and other schema entities |
+| 3 | 13194139533312 | transactions |
+| 4 | 17592186044416 | all other entities |
+
+A function or a map passed as `:eids` is asked about entities only. It has to
+answer with an id of partition 0 or 4: one among the transactions
+(`:import/eid-names-tx`) or outside every partition (`:entity-id/partition`) is
+refused. Transactions are never put to it.
 
 ### Detecting an incomplete dump
 
@@ -640,19 +638,15 @@ legacy path automatically.
 
 Instead of replaying the dump datom by datom, this **builds the index trees
 directly from sorted input** — the case a B-tree's insertion cost exists to
-avoid when the data is already known in full. The dump is read twice (once to
-compute the complete id mapping, once to normalise it to a single file), sorted
-three times, and all six trees are constructed from sorted streams and published
+avoid when the data is already known in full. The dump is normalised to a
+single file (under `:eids :allocate` it is read once more before that, to compute
+the complete id mapping), sorted three times, and all six trees are constructed from sorted streams and published
 in **one commit**.
 
 The result is a database equal field-for-field to the one the default path
-produces — every index, `:hash`, `:schema`, `:rschema`, `:max-eid`, the ident
-maps — with two differences, both by design:
+produces — every index, `:hash`, `:schema`, `:rschema`, the id counters, the ident
+maps — with one difference, by design:
 
-* **`:max-tx` is the dump's exactly**, not one higher. The streaming import ends
-  via a transaction, which bumps it; this one never transacts. With
-  `:history? true` that makes an index-build restore *id-identical* to its source,
-  which the streaming path cannot manage.
 * **`:op-count` differs**, which is inert: every index operation takes it as an
   unused argument.
 
@@ -698,7 +692,7 @@ uses already exists; nothing here is a separate feature.
 >
 > ```clojure
 > (require '[datahike.experimental.diff :as xd])
-> (xd/tx-range db-before db-after)  ;=> [{:t 536870915 :data [...]} ...]
+> (xd/tx-range db-before db-after)  ;=> [{:t 13194139533315 :data [...]} ...]
 > ```
 >
 > It needs `:keep-history? true`, and it needs the older version's index nodes
@@ -754,11 +748,9 @@ it right is remembering to filter.
 
 ### Why `:build-indexes?`
 
-It preserves entity ids. The backlog's datoms carry the *source's* eids, so they
-are only replayable if the restored database uses the same ones — and the
-default import path allocates fresh ids and does not hand back the mapping (it
-is O(entities), so the report carries only its size). `:build-indexes?` defaults
-to `:eids :preserve` for an empty target, which is exactly what this needs.
+It is the fast way to restore a large snapshot. Any restore into an empty target
+would do: the backlog's datoms carry the *source's* entity ids, and a restore
+keeps them (`:eids :preserve`).
 
 ### What is preserved, and what is not
 
@@ -834,11 +826,11 @@ is a header item, data items, and an end item:
 
 | item | fields |
 |---|---|
-| `:commit` | `:id` (source commit id), `:base` (difference base), `:base-rule`, `:parents` (the other parents), `:branch` (the branch the record names), `:max-tx`, `:max-eid`, `:meta` (the commit's metadata), `:children` (how many exported commits name it as a parent), `:full?`, and, when the schema differs from the base's, `:schema` (the complete stored schema map) and `:ident-ref-map` (under `:attribute-refs?`) |
+| `:commit` | `:id` (source commit id), `:base` (difference base), `:base-rule`, `:parents` (the other parents), `:branch` (the branch the record names), `:max-tx`, `:max-t`, `:meta` (the commit's metadata), `:children` (how many exported commits name it as a parent), `:full?`, and, when the schema differs from the base's, `:schema` (the complete stored schema map) and `:ident-ref-map` (under `:attribute-refs?`) |
 | `:datoms` | `:index` (`:eavt` or `:temporal-eavt`), `:op` (`:add` or `:remove`), `:datoms`: up to `:part-size` stored five-tuples `[e a v tx added]`, the attribute as stored (an id under `:attribute-refs?`) |
 | `:secondary-only` | `:values`: up to `:secondary-part-size` `[hash value]` pairs (or about 4 MB), the values of the `:db.secondary/only` datoms the entry adds to the current EAVT, read from the commit's own secondary generation |
 | `:secondary-only-lost` | `:items`: `[e a hash reason]` (the attribute as stored) for each such value that could not be recovered (`:not-held`, `:not-addressable`, `:hash-mismatch`, `:unreadable`), and, for a full state with history, each historical value the secondary no longer holds (`:superseded`) |
-| `:end` | `:counts` (datoms per index and op), and `:digest`, the state digest: the additive digests of the current and the temporal EAVT, the schema hash, `max-tx`, `max-eid` |
+| `:end` | `:counts` (datoms per index and op), and `:digest`, the state digest: the additive digests of the current and the temporal EAVT, the schema hash, `max-tx`, `max-t` |
 
 A commit without an exported parent (the first commit, a commit whose parents
 are gone, every head of a `:commit-graph? false` store) carries its full

@@ -85,10 +85,10 @@
 ;; to 1 (cost = input-rows), the prior behaviour.
 
 (def ^:private graph-size-cache
-  "LRU cache of [V E] keyed by [edge-attr db-content-hash max-eid]. graph-size
+  "LRU cache of [V E] keyed by [edge-attr db-content-hash max-t]. graph-size
    scans :aevt (O(E)) and op-cost calls it many times per plan, but the size is
    fixed for a given (attr, db). The key is scoped on the db's CONTENT identity
-   (`:hash` — datahike's own db-equality basis) rather than max-tx/max-eid, which
+   (`:hash` — datahike's own db-equality basis) rather than max-tx/max-t, which
    can collide across independently-built dbs of equal size but different content."
   (atom (lru/lru 256)))
 
@@ -97,7 +97,7 @@
    isn't statically resolvable. Memoized per (attr, db-content)."
   [db arg provenance]
   (when-let [attr (graph-edge-attr arg provenance)]
-    (let [k [attr (:hash db) (:max-eid db)]]
+    (let [k [attr (:hash db) (:max-t db)]]
       (or (get @graph-size-cache k)
           (let [edges (d/datoms db :aevt attr)
                 e (count edges)
@@ -1211,7 +1211,7 @@
     (for [node sources
           wi (range walks-per-node)]
       (do-uniform-walk mg db node walk-length
-                       (gu/rng (+ seed (* node 1000003) wi))))))
+                       (gu/rng (gu/walk-seed seed node wi))))))
 
 (defn biased-random-walks
   "Generate `walks-per-node` Node2Vec biased walks (params `p`,`q`) from each
@@ -1222,7 +1222,7 @@
     (for [node sources
           wi (range walks-per-node)]
       (do-biased-walk mg db node walk-length p q
-                      (gu/rng (+ seed (* node 1000003) wi))))))
+                      (gu/rng (gu/walk-seed seed node wi))))))
 
 ;; ===========================================================================
 ;; Neighborhood / link prediction

@@ -310,13 +310,13 @@
 
 (defn state-digest
   "The state digest of an entry: finalized accumulators plus the schema
-   hash and the counters."
-  [eavt-acc teavt-acc schema-h max-tx max-eid]
-  {:eavt (dig/finalize eavt-acc)
-   :temporal-eavt (some-> teavt-acc dig/finalize)
-   :schema-hash schema-h
-   :max-tx max-tx
-   :max-eid max-eid})
+   hash and the counters of `record`, a commit or its header in the dump. A
+   dump of 0.8 has `:max-eid`, one of this version `:max-t`."
+  [eavt-acc teavt-acc schema-h record]
+  (merge {:eavt (dig/finalize eavt-acc)
+          :temporal-eavt (some-> teavt-acc dig/finalize)
+          :schema-hash schema-h}
+         (select-keys record [:max-tx :max-eid :max-t])))
 
 ;; ---------------------------------------------------------------------------
 ;; Reading the store
@@ -1090,7 +1090,7 @@
                        :base-rule rule
                        :parents (vec (sort-by str (map #(.uuid idx %) (remove #(= base %) ps))))
                        :branch (get-in rec [:config :branch])
-                       :max-tx (:max-tx rec) :max-eid (:max-eid rec)
+                       :max-tx (:max-tx rec) :max-t (:max-t rec)
                        :meta (:meta rec)
                        :children nchildren
                        :full? (nil? base)}
@@ -1108,7 +1108,7 @@
             (write-superseded! ctx ident-of cid (:eavt sets) (sec-of (get-in d [:eavt :removed]))
                                (filter #(dd/datom-added %) (sec-of (get-in d [:temporal-eavt :added]))))))
         (write! {:t :end :id cid :counts counts
-                 :digest (state-digest (:eavt run) (:temporal-eavt run) sh (:max-tx rec) (:max-eid rec))}))
+                 :digest (state-digest (:eavt run) (:temporal-eavt run) sh rec)}))
       (finally (close-secondaries! db-delay)))
     {:eavt (:eavt run) :temporal-eavt (:temporal-eavt run) :schema-key skey :schema-hash sh
      :schema-meta smeta :sec-attrs sec-attrs
@@ -1554,7 +1554,7 @@
       (not= (:branch header) (get-in rec [:config :branch])) (conj :branch)
       (not= (:meta header) (:meta rec)) (conj :meta)
       (not= (:max-tx header) (:max-tx rec)) (conj :max-tx)
-      (not= (:max-eid header) (:max-eid rec)) (conj :max-eid)
+      (not= (:max-t header) (:max-t rec)) (conj :max-t)
       (not= schema-h (source-schema-hash rec)) (conj :schema))))
 
 (def ^:private known-index #{:eavt :temporal-eavt})
@@ -1764,7 +1764,7 @@
                     (if (not= id (:id header))
                       (mismatch! {:entry id :reason :end-without-entry})
                       (let [folded (state-digest (:eavt c) (when history? (:temporal-eavt c))
-                                                 (:schema-hash c) (:max-tx header) (:max-eid header))]
+                                                 (:schema-hash c) header)]
                         (when (:full? header) (vswap! st update :full conj id))
                         (when-not (= folded digest)
                           (mismatch! {:entry id :reason :fold :stated digest :folded folded}))
@@ -1805,7 +1805,7 @@
                                         scanned (state-digest (scan-digest (:eavt sets))
                                                               (when history? (scan-digest (:temporal-eavt sets)))
                                                               (source-schema-hash rec)
-                                                              (:max-tx rec) (:max-eid rec))]
+                                                              rec)]
                                     (vswap! st update :checked inc)
                                     (when-not (= scanned digest)
                                       (mismatch! {:entry id :reason :source :stated digest :source scanned}))))))))

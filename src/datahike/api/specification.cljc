@@ -655,7 +655,7 @@
      :examples [{:desc "Query since date"
                  :code "(since @conn (java.util.Date.))"}
                 {:desc "Query since transaction"
-                 :code "(since @conn 536870913)"}]
+                 :code "(since @conn 13194139533313)"}]
      :impl datahike.api.impl/since}
 
     as-of
@@ -669,7 +669,7 @@
      :examples [{:desc "Query as of date"
                  :code "(q '[:find ?n :where [_ :name ?n]] (as-of @conn date))"}
                 {:desc "Query as of transaction"
-                 :code "(as-of @conn 536870913)"}]
+                 :code "(as-of @conn 13194139533313)"}]
      :impl datahike.api.impl/as-of}
 
     valid-at

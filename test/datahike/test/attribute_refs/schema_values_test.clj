@@ -345,6 +345,6 @@
   (let [config {:attribute-refs? true :schema-flexibility :write}
         empty (db/empty-db nil config)
         initialized (db/init-db [] nil config)]
-    (doseq [k [:ident-ref-map :ref-ident-map :max-eid :system-entities]]
+    (doseq [k [:ident-ref-map :ref-ident-map :max-t :max-schema-id :system-entities]]
       (is (= (k empty) (k initialized)) (str k)))
     (is (= (map (juxt :e :a :v) (d/datoms empty :avet)) (map (juxt :e :a :v) (d/datoms initialized :avet))))))

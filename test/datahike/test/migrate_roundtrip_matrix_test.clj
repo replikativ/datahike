@@ -39,6 +39,7 @@
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [datahike.api :as d]
+            [datahike.db.ids :as ids]
             [datahike.migrate :as m]
             [datahike.migrate.fs :as fs])
   (:import [java.io File]))
@@ -176,7 +177,7 @@
     (d/transact conn [{:k "b" :at :db/current-tx}])
     (d/transact conn [{:k "c" :at t1}])
     ;; a ref to a transaction that only appears later
-    (let [later (+ 2 (long (:max-tx @conn)))]
+    (let [later (ids/t->tx (+ 3 (long (:max-t @conn))))]
       (d/transact conn [{:k "d" :at later}])
       (d/transact conn [{:k "e"}])
       (is (= later (:max-tx @conn)) "precondition: the referenced transaction exists"))
@@ -190,7 +191,7 @@
   (d/transact conn [k-attr (attr :at-pair :db.type/tuple :one :db/tupleTypes [:db.type/ref :db.type/long])])
   (let [t1 (:max-tx (:db-after (d/transact conn [{:k "a"}])))]
     (d/transact conn [{:k "c" :at-pair [t1 1]}])
-    (let [later (+ 2 (long (:max-tx @conn)))]
+    (let [later (ids/t->tx (+ 3 (long (:max-t @conn))))]
       (d/transact conn [{:k "d" :at-pair [later 2]}])
       (d/transact conn [{:k "e"}])
       (is (= later (:max-tx @conn)) "precondition: the referenced transaction exists"))))
@@ -398,10 +399,11 @@
      :max-ids-cover? (let [ds (d/datoms hdb :eavt)
                            txs (set (map :tx ds))]
                        (and (>= (long (:max-tx db)) (long (reduce max 0 txs)))
-                            (>= (long (:max-eid db))
-                                (long (reduce max 0 (remove txs (map :e ds)))))
-                            ;; the next entity id is not one the database holds
-                            (not (contains? (into txs (map :e ds)) (inc (long (:max-eid db)))))))}))
+                            ;; the next entity ids are above all the database holds
+                            (every? (fn [e] (< (long e) (if (zero? (ids/partition-of e))
+                                                          (ids/next-schema-id db)
+                                                          (ids/next-eid db))))
+                                    (remove ids/tx? (map :e ds)))))}))
 
 (defn- diff [x y]
   (cond
@@ -465,7 +467,7 @@
       (not (:tx-avet-agrees? dst))
       (assoc :tx-avet :disagrees-with-eavt)
       (not (:max-ids-cover? dst))
-      (assoc :max-ids [(:max-eid dst) (:max-tx dst)])
+      (assoc :max-ids (select-keys dst ids/allocator-keys))
       (and promised-eids (not= promised-eids (ids dst)))
       (assoc :eids {:expected promised-eids :actual (ids dst)})
       (not (true? (:verified? report)))
@@ -496,7 +498,7 @@
   "Enough of `db` to tell that nothing was written."
   [db]
   [(count (d/datoms db :eavt)) (count (d/datoms (d/history db) :eavt))
-   (:max-eid db) (:max-tx db) (:hash db)])
+   (select-keys db ids/allocator-keys) (:hash db)])
 
 (defn- import! [dst dir {:keys [path eids]}]
   (try
@@ -576,17 +578,12 @@
   "D1 for one scenario: the parts its history and its current-only cells get
    wrong. Scalar refs are AVET-indexed, tuple refs are not."
   [scenario history-parts current-parts]
-  (for [[note match] [["under a caller's mapping, a ref to a transaction that appears later gets an entity id"
-                       {:aref? false :path :build :sort? true :eids #{:fn :lookup}}]
-                      ["the same on replay; an unsorted current-only dump writes the transactions first"
-                       {:aref? false :path :stream :eids #{:allocate :fn :lookup}}]
-                      [":offset is not the identity under attribute refs"
-                       {:aref? true :path :stream :eids #{:allocate :offset :fn :lookup}}]]
-        history? [true false]]
-    {:id "D1" :outcome :fails :note note
+  (for [history? [true false]]
+    {:id "D1" :outcome :fails
+     :note "replay under :allocate numbers transactions as they come, so a ref to a later one gets an entity id; an unsorted current-only dump has the transactions first"
      :parts (if history? history-parts current-parts)
-     :match (assoc match :scenario scenario :history? history?)
-     :unless (when (= :stream (:path match)) {:sort? false :history? false})}))
+     :match {:scenario scenario :history? history? :path :stream :eids :allocate}
+     :unless {:sort? false :history? false}}))
 
 (def known-failures
   (concat

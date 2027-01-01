@@ -10,19 +10,9 @@
    Kept as its own namespace so what remains in `datahike.migrate` is only code
    that is being made portable — the boundary is visible in the file listing
    rather than implied by a reader conditional."
-  (:require [datahike.api :as api]
-            [datahike.datom :as d]
+  (:require [datahike.writer :as writer]
             [datahike.migrate.cbor :as mcbor]
             [clojure.java.io :as io]))
-
-;; `*import-batch-size*` used to live here. It is defined in `datahike.migrate`
-;; instead — that is the name the CHANGELOG published ([#845]) — and its value
-;; arrives as the `batch-size` argument below. See the var's docstring.
-
-(defn ^:deprecated update-max-tx
-  "DEPRECATED. max-tx is maintained by load-entities; retained for old dumps."
-  [db datoms]
-  (assoc db :max-tx (reduce #(max %1 (nth %2 3)) (:max-tx db 0) datoms)))
 
 (defn- instance-to-date
   "Coerce a `java.time.Instant` to `java.util.Date`.
@@ -77,17 +67,17 @@
    types by entity id and does not say which entity an id is. Datahike 0.9
    numbers the system entities differently than any version that wrote such a
    dump, so the ids would name other entities, or none."
-  [conn datoms]
+  [conn records]
   (when (:attribute-refs? (:config @conn))
-    (when-let [datom (first (filter #(number? (:a %)) datoms))]
+    (when-let [datom (first (filter #(number? (nth % 1)) records))]
       (throw (ex-info (str "This legacy dump comes from an attribute-refs database. It names"
-                           " attributes by entity id, here " (:a datom) ", and cannot say which"
+                           " attributes by entity id, here " (nth datom 1) ", and cannot say which"
                            " attribute that is. Export the source database again with Datahike"
                            " 0.8 and import that dump instead.")
-                      {:error :import/legacy-system-overlap :attribute (:a datom)})))))
+                      {:error :import/legacy-system-overlap :attribute (nth datom 1)})))))
 
 (defn import-db-legacy
-  "Legacy import of an old flat CBOR dump via api/transact (unchanged behaviour).
+  "Import an old flat CBOR dump into `conn`.
 
    Read with boring rather than clj-cbor. A legacy dump is already a CBOR
    sequence of datom vectors, so `decode-records` reads it directly, and the two
@@ -105,25 +95,18 @@
    those values are already narrowed in the bytes. boring reads them exactly as
    clj-cbor does; no reader can restore information the writer discarded.
 
+   Entities and transactions keep their numbers, in this version's layout. The
+   records are applied in one operation: such dumps are read into memory as a
+   whole anyway.
+
    Returns `{:record-count n :tx-count n}` — FACTS, not a report. `import-db`
    assembles the report map, because the report needs `decide-verification` and
    friends from `datahike.migrate`, which already requires THIS namespace: a
-   require back would be a cycle. Same shape as `*import-batch-size*` arriving
-   as an argument rather than being read here."
-  [conn path batch-size]
-  (println "Preparing legacy CBOR import of" path "in batches of" batch-size)
-  (let [datoms (->> (with-open [in (io/input-stream path)]
-                      (doall (mcbor/decode-records in)))
-                    (map #(-> (apply d/datom %) (update :v instance-to-date))))
-        _ (refuse-numbered-attributes! conn datoms)
-        batches (partition-all batch-size datoms)
-        n-tx (reduce (fn [n batch]
-                       (let [batch (vec batch)]
-                         (swap! conn update-max-tx batch)
-                         (api/transact conn batch)
-                         (inc n)))
-                     0
-                     batches)]
-    ;; `datoms` is already fully realised above, so counting it costs nothing
-    ;; and holds nothing new.
-    {:record-count (count datoms) :tx-count n-tx}))
+   require back would be a cycle."
+  [conn path]
+  (let [records (with-open [in (io/input-stream path)]
+                  (into [] (map #(update % 2 instance-to-date)) (mcbor/decode-records in)))]
+    (refuse-numbered-attributes! conn records)
+    ;; a promise; without waiting, a failure would be lost and the report early
+    @(writer/load-entities-migrating conn records {:policy identity :tx-delta (:max-t @conn)})
+    {:record-count (count records) :tx-count (count (into #{} (map #(nth % 3)) records))}))

@@ -8,8 +8,9 @@
    #?(:clj [clojure.pprint :as pp])
    [datahike.array :as arr]
    [datahike.config :as dc]
-   [datahike.constants :as c :refer [ue0 e0 tx0 utx0 emax txmax system-schema]]
+   [datahike.constants :as c :refer [e0 tx0 emax txmax system-schema]]
    [datahike.datom :as dd :refer [datom datom-tx datom-added]]
+   [datahike.db.ids :as ids]
    [datahike.db.interface :as dbi]
    [datahike.db.search :as dbs]
    [datahike.db.utils :as dbu]
@@ -518,7 +519,7 @@
                     end
                     (dbi/context-set-current-db-if-not-set context db)))
 
-(defrecord-updatable DB [schema eavt aevt avet temporal-eavt temporal-aevt temporal-avet max-eid max-tx op-count rschema hash config system-entities ident-ref-map ref-ident-map secondary-indices meta]
+(defrecord-updatable DB [schema eavt aevt avet temporal-eavt temporal-aevt temporal-avet max-t max-schema-id tx-count max-tx op-count rschema hash config system-entities ident-ref-map ref-ident-map secondary-indices meta]
   tracking/ITrackedSnapshot
   (-dependency-entry [db id] (tracking/state-entry db id))
   #?@(:cljs
@@ -556,7 +557,8 @@
   (-temporal-index? [db] (dbi/-keep-history? db))
   (-keep-history? [db] (:keep-history? (.-config db)))
   (-max-tx [db] (.-max-tx db))
-  (-max-eid [db] (.-max-eid db))
+  (-max-t [db] (.-max-t db))
+  (-entity-count [db] (ids/entity-count db))
   (-config [db] (.-config db))
   (-ref-for [db a-ident]
             (if (:attribute-refs? (.-config db))
@@ -664,7 +666,8 @@
   (-temporal-index? [db] (dbi/-keep-history? db))
   (-keep-history? [db] (dbi/-keep-history? (.-unfiltered-db db)))
   (-max-tx [db] (dbi/-max-tx (.-unfiltered-db db)))
-  (-max-eid [db] (dbi/-max-eid (.-unfiltered-db db)))
+  (-max-t [db] (dbi/-max-t (.-unfiltered-db db)))
+  (-entity-count [db] (dbi/-entity-count (.-unfiltered-db db)))
   (-config [db] (dbi/-config (.-unfiltered-db db)))
   (-ref-for [db a-ident] (dbi/-ref-for (.-unfiltered-db db) a-ident))
   (-ident-for [db a-ref] (dbi/-ident-for (.-unfiltered-db db) a-ref))
@@ -756,7 +759,8 @@
   (-temporal-index? [db] (dbi/-keep-history? (.-origin-db db)))
   (-keep-history? [db] (dbi/-keep-history? (.-origin-db db)))
   (-max-tx [db] (dbi/-max-tx (.-origin-db db)))
-  (-max-eid [db] (dbi/-max-eid (.-origin-db db)))
+  (-max-t [db] (dbi/-max-t (.-origin-db db)))
+  (-entity-count [db] (dbi/-entity-count (.-origin-db db)))
   (-config [db] (dbi/-config (.-origin-db db)))
   (-ref-for [db a-ident] (dbi/-ref-for (.-origin-db db) a-ident))
   (-ident-for [db a-ref] (dbi/-ident-for (.-origin-db db) a-ref))
@@ -846,7 +850,8 @@
   (-temporal-index? [db] (dbi/-keep-history? (.-origin-db db)))
   (-keep-history? [db] (dbi/-keep-history? (.-origin-db db)))
   (-max-tx [db] (dbi/-max-tx (.-origin-db db)))
-  (-max-eid [db] (dbi/-max-eid (.-origin-db db)))
+  (-max-t [db] (dbi/-max-t (.-origin-db db)))
+  (-entity-count [db] (dbi/-entity-count (.-origin-db db)))
   (-config [db] (dbi/-config (.-origin-db db)))
   (-ref-for [db a-ident] (dbi/-ref-for (.-origin-db db) a-ident))
   (-ident-for [db a-ref] (dbi/-ident-for (.-origin-db db) a-ref))
@@ -932,7 +937,8 @@
   (-temporal-index? [db] (dbi/-keep-history? (.-origin-db db)))
   (-keep-history? [db] (dbi/-keep-history? (.-origin-db db)))
   (-max-tx [db] (dbi/-max-tx (.-origin-db db)))
-  (-max-eid [db] (dbi/-max-eid (.-origin-db db)))
+  (-max-t [db] (dbi/-max-t (.-origin-db db)))
+  (-entity-count [db] (dbi/-entity-count (.-origin-db db)))
   (-config [db] (dbi/-config (.-origin-db db)))
   (-ref-for [db a-ident] (dbi/-ref-for (.-origin-db db) a-ident))
   (-ident-for [db a-ref] (dbi/-ident-for (.-origin-db db) a-ref))
@@ -1026,7 +1032,7 @@
 
 #?(:cljs
    (do
-     ;; Mirror the JVM pr-db EXACTLY (store-id + commit-id + max-tx + max-eid, no
+     ;; Mirror the JVM pr-db EXACTLY (store-id + commit-id + max-tx + max-t, no
      ;; trailing space) so `pr-str` of a DB is identical across platforms.
      (defn pr-db [db w _opts]
        (-write w "#datahike/DB {")
@@ -1037,7 +1043,7 @@
        (-write w "] ")
        (-write w (str ":commit-id " (pr-str (:datahike/commit-id (:meta db))) " "))
        (-write w (str ":max-tx " (dbi/-max-tx db) " "))
-       (-write w (str ":max-eid " (dbi/-max-eid db)))
+       (-write w (str ":max-t " (dbi/-max-t db)))
        (-write w "}"))
 
      ;; cljs counterpart of the JVM pr-hist-db — the hist DBs printed via pr-db
@@ -1060,7 +1066,7 @@
        (.write w "] ")
        (.write w (str ":commit-id " (pr-str (:datahike/commit-id (:meta db))) " "))
        (.write w (str ":max-tx " (dbi/-max-tx db) " "))
-       (.write w (str ":max-eid " (dbi/-max-eid db)))
+       (.write w (str ":max-t " (dbi/-max-t db)))
        (.write w "}"))
 
      (defn pr-hist-db [db ^Writer w flavor time-point?]
@@ -1102,10 +1108,10 @@
                                  (pp/write-out (dbi/-max-tx db))
                                  (.write ^Writer *out* " ")
                                  (pp/pprint-newline :linear)
-                                 (pp/write-out :max-eid)
+                                 (pp/write-out :max-t)
                                  (.write ^Writer *out* " ")
                                  (pp/pprint-newline :linear)
-                                 (pp/write-out (dbi/-max-eid db)))
+                                 (pp/write-out (dbi/-max-t db)))
                                 (pp/pprint-newline :linear)))
 
      (defmethod pp/simple-dispatch DB [db] (pp-db db *out*))
@@ -1167,18 +1173,14 @@
     (log/raise "Incomplete schema attributes, expected at least :db/valueType, :db/cardinality"
                (ds/explain-old-schema schema))))
 
-(defn init-max-eid [eavt]
-  ;; solved with reverse slice first in datascript
-  (if-let [datoms (di/-slice
-                   eavt
-                   (datom e0 nil nil tx0)
-                   (datom (dec tx0) nil nil txmax)
-                   :eavt)]
-    (-> datoms vec rseq first :e)                           ;; :e of last datom in slice
-    e0))
-
-(defn get-max-tx [eavt]
-  (transduce (map (fn [^Datom d] (datom-tx d))) max tx0 (di/-all eavt)))
+(defn- allocator-of
+  "The allocator state of a database made of `datoms`."
+  [datoms]
+  (let [txs (into #{} (comp (map datom-tx) (remove #(= tx0 %))) datoms)
+        tx  (reduce max tx0 txs)]
+    (-> (reduce (fn [acc ^Datom d] (ids/advance acc (.-e d))) ids/empty-allocator datoms)
+        (ids/advance tx)
+        (assoc :max-tx tx :tx-count (count txs)))))
 
 (defn- system-schema-datoms [system-schema]
   (let [idents (reduce (fn [m {:keys [db/ident db/id]}]
@@ -1269,19 +1271,16 @@
          indexed-datoms (filter (fn [[_ a _ _]] (contains? indexed a)) ref-datoms)
          avet (if attribute-refs?
                 (di/init-index index store indexed-datoms :avet 0 index-config)
-                (di/empty-index index store :avet index-config))
-         max-eid (if attribute-refs? ue0 e0)
-         max-tx (if attribute-refs? utx0 tx0)]
+                (di/empty-index index store :avet index-config))]
      (map->DB
       (merge
+       ids/empty-allocator
        {:schema complete-schema
         :rschema rschema
         :config complete-config
         :eavt eavt
         :aevt aevt
         :avet avet
-        :max-eid max-eid
-        :max-tx max-tx
         :hash (if attribute-refs? ref-datoms-hash 0)
         :system-entities system-entities
         :ref-ident-map ref-ident-map
@@ -1326,18 +1325,15 @@
          avet (di/init-index index store indexed-datoms :avet op-count index-config)
          eavt (di/init-index index store new-datoms :eavt op-count index-config)
          aevt (di/init-index index store new-datoms :aevt op-count index-config)
-         ;; a database without entities of its own ends at the system entities
-         max-eid (cond-> (init-max-eid eavt) attribute-refs? (max ue0))
-         max-tx (get-max-tx eavt)
+         allocator (allocator-of datoms)
          op-count (count new-datoms)]
-     (map->DB (merge {:schema complete-schema
+     (map->DB (merge allocator
+                     {:schema complete-schema
                       :rschema rschema
                       :config complete-config
                       :eavt eavt
                       :aevt aevt
                       :avet avet
-                      :max-eid max-eid
-                      :max-tx max-tx
                       :op-count op-count
                       :hash (reduce #(+ %1 (hash %2)) (if attribute-refs? ref-datoms-hash 0) datoms)
                       :system-entities system-entities

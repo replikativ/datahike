@@ -23,7 +23,7 @@
    share cached datoms."
   [db]
   (let [config (:config db)]
-    [(:store config) (:branch config) (:hash db) (:max-tx db) (:max-eid db)]))
+    [(:store config) (:branch config) (:hash db) (:max-tx db) (:max-t db)]))
 
 (defn memoize-for
   "Per-DB-snapshot memoization of index searches, sized by the

@@ -171,11 +171,11 @@
                            [:eavt :aevt :avet :temporal-eavt :temporal-aevt :temporal-avet :store])
                    (= (select-keys source [:schema :rschema :ident-ref-map :ref-ident-map
                                            :config :meta :avet-build :avet-build-journal
-                                           :secondary-indices :secondary-index-keys :system-entities :hash :max-eid :max-tx :op-count
+                                           :secondary-indices :secondary-index-keys :system-entities :hash :max-t :max-schema-id :tx-count :max-tx :op-count
                                            :datahike.writing/stored-head-identity])
                       (select-keys actual-source [:schema :rschema :ident-ref-map :ref-ident-map
                                                   :config :meta :avet-build :avet-build-journal
-                                                  :secondary-indices :secondary-index-keys :system-entities :hash :max-eid :max-tx :op-count
+                                                  :secondary-indices :secondary-index-keys :system-entities :hash :max-t :max-schema-id :tx-count :max-tx :op-count
                                                   :datahike.writing/stored-head-identity])))
       (fail! "Writer source differs from the checked roots, schema, commit or storage fence."))
     (Certificate. issuer (assoc checked :source actual-source))))

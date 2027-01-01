@@ -18,6 +18,7 @@
    #?(:clj [clojure.java.io :as io])
    [clojure.walk :as walk]
    [datahike.api :as d]
+   [datahike.constants :as const]
    [datahike.db :as db]
    [datahike.query :as q]))
 
@@ -59,7 +60,7 @@
   [db r]
   (walk/postwalk
    (fn [x]
-     (if (and (integer? x) (pos? x) (< x 100000000))
+     (if (and (integer? x) (<= 1 x const/usermax))
        (let [e (d/pull db [:db/ident :name] x)]
          (or (:db/ident e) (when (:name e) [:e (:name e)]) x))
        x))

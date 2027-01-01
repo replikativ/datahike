@@ -16,6 +16,7 @@
    plus tx-meta, retractions, a retractEntity and two tuple attributes."
   (:require [clojure.test :refer [deftest testing is]]
             [datahike.api :as d]
+            [datahike.db.ids :as ids]
             [datahike.db.interface :as dbi]
             [datahike.migrate :as m]
             [datahike.migrate.cbor :as mcbor]
@@ -97,18 +98,24 @@
         (imported-correctly? conn))
       (finally (teardown conn)))))
 
-(deftest preserve-is-refused-for-a-renumbered-source
-  (let [conn (fresh-conn)]
-    (try
-      (let [{:keys [records source-meta]} (source @conn)]
-        (is (= :import/preserve-renumbered-system
-               (try (m/import-source conn (m/records->chunk-src records 4)
-                                     {:source-meta source-meta :eids :preserve})
-                    nil
-                    (catch clojure.lang.ExceptionInfo e (:error (ex-data e))))))
-        (is (= #{} (d/q '[:find ?n :where [_ :person/name ?n]] @conn))
-            "refused before anything was written"))
-      (finally (teardown conn)))))
+(deftest preserve-is-refused-where-an-entity-is-a-system-entity-here
+  (doseq [layout [:0.8 :0.9]]
+    (let [conn (fresh-conn)]
+      (try
+        (let [{:keys [records source-meta]} (source @conn)
+              ;; user entities 10 and 20-23 in the partition of the system entities
+              records (if (= :0.9 layout)
+                        (mapv (fn [[e a v t op]] [(or (ids/source-tx e) e) a v (ids/source-tx t) op]) records)
+                        records)
+              import! #(m/import-source conn (m/records->chunk-src records 4)
+                                        {:source-meta source-meta :eids :preserve})]
+          (if (= :0.9 layout)
+            (is (= :import/system-entity-collision
+                   (try (import!) nil
+                        (catch clojure.lang.ExceptionInfo e (:cause-error (ex-data e))))))
+            (do (is (true? (:verified? (import!))))
+                (imported-correctly? conn))))
+        (finally (teardown conn))))))
 
 (defn- pre-828-imported-correctly? [conn]
   (let [db @conn]
@@ -127,22 +134,12 @@
         "entities 40-42, users in the source, are still the target's own")))
 
 (deftest a-pre-828-dump-imports
-  (doseq [eids [:allocate :offset]]
+  (doseq [eids [nil :preserve :allocate :offset]]
     (let [conn (fresh-conn)]
       (try
-        (is (true? (:verified? (m/import-db conn pre-828-dump {:eids eids}))) (str eids))
+        (is (true? (:verified? (m/import-db conn pre-828-dump (if eids {:eids eids} {})))) (str eids))
         (pre-828-imported-correctly? conn)
         (finally (teardown conn))))))
-
-(deftest preserve-refuses-a-pre-828-dump-before-writing
-  (let [conn (fresh-conn)
-        before (count (d/datoms @conn :eavt))]
-    (try
-      (is (= :import/preserve-renumbered-system
-             (try (m/import-db conn pre-828-dump {:eids :preserve}) nil
-                  (catch clojure.lang.ExceptionInfo e (:error (ex-data e))))))
-      (is (= before (count (d/datoms @conn :eavt))))
-      (finally (teardown conn)))))
 
 (deftest a-pre-828-legacy-dump-says-what-to-do
   (testing "the single-file format records no numbering, so it cannot be

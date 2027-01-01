@@ -516,7 +516,7 @@
 ;;          (d/as-of (d/db conn) timestamp)))
 ;;
 ;;  as-of timestamp
-;;   expected: #{[1 "Alice" 20] [2 "Bob" 30] [3 "Charlie" 40]}
+;;   expected: #{[5001 "Alice" 20] [5002 "Bob" 30] [5003 "Charlie" 40]}
 ;;     actual: #{[1 "Alice" 20] [2 "Bob" 30]}
 ;;
 ;;
@@ -548,19 +548,19 @@
       (try
         (d/create-database cfg)
         (let [conn (d/connect cfg)
-              tx1 (d/transact conn [{:name "Alice" :age 20}
-                                    {:name "Bob" :age 30}
-                                    {:name "Charlie" :age 40}])
+              tx1 (d/transact conn [{:db/id 5001 :name "Alice" :age 20}
+                                    {:db/id 5002 :name "Bob" :age 30}
+                                    {:db/id 5003 :name "Charlie" :age 40}])
               tx1-ms (.getTime ^Date (tx-instant tx1))]
           (Thread/sleep 20)
-          (let [tx2 (d/transact conn {:tx-data [{:db/id 3 :age 25}]})
+          (let [tx2 (d/transact conn {:tx-data [{:db/id 5003 :age 25}]})
                 tx2-ms (.getTime ^Date (tx-instant tx2))
                 before-tx1 (Date. (dec tx1-ms))
                 at-tx1 (Date. tx1-ms)
                 before-tx2 (Date. (dec tx2-ms))
                 at-tx2 (Date. tx2-ms)
-                before-update #{[1 "Alice" 20] [2 "Bob" 30] [3 "Charlie" 40]}
-                after-update #{[1 "Alice" 20] [2 "Bob" 30] [3 "Charlie" 25]}]
+                before-update #{[5001 "Alice" 20] [5002 "Bob" 30] [5003 "Charlie" 40]}
+                after-update #{[5001 "Alice" 20] [5002 "Bob" 30] [5003 "Charlie" 25]}]
             (is (< tx1-ms (.getTime before-tx2) tx2-ms))
             (doseq [[label as-of-date expected]
                     [["before first tx" before-tx1 #{}]

@@ -6,6 +6,7 @@
    an entity id of its own."
   (:require [clojure.test :refer [deftest testing is]]
             [datahike.api :as d]
+            [datahike.db.ids :as ids]
             [datahike.migrate :as m])
   (:import [java.nio.file Files]
            [java.nio.file.attribute FileAttribute]))
@@ -42,8 +43,9 @@
     ;; the transaction that writes the ref, and an earlier one
     (d/transact conn [{:k "b" :at :db/current-tx}])
     (d/transact conn [{:k "c" :at t1 :at-pair [t1 1]}])
-    ;; a transaction that only appears later
-    (let [later (+ 2 (long (:max-tx @conn)))]
+    ;; a transaction that only appears later: the next one and its entity take
+    ;; a `t` each
+    (let [later (ids/t->tx (+ 3 (long (:max-t @conn))))]
       (d/transact conn [{:k "d" :at later :at-pair [later 2]}])
       (d/transact conn [{:k "e"}])
       (assert (= later (:max-tx @conn))))
@@ -70,13 +72,15 @@
   "[label import options, whether a ref to a later transaction is restored]"
   [["index build, :allocate" {:build-indexes? true :eids :allocate} true]
    ["index build, :preserve" {:build-indexes? true :eids :preserve} true]
-   ["index build, a function" {:build-indexes? true :eids shift} false]
+   ["index build, a function" {:build-indexes? true :eids shift} true]
    ["index build, a lookup" {:build-indexes? true
                              :eids (reify clojure.lang.ILookup
                                      (valAt [_ e] (shift e))
-                                     (valAt [_ e _] (shift e)))} false]
+                                     (valAt [_ e _] (shift e)))} true]
    ["streaming, :allocate" {:eids :allocate} false]
-   ["streaming, a function" {:eids shift} false]])
+   ["streaming, :preserve" {:eids :preserve} true]
+   ["streaming, :offset" {:eids :offset} true]
+   ["streaming, a function" {:eids shift} true]])
 
 (deftest a-ref-to-a-transaction-names-it-after-import
   (let [src (fresh)]
@@ -94,10 +98,38 @@
               (try
                 (m/export-db @src dir {:history? history?})
                 (let [report (m/import-db dst dir opts)
-                      ;; a ref to a later transaction is restored by the index
-                      ;; build under :allocate and :preserve only
+                      ;; only a replay that allocates transaction ids as they
+                      ;; come cannot name a later one
                       drop-later #(if later? % (apply dissoc % later-keys))]
                   (is (true? (:verified? report)))
                   (is (= (drop-later expected) (drop-later (tx-refs @dst)))))
                 (finally (teardown dst) (delete-tree tmp)))))))
+      (finally (teardown src)))))
+
+(deftest a-merge-moves-transactions-above-the-target-s
+  (let [src (fresh)]
+    (try
+      (populate! src)
+      (let [expected (tx-refs @src)
+            tmp (temp-dir)
+            dir (str tmp "/dump")]
+        (m/export-db @src dir {:history? true})
+        (doseq [[label opts] [[":offset" {:eids :offset}]
+                              [":offset, resumable" {:eids :offset :resume? true}]
+                              ["a function" {:eids (fn [e] (+ (long e) 5000))}]]]
+          (testing label
+            (let [dst (fresh)]
+              (try
+                (d/transact dst [{:db/ident :other :db/valueType :db.type/string
+                                  :db/cardinality :db.cardinality/one}])
+                (dotimes [i 5] (d/transact dst [{:other (str i)}]))
+                (let [before (:max-tx @dst)
+                      datoms #(set (filter (fn [d] (<= (:tx d) before)) (d/datoms (d/history %) :eavt)))
+                      kept (datoms @dst)
+                      report (m/import-db dst dir (assoc opts :merge? true))]
+                  (is (true? (:verified? report)))
+                  (is (= kept (datoms @dst)) "the target's own transactions got nothing added")
+                  (is (= expected (tx-refs @dst))))
+                (finally (teardown dst))))))
+        (delete-tree tmp))
       (finally (teardown src)))))

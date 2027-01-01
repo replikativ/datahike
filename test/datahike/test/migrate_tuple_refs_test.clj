@@ -16,6 +16,8 @@
      and no attribute-refs import could ever verify."
   (:require [clojure.test :refer [deftest testing is]]
             [datahike.api :as d]
+            [datahike.constants :as c]
+            [datahike.db.ids :as dbids]
             [datahike.db.interface :as dbi]
             [datahike.migrate :as m]
             [datahike.migrate.ids :as ids]
@@ -99,14 +101,9 @@
             (assert-tuple-refs-follow @tgt (str policy " ar=" ar?))
             (teardown tgt))))
       (testing (str ":attribute-refs? " ar? ", :offset into a fresh target")
-        ;; moves ids only under attribute-refs (the system schema raises the
-        ;; target's max-eid); without, the offset is zero
         (let [tgt (utils/setup-db (mem-cfg {:attribute-refs? ar?}))
               r (m/import-db tgt path {:eids :offset})]
           (is (:verified? r))
-          (when ar?
-            (is (not= (eid-of @src "a") (eid-of @tgt "a"))
-                "precondition: ids actually moved"))
           (assert-tuple-refs-follow @tgt (str "offset fresh ar=" ar?))
           (is (:ok? (m/verify-against @tgt path))
               "verify-against compares tuple values without their ids")
@@ -131,10 +128,8 @@
           {:keys [manifest] :as dump} (#'m/open-dump path)
           db @tgt
           reduce-recs (fn [rf init] (#'m/reduce-dump-records dump rf init))
-          mapping (ids/build-mapping {:schema (:schema manifest)
-                                      :system-entities (dbi/-system-entities db)
-                                      :max-eid (:max-eid db) :max-tx (:max-tx db)}
-                                     reduce-recs)
+          mapping (ids/assign-ids (ids/collect-ids (:schema manifest) reduce-recs)
+                                  (dbi/-system-entities db) (select-keys db dbids/allocator-keys))
           raw (reduce-recs conj [])
           mapped (mapv #(ids/apply-mapping mapping (:schema manifest) %) raw)
           src-a (eid-of @src "a")
@@ -313,16 +308,16 @@
       (is (= [3.5 7] (ids/map-tuple-refs slots inc [3.5 7])))
       (is (= [4 7] (ids/map-tuple-refs slots inc [3 7]))))))
 
-(deftest index-build-counts-a-tuples-referent-towards-max-eid
+(deftest index-build-counts-a-tuples-referent-as-allocated
   (testing "a tuple may name an entity that holds no datoms; the next entity
             the target allocates must not land on it"
     (let [src (source-conn false)
-          dangling 100000
+          dangling (+ c/user0 100000)
           _ (d/transact src [{:name "d" :pt [dangling 7]}])
           path (export! src)
           tgt (utils/setup-db (mem-cfg {}))]
       (m/import-db tgt path {:build-indexes? true})
-      (is (<= dangling (:max-eid @tgt)))
+      (is (< dangling (dbids/next-eid @tgt)))
       (teardown tgt)
       (teardown src))))
 

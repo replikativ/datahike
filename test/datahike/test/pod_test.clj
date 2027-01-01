@@ -121,9 +121,9 @@
         (is (contains? result :db-after))
         (is (contains? result :tx-meta))
         (is (contains? result :tx-data))
-        ;; db-before/after should be summarized (only :max-tx :max-eid)
-        (is (= #{:max-tx :max-eid} (set (keys (:db-before result)))))
-        (is (= #{:max-tx :max-eid} (set (keys (:db-after result)))))))
+        ;; db-before/after should be summarized (only :max-tx :max-t)
+        (is (= #{:max-tx :max-t} (set (keys (:db-before result)))))
+        (is (= #{:max-tx :max-t} (set (keys (:db-after result)))))))
 
     (testing "transact with map syntax"
       (let [result (pod/transact conn-id {:tx-data [{:name "Bob" :age 25}]})]
@@ -166,21 +166,21 @@
 
 (deftest pull-test
   (pod/create-database test-config)
-  (let [conn-id (pod/connect test-config)]
-    (pod/transact conn-id [{:name "Alice" :age 20}])
+  (let [conn-id (pod/connect test-config)
+        {alice -1} (:tempids (pod/transact conn-id [{:db/id -1 :name "Alice" :age 20}]))]
 
     (testing "pull with selector and eid"
       (let [db-id (pod/db conn-id)
-            result (pod/pull db-id '[*] 1)]
+            result (pod/pull db-id '[*] alice)]
         (is (map? result))
         (is (= "Alice" (:name result)))
         (is (= 20 (:age result)))
         (pod/release-db db-id)))
 
     (testing "pull-many"
-      (pod/transact conn-id [{:name "Bob" :age 30}])
-      (let [db-id (pod/db conn-id)
-            result (pod/pull-many db-id '[*] [1 2])]
+      (let [{bob -1} (:tempids (pod/transact conn-id [{:db/id -1 :name "Bob" :age 30}]))
+            db-id (pod/db conn-id)
+            result (pod/pull-many db-id '[*] [alice bob])]
         (is (sequential? result))
         (is (= 2 (count result)))
         (pod/release-db db-id)))
@@ -193,12 +193,12 @@
 
 (deftest entity-test
   (pod/create-database test-config)
-  (let [conn-id (pod/connect test-config)]
-    (pod/transact conn-id [{:name "Alice" :age 20}])
+  (let [conn-id (pod/connect test-config)
+        {alice -1} (:tempids (pod/transact conn-id [{:db/id -1 :name "Alice" :age 20}]))]
 
     (testing "entity returns plain map"
       (let [db-id (pod/db conn-id)
-            result (pod/entity db-id 1)]
+            result (pod/entity db-id alice)]
         (is (map? result))
         (is (= "Alice" (:name result)))
         (is (= 20 (:age result)))
@@ -215,17 +215,17 @@
 (deftest temporal-test
   (pod/create-database test-config)
   (let [conn-id (pod/connect test-config)]
-    (pod/transact conn-id [{:name "Alice" :age 20}])
+    (pod/transact conn-id [{:db/id 5000 :name "Alice" :age 20}])
     (let [timestamp (Date.)]
       (Thread/sleep 10)
-      (pod/transact conn-id [{:db/id 1 :age 21}])
+      (pod/transact conn-id [{:db/id 5000 :age 21}])
 
       (testing "as-of returns db-id"
         (let [db-id (pod/db conn-id)
               asof-id (pod/as-of db-id timestamp)]
           (is (string? asof-id))
           ;; Query as-of should see old age
-          (let [result (pod/q '[:find ?a . :where [1 :age ?a]] asof-id)]
+          (let [result (pod/q '[:find ?a . :where [5000 :age ?a]] asof-id)]
             (is (= 20 result)))
           (pod/release-db db-id)
           (pod/release-db asof-id)))
@@ -242,7 +242,7 @@
               hist-id (pod/history db-id)]
           (is (string? hist-id))
           ;; History should include both old and new age
-          (let [result (pod/q '[:find ?a :where [1 :age ?a]] hist-id)]
+          (let [result (pod/q '[:find ?a :where [5000 :age ?a]] hist-id)]
             (is (= #{[20] [21]} result)))
           (pod/release-db db-id)
           (pod/release-db hist-id))))

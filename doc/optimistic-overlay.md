@@ -73,7 +73,7 @@ Configure them with `:max-pending` and `:max-queue` in `open`.
 {:revision    7
  :db-before   before
  :db-after    after
- :base-max-tx 536870920
+ :base-max-tx 13194139533320
  :cause       {:type :overlay-added ...}
  :changes     {:added [...] :removed [...]}}
 ```

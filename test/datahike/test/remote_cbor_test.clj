@@ -72,7 +72,7 @@
       (with-peer
         (fn []
           (let [db (remote/remote-db {:store-id ["sid" :main] :max-tx 536870913
-                                      :max-eid 42 :commit-id nil})]
+                                      :max-t 42 :commit-id nil})]
             (is (= rcbor/db-name (bdata/frame-name (boring/decode (enc db reg) {}))))
             (is (not (str/includes? (wire-text db reg) "RemoteDB")))))))))
 
@@ -86,7 +86,7 @@
     (let [reg (rcbor/client-registry)]
       (with-peer
         (fn []
-          (let [db  (remote/remote-db {:store-id ["sid" :main] :max-tx 1 :max-eid 2 :commit-id nil})
+          (let [db  (remote/remote-db {:store-id ["sid" :main] :max-tx 1 :max-t 2 :commit-id nil})
                 xs  {:connection (remote/remote-connection ["sid" :main])
                      :db         db
                      :historical (remote/remote-historical-db {:origin db})

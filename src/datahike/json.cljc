@@ -24,10 +24,10 @@
    (:branch config)])
 
 (defn db->map [db]
-  (let [{:keys [config meta max-eid max-tx]} db]
+  (let [{:keys [config meta max-t max-tx]} db]
     {:store-id  (config->store-id config)
      :commit-id (:datahike/commit-id meta)
-     :max-eid   max-eid
+     :max-t   max-t
      :max-tx    max-tx}))
 
 (declare mapper)
@@ -227,7 +227,7 @@
   (into {}
         (map (fn [[a v]]
                [a (if (= :db/id a)
-                    (handle-id-or-av-pair [a v] valtype-attrs-map db)
+                    (handle-id-or-av-pair v valtype-attrs-map db)
                     (cond-xf-val a v valtype-attrs-map db))])
              m)))
 

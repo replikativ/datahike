@@ -61,7 +61,7 @@
      (.write w "#datahike/RemoteConnection")
      (.write w (pr-str (:store-id conn)))))
 
-(defrecord RemoteDB [store-id max-tx max-eid commit-id remote-peer]
+(defrecord RemoteDB [store-id max-tx max-t commit-id remote-peer]
   PRemotePeer
   (-remote-peer [_] remote-peer))
 

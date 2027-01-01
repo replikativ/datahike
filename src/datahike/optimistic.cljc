@@ -97,8 +97,8 @@
   [a b]
   (or (identical? a b)
       (and (some? (:hash a))
-           (= [(:hash a) (:max-tx a) (:max-eid a)]
-              [(:hash b) (:max-tx b) (:max-eid b)]))))
+           (= [(:hash a) (:max-tx a) (:max-t a)]
+              [(:hash b) (:max-tx b) (:max-t b)]))))
 
 (defn- membership-changes [before after candidates]
   (reduce
