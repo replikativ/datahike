@@ -134,7 +134,7 @@
       (d/transact conn [{:db/ident :n :db/valueType :db.type/long :db/cardinality :db.cardinality/one}])
       (d/transact conn (mapv (fn [n] {:n n}) (range 2000)))
       ;; a checkpoint that leaves no change in a root, so that all rows are in leaves
-      (with-redefs [delta/max-commits 1, delta/checkpoint-buffer (constantly 0)]
+      (with-redefs [delta/max-commits 1, delta/checkpoint-buffers (constantly {:root-buffer 0 :branch-buffer 0})]
         (d/transact conn [[:db/retract (:e (first (d/datoms @conn :eavt))) :n]
                           [:db/retractEntity (:e (nth (d/datoms @conn :aevt :n) 7))]]))
       (let [datoms #(set (map (juxt :e :a :v :tx :added) %))

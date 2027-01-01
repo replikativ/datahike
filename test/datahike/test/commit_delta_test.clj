@@ -335,26 +335,25 @@
     (small-writes! conn 1)
     (when (:delta (record conn)) (recur))))
 
-(deftest after-a-checkpoint-only-roots-hold-changes-of-others
-  (with-redefs [delta/max-commits 5]
+(deftest after-a-checkpoint-every-branch-can-hold-changes
+  (with-redefs [delta/max-commits 5
+                delta/checkpoint-buffers (constantly {:root-buffer 24 :branch-buffer 12})]
     (doseq [keep-history? [true false]]
       (testing (str "history: " keep-history?)
         (with-db* {:index-config {:branching-factor 8 :diff-buf-size 64} :keep-history? keep-history?}
-          (fn [conn _]
+          (fn [conn cfg]
             (fill! @conn)
-            (dotimes [_ 6]
-              (small-writes! @conn 7)
-              (checkpoint! @conn)
-              (doseq [index (cond->> indexes (not keep-history?) (take 3))
-                      :let [[root below] (buffered @conn index)]]
-                (is (every? zero? below) "a branch below the root")
-                (is (<= root (delta/checkpoint-buffer {})))
-                (when-not keep-history? (is (zero? root)))))
-            (when keep-history?
-              (is (pos? (first (buffered @conn :eavt))) "there is something to hold")
-              (d/transact @conn [[:db.history.purge/before (Date. 0)]])
-              (doseq [index indexes]
-                (is (zero? (first (buffered @conn index))) "a purge leaves none")))))))))
+            (let [held (vec (for [_ (range 12)]
+                              (do (small-writes! @conn 7)
+                                  (checkpoint! @conn)
+                                  (vec (for [index (cond->> indexes (not keep-history?) (take 3))]
+                                         (buffered @conn index))))))]
+              (is (every? (fn [[root below]] (and (<= root 24) (every? #(<= % 12) below))) (mapcat identity held)))
+              (is (some (fn [[root _]] (pos? root)) (mapcat identity held)))
+              (is (some (fn [[_ below]] (some pos? below)) (mapcat identity held))))
+            (let [was (content @@conn)]
+              (reopen! conn cfg)
+              (is (= was (content @@conn))))))))))
 
 (deftest a-purge-erases-what-a-root-has-replaced
   ;; The current index does not change with this purge, and its root is stored already. It says
@@ -376,20 +375,6 @@
           (collect! @conn (Date.))
           (is (zero? (files-with cfg secret))))))))
 
-(deftest without-history-a-checkpoint-erases-what-was-retracted
-  (with-redefs [delta/max-commits 5]
-    (with-db* {:index-config {:branching-factor 16 :diff-buf-size 64} :keep-history? false
-               :store {:backend :file :path (fs/temp-store-path! "dh-commit-delta-purge") :id (random-uuid)
-                       :config {:encoding {:compressor {:type :none}}}}}
-      (fn [conn cfg]
-        (let [secret "a-value-to-erase"]
-          (d/transact @conn (mapv (fn [i] {:db/id (+ 1000 i) :n i :s (if (= i 7) secret (str "entity " i))}) (range 300)))
-          (checkpoint! @conn)
-          (d/transact @conn [{:db/id 1007 :s "another value"}])
-          (checkpoint! @conn)
-          (collect! @conn (Date.))
-          (is (zero? (files-with cfg secret))))))))
-
 (def ^:private uncompressed
   {:store {:backend :file :path nil :id nil :config {:encoding {:compressor {:type :none}}}}})
 
@@ -398,33 +383,37 @@
                                        :path (fs/temp-store-path! "dh-commit-delta-purge") :id (random-uuid)))
     f))
 
-(deftest a-checkpoint-erases-what-an-attribute-without-history-had
-  (doseq [change [[{:db/id 1007 :quiet "another value"}]
-                  [[:db/retract 1007 :quiet "a-value-to-erase"]]
-                  [[:db/retractEntity 1007]]]
+(deftest a-purge-erases-without-history-too
+  (doseq [keep-history? [true false]
+          purge [[:db/purge 1007 :quiet "a-value-to-erase"]
+                 [:db.purge/attribute 1007 :quiet]
+                 [:db.purge/entity 1007]]
           reopen? [false true]]
-    (testing (pr-str change reopen?)
+    (testing (pr-str keep-history? purge reopen?)
       (with-redefs [delta/max-commits 8]
-        (with-readable-files* {}
+        (with-readable-files* {:index-config {:branching-factor 16 :diff-buf-size 64} :keep-history? keep-history?}
           (fn [conn cfg]
             (d/transact @conn [{:db/ident :quiet :db/valueType :db.type/string :db/cardinality :db.cardinality/one
-                                :db/noHistory true}])
-            (let [secret "a-value-to-erase"
-                  marked? #(:erases? (:delta (record @conn)))]
-              (d/transact @conn (mapv (fn [i] {:db/id (+ 1000 i) :n i :quiet (if (= i 7) secret (str "entity " i))}) (range 3000)))
+                                :db/index true :db/noHistory true}])
+            (let [secret "a-value-to-erase"]
+              (d/transact @conn (mapv (fn [i] {:db/id (+ 1000 i) :n i :quiet (str "entity " i)}) (range 1000)))
               (checkpoint! @conn)
-              (small-writes! @conn 1)
-              (is (not (marked?)))
-              (d/transact @conn change)
-              (is (marked?))
-              (small-writes! @conn 1)
-              (is (marked?) "until the next checkpoint")
+              (d/transact @conn [{:db/id 1007 :quiet secret}])
+              (checkpoint! @conn)
+              (d/transact @conn (mapv (fn [e] {:db/id e :n (- e)}) [1300 1600 1900]))
+              (checkpoint! @conn)
+              (is (pos? (files-with cfg secret)))
               (when reopen? (reopen! conn cfg))
-              (checkpoint! @conn)
+              (d/transact @conn [purge])
+              (is (nil? (:delta (record @conn))) "it does not build on the commits that have the value")
+              (is (pos? (first (buffered @conn :eavt))) "other changes stay where they are")
               (collect! @conn (Date.))
               (is (zero? (files-with cfg secret)))
-              (small-writes! @conn 1)
-              (is (not (marked?)) "and not after it"))))))))
+              (let [was (content @@conn)]
+                (reopen! conn cfg)
+                (is (= was (content @@conn)))
+                (is (= (if (= :db.purge/entity (first purge)) [] [7])
+                       (mapv :v (d/datoms @@conn :eavt 1007 :n))))))))))))
 
 (deftest a-purge-erases-whatever-its-commit-is-put-on
   ;; The value comes from an older commit than the one that is given as its parent, whose

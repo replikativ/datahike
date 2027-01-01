@@ -120,15 +120,15 @@
   "Append one native index operation when the active generation covers ident.
    :attrs contains resolved attribute idents, including existing indexed attrs
    when the generation replaces the complete AVET family. The supplied datoms
-   are primary values (possibly hashes), not adapter notifications. Historical
-   removals cover every attribute: a full replacement AVET retains disabled
+   are primary values (possibly hashes), not adapter notifications. Erasures
+   cover every attribute: a full replacement AVET retains disabled
    historical slices too, but must not retain their purged datoms."
   [db ident family operation datom old-datom]
   (let [effect [family operation datom old-datom]]
     (cond-> db
       (and (:avet-build db)
            (or (contains? (get-in db [:avet-build :attrs]) ident)
-               (and (= family :temporal) (= operation :remove))))
+               (= operation :erase)))
       (update :avet-build-effects (fnil conj []) effect)
       (contains? (get-in db [::observer :attrs]) ident)
       (observe-effect effect))))
@@ -138,8 +138,8 @@
    its operations ignore op-count. The caller owns private storage and flushing."
   [trees [family operation datom old-datom]]
   (when-not (contains? (case family
-                         :current #{:insert :remove :upsert}
-                         :temporal #{:temporal-insert :remove :temporal-upsert}
+                         :current #{:insert :remove :erase :upsert}
+                         :temporal #{:temporal-insert :remove :erase :temporal-upsert}
                          #{}) operation)
     (throw (ex-info "Invalid AVET effect family or operation."
                     {:type ::invalid-effect :family family :operation operation})))
@@ -150,6 +150,7 @@
             (case operation
               :insert (di/-insert tree datom :avet 0)
               :remove (di/-remove tree datom :avet 0)
+              :erase (di/-erase tree datom :avet 0)
               :upsert (di/-upsert tree datom :avet 0 old-datom)
               :temporal-insert (di/-temporal-insert tree datom :avet 0)
               :temporal-upsert (di/-temporal-upsert tree datom :avet 0 old-datom)

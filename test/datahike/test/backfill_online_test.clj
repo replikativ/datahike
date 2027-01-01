@@ -283,10 +283,16 @@
         (settled! conn)))))
 
 (defn- buffered
-  "How many changes the root of the index holds for the nodes below it, nil for a leaf."
+  "How many changes the branches of the index hold for the nodes below them, nil for a leaf."
   [conn index]
-  (let [root (.root ^PersistentSortedSet (get @conn index))]
-    (when (instance? Branch root) (.bufEntries ^Branch root))))
+  (let [^PersistentSortedSet tree (get @conn index)
+        storage (.-_storage tree)
+        held (fn held [node]
+               (when (instance? Branch node)
+                 (reduce + (.bufEntries ^Branch node)
+                         (when (< 1 (.level ^Branch node))
+                           (map #(held (.child ^Branch node storage (int %))) (range (.len ^Branch node)))))))]
+    (held (.root tree))))
 
 (deftest a-build-reads-and-gives-trees-that-buffer-changes
   ;; The trees of the source are of several levels, and between two checkpoints the store has

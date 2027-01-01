@@ -13,6 +13,7 @@
 (def -upsert di/-upsert)
 (def -temporal-upsert di/-temporal-upsert)
 (def -remove di/-remove)
+(def -erase di/-erase)
 (def -slice di/-slice)
 (def -count-slice di/-count-slice)
 (def -has-subtree-counts? di/-has-subtree-counts?)

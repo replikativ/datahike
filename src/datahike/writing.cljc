@@ -761,7 +761,6 @@
         {:secondary-index-keys secondary-index-keys})
       (when (seq sec-indices)
         {:secondary-indices sec-indices})
-      (delta/erases-mark stored-db)
      ;; Runtime-only identity for cid-less legacy heads. db->stored deliberately
      ;; does not include this field.
       (when-not (get-in stored-db [:meta :datahike/commit-id])
@@ -1285,13 +1284,13 @@
   "`db` with the indexes that `flushed` has for those of `unflushed`, which it was made from.
    A commit that writes new nodes for an index leaves the one it was given as it is, for its
    readers; the next transaction has to go on from the new one, see `datahike.writer`. If all
-   of them are carried, nothing is left to erase that `flushed` has erased."
+   of them are carried, a purge that `flushed` was committed with is done."
   [db unflushed flushed]
   (let [same (filterv #(identical? (get db %) (get unflushed %)) primary-index-keys)
         db   (reduce (fn [db k] (cond-> db (get db k) (assoc k (get flushed k)))) db same)]
     (cond-> db
       (and (= same primary-index-keys) (not (delta/erases? flushed)))
-      (dissoc delta/erases-key))))
+      delta/without-erasure)))
 
 (defn ^:no-doc flush-record
   "Flush `db` and make the record of its commit. Yields the flushed `:db`, `:cid`, `:record`,
@@ -1305,8 +1304,9 @@
         commit-graph? (get config :commit-graph? true)
         parent (delta/known-state store (get-in db [:meta :datahike/parents]))
         opts (cond-> {:durable-roots (set (vals (:base parent)))}
-               state (assoc :hold-root? true :root-buffer delta/root-buffer)
-               (not (or state (delta/erases? db))) (assoc :root-buffer (delta/checkpoint-buffer config)))
+               state (assoc :hold-root? true :root-buffer delta/root-buffer
+                            :branch-buffer (:branch-buffer (delta/checkpoint-buffers config)))
+               (not state) (merge (delta/checkpoint-buffers config)))
         copies? #?(:clj apart? :cljs (or apart? (not sync?)))]
     (async+sync sync? *default-sync-translation*
                 (go-try-
@@ -1326,13 +1326,12 @@
                                     (assoc-in [:meta :datahike/commit-id] cid)
                                     (update :config sh/record-config))
                          ;; A checkpoint has just erased what there was to erase.
-                         db (cond-> db (not state) (dissoc delta/erases-key))
+                         db (cond-> db (not state) delta/without-erasure)
                          {:keys [record state]}
                          (cond
                            state (dt/delivered!
                                   (<?- (delta/describe store state record (roots-of db di/-root-node) cid
-                                                       {:sync? sync? :commit-graph? commit-graph?
-                                                        :erases? (delta/erases? db)}))
+                                                       {:sync? sync? :commit-graph? commit-graph?}))
                                   {:op :commit/describe})
                            (durable-trees? config)
                            {:record record :state (delta/checkpoint-state record (roots-of db di/-root-node) cid)}

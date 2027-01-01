@@ -311,7 +311,7 @@ it in via `binding` without touching the call site.
 - **`:db/purge`** - Remove specific datom (entity, attribute, value)
 - **`:db.purge/attribute`** - Remove all values for an attribute on an entity
 - **`:db.purge/entity`** - Remove entire entity and all its attributes
-- **`:db.history.purge/before`** - Remove all historical data before a date (retention policy cleanup)
+- **`:db.history.purge/before`** - Remove all historical data before a date (retention policy cleanup); needs `:keep-history? true`
 
 ```clojure
 (require '[datahike.api :as d])
@@ -355,9 +355,21 @@ it in via `binding` without touching the call site.
 ```
 
 **Requirements for purging:**
-- History must be enabled (`:keep-history? true`)
 - Cannot purge schema attributes
 - Use retractions for normal data lifecycle - reserve purging for compliance requirements
+
+### Without history
+
+`:keep-history? false` and `:db/noHistory` save space. They do not promise that a value which was replaced or retracted is gone from the store: it is not in the database any more, but the stored index node that had it can stay until it is written again for another reason.
+
+If a value has to be erased, purge it **instead of** retracting or replacing it, and before you write the new one:
+
+```clojure
+(d/transact conn {:tx-data [[:db/purge eid :email "alice@example.com"]
+                            [:db/add eid :email "new@example.com"]]})
+```
+
+A purge finds what the database still has, now or in its history. Without history, a value that was retracted earlier cannot be purged any more.
 
 ### Purge and storage
 

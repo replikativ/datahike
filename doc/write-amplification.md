@@ -27,8 +27,8 @@ Each commit also overwrites the branch head, which has a copy of its record of
 about 1.5 KB.
 
 Updates cost more once the history is long and the changes hit many different
-nodes: with the default and after 120,000 updates at random places, 10 KB in 4.3
-objects, with 1 million datoms as with 4 million. A new entity took 3.0 KB.
+nodes: with the default and after 120,000 updates at random places in 4 million
+datoms, 5.5 KB in 1.9 objects, and 3.6 KB for a new entity.
 
 ## Checkpoints and changes
 
@@ -38,7 +38,9 @@ these roots change with almost every commit. So most commits do not store them.
 Their record holds how each root differs from the one in an earlier commit. Now
 and then a commit is a **checkpoint**, which stores the roots as nodes and
 starts over. The root of an index then still holds up to 2,048 changes for the
-nodes below it (256 with `:crypto-hash?`); if there are more, the nodes with the most changes are written.
+nodes below it (256 with `:crypto-hash?`), and every branch below it up to 1,024.
+If there are more, those for the children with the most changes move down: into
+the branch below, or into the leaf, which is written with all of them at once.
 
 Which commit a record refers to depends on its number after the checkpoint: it is
 that number without its lowest bit. So 7 refers to 6, 6 to 4, and 4 to the
@@ -68,10 +70,12 @@ A commit is a checkpoint when
 - it purges data, so that no later commit builds on a record with that data, or
 - the process does not know the parent's roots, as after `force-branch!`.
 
-After a purge the roots hold no changes: all of them are in their nodes, and
-nothing refers to the nodes with the old values any more. The same happens at the
-first checkpoint after a value was replaced or retracted that no history keeps:
-with `:keep-history? false`, or of an attribute with `:db/noHistory`.
+A purge writes every node that has the purged values, or a change of them. All
+other changes stay where they are. Nothing else erases: a value that was replaced
+or retracted can stay in the node that had it, behind the change that says it is
+gone, until that node is written again. This is also so where no history keeps the
+value, with `:keep-history? false` or `:db/noHistory`. See
+[data purging](./time_variance.md#data-purging).
 
 There is nothing to configure. What you may notice is that a commit needs the
 records it lists, so [garbage collection](./gc.md) keeps these and their trees
@@ -92,17 +96,17 @@ existing durable node rather than writing a fresh one. The buffered diffs
 accumulate there; when they are too many, or a structural change (a node split or
 merge) occurs, that child is flushed to its own object as usual.
 
-In a Datahike index only the root buffers changes. They go into the commit record
-with the root's own change, so a stream of small commits writes **hardly any
-nodes** until the next checkpoint. Reads transparently project the buffered diffs
-back onto the durable nodes as they are loaded.
+Every branch of an index buffers changes. Those of the root go into the commit
+record with the root's own change, so a stream of small commits writes **hardly
+any nodes** until the next checkpoint. Reads transparently project the buffered
+diffs back onto the durable nodes as they are loaded.
 
 **Tradeoffs and behaviour**
 
 - **Point lookups and counts are unaffected** — counts stay exact, and a point
   lookup projects only the nodes on its path.
-- **On or off.** Any value but 0 has the same effect: how many changes a root
-  holds is described [above](#checkpoints-and-changes).
+- **On or off.** Any value but 0 has the same effect: how many changes a root or
+  a branch holds is described [above](#checkpoints-and-changes).
 - **Cold full-range scans do more work** — the first scan over a subtree has to
   project the buffered diffs, roughly doubling that scan's node work versus an
   unbuffered store. Warm scans are unaffected.
@@ -113,10 +117,8 @@ back onto the durable nodes as they are loaded.
 - **Works with `:crypto-hash?`.** A node's address covers its buffered diffs, so
   the merkle audit (`datahike.audit/verify-chain`) detects a tampered buffered
   diff like any other content change.
-- **Reader requirement.** The on-disk format needs persistent-sorted-set ≥
-  0.4.126 (older readers refuse a diff-buffered store via the version guard);
-  correct concurrent reads require ≥ 0.4.137, and the supported floor is ≥ 0.5.140,
-  which carries the diff-buf and B-tree correctness pass.
+- **Reader requirement.** A store written by 0.9 is read by 0.9 or later. Older
+  versions refuse it when they connect.
 
 ## Commit-graph opt-out
 

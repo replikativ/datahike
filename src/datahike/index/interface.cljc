@@ -53,6 +53,10 @@
     "Inserts or updates a datom in a history index")
   (-remove [index datom index-type op-count] #?@(:cljs [[index datom index-type op-count opts]])
     "Removes a datom from the index")
+  (-erase [index datom index-type op-count] #?@(:cljs [[index datom index-type op-count opts]])
+    "Removes a datom from the index, and from every node of it that the next `-flush` leaves,
+     also if the index does not have it any more. After `-remove`, a stored node can still
+     have the datom, behind a buffered change that says it is gone.")
   (-slice [index from to index-type] #?@(:cljs [[index from to index-type opts]])
     "Return a forward slice from the lower through the upper bound.")
   (-rslice [index from to index-type] #?@(:cljs [[index from to index-type opts]])
@@ -73,9 +77,9 @@
      nodes, unless `:sync? false` is given in ClojureScript, which returns an async
      expression.
 
-     `:root-buffer n` in `opts` lets the root hold up to `n` changes of the nodes below. No
-     other node holds any. Without it the root has none either, also that of an index which
-     did not change: then no node that was replaced is left behind a change.
+     `:root-buffer n` in `opts` lets the root hold up to `n` changes of the nodes below, and
+     `:branch-buffer` each branch below the root. Without `:root-buffer` the root holds none,
+     also that of an index which did not change.
 
      `:hold-root?` is for a commit that holds the root itself, as a change to the one before
      (`datahike.commit-delta`): the root is not queued. The index holds it from then on, see

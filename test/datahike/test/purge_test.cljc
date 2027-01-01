@@ -157,10 +157,17 @@
   (let [cfg (-> (assoc-in cfg-template [:store :id] #uuid "09000000-0000-0000-0000-000000000004")
                 (assoc :keep-history? false))
         conn (<! (tu/setup-db-async cfg))]
-    (testing "purge data in non temporal database"
+    (testing "an attribute, a value and an entity can be purged without history"
+      (<! (d/transact! conn [[:db.purge/attribute [:name "Bob"] :age]]))
+      (is (nil? (find-age @conn "Bob")))
+      (<! (d/transact! conn [[:db/purge [:name "Alice"] :age 25]]))
+      (is (nil? (find-age @conn "Alice")))
+      (<! (d/transact! conn [[:db.purge/entity [:name "Alice"]]]))
+      (is (= #{["Bob"]} (d/q '[:find ?n :where [_ :name ?n]] @conn))))
+    (testing "there is no history to purge"
       (is (tu/error-msg-satisfies?
-           #(re-find #"Purge entity is only available in temporal databases\." %)
-           (<! (d/transact! conn [[:db.purge/entity [:name "Alice"]]])))))
+           #(re-find #"Purging history is only available in temporal databases\." %)
+           (<! (d/transact! conn [[:db.history.purge/before #?(:clj (java.util.Date.) :cljs (js/Date.))]])))))
     (when conn (d/release conn))))
 
 (defn find-ages [db name]

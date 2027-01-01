@@ -120,7 +120,7 @@ Examples of long-running readers:
 
 **Branch heads are always kept** regardless of the grace period—only intermediate snapshots are removed.
 
-**So are the commits a kept commit builds on.** Most commit records hold only the change since an earlier commit after the last [checkpoint](./write-amplification.md#checkpoints-and-changes). A collection keeps the records a commit needs and their trees, at most 6 for each commit it keeps, even if they are older than the cutoff. A purge is always a checkpoint, so what it erased is not kept this way. A plain retraction is not: where no history keeps the value (`:keep-history? false`, or an attribute with `:db/noHistory`), it can stay in these records until a checkpoint follows and a later collection removes them.
+**So are the commits a kept commit builds on.** Most commit records hold only the change since an earlier commit after the last [checkpoint](./write-amplification.md#checkpoints-and-changes). A collection keeps the records a commit needs and their trees, at most 6 for each commit it keeps, even if they are older than the cutoff. A purge is always a checkpoint, so what it erased is not kept this way. A plain retraction erases nothing for certain, also where no history keeps the value (`:keep-history? false`, or an attribute with `:db/noHistory`): it can stay in these records and in the nodes of the indexes.
 
 ## Online Garbage Collection (Incremental GC)
 

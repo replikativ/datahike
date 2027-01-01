@@ -24,8 +24,7 @@
 
    A reader fetches the base roots and the records of the gap together, and applies their
    patches in order and this record's last. In a database without commit records the head
-   always holds the whole difference to the checkpoint, and there is no `:gap`. `:erases?` says
-   that the next checkpoint has to erase, see `erases-key`.
+   always holds the whole difference to the checkpoint, and there is no `:gap`.
 
    A checkpoint is a commit without `:delta`: its roots are nodes in the store under the
    addresses its indexes name. Between checkpoints an index names an address nothing is
@@ -321,12 +320,15 @@
    limits above come first; it then writes the nodes with the most changes."
   8192)
 
-(defn checkpoint-buffer
-  "The most changes the root of one index holds after a checkpoint. Without any, a checkpoint
-   writes every node that the commits since the last one changed, often for one datom each.
+(defn checkpoint-buffers
+  "The most changes the nodes of one index hold after a checkpoint: its root, and each branch
+   below. Without any, a checkpoint writes every node that the commits since the last one
+   changed, often for one datom each. What does not fit in the root any more moves to the
+   branches, and from them to the leaves, many changes of one leaf at a time.
    With `:crypto-hash?` every commit hashes the whole root, changes included."
   [config]
-  (if (:crypto-hash? config) 256 2048))
+  {:root-buffer (if (:crypto-hash? config) 256 2048)
+   :branch-buffer 1024})
 
 (def ^:private datom-weight
   "What one datom adds to the changes of a commit, about: it is in up to three indexes."
@@ -362,37 +364,21 @@
                    1))
         steps))
 
-(def erases-key
-  "Where a database says that values were removed from it which must not stay in the store,
-   because no history has them. Its trees can still hold them, in nodes whose changes are
-   buffered. `:now` after a purge: the next commit is a checkpoint that writes all changes into
-   their nodes. `:at-checkpoint` after a removal without history: the next checkpoint does.
-   It is part of the database and not looked up at its parent, because a value can be
-   committed on top of a commit it does not come from (`force-branch!`)."
+(def ^:private erases-key
+  "Whether a purge made this value of a database. Its trees are rid of what was purged, the
+   records of earlier commits are not. It is part of the database and not looked up at its
+   parent, because a value can be committed on top of a commit it does not come from
+   (`force-branch!`)."
   :datahike/erases)
 
-(defn removed-without-history
-  "`db` after a value was removed that no history has."
+(defn erased
+  "`db` after a purge: its next commit has to be a checkpoint."
   [db]
-  (if (get db erases-key) db (assoc db erases-key :at-checkpoint)))
+  (assoc db erases-key true))
 
-(defn erases?
-  "Whether the next checkpoint of `db` has to write all changes into their nodes."
-  [db]
-  (some? (get db erases-key)))
+(defn erases? [db] (boolean (get db erases-key)))
 
-(defn- keeps-erased?
-  "Whether the trees of a resolved `record` can hold values that must go. It is not known of
-   a database that a peer sent with its roots."
-  [{:keys [delta] :as record}]
-  (if delta
-    (:erases? delta)
-    (some record (vals index->root))))
-
-(defn erases-mark
-  "What the database of a resolved `record` has under `erases-key`, as a map."
-  [record]
-  (when (keeps-erased? record) {erases-key :at-checkpoint}))
+(defn without-erasure "`db` once a checkpoint holds it." [db] (dissoc db erases-key))
 
 (defn delta?
   "Whether the commit of `db` can hold its change against a step of `state`, that of its
@@ -406,7 +392,7 @@
         (let [covered (subvec steps (count (steps-below steps (inc commits) (get-in db [:config :commit-graph?] true))))]
           (< (transduce (map :weight) + (* datom-weight (max 0 (- (:op-count db 0) (or op-count 0)))) covered)
              max-weight))
-        (not= :now (get db erases-key)))))
+        (not (erases? db)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Reading
@@ -589,7 +575,7 @@
   "The commit `cid` as a change against one of the steps of `state`, that of its parent.
    `record` names its indexes, `roots` are their roots. Yields `{:record … :state …}`: the
    record to store, and the state after it."
-  [store {:keys [base commits steps]} record roots cid {:keys [sync? commit-graph? erases?] :as opts}]
+  [store {:keys [base commits steps]} record roots cid {:keys [sync? commit-graph?] :as opts}]
   (async+sync sync? *default-sync-translation*
               (go-try-
                (let [commits   (inc commits)
@@ -599,7 +585,7 @@
                      addresses (root-addresses record)
                      changed   (into [] (keep (fn [[k a]] (when (not= a (get (:addresses against) k)) k))) addresses)
                      old       (merge (<?- (root-blobs store base (remove (:blobs against) changed)
-                                                       (dissoc opts :commit-graph? :erases?)))
+                                                       (dissoc opts :commit-graph?)))
                                       (:blobs against))
                      ;; Most roots differ from the parent's. The others are described from what
                      ;; is known of it.
@@ -610,8 +596,7 @@
                                      changed)
                      patches   (into {} (map (fn [[k blob]] [k (root-patch (get old k) blob)])) new-blobs)]
                  {:record (assoc record :delta (cond-> {:base base :commits commits :roots patches}
-                                                 commit-graph? (assoc :gap (into [] (keep :cid) below))
-                                                 erases? (assoc :erases? true)))
+                                                 commit-graph? (assoc :gap (into [] (keep :cid) below))))
                   :state  {:cid cid
                            :max-tx (:max-tx record) :op-count (:op-count record)
                            :base base :commits commits

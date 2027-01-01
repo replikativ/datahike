@@ -126,8 +126,9 @@
           attribute (step history-only [[:db.purge/attribute 10000 :many]])
           entity (step attribute [[:db.purge/entity 10000]])]
       (is (seq (:effects history-only)))
-      (is (every? #(= [:temporal :remove] (subvec % 0 2)) (:effects history-only)))
-      (is (some #(= [:current :remove] (subvec % 0 2)) (:effects attribute)))
+      ;; Nodes of the current index can still have what was current once.
+      (is (= #{[:current :erase] [:temporal :erase]} (set (map #(subvec % 0 2) (:effects history-only)))))
+      (is (some #(= [:current :erase] (subvec % 0 2)) (:effects attribute)))
       (is (empty? (get-in entity [:trees :current])))
       (is (empty? (get-in entity [:trees :temporal]))))))
 
@@ -280,7 +281,7 @@
           changed (step initial [[:db/add 10000 :one 2] [:db/retract 10000 :many 1]])
           purged (step changed [[:db.history.purge/before (java.util.Date. Long/MAX_VALUE)]])]
       (is (seq (:effects purged)))
-      (is (every? #(= [:temporal :remove] (subvec % 0 2)) (:effects purged))))
+      (is (every? #{[:current :erase] [:temporal :erase]} (map #(subvec % 0 2) (:effects purged)))))
     (let [database (d/db-with (base refs? true false)
                               [{:db/ident :child :db/valueType :db.type/ref
                                 :db/cardinality :db.cardinality/one :db/isComponent true}])
