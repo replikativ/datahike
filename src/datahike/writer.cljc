@@ -49,7 +49,7 @@
 
 (defrecord LocalWriter [thread writer-ownership transaction-queue-size commit-queue-size
                         transaction-queue commit-queue journal-owner avet-runtime avet-coordinator
-                        head]
+                        head writer-down?]
   PWriter
   (-dispatch! [#?(:clj _ :cljs this) arg-map]
     (let [p (promise-chan)]
@@ -93,7 +93,11 @@
   ;; their commits into this process.
   (-streaming? [_] true)
   PConnectionRefresh
-  (-refresh-on-deref? [_] (= :shared writer-ownership)))
+  ;; A fatal failure can occur after the durable head moved but before
+  ;; publication. An exclusive writer can no longer vouch for its local
+  ;; head then. Use the shared reader until the caller reconnects.
+  (-refresh-on-deref? [_] (or (= :shared writer-ownership)
+                              (and writer-down? @writer-down?))))
 
 (def ^:const DEFAULT_QUEUE_SIZE 120000)
 
@@ -601,7 +605,7 @@
    before a batch is applied and conditionally published. With exclusive
    ownership this JVM keeps the head in memory. See [[create-writer]]."
   [connection write-fn-map transaction-queue-size commit-queue-size commit-wait-time
-   shared? {:keys [max-batch retries backoff journal-owner avet-runtime avet-coordinator head]
+   shared? {:keys [max-batch retries backoff journal-owner avet-runtime avet-coordinator head writer-down?]
             :or   {max-batch MAX_SHARED_WRITER_BATCH
                    retries   MAX_HEAD_CONFLICT_RETRIES
                    backoff   DEFAULT_HEAD_CONFLICT_BACKOFF_MS}}]
@@ -639,7 +643,7 @@
         ;; queueing while a loop remains to drain it, and there is no
         ;; non-destructive way to ask a core.async channel whether it is closed —
         ;; `poll!` would CONSUME an invocation to find out.
-        writer-down?                (atom false)
+        writer-down?                (or writer-down? (atom false))
         ;; Owned solely by the commit loop. A single evaluation batch can
         ;; be drained as several groups. Reject every descendant of a
         ;; rejected group until the evaluator supplies a fresh basis.
@@ -1563,7 +1567,8 @@
                     (let [p (promise-chan)] (put! p result) p))))}
              :cljs {})
           head (atom nil)
-          retry-policy {:head head
+          writer-down? (atom false)
+          retry-policy {:head head :writer-down? writer-down?
                         :max-batch (or max-batch MAX_SHARED_WRITER_BATCH)
                         :retries   (or head-conflict-retries MAX_HEAD_CONFLICT_RETRIES)
                         :backoff   (or head-conflict-backoff-ms DEFAULT_HEAD_CONFLICT_BACKOFF_MS)
@@ -1587,6 +1592,7 @@
         :commit-queue-size commit-queue-size
         :thread thread
         :head head
+        :writer-down? writer-down?
         :writer-ownership writer-ownership
         :journal-owner journal-owner
         :avet-runtime avet-runtime :avet-coordinator avet-coordinator}))))

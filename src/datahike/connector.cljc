@@ -147,7 +147,8 @@
    resulting DB remains synchronously queryable. Out-of-line
    `:db.type/store-ref` blobs retain their explicit asynchronous fetch contract;
    they are not needed by the query engine and are not implicitly prefetched.
-   Remote/streaming and exclusive writers return their local value."
+   Remote/streaming and healthy exclusive writers return their local value.
+   After a fatal local writer failure, reads consult the stored head."
   [^Connection conn]
   (go-try-
    (let [wrapped-atom (.-wrapped-atom conn)

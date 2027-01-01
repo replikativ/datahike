@@ -6,6 +6,7 @@
    queued transact hung. commit! now converts Errors to ex-info at the go
    boundary, so callbacks receive the error and the writer shuts down."
   (:require [datahike.api :as d]
+            [datahike.connector :as connector]
             [datahike.writing :as dw]
             [datahike.writer :as dwriter]
             [clojure.core.async :refer [<!! poll! promise-chan]]
@@ -114,3 +115,27 @@
                {:stage :invoke :op expected :error-class "clojure.lang.ExceptionInfo"}]]
              (mapv (fn [[level id event]] [level id (:data event)]) @events)))
       (is (not (re-find #"private" (pr-str @events)))))))
+
+(deftest exclusive-writer-loses-publication-after-durable-commit
+  (let [cfg {:store {:backend :file :id (random-uuid)
+                     :path (str (System/getProperty "java.io.tmpdir") "/dh-publication-" (random-uuid))}
+             :writer {:backend :self :writer-ownership :exclusive}
+             :schema-flexibility :read}
+        value #(d/q '[:find ?n . :where [1 :n ?n]] %)]
+    (d/create-database cfg)
+    (try
+      (let [conn (d/connect cfg)]
+        (try
+          (d/transact conn [{:db/id 1 :n 1}])
+          (let [before @conn]
+            (with-redefs-fn {#'dwriter/publish-commit! (fn [& _] (throw (ex-info "lost publication" {})))}
+              #(is (thrown? Exception (d/transact conn [{:db/id 1 :n 2}]))))
+            (is (= 1 (value before)))
+            (is (= 2 (value @conn)))
+            (is (= 2 (value (<!! (connector/db-async conn)))))
+            (is (thrown? Exception (d/transact conn [{:db/id 1 :n 3}]))))
+          (finally (d/release conn {:sync? true}))))
+      (let [fresh (d/connect cfg)]
+        (try (is (= 2 (value @fresh)))
+             (finally (d/release fresh {:sync? true}))))
+      (finally (d/delete-database cfg)))))
