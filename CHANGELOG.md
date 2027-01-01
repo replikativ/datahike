@@ -9,7 +9,7 @@ When something is added, it's typically marked *Experimental*. When the API cont
 - **Exclusive connections recheck storage after a fatal writer failure** — if the
   commit reached storage before local publication failed, dereferencing the
   connection and reading with `db-async` now see the durable head. Reconnect to
-  resume writing. (0.8.NNNN, [#TODO])
+  resume writing. (0.8.NNNN, [#1360])
 
 - **Garbage collection works after writes to a memory database** — the collector now
   follows resident index trees and any stored children they still need. Previously
