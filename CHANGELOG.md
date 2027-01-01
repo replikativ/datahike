@@ -10,6 +10,21 @@ When something is added, it's typically marked *Experimental*. When the API cont
   arrived without the index roots that are kept in the commit record, and reading it
   failed with "Node not found in storage". They are sent along now, which makes such
   messages larger. (0.8.NNNN, [#1356])
+- **History of one entity reads only that entity** — a query over `d/history`, `d/as-of`
+  or `d/since` with its entity passed through `:in`, such as
+  `[:find ?v ?t :in $ ?e :where [?e :name ?v ?t]]`, read the whole attribute for every
+  call. With 3,000 entities, each changed ten times, one call takes 0.5 milliseconds
+  instead of 6. (0.8.NNNN, [#1353])
+
+- **`import-db` with `:build-indexes? true` keeps retracted arrays retracted** — a value of
+  `:db.type/bytes`, `:db.type/float-array` or `:db.type/double-array` that had been
+  retracted or replaced was current again in the new database. The default import was
+  not affected. (0.8.NNNN, [#1353])
+
+- **`d/as-of` leaves out retracted arrays** — a retracted value of a cardinality-many
+  attribute of type `:db.type/bytes`, `:db.type/float-array` or `:db.type/double-array`
+  stayed visible in every later `d/as-of` once the store had been closed and opened
+  again. (0.8.NNNN, [#1353])
 
 - **Garbage collection works after writes to a memory database** — the collector now
   follows resident index trees and any stored children they still need. Previously

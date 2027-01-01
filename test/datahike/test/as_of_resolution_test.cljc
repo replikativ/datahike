@@ -150,3 +150,27 @@
           (is (false? (present? db e :tag :x)) "current")
           (is (false? (present? (d/as-of db (:max-tx db)) e :tag :x)) "as-of"))
         (finally (d/release conn))))))
+
+#?(:clj
+   (deftest a-retracted-array-is-not-in-the-past-after-it
+     (testing "read back from a store, the retraction holds another array than the assertion"
+       (doseq [cardinality [:db.cardinality/one :db.cardinality/many]]
+         (let [cfg {:store {:backend :file :id (random-uuid)
+                            :path (str (System/getProperty "java.io.tmpdir") "/as-of-arrays-" (random-uuid))}
+                    :keep-history? true :schema-flexibility :write}]
+           (d/create-database cfg)
+           (try
+             (let [conn (d/connect cfg)]
+               (d/transact conn [{:db/ident :blob :db/valueType :db.type/bytes :db/cardinality cardinality}])
+               (d/transact conn [[:db/add 1000 :blob (byte-array [1 2 3])]])
+               (d/transact conn [[:db/retract 1000 :blob (byte-array [1 2 3])]])
+               (d/transact conn [[:db/add 1000 :blob (byte-array [4])]])
+               (d/release conn))
+             (let [conn (d/connect cfg)
+                   latest (:max-tx @conn)]
+               (is (= [[[1 2 3]] [] [[4]]]
+                      (mapv (fn [back]
+                              (mapv (comp vec :v) (d/datoms (d/as-of @conn (- latest back)) :eavt 1000)))
+                            [2 1 0])))
+               (d/release conn))
+             (finally (d/delete-database cfg))))))))

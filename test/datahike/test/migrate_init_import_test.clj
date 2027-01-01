@@ -632,3 +632,22 @@
       (is (= :import/eid-above-tx0 (:error r))
           (str "expected a refusal, got " (pr-str r)))
       (is (>= (long (:entity-id r)) (long const/tx0))))))
+
+(deftest a-retracted-array-does-not-come-back
+  (testing "two records of one array are not `=` once they were read from a dump:
+            the retraction belongs to the assertion all the same"
+    (let [src (fresh true)
+          tgt (fresh true)
+          path (tmp-path "arrays")
+          values (fn [db] (sort (map (fn [d] [(vec (:v d)) (:added d)]) (d/datoms db :aevt :blob))))]
+      (try
+        (d/transact src [{:db/ident :blob :db/valueType :db.type/bytes
+                          :db/cardinality :db.cardinality/one}])
+        (d/transact src [{:db/id 1000 :blob (byte-array [1 2])} {:db/id 1001 :blob (byte-array [5])}])
+        (d/transact src [[:db/add 1000 :blob (byte-array [3 4])]
+                         [:db/retract 1001 :blob (byte-array [5])]])
+        (m/export-db @src path {:history? true})
+        (m/import-db tgt path {:build-indexes? true})
+        (is (= [[[3 4] true]] (values @src) (values @tgt)))
+        (is (= (values (d/history @src)) (values (d/history @tgt))))
+        (finally (teardown src) (teardown tgt))))))
