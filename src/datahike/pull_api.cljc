@@ -16,11 +16,20 @@
 
 (def ^:private ^:const +default-limit+ 1000)
 
+(def ^:private ^:const +min-forward-attrs+ 12)
+(def ^:private ^:const +probe-limit+ 65)
+
+(defn- wide-selector? [{:keys [attrs wildcard?]}]
+  ;; Count only seeks that a single EAVT prefix can replace.
+  (and (not wildcard?) (>= (count attrs) +min-forward-attrs+)
+       (>= (count (filter (fn [[k v]] (= k (:attr v))) attrs)) +min-forward-attrs+)))
+
 (defn- initial-frame
   "Creates an empty pattern frame according to pattern information."
   [pattern eids multi?]
   {:state     :pattern
    :pattern   pattern
+   :wide?     (wide-selector? pattern)
    :wildcard? (:wildcard? pattern)
    :specs     (-> pattern :attrs seq)
    :results   (transient [])
@@ -40,6 +49,7 @@
   (let [pattern (:pattern frame)]
     (assoc frame
            :eids      eids
+           :by-attr   nil
            :specs     (seq (:attrs pattern))
            :wildcard? (:wildcard? pattern)
            :kvps      (transient {})
@@ -185,24 +195,40 @@
 (defn- read-datoms [db index cs limit read-opts]
   (dbi/datoms db index cs #?@(:cljs [(when read-opts (assoc read-opts :limit limit))])))
 
+(defn- read-entity [db eid frame frames read-opts]
+  ;; Probe one bounded prefix for a wide explicit selector. An incomplete
+  ;; prefix says nothing about missing attributes, so fall back to seeks.
+  (async+sync #?(:clj true :cljs (not (false? (:sync? read-opts))))
+              (let [rows (into [] (take +probe-limit+) (pa/await (read-datoms db :eavt [eid] +probe-limit+ read-opts)))
+                    by-attr (if (< (count rows) +probe-limit+) (group-by :a rows) false)]
+                (conj frames (assoc frame :by-attr by-attr)))))
+
 (defn pull-attr
   "Retrieve datoms for given entity id and specification from database"
   ([db spec eid frames] (pull-attr db spec eid frames nil))
   ([db [attr-key opts] eid frames read-opts]
    (async+sync #?(:clj true :cljs (not (false? (:sync? read-opts))))
-               (if (= :db/id attr-key)
-                 (if (seq (pa/await (read-datoms db :eavt [eid] 1 read-opts)))
-                   (conj (rest frames) (update (first frames) :kvps assoc! :db/id eid))
-                   frames)
-                 (let [attr (:attr opts)
-                       forward? (= attr-key attr)
-                       a (dbu/attr-ref-or-ident db attr)
-                       limit (get opts :limit +default-limit+)
-                       results (if (nil? a)
-                                 []
-                                 (pa/await (read-datoms db (if forward? :eavt :avet)
-                                                        (if forward? [eid a] [a eid]) limit read-opts)))]
-                   (pull-attr-datoms db attr-key attr eid forward? results opts frames))))))
+               (let [by-attr (:by-attr (first frames))]
+                 (if (= :db/id attr-key)
+                   (if (seq (or by-attr (pa/await (read-datoms db :eavt [eid] 1 read-opts))))
+                     (conj (rest frames) (update (first frames) :kvps assoc! :db/id eid))
+                     frames)
+                   (let [attr (:attr opts)
+                         forward? (= attr-key attr)
+                         a (dbu/attr-ref-or-ident db attr)
+                         limit (get opts :limit +default-limit+)
+                         results (cond
+                                   (nil? a) []
+                                   (and forward? by-attr)
+                                   (do
+                                     ;; Preserve the schema checks of a point lookup.
+                                     (when-let [ident (:ident (dbu/attr-info db a))]
+                                       (dbu/validate-attr-ident ident (list 'resolve-datom 'db eid a nil nil) db))
+                                     (get by-attr a))
+                                   :else
+                                   (pa/await (read-datoms db (if forward? :eavt :avet)
+                                                          (if forward? [eid a] [a eid]) limit read-opts)))]
+                     (pull-attr-datoms db attr-key attr eid forward? results opts frames)))))))
 
 (def ^:private filter-reverse-attrs
   (filter (fn [[k v]] (not= k (:attr v)))))
@@ -279,13 +305,21 @@
   ([db frames] (pull-pattern-frame db frames nil))
   ([db [frame & frames] read-opts]
    (if-let [eids (seq (:eids frame))]
-     (if (:wildcard? frame)
+     (cond
+       (:wildcard? frame)
        (pull-wildcard db
                       (assoc frame
                              :specs []
                              :eid (first eids)
                              :wildcard? false)
                       frames read-opts)
+       ;; Preserve the exact read scope of filtered and temporal views.
+       ;; nil means untried for this entity, false means the probe overflowed.
+       (and (:wide? frame) (nil? (:by-attr frame))
+            (identical? dbi/base-context (dbi/-search-context db)))
+       (read-entity db (first eids) frame frames read-opts)
+
+       :else
        (if-let [specs (seq (:specs frame))]
          (let [spec       (first specs)
                new-frames (conj frames (assoc frame :specs (rest specs)))]

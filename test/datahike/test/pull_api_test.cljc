@@ -4,6 +4,7 @@
       :clj  [clojure.test :as t :refer        [is deftest testing]])
    [datahike.api :as d]
    [datahike.db :as db]
+   [datahike.db.interface :as dbi]
    [datahike.datom :as dd]
    [datahike.pull-api :as p]
    [datahike.constants :refer [tx0]]
@@ -64,6 +65,25 @@
    (map (fn [[e a v]] (dd/datom e a v tx0)))))
 
 (def test-db (db/init-db test-datoms test-schema))
+
+(deftest wide-pull-reads-one-prefix-per-entity
+  (let [selector [:name :b :c :d :e :f :g :h :i :j :k :l :m]
+        reads (atom [])
+        datoms dbi/datoms]
+    (with-redefs [dbi/datoms (fn
+                               ([db index components]
+                                (swap! reads conj [index components])
+                                (datoms db index components))
+                               #?(:cljs
+                                  ([db index components opts]
+                                   (swap! reads conj [index components])
+                                   (datoms db index components opts))))]
+      (is (= [{:name "Petr"} {:name "David"}]
+             (d/pull-many test-db selector [1 2])))
+      (is (= [[:eavt [1]] [:eavt [2]]] @reads))
+      (reset! reads [])
+      (is (= {:name "Petr"} (d/pull (d/filter test-db (constantly true)) selector 1)))
+      (is (every? #(= 2 (count (second %))) @reads)))))
 
 (deftest test-pull-attr-spec
   (is (= {:name "Petr" :aka ["Devil" "Tupen"]}
