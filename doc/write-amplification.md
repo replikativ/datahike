@@ -8,16 +8,12 @@ a separate network round-trip and a separate billed request, so the number of
 objects per commit, the *write amplification*, is the dominant cost and the
 dominant latency.
 
-Datahike never writes an index root for a small commit, see below. Two options,
-both fixed when a database is created and off by default, reduce the rest:
-
-| Option | Config key | What it removes |
-|---|---|---|
-| Diff buffering | `:index-config {:diff-buf-size N}` | the nodes below the root |
-| Commit-graph opt-out | `:commit-graph? false` | the per-commit provenance record |
-
-With both enabled, a small commit usually is a **single object write**: the
-branch head, which is the round-trip floor for a durable acknowledgement.
+So a small commit usually writes no index node at all. Its record holds what
+changed, and the nodes are written every 50 commits or so, see below. That
+leaves two objects per commit: the commit record and the branch head. A store
+that does not need the commit records can opt out of them
+(`:commit-graph? false`). Then a small commit usually is a **single object
+write**, the round-trip floor for a durable acknowledgement.
 
 For 50,000 entities of four attributes with history in a file store, commits of
 one datom wrote this much on average, after compression:
@@ -56,7 +52,7 @@ before each one it keeps.
 
 ```clojure
 {:store {:backend :s3 ...}
- :index-config {:diff-buf-size 256}}   ;; default 0 = off
+ :index-config {:diff-buf-size 128}}   ;; the default; 0 = off
 ```
 
 Instead of rewriting a small commit's entire root-to-leaf path, diff buffering
@@ -76,6 +72,8 @@ onto the durable nodes as they are loaded.
 
 - **Point lookups and counts are unaffected** — counts stay exact, and a point
   lookup projects only the nodes on its path.
+- **Rarely worth changing.** In our measurements every step up to 128 wrote
+  clearly less, and 256 wrote less only for some workloads but took longer.
 - **Cold full-range scans do more work** — the first scan over a subtree has to
   project the buffered diffs, roughly doubling that scan's node work versus an
   unbuffered store. Warm scans are unaffected.
@@ -129,16 +127,12 @@ round-trip floor while keeping full query and time-independent semantics:
 ```clojure
 {:store {:backend :s3 :bucket "tenant-42" :id tenant-id ...}
  :keep-history? false
- :index-config {:diff-buf-size 256}
  :commit-graph? false}
 ```
-
-- Diff buffering removes the node PUTs of the commit.
-- Commit-graph opt-out removes the provenance record.
 
 What remains is the branch-head write. Storage still grows with superseded nodes
 over time; reclaim it with [garbage collection](./gc.md).
 
-Enable these against a representative workload and measure — see
+Try this against a representative workload and measure — see
 [Benchmarking](./benchmarking.md) — rather than assuming; the win depends on
 commit size, tree depth, and your provider's per-request cost and latency.

@@ -91,7 +91,7 @@
           (is (string? (get-in h [:created-by :datahike/version])))
           (is (= {:keep-history? true :schema-flexibility :write :attribute-refs? false
                   :index :datahike.index/persistent-set
-                  :index-config {:branching-factor 512 :diff-buf-size 0}
+                  :index-config {:branching-factor 512 :diff-buf-size 128}
                   :crypto-hash? false :commit-graph? true
                   :max-string-length 0 :max-bytes-length 0 :max-float-array-length 0
                   :max-double-array-length 0 :max-tuple-string-length 0}
@@ -762,7 +762,7 @@
       (let [conn (d/connect plain)]
         (try
           (is (= 4096 (get-in @conn [:config :max-string-length])))
-          (is (= {:branching-factor 64 :diff-buf-size 0} (get-in @conn [:config :index-config])))
+          (is (= {:branching-factor 64 :diff-buf-size 128} (get-in @conn [:config :index-config])))
           (is (= 64 (:datahike/branching-factor (:store @(:wrapped-atom conn))))
               "the storage handlers are built from the header's settings")
           (d/transact conn schema)

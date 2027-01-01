@@ -15,14 +15,13 @@
         required (:require-fencing writer)]
     (when-not (and (= :datahike.index/persistent-set (:index config))
                    (false? (:crypto-hash? config))
-                   (zero? (get (:store database) :datahike/diff-buf-size 0))
                    (= :self (get writer :backend :self))
                    (= :shared (get writer :writer-ownership :shared))
                    (contains? (set k/conditional-write-domains) required)
                    (k/conditional-write? (:store database) required)
                    (:datahike.writing/head-revision database))
       (throw (ex-info
-              "Background AVET requires local shared ownership, explicit supported fencing, a revisioned head, and non-crypto PSS without diff buffers."
+              "Background AVET requires local shared ownership, explicit supported fencing, a revisioned head, and non-crypto PSS."
               {:type ::unsupported :index (:index config)
                :crypto-hash? (:crypto-hash? config)
                :writer (select-keys writer [:backend :writer-ownership :require-fencing])}))))

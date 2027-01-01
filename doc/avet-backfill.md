@@ -48,8 +48,8 @@ persistent-set index, and non-cryptographic index addresses:
 ```
 
 The store must support the requested fencing domain. Select a domain that covers
-your deployment; `:process` is not a cross-process guarantee. Diff buffers,
-exclusive writers, remote writers, and ClojureScript builds are not supported.
+your deployment; `:process` is not a cross-process guarantee.
+Exclusive writers, remote writers, and ClojureScript builds are not supported.
 Existing databases must already use the supported index configuration; changing
 configuration is not an index migration.
 

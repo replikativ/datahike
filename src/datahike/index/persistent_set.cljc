@@ -798,6 +798,9 @@
 
 (def ^:const DEFAULT_BRANCHING_FACTOR 512)
 
+;; Up to this size every step writes clearly less (design note of the 0.9 format, 6.2).
+(def ^:const DEFAULT_DIFF_BUF_SIZE 128)
+
 ;; The root meta carries `:index-type` (for the comparator) and `:pss/storage-id` (so a wire reader
 ;; resolves this store's storage from the registry in pss `impl.nodes`). In-store reads ignore
 ;; `:pss/storage-id` (lexical resolver); it's there to make new roots wire-ready.
@@ -892,11 +895,11 @@
 (defmethod di/add-konserve-handlers :datahike.index/persistent-set [config store]
   (let [store-id (or (get-in config [:store :id]) (:id config))  ; the konserve store's UUID
         bf       (get-in config [:index-config :branching-factor] DEFAULT_BRANCHING_FACTOR)
-        ;; diff-buf write-buffering (EXPERIMENTAL, default off). Like bf this is a
+        ;; diff-buf write-buffering. Like bf this is a
         ;; create-time-fixed per-store setting consumed when fresh sets are built
         ;; (empty-index/init-index); restore needs nothing — node and root blobs
         ;; self-describe their :diff-buf-size via the canonical handlers.
-        dbs      (get-in config [:index-config :diff-buf-size] 0)]
+        dbs      (get-in config [:index-config :diff-buf-size] DEFAULT_DIFF_BUF_SIZE)]
     (if-let [storage-atom (:storage-atom store)]
       ;; Pre-configured (e.g. LMDB) store — handlers already attached; just create the storage.
       (let [storage (or (:storage store) (create-storage store config))]
@@ -984,12 +987,12 @@
 (defmethod di/fixed-index-config :datahike.index/persistent-set [_index-name index-config]
   ;; the fallbacks `add-konserve-handlers` applies, made explicit
   (merge {:branching-factor DEFAULT_BRANCHING_FACTOR
-          :diff-buf-size 0}
+          :diff-buf-size DEFAULT_DIFF_BUF_SIZE}
          index-config))
 
 (defmethod di/default-index-config :datahike.index/persistent-set [_index-name]
   ;; branching-factor and diff-buf-size are NOT defaulted into the stored config — they're read with
-  ;; fallbacks (DEFAULT_BRANCHING_FACTOR / 0) in add-konserve-handlers, so an unset config stays {}
+  ;; fallbacks (DEFAULT_BRANCHING_FACTOR / DEFAULT_DIFF_BUF_SIZE) in add-konserve-handlers, so an unset config stays {}
   ;; (and a user may still override via :index-config {:branching-factor n :diff-buf-size n} at
   ;; create time; both are create-time-fixed and adopted from the stored config at connect).
   {})

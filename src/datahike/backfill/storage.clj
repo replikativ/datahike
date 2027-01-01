@@ -98,10 +98,6 @@
   (let [^ANode node node]
     (when (> (alength (.-_keys node)) (:max-node-keys options))
       (fail! :backfill.storage/node-too-large "Node exceeds its key capacity limit." {}))
-    ;; Slot projection can recursively materialize buffered descendants before
-    ;; weight accounting. Refuse it rather than claiming that allocation bounded.
-    (when (pos? (.diffBufSize (.-_settings node)))
-      (fail! :backfill.storage/unsupported "Private storage does not support diff buffers." {}))
     (let [blob (nodes/node->blob node)]
       [blob (weight! blob (:max-node-weight options))])))
 
@@ -202,13 +198,13 @@
    inherited. Weight limits bound accounted payload, not exact JVM heap or the
    backend's own caching. One candidate node/projection can coexist with the
    bounded buffers during admission; backend decoding and the caller's tree
-   frontier are outside those budgets. Node topology is isolated, but stored
-   values must not be mutated. Diff-buffer nodes are explicitly unsupported."
+   frontier are outside those budgets. The weight of a branch includes the
+   changes it buffers for its children, so a child that is read with them has at
+   most the weight of two nodes. Node topology is isolated, but stored values
+   must not be mutated."
   ([store config] (create! store config nil))
   ([store config options]
    (let [options (options! config options)]
-     (when (pos? (get store :datahike/diff-buf-size 0))
-       (fail! :backfill.storage/unsupported "Private storage does not support diff buffers." {}))
      (->PrivateStorage (dissoc store :storage di/node-cache-key) options
                        (atom {:pending [] :pending-weight 0 :cache {} :cache-weight 0 :tick 0
                               :closed? false :failed? false
@@ -235,8 +231,10 @@
                  (let [resident (when children
                                   (.readReference (.-_settings node) (aget ^objects children i)))
                        address (when addresses (aget ^objects addresses i))
+                       ;; Without its buffered changes the stored child would be an older one.
+                       buffered? (some-> (.slots ^Branch node) (aget i))
                        child (or resident
-                                 (when address (.restore ^IStorage storage address))
+                                 (when (and address (not buffered?)) (.restore ^IStorage storage address))
                                  (fail! :backfill.storage/invalid-source "Source child has no node or address." {}))]
                    (resident-datoms storage child)))
                (range (.-_len node))))
@@ -274,8 +272,6 @@
          (fail! :backfill.storage/unsupported "Source tree lacks index-family metadata." {}))
        (when (and (nil? address) (not (zero? (.-_count index))) (not (:resident-source? options)))
          (fail! :backfill.storage/unflushed-source "Source must be durably flushed before copying." {}))
-       (when (pos? (.diffBufSize settings))
-         (fail! :backfill.storage/unsupported "Private source copies do not support diff buffers." {}))
        (if (and (nil? address) (not (zero? (.-_count index))))
          (do
            (when-not resident (fail! :backfill.storage/invalid-source "Resident source root is missing." {}))
@@ -283,12 +279,12 @@
                        (dd/index-type->cmp-quick family false)
                        (resident-datoms storage resident)
                        {:storage storage :meta (meta index) :ref-type :weak
-                        :branching-factor (.branchingFactor settings) :diff-buf-size 0})]
+                        :branching-factor (.branchingFactor settings) :diff-buf-size (.diffBufSize settings)})]
              (flush-state! (:store storage) (:state storage))
              tree))
          (let [root (when resident
                       (node-from-blob (first (blob! resident (:options storage))) true))
-               weak-settings (nodes/settings-for (.branchingFactor settings) 0 nil :weak
+               weak-settings (nodes/settings-for (.branchingFactor settings) (.diffBufSize settings) nil :weak
                                                  (.descriptor (.boundary settings)))]
            (PersistentSortedSet. (meta index) (dd/index-type->cmp-quick family false)
                                  address storage root (.-_count index) weak-settings (.-_version index))))))))
