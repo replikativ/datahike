@@ -6,6 +6,10 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **Experimental per-entity dependency tracking** — cached projections can
+  reuse individual rows after another entity changes. See
+  [snapshot dependency tracking](doc/dependency-tracking.md#reusing-individual-rows).
+
 - **Garbage collection works after writes to a memory database** — the collector now
   follows resident index trees and any stored children they still need. Previously
   `gc-storage` stopped with `:flush-before-marking` after a transaction and could

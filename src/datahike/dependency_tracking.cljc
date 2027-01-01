@@ -18,16 +18,44 @@
   [db id]
   (get-in db [state-key id]))
 
-(defn- fresh-token [] #?(:clj (Object.) :cljs (js-obj)))
+(defn- identity-token [] #?(:clj (Object.) :cljs (js-obj)))
+
+;; Only selectors with entity-local dependencies pay for buckets. The vector
+;; shares structure between DB values and never points to a DB or older token.
+(def ^:private bucket-count 128)
+(def ^:private empty-buckets (vec (repeat bucket-count nil)))
+(deftype ^:private EntityToken [generation buckets])
+
+(defn- fresh-token [selector]
+  (let [id (identity-token)]
+    (if (seq (:entity-namespaces selector))
+      (EntityToken. id empty-buckets)
+      id)))
+
+(defn- touch [^EntityToken token eid]
+  (EntityToken. (.-generation token) (assoc (.-buckets token) (mod eid bucket-count) (identity-token))))
+
+(defn unchanged-entity?
+  "Compare checked tokens for one selector with :entity-namespaces and one numeric entity ID.
+   True certifies no mutation of that entity in :entity-namespaces and no
+   change to ANY ordinary dependency. Re-check joins, membership and order
+   separately. A collision only causes a conservative false."
+  [before after eid]
+  (boolean
+   (and (integer? eid) (instance? EntityToken before) (instance? EntityToken after)
+        (identical? (.-generation ^EntityToken before) (.-generation ^EntityToken after))
+        (let [i (mod eid bucket-count)]
+          (identical? (nth (.-buckets ^EntityToken before) i)
+                      (nth (.-buckets ^EntityToken after) i))))))
 
 (defn- invalid! [message]
   (throw (ex-info message {:error :transact/invalid-options :option :track-dependencies})))
 
 (defn- selector! [selector]
   (when-not (and (map? selector)
-                 (every? #{:attributes :namespaces :namespace-prefixes :exclude-attributes} (keys selector)))
-    (invalid! "Dependency selector must contain only attributes, namespaces, namespace-prefixes, and exclude-attributes"))
-  (let [selector (merge {:attributes #{} :namespaces #{} :namespace-prefixes #{}
+                 (every? #{:attributes :namespaces :namespace-prefixes :exclude-attributes :entity-namespaces} (keys selector)))
+    (invalid! "Dependency selector must contain only attributes, namespaces, namespace-prefixes, exclude-attributes or entity-namespaces"))
+  (let [selector (merge {:attributes #{} :namespaces #{} :namespace-prefixes #{} :entity-namespaces #{}
                          :exclude-attributes #{}} selector)]
     (doseq [[kind terms] selector]
       (when-not (and (set? terms) (<= (count terms) max-terms))
@@ -68,7 +96,7 @@
                       (let [selector (selector! selector)]
                         (if (= selector (get-in state [id :selector]))
                           state
-                          (assoc state id {:selector selector :token (fresh-token)})))))
+                          (assoc state id {:selector selector :token (fresh-token selector)})))))
                   existing groups)]
         (when (> (count next) max-groups)
           (invalid! "Combined dependency enrollment exceeds 16 groups"))
@@ -104,7 +132,7 @@
   [db]
   (if-let [state (get db state-key)]
     (assoc db state-key
-           (reduce-kv (fn [m id entry] (assoc m id (assoc entry :token (fresh-token)))) {} state))
+           (reduce-kv (fn [m id entry] (assoc m id (assoc entry :token (fresh-token (:selector entry))))) {} state))
     db))
 
 (defn forget
@@ -112,25 +140,27 @@
   [db]
   (dissoc db state-key))
 
-(defn- matches? [{:keys [attributes namespaces namespace-prefixes exclude-attributes]} attr]
-  (let [n (namespace attr)]
-    (and (not (contains? exclude-attributes attr))
-         (or (contains? attributes attr)
-             (contains? namespaces n)
-             (and n (some #(str/starts-with? n %) namespace-prefixes))))))
+(defn- invalidate [m id {:keys [selector token] :as entry} attr datom]
+  (let [{:keys [attributes namespaces namespace-prefixes exclude-attributes entity-namespaces]} selector
+        n (namespace attr)]
+    (cond
+      (contains? exclude-attributes attr) m
+      (or (contains? attributes attr) (contains? namespaces n)
+          (and n (some #(str/starts-with? n %) namespace-prefixes)))
+      (assoc m id (assoc entry :token (fresh-token selector)))
+      (contains? entity-namespaces n)
+      (let [eid (:e datom)]
+        (assoc m id (assoc entry :token (if (integer? eid) (touch token eid) (fresh-token selector)))))
+      :else m)))
 
 (defn changed
   "Internal per-mutation seam. Schema/ident changes conservatively invalidate
    every group. No-match and untracked writes return the original DB value."
-  [db attr schema?]
+  [db attr schema? datom]
   (if-let [state (get db state-key)]
     (if (or schema? (not (keyword? attr)))
       (invalidate-all db)
-      (let [next (reduce-kv
-                  (fn [m id {:keys [selector] :as entry}]
-                    (if (matches? selector attr)
-                      (assoc m id (assoc entry :token (fresh-token))) m))
-                  state state)]
+      (let [next (reduce-kv #(invalidate %1 %2 %3 attr datom) state state)]
         (if (identical? state next) db (assoc db state-key next))))
     db))
 

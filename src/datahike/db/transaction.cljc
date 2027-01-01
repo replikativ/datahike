@@ -705,7 +705,7 @@
           (assert-secondary-only-storable! db a-ident datom sec-idx-idents)))
       (if (datom-added datom)
         (cond-> db
-          true (tracking/changed a-ident schema?)
+          true (tracking/changed a-ident schema? datom)
           true (write-index :eavt di/-insert opts prim :eavt op-count)
           (effects/enabled? db) (effects/emit a-ident :current :insert prim nil)
           true (write-index :aevt di/-insert opts prim :aevt op-count)
@@ -720,7 +720,7 @@
                                     (first (dbi/search db [(.-e prim) (.-a prim) (.-v prim)]))
                                     removing-known)]
           (cond-> db
-            true (tracking/changed a-ident schema?)
+            true (tracking/changed a-ident schema? datom)
             true (write-index :eavt di/-remove opts removing :eavt op-count)
             (effects/enabled? db) (effects/emit a-ident :current :remove removing nil)
             true (write-index :aevt di/-remove opts removing :aevt op-count)
@@ -830,7 +830,7 @@
           (assert-secondary-only-transactional! db a-ident datom sec-idx-idents)
           (assert-secondary-only-storable! db a-ident datom sec-idx-idents)))
       (cond-> db
-        true (tracking/changed a-ident (or schema? (ds/entity-spec-attr? a-ident)))
+        true (tracking/changed a-ident (or schema? (ds/entity-spec-attr? a-ident)) datom)
 
         keep-history? (write-index :temporal-eavt di/-temporal-upsert opts prim :eavt op-count old-datom)
         (and keep-history? (effects/enabled? db)) (effects/emit a-ident :temporal :temporal-upsert prim old-datom)
@@ -1503,8 +1503,7 @@
          op-count (:op-count db)
          has-secondary? (seq (get-in db [:rschema :db.secondary/index a-ident]))]
      (cond-> db
-       (or current? history?) (tracking/changed a-ident (or schema?
-                                                            (ds/secondary-index-attr? a-ident)))
+       (or current? history?) (tracking/changed a-ident (or schema? (ds/secondary-index-attr? a-ident)) datom)
        current? (write-index :eavt di/-remove opts current-datom :eavt op-count)
        (and current? (effects/enabled? db)) (effects/emit a-ident :current :remove current-datom nil)
        current? (write-index :aevt di/-remove opts current-datom :aevt op-count)
