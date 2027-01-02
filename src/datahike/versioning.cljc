@@ -89,6 +89,15 @@
     result
     [result nil]))
 
+(defn- known-branches
+  "`stored`, the value of the list of branches, as a set. Each database has one: a new one made of
+   the branch at hand would leave the others to the next garbage collection."
+  [stored]
+  (if (coll? stored)
+    (set stored)
+    (log/raise "The list of the branches is missing in the store."
+               {:type :datahike.store/branches-missing})))
+
 (defn- update-branches!
   "Apply `f` to the shared branch registry without losing a concurrent branch
    creation/deletion. Conditional stores retry from the new value after a CAS
@@ -98,12 +107,12 @@
     (async+sync (:sync? opts) *default-sync-translation*
                 (go-try-
                  (if-not fenced?
-                   (second (<?- (k/update store keys/branches #(f (set %)) opts)))
+                   (second (<?- (k/update store keys/branches #(f (known-branches %)) opts)))
                    (loop [attempt 0]
                      (let [raw (<?- (k/get store keys/branches nil
                                            (revisioned-read-opts store opts)))
                            [branches revision] (unpack-revisioned store raw)
-                           updated (f (set branches))
+                           updated (f (known-branches branches))
                            ;; A nil revision is a key written before konserve had
                            ;; revisions — an upgraded-in-place database. konserve
                            ;; REFUSES `:expected-revision nil` (loudly, by design),
@@ -222,8 +231,8 @@
                         gc-token (guard/writing! gc-sid)]
                     (try
                       (let [store (:store @conn)
-                            existing-branches (<?- (k/get store keys/branches nil opts))
-                            _ (when (and existing-branches (existing-branches new-branch))
+                            existing-branches (known-branches (<?- (k/get store keys/branches nil opts)))
+                            _ (when (existing-branches new-branch)
                                 (log/raise "Branch already exists." {:type :branch-already-exists
                                                                      :new-branch new-branch}))
                             stored-db (sh/check-head! store (<?- (k/get store (keys/named from) nil opts)))]
@@ -382,7 +391,7 @@
                   ;; resolve whichever head is actually present instead of
                   ;; sweeping a landed generation hidden behind an unregistered
                   ;; branch name.
-                        (let [registered (set (<?- (k/get store keys/branches nil opts)))
+                        (let [registered (known-branches (<?- (k/get store keys/branches nil opts)))
                               old-head (<?- (k/get store branch-key nil opts))
                               registered? (contains? registered branch)
                               head (sh/head-form head (or (when registered? (get-in old-head [:meta :datahike/incarnation]))

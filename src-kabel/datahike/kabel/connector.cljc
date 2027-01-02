@@ -40,7 +40,8 @@
   "Create a konserve-sync walk function scoped to one Datahike branch."
   [branch]
   (fn [store opts]
-    (dh-walker/datahike-walk-fn store (assoc opts :branches branch))))
+    ;; As a collection: a branch can be called :all or :trunk.
+    (dh-walker/datahike-walk-fn store (assoc opts :branches [branch]))))
 
 (defn- with-initial-lock [state f]
   #?(:clj (locking state (f))

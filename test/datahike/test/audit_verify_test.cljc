@@ -21,6 +21,7 @@
                      [datahike.commit-delta :as delta]
                      [datahike.datom :as dd]
                      [datahike.index.audit :as idx-audit]
+                     [datahike.store-header]
                      [konserve.core :as k]
                      [org.replikativ.persistent-sorted-set.impl.nodes :as nodes])))
 
@@ -595,3 +596,55 @@
            (d/transact a [[:db/retractEntity 17592186059999]])
            (is (not-any? (set before) (roots a)) "and when a database returns to it"))
          (finally (cleanup a cfg-a) (cleanup b cfg-b))))))
+
+#?(:clj
+   (deftest a-commit-id-covers-what-reads-depend-on
+     (let [[conn cfg] (bootstrap-pss-deep)]
+       (try
+         (let [db      (d/db conn)
+               store   (:store db)
+               cid     (get-in db [:meta :datahike/commit-id])
+               parent  (first (get-in db [:meta :datahike/parents]))
+               read    #(k/get store % nil {:sync? true})
+               report  #(try (audit/verify-chain db nil {:deep? true})
+                             (catch Exception e {:status (:error (ex-data e))}))
+               ;; the status while `key` holds another value
+               while-changed (fn [key f]
+                               (let [value (read key)]
+                                 (k/assoc store key (f value) {:sync? true})
+                                 (try (:status (report))
+                                      (finally (k/assoc store key value {:sync? true})))))
+               schema-key [:schema (:schema-meta-key (read [:commit cid]))]]
+           (is (= :ok (:status (report))))
+           (testing "the schema"
+             (is (= :mismatch (while-changed schema-key #(assoc-in % [:schema :name :db/doc] "changed"))))
+             (is (= :mismatch (while-changed schema-key #(dissoc % :salt)))))
+           (testing "the state of the allocator and the counts"
+             (doseq [k [:max-tx :max-t :max-schema-id :tx-count :op-count]]
+               (is (= :mismatch (while-changed [:commit cid] #(update % k inc))) (str k))))
+           (testing "a sound record under the id of another commit"
+             (is (= :mismatch (while-changed [:commit cid] (constantly (read [:commit parent]))))))
+           (testing "the header"
+             (is (= :datahike.store/header-replaced
+                    (while-changed [:header] #(assoc-in % [:settings :max-string-length] 123))))
+             (is (= :datahike.store/lineage-changed
+                    (while-changed [:header] #(assoc-in % [:database :id] (random-uuid))))))
+           (testing "the header, as a connection that came later has read it"
+             (let [header (read [:header])]
+               (d/release conn)
+               (let [changed (datahike.store-header/mark-opened
+                              store (assoc-in header [:settings :max-string-length] 123))]
+                 (k/assoc store [:header] (:header (datahike.store-header/opened changed)) {:sync? true})
+                 (is (= :mismatch (:status (audit/verify-chain (assoc db :store changed)))))
+                 (k/assoc store [:header] header {:sync? true}))))
+           (is (= :ok (:status (report)))))
+         (finally (cleanup conn cfg))))))
+
+#?(:clj
+   (deftest a-version-that-is-not-known-does-not-change-the-id
+     (with-redefs [datahike.store-header/writer-versions
+                   (assoc datahike.store-header/writer-versions :konserve/version nil)]
+       (let [[conn cfg] (bootstrap true)]
+         (try
+           (is (= :ok (:status (audit/verify-chain @conn nil {:deep? true}))))
+           (finally (cleanup conn cfg)))))))

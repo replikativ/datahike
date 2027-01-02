@@ -1020,18 +1020,22 @@
   "Compute the commit-id for `db`.
 
    In audit-grade mode, returns a content-addressed UUID-5 over the
-   stored `:merkle-roots` map + schema-meta-key + max-tx + max-t +
-   meta. Otherwise the id is unique and says nothing about the content:
+   stored `:merkle-roots` map, the key of the schema, which is the hash of its
+   record, the allocator state, the counts, the create-time settings and the
+   meta: everything that reads of the commit depend on. Otherwise the id is unique and says nothing about the content:
    `:hash` is additive and collides, so an id made from it could name two
    different commits."
   ([db] (create-commit-id db nil))
   ([db stored-db]
-   (let [{:keys [max-tx max-t meta config]} db]
+   (let [{:keys [meta config]} db]
      (if (audit-grade? config stored-db)
        (uuid [(delta/merkle-roots stored-db)
               (:schema-meta-key stored-db)
-              max-tx max-t
-              (dissoc meta :datahike/commit-id :datahike/incarnation)])
+              (select-keys db ids/allocator-keys)
+              (select-keys db [:op-count :hash])
+              (sh/settings config)
+              ;; a version that is not known is not in a record
+              (into {} (remove (comp nil? val)) (dissoc meta :datahike/commit-id :datahike/incarnation))])
        (squuid)))))
 
 (defn write-pending-kvs!
@@ -1683,17 +1687,16 @@
                     ;; Store exists, now check if it contains a database
                     (let [raw-store (<?- (ks/connect-store (ds/cbor-config store-config) {:sync? false}))
                           store (ds/add-cache-and-handlers raw-store config)
-                          ;; Existence only: the head is not decoded, so this
-                          ;; answers for a store of any format. A store whose
-                          ;; creation stopped after the header (created but
-                          ;; empty) holds no head and reports false, so the
-                          ;; usual exists?-then-create finishes it.
-                          head? (or (<?- (k/exists? store (keys/branch c/main-branch) {:sync? false}))
-                                    ;; a 0.8 store
-                                    (<?- (k/exists? store c/legacy-main-branch {:sync? false})))]
+                          ;; Existence only, so this answers for a store of any
+                          ;; format. The list of branches is the last that a
+                          ;; creation writes. Without it this is false, and the
+                          ;; usual exists?-then-create finishes the creation.
+                          created? (or (<?- (k/exists? store keys/branches {:sync? false}))
+                                       ;; a 0.8 store
+                                       (<?- (k/exists? store c/legacy-main-branch {:sync? false})))]
                       ;; Release store and await completion
                       (<?- (ks/release-store store-config store {:sync? false}))
-                      head?)
+                      created?)
                     ;; Store doesn't exist, so database doesn't exist
                     false))
                 (catch #?(:clj Exception :cljs js/Error) e
@@ -1701,19 +1704,22 @@
     p))
 
 (defn- check-finishing-creation!
-  "A create that finds a header but no head finishes a creation that stopped
-   after the header was written. It may do so only with the settings and the
-   required capabilities that header holds."
+  "A create that finds a header but no list of branches finishes a creation that
+   stopped in between. It may do so only for the store id, the settings and the
+   required capabilities that the header holds."
   [existing intended store-config]
   (let [mismatch (cond-> {}
                    (not= (:settings existing) (:settings intended))
                    (assoc :settings {:header (:settings existing) :config (:settings intended)})
                    (not= (:required-capabilities existing) (:required-capabilities intended))
                    (assoc :required-capabilities {:header (:required-capabilities existing)
-                                                  :requested (:required-capabilities intended)}))]
+                                                  :requested (:required-capabilities intended)})
+                   (not= (get-in existing [:store :id]) (get-in intended [:store :id]))
+                   (assoc :store-id {:header (get-in existing [:store :id])
+                                     :config (get-in intended [:store :id])}))]
     (when (seq mismatch)
       (throw (ex-info (str "This store was created with different settings, and its creation "
-                           "stopped before the first branch head was written. Create it again "
+                           "did not finish. Create it again "
                            "with the same configuration, or delete it first.")
                       {:error :datahike.store/header-settings-mismatch
                        :type :db-already-exists
@@ -1825,9 +1831,17 @@
              config (ds/with-default-compressor config raw-store)
              store (ds/add-cache-and-handlers raw-store config)
              _ (vreset! opened* store)
-             _ (when (<?- (k/exists? store (keys/branch c/main-branch) opts))
-                 (log/raise "Database already exists."
-                            {:type :db-already-exists :config store-config}))
+             already-exists! #(log/raise "Database already exists."
+                                         {:type :db-already-exists :config store-config})
+             _ (when (<?- (k/exists? store keys/branches opts))
+                 (already-exists!))
+             ;; The head of a creation that stopped just before the list of branches.
+             first-head (<?- (k/get store (keys/branch c/main-branch) nil opts))
+             _ (when (seq (get-in first-head [:meta :datahike/parents]))
+                 (log/raise "The store holds a database, but the list of its branches is missing."
+                            {:type :datahike.store/branches-missing
+                             :error :datahike.store/branches-missing
+                             :config store-config}))
              {:keys [eavt aevt avet temporal-eavt temporal-aevt temporal-avet
                      config op-count hash meta] :as db}
              (db/empty-db nil config store)
@@ -1888,32 +1902,38 @@
          ;; RE-created after delete-database can still have a background collector
          ;; running against it from a previous connection.
              gc-store-id (ds/canonical-store-id store store-config)
+             write! (fn [op answer] (dt/delivered! answer {:op op :type :db-creation}))
+             claim! (fn [key value]
+                      (go-try-
+                       (try
+                         (<?- (k/assoc store key value
+                                       (cond-> opts
+                                         (k/conditional-write-domain store)
+                                         (assoc :expected-revision k/absent))))
+                         (catch #?(:clj Throwable :cljs :default) e
+                           (if (= :konserve/revision-mismatch (:type (ex-data e)))
+                             (already-exists!)
+                             (throw e))))))
              gc-token (guard/writing! gc-store-id)]
          (try
-           (<?- (k/assoc store (keys/schema schema-meta-key) schema-record {:immutable? true} opts))
+           (when-not first-head
+             (write! :schema (<?- (k/assoc store (keys/schema schema-meta-key) schema-record {:immutable? true} opts)))
 
-       ;; Process pending KVs from index flushes synchronously
-           (let [pending-kvs (get-and-clear-pending-kvs! store)]
-             (<?- (write-pending-kvs! store pending-kvs false)))
+             ;; Process pending KVs from index flushes synchronously
+             (let [pending-kvs (get-and-clear-pending-kvs! store)]
+               (<?- (write-pending-kvs! store pending-kvs false)))
 
-           (<?- (k/assoc store (keys/commit cid) db-to-store {:immutable? true} opts))
-       ;; Claim the initial mutable head. The existence check above is useful for
-       ;; its message but cannot serialize two creators in different processes;
-       ;; on a conditional store, exactly one absent-key CAS wins. Everything the
-       ;; loser wrote before this point is immutable and collectable.
-           (try
-             (<?- (k/assoc store (keys/branch c/main-branch) (sh/head-form db-to-store (random-uuid))
-                           (cond-> opts
-                             (k/conditional-write-domain store)
-                             (assoc :expected-revision k/absent))))
-             (catch #?(:clj Throwable :cljs :default) e
-               (if (= :konserve/revision-mismatch (:type (ex-data e)))
-                 (log/raise "Database already exists."
-                            {:type :db-already-exists :config store-config})
-                 (throw e))))
-       ;; [:branches] names the main branch, so it is a POINTER and must be written
-       ;; LAST — a collector that reads it before the head exists marks nothing.
-           (<?- (k/assoc store keys/branches #{c/main-branch} opts))           ; mutable: branch set
+             (when (:commit-graph? config)
+               (write! :commit (<?- (k/assoc store (keys/commit cid) db-to-store {:immutable? true} opts))))
+             ;; Claim the initial mutable head. The existence check above is useful for
+             ;; its message but cannot serialize two creators in different processes;
+             ;; on a conditional store, exactly one absent-key CAS wins. Everything the
+             ;; loser wrote before this point is immutable and collectable.
+             (write! :head (<?- (claim! (keys/branch c/main-branch) (sh/head-form db-to-store (random-uuid))))))
+           ;; `[:branches]` names the main branch, so it comes last: a collector that read it
+           ;; before the head exists would mark nothing. It is what makes the database exist,
+           ;; and if another create finishes this one in the meantime, that one has made it.
+           (write! :branches (<?- (claim! keys/branches #{c/main-branch})))
            (finally
              (guard/done! gc-store-id gc-token)))
          (vreset! opened* nil)

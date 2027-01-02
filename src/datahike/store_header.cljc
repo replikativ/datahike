@@ -228,6 +228,10 @@
       (throw (malformed header ":settings does not hold every create-time setting.")))
     (when-not (uuid? (get-in header [:database :id]))
       (throw (malformed header ":database does not name the database.")))
+    (when-not (integer? (get-in header [:database :created-at]))
+      (throw (malformed header ":database does not say when it was created.")))
+    (when-not (some? (get-in header [:store :id]))
+      (throw (malformed header ":store does not have its id.")))
     (when-let [missing (seq (set/difference datahike-capabilities required-capabilities))]
       (throw (ex-info (str "This store's header does not require " (pr-str (set missing))
                            ", which every store this version of Datahike opens requires. It was "
@@ -723,6 +727,18 @@
                            (zipmap version-keys written-by)))))
     stored-db))
 
+(defn- check-history!
+  "Refuse the record `stored-db` if it has the indexes of a database with history and the
+   `header` says that there is none, or the other way round. A collection that went by such a
+   header would take the history."
+  [header {:keys [indexes] :as stored-db}]
+  (let [expected (get-in header [:settings :keep-history?])]
+    (when (and indexes (not= expected (contains? indexes :temporal-eavt)))
+      (throw (ex-info (str "The store header says " (pr-str {:keep-history? expected})
+                           ", and a commit in the store disagrees.")
+                      {:error :datahike.store/header-settings-mismatch
+                       :conflicts {:keep-history? {:header expected :head (not expected)}}})))))
+
 (defn check-head!
   "Refuse `stored-db`, a branch head or commit read through `store`, when its
    stored config disagrees with the header `store` was opened with
@@ -732,5 +748,6 @@
   [store stored-db]
   (when-let [header (:header (opened store))]
     (when stored-db
-      (check-head-settings! header (:config stored-db))))
+      (check-head-settings! header (:config stored-db))
+      (check-history! header stored-db)))
   (with-header-settings store stored-db))

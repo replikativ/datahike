@@ -1492,6 +1492,15 @@
     :max-batch :head-conflict-retries :head-conflict-backoff-ms
     :require-fencing :backfill-journal :avet-backfill})
 
+(defn check-self-writer-keys!
+  "Refuse a config of the `:self` writer with a key that it does not have."
+  [writer-config]
+  (when-let [unknown (seq (remove self-writer-keys (keys writer-config)))]
+    (log/raise "Unknown key(s) in the :self writer config."
+               {:type    :unknown-self-writer-config-keys
+                :unknown (vec unknown)
+                :known   (vec (sort self-writer-keys))})))
+
 #?(:clj
    (defn- avet-options! [options]
      (when-not (and (or (nil? options) (map? options))
@@ -1561,11 +1570,7 @@
        :cljs (when (contains? writer-config :avet-backfill)
                (log/raise "Background AVET requires a JVM local writer."
                           {:type :avet-backfill-unsupported-platform})))
-    (when-let [unknown (seq (remove self-writer-keys (keys writer-config)))]
-      (log/raise "Unknown key(s) in the :self writer config."
-                 {:type    :unknown-self-writer-config-keys
-                  :unknown (vec unknown)
-                  :known   (vec (sort self-writer-keys))}))
+    (check-self-writer-keys! writer-config)
   ;; FENCING IS A PRECONDITION, NOT A PREFERENCE — when asked for, it is checked
   ;; HERE, at connect, and refused rather than silently skipped.
   ;;

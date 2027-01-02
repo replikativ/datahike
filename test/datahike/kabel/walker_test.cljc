@@ -111,6 +111,29 @@
     (d/release conn)
     #?(:clj (d/delete-database cfg) :cljs (<! (d/delete-database cfg)))))
 
+(deftest-async walks-only-what-is-there
+  (let [cfg   {:store {:backend :memory :id (rand-uuid)} :commit-graph? false}
+        conn  (<! (fresh-conn cfg))
+        store (:store @conn)]
+    (<! (d/transact! conn schema))
+    (let [stored (<! (stored-keys store))]
+      (is (empty? (remove stored (<! (w/datahike-walk-fn store {}))))
+          "without a commit graph no commit has a record")
+      (is (not-any? #(and (vector? %) (= :commit (first %))) stored)))
+    (d/release conn)))
+
+#?(:clj
+   (deftest a-branch-can-be-called-trunk
+     (let [cfg  {:store {:backend :memory :id (rand-uuid)}}
+           conn (a/<!! (fresh-conn cfg))
+           heads (fn [branch]
+                   (let [walk ((requiring-resolve 'datahike.kabel.connector/branch-walk-fn) branch)]
+                     (filter #(and (vector? %) (= :branch (first %))) (a/<!! (walk (:store @conn) {})))))]
+       (doseq [branch [:trunk :all]] (d/branch! conn :main branch))
+       (is (= [[:branch :trunk]] (heads :trunk)))
+       (is (= [[:branch :all]] (heads :all)))
+       (d/release conn))))
+
 (deftest-async does-not-walk-a-head-without-a-store-header
   (let [cfg   {:store {:backend :memory :id (rand-uuid)} :schema-flexibility :read}
         conn  (<! (fresh-conn cfg))

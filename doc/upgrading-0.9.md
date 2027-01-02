@@ -114,7 +114,10 @@ rise together.
 | `:allow-unsafe-config` | Not needed: see above |
 | `:allow-index-backfill?` | Give it with the transaction that indexes an attribute in use: `{:tx-data […] :tx-options {:allow-index-backfill? true}}`. Imports need no permission |
 | `:online-gc` | `d/gc-storage`, or `datahike.gc/start-background-gc!` for a regular collection. See [Garbage collection](./gc.md) |
-| `:writer {:streaming? …}` | `:writer-ownership`, `:exclusive` for true and `:shared` for false |
+| `:writer {:streaming? …}` | `:writer-ownership`, `:exclusive` for true and `:shared` for false. The old key is refused |
+
+- **In ClojureScript a new database keeps its history** unless you say
+  `:keep-history? false`, as on the JVM and as the documentation said. 0.8 did not.
 
 - **`d/load-entities` is gone.** Use [`datahike.migrate`](./migration.md), which keeps the
   transactions and their times, or `d/transact` for data without a history.
@@ -141,8 +144,8 @@ If you read the store of a connection yourself, with `konserve.core`:
   of the code that wrote this commit. In 0.8 they were those of the code that created
   the database.
 - `:datahike/parents` in the `:meta` of a database is a vector. The first parent is the
-  earlier head of the branch, the others were merged into it. `d/parent-commit-ids` still
-  returns a set.
+  earlier head of the branch, the others were merged into it. After `d/force-branch!` they
+  are the ones that you gave. `d/parent-commit-ids` still returns a set.
 - A branch can have any keyword as its name, except `:db`.
 
 ## `:schema-mode`, and declared types in open databases

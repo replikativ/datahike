@@ -53,8 +53,8 @@ Datahike supports multiple storage backends via [konserve](https://github.com/re
 
 **For detailed backend selection guidance**, see [Storage Backends Documentation](./storage-backends.md).
 
-The database records its creation settings in each commit, so a later connect
-can check them. Of the `:store` map it records only `:backend`, `:id` and the
+The database records its creation settings once, in the header of the store, and a
+later connect takes them from there. Of the `:store` map it records only `:backend`, `:id` and the
 compressor; paths, hosts, users, passwords and keys stay with the process that
 opens the store. Commits written by earlier releases hold the whole
 `:store` map of the process that wrote them and are immutable, so rotate any

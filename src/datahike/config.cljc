@@ -170,8 +170,12 @@
 (defn bool-from-env
   [key default]
   (try
-    #?(:clj  (Boolean/parseBoolean (get env key default))
-       :cljs (= "true" (get env key default)))
+    (let [value (get env key)]
+      (cond
+        (nil? value) default
+        (boolean? value) value
+        :else #?(:clj  (Boolean/parseBoolean value)
+                 :cljs (= "true" value))))
     (catch #?(:clj Exception :cljs js/Error) _ default)))
 
 (defn map-from-env [key default]

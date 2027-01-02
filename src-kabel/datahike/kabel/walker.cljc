@@ -248,7 +248,9 @@
          (let [branch-key (keys/branch (first bs))]
            (when-let [stored-db (<?- (k/get store branch-key))]
              ;; The next commit builds on this one, and names it by its id.
-             (some->> (get-in stored-db [:meta :datahike/commit-id]) keys/commit (swap! others conj))
+             ;; Without a commit graph no commit has a record.
+             (when (get-in header [:settings :commit-graph?])
+               (some->> (get-in stored-db [:meta :datahike/commit-id]) keys/commit (swap! others conj)))
              ;; The commits a head builds on come with their trees, as a collection keeps
              ;; them. Whoever finds the record of a commit on a replica can read it.
              (loop [cids (seq (<?- (walk-stored-db-async store stored-db nodes others)))]

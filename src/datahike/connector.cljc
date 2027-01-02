@@ -299,6 +299,7 @@
           ;; it does not write to — a refusal or a pass, both about
           ;; the wrong thing.
       (when (= :self (get-in config [:writer :backend] :self))
+        (w/check-self-writer-keys! (:writer config))
         (w/check-fencing! (get-in config [:writer :require-fencing])
                           (or existing :shared)
                           (:store @(:wrapped-atom conn)))))
@@ -538,6 +539,15 @@
                                                        :config config})
                                            (log/raise "Database does not exist." {:type   :db-does-not-exist
                                                                                   :config config}))))
+                           ;; The creation stopped just before the list of branches. Only a
+                           ;; head without parents can be that of such a database.
+                           _         (when (and (empty? (get-in stored-db [:meta :datahike/parents]))
+                                                (not (<?- (k/exists? (sh/authoritative-store store) keys/branches opts))))
+                                       (log/raise (str "Database does not exist: its creation did not finish. "
+                                                       "create-database with the same configuration finishes it.")
+                                                  {:type   :db-does-not-exist
+                                                   :error  :datahike.store/created-but-empty
+                                                   :config config}))
                            stored-db (sh/check-head! store stored-db)
                          ;; A compressor the caller does not name is the
                          ;; database's. The handlers are rebuilt over the raw store

@@ -166,6 +166,12 @@
       (d/create-database cfg)
       (rewrite-header! cfg #(assoc % :required-capabilities [:not :a :set]))
       (is (= :datahike.store/malformed-header (:error (thrown-data #(d/connect cfg)))))
+      (rewrite-header! cfg #(assoc % :required-capabilities sh/datahike-capabilities))
+      (doseq [path [[:database :id] [:database :created-at] [:store :id]]]
+        (let [value (get-in (raw-header cfg) path)]
+          (rewrite-header! cfg #(update-in % (pop path) dissoc (peek path)))
+          (is (= :datahike.store/malformed-header (:error (thrown-data #(d/connect cfg)))) (pr-str path))
+          (rewrite-header! cfg #(assoc-in % path value))))
       (rewrite-header! cfg (constantly "not a map"))
       (is (= :datahike.store/malformed-header (:error (thrown-data #(d/connect cfg)))))
       (finally (teardown cfg)))))
@@ -630,35 +636,124 @@
           (finally (d/release conn))))
       (finally (teardown cfg)))))
 
+(defn- with-raw [cfg f]
+  (let [s (raw-store cfg)]
+    (try (f s) (finally (release-raw cfg s)))))
+
 (deftest creation-interrupted-after-the-head-before-the-branch-set
-  ;; DOCUMENTS today's behaviour; closing this window is a follow-up. A crash
-  ;; between the `:main` head and the `:branches` set leaves a database that
-  ;; opens and transacts but has no branch set, which the collector refuses.
-  (let [cfg (file-cfg "hdr-crash-branches-")]
-    (try
-      (do
-        (is (= "simulated crash"
-               (try (with-redefs [k/assoc (crash-at [:branches])]
-                      (d/create-database cfg))
-                    nil
-                    (catch Throwable e (ex-message e))))))
-      (let [s (raw-store cfg)]
+  ;; The list of branches makes the database exist.
+  (doseq [extra [{} {:commit-graph? false} {:crypto-hash? true}]]
+    (testing (pr-str extra)
+      (let [cfg (merge (file-cfg "hdr-crash-branches-") extra)
+            interrupt! #(try (with-redefs [k/assoc (crash-at [:branches])] (d/create-database cfg))
+                             nil
+                             (catch Throwable e (ex-message e)))]
         (try
-          (is (some? (k/get s sh/header-key nil {:sync? true})))
-          (is (k/exists? s [:branch :main] {:sync? true}))
-          (is (not (k/exists? s [:branches] {:sync? true})))
-          (finally (release-raw cfg s))))
+          (is (= "simulated crash" (interrupt!)))
+          (with-raw cfg (fn [s]
+                          (is (k/exists? s [:branch :main] {:sync? true}))
+                          (is (not (k/exists? s [:branches] {:sync? true})))))
+          (is (false? (d/database-exists? cfg)))
+          (is (= :datahike.store/created-but-empty (:error (thrown-data #(d/connect cfg)))))
+          (is (= :db-already-exists
+                 (:type (thrown-data #(d/create-database (update cfg :store assoc :id (random-uuid))))))
+              "another store id does not finish it")
+          (is (= "simulated crash" (interrupt!)) "nor does a second creation that stops there")
+          (let [head (with-raw cfg (fn [s] (k/get s [:branch :main] nil {:sync? true})))]
+            (d/create-database cfg)
+            (is (= head (with-raw cfg (fn [s] (k/get s [:branch :main] nil {:sync? true}))))
+                "the head stays"))
+          (is (true? (d/database-exists? cfg)))
+          (is (= :db-already-exists (:type (thrown-data #(d/create-database cfg)))))
+          (let [conn (d/connect cfg)]
+            (try
+              (d/transact conn schema)
+              (is (= #{:main} (d/branches conn)))
+              (d/branch! conn :main :other)
+              @(d/gc-storage conn (java.util.Date.) {:min-age-ms 0})
+              (is (= #{:main :other} (d/branches conn)))
+              (is (some? (d/branch-as-db conn :main)))
+              (finally (d/release conn))))
+          (finally (teardown cfg)))))))
+
+(deftest one-of-two-creations-finishes-the-other
+  (let [cfg (file-cfg "hdr-crash-two-")
+        assoc* k/assoc
+        other (atom nil)]
+    (try
+      (is (= :db-already-exists
+             (:type (thrown-data
+                     #(with-redefs [k/assoc (fn [s key & more]
+                                              (when (and (= [:branches] key) (compare-and-set! other nil :runs))
+                                                ;; as another process, which knows nothing of this creation
+                                                (with-redefs [datahike.writing/creations (atom {})]
+                                                  (reset! other (d/create-database cfg))))
+                                              (apply assoc* s key more))]
+                        (d/create-database cfg))))))
+      (is (map? @other))
       (is (true? (d/database-exists? cfg)))
-      (is (= :db-already-exists (:type (thrown-data #(d/create-database cfg))))
-          "create does not finish it")
+      (finally (teardown cfg)))))
+
+(deftest a-lost-list-of-branches-or-head-is-not-replaced
+  (let [cfg (file-cfg "hdr-lost-")]
+    (try
+      (d/create-database cfg)
       (let [conn (d/connect cfg)]
         (try
           (d/transact conn schema)
-          (is (nil? (d/branches conn)))
-          (is (some? (thrown-data #(deref (d/gc-storage conn))))
-              "the collector refuses a store without a branch set")
+          (d/branch! conn :main :other)
+          (k/dissoc (:store @conn) [:branches] {:sync? true})
+          (is (= :datahike.store/branches-missing (:type (thrown-data #(d/branch! conn :main :third)))))
+          (is (= :datahike.store/branches-missing (:type (thrown-data #(d/force-branch! @conn :third #{:main})))))
+          (is (some? (thrown-data #(deref (d/gc-storage conn)))))
           (finally (d/release conn))))
+      (is (= :datahike.store/branches-missing (:type (thrown-data #(d/create-database cfg)))))
+      (with-raw cfg (fn [s]
+                      (k/assoc s [:branches] #{:main :other} {:sync? true})
+                      (k/dissoc s [:branch :main] {:sync? true})))
+      (is (true? (d/database-exists? cfg)))
+      (is (= :db-already-exists (:type (thrown-data #(d/create-database cfg)))))
+      (is (= #{:main :other} (with-raw cfg (fn [s] (k/get s [:branches] nil {:sync? true})))))
       (finally (teardown cfg)))))
+
+(deftest a-creation-whose-write-is-not-answered-fails
+  (doseq [lost [[:branch :main] [:branches] :schema :commit]]
+    (testing (pr-str lost)
+      (let [cfg (file-cfg "hdr-unanswered-")
+            assoc* k/assoc]
+        (try
+          (is (some? (thrown-data
+                      #(with-redefs [k/assoc (fn [s key & more]
+                                               (if (or (= lost key) (= lost (when (vector? key) (first key))))
+                                                 (doto (async/chan) async/close!)
+                                                 (apply assoc* s key more)))]
+                         (d/create-database cfg)))))
+          (is (false? (d/database-exists? cfg)))
+          (d/create-database cfg)
+          (d/release (d/connect cfg))
+          (finally (teardown cfg)))))))
+
+(deftest a-header-that-denies-the-history-is-refused
+  (doseq [history? [true false]]
+    (let [cfg (assoc (file-cfg "hdr-history-") :keep-history? history?)]
+      (try
+        (d/create-database cfg)
+        (let [conn (d/connect cfg)]
+          (d/transact conn schema)
+          (d/release conn))
+        (rewrite-header! cfg #(assoc-in % [:settings :keep-history?] (not history?)))
+        (is (= :datahike.store/header-settings-mismatch
+               (:error (thrown-data #(d/connect {:store (:store cfg)})))))
+        (finally (teardown cfg))))))
+
+(deftest the-writer-of-a-reused-connection-is-checked
+  (let [cfg (mem-cfg)]
+    (d/create-database cfg)
+    (let [conn (d/connect cfg)]
+      (try
+        (is (= :unknown-self-writer-config-keys
+               (:type (thrown-data #(d/connect (assoc cfg :writer {:backend :self :streaming? true}))))))
+        (finally (d/release conn) (teardown cfg))))))
 
 (deftest refusals-release-the-store
   (let [cfg (file-cfg "hdr-release-")
