@@ -123,13 +123,15 @@
 (defn- check-id!
   "`id`, chosen by the caller, for an entity that `ent` is about or refers to."
   [db id schema? ent]
-  (let [id (long id)]
+  (let [id (long (or (value/whole-number id)
+                     (log/raise (str "Entity id " (pr-str id) " is not an integer.")
+                                {:error :entity-id/syntax :entity-id id :context ent})))]
     (when (reserved-id? db id schema?)
       (log/raise (str "Entity id " id " is not for data: the ids below " c/partition-size " belong to attributes"
                       " and to Datahike. Ids are allocated by the database: use a tempid (a negative number or"
                       " a string), or leave out :db/id.")
-                 {:error :entity-id/reserved :entity-id id :context ent})))
-  id)
+                 {:error :entity-id/reserved :entity-id id :context ent}))
+    id))
 
 (defn- current-tx [report]
   (ids/next-tx (:db-before report)))
@@ -191,7 +193,7 @@
      (tempid? e)
      (assoc-in [:tempids e] eid)
      true
-     (update-in [:db-after] ids/advance eid))))
+     (update-in [:db-after] ids/advance-ref eid))))
 
 (defn- ident-owner
   "The entity whose present name is `ident`."
@@ -306,7 +308,7 @@
         (assoc next-db :rschema
                (dbu/rschema-after (:rschema db) before after touched))))))
 
-(defn- last-tx-instant
+(defn last-tx-instant
   "Read the :db/txInstant value of the most-recently-committed tx
    (`:max-tx`). Returns nil only on a truly empty DB that has not
    even seen the bootstrap tx — in practice always returns at least
@@ -341,8 +343,7 @@
    logical-clock mode.
 
    User-provided `:db/txInstant` in `:tx-meta` still wins over the
-   allocator's default; historical imports and SCD2 surgery tests
-   that intentionally back-date are unaffected.
+   allocator's default, but is refused if it is before the last one.
 
    Cost: one EAVT seek (~1µs on PSS in-memory at 10k txes; <0.3%
    of `d/transact`). The `^:dynamic` shape leaves room for a
@@ -1114,16 +1115,6 @@
     (assoc-in migration-state [:eids e] new-e)
     (assoc-in migration-state [:allocated e] new-e)))
 
-(defn- foreign-tx
-  "Mark the transaction as carrying a write dated to another transaction than
-   its own. Such input replays recorded data, and is stored as given: see
-   `net-transaction`. Called where a write happens, so an operation that
-   changes nothing does not count."
-  [report ^Datom datom]
-  (if (not= (datom-tx datom) (current-tx report))
-    (assoc report ::as-written true)
-    report))
-
 (defn- current-datom
   "The datom the current index holds for exactly this `[e a v]`, or nil."
   [db e a v #?@(:cljs [opts])]
@@ -1164,9 +1155,7 @@
    A removal of a datom that carries this transaction's id is the second write
    to a key this transaction asserted: a new one, or a value of a valid-time
    attribute written again. The assertion added its own term to `:hash`, and
-   without history (`hist?`) took away that of the datom it replaced. A datom
-   that `db-before` holds with this very id came from another transaction, which
-   dated it ahead."
+   without history (`hist?`) took away that of the datom it replaced."
   [report ^Datom k hash-delta hist? #?@(:cljs [opts])]
   (async+sync
    #?(:clj true :cljs (nil? opts))
@@ -1239,7 +1228,6 @@
              ;; so does one over the same value that this transaction wrote in
              ;; another form
               supersedes? (and (not as-given?) upsert? (some? old)
-                               (not= :db/txInstant a-ident)
                                (or (= (datom-tx old) (datom-tx prim))
                                    (not (value/same? (.-v old) (.-v prim)))))
              ;; Tracking is for keys written twice, and the first write that
@@ -1248,8 +1236,7 @@
              ;; the schema come last, so a plain insert pays for none of them.
               track?  (and (not as-given?)
                            (not (::as-written report))
-                           (or (not added?) supersedes? (some? (::touched report)))
-                           (not= :db/txInstant a-ident))
+                           (or (not added?) supersedes? (some? (::touched report))))
               hist?   (and (or track? supersedes?) (history-kept? db a-ident))
               ends-past? (fn [^Datom ended] (and hist? (not= (datom-tx ended) (datom-tx datom))))
              ;; attributes that describe the schema or a secondary index all
@@ -1269,7 +1256,6 @@
                         (and track? added?)
                         (track-assertion prim))
               report' (cond-> report'
-                        (not as-given?) (foreign-tx datom)
                        ;; a write to an attribute's own entity: its keys are
                        ;; left as written (see `net-transaction`)
                         (and db-attr? (ds/schema-attr? a-ident))
@@ -1286,10 +1272,6 @@
                                       (pa/await (with-datom db datom tx-meta
                                                   (if (or added? as-given?) ::not-looked-up removing)
                                                   as-given? #?@(:cljs [opts])))))
-                       ;; no later transaction may take the id of a recorded one
-                        (and (not as-given?) (not= (datom-tx datom) (current-tx report))
-                             (ids/tx? (datom-tx datom)))
-                        (update :db-after ids/advance (datom-tx datom))
                         (and added? (= :db/ident a-ident))
                         (assoc-in [::named (.-e datom)] (.-v datom))
                         (and db-attr? (#{:db/ident :db/index :db/unique :db/valueType} a-ident))
@@ -1547,19 +1529,39 @@
                     (get (:ref-ident-map db) id id) " refers to an attribute by this name.")
                {:error :transact/schema :entity-id e :attribute ident :tuple (get (:ref-ident-map db) id id)})))
 
+(defn- timeless! [tx]
+  (log/raise (str "The time of transaction " tx " cannot be taken back: views of the past go by it.")
+             {:error :transact/tx-instant :entity-id tx :attribute :db/txInstant}))
+
+(defn- check-tx-instant!
+  "A transaction can say when it took place, but not before the last one: else a
+   view of a time in between would have it without what came before it."
+  [report e v last-instant]
+  (when (not= e (current-tx report))
+    (log/raise (str "Entity " e " is not the current transaction. Only a transaction has a :db/txInstant, which"
+                    " it gets when it is made.")
+               {:error :transact/tx-instant :entity-id e :attribute :db/txInstant :value v}))
+  (when (and last-instant (bp/date-before? v last-instant))
+    (log/raise (str "The transaction is dated " (pr-str v) ", but the last one " (pr-str last-instant)
+                    ". Times of transactions do not go back. Use an import for a history with its own times.")
+               {:error :transact/tx-instant :entity-id e :attribute :db/txInstant :value v :last last-instant})))
+
 (defn- transact-add #?(:cljs ([report ent] (transact-add report ent nil)))
-  ([{:keys [db-after] :as report} [_ e a v tx :as ent] #?@(:cljs [opts])]
+  ([{:keys [db-after] :as report} [_ e a v :as ent] #?@(:cljs [opts])]
    (async+sync
     #?(:clj true :cljs (nil? opts))
     (let [a (dbu/normalize-and-validate-attr a ent db-after)
           v (conform-val v ent db-after)
-          tx (or tx (current-tx report))
+          tx (current-tx report)
           db db-after
           a-ident (dbu/attr-ident db a)
           _ (when (and (or (= :db/ident a-ident) (= :db/formerIdents a-ident)) (ds/is-system-keyword? v))
               (log/raise "Using namespace 'db' for attribute identifiers is not allowed"
                          {:error :transact/schema :attribute v :context ent}))
           e (check-id! db (pa/await (dbu/entid-strict db e #?@(:cljs [nil opts]))) (ds/is-system-keyword? a-ident) ent)
+          _ (when (and (ids/tx? e) (< (long (current-tx report)) (long e)))
+              (log/raise (str "Entity " e " is a transaction that has not taken place.")
+                         {:error :entity-id/reserved :entity-id e :context ent}))
           _ (when (contains? (dbi/-system-entities db) e)
               (log/raise "Entity with ID " e " is a system attribute " (dbi/-ident-for db e) " and cannot be changed"
                          {:error :transact/syntax, :eid e, :attribute (dbi/-ident-for db e) :context ent}))
@@ -1569,6 +1571,9 @@
               (check-id! db (pa/await (dbu/entid-strict db v #?@(:cljs [nil opts]))) false ent)
               v)
           _ (when (= :db/formerIdents a-ident) (check-former-ident! db e v))
+          _ (when (= :db/txInstant a-ident)
+              (check-tx-instant! report e v (pa/await (last-tx-instant (:db-before report) #?@(:cljs [opts])))))
+          report (cond-> report (= :db/txInstant a-ident) (assoc-in [:tx-meta :db/txInstant] v))
           report (if-let [refs (cond (dbu/ref? db a-ident) [v]
                                      (dbu/tuple? db a)     (not-empty (mids/tuple-refs (mids/tuple-ref-slots (dbi/-schema db) a-ident) v)))]
                    (update report :db-after #(reduce ids/advance-ref % refs))
@@ -1632,11 +1637,12 @@
 
           :else (pa/await (transact-report report new-datom upsert? old #?@(:cljs [opts])))))))))
 
-(defn- transact-retract-datom [report ^Datom d keep-tx-id #?@(:cljs [opts])]
+(defn- transact-retract-datom [report ^Datom d #?@(:cljs [opts])]
   #?(:cljs (when opts (check-suspendable-attr! (:db-after report) (:a d) (:v d))))
-  (let [txid (or (and keep-tx-id (datom-tx d)) (current-tx report))]
-    (transact-report report (datom (.-e d) (.-a d) (.-v d) txid false)
-                     false ::not-looked-up #?@(:cljs [opts]))))
+  (when (= :db/txInstant (dbu/attr-ident (:db-after report) (.-a d)))
+    (timeless! (.-e d)))
+  (transact-report report (datom (.-e d) (.-a d) (.-v d) (current-tx report) false)
+                   false ::not-looked-up #?@(:cljs [opts])))
 
 (defn- temporal-entry
   "The entry the history index holds for exactly this `[e a v tx added]`, or nil."
@@ -1697,7 +1703,8 @@
                              (and (datom-added datom) (not live?)) datom)
          history? (not (nil? history-datom))
          op-count (:op-count db)
-         has-secondary? (seq (get-in db [:rschema :db.secondary/index a-ident]))]
+         has-secondary? (seq (get-in db [:rschema :db.secondary/index a-ident]))
+         _ (when (and current? (= :db/txInstant a-ident)) (timeless! (.-e datom)))]
      (cond-> db
        (or current? history?) (tracking/changed a-ident (or schema?
                                                             (ds/secondary-index-attr? a-ident)))
@@ -1860,9 +1867,8 @@
    difference between the database before and after: one entry in the history
    indexes and in `:tx-data`, or none.
 
-   Left as written: the import path (`::as-given`) and a transaction holding a
-   write dated to another transaction, which both replay recorded data; a
-   transaction that purges, which rewrites history itself; one that renames an
+   Left as written: the import path (`::as-given`), which replays recorded data;
+   a transaction that purges, which rewrites history itself; one that renames an
    attribute or changes a secondary index; and the keys of an attribute whose
    own entity this transaction wrote to (a schema change, even one it took
    back, decides how each step was recorded)."
@@ -1974,24 +1980,14 @@
        values))))
 
 (defn- tuple-changes [report eid tuple current value]
-  ;; Recorded composites supply dates only when their values agree with the
-  ;; sources. When replaying a replacement its assertion also dates the
-  ;; implicit retraction if no matching retraction was supplied.
-  (let [recorded (get-in (::recorded-tuples report) [eid tuple])
-        asserted (get recorded true)
-        removed (get recorded false)
-        add-tx (when (and asserted (value/same? value (:v asserted))) (datom-tx asserted))
-        retract-tx (if (and removed (value/same? current (:v removed))) (datom-tx removed) add-tx)
-        ;; One upsert already handles a replacement. For a handoff, release
-        ;; every old identity first, independently of queue iteration order.
-        release? (and current
+  ;; One upsert already handles a replacement. For a handoff, release
+  ;; every old identity first, independently of queue iteration order.
+  (let [release? (and current
                       (or (nil? value)
                           (and (> (count (::queued-tuples report)) 1)
                                (dbu/is-attr? (:db-after report) tuple :db/unique))))]
-    [(when release? (cond-> ^::internal [:db/retract eid tuple current]
-                      retract-tx (conj retract-tx)))
-     (when value (cond-> ^::internal [:db/add eid tuple value]
-                   add-tx (conj add-tx)))]))
+    [(when release? ^::internal [:db/retract eid tuple current])
+     (when value ^::internal [:db/add eid tuple value])]))
 
 (defn flush-tuples
   "Derive changed values from the same snapshot, then release superseded
@@ -2023,37 +2019,6 @@
             [[] []] (::queued-tuples report) #?@(:cljs [opts])))]
       (into removals additions)))))
 
-(defn- incomplete-replay? [report eid]
-  (let [queued (::queued-tuples report)
-        recorded (::recorded-tuples report)]
-    (or (empty? queued)
-        ;; A composite can sort before its sources in an EAVT snapshot.
-        (some (fn [[tuple ops]]
-                (and (contains? ops true) (not (contains? (get queued eid) tuple))))
-              (get recorded eid))
-        ;; The last assertion in a report can be unrelated to the owners
-        ;; whose tuples need flushing. Check the entire pending group.
-        (some (fn [[owner values]]
-                (some (fn [[tuple value]]
-                        (let [ops (get-in recorded [owner tuple])]
-                          (if (and (vector? value) (every? nil? value))
-                            (not (contains? ops false))
-                            (not (value/same? value (get-in ops [true :v]))))))
-                      values))
-              queued))))
-
-(defn- replay-tail [report ^Datom d entities]
-  ;; A snapshot can mix assertion dates within one entity. Once all the
-  ;; composites agree, a new transaction starts a separate report even
-  ;; when the caller removed its txInstant.
-  (let [following (when (= ::flush-tuples (first entities)) (second entities))]
-    (if (and (datom? following)
-             (or (= (datom-tx d) (datom-tx following))
-                 (and (datom-added d) (datom-added following) (= (:e d) (:e following))
-                      (incomplete-replay? report (:e d)))))
-      (next entities)
-      entities)))
-
 (defn flush-tx-meta
   "Generates add-operations for transaction meta data."
   [{:keys [tx-meta db-before] :as report}]
@@ -2068,8 +2033,7 @@
                  [:db/add
                   tid
                   straight-a
-                  value
-                  tid])
+                  value])
            (log/raise "Bad transaction meta attribute " attribute " at " tx-meta ", not defined in system or current schema"
                       {:error :transact/schema :attribute attribute :context tx-meta}))))
      []
@@ -2228,7 +2192,7 @@
    #?(:clj true :cljs (nil? opts))
    (loop [r report remaining (seq rows)]
      (if-let [d (first remaining)]
-       (recur (pa/await (transact-retract-datom r d false #?@(:cljs [opts])))
+       (recur (pa/await (transact-retract-datom r d #?@(:cljs [opts])))
               (next remaining))
        r))))
 
@@ -2258,9 +2222,7 @@
                            v (conform-val v op-vec db)]
                        [e a (if (dbu/secondary-only? db a) (secondary-only-hash v) v)]))
            rows (pa/await (removal-datoms db pattern #?@(:cljs [opts])))]
-       [(if-let [tx (and (::internal (meta op-vec)) (nth op-vec 4 nil))]
-          (pa/await (transact-retract-datom report (datom e a value tx false) true #?@(:cljs [opts])))
-          (pa/await (retract-rows db report rows #?@(:cljs [opts]))))
+       [(pa/await (retract-rows db report rows #?@(:cljs [opts])))
         (if cascade? (retract-components db rows) [])])
      [report []])))
 
@@ -3227,14 +3189,13 @@
                            a))))]
     (cond
       (map? x)        (some undeclared (keys x))
-      (datom? x)      (when (datom-added x) (undeclared (:a x)))
       (sequential? x) (when (#{:db/add :db/cas :db.fn/cas} (first x)) (undeclared (nth x 2 nil))))))
 
 (defn- check-explicit-id!
   "An id that the caller of the transaction gave to the entity of `x`. Checked
    before `x` installs an attribute, which could take that very id."
   [db x]
-  (let [e (cond (map? x) (:db/id x), (datom? x) (:e x), :else (nth x 1))]
+  (let [e (if (map? x) (:db/id x) (nth x 1))]
     (when (and (number? e) (pos? e))
       (check-id! db e (and (map? x) (boolean (some ds/is-system-keyword? (keys (dissoc x :db/id))))) x))))
 
@@ -3380,9 +3341,9 @@
             (= ::flush-tuples entity)
             (if (contains? report ::queued-tuples)
               (recur
-               (dissoc report ::queued-tuples ::recorded-tuples)
+               (dissoc report ::queued-tuples)
                (concat (pa/await (flush-tuples report #?@(:cljs [opts]))) entities))
-              (recur (dissoc report ::recorded-tuples) entities))
+              (recur report entities))
 
             (map? entity)
             (let [entity (with-present-names db entity)
@@ -3400,6 +3361,10 @@
                                            (not= :db.fn/call op)
                                            (not= :db.fn/call-with-tempids op)))
                               entity)
+                  _ (when (and (#{:db/add :db/retract} op) (> (count entity) 4))
+                      (log/raise (str "Transaction data cannot name a transaction: " (pr-str entity) ". What it writes belongs"
+                                      " to the transaction itself. An import keeps the transactions of a source.")
+                                 {:error :transact/syntax :tx-data entity}))
                   tuple? (dbu/tuple? db a)
                   ;; The first composite may be installed in this transaction.
                   ;; Schedule boundaries once before expanding the next map.
@@ -3459,25 +3424,9 @@
                   (recur new-report (concat (if naming (into naming new-entities) new-entities) entities)))))
 
             (datom? entity)
-            (let [[e a v tx added] entity
-                  a (dbu/normalize-and-validate-attr a entity db)
-                  tuple? (dbu/tuple? db a)
-                  derived? (and tuple? (some? (:db/tupleAttrs (dbu/attr-schema db a))))]
-              (when (and added tuple? (not derived?))
-                (check-tuple db [:db/add e a v]))
-              ;; an assertion is converted when it is added
-              ;; Installing a composite through a raw schema datom needs
-              ;; the same flush boundaries as an explicit schema add, and a
-              ;; name has the same consequences.
-              (if (and added (#{:db/tupleAttrs :db/ident} (dbu/attr-ident db a)))
-                (recur report (cons [:db/add e a v tx] entities))
-                (let [report (cond
-                               derived? (assoc-in report [::recorded-tuples e (dbu/attr-ident db a) added]
-                                                  (datom e a (as-stored db a v) tx added))
-                               added (pa/await (transact-add report [:db/add e a v tx] #?@(:cljs [opts])))
-                               :else (pa/await (transact-retract-datom report (datom e a (as-stored db a v) tx false) true
-                                                                       #?@(:cljs [opts]))))]
-                  (recur report (replay-tail report entity entities)))))
+            (log/raise (str "A datom is no transaction data: " (pr-str entity) ". Its numbers belong to the database"
+                            " it comes from. Use " [(if (datom-added entity) :db/add :db/retract) 'e 'a 'v] ".")
+                       {:error :transact/datom :context entity})
 
             :else
             (log/raise "Bad entity type at " entity ", expected map or vector"

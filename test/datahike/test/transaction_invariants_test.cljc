@@ -4,7 +4,6 @@
             [clojure.core.async :as a :refer [<!]]
             [datahike.api :as d]
             [datahike.db :as db]
-            [datahike.datom :as dd]
             [datahike.db.interface :as dbi]
             [datahike.db.utils :as dbu]
             [datahike.test.async #?(:clj :refer :cljs :refer-macros) [deftest-async]]
@@ -137,25 +136,6 @@
           (is (= [17592186050033] (mapv :e (<! (rows mode after :avet [(dbu/attr-ref-or-ident src :code) 33])))))
           (is (= [199] (mapv :v (<! (rows mode after :eavt [17592186050033 (dbu/attr-ref-or-ident src :score)]))))))))))
 
-(deftest-async raw-schema-installs-first-composite-before-data
-  (doseq [mode modes]
-    (testing (pr-str mode)
-      (let [src (basis)
-            ;; Capture the physical schema datoms in the database's encoding.
-            schema {:db/id 17592186050010 :db/ident :pair :db/valueType :db.type/tuple
-                    :db/tupleAttrs [:score :code] :db/unique :db.unique/identity
-                    :db/cardinality :db.cardinality/one}
-            raw (filterv #(= 17592186050010 (:e %)) (:tx-data (d/with src [schema])))
-            args {:tx-data (conj raw {:db/id 17592186050033 :score 77 :code 33})}
-            {:keys [value error]} (<! (attempt mode src args))]
-        (is (= 5 (count raw)))
-        (is (some? (:db-after value)) (str error))
-        (is (not (contains? value :datahike.db.transaction/queued-tuples)))
-        (when-let [after (:db-after value)]
-          (let [pair (dbu/attr-ref-or-ident after :pair)]
-            (is (= [[77 33]] (mapv :v (<! (rows mode after :eavt [17592186050033 pair])))))
-            (is (= [17592186050033] (mapv :e (<! (rows mode after :avet [pair [77 33]])))))))))))
-
 (deftest-async explicit-current-tx-operations-must-leave-a-valid-window
   (doseq [mode modes
           args [{:tx-data [[:db/add :db/current-tx :db.valid/from #inst "2027-01-03"]
@@ -180,14 +160,10 @@
                 (d/db-with [{:db/id 17592186050001 :x 1 :y 2 :pair ["ok" 1]}]))]
     (doseq [op [[:db/add 17592186050001 :pair [99 "wrong"]]
                 [:db.fn/cas 17592186050001 :pair ["ok" 1] [99 "wrong"]]
-                [:db/cas 17592186050001 :pair ["ok" 1] ["ok" "wrong"]]
-                (dd/datom 17592186050001 :pair [99 "wrong"] (inc (:max-tx src)) true)]]
+                [:db/cas 17592186050001 :pair ["ok" 1] ["ok" "wrong"]]]]
       (is (= :transact/syntax
              (try (d/db-with src [op]) nil
                   (catch #?(:clj clojure.lang.ExceptionInfo :cljs js/Error) e (:error (ex-data e)))))))
-    ;; A recorded composite is derived from its sources, never stored as given.
-    (is (= [[1 2]] (mapv :v (d/datoms (d/db-with src [(dd/datom 17592186050001 :xy [99 99] (inc (:max-tx src)) true)])
-                                      :eavt 17592186050001 :xy))))
     (is (= [["new" 2]] (mapv :v (d/datoms (d/db-with src [[:db/cas 17592186050002 :pair nil ["new" 2]]])
                                           :eavt 17592186050002 :pair))))))
 
@@ -264,121 +240,3 @@
       (is (some? value) (str error))
       (when-let [after (:db-after value)]
         (is (= [[17592186050002 7]] (mapv :v (<! (rows mode after :eavt [17592186050003 :identity])))))))))
-
-(defn- replay-fixture [tuple kind]
-  (let [schema (d/db-with (basis)
-                          [(attribute :x) (attribute :y)
-                           ;; In a mixed-age snapshot this tuple is already
-                           ;; complete at :x while the unique one still needs :y.
-                           (attribute :a {:db/valueType :db.type/tuple :db/tupleAttrs [:x :score]})
-                           (attribute tuple {:db/valueType :db.type/tuple :db/tupleAttrs [:x :y]
-                                             :db/unique :db.unique/identity})])
-        initial (d/with schema [{:db/id 17592186050001 :x 1} {:db/id 17592186050002 :x 1 :y 2}])
-        src (:db-after initial)
-        changed (d/with src (cond-> [[:db/add 17592186050002 :y 3]]
-                              (= kind :change) (conj [:db/retract 17592186050001 :x 1])))
-        ;; Force replay to distinguish the recorded tx from the local one.
-        dest (-> (if (= kind :change) src schema)
-                 (d/db-with [{:db/id 17592186050100 :score 10}])
-                 (d/db-with [{:db/id 17592186050100 :score 11}]))
-        input (case kind
-                :report (:tx-data initial)
-                :change (:tx-data changed)
-                :snapshot (d/datoms src :eavt)
-                :mixed (d/datoms (:db-after changed) :eavt))]
-    [dest (filterv #(<= 17592186050001 (:e %) 17592186050002) input)
-     (if (#{:change :mixed} kind) (:db-after changed) src)]))
-
-(defn- recorded-facts [datoms]
-  (mapv (juxt :e :a :v :tx :added) datoms))
-
-(deftest-async replay-computes-composites-before-checking-uniqueness
-  ;; :ab sorts before both sources, :zz after them. Both entities have
-  ;; x=1, but only the first has the partial identity [1 nil].
-  (doseq [[mode tuple kind]
-          (for [mode modes tuple [:ab :zz] kind [:report :change :snapshot :mixed]]
-            [mode tuple kind])]
-    (testing (pr-str [mode tuple kind])
-      (let [[dest data expected] (replay-fixture tuple kind)
-            attr (dbu/attr-ref-or-ident dest tuple)
-            {:keys [value error]} (<! (attempt mode dest {:tx-data data}))]
-        (is (some? (:db-after value)) (str error))
-        (is (not (contains? value :datahike.db.transaction/recorded-tuples)))
-        (when-let [after (:db-after value)]
-          (is (= (recorded-facts (d/datoms expected :avet attr))
-                 (recorded-facts (<! (rows mode after :avet [attr])))))
-          ;; A current snapshot carries no earlier retractions.
-          (when-not (= kind :mixed)
-            (is (= (recorded-facts (d/datoms (d/history expected) :aevt attr))
-                   (recorded-facts (<! (rows mode (d/history after) :aevt [attr])))))))))))
-
-(deftest-async recorded-composite-cannot-mask-a-real-conflict
-  (doseq [mode modes]
-    (let [[dest data] (replay-fixture :ab :report)
-          duplicate [(dd/datom 17592186050003 :x 1 (:max-tx dest) true)
-                     (dd/datom 17592186050003 :ab [9 9] (:max-tx dest) true)]
-          {:keys [error]} (<! (attempt mode dest {:tx-data (into data duplicate)}))]
-      (is (= :transact/unique (:error (ex-data error))) (str error)))))
-
-(defn- identity-replay [kind]
-  (let [schema (d/db-with (basis)
-                          [(attribute :x) (attribute :y)
-                           (attribute :xy {:db/valueType :db.type/tuple :db/tupleAttrs [:x :y]
-                                           :db/unique :db.unique/identity})])
-        ;; The first entity touched takes a key that the second one gives up.
-        ;; With nine owners a hash map can also reorder a descending shift.
-        src (case kind
-              :handoff (d/db-with schema [{:db/id 17592186050001 :x 1 :y 2} {:db/id 17592186050002 :x 5 :y 5}])
-              :shift (d/db-with schema (mapv (fn [i] {:db/id (+ 17592186050001 i) :x 1 :y i}) (range 9)))
-              :reassert (d/db-with schema [[:db/add 17592186050001 :x 1]])
-              (:reports :other-owner) schema)
-        ops (case kind
-              :handoff [[:db/add 17592186050002 :x 1] [:db/add 17592186050001 :x 3] [:db/add 17592186050002 :y 2]]
-              :shift (mapv (fn [i] [:db/add (+ 17592186050001 i) :y (inc i)]) (reverse (range 9)))
-              :reports [[:db/add 17592186050001 :x 1]]
-              ;; A non-source assertion straddles the report boundary.
-              :other-owner [[:db/add 17592186050002 :x 1] [:db/add 17592186050001 :score 1]]
-              :reassert [[:db/retract 17592186050001 :x 1] [:db/add 17592186050001 :score 1]])
-        first-tx (d/with src ops)
-        second-ops (case kind
-                     :reports [[:db/add 17592186050001 :y 2]]
-                     :other-owner [[:db/add 17592186050001 :code 2] [:db/add 17592186050002 :y 2]]
-                     :reassert [[:db/add 17592186050001 :x 2]]
-                     nil)
-        second-tx (when second-ops (d/with (:db-after first-tx) second-ops))
-        data (into (:tx-data first-tx) (:tx-data second-tx))]
-    ;; Strip transaction metadata and put the destination ahead of the source.
-    [(-> src (d/db-with [[:db/add 17592186050100 :score 10]]) (d/db-with [[:db/add 17592186050100 :score 11]]))
-     (filterv #(<= 17592186050001 (:e %) 17592186050009) data)
-     (:db-after (or second-tx first-tx))]))
-
-(deftest-async replay-preserves-identity-handoffs-and-report-boundaries
-  (doseq [[mode kind] (for [mode modes kind [:handoff :shift :reports :other-owner :reassert]]
-                        [mode kind])]
-    (testing (pr-str [mode kind])
-      (let [[dest data expected] (identity-replay kind)
-            attr (dbu/attr-ref-or-ident dest :xy)
-            {:keys [value error]} (<! (attempt mode dest {:tx-data data}))]
-        (is (some? (:db-after value)) (str error))
-        (when-let [after (:db-after value)]
-          (is (= (recorded-facts (d/datoms expected :avet attr))
-                 (recorded-facts (<! (rows mode after :avet [attr])))))
-          (is (= (recorded-facts (d/datoms (d/history expected) :aevt attr))
-                 (recorded-facts (<! (rows mode (d/history after) :aevt [attr]))))))))))
-
-(deftest-async replay-keeps-a-leading-composite-until-its-sources-arrive
-  ;; Both owners have :ab at t2. The first owner is complete when the
-  ;; second owner's :ab is followed by its older :x assertion from t1.
-  (let [schema (d/db-with (basis)
-                          [(attribute :x) (attribute :y)
-                           (attribute :ab {:db/valueType :db.type/tuple :db/tupleAttrs [:x :y]})])
-        src (-> schema
-                (d/db-with [[:db/add 17592186050002 :x 1]])
-                (d/db-with [[:db/add 17592186050001 :x 2] [:db/add 17592186050002 :y 3]]))
-        snapshot (filterv #(<= 17592186050001 (:e %) 17592186050002) (d/datoms src :eavt))]
-    (doseq [mode modes]
-      (let [{:keys [value error]} (<! (attempt mode schema {:tx-data snapshot}))]
-        (is (some? (:db-after value)) (str error))
-        (when-let [after (:db-after value)]
-          (is (= (recorded-facts (d/datoms src :aevt :ab))
-                 (recorded-facts (<! (rows mode after :aevt [:ab]))))))))))

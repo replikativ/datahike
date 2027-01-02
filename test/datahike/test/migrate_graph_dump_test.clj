@@ -11,7 +11,6 @@
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing use-fixtures]]
             [datahike.api :as d]
-            [datahike.constants :as c]
             [datahike.db]
             [datahike.gc :as gc]
             [datahike.gc-roots :as roots]
@@ -273,18 +272,6 @@
                          {})]
     (exact? rt)))
 
-(deftest bootstrap-datom-purged
-  (with-round-trip [rt (fn [conn _]
-                         (d/transact conn [{:db/ident :label :db/valueType :db.type/string
-                                            :db/cardinality :db.cardinality/one}])
-                         (dv/branch! conn :main :side)
-                         (d/transact conn [[:db.purge/attribute c/tx0 :db/txInstant]])
-                         (d/transact conn [{:label "other"}])
-                         {})]
-    (exact? rt)
-    (testing "the attribute is the stored id"
-      (is (every? #(number? (second %)) (all-datoms (:dir rt)))))))
-
 (deftest attribute-becomes-no-history
   (with-round-trip [rt (fn [conn _]
                          (schema! conn)
@@ -347,21 +334,6 @@
                              {:forced (cid conn)}))]
       (exact? rt)
       (is (= 1 (count (:roots (:man rt))))))))
-
-(deftest explicit-transaction-ids
-  (with-round-trip [rt (fn [conn _]
-                         (schema! conn)
-                         (tx! conn 2 [{:k "a" :tags ["x"]}])
-                         (dv/branch! conn :main :side)
-                         (let [e (:db/id (d/entity @conn [:k "a"]))
-                               t2 (:max-tx @conn)]
-                           (tx! conn 3 [[:db/retract e :tags "x"]])
-                           (tx! conn 4 [[:db/add e :tags "x" t2]])
-                           ;; dated ahead: the id of a later transaction
-                           (tx! conn 5 [[:db/add e :v 7 (+ 3 (long (:max-tx @conn)))]])
-                           (tx! conn 6 [{:k "b"}])
-                           {}))]
-    (exact? rt)))
 
 (deftest empty-commits
   (with-round-trip [rt (fn [conn _]

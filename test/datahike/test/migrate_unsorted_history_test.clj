@@ -233,13 +233,11 @@
         (finally (d/release src) (d/release dst))))))
 
 (deftest both-export-orders-write-the-same-records
-  (testing "the unsorted export reorders, it does not add or drop: a
-            :db/txInstant written on an ordinary entity is a data record"
+  (testing "the unsorted export reorders, it does not add or drop"
     (doseq [history? [false true]]
       (let [src (fresh)]
         (try
           (populate! src)
-          (d/transact src [{:name "d" :db/txInstant #inst "2001-01-01"}])
           (is (= (frequencies (mman/export-records @src {:history? history?}))
                  (frequencies (mman/export-records-streaming @src {:history? history?})))
               (str "history " history?))

@@ -5,7 +5,10 @@
                :cljs [cljs.test :refer-macros [is testing]])
             [clojure.core.async :as a :refer [<!]]
             [datahike.api :as d]
+            [datahike.datom :as dd]
             [datahike.db :as db]
+            [datahike.db.utils :as dbu]
+            [datahike.index :as di]
             [datahike.query :as q]
             #?(:cljs [datahike.test.cold-index :as cold])))
 
@@ -66,6 +69,20 @@
 
 (defn tx-at [db instant data]
   (:db-after (d/with db {:tx-data data :tx-meta {:db/txInstant instant}})))
+
+(defn imported-at
+  "`data` as a transaction of `instant`, which can be before the last one: `transact`
+   refuses that, but a dump of Datahike 0.8 can have such times."
+  [db instant data]
+  (let [after (:db-after (d/with db data))
+        tx    (:max-tx after)
+        attr  (dbu/attr-ref-or-ident after :db/txInstant)
+        given (first (d/datoms after :eavt tx attr))
+        in    (fn [index order]
+                (-> index
+                    (di/-remove given order 0)
+                    (di/-insert (dd/datom tx attr instant tx) order 0)))]
+    (-> after (update :eavt in :eavt) (update :aevt in :aevt))))
 
 (defn timeline []
   (let [start (db/empty-db {:name {:db/index true}

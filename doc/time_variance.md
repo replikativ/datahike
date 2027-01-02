@@ -279,11 +279,14 @@ directly — tx-ids are the canonical precise ordering primitive,
 while wall-clock instants remain useful for human-readable queries
 ("what did the world look like at 2024-12-31 23:59?").
 
-User-provided `:db/txInstant` (via `:tx-meta {:db/txInstant
-<date>}`) still wins over the allocator default. This preserves
-the historical-import pattern: writing past events with their
-original dates — and pinned-clock test fixtures — both keep
-working unchanged.
+You can give a transaction its time with `:tx-meta {:db/txInstant <date>}`. It may
+equal the time of the last transaction or be later, but not earlier
+(`:transact/tx-instant`): a view `as-of` a time in between would otherwise show the
+new transaction without what came before it. A time in the future is taken; the
+transactions after it follow in steps of 1 ms. To write past events with their
+original dates, give every transaction its time, oldest first, beginning with the
+one that installs the schema, or use an [import](./migration.md). The time of a
+transaction can neither be changed nor retracted later.
 
 A useful side-effect: a pinned wall-clock turns into a *logical
 clock* automatically. Bind `datahike.tools/get-date` to a constant

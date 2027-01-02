@@ -214,7 +214,6 @@
 (deftest every-form-of-transaction-data-names-attributes-alike
   (let [db (d/db-with (empty-db :write) schema)
         db (d/db-with db [{:name "Alice" :age 10}])
-        [alice] (map :e (d/datoms db :avet :name "Alice"))
         types (fn [db] (map :v (d/datoms db :eavt :name :db/valueType)))]
     (testing "a system entity as a value is stored by its id"
       (let [as-map  (d/db-with db [{:db/ident :x :db/valueType :db.type/long :db/cardinality :db.cardinality/one}])
@@ -229,10 +228,6 @@
     (testing "a value that is no type is refused in both modes"
       (doseq [db [db (empty-db :read)] wrong [:db.type/foo :db/doc]]
         (is (= :transact/schema (error #(d/db-with db [{:db/ident :y :db/valueType wrong :db/cardinality :db.cardinality/one}]))))))
-    (testing "a datom with the name of its attribute"
-      (let [tx (inc (:max-tx db))]
-        (is (= [] (vec (d/datoms (d/db-with db [(dd/datom alice :name "Alice" tx false)]) :aevt :name))))
-        (is (= #{"Alicia"} (set (map :v (d/datoms (d/db-with db [(dd/datom alice :name "Alicia" tx true)]) :aevt :name)))))))
     (testing "an id that is no attribute"
       (is (thrown-with-msg? Throwable #"Bad entity attribute 17" (d/db-with db [[:db/add -1 17 "x"]]))))
     (testing "transaction metadata has no reverse attributes"

@@ -61,17 +61,16 @@
         (finally
           (alter-var-root #'dt/get-date (constantly orig)))))))
 
-(deftest user-provided-txInstant-still-wins
-  (testing ":tx-meta {:db/txInstant <date>} still overrides the allocator default, even with a back-dated value"
-    (let [conn (fresh-conn)
-          past #inst "2024-06-01T00:00:00.000-00:00"]
-      (d/transact conn [{:db/ident :x :db/valueType :db.type/long
-                         :db/cardinality :db.cardinality/one}])
-      (d/transact conn {:tx-meta {:db/txInstant past}
-                        :tx-data [{:x 1}]})
-      (let [last-data-tx-inst (last (tx-instants conn))]
-        (is (= past last-data-tx-inst)
-            "user override flows through unchanged — historical-import / SCD2 test patterns preserved")))))
+(deftest a-time-given-in-tx-meta-wins
+  (let [conn (fresh-conn)
+        later #inst "2100-06-01T00:00:00.000-00:00"]
+    (d/transact conn [{:db/ident :x :db/valueType :db.type/long
+                       :db/cardinality :db.cardinality/one}])
+    (d/transact conn {:tx-meta {:db/txInstant later} :tx-data [{:x 1}]})
+    (is (= later (last (tx-instants conn))))
+    (d/transact conn [{:x 2}])
+    (is (= (inc (.getTime later)) (.getTime ^Date (last (tx-instants conn))))
+        "the next transaction is later still")))
 
 (deftest next-tx-instant-is-dynamic-overridable
   (testing "next-tx-instant is ^:dynamic — a future caller can swap in an entirely custom allocator (e.g., HLC) without changing the call site"

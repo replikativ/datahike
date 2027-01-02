@@ -409,11 +409,11 @@
 (deftest scd2-closes-system-to-on-old-row
   (let [conn (fresh-conn)]
     (register-vt-index! conn)
-    (d/transact conn {:tx-meta {:db/txInstant #inst "2024-06-01T00:00:00Z"
-                                :db.valid/from #inst "2024-01-01"}
+    (d/transact conn {:tx-meta {:db/txInstant #inst "2100-06-01T00:00:00Z"
+                                :db.valid/from #inst "2100-01-01"}
                       :tx-data [{:emp/name "Bob" :emp/salary 100000}]})
-    (d/transact conn {:tx-meta {:db/txInstant #inst "2024-08-01T00:00:00Z"
-                                :db.valid/from #inst "2024-07-01"}
+    (d/transact conn {:tx-meta {:db/txInstant #inst "2100-08-01T00:00:00Z"
+                                :db.valid/from #inst "2100-07-01"}
                       :tx-data [{:emp/name "Bob" :emp/salary 110000}]})
     (let [idx (-> (d/db conn) :secondary-indices :idx/employees)
           ds (index-dataset conn :idx/employees)
@@ -428,11 +428,11 @@
       ;; The superseded row therefore keeps its original valid window and only
       ;; its `_system_to` closes; the corrected history is a NEW row. Closing
       ;; both windows on the original, as this used to, leaves no row saying
-      ;; "on 2024-07-01 we believed 100000 was valid indefinitely" — so
-      ;; `FOR SYSTEM_TIME AS OF 2024-07-01` would answer with knowledge that
-      ;; did not exist until 2024-08-01, which is the one thing a system axis
+      ;; "on 2100-07-01 we believed 100000 was valid indefinitely" — so
+      ;; `FOR SYSTEM_TIME AS OF 2100-07-01` would answer with knowledge that
+      ;; did not exist until 2100-08-01, which is the one thing a system axis
       ;; exists to prevent.
-      (let [tx2-instant (* 1000 (.getTime #inst "2024-08-01T00:00:00Z"))
+      (let [tx2-instant (* 1000 (.getTime #inst "2100-08-01T00:00:00Z"))
             sys-open?   #(= Long/MAX_VALUE (:_system_to %))
             preserved   (first (remove sys-open? rows))
             current     (first (filter #(and (sys-open? %)
@@ -464,12 +464,12 @@
       (testing "native valid-at selects the current system belief before matching"
         (is (.isEmpty
              (sec/search-with-vt
-              (d/valid-at (d/db conn) #inst "2024-09-01")
+              (d/valid-at (d/db conn) #inst "2100-09-01")
               idx {:where [[:= :salary 100000]]} nil))
             "the preserved pre-correction row is system-closed")
         (is (not (.isEmpty
                   (sec/search-with-vt
-                   (d/valid-at (d/db conn) #inst "2024-09-01")
+                   (d/valid-at (d/db conn) #inst "2100-09-01")
                    idx {:where [[:= :salary 110000]]} nil))))))))
 
 ;; ============================================================================
@@ -667,16 +667,6 @@
       (is (m/import-db target dump) "the dump holds what its import stores")
       (is (= [5] (d/q '[:find [?t ...] :where [?e :name "a"] [?e :tag ?t]] @target)))
       (finally (d/release conn) (d/release target)))))
-
-(deftest a-recorded-retraction-stays
-  (testing "datoms that carry another transaction's id are stored as given"
-    (with-bob
-      (fn [conn bob t1]
-        (d/transact conn [{:emp/name "Eve" :emp/salary 1}])
-        (let [tx (inc t1)
-              db (:db-after (d/transact conn [(dd/datom bob (d/entid @conn :emp/salary) 50000 tx false)
-                                              (dd/datom bob (d/entid @conn :emp/salary) 50000 tx true)]))]
-          (is (contains? (set (salary-history db bob)) [50000 tx false])))))))
 
 (deftest a-history-cutoff-keeps-the-restated-value
   (testing "the cutoff removes the first assertion; the second is the current

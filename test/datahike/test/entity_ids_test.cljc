@@ -5,8 +5,7 @@
                :clj [clojure.test :as t :refer [is deftest testing]])
             [datahike.api :as d]
             [datahike.constants :as c]
-            [datahike.db :as db]
-            [datahike.db.ids :as ids]))
+            [datahike.db :as db]))
 
 (def ^:private schema
   {:k {:db/unique :db.unique/identity}
@@ -33,13 +32,6 @@
       (let [taken (into #{} (map :e) (d/datoms db :eavt))
             e (get (:tempids (d/with db [[:db/add "next" :x 4]])) "next")]
         (is (not (contains? taken e)))))))
-
-(deftest a-recorded-transaction-id-stays-taken
-  (let [base (db/empty-db schema)
-        tx (ids/t->tx 7)
-        db (d/db-with base [[:db/add c/user0 :x 1 tx]])]
-    (is (= [tx] (map :tx (d/datoms db :aevt :x))))
-    (is (< tx (:max-tx (d/db-with db [{:x 2}]))))))
 
 (deftest schema-from-any-form-of-transaction-data-gets-a-schema-id
   (let [ops [[:db/add "s" :db/ident :s]
