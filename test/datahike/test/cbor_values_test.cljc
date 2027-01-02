@@ -6,6 +6,7 @@
             [clojure.test :refer [deftest is]]
             [datahike.cbor.elements :as elements]
             [datahike.cbor.nodes :as nodes]
+            [datahike.datom :as dd]
             [datahike.time :as time]
             #?(:cljs [fress.impl.bigdec :as fbd])))
 
@@ -44,6 +45,24 @@
     (is (= bytes (hex encoded)) (str value))
     (is (= value (boring/decode encoded opts)) (str value))))
 
+(deftest datoms-are-columns-of-differences
+  (let [e0 17592186044500, t0 13194139533315
+        fields (juxt :e :a :v :tx :added)
+        datoms [(dd/datom e0 2048 "Ada" t0 true)
+                (dd/datom e0 2049 1.5 (+ t0 2) true)
+                (dd/datom (+ e0 1) 2048 "Bob" (+ t0 1) false)
+                (dd/datom (+ e0 1) 2049 2.0 (+ t0 1) true)
+                (dd/datom 3 2050 [1.0 1] t0 true)]
+        floats #?(:clj nil :cljs (atom {2049 true 2050 #{0}}))
+        columns (nodes/datoms->columns datoms (elements/stored-value floats))]
+    (is (= [[e0 0 1 0 (- 3 e0 1)] [2048 1 -1 1 1] [(* 2 t0) 4 -1 -1 -2]]
+           (mapv columns [0 1 3])))
+    (is (= "8563416461fb3ff800000000000063426f62fb400000000000000082fb3ff000000000000001"
+           (hex (boring/encode (columns 2) opts)))
+        "a double is written as one, also if it is integral")
+    (is (= (map fields datoms)
+           (map fields (nodes/columns->datoms (boring/decode (boring/encode columns opts) opts)))))))
+
 (defn- refusal [form]
   (try (boring/decode (boring/encode form {:stringref false}) opts)
        (catch #?(:clj Throwable :cljs :default) e (:type (ex-data e)))))
@@ -59,8 +78,9 @@
 
 (deftest damaged-nodes-are-refused
   (let [opts   {:registry (nodes/install (boring/tag-registry) {:default-bf 8})}
-        row    [1 :name "Ada" 536870913]
-        leaf   {:branching-factor 8 :datoms [row]}
+        datom  [1 2048 "Ada" 26388279066626]
+        columns (fn [& datoms] (apply mapv vector datoms))
+        leaf   {:branching-factor 8 :datoms (columns datom)}
         branch (assoc leaf :level 1 :subtree-count 1 :addresses [(random-uuid)])
         read   (fn [frame-name blob]
                  (try (boring/decode (boring/encode (bdata/tagged-value 27 [frame-name blob])) opts)
@@ -69,10 +89,12 @@
             :let [refused #(is (= :datahike.cbor/invalid-node (read frame-name %)) (pr-str %))]]
       (is (not (keyword? (read frame-name blob))) "as written")
       (refused (dissoc blob :datoms))
-      (refused (assoc blob :datoms []))
-      (doseq [bad [(conj row false) (pop row) (assoc row 0 "1") (assoc row 1 nil) (assoc row 2 nil)
-                   (assoc row 3 nil) {}]]
-        (refused (assoc blob :datoms [bad]))))
+      (doseq [bad [[] [[] [] [] []] {} (pop (columns datom)) (conj (columns datom) [true])
+                   (update (columns datom) 1 pop) (assoc (columns datom) 2 "A")
+                   (columns (assoc datom 0 "1")) (columns (assoc datom 1 nil)) (columns (assoc datom 1 :name))
+                   (columns (assoc datom 2 nil)) (columns (assoc datom 3 nil))
+                   (columns (assoc datom 0 -1)) (columns datom (assoc datom 1 -2049)) (columns (assoc datom 3 -3))]]
+        (refused (assoc blob :datoms bad))))
     (doseq [bad [(dissoc branch :addresses) (assoc branch :addresses []) (assoc branch :addresses [nil])
                  (dissoc branch :level)]]
       (is (= :datahike.cbor/invalid-node (read nodes/branch-name bad)) (pr-str bad)))))

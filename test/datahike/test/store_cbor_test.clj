@@ -127,13 +127,13 @@
   [^Date d]
   (data/tagged-value 1001 {1 (quot (.getTime d) 1000) -3 (rem (.getTime d) 1000)}))
 
-(deftest a-reader-without-our-handlers-finds-rows
+(deftest a-reader-without-our-handlers-finds-datoms
   (let [cfg (config)]
     (d/create-database cfg)
     (with-conn [conn cfg]
       (d/transact conn [{:db/ident :n :db/valueType :db.type/long :db/cardinality :db.cardinality/one}])
       (d/transact conn (mapv (fn [n] {:n n}) (range 2000)))
-      ;; a checkpoint that leaves no change in a root, so that all rows are in leaves
+      ;; a checkpoint that leaves no change in a root, so that all datoms are in leaves
       (with-redefs [delta/max-commits 1, delta/checkpoint-buffers (constantly {:root-buffer 0 :branch-buffer 0})]
         (d/transact conn [[:db/retract (:e (first (d/datoms @conn :eavt))) :n]
                           [:db/retractEntity (:e (nth (d/datoms @conn :aevt :n) 7))]]))
@@ -147,10 +147,13 @@
                             (map #(k/get store % nil {:sync? true}))
                             (filter #(and (data/unknown-record? %)
                                           (= "datahike.index/Leaf" (data/frame-name %)))))
-                rows (into #{} (mapcat :datoms) leaves)]
+                sums (fn [column] (rest (reductions + 0 column)))
+                found (into #{}
+                            (mapcat (fn [{[es as vs ts] :datoms}]
+                                      (map (fn [e a v t] [e a v (quot t 2) (even? t)]) (sums es) (sums as) vs (sums ts))))
+                            leaves)]
             (is (seq leaves))
-            (is (every? #(= 4 (count %)) rows))
-            (is (every? (set (map (fn [[e a v t]] [e a v (abs t) (pos? t)]) rows))
+            (is (every? found
                         (map (fn [d] (update d 2 #(if (inst? %) (extended-time %) %))) expected))))
           (finally (ks/release-store (:store cfg) store {:sync? true})))))
     (d/delete-database cfg)))

@@ -49,6 +49,7 @@
             [datahike.index.interface :as di]
             [datahike.gc-roots :as roots]
             [datahike.writing :as dwriting]
+            [datahike.cbor.elements :as elements]
             [datahike.migrate.cbor :as mcbor]
             [datahike.migrate.ids :as ids]
             [datahike.migrate.init :as init]
@@ -3680,6 +3681,7 @@
                     ;; ---- the schema-derived fields, from the dump's own datoms ----
                     sfields  (init/schema-from-records db0 (:schema-recs state))
                     rschema  (:rschema sfields)
+                    _        (elements/note-floats! own-store (:schema sfields) (:ident-ref-map sfields))
                     index-config (assoc (:index-config config)
                                         :indexed (into #{} (map (:ident-ref-map sfields)) (:db/index rschema))
                                         :sync? build-sync?
