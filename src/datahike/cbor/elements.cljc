@@ -12,20 +12,69 @@
 
 (def ^:const datom-name "datahike.datom/Datom")
 
+(def ^:const floats-key "Where a store has the cell of `stored-value`." ::floats)
+
+(defn stored-value
+  "A function of an attribute's id and a value, which gives what a store holds of it.
+
+   JavaScript writes the double 1.0 as the integer 1, and a JVM would read a long.
+   `floats` is an atom with the attributes whose values are floating-point numbers,
+   see `note-floats!`. The JVM needs none."
+  [floats]
+  #?(:clj  (fn [_ v] v)
+     :cljs (if (nil? floats)
+             (fn [_ v] v)
+             (letfn [(mark [x] (if (number? x) (bdata/float64 x) x))]
+               (fn [a v]
+                 (let [slots (get @floats a)]
+                   (cond (nil? slots) v
+                         (true? slots) (mark v)
+                         (vector? v) (into [] (map-indexed (fn [i x] (if (slots i) (mark x) x))) v)
+                         :else v)))))))
+
+(defn- float-slots
+  "`true` if the values of the attribute are floating-point numbers, or for a tuple a
+   predicate of the slots that hold them, or nil."
+  [db-schema ident]
+  (let [float?  #{:db.type/double :db.type/float}
+        {:db/keys [valueType tupleType tupleTypes tupleAttrs]} (get db-schema ident)
+        types   (or tupleTypes (map #(:db/valueType (get db-schema %)) tupleAttrs))]
+    (cond (float? valueType) true
+          (float? tupleType) (constantly true)
+          :else (not-empty (into #{} (keep-indexed (fn [i t] (when (float? t) i))) types)))))
+
+(defn note-floats!
+  "Has `store` write the floating-point numbers of a database as such, which has
+   `db-schema` and the attribute ids `ident->id`."
+  [store db-schema ident->id]
+  #?(:clj  nil
+     :cljs (when-let [floats (floats-key store)]
+             (when-not (identical? db-schema (::schema (meta @floats)))
+               (reset! floats
+                       (with-meta (into {} (for [[ident entry] db-schema
+                                                 :when (and (keyword? ident) (map? entry))
+                                                 :let [slots (float-slots db-schema ident)
+                                                       id (get ident->id ident)]
+                                                 :when (and slots id)]
+                                             [id slots]))
+                         {::schema db-schema}))))))
+
 (defn install-element-handlers
-  "Datom write + read. Returns a NEW registry.
+  "Datom write + read. Returns a NEW registry. `stored-value` is that function.
 
   `register-tag 27` supplies the WRITE side (a Datom is a deftype, so boring
   does not emit it natively the way it does a defrecord); `register-record`
   supplies the READ side, keyed by the same name. The `nil` read-fn on
   `register-tag` is deliberate — passing one would replace boring's built-in
   tag-27 dispatch wholesale, and that dispatch is what looks the name up."
-  [reg]
-  (-> reg
-      (boring/register-tag 27 #?(:clj Datom :cljs dd/Datom)
-                           (fn [d] [datom-name (vec (seq d))])
-                           nil)
-      (boring/register-record datom-name dd/datom-from-reader)))
+  ([reg] (install-element-handlers reg (stored-value nil)))
+  ([reg stored-value]
+   (-> reg
+       (boring/register-tag 27 #?(:clj Datom :cljs dd/Datom)
+                            (fn [d] [datom-name (let [[_ a v :as fields] (vec (seq d))]
+                                                  (assoc fields 2 (stored-value a v)))])
+                            nil)
+       (boring/register-record datom-name dd/datom-from-reader))))
 
 (defn- invalid [what form]
   (throw (ex-info (str "The stored form of " what " is damaged or not one Datahike writes.")

@@ -2,6 +2,7 @@
   "Manage all state changes and access to state of durable store."
   (:require #?(:cljs [is.simm.partial-cps.async :as pa :include-macros true])
             [datahike.connections :refer [invalidate-store-connections! closing]]
+            [datahike.cbor.elements :as elements]
             [datahike.commit-delta :as delta]
             [datahike.constants :as c]
             [datahike.db :as db]
@@ -1303,7 +1304,8 @@
     (async+sync sync? *default-sync-translation*
                 (go-try-
                  (try
-                   (let [[db writes] (if (durable-trees? config)
+                   (let [_ (elements/note-floats! store (:schema db) (:ident-ref-map db))
+                         [db writes] (if (durable-trees? config)
                                        (dt/delivered! (<?- (flush-indexes db opts copies? sync?))
                                                       {:op :commit/flush})
                                        [db nil])

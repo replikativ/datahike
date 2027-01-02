@@ -390,6 +390,34 @@
                (<! (d/delete-database cfg))))
            (done))))
 
+(deftest-async doubles-are-stored-as-doubles
+  ;; JavaScript cannot tell 7.0 from 7. A JVM that opens the store can.
+  (let [dir (tmp-dir)
+        cfg {:store {:backend :file :path dir :id (random-uuid)
+                     :config {:encoding {:compressor {:type :none}}}}
+             :keep-history? true}
+        stored? (fn [x]
+                  (let [bytes (js/Buffer.alloc 9)]
+                    (aset bytes 0 0xfb)
+                    (.writeDoubleBE bytes x 1)
+                    (boolean (some #(.includes (fs.readFileSync (path.join dir %)) bytes)
+                                   (filter #(str/ends-with? % ".ksv") (fs.readdirSync dir #js {:recursive true}))))))
+        one {:db/cardinality :db.cardinality/one}]
+    (<! (d/create-database cfg))
+    (try
+      (let [conn (d/connect cfg)]
+        (doseq [tx [[(assoc one :db/ident :x :db/valueType :db.type/double)
+                     (assoc one :db/ident :n :db/valueType :db.type/long)
+                     (assoc one :db/ident :t :db/valueType :db.type/tuple :db/tupleTypes [:db.type/double :db.type/long])
+                     {:db/id 17592186044500 :x 7 :n 8 :t [9 10]}]
+                    ;; its type comes with the same transaction
+                    [(assoc one :db/ident :y :db/valueType :db.type/double) {:y 11}]]]
+          (is (:db-after (<! (d/transact! conn tx)))))
+        (is (= [true false true false true] (map stored? [7 8 9 10 11])))
+        (is (= {:x 7 :n 8 :t [9 10]} (d/pull @conn [:x :n :t] 17592186044500)))
+        (d/release conn true))
+      (finally (<! (d/delete-database cfg))))))
+
 (deftest byte-arrays-are-stored-as-uint8-test
   (async done
          (go

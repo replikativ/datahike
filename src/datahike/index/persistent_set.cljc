@@ -17,6 +17,7 @@
             [datahike.datom :as dd :refer [index-type->cmp-quick]]
             [boring.core :as boring]
             [org.replikativ.persistent-sorted-set.impl.nodes :as pss-nodes]
+            [datahike.cbor.elements :as elements]
             [datahike.cbor.nodes :as cbor-nodes]
             [datahike.commit-delta :as delta]
             [datahike.constants :refer [tx0 txmax]]
@@ -937,10 +938,12 @@
       ;; them is released. The global registry is for a peer on the wire. An atom is
       ;; the cljc write-once cell (cljs has no promise).
       (let [storage-cell (atom nil)
+            floats   (atom {})
             registry (cbor-nodes/install
                       (boring/tag-registry)
                       {:resolve-storage (fn [_] @storage-cell)
                        :resolve-cmp     (fn [m] (index-type->cmp-quick (:index-type m) false))
+                       :floats          floats
                        :default-bf      bf})
             _       (when-not (contains? #{nil :BoringSerializer} (:default-serializer store))
                       (throw (ex-info "The store does not write CBOR; its backend ignores [:config :encoding :serializer]."
@@ -951,6 +954,7 @@
         (reset! storage-cell storage)
         (assoc store :storage storage :datahike/store-id store-id
                :datahike/branching-factor bf :datahike/diff-buf-size dbs
+               elements/floats-key floats
                delta/states-key (delta/new-states))))))
 
 (defmethod di/root-count-known? :datahike.index/persistent-set [_index-name pset]
