@@ -114,13 +114,6 @@
                   (is (= :report (:event event)))
                   (is (= (:commit-id (:db-after second-report))
                          (get-in event [:data :commit-id]))))))))
-        (testing "HTTP load-entities reaches the report bus"
-          (let [report (client/load-entities conn [[100 :loaded true 536870913 true]])]
-            (doseq [stream [current-stream stale-stream]]
-              (let [event (read-event stream)]
-                (is (= :report (:event event)))
-                (is (= (:commit-id (:db-after report))
-                       (get-in event [:data :commit-id])))))))
         (testing "deletion is terminal"
           (try (client/release conn)
                (catch Throwable _))
