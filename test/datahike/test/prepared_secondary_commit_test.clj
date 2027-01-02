@@ -4,7 +4,6 @@
             [datahike.api :as d]
             [datahike.db.utils :as dbu]
             [datahike.index.secondary :as sec]
-            [datahike.online-gc :as online-gc]
             [datahike.versioning :as dv]
             [datahike.writing :as writing]
             [konserve.core :as k]))
@@ -595,23 +594,6 @@
         (is (= :test/async-pre-head (:type (ex-data result))))
         (is (= [:prepare :abort] (mapv first @events)))
         (is (= :test/async-pre-head (second (last @events)))))
-      (finally
-        (cleanup f)))))
-
-(deftest post-head-online-gc-failure-does-not-reject-the-commit
-  (let [{:keys [connection] :as f} (fixture)]
-    (try
-      (let [events (atom [])
-            before (d/db connection)
-            {:keys [db]} (fake-db before events nil)
-            db (assoc-in db [:config :online-gc :enabled?] true)
-            failure (ex-info "forced online GC failure"
-                             {:type :test/online-gc-failure})
-            committed (with-redefs [online-gc/online-gc!
-                                    (fn [& _] (delivered failure))]
-                        (writing/commit! db #{} true))]
-        (is (dbu/db? committed))
-        (is (= [:prepare :publish] (mapv first @events))))
       (finally
         (cleanup f)))))
 

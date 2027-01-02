@@ -232,8 +232,7 @@
 (deftest force-branch-and-connect-only-keys
   (let [dir (fresh-dir "force")
         id (random-uuid)
-        cfg (assoc (config dir id {:password secret})
-                   :allow-unsafe-config false)]
+        cfg (config dir id {:password secret})]
     (d/create-database (assoc cfg :remote-peer {:backend :datahike-server
                                                 :url "http://localhost:1"
                                                 :token secret}))
@@ -254,10 +253,6 @@
             (is (not (contains-secret? r)))
             (is (not (contains? (:config r) :writer))))))
       (d/release conn))
-    (testing "an explicit :allow-unsafe-config false still reconnects"
-      (let [conn (d/connect cfg)]
-        (is (= 1 (count (d/q '[:find ?e :where [?e :name _]] @conn))))
-        (d/release conn)))
     (d/delete-database cfg)))
 
 (deftest a-checkpoint-record-is-written-clean

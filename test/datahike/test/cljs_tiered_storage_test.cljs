@@ -139,8 +139,7 @@
                 store (:store src)
                 address (.-address (:aevt src))
                 storage (:storage store)
-                state #(mapv (fn [key] (deref (get storage key)))
-                             [:pending-writes :freed-addresses :freed-set])
+                state #(deref (:pending-writes storage))
                 before (state)]
             (is (some? address))
             (<! (k/dissoc (:frontend-store store) address opts))
@@ -204,8 +203,7 @@
           (let [db @(:wrapped-atom conn)
                 store (:store db)
                 address (.-address (:aevt db))
-                state #(mapv (fn [k] (deref (get (:storage store) k)))
-                             [:pending-writes :freed-addresses :freed-set])
+                state #(deref (:pending-writes (:storage store)))
                 before (state)]
             (is (some? address))
             ;; A fused root already lives inside the branch record.
@@ -343,7 +341,7 @@
                                       (intercept-flush started gate calls)))
             db @(:wrapped-atom conn)
             storage (get-in db [:store :storage])
-            state #(mapv (fn [k] (deref (get storage k))) [:pending-writes :freed-addresses :freed-set])
+            state #(deref (:pending-writes storage))
             before (state)
             max-commits delta/max-commits
             checkpoint-buffers delta/checkpoint-buffers]

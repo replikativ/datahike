@@ -1124,34 +1124,7 @@
         (is (thrown-with-msg? clojure.lang.ExceptionInfo
                               #"must be :shared or :exclusive"
                               (connect-as-separate-process c))
-            (str ":writer-ownership " (pr-str v))))))
-
-  (testing "the experimental :streaming? option remains a validated compatibility alias"
-    (doseq [[legacy ownership] [[false :shared] [true :exclusive]]]
-      (is (= {:backend :self :writer-ownership ownership}
-             (dc/normalize-writer-config {:backend :self :streaming? legacy})))))
-
-  (testing "conflicting old and new options fail instead of guessing"
-    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"conflicting"
-                          (dc/normalize-writer-config {:backend :self
-                                                       :streaming? true
-                                                       :writer-ownership :shared}))))
-
-  (testing "an explicit legacy nil, which is not reachable through connect —
-            `remove-nils` in config loading strips it, so the documented default
-            correctly applies there — is still rejected by direct create-writer"
-    (let [c (cfg "nil-streaming" nil)]
-      (fresh-db! c)
-      (let [{:keys [conn] :as p} (connect-as-separate-process
-                                  (assoc c :writer {:backend :self :streaming? nil}))]
-        (try
-          (is (= :shared (w/writer-ownership (:writer @(:wrapped-atom conn))))
-              "connect strips the nil and takes the default")
-          (is (thrown-with-msg? clojure.lang.ExceptionInfo
-                                #"must be true or false"
-                                (w/create-writer {:backend :self :streaming? nil} conn))
-              "create-writer itself does not accept it")
-          (finally (release-separate-process p)))))))
+            (str ":writer-ownership " (pr-str v)))))))
 
 (deftest writer-ownership-is-not-part-of-the-stored-config-contract
   (testing "a database CREATED with exclusive ownership can be connected without
@@ -1166,19 +1139,7 @@
               "the connect config wins")
           (d/transact conn [{:db/id -1 :name "x"}])
           (is (= 1 (count (d/datoms @conn :aevt :name))))
-          (finally (release-separate-process p))))))
-
-  (testing "and the stored/connect comparison ignores ownership and the legacy alias. NOTE: connector's
-            'if we connect to remote allow writer to be different' test compares
-            dc/self-writer against the WHOLE config, so it is always false and
-            :writer is dropped from both sides — writer consistency is not
-            enforced at all today (fixing that is its own change). Rebinding
-            self-writer takes the branch that the eventual fix will take, and
-            pins that runtime writer choices must not make the pair mismatch there."
-    (let [conf   {:branch :main :writer {:backend :self :writer-ownership :exclusive}}
-          stored {:branch :main :writer {:backend :self :streaming? false}}]
-      (with-redefs [dc/self-writer conf]
-        (is (nil? (dcon/ensure-stored-config-consistency conf stored)))))))
+          (finally (release-separate-process p)))))))
 
 (deftest a-fatal-error-does-not-strand-queued-retries
   (testing "a head conflict racing a fatal error answers the invocations sitting

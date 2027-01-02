@@ -151,16 +151,19 @@
          (is (empty? (d/datoms (d/as-of db (dec (:max-tx db))) :eavt 17592186051000)))
          (is (= [[4]] (mapv (comp vec :v) (d/datoms (d/as-of db (:max-tx db)) :eavt 17592186051000))))))))
 
+(defn- with-backfill [db tx]
+  (:db-after (d/with db {:tx-data tx :tx-options {:allow-index-backfill? true}})))
+
 (deftest an-attribute-that-loses-and-regains-its-index
   (testing "a value written after the index went away in the same transaction leaves
             nothing of the one it replaced behind"
-    (let [db (reduce d/db-with (db/empty-db nil {:keep-history? true :schema-flexibility :write :allow-index-backfill? true})
+    (let [db (reduce d/db-with (db/empty-db nil {:keep-history? true :schema-flexibility :write})
                      [schema
                       [[:db/add 17592186051000 :age 30] [:db/add 17592186051001 :age 5]]
                       [[:db/add [:db/ident :age] :db/index false] [:db/add 17592186051000 :age 31]]])
           a (d/entid db :age)
           ages (fn [db index] (into [] (comp (filter #(= a (:a %))) (map (juxt :v dd/datom-added))) (seq (get db index))))
-          again (d/db-with db [[:db/add [:db/ident :age] :db/index true]])]
+          again (with-backfill db [[:db/add [:db/ident :age] :db/index true]])]
       (is (= [] (ages db :avet)))
       (is (= [[5 true] [31 true]] (ages again :avet)))
       (is (= [[30 true] [30 false]] (ages again :temporal-avet)))
@@ -169,12 +172,12 @@
 (deftest an-index-that-goes-and-comes-back-in-one-transaction
   (doseq [back [[:db/index true] [:db/unique :db.unique/value]]]
     (testing (str back)
-      (let [db (reduce d/db-with (db/empty-db nil {:keep-history? true :schema-flexibility :write :allow-index-backfill? true})
+      (let [db (reduce d/db-with (db/empty-db nil {:keep-history? true :schema-flexibility :write})
                        [schema [[:db/add 17592186051000 :age 30] [:db/add 17592186051001 :age 31]]])
             a (d/entid db :age)
-            change (fn [v] (d/db-with db [[:db/add [:db/ident :age] :db/index false]
-                                          [:db/add 17592186051000 :age v]
-                                          (into [:db/add [:db/ident :age]] back)]))
+            change (fn [v] (with-backfill db [[:db/add [:db/ident :age] :db/index false]
+                                              [:db/add 17592186051000 :age v]
+                                              (into [:db/add [:db/ident :age]] back)]))
             ages (fn [db index] (into [] (comp (filter #(= a (:a %))) (map (juxt :e :v dd/datom-added))) (seq (get db index))))]
         (is (= [[17592186051001 31 true] [17592186051000 32 true]] (ages (change 32) :avet)))
         (is (= [[17592186051000 30 true] [17592186051000 30 false]] (ages (change 32) :temporal-avet)))

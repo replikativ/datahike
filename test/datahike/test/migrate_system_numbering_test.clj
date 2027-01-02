@@ -208,8 +208,8 @@
               one (dbi/-ref-for @conn :db.cardinality/one)]
           ;; the source entity's id IS the value-type id
           @(dw/load-entities conn [[string :db/ident :probe/name t1 true]
-                                  [string :db/valueType string t1 true]
-                                  [string :db/cardinality one t1 true]])
+                                   [string :db/valueType string t1 true]
+                                   [string :db/cardinality one t1 true]])
           (is (= :db.type/string (get-in (d/schema @conn) [:probe/name :db/valueType])))
           (d/transact conn [{:probe/name "x"}])
           (is (= #{["x"]} (d/q '[:find ?n :where [_ :probe/name ?n]] @conn))))

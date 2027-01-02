@@ -770,8 +770,7 @@
              :keep-history?      false
              :schema-flexibility :write}
         conn (utils/setup-db cfg)]
-    (is (= #{:datahike/version :datahike/id :datahike/created-at :konserve/version :persistent.set/version :datahike/commit-id
-             :datahike/index-counts}
+    (is (= #{:datahike/version :datahike/id :datahike/created-at :konserve/version :persistent.set/version :datahike/commit-id}
            (-> @conn :meta keys set)))
     (d/release conn)))
 

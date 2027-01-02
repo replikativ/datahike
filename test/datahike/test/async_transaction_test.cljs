@@ -175,8 +175,7 @@
   (let [src (fixture true)
         req (request [[:db/add 17592186050017 :score 42]])]
     (doseq [[db args expected]
-            [[(assoc-in src [:config :online-gc :enabled?] true) req :online-gc]
-             [(assoc src :secondary-index-keys {:missing {}}) req :secondary-index]
+            [[(assoc src :secondary-index-keys {:missing {}}) req :secondary-index]
              [src (request [[:db/add 17592186050017 :db.entity/preds 'example/check]]) :entity-spec]
              [src (request [[:db.ensure/preds 17592186050017 :constraint ['example/check]]]) :db.ensure/preds]
              [src (request [{:db/ident :guard :db.entity/preds ['example/check]}]) :entity-spec]

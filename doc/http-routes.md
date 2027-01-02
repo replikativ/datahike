@@ -417,7 +417,7 @@ Two rules that follow from sharing:
 
 A `:datahike-server` writer sends `create-database`, `delete-database` and
 `transact!` to your service. Other writer-side operations
-(`load-entities`, `merge-db!`, `gc-storage!`, `publish-built-db!`) are not
+(`merge-db!`, `gc-storage!`, `publish-built-db!`) are not
 available over this writer; a client calling them gets an error naming the
 operation and the writer stays usable. Run those where the writer runs — in
 your service — or give that client a `:self` writer.

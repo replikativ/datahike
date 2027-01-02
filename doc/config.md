@@ -400,7 +400,7 @@ Three further knobs, all optional:
 | `:head-conflict-backoff-ms` | 25 | Base for the jittered exponential backoff between retries. |
 | `:max-batch` | 64 | Upper bound on transactions chained into one commit. 1 to 1024 for a shared writer. |
 
-Only `transact!` and `load-entities` are retried. Anything that merges branches
+Only transactions are retried. Anything that merges branches
 carries a conflict that belongs to the caller, and re-running it against a head
 that moved would silently change what the merge means.
 

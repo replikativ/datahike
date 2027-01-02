@@ -251,19 +251,20 @@
 (deftest a-refused-reuse-gives-its-lease-back
   (let [registry (atom {})
         store-id (random-uuid)
-        cfg (config store-id)
-        ;; Passes the stored-config check, differs from the live connection.
-        other (assoc cfg :allow-unsafe-config true)
+        cfg (assoc (config store-id) :writer {:backend :self :writer-ownership :exclusive})
+        ;; Could open the store by itself, but asks for more than the writer of
+        ;; the live connection does.
+        other (assoc (config store-id) :writer {:backend :self :require-fencing :process})
         conn-id [store-id :main]]
     (binding [connections/*connections* registry]
       (d/create-database cfg)
       (try
         (let [conn (d/connect cfg)]
-          (is (thrown-with-msg? Exception #"does not match existing connections"
+          (is (thrown-with-msg? Exception #":require-fencing needs"
                                 (d/connect other))
               "found in the registry")
           (is (= 1 (get-in @registry [conn-id :count])))
-          (is (thrown-with-msg? Exception #"does not match existing connections"
+          (is (thrown-with-msg? Exception #":require-fencing needs"
                                 (connect-missing-the-registry other))
               "met at publication")
           (is (= 1 (get-in @registry [conn-id :count])))

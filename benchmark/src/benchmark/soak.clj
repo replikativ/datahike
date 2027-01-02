@@ -9,8 +9,8 @@
      :oltp    pipelined transact! (upserts/inserts/retracts) vs a model map;
               background concurrent mark-and-sweep GC on; periodic cold-reopen
               equivalence; final full-index equality.
-     :bulk    repeated bulk-import waves (the bett/dbpedia shape) with online
-              freed-tracking GC; asserts store containment relative to live
+     :bulk    repeated bulk-import waves (the bett/dbpedia shape) with
+              background GC; asserts store containment relative to live
               size and import-throughput stability (drift detector).
      :branchy periodic branch!/diverge/verify/delete cycles under writes with
               background GC; asserts branch isolation warm+cold.
@@ -145,10 +145,11 @@
         (try (d/release @conn) (catch Throwable _))))))
 
 (defn bulk-scenario []
-  (let [cfg  (mk-cfg "bulk" {:online-gc {:enabled? true :grace-period-ms 1000}})
+  (let [cfg  (mk-cfg "bulk" {})
         conn (fresh! cfg)
         wave-times (atom [])
-        base (atom 0)]
+        base (atom 0)
+        stop-gc (gc/start-background-gc! conn {:interval-ms 20000 :grace-ms 5000})]
     (try
       (while (running?)
         (let [t0 (System/nanoTime)]
@@ -170,7 +171,7 @@
               (fail! :bulk :throughput-drift {:waves (mapv #(format "%.1f" %) ts)})))
           (report! :bulk {:entities @base :waves (count @wave-times)
                           :last-wave-s (format "%.1f" (peek @wave-times))})))
-      (finally (try (d/release conn) (catch Throwable _))))))
+      (finally (stop-gc) (try (d/release conn) (catch Throwable _))))))
 
 (defn branchy-scenario []
   (let [cfg  (mk-cfg "branchy" {:keep-history? true})

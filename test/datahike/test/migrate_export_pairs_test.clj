@@ -36,10 +36,10 @@
   (let [conn (utils/setup-db (mem-cfg))]
     (d/transact conn schema)
     @(dw/load-entities conn (vec (for [[i ops] (map-indexed vector transactions)
-                                      :let [t (+ 5001 i)]
-                                      rec (cons [t :db/txInstant (java.util.Date. (long (* 1000 (inc i)))) t true]
-                                                (for [[a v added] ops] [1001 a v t added]))]
-                                  rec)))
+                                       :let [t (+ 5001 i)]
+                                       rec (cons [t :db/txInstant (java.util.Date. (long (* 1000 (inc i)))) t true]
+                                                 (for [[a v added] ops] [1001 a v t added]))]
+                                   rec)))
     conn))
 
 (defn- picture

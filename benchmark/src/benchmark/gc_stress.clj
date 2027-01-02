@@ -12,27 +12,22 @@
      shape        :insert  fresh entities every commit
                   :upsert  value-updates of a fixed working set (dead versions pile up)
                   :churn   alternating insert / retractEntity batches
-     gc           :none            no collection; freed backlog just grows
-                  :online-commit   per-commit online GC ({:online-gc {:enabled? true}})
-                  :online-bg       background thread (start-background-gc!)
+     gc           :none            no collection
                   :offline-period  gc-storage! every GC_OFFLINE_EVERY_MS (blocking)
                   :offline-end     one gc-storage! after the load stops
 
    Per cell it reports: tx/s, commit latency p50/p95/p99/max, store objects and
-   bytes over time (samples), freed-address backlog, final + post-offline-GC
+   bytes over time (samples), final + post-offline-GC
    store size, and cold-connect time after the run.
 
    Run (full grid, ~1 min per cell):
      clj -M:bench -m benchmark.gc-stress
    Focused:
-     GC_GRID='{:commit-sizes [100] :shapes [:churn] :gcs [:none :online-commit]}' \\
+     GC_GRID='{:commit-sizes [100] :shapes [:churn] :gcs [:none :offline-period]}' \\
        clj -M:bench -m benchmark.gc-stress
 
    Tunables (env):
      GC_CELL_MS            per-cell load duration (default 60000)
-     GC_GRACE_MS           online-GC grace period (default 1000 — small so
-                           collection is observable within a short cell)
-     GC_BG_INTERVAL_MS     background-GC interval (default 2000)
      GC_OFFLINE_EVERY_MS   offline-periodic cadence (default 15000)
      GC_SAMPLE_MS          store-size sample cadence (default 2000)
      GC_DIFF_BUF           :index-config {:diff-buf-size N} (default 0)
@@ -41,12 +36,10 @@
      GC_OUT                EDN results file (default /tmp/dh-gc-stress/results.edn)"
   (:require [datahike.api :as d]
             [datahike.gc :as gc]
-            [datahike.online-gc :as online-gc]
             [konserve.core :as k]
             [superv.async :refer [<?? S]]
             [clojure.edn :as edn]
-            [clojure.java.io :as io]
-            [clojure.core.async :as async])
+            [clojure.java.io :as io])
   (:import [java.util Date]
            [java.nio.file Files Paths]
            [java.io File]))
@@ -59,8 +52,6 @@
 (defn- env-edn  [k default] (or (some-> (System/getenv k) edn/read-string) default))
 
 (def cell-ms          (env-long "GC_CELL_MS" 60000))
-(def grace-ms         (env-long "GC_GRACE_MS" 1000))
-(def bg-interval-ms   (env-long "GC_BG_INTERVAL_MS" 2000))
 (def offline-every-ms (env-long "GC_OFFLINE_EVERY_MS" 15000))
 (def sample-ms        (env-long "GC_SAMPLE_MS" 2000))
 (def diff-buf         (env-long "GC_DIFF_BUF" 0))
@@ -70,7 +61,7 @@
 (def default-grid
   {:commit-sizes [1 100 10000]
    :shapes       [:insert :upsert :churn]
-   :gcs          [:none :online-commit :online-bg :offline-period :offline-end]})
+   :gcs          [:none :offline-period :offline-end]})
 
 (def grid (merge default-grid (env-edn "GC_GRID" {})))
 
@@ -84,8 +75,6 @@
       (->> (file-seq f) (filter #(.isFile ^File %)) (map #(.length ^File %)) (reduce + 0)))))
 
 (defn- store-objects [store] (count (k/keys store {:sync? true})))
-
-(defn- freed-backlog [store] (some-> store :storage :freed-addresses deref count))
 
 (defn- percentiles [xs]
   (if (empty? xs)
@@ -140,9 +129,7 @@
         cfg   (cond-> {:store {:backend :file :path path :id (java.util.UUID/randomUUID)}
                        :schema-flexibility :write
                        :keep-history? keep-history?}
-                (pos? diff-buf)         (assoc :index-config {:diff-buf-size diff-buf})
-                (= gc :online-commit)   (assoc :online-gc {:enabled? true
-                                                           :grace-period-ms grace-ms}))]
+                (pos? diff-buf)         (assoc :index-config {:diff-buf-size diff-buf}))]
     (println "== cell" label "==")
     (when (d/database-exists? cfg) (d/delete-database cfg))
     (d/create-database cfg)
@@ -162,13 +149,8 @@
                                {:t-ms    (- (System/currentTimeMillis) t0)
                                 :objects (store-objects store)
                                 :bytes   (dir-bytes path)
-                                :freed   (freed-backlog store)
                                 :txs     @tx-count})
                         (Thread/sleep ^long sample-ms)))
-          bg-stop   (when (= gc :online-bg)
-                      (online-gc/start-background-gc! store {:enabled? true
-                                                             :interval-ms bg-interval-ms
-                                                             :grace-period-ms grace-ms}))
           last-offline (atom t0)]
       ;; load loop
       (loop [i 0]
@@ -187,10 +169,8 @@
           (recur (inc i))))
       (reset! stop? true)
       @sampler
-      (when bg-stop (async/close! bg-stop))
       ;; end-of-run offline GC (also for :offline-end)
-      (let [pre-gc {:objects (store-objects store) :bytes (dir-bytes path)
-                    :freed (freed-backlog store)}
+      (let [pre-gc {:objects (store-objects store) :bytes (dir-bytes path)}
             _      (when (contains? #{:offline-end :offline-period} gc)
                      (let [t1 (System/nanoTime)]
                        (<?? S (gc/gc-storage! @conn (Date.)))
@@ -208,7 +188,7 @@
               res {:cell cell
                    :label label
                    :config {:diff-buf diff-buf :keep-history keep-history?
-                            :cell-ms cell-ms :grace-ms grace-ms}
+                            :cell-ms cell-ms}
                    :txs @tx-count
                    :tx-per-s (/ @tx-count wall-s)
                    :datoms-per-s (/ (* @tx-count commit-size) wall-s)
@@ -220,10 +200,10 @@
                    :cold-connect-ms cold-ms
                    :entity-count count-after
                    :samples @samples}]
-          (println (format "   %d txs (%.1f tx/s, %.0f datoms/s) | lat p50 %.2f p99 %.2f ms | store %d objs %.1f MB (freed backlog %s)%s | cold-connect %.1f ms"
+          (println (format "   %d txs (%.1f tx/s, %.0f datoms/s) | lat p50 %.2f p99 %.2f ms | store %d objs %.1f MB%s | cold-connect %.1f ms"
                            (long @tx-count) (:tx-per-s res) (:datoms-per-s res)
                            (get-in res [:latency-ms :p50] 0.0) (get-in res [:latency-ms :p99] 0.0)
-                           (long (:objects pre-gc)) (/ (:bytes pre-gc) 1e6) (str (:freed pre-gc))
+                           (long (:objects pre-gc)) (/ (:bytes pre-gc) 1e6)
                            (if post-gc (format " → post-GC %d objs %.1f MB" (long (:objects post-gc)) (/ (:bytes post-gc) 1e6)) "")
                            cold-ms))
           res)))))
@@ -233,22 +213,21 @@
 
 (defn- md-table [results]
   (let [fmt (fn [r]
-              (format "| %-24s | %8d | %8.1f | %9.2f | %9.2f | %8d | %7.1f | %7s | %9s | %9.1f |"
+              (format "| %-24s | %8d | %8.1f | %9.2f | %9.2f | %8d | %7.1f | %9s | %9.1f |"
                       (:label r) (:txs r) (:tx-per-s r)
                       (get-in r [:latency-ms :p50] 0.0) (get-in r [:latency-ms :p99] 0.0)
                       (long (get-in r [:pre-gc :objects]))
                       (/ (get-in r [:pre-gc :bytes]) 1e6)
-                      (str (get-in r [:pre-gc :freed]))
                       (if-let [pg (:post-gc r)] (str (long (:objects pg))) "-")
                       (:cold-connect-ms r)))]
-    (str "| cell                     |      txs |     tx/s |   p50 ms |   p99 ms |     objs |     MB |   freed | post-gc-o | cold-c ms |\n"
-         "|--------------------------|----------|----------|----------|----------|----------|--------|---------|-----------|-----------|\n"
+    (str "| cell                     |      txs |     tx/s |   p50 ms |   p99 ms |     objs |     MB | post-gc-o | cold-c ms |\n"
+         "|--------------------------|----------|----------|----------|----------|----------|--------|-----------|-----------|\n"
          (clojure.string/join "\n" (map fmt results)))))
 
 (defn -main [& _]
   (io/make-parents out-file)
   (println "gc-stress grid:" grid)
-  (println "cell-ms" cell-ms "| grace-ms" grace-ms "| diff-buf" diff-buf "| keep-history" keep-history?)
+  (println "cell-ms" cell-ms "| diff-buf" diff-buf "| keep-history" keep-history?)
   (let [cells (for [size (:commit-sizes grid)
                     shape (:shapes grid)
                     gc (:gcs grid)]
@@ -257,7 +236,6 @@
     (spit out-file (pr-str {:grid grid
                             :config {:diff-buf diff-buf
                                      :keep-history keep-history? :cell-ms cell-ms
-                                     :grace-ms grace-ms :bg-interval-ms bg-interval-ms
                                      :offline-every-ms offline-every-ms}
                             :results results}))
     (println)

@@ -23,49 +23,6 @@
    (deftest bool-from-env-test
      (is (c/bool-from-env :foo true))))
 
-;; Excluded on cljs (cljs bug): uri->config throws "sub_uri.getHost is not a function".
-#?(:clj
-   (deftest uri-test
-     ;; The only /tmp literals in this namespace that stay: nothing here opens a
-     ;; store, `uri->config` just parses. The path is the parser's INPUT and its
-     ;; expected output, so it has to be spelled the same on both sides.
-     (let [mem-uri "datahike:mem://config-test"
-           file-uri "datahike:file:///tmp/config-test"]
-
-       (are [x y] (= x (c/uri->config y))
-         {:backend :memory :host "config-test" :uri mem-uri}
-         mem-uri
-
-         {:backend :file :path "/tmp/config-test" :uri file-uri}
-         file-uri))))
-
-;; Excluded on cljs (cljs bug): from-deprecated derives the store :id with (uuid host-or-path),
-;; an invalid UUID, instead of the name-based UUID the JVM derives.
-#?(:clj
-   (deftest deprecated-test
-     (let [mem-cfg {:backend :memory
-                    :host "deprecated-test"}
-           file-cfg {:backend :file
-                     :path "/deprecated/test"}
-           default-new-cfg {:keep-history? true
-                            :initial-tx nil
-                            :index :datahike.index/persistent-set
-                            :index-config {}
-                            :schema-flexibility :write
-                            :crypto-hash? false
-                            :branch :main
-                            :writer c/self-writer
-                            :search-cache-size c/*default-search-cache-size*
-                            :store-cache-size c/*default-store-cache-size*}]
-       (is (= (merge default-new-cfg
-                     {:store {:backend :memory :id #uuid "ec3537bd-3f0d-3719-acd5-40751bbb1012"}})
-              (c/from-deprecated mem-cfg)))
-       (is (= (merge default-new-cfg
-                     {:store {:backend :file
-                              :path "/deprecated/test"
-                              :id #uuid "908d33ed-b562-3301-9a9f-94b961e56f05"}})
-              (c/from-deprecated file-cfg))))))
-
 ;; Excluded on cljs (cljs bug): load-config defaults :keep-history? to false, because it
 ;; reads the default through bool-from-env (see bool-from-env-test).
 #?(:clj
@@ -103,6 +60,45 @@
     (is (= :config/schema-mode (try (c/load-config {:schema-mode :open :schema-flexibility :write})
                                     (catch #?(:clj Exception :cljs :default) e (:error (ex-data e))))))))
 
+(deftest a-configuration-is-a-map-with-a-store
+  (let [refusal (fn [config]
+                  (try (c/load-config config) nil
+                       (catch #?(:clj Exception :cljs :default) e (:type (ex-data e)))))]
+    (is (= :config/not-a-map (refusal "datahike:mem://db") (refusal [:store])))
+    (is (= :config/no-store (refusal {:backend :memory :id (random-uuid)})))
+    (is (nil? (refusal {:store {:backend :memory :id (random-uuid)}})))))
+
+(deftest a-key-without-effect-is-named
+  (let [config  {:store {:backend :memory :id (random-uuid)}}
+        keys-of (fn [config]
+                  (let [warned (atom #{})]
+                    (with-redefs [c/warned-keys warned]
+                      (c/load-config config)
+                      @warned)))]
+    (is (= #{:online-gc :allow-unsafe-config :keep-histroy?}
+           (keys-of (assoc config :online-gc {:enabled? true} :allow-unsafe-config true :keep-histroy? false))))
+    (testing "but not a setting, nor what a program keeps under a name of its own"
+      (is (= #{} (keys-of (assoc config :keep-history? false :name "db" ::mine 1)))))))
+
+#?(:clj
+   (deftest connect-needs-only-the-store
+     (let [store  {:backend :memory :id (random-uuid)}
+           config {:store store :keep-history? false :schema-mode :open :name "animals"
+                   :index-config {:branching-factor 64} :search-cache-size 5}]
+       (d/create-database config)
+       (let [conn (d/connect {:store store})
+             stored (:config @conn)]
+         (is (= [false :open 64]
+                [(:keep-history? stored) (:schema-mode stored) (get-in stored [:index-config :branching-factor])]))
+         (testing "the other settings are those of each process"
+           (is (= c/*default-search-cache-size* (:search-cache-size stored))))
+         (testing "an open connection is used again"
+           (let [again (d/connect (assoc config :search-cache-size 7))]
+             (is (identical? conn again))
+             (d/release again)))
+         (d/release conn))
+       (d/delete-database {:store store}))))
+
 (deftest writer-ownership-defaults
   (testing "the local writer is explicitly normalized to safe shared ownership"
     (is (= {:backend :self :writer-ownership :shared}
@@ -112,13 +108,7 @@
     (doseq [writer [{:backend :datahike-server :url "http://localhost:3000"}
                     {:backend :kabel :peer-id :remote :local-peer :local}]]
       (is (= writer (:writer (c/load-config {:store {:backend :memory}
-                                             :writer writer}))))))
-
-  (testing "the experimental streaming option is translated before the default applies"
-    (is (= {:backend :self :writer-ownership :shared}
-           (:writer (c/load-config {:writer {:backend :self :streaming? false}}))))
-    (is (= {:backend :self :writer-ownership :exclusive}
-           (:writer (c/load-config {:writer {:backend :self :streaming? true}}))))))
+                                             :writer writer})))))))
 
 (deftest core-config-test
   (testing "Schema on write in core empty database"
@@ -139,48 +129,6 @@
                                      {:schema-flexibility :write})
                         (d/db-with  [{:name "Alice"}]))]
              (d/q '[:find ?n :where [_ :name ?n]] db))))))
-
-(deftest store-identity-config-test
-  (testing "different configs with equal identities"
-    ;; `file-path` is bound ONCE: file-start and file-other differ only in
-    ;; :keep-history?, and that is the whole setup — two different paths would be two
-    ;; different store identities and the test would assert the wrong error.
-    (let [file-path  (fs/temp-store-path! "dh-store-identity-test")
-          mem-start  {:store {:backend :memory
-                              :id #uuid "51de0715-1000-0000-0000-000000000001"}}
-          mem-other  {:store {:backend :memory
-                              :id #uuid "a107be12-1de0-7157-0000-000000000001"}}
-          file-start {:store {:backend :file
-                              :path file-path
-                              :id #uuid "1de07157-0000-0000-0000-000000000001"}}
-          file-other {:keep-history? false
-                      :store {:backend :file
-                              :path file-path
-                              :id #uuid "1de07157-0000-0000-0000-000000000001"}}
-          mem-named  {:name "has-name"
-                      :store {:backend :memory
-                              :id #uuid "51de0715-1000-0000-0000-000000000001"}}
-          mem-same   {:store {:backend :memory
-                              :id #uuid "51de0715-1000-0000-0000-000000000001"
-                              :irrelevant-property true}}]
-      (is (thrown-with-msg? Throwable
-                            #"Store identity mismatch"
-                            (conn/ensure-stored-config-consistency mem-start mem-other)))
-      (is (not= mem-start mem-other))
-      (is (thrown-with-msg? Throwable
-                            #"Configuration does not match stored configuration."
-                            (conn/ensure-stored-config-consistency file-start file-other)))
-      (is (not= file-start file-other))
-      (is (thrown-with-msg? Throwable
-                            #"Store identity mismatch"
-                            (conn/ensure-stored-config-consistency mem-start file-start)))
-      (is (not= mem-start file-start))
-      (is (nil? (conn/ensure-stored-config-consistency mem-start mem-named)))
-      (is (not= mem-start mem-named))
-      (is (nil? (conn/ensure-stored-config-consistency mem-start mem-same)))
-      (is (not= mem-start mem-same))
-      (is (nil? (conn/ensure-stored-config-consistency mem-named mem-same)))
-      (is (not= mem-named mem-same)))))
 
 (deftest canonical-live-store-identity-test
   (testing "the connected backend is authoritative for write/GC coordination"
@@ -238,7 +186,7 @@
             honoured from here — and :require-fencing in particular names a
             safety property, so a config that carries it and connects anyway
             LOOKS protected while nothing checks anything."
-    (doseq [k [:writer-ownership :streaming? :require-fencing
+    (doseq [k [:writer-ownership :require-fencing
                :max-batch :head-conflict-retries :head-conflict-backoff-ms]]
       (let [e (try (c/normalize-writer-config {:backend :datahike-server k :anything})
                    ::not-thrown
