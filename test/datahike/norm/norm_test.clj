@@ -81,17 +81,17 @@
                                    [?e :character/name "Homer Simpson"]
                                    [?e :character/name "Marge Simpson"])]
                         (d/db conn))]
-    (is (= [#:character{:name "Homer Simpson",
-                        :children
-                        [#:character{:name "Bart Simpson"}
-                         #:character{:name "Lisa Simpson"}
-                         #:character{:name "Maggie Simpson"}]}
-            #:character{:name "Marge Simpson",
-                        :children
-                        [#:character{:name "Bart Simpson"}
-                         #:character{:name "Lisa Simpson"}
-                         #:character{:name "Maggie Simpson"}]}]
-           (d/pull-many (d/db conn) '[:character/name {:character/children [:character/name]}] margehomer)))
+    (is (= #{#:character{:name "Homer Simpson",
+                         :children
+                         [#:character{:name "Bart Simpson"}
+                          #:character{:name "Lisa Simpson"}
+                          #:character{:name "Maggie Simpson"}]}
+             #:character{:name "Marge Simpson",
+                         :children
+                         [#:character{:name "Bart Simpson"}
+                          #:character{:name "Lisa Simpson"}
+                          #:character{:name "Maggie Simpson"}]}}
+           (set (d/pull-many (d/db conn) '[:character/name {:character/children [:character/name]}] margehomer))))
     (d/release conn)))
 
 (defn naming-and-sorting-test-fn [conn]
@@ -114,11 +114,9 @@
                         :where
                         [?e :character/occupation :student]]
                       (d/db conn))]
-    (is (= [{:db/id 10,
-             :character/name "Bart Simpson",
-             :character/occupation :student}
-            {:db/id 11,
-             :character/name "Lisa Simpson",
-             :character/occupation :student}]
-           (d/pull-many (d/db conn) '[*] lisabart)))
+    (is (= #{{:character/name "Bart Simpson",
+              :character/occupation :student}
+             {:character/name "Lisa Simpson",
+              :character/occupation :student}}
+           (set (map #(dissoc % :db/id) (d/pull-many (d/db conn) '[*] lisabart)))))
     (d/release conn)))

@@ -108,5 +108,5 @@
                   (into [] (map #(update % 2 instance-to-date)) (mcbor/decode-records in)))]
     (refuse-numbered-attributes! conn records)
     ;; a promise; without waiting, a failure would be lost and the report early
-    @(writer/load-entities-migrating conn records {:policy identity :tx-delta (:max-t @conn)})
+    @(writer/load-entities-migrating conn records {:eid-delta {:t 0 :schema 0} :tx-delta (:max-t @conn)})
     {:record-count (count records) :tx-count (count (into #{} (map #(nth % 3)) records))}))

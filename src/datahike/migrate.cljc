@@ -1913,7 +1913,7 @@
 
 (defn- eid-policy
   "Resolve the `:eids` option into what the migration state should hold — the
-   caller's mapping as `:eids`, or `:offset`/`:preserve` as `:policy` — or nil
+   caller's mapping as `:eids`, or `:offset`/`:preserve` as `:eid-delta` — or nil
    to allocate fresh ids.
 
    The lever is `transact-entities-directly`, which does
@@ -1932,11 +1932,11 @@
      a map       {source-eid target-eid}, e.g. from `migrate.ids/assign-ids`.
      a function  (fn [source-eid] -> target-eid).
 
-   `:offset` and `:preserve` are FUNCTIONS, so they cost O(1) rather than the
+   `:offset` and `:preserve` are distances, so they cost O(1) rather than the
    O(entities) map the default builds — which is the memory ceiling
-   `estimate-import-memory` warns about. They see an id in this version's
-   layout: an entity of a 0.8 dump keeps its number, in the user partition (see
-   `datahike.db.ids/source-eid`).
+   `estimate-import-memory` warns about, and, being data, reach a remote writer.
+   They apply to an id in this version's layout: an entity of a 0.8 dump keeps
+   its number, in the user partition (see `datahike.db.ids/source-eid`).
 
    Transaction ids: allocated under `:allocate`. Every other policy moves them
    above the target's (`id-delta`), which keeps them in an empty target."
@@ -1959,13 +1959,12 @@
                        "allocated " (dbi/-entity-count db) " entities already. Source ids are used as-is, so any that collide will "
                        "MERGE with the existing entity rather than being added. "
                        "Use :offset if the two id spaces are meant to be disjoint.")))
-         {:policy identity})
+         {:eid-delta {:t 0 :schema 0}})
     ;; The delta is taken from the allocator when the import STARTS. A resumed one
     ;; must reuse that delta — by then the allocator has moved past its own
     ;; entities — so it arrives from the cursor (`id-delta`).
      (= :offset eids)
-     (let [{:keys [t schema]} (or resumed-delta (id-delta db))]
-       {:policy (fn [e] (+ (long e) (long (if (zero? (dbids/partition-of e)) schema t))))})
+     {:eid-delta (or resumed-delta (id-delta db))}
     ;; A map, a function, or any `ILookup` — see `ids/lookup-id`, which is what
     ;; both import paths read a mapping through. `ILookup` is the COMPUTED case:
     ;; a mapping with a handful of entries instead of one per entity, which is
@@ -2025,7 +2024,7 @@
    deliberate trade. Collecting \"every eid referenced\" and \"every eid asserted\"
    as records stream past is O(entities) in memory — the same term
    `estimate-import-memory` already warns about for the id map, and the reason
-   the `:eids` policy went to trouble to make `:offset`/`:preserve` functions.
+   the `:eids` policy went to trouble to keep `:offset`/`:preserve` out of a map.
    This walks the ref datoms the import produced and probes each value instead:
    bounded memory, one index probe per ref.
 
@@ -2486,22 +2485,8 @@
           ;; from the source's own numbering — see `system-ids`
             sids (system-ids db (:system-idents source-meta))
             sys (:seed sids)
-            {:keys [policy] caller-eids :eids}
+            {:keys [eid-delta] caller-eids :eids}
             (eid-policy (:eids opts) db (when cursor0 delta))
-            ;; A preserved id that is one of this database's system entities
-            ;; would attach the source's data to it, or point a ref at it.
-            policy (if (and (= :preserve (:eids opts)) (attribute-refs? db))
-                     (let [taken (dbi/-system-entities db)]
-                       (fn [e]
-                         (when (contains? taken e)
-                           (throw (ex-info (str ":eids :preserve cannot keep the source's entity " e
-                                                ", a system entity of this database. If the source means"
-                                                " a system entity too, declare its numbering as"
-                                                " :source-meta {:system-idents {id ident}}; otherwise use"
-                                                " :eids :allocate.")
-                                           {:error :import/system-entity-collision :entity-id e})))
-                         (policy e)))
-                     policy)
             ;; System entities are translated whatever the caller names: the seed
             ;; wins.
             eids (cond
@@ -2518,7 +2503,9 @@
           ;; Owning it here also means it needs no clearing: it goes out of
           ;; scope when this function returns.
             migration0 (cond-> (if eids {:eids eids} {})
-                         policy (assoc :policy policy)
+                         eid-delta (assoc :eid-delta eid-delta)
+                         (and (= :preserve (:eids opts)) (attribute-refs? db))
+                         (assoc :reserved-eids (dbi/-system-entities db))
                          delta (assoc :tx-delta (:t delta))
                          ;; every id named by the mapping: what the importer
                          ;; would allocate for an unnamed one exists only in
@@ -2526,7 +2513,7 @@
                          resumable? (assoc :require-total? true)
                          ;; a caller's mapping: allocations for ids it does not
                          ;; name are checked against the ids it does
-                         (and (or policy caller-eids) (not resumable?)) (assoc :caller-mapping? true)
+                         (and (or eid-delta caller-eids) (not resumable?)) (assoc :caller-mapping? true)
                          sys (assoc :system-seed sys))
             ;; Transactions in all: those counted before the resume point plus
             ;; this run's `:tids`, less the split transaction when BOTH halves
@@ -2933,12 +2920,11 @@
                      :max-tx-drift (when-not (:merge? opts)
                                      (max-tx-drift @conn (:max-tx source-meta)))
                      :merged?     (boolean (:merge? opts))
-       ;; How many entity ids the import had to REMEMBER. Zero under a function
-       ;; policy (`:offset`, `:preserve`), which is the whole reason a function
-       ;; is allowed: the default accumulates one entry per source entity, and
+       ;; How many entity ids the import had to REMEMBER. Zero under `:offset` and
+       ;; `:preserve`; `:allocate` accumulates one entry per source entity, and
        ;; that map is what the heap warning above is about. A count rather than
        ;; the map itself, so reporting it retains nothing.
-                     :id-map-size (let [m (:eids migration)] (if (and (map? m) (not policy)) (count m) 0))
+                     :id-map-size (let [m (:eids migration)] (if (and (map? m) (not eid-delta)) (count m) 0))
        ;; Which entity ids this import created, so a caller that merged can find
        ;; what it just added without diffing the database.
                      :eid-range   (eid-range max-t-before @conn)

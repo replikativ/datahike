@@ -111,6 +111,12 @@
   [t id]
   (if (legacy-tx? t) (+ c/user0 (long id)) id))
 
+(defn move
+  "Entity id `id` moved by `delta`, which has one distance for the schema
+   partition and one for the others (`:schema`, `:t`)."
+  [delta id]
+  (+ (long id) (long (if (zero? (partition-of id)) (:schema delta) (:t delta)))))
+
 (defn entity-count
   "How many entities `db` has allocated, for estimates. Ids chosen by the
    caller leave gaps that count."

@@ -954,6 +954,22 @@
   [migration-state t]
   (+ (long (ids/source-tx t)) (long (:tx-delta migration-state))))
 
+(defn- moved-eid
+  "The target eid for `e`, an id of this layout, under `:offset` or `:preserve`.
+
+   A preserved id that is one of this database's system entities would attach
+   the source's data to it, or point a ref at it."
+  [migration-state delta e]
+  (let [e' (ids/move delta e)]
+    (when (contains? (:reserved-eids migration-state) e')
+      (throw (ex-info (str ":eids :preserve cannot keep the source's entity " e
+                           ", a system entity of this database. If the source means"
+                           " a system entity too, declare its numbering as"
+                           " :source-meta {:system-idents {id ident}}; otherwise use"
+                           " :eids :allocate.")
+                      {:error :import/system-entity-collision :entity-id e})))
+    e'))
+
 (defn- migrated-eid
   "The target eid for source eid `e`, or nil.
 
@@ -961,7 +977,8 @@
    FUNCTION, which is what lets an import state its id policy up front — offset
    by a constant, or preserve source ids — without materialising an entry per
    entity. That map is O(entities) and is what `estimate-import-memory` warns
-   about; a function is O(1).
+   about; a function is O(1). `:offset` and `:preserve` are an `:eid-delta`
+   instead: the state travels to the writer, which may be another process.
 
    `:tids` is consulted first and is always a map. Transaction entities are
    allocated by the tx branch and aliased into `:eids`, so a lookup has to see
@@ -992,10 +1009,9 @@
       ;; there, so it silently mapped nothing on that path. One owner now.
       (when (or (map? (:eids migration-state)) (not (ids/source-tx? t e)))
         (mids/lookup-id (:eids migration-state) e nil))
-      ;; `:offset` and `:preserve`, functions of an id of this layout
-      (when-let [policy (:policy migration-state)]
+      (when-let [delta (:eid-delta migration-state)]
         (when-not (ids/source-tx? t e)
-          (policy (ids/source-eid t e))))
+          (moved-eid migration-state delta (ids/source-eid t e))))
       ;; then what WE allocated for an id the caller's mapping does not name. See
       ;; `remember-eid`: a caller mapping may be partial, and the allocations made
       ;; for the ids it skips have to be remembered somewhere it can be written to.
@@ -3444,7 +3460,7 @@
                    ;; mapping it went to `:allocated` instead — one entry per
                    ;; transaction, for nothing.
                    (cond-> (assoc-in migration-state [:tids e] tid)
-                     (and (eid-table? migration-state) (not (:policy migration-state)))
+                     (and (eid-table? migration-state) (not (:eid-delta migration-state)))
                      (remember-eid e tid))))
 
           ;; ref not added yet

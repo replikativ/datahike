@@ -23,9 +23,10 @@
       (finally (d/release conn)))))
 
 (defn integration-test [config]
-  (let [conn (d/connect config)]
+  (let [conn (d/connect config)
+        id   (into {} (d/q '[:find ?n ?e :where [?e :name ?n]] @conn))]
     ;; search the data
-    (is (= #{[3 "Alice" 20] [4 "Bob" 30] [5 "Charlie" 40]}
+    (is (= #{[(id "Alice") "Alice" 20] [(id "Bob") "Bob" 30] [(id "Charlie") "Charlie" 40]}
            (d/q '[:find ?e ?n ?a
                   :where
                   [?e :name ?n]
@@ -33,12 +34,12 @@
                 @conn)))
 
     ;; add new entity data using a hash map
-    (d/transact conn {:tx-data [{:db/id 3 :age 25}]})
+    (d/transact conn {:tx-data [{:db/id (id "Alice") :age 25}]})
 
     ;; if you want to work with queries like in
     ;; https://grishaev.me/en/datomic-query/,
     ;; you may use a hashmap
-    (is (= #{[5 "Charlie" 40] [4 "Bob" 30] [3 "Alice" 25]}
+    (is (= #{[(id "Charlie") "Charlie" 40] [(id "Bob") "Bob" 30] [(id "Alice") "Alice" 25]}
            (d/q {:query '{:find [?e ?n ?a]
                           :where [[?e :name ?n]
                                   [?e :age ?a]]}
