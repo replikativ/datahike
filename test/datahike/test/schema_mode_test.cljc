@@ -55,6 +55,26 @@
                                                                            (= :db.type/tuple type) (assoc :db/tupleType :db.type/long))})))
         (pr-str type v))))
 
+(deftest recorded-ids-and-tuples
+  (let [schema {:r {:db/valueType :db.type/ref}
+                :a {:db/valueType :db.type/string}
+                :b {:db/valueType :db.type/boolean}
+                :ab {:db/valueType :db.type/tuple :db/tupleAttrs [:a :b]}
+                :l {:db/valueType :db.type/tuple :db/tupleType :db.type/long}}
+        init (fn [a v] (error #(db/init-db [(dd/datom e1 a v)] schema)))]
+    (are [a v] (= :transact/schema (init a v))
+      :r -5
+      :ab ["x" 7]
+      :ab ["x" true 1]
+      :l (vec (range 9))
+      :dh.ref/db "no uuid"
+      :db/ident 42)
+    (are [a v] (nil? (init a v))
+      :r 23
+      :ab [nil true]
+      :ab ["x" false]
+      :l (vec (range 8)))))
+
 (deftest a-limit-holds-for-declared-strings
   (let [data (open-db {:s {:db/valueType :db.type/string}} {:max-string-length 3})]
     (is (= :transact/max-length (error #(d/db-with data [[:db/add e1 :s "abcd"]]))))
@@ -99,7 +119,10 @@
       (is (= :transact/schema (error #(d/db-with converted [declare-ref])))))
     (is (= {:r {:db/id e2}} (d/pull (d/db-with (open-db nil) [[:db/add e2 :m 1] [:db/add e1 :r e2] declare-ref]) [:r] e1)))
     (testing "and ids that no new entity can get"
-      (is (= :transact/schema (error #(d/db-with (open-db nil) [[:db/add e1 :r e3] declare-ref])))))))
+      (is (= :transact/schema (error #(d/db-with (open-db nil) [[:db/add e1 :r e3] declare-ref]))))
+      (let [data (d/db-with (open-db nil) [[:db/add e1 :r e3]])]
+        (doseq [tx [[declare-ref {:db/id "new" :m 1}] [{:db/id "new" :m 1} declare-ref]]]
+          (is (= :transact/schema (error #(d/db-with data tx)))))))))
 
 (deftest a-referred-entity-keeps-its-id
   (let [new-id #(get (:tempids (d/with % [{:db/id "new" :m 1}])) "new")
@@ -116,10 +139,19 @@
 (deftest a-tuple-declared-late
   (let [tuple {:db/ident :t :db/valueType :db.type/tuple :db/cardinality :db.cardinality/one}
         typed (assoc tuple :db/tupleTypes [:db.type/long :db.type/string])
-        late (fn [v declaration] (error #(d/db-with (d/db-with (open-db nil) [[:db/add e1 :t v]]) [declaration])))]
+        late (fn [v & declarations] (error #(reduce d/db-with (open-db nil) (into [[[:db/add e1 :t v]]] (map (fn [x] (if (map? x) [x] x))) declarations))))]
     (is (not= :transact/schema (late [1 "a"] typed)))
     (doseq [[v declaration] [[["bad" 1] typed] [[1 2 3] typed] [[1 "a"] (assoc tuple :db/tupleAttrs [:n :m])]]]
-      (is (= :transact/schema (late v declaration)) (pr-str v)))))
+      (is (= :transact/schema (late v declaration)) (pr-str v)))
+    (testing "in two steps"
+      (is (= :transact/schema (late ["bad" 1] tuple [(select-keys typed [:db/ident :db/tupleTypes])]))))
+    (testing "with an id that a new entity could get"
+      (is (= :transact/schema (late [e3 1] (assoc tuple :db/tupleTypes [:db.type/ref :db.type/long])))))
+    (testing "after values in the same transaction"
+      (let [composite (assoc tuple :db/tupleAttrs [:n :m])
+            data (d/db-with (open-db nil) [declare-n (assoc declare-n :db/ident :m)])]
+        (is (= :transact/schema (error #(d/db-with data [[:db/add e1 :t [1 2]] composite]))))
+        (is (= [1 2] (:t (d/entity (d/db-with data [composite {:db/id e1 :n 1 :m 2}]) e1))))))))
 
 #?(:clj
    (deftest the-mode-belongs-to-the-store
@@ -158,6 +190,60 @@
                (is (:ok? (m/verify-against @target path)))
                (utils/teardown-db target))))
          (utils/teardown-db source)))))
+
+#?(:clj
+   (do
+     (defn- restored
+       "What each way of importing `import!` into a new database gives `view`."
+       [import! view]
+       (for [opts [{} {:batch-size 1} {:build-indexes? true} {:eids :allocate} {:eids :allocate :batch-size 1}
+                   {:eids :allocate :build-indexes? true}]]
+         (let [target (utils/setup-db {:store {:backend :memory :id (random-uuid)} :schema-mode :open :keep-history? true})]
+           (try [opts (try (import! target opts) (view @target) (catch Exception e (:error (ex-data e))))]
+                (finally (utils/teardown-db target))))))
+
+     (deftest a-recorded-value-suits-the-type-while-it-is-declared
+       (let [[t1 t2 t3] (iterate inc 13194139533313)
+             records (fn [declared from to]
+                       (sort-by #(nth % 3)
+                                (concat (for [t [t1 t2 t3]] [t :db/txInstant (java.util.Date. (long (- t t1))) t true])
+                                        [[2048 :db/ident :n t1 true]
+                                         [2048 :db/valueType :db.type/string declared true]
+                                         [2048 :db/cardinality :db.cardinality/one declared true]
+                                         [e1 :n 42 from true] [e1 :n 42 to false]])))]
+         (doseq [[expected declared from to] [[[[42 true] [42 false]] t3 t1 t2]
+                                              [:import/corrupt-datom t2 t1 t3]
+                                              [:import/corrupt-datom t1 t2 t3]]
+                 order [identity reverse]
+                 [opts result] (restored #(m/import-source %1 (m/records->chunk-src (vec (order (records declared from to))) 10)
+                                                           (merge {:source-meta {:expected-count 8 :sorted? (= order identity) :history? true}
+                                                                   :schema {:n {:db/valueType :db.type/string :db/cardinality :db.cardinality/one}}}
+                                                                  %2))
+                                         #(map (juxt :v :added) (d/datoms (d/history %) {:index :aevt :components [:n]})))]
+           (is (= expected result) (pr-str declared from to opts)))))
+
+     (deftest ids-in-values-go-by-the-attribute-not-by-its-name
+       (let [ref {:db/valueType :db.type/ref :db/cardinality :db.cardinality/one}
+             data [{:db/id e3 :label "other"} {:db/id e2 :label "target"}]
+             rename [[:db/add :n :db/ident :m]]]
+         (doseq [[expected txs] [["target" [data [(assoc ref :db/ident :n)] [{:db/id e1 :label "x" :n e2}] rename
+                                            [{:db/ident :n :db/valueType :db.type/long :db/cardinality :db.cardinality/one}]
+                                            [[:db/add e1 :n 5]]]]
+                                 [e2 [data [declare-n] [{:db/id e1 :label "x" :n e2}] rename [(assoc ref :db/ident :n)]]]
+                                 [:db.type/string [[(assoc ref :db/ident :m)] [{:db/id e1 :label "x" :m :db.type/string}]]]]
+                 sort? [true false]]
+           (let [source (utils/setup-db {:store {:backend :memory :id (random-uuid)} :schema-mode :open :keep-history? true})
+                 path (str (fs/temp-dir! "dh-schema-mode-dump") "/dump")
+                 view #(let [x (d/q '[:find ?e . :where [?e :label "x"]] %)
+                             m (:v (first (d/datoms % {:index :eavt :components [x :m]})))]
+                         (if (= :db.type/ref (get-in (d/schema %) [:m :db/valueType]))
+                           (let [target (d/entity % m)] (or (:label target) (:db/ident target)))
+                           m))]
+             (doseq [tx txs] (d/transact source tx))
+             (m/export-db @source path {:history? true :sort? sort?})
+             (doseq [[opts result] (restored #(m/import-db %1 path %2) view)]
+               (is (= expected result) (pr-str opts sort?)))
+             (utils/teardown-db source)))))))
 
 #?(:clj
    (deftest a-dump-of-a-type-declared-late

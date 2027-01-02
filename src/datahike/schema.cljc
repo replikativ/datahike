@@ -413,24 +413,40 @@
           slots))
       (form value-type v))))
 
+(defn- suits
+  "`v` as a value of `value-type` is stored, or nil if it is none."
+  [value-type v]
+  (case value-type
+    ;; an entity: negative ids are temporary
+    :db.type/ref (when (and (int? v) (not (neg? v))) v)
+    (conform-value value-type v)))
+
+(def ^:private by-name-types #{:db.type/value :db.type/cardinality :db.type/unique :db.type/any :db.type/id
+                               :db.type.install/attribute :db.type.install/_attribute})
+
 (defn suiting-form
   "`v` as attribute `a-ident` holds it, or nil if it does not suit the attribute's
    declaration. Limits and predicates are not checked: they hold for what is
-   written after them."
+   written after them. Nor are the slots of a composite tuple, see
+   `recorded-value`."
   [schema a-ident v]
-  (let [{:db/keys [valueType tupleType tupleTypes] :db.secondary/keys [only]} (get schema a-ident)]
+  (let [{:db/keys [tupleType tupleTypes tupleAttrs] :db.secondary/keys [only]} (get schema a-ident)
+        value-type (declared-type a-ident schema)]
     (cond
       ;; the index has a hash instead
-      (and only (string? v))     v
-      (or (nil? valueType) (contains? implicit-schema-spec a-ident))
+      (and only (string? v) (parse-uuid v)) v
+      (or (nil? value-type) (by-name-types value-type) (= :db.secondary/attrs a-ident) tupleAttrs)
       (stored-form schema a-ident v)
-      (= :db.type/ref valueType) (when (int? v) v)
-      (not= :db.type/tuple valueType) (conform-value valueType v)
-      (not (vector? v))          nil
-      (or tupleType tupleTypes)  (when-let [types (slot-types (get schema a-ident) (count v))]
-                                   (let [slots (mapv conform-value types v)]
-                                     (when (every? some? slots) slots)))
-      :else                      (stored-form schema a-ident v))))
+      (not= :db.type/tuple value-type) (suits value-type v)
+      (not (vector? v))                nil
+      (or tupleType tupleTypes)
+      (when-let [types (when (or tupleTypes (<= (count v) 8)) (slot-types (get schema a-ident) (count v)))]
+        (let [slots (mapv (fn [t x]
+                            ;; a transaction takes a name there too, as it is
+                            (if (and (= :db.type/ref t) (not (int? x))) (conform-value t x) (suits t x)))
+                          types v)]
+          (when (every? some? slots) slots)))
+      :else                            (stored-form schema a-ident v))))
 
 (defn unsuited!
   "Refuse `v`, recorded in a datom or dump."
@@ -441,9 +457,15 @@
                     {:error :transact/schema :attribute a-ident :value v :db/valueType value-type}))))
 
 (defn recorded-value
-  "`suiting-form` of a value recorded in a datom or dump. Throws if there is none."
+  "`suiting-form` of a value recorded in a datom or dump. Throws if there is none.
+   The slots of a composite tuple are nil or values of its components."
   [schema a-ident v]
-  (let [stored (suiting-form schema a-ident v)]
+  (let [components (:db/tupleAttrs (get schema a-ident))
+        stored (if components
+                 (when (and (vector? v) (= (count v) (count components)))
+                   (let [slots (mapv (fn [component x] (when (some? x) (suiting-form schema component x))) components v)]
+                     (when (every? true? (map (fn [x slot] (= (nil? x) (nil? slot))) v slots)) slots)))
+                 (suiting-form schema a-ident v))]
     (if (nil? stored) (unsuited! schema a-ident v) stored)))
 
 (defn instant? [db ^Datom datom schema]
@@ -706,7 +728,9 @@
           ;; an attribute in use without a type declares one; an open database
           ;; can have used it earlier in the same transaction
           (and (or transition? (not closed?))
-               (:db/valueType new) (nil? (:db/valueType old)))
+               (or (and (:db/valueType new) (nil? (:db/valueType old)))
+                   (some (fn [k] (and (get new k) (nil? (get old k))))
+                         [:db/tupleAttrs :db/tupleType :db/tupleTypes])))
           (conj :typed?)
 
           ;; tuple definition change invalidates existing tuple values

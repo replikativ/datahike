@@ -1247,18 +1247,6 @@
                            :timeline entries})))
         (assoc record 1 ident)))))
 
-(defn- renamed-attribute
-  "`[entity final-name]` of the renamed attribute that `record` names as
-   `resolve-attr-refs` does, by the name in force at its transaction; else nil.
-   `names` are all names in `timeline`."
-  [timeline names [_ a _ t op]]
-  (when (contains? names a)
-    (some (fn [[e entries]]
-            (when (= a (or (when (and (false? op) (number? t)) (mman/ident-at timeline e (dec t)))
-                           (mman/ident-at timeline e t)))
-              [e (second (last entries))]))
-          timeline)))
-
 (defn- user-datom-count
   "Count user-transaction datoms (tx > tx0), i.e. everything an export writes. With
    `history?` the full temporal set is enumerated, matching a :history? true dump."
@@ -3434,8 +3422,8 @@
                     ;; A schema goes by final names, and an old name may be
                     ;; another attribute's by then
                     timeline (:ident-timeline source-meta)
-                    renamed  (partial renamed-attribute timeline
-                                      (into #{} (comp (mapcat val) (map second)) timeline))
+                    names    (ids/timeline-names timeline)
+                    renamed  (fn [[_ a _ t op]] (ids/renamed-attribute timeline names a t op))
                     txs      (tx-counter)
                     mapping  (cond
                                caller-mapping {:eids caller-mapping :tids dbids/source-tx}
@@ -3466,25 +3454,42 @@
                     ;; `[acc v']`, the value of a record as attribute `a` stores
                     ;; it. An open database can have values from before the type
                     ;; was declared, which are kept as they were. If the type
-                    ;; does not store them so, they have to end, which takes
-                    ;; them out of `:unfit`. `:typed` has the transactions that
-                    ;; declared a type, by attribute: a source has its schema
-                    ;; records first, or each where it takes effect.
+                    ;; does not store them so, they have to end before it is
+                    ;; declared. A source has its records in any order, so that
+                    ;; is decided at the end (`outlived`): `:typed` has the
+                    ;; transactions that declared a type, by attribute, and
+                    ;; `:odd` what happened to such values.
+                    typed-before? (fn [ident] (some? (ds/declared-type ident (dbi/-schema db0))))
                     fit (fn [acc a [e ident v t op :as r]]
                           (let [since  (get (:typed acc) a)
-                                typed? (or (and since (if op (>= t since) (> t since)))
-                                           (some? (ds/declared-type ident (dbi/-schema db0))))
-                                stored (if op
-                                         (ds/suiting-form source-schema ident v)
-                                         (ds/stored-form source-schema ident v))
-                                k      #(vector e ident (value/value-key v))]
-                            (if (and op (not (and typed? (some? stored)))
-                                     (not (and (some? stored) (value/written-alike? stored v))))
-                              [(assoc-in acc [:unfit (k)] [a r]) v]
-                              ;; a later record of the same value ends it, or writes it anew
-                              (let [unfit? (and (seq (:unfit acc)) (contains? (:unfit acc) (k)))]
-                                [(if unfit? (update acc :unfit dissoc (k)) acc)
-                                 (if (and typed? (some? stored) (or op (not unfit?))) stored v)]))))
+                                typed? (or (and since (if op (>= t since) (> t since))) (typed-before? ident))
+                                suits  (ds/suiting-form source-schema ident v)
+                                stored (if (or op (some? suits)) suits (ds/stored-form source-schema ident v))
+                                odd?   (not (and (some? suits) (or typed? (value/written-alike? suits v))))
+                                k      (when (or odd? (seq (:odd acc))) [e ident (value/value-key v)])
+                                event  (cond (and odd? op)                         :begins
+                                             (or odd? (contains? (:odd acc) k))    :ends)]
+                            [(cond-> acc
+                               (and k event)
+                               (update-in [:odd k] (fn [o] (-> (or o {:attribute a :record r})
+                                                               (update :events (fnil conj []) [t event])))))
+                             (if (and typed? (some? stored)) stored v)]))
+                    ;; a record of a value that was there when a type was declared
+                    ;; that does not store it, or that was written later
+                    outlived
+                    (fn [state]
+                      (some (fn [{:keys [attribute record events]}]
+                              (let [a     (get (:named state) attribute attribute)
+                                    since (if (typed-before? (nth record 1)) 0 (get (:typed state) a))]
+                                (when (and since
+                                           (some (fn [[t event]]
+                                                   (and (= :begins event)
+                                                        (or (>= t since)
+                                                            (not-any? (fn [[end event]] (and (= :ends event) (< t end) (<= end since)))
+                                                                      events))))
+                                                 events))
+                                  record)))
+                            (vals (:odd state))))
                     sids     (system-ids db0 (:system-idents source-meta))
                     tuple-slots (memoize #(ids/tuple-ref-slots source-schema %))
                     not-installed!
@@ -3516,10 +3521,10 @@
                             ;; ref elements the same.
                             (update :allocator
                                     (fn [alloc]
-                                      (cond-> (reduce dbids/advance alloc
+                                      (cond-> (reduce dbids/advance-ref alloc
                                                       (some-> (tuple-slots ident) (ids/tuple-refs v)))
                                         true (dbids/advance e)
-                                        (and (ref? ident) (number? v)) (dbids/advance v)
+                                        (and (ref? ident) (number? v)) (dbids/advance-ref v)
                                         true (dbids/advance t)
                                         true (update :max-tx max t))))
                             (cond-> (and op (= :db/valueType ident))
@@ -3637,9 +3642,9 @@
                                                                             " this database does not have it.")
                                                                        {:error :import/unknown-system-entity
                                                                         :value v :attribute ident :data record})))
-                                                   ;; or by name
-                                                   (and (keyword? v) (dbu/system-attrib-ref? db0 ident))
-                                                   (or (get attr-id v)
+                                                   ;; or by name, as a reference to one of them is too
+                                                   (and (keyword? v) (or (dbu/system-attrib-ref? db0 ident) (ref? ident)))
+                                                   (or (get (:ident-ref-map db0) v)
                                                        (throw (ex-info (str "The dump refers to system entity " v
                                                                             ", which this database does not have.")
                                                                        {:error :import/unknown-system-entity :ident v})))
@@ -3653,9 +3658,7 @@
                                     :allocator (cond-> (select-keys db0 dbids/allocator-keys)
                                                  (not= :allocate (:eids opts))
                                                  (dbids/above (:counters source-meta)))}))
-                    _        (when-let [r (some (fn [[a r]] (when (contains? (:typed state) (get (:named state) a a)) r))
-                                                (vals (:unfit state)))]
-                               (unsuited! source-schema r))
+                    _        (some->> (outlived state) (unsuited! source-schema))
                     state    (install-unnamed state)
                     ;; flushes the tail chunk; the files are the spool
                     spool-files ((:close! spool))

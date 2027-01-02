@@ -1569,11 +1569,9 @@
               (check-id! db (pa/await (dbu/entid-strict db v #?@(:cljs [nil opts]))) false ent)
               v)
           _ (when (= :db/formerIdents a-ident) (check-former-ident! db e v))
-          ;; An entity without datoms of its own is one too, and no new entity may
-          ;; get its id. A transaction to come may be named in advance.
           report (if-let [refs (cond (dbu/ref? db a-ident) [v]
                                      (dbu/tuple? db a)     (not-empty (mids/tuple-refs (mids/tuple-ref-slots (dbi/-schema db) a-ident) v)))]
-                   (update report :db-after #(reduce ids/advance % (remove ids/tx? refs)))
+                   (update report :db-after #(reduce ids/advance-ref % refs))
                    report)
           db (:db-after report)
           new-datom (datom e a v tx)
@@ -2710,24 +2708,50 @@
   "A datom of the attribute whose value is not what an attribute of
    `value-type` stores, or nil. Only what is current counts, so a user can convert
    the values and then declare the type. Except for a type whose values name
-   other things: an import or a garbage collector goes by it in the past too."
-  [db ident value-type #?@(:cljs [opts])]
+   other things: an import or a garbage collector goes by it in the past too.
+
+   `before` is the database at the start of the transaction. An id that was not
+   allocated then can be that of an entity which the transaction creates."
+  [before db ident value-type #?@(:cljs [opts])]
   (async+sync
    #?(:clj true :cljs (nil? opts))
-   (let [step (fn [_ ^Datom d]
+   (let [a-ident (dbu/attr-ident db ident)
+         slots (mids/tuple-ref-slots (dbi/-schema db) a-ident)
+         step (fn [_ ^Datom d]
                 (async+sync
                  #?(:clj true :cljs (nil? opts))
                  (let [v (.-v d)
-                       stored (if (= :db.type/ref value-type)
-                                (when (and (int? v) (ids/passed? db v) (not (reserved-id? db v false))) v)
-                                (ds/suiting-form (dbi/-schema db) (dbu/attr-ident db ident) v))]
-                   (when-not (and (some? stored) (value/same? stored v) (value/written-alike? stored v))
+                       stored (ds/suiting-form (dbi/-schema db) a-ident v)
+                       known? (let [counted (if (<= (datom-tx d) (long (:max-tx before))) before db)]
+                                (fn [id] (and (ids/passed? counted id) (not (reserved-id? db id false)))))]
+                   (when-not (and (some? stored) (value/same? stored v) (value/written-alike? stored v)
+                                  (or (not= :db.type/ref value-type) (known? v))
+                                  (or (nil? slots) (every? known? (mids/tuple-refs slots v))))
                      (reduced d)))))]
      (or (pa/await (reduce-schema-rows step nil (pa/await (schema-attr-current-datoms db ident #?@(:cljs [opts])))
                                        #?@(:cljs [opts])))
          (when (or (#{:db.type/ref :db.type/tuple} value-type) (ds/key-bearing-value-types value-type))
            (pa/await (reduce-schema-rows step nil (pa/await (schema-attr-history-datoms db ident #?@(:cljs [opts])))
                                          #?@(:cljs [opts]))))))))
+
+(defn- underived-datom
+  "A current datom of the composite tuple `ident` whose value is not that of its
+   `components`, or nil."
+  [db ident components #?@(:cljs [opts])]
+  (async+sync
+   #?(:clj true :cljs (nil? opts))
+   (let [ids (mapv #(get (:ident-ref-map db) %) components)]
+     (pa/await
+      (reduce-schema-rows
+       (fn [_ ^Datom d]
+         (async+sync
+          #?(:clj true :cljs (nil? opts))
+          (loop [[a & more :as left] ids, derived []]
+            (if (seq left)
+              (let [^Datom component (when a (pa/await (first-eav db (.-e d) a nil #?@(:cljs [opts]))))]
+                (recur more (conj derived (when component (.-v component)))))
+              (when-not (value/same? derived (.-v d)) (reduced d))))))
+       nil (pa/await (schema-attr-current-datoms db ident #?@(:cljs [opts]))) #?@(:cljs [opts]))))))
 
 (defn- validate-unique-avet!
   "Compare adjacent current values in the completed AVET, retaining a
@@ -3136,11 +3160,12 @@
                             {:error :transact/schema :attribute ident
                              :old old-entry :new new-entry}))
                (when (contains? data-checks :typed?)
-                 (when (and (:db/tupleAttrs new-entry) (pa/await (schema-data? db-before k false #?@(:cljs [opts]))))
-                   (log/raise (str "Cannot declare " ident " as a composite tuple, whose values Datahike derives:"
-                                   " it has values already.")
-                              {:error :transact/schema :attribute ident}))
-                 (when-let [^Datom d (pa/await (untyped-datom db-after k (:db/valueType new-entry) #?@(:cljs [opts])))]
+                 (when-let [^Datom d (and (:db/tupleAttrs new-entry)
+                                          (pa/await (underived-datom db-after k (:db/tupleAttrs new-entry) #?@(:cljs [opts]))))]
+                   (log/raise (str "Cannot declare " ident " as a composite tuple, whose values Datahike derives: entity "
+                                   (.-e d) " has the value " (pr-str (.-v d)) ".")
+                              {:error :transact/schema :attribute ident :entity-id (.-e d) :value (.-v d)}))
+                 (when-let [^Datom d (pa/await (untyped-datom db-before db-after k (:db/valueType new-entry) #?@(:cljs [opts])))]
                    (log/raise (str "Cannot declare " ident " as " (:db/valueType new-entry) ": entity " (.-e d)
                                    " has the value " (pr-str (.-v d)) ".")
                               {:error :transact/schema :attribute ident :entity-id (.-e d) :value (.-v d)})))
@@ -3513,13 +3538,12 @@
 
 (defn- check-late-types!
   "An attribute of an open database can get its type after it was used. Its
-   current values have to be of that type at the end of the batch, which holds
-   whole transactions."
+   current values have to be of that type at the end of the transaction."
   [{db :db-after :as report}]
   (doseq [id (::typed-now report)]
     (let [ident (dbi/-ident-for db id)
           value-type (:db/valueType (dbu/attr-schema db ident))]
-      (when-let [^Datom d (and value-type (untyped-datom db ident value-type))]
+      (when-let [^Datom d (and value-type (untyped-datom db db ident value-type))]
         (ds/unsuited! (dbi/-schema db) ident (.-v d)))))
   report)
 
@@ -3627,7 +3651,7 @@
       ;; `max-tx`-identical to its source, which is what the index-build path
       ;; already produced.
       (-> (check-late-types! report)
-          (dissoc ::as-given ::typed-now)
+          (dissoc ::as-given ::typed-now ::typed-at)
           (assoc :migration (dissoc migration-state ::schema-eids ::declares))
           (update :db-after db/db-persistent!)
           (update :db-after finalize-secondary-indices)
@@ -3643,7 +3667,7 @@
             ;; restore that moved ids left the tuple naming whatever entity held
             ;; the source's number. Composite tuples are not re-derived by this
             ;; path, so they need it too.
-            position (when (dbu/open? db) (get (:id-positions migration-state) a-ident))
+            position (when (dbu/open? db) (mids/id-position (:id-positions migration-state) a-ident t op))
             ref? (or (dbu/ref? db a) (and (true? position) (int? v)))
             slots (if (contains? (dbi/-attrs-by db :db.type/tuple) a-ident)
                     (mids/tuple-ref-slots (dbi/-schema db) a-ident)
@@ -3660,6 +3684,10 @@
                          (ids/next-schema-id db)
                          (ids/next-eid db)))]
         (cond
+          ;; the transaction that declared a type is over
+          (and (::typed-now report) (not= t (::typed-at report)))
+          (recur (dissoc (check-late-types! report) ::typed-now) es migration-state)
+
           (= :db.install/attribute a-ident)
           (recur report entities migration-state)
 
@@ -3783,7 +3811,7 @@
                 upsert? (and (not (dbu/multival? db a-ident))
                              op)
                 _ (when (and op (dbu/open? db) (#{:db/valueType :db/tupleTypes} a-ident)
-                             (not (contains? (:id-positions migration-state) (dbi/-ident-for db (.-e new-datom)))))
+                             (nil? (mids/id-position (:id-positions migration-state) (dbi/-ident-for db (.-e new-datom)) t op)))
                     (let [x (.-v new-datom)]
                       (cond
                         (= x (get (:ident-ref-map db) :db.type/ref))
@@ -3801,11 +3829,11 @@
                      ;; A ref may name an entity without datoms of its own; its
                      ;; id must not go to a new one. The bulk path does the same.
                      (and ref? (number? (.-v new-datom)))
-                     (update :db-after ids/advance (.-v new-datom))
+                     (update :db-after ids/advance-ref (.-v new-datom))
                      slots
-                     (update :db-after #(reduce ids/advance % (mids/tuple-refs slots (.-v new-datom))))
+                     (update :db-after #(reduce ids/advance-ref % (mids/tuple-refs slots (.-v new-datom))))
                      (and op (= :db/valueType a-ident) (dbu/open? db))
-                     (update ::typed-now (fnil conj #{}) (.-e new-datom))
+                     (-> (update ::typed-now (fnil conj #{}) (.-e new-datom)) (assoc ::typed-at t))
                      (contains? #{:db/index :db/unique :db/valueType} a-ident)
                      (update :db-after follow-index-setting (:db-after report) (.-e new-datom)))
                    entities

@@ -30,6 +30,7 @@
             [datahike.migrate.cbor :as mcbor]
             [datahike.migrate.compress :as mz]
             [datahike.migrate.history :as mh]
+            [datahike.migrate.ids :as mids]
             [datahike.migrate.store :as mstore]
             [clojure.edn :as edn]
             #?(:clj [datahike.tools :as dt])))
@@ -233,13 +234,7 @@
             dm))
         dm))))
 
-(defn ident-at
-  "The ident attribute-entity `e` carried at time `t`, or nil when `timeline` does
-   not cover `e` (which means the name never changed — the caller`s current
-   resolution is already right)."
-  [timeline e t]
-  (when-let [entries (get timeline e)]
-    (second (last (take-while (fn [[t0 _]] (<= (long t0) (long t))) entries)))))
+(def ident-at mids/ident-at)
 
 ;; ---------------------------------------------------------------------------
 ;; the records a dump contains

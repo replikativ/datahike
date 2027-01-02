@@ -69,6 +69,7 @@
                         [:find ?n :where [?e :name ?n] (or [?e :age 30] [?e :friend :color/red])]
                         [:find ?n ?a :where [?e :name ?n] [(get-else $ ?e :age 0) ?a]]
                         [:find ?n :where [?e :name ?n] [(missing? $ ?e :age)]]
+                        [:find ?n :where [(get-else $ :color/red :db/ident :none) ?n]]
                         [:find (pull ?e [:age]) . :where [?e :name "Ben"]]
                         [:find ?v ?tx ?op :where [_ :age ?v ?tx ?op]]]
                 off? [false true]]
@@ -225,7 +226,14 @@
 (deftest init-db-knows-earlier-names
   (let [data (db/init-db [(dd/datom e1 :a 1) (dd/datom e2 :b 2)] {:b {:db/valueType :db.type/long :db/formerIdents [:a]}})]
     (is (= #{[e1 1] [e2 2]} (d/q '[:find ?e ?v :where [?e :b ?v]] data) (d/q '[:find ?e ?v :where [?e :a ?v]] data)))
-    (is (= 1 (count (d/schema data))))))
+    (is (= 1 (count (d/schema data)))))
+  (testing "also from datoms"
+    (doseq [[ident former] [[:db/ident :db/formerIdents] [10 161]]]
+      (let [data (db/init-db [(dd/datom 3001 ident :now) (dd/datom 3001 former :before)])]
+        (is (= [3001 3001 [:before]] [(d/entid data :now) (d/entid data :before) (get-in (d/schema data) [:now :db/formerIdents])])))))
+  (testing "which belong to one entity"
+    (doseq [other [{:b {:db/formerIdents [:x]}} {:x {:db/valueType :db.type/long}}]]
+      (is (= :transact/schema (error #(db/init-db [] (merge {:a {:db/formerIdents [:x]}} other))))))))
 
 (deftest an-open-database-knows-earlier-names
   (let [data (-> (empty-db :open) (d/db-with [{:db/id e1 :n 1}]) (d/db-with [[:db/add :n :db/ident :m]]))

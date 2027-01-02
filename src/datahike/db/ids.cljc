@@ -85,6 +85,13 @@
 
       :else (unknown-partition! id))))
 
+(defn advance-ref
+  "`advance`, for an id that a value refers to. An entity without datoms of its own
+   is one too, and no new entity may get its id. But a transaction to come may be
+   named in advance."
+  [db id]
+  (if (tx? id) db (advance db id)))
+
 (defn passed?
   "Are the counters of `db` past `id`, so that no new entity can get it?"
   [db id]
