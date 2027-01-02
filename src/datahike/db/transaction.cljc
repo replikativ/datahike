@@ -2537,7 +2537,8 @@
                  previous (or (get (:ref-ident-map (:db-after before)) e) (get (:ref-ident-map start) e))
                  holder   (ident-owner start ident)
                  free     (fn [^Datom f] [:db/retract (.-e f) :db/formerIdents (.-v f)])
-                 taken    (pa/await (dbi/datoms db :avet [:db/formerIdents ident] #?@(:cljs [opts])))
+                 taken    (when (contains? (:ident-ref-map (:db-after before)) ident)
+                            (pa/await (dbi/datoms db :avet [:db/formerIdents ident] #?@(:cljs [opts]))))
                  passed-on (when (and previous (not= previous ident) (nil? (ident-owner db previous)))
                              (pa/await (dbi/datoms db :avet [:db/formerIdents previous] #?@(:cljs [opts]))))]
              (when-let [[id] (and holder (not= e holder) (first (definitions-naming db ident)))]
@@ -3409,8 +3410,9 @@
                 (recur (update report ::deferred-ensure (fnil conj []) entity) entities)
 
                 :else
-                (let [[new-report new-entities] (pa/await (apply-db-op db report entity #?@(:cljs [opts])))]
-                  (recur new-report (concat (pa/await (naming-ops report new-report #?@(:cljs [opts]))) new-entities entities)))))
+                (let [[new-report new-entities] (pa/await (apply-db-op db report entity #?@(:cljs [opts])))
+                      naming (pa/await (naming-ops report new-report #?@(:cljs [opts])))]
+                  (recur new-report (concat (if naming (into naming new-entities) new-entities) entities)))))
 
             (datom? entity)
             (let [[e a v tx added] entity

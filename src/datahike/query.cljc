@@ -4200,8 +4200,8 @@
     :else false))
 
 (defn- canonical-attr-deps
-  "The attributes a query depends on, by current ident. A query may name an attribute by an alias (the old ident
-   kept by older databases after a rename) or by its entity id, while a write's modified
+  "The attributes a query depends on, by current ident. A query may name an
+   attribute by an earlier name or by its entity id, while a write's modified
    attributes are named by current ident (see `propagate-query-cache`
    callers); without this a write through the new name would not invalidate
    a query through the old one."
