@@ -189,6 +189,7 @@
             [datahike.test.specification-test]
             [datahike.test.transact-test]
             [datahike.test.tuples-test]
+            [datahike.test.entity-ids-test]
             [datahike.test.upsert-test]
             [datahike.test.validation-test]))
 
@@ -1296,5 +1297,6 @@
                'datahike.test.specification-test
                'datahike.test.transact-test
                'datahike.test.tuples-test
+               'datahike.test.entity-ids-test
                'datahike.test.upsert-test
                'datahike.test.validation-test))

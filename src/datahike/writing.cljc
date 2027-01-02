@@ -2872,6 +2872,13 @@
   ([old entities migration] (load-entities-migrating old entities migration nil))
   ([old entities migration cursor]
    (log/debug :datahike/load-entities-migrating {:entity-count (count entities)})
+   (when-let [expected (:expected-max-t migration)]
+     (when (not= (long expected) (long (:max-t old)))
+       (throw (ex-info (str "The database was written to during this import, which keeps the source's ids"
+                            " or moves them by a fixed distance. The two could have used the same ids, so the"
+                            " import stops. Let nothing else write while it runs, or use :eids :allocate.")
+                       {:error :import/concurrent-write
+                        :expected-max-t expected :max-t (:max-t old)}))))
    ;; A dump may put several source transactions in one import batch. If one of
    ;; those transactions declares a secondary index and a later one contains
    ;; :db.secondary/only values, applying the whole batch as one pure step would
@@ -2960,7 +2967,8 @@
               :tx-data tx-data
               :tempids tempids
               :tx-meta nil
-              :migration migration}))]
+              :migration (cond-> migration
+                           (:expected-max-t migration) (assoc :expected-max-t (:max-t db)))}))]
      (complete-db-update old report))))
 
 (def ^:private index-keys

@@ -439,7 +439,7 @@ Options:
 | `:xform` | — | a transducer over `[e a v t op]` records |
 | `:check-refs?` | `false` | report ref values naming an entity that holds no datoms |
 | `:merge?` | `false` | add this dump to a non-empty target (append-only) |
-| `:eids` | `:preserve`, with `:merge?` `:allocate` | how source ids bind to target ids |
+| `:eids` | `:preserve`, with `:merge?` `:allocate` | how source ids bind to target ids. Except under `:allocate` nothing else may write to the target during the import; it stops with `:import/concurrent-write` otherwise |
 | `:build-indexes?` | `false` | build a fresh database from sorted input — see below |
 | `:checksums` | `:require` | `:skip` imports **without** verifying chunk hashes, and warns |
 | `:sort-buffer` | 200k | records held in memory per sort run (`:build-indexes?`, and the sort of an unsorted history dump) |

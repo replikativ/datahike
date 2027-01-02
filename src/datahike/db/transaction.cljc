@@ -129,8 +129,15 @@
         (keep (fn [x]
                 (cond
                   (map? x) (when (schema-entity-map? x) (:db/id x))
-                  (and (vector? x) (ds/defines-schema-entity? (nth x 2 nil))) (nth x 1))))
+                  (and (sequential? x) (= :db/add (first x)) (ds/defines-schema-entity? (nth x 2 nil))) (nth x 1))))
         es))
+
+(defn- with-schema-tempids
+  "`report`, aware of the schema entities in `es`, more transaction data."
+  [report es]
+  (let [before (::schema-tempids report)]
+    (assoc report ::schema-tempids
+           (delay (into (schema-tempids es) (some-> before force))))))
 
 (defn- new-eid
   "An id for the new entity that `e`, a tempid or nil, stands for."
@@ -1224,6 +1231,10 @@
                                       (pa/await (with-datom db datom tx-meta
                                                   (if (or added? as-given?) ::not-looked-up removing)
                                                   as-given? #?@(:cljs [opts])))))
+                       ;; no later transaction may take the id of a recorded one
+                        (and (not as-given?) (not= (datom-tx datom) (current-tx report))
+                             (ids/tx? (datom-tx datom)))
+                        (update :db-after ids/advance (datom-tx datom))
                         (and db-attr? (#{:db/ident :db/index :db/unique :db/valueType} a-ident))
                         (as-> r (pa/await (sync-new-attribute-index r db (.-e datom) #?@(:cljs [opts]))))
                         true (update-in [:tx-data] conj datom))]
@@ -1840,7 +1851,10 @@
     ;; but remembering that `tempid` will resolve to `upserted-eid`
     (let [tempids' (-> (:tempids report)
                        (assoc tempid upserted-eid))
-          report' (assoc initial-report :tempids tempids')]
+          ;; The tempids keep the ids they got, so those stay taken: a new
+          ;; entity would otherwise get the id of one of them.
+          report' (-> (assoc initial-report :tempids tempids')
+                      (update :db-after ids/above (:db-after report)))]
       (sec/abort-tracked-secondary-transients!)
       (transact-tx-data-internal report' es tx-options prepared #?@(:cljs [opts])))))
 
@@ -2410,16 +2424,17 @@
                           {:error :transact/syntax :operation op :tx-data op-vec})))
            tx-data #?(:clj (apply f db args)
                       :cljs (pa/await (txf/invoke f (cons db args) opts)))]
-       [report (if (and (seq tx-data) (seq (dbi/-attrs-by db :db.type/tuple)))
+       [(with-schema-tempids report tx-data)
+        (if (and (seq tx-data) (seq (dbi/-attrs-by db :db.type/tuple)))
                  ;; Preserve the existing single tuple flush for grouped
                  ;; callback edits. Only purges bypass ordinary tuple writes
                  ;; and require a boundary around their component cascade.
-                 (mapcat (fn [item]
-                           (if (and (sequential? item)
-                                    (#{:db/purge :db.purge/entity :db.purge/attribute} (first item)))
-                             [::flush-tuples item ::flush-tuples]
-                             [item])) tx-data)
-                 tx-data)]))))
+          (mapcat (fn [item]
+                    (if (and (sequential? item)
+                             (#{:db/purge :db.purge/entity :db.purge/attribute} (first item)))
+                      [::flush-tuples item ::flush-tuples]
+                      [item])) tx-data)
+          tx-data)]))))
 
 (defn apply-db-op
   #?(:cljs ([db report op-vec] (apply-db-op db report op-vec nil)))
@@ -3086,8 +3101,9 @@
                              (update :tx-meta moments->instants)
                            ;; marked again by the caller when finished
                              (update :db-after db/without-snapshot)
-                             (assoc-in [:db-after :max-t] (:max-t (ids/begin-tx db-before)))
-                             (assoc ::schema-tempids (delay (schema-tempids initial-es)))
+                             ;; a retry has taken more already
+                             (update-in [:db-after :max-t] max (:max-t (ids/begin-tx db-before)))
+                             (with-schema-tempids initial-es)
                              (update :db-after tracking/enroll (:track-dependencies tx-options))
                              (update :datahike/tx-ops #(or % #{}))
                              (update :tx-meta
@@ -3362,6 +3378,7 @@
                     ;; recorded data is stored as given, never netted
                     (assoc ::as-given true)
                     (update :datahike/tx-ops #(or % #{}))
+                    (update :db-after #(ids/above % (:source-counters (:migration initial-report))))
                     (update :db-after (comp db/db-transient db/without-snapshot)))
          es initial-es
          migration-state (assoc (:migration initial-report)
@@ -3448,10 +3465,19 @@
             (recur (update report :db-after take-tx tid)
                    es (assoc-in migration-state [:tids t] tid)))
 
+          ;; A transaction can describe another one: closing a valid-time window
+          ;; later does. The described one may not have come yet.
+          (and (ds/meta-attr? a-ident) (not= e t) (ids/source-tx? t e)
+               (nil? (migrated-eid migration-state t e)))
+          (let [tid (source-tid migration-state db e)]
+            (recur (update report :db-after take-tx tid)
+                   es (assoc-in migration-state [:tids e] tid)))
+
           ;; meta entity
           (ds/meta-attr? a-ident)
           (let [tid (get-in migration-state [:tids t])
-                new-datom (dd/datom tid a (recorded db a-ident v) tid op)]
+                described (if (and (not= e t) (ids/source-tx? t e)) (migrated-eid migration-state t e) tid)
+                new-datom (dd/datom described a (recorded db a-ident v) tid op)]
             (recur (transact-report report new-datom (not (dbu/multival? db a-ident)))
                    entities
                    ;; `:tids` already answers for `e` (`migrated-eid` reads it
@@ -3459,9 +3485,9 @@
                    ;; IS the id table (`:allocate`, a caller map). Under a computed
                    ;; mapping it went to `:allocated` instead — one entry per
                    ;; transaction, for nothing.
-                   (cond-> (assoc-in migration-state [:tids e] tid)
+                   (cond-> (assoc-in migration-state [:tids e] described)
                      (and (eid-table? migration-state) (not (:eid-delta migration-state)))
-                     (remember-eid e tid))))
+                     (remember-eid e described))))
 
           ;; ref not added yet
           (and (dbu/ref? db a) (nil? (migrated-eid migration-state t v)))
@@ -3531,6 +3557,12 @@
             ;; O(entities) table it exists to avoid: one `:allocated` entry per
             ;; source entity.
             (recur (cond-> (transact-report report new-datom upsert?)
+                     ;; A ref may name an entity without datoms of its own; its
+                     ;; id must not go to a new one. The bulk path does the same.
+                     (and (dbu/ref? db a) (number? (.-v new-datom)))
+                     (update :db-after ids/advance (.-v new-datom))
+                     slots
+                     (update :db-after #(reduce ids/advance % (mids/tuple-refs slots (.-v new-datom))))
                      (contains? #{:db/index :db/unique :db/valueType} a-ident)
                      (update :db-after follow-index-setting (:db-after report) (.-e new-datom)))
                    entities

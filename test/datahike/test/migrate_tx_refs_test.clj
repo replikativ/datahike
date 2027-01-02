@@ -133,3 +133,111 @@
                 (finally (teardown dst))))))
         (delete-tree tmp))
       (finally (teardown src)))))
+
+(defn- with-dump
+  "Export what `fill` transacts, and call `f` with the source and the dump."
+  [cfg fill f]
+  (let [cfg (merge {:store {:backend :memory :id (random-uuid)}
+                    :keep-history? true :schema-flexibility :write} cfg)
+        _ (d/create-database cfg)
+        src (d/connect cfg)
+        tmp (temp-dir)]
+    (try
+      (fill src)
+      (m/export-db @src (str tmp "/dump") {:history? (:keep-history? cfg)})
+      (f src (str tmp "/dump"))
+      (finally (teardown src) (delete-tree tmp)))))
+
+(defn- target [src]
+  (let [cfg (assoc (select-keys (:config @src) [:keep-history? :schema-flexibility])
+                   :store {:backend :memory :id (random-uuid)})]
+    (d/create-database cfg)
+    (d/connect cfg)))
+
+(def ^:private keyed
+  [{:db/ident :k :db/valueType :db.type/string
+    :db/cardinality :db.cardinality/one :db/unique :db.unique/identity}
+   {:db/ident :at :db/valueType :db.type/ref :db/cardinality :db.cardinality/one}])
+
+(deftest a-window-closed-later-is-restored
+  (let [closed #inst "2026-02-01"
+        window (fn [db] (d/q '[:find ?at ?k :where [?tx :db.valid/to ?at] [?e :k ?k ?tx]] db))]
+    (with-dump
+      {}
+      (fn [src]
+        (d/transact src keyed)
+        (let [tx (d/transact src {:tx-data [{:k "a"}] :tx-meta {:db.valid/from #inst "2026-01-01"}})]
+          (d/transact src [{:k "b"}])
+          (d/transact src [[:db/add (:max-tx (:db-after tx)) :db.valid/to closed]])))
+      (fn [src dir]
+        (is (= #{[closed "a"]} (window @src)) "precondition")
+        (doseq [opts [{} {:eids :allocate} {:build-indexes? true}]]
+          (testing opts
+            (let [dst (target src)]
+              (try
+                (m/import-db dst dir opts)
+                (is (= #{[closed "a"]} (window @dst)))
+                (finally (teardown dst))))))))))
+
+(deftest a-restore-gives-out-no-id-that-the-source-gave-out
+  ;; without history nothing in the dump tells of the last entities
+  (let [gone (atom nil)]
+    (with-dump
+      {:keep-history? false}
+      (fn [src]
+        (d/transact src keyed)
+        (d/transact src [{:k "a"}])
+        (d/transact src [{:k "b"} {:k "c"}])
+        (reset! gone (:db/id (d/entity @src [:k "c"])))
+        (d/transact src [[:db/retractEntity @gone]]))
+      (fn [src dir]
+        (doseq [opts [{} {:build-indexes? true} {:resume? true}]]
+          (testing opts
+            (let [dst (target src)]
+              (try
+                (m/import-db dst dir opts)
+                (is (= (select-keys @src [:max-t :max-schema-id]) (select-keys @dst [:max-t :max-schema-id])))
+                (d/transact dst [{:k "new"}])
+                (is (< @gone (:db/id (d/entity @dst [:k "new"]))))
+                (finally (teardown dst))))))))))
+
+(deftest an-id-that-only-a-ref-names-stays-taken
+  (let [named (+ 17592186044416 50)]
+    (doseq [opts [{} {:build-indexes? true}]]
+      (testing opts
+        (with-dump
+          {}
+          (fn [src] (d/transact src keyed) (d/transact src [{:k "a" :at named}]))
+          (fn [src _]
+            (let [dst (target src)
+                  tx (:max-tx @src)
+                  records [[2048 :db/ident :at tx true]
+                           [2048 :db/valueType :db.type/ref tx true]
+                           [2048 :db/cardinality :db.cardinality/one tx true]
+                           [17592186044418 :at named tx true]]]
+              (try
+                (m/import-source dst (m/records->chunk-src records)
+                                 (merge {:eids :preserve :verify? false
+                                         :schema {:at {:db/ident :at :db/valueType :db.type/ref
+                                                       :db/cardinality :db.cardinality/one}}} opts))
+                (is (= 50 (:max-t @dst)))
+                (finally (teardown dst))))))))))
+
+(deftest a-transaction-during-an-import-stops-it
+  (with-dump
+    {}
+    (fn [src] (d/transact src keyed) (dotimes [i 20] (d/transact src [{:k (str i)}])))
+    (fn [src dir]
+      (let [dst (target src)
+            other (promise)
+            error (try (m/import-db dst dir
+                                    {:batch-size 5
+                                     :progress-fn (fn [_]
+                                                    (when-not (realized? other)
+                                                      (deliver other (d/transact dst [{:k "other"}]))))})
+                       nil
+                       (catch Exception e (ex-data e)))]
+        (try
+          (is (= :import/concurrent-write (:cause-error error)))
+          (is (= 1 (count (filter #(= "other" (:v %)) (d/datoms @dst :eavt)))))
+          (finally (teardown dst)))))))

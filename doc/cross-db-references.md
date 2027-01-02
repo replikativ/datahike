@@ -57,10 +57,10 @@ query string (`?key=value&key=value`):
 dh://<db-id>/<attr>/<value>[?<temporal>]
 
 dh://96ae43a7-…/entity/uuid/08308437-…                    ; living
-dh://96ae43a7-…/S.Page/title/str:Roadmap?tx=536871113     ; record (as-of tx)
+dh://96ae43a7-…/S.Page/title/str:Roadmap?tx=13194139533513     ; record (as-of tx)
 dh://96ae43a7-…/entity/uuid/08308437-…?commit=1a2b…       ; record (exact commit)
 dh://96ae43a7-…/entity/uuid/08308437-…?branch=experiment  ; branch head
-dh://96ae43a7-…/entity/uuid/08308437-…?tx=536871113&valid=2026-06-01T00:00:00Z  ; bitemporal
+dh://96ae43a7-…/entity/uuid/08308437-…?tx=13194139533513&valid=2026-06-01T00:00:00Z  ; bitemporal
 ```
 
 A namespaced attr keeps its `/` as a literal path separator, so it reads
@@ -143,7 +143,7 @@ control, branch selection), so it is injected:
 (require '[datahike.reference :as ref])
 
 (ref/resolve-reference
-  (ref/parse "dh://96ae43a7-…/entity/uuid/08308437-…?tx=536871113")
+  (ref/parse "dh://96ae43a7-…/entity/uuid/08308437-…?tx=13194139533513")
   (fn [db-id {:keys [branch]}]
     (my-registry/connect db-id branch)))   ; conn, db value, or nil
 ;; => {:db <as-of db> :eid 387}   or nil (dangling)

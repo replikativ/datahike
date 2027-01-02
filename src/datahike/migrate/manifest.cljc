@@ -690,7 +690,12 @@
                                        :transformed?       (boolean (:xform opts))
                                        :entity-count       (ids/entity-count db)
                                        :tx-count           (:tx-count db)
-                                       :max-tx             (:max-tx db)}
+                                       :max-tx             (:max-tx db)
+                                       ;; A restore that keeps ids starts
+                                       ;; counting here. The ids of entities that
+                                       ;; are gone appear in no record.
+                                       :max-t              (:max-t db)
+                                       :max-schema-id      (:max-schema-id db)}
       ;; Whether this exporter sorted the records (`:sort?`). An importer sorts
       ;; a history written without it before replaying it.
       :sorted?                        (boolean (:sort? opts))

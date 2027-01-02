@@ -1896,10 +1896,14 @@
 
 (defn- max-tx-drift
   "How far transaction ids moved, nil where nothing says they should not have:
-   a source without a `:max-tx`, or a 0.8 dump, whose ids had another layout."
-  [db src-max-tx]
+   a source without a `:max-tx`, or a 0.8 dump, whose ids had another layout.
+
+   `moved` is the distance where the import computes them, and nil where it
+   allocates them. The last transactions may have left no record, so the two
+   databases' `:max-tx` do not tell."
+  [db src-max-tx moved]
   (when (and src-max-tx (not (dbids/legacy-tx? src-max-tx)))
-    (- (long (:max-tx db)) (long src-max-tx))))
+    (or moved (- (long (:max-tx db)) (long src-max-tx)))))
 
 (defn- id-delta
   "How far an import into `db` moves source ids, per partition, so that they
@@ -2005,6 +2009,7 @@
                      :else :unknown)
    :expected-count (:count (:semantic-digest manifest))
    :max-tx         (:max-tx (:stats manifest))
+   :counters       (dbids/source-counters (:stats manifest))
    ;; Present only for a dump that renamed an attribute; see
    ;; `manifest/ident-timeline`. A source that is not a dump has none, and
    ;; `resolve-attr-refs` is then a type check that never fires.
@@ -2506,7 +2511,18 @@
                          eid-delta (assoc :eid-delta eid-delta)
                          (and (= :preserve (:eids opts)) (attribute-refs? db))
                          (assoc :reserved-eids (dbi/-system-entities db))
-                         delta (assoc :tx-delta (:t delta))
+                         delta (assoc :tx-delta (:t delta)
+                                      :source-counters
+                                      (let [{:keys [max-t max-schema-id]} (:counters source-meta)]
+                                        (cond-> {}
+                                          max-t (assoc :max-t (+ (long max-t) (long (:t delta))))
+                                          max-schema-id
+                                          (assoc :max-schema-id (+ (long max-schema-id)
+                                                                   (long (:schema eid-delta 0)))))))
+                         ;; Ids are computed from the counters found here, so no
+                         ;; other transaction may move them during the import.
+                         ;; A resumable one compares its cursor instead.
+                         (and delta (not resumable?)) (assoc :expected-max-t (:max-t db))
                          ;; every id named by the mapping: what the importer
                          ;; would allocate for an unnamed one exists only in
                          ;; this process
@@ -2882,7 +2898,7 @@
       ;; source's. That is a meaningful claim about a RESTORE and a meaningless
       ;; one about a merge, where the target's numbering was never supposed to
       ;; match.
-          (when-let [drift (when-not (:merge? opts) (max-tx-drift @conn (:max-tx source-meta)))]
+          (when-let [drift (when-not (:merge? opts) (max-tx-drift @conn (:max-tx source-meta) (:t delta)))]
             (let [src-max-tx (:max-tx source-meta)]
               (when-not (zero? drift)
                 (warn! (str "[datahike.migrate] max-tx drifted by "
@@ -2918,7 +2934,7 @@
        ;; empty) and an operator should be told. nil when the dump records no
        ;; source max-tx.
                      :max-tx-drift (when-not (:merge? opts)
-                                     (max-tx-drift @conn (:max-tx source-meta)))
+                                     (max-tx-drift @conn (:max-tx source-meta) (:t delta)))
                      :merged?     (boolean (:merge? opts))
        ;; How many entity ids the import had to REMEMBER. Zero under `:offset` and
        ;; `:preserve`; `:allocate` accumulates one entry per source entity, and
@@ -3593,7 +3609,10 @@
                                     ;; AFTER remapping and already counts ref values,
                                     ;; so it is exact by construction and does not
                                     ;; scan the finished trees.
-                                    (assoc (:allocator state) :tx-count (tx-cardinality txs))
+                                    (assoc (cond-> (:allocator state)
+                                             (not= :allocate (:eids opts))
+                                             (dbids/above (:counters source-meta)))
+                                           :tx-count (tx-cardinality txs))
                                     {:hash    (:hash state)
                                      ;; inert: every index op takes it as
                                      ;; `_op-count`.
@@ -3686,7 +3705,7 @@
                          ;; is exactly the source's — none of the +1 the
                          ;; streaming import reports, because nothing bumps it on
                          ;; the way in.
-                         :max-tx-drift (max-tx-drift @conn (:max-tx source-meta))
+                         :max-tx-drift (max-tx-drift @conn (:max-tx source-meta) (when-not (= :allocate (:eids opts)) 0))
                          :merged?     false
                          ;; ZERO under `:preserve`, which is the point of it: the
                          ;; heap warning is about this number.
@@ -4073,12 +4092,15 @@
                              ids), :offset (e + delta, above the target's ids,
                              for a database known to be disjoint), or a
                              map/function of your own.
-                             :offset and :preserve are FUNCTIONS and so cost
+                             :offset and :preserve are computed and so cost
                              O(1) rather than the O(entities) map :allocate
                              builds — the memory ceiling the heap warning above
                              is about. Transaction ids are allocated under
                              :allocate. Otherwise they are the source's, moved
                              above the target's when it has data already.
+                             That needs the target to itself: a write by
+                             another during the import stops it
+                             (:import/concurrent-write).
                              See `eid-policy`.
      :build-indexes? false    BETA. Create the database by building its index
                              trees directly from the dump — sort it three times

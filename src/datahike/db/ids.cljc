@@ -45,7 +45,11 @@
 (defn next-tx
   "The id of the transaction that comes after database `db`."
   [db]
-  (t->tx (inc (long (:max-t db)))))
+  (let [tx (t->tx (inc (long (:max-t db))))]
+    (when (> (long tx) c/txmax)
+      (log/raise "This database has no transaction ids left: an entity id at the end of the range was used."
+                 {:error :entity-id/exhausted :max-t (:max-t db)}))
+    tx))
 
 (defn next-eid [db] (+ c/user0 (inc (long (:max-t db)))))
 
@@ -105,6 +109,17 @@
     (legacy-tx? id) (t->tx (- (long id) legacy-tx0))
     (tx? id) id))
 
+(defn source-counters
+  "The counters of the database a dump was made of, from the `stats` in its
+   manifest and in this layout. Keys that the dump does not tell are left out."
+  [{:keys [max-t max-schema-id max-eid max-tx]}]
+  (let [t (or max-t
+              (when (legacy-tx? max-tx)
+                (max (long (or max-eid 0)) (long (t-of (source-tx max-tx))))))]
+    (cond-> {}
+      t (assoc :max-t t)
+      max-schema-id (assoc :max-schema-id max-schema-id))))
+
 (defn source-eid
   "The entity id, in this layout, of `id` in a record of transaction `t`. An
    entity of a 0.8 database keeps its number."
@@ -128,5 +143,5 @@
   "`db` with its counters at or above those of `other`, so that it allocates no
    id that `other` has."
   [db other]
-  (reduce (fn [db k] (assoc db k (max (long (get db k)) (long (get other k)))))
+  (reduce (fn [db k] (assoc db k (max (long (get db k)) (long (get other k 0)))))
           db [:max-t :max-schema-id]))
