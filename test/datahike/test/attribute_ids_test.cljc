@@ -282,8 +282,7 @@
     (testing "a ref is indexed, also for what came before"
       (doseq [with-ref [(d/db-with db [[:db/add e :x (inc e)] ref])
                         (-> db (d/db-with [[:db/add e :x (inc e)]])
-                            (d/with {:tx-data [ref] :tx-options {:allow-index-backfill? true}})
-                            :db-after)]]
+                            (d/db-with [ref]))]]
         (is (= #{[e]} (d/q '[:find ?e :in $ ?o :where [?e :x ?o]] with-ref (inc e))))
         (is (= [e] (map :e (d/datoms with-ref :avet :x))))
         (is (empty? (d/datoms (d/db-with with-ref [[:db/retractEntity (inc e)]]) :aevt :x))

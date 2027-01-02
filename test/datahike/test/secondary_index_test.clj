@@ -324,6 +324,15 @@
 
 (deftest an-indexed-attribute-keeps-its-name
   (testing "a secondary index stores its rows under the names of its attributes"
+    (sec/register-index-type!
+     :test/dummy (fn [config _]
+                   (reify sec/ISecondaryIndex
+                     (-search [_ _ _] nil)
+                     (-estimate [_ _] 0)
+                     (-can-order? [_ _ _] false)
+                     (-slice-ordered [_ _ _ _ _ _] nil)
+                     (-indexed-attrs [_] (:attrs config))
+                     (-transact [this _] this))))
     (let [db (-> (db/empty-db nil {:schema-flexibility :read})
                  (d/db-with [{:doc/title "a" :doc/note "b"}
                              {:db/ident :idx/title :db.secondary/type :test/dummy :db.secondary/attrs [:doc/title]}]))

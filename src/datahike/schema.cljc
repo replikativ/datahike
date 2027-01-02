@@ -675,11 +675,10 @@
           ;; enabling :db/index retroactively — AVET was not populated for
           ;; existing datoms; request the end-of-transaction backfill
           ;; migration (transaction/backfill-enabled-indices) instead of
-          ;; requiring an unused attribute.
-          (and transition? (some? new-entry)
-               (or (and (changed? :db/index) (:db/index new))
-                   ;; a ref is always indexed
-                   (and (changed? :db/valueType) (= :db.type/ref (:db/valueType new)))))
+          ;; requiring an unused attribute. A ref is indexed as well, but only
+          ;; an open database gets here with data, and its first declaration
+          ;; needs no permission.
+          (and transition? (some? new-entry) (changed? :db/index) (:db/index new))
           (conj :index-backfill)
 
           ;; many→one with entities holding multiple values leaves state that
