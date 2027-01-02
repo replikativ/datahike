@@ -9,7 +9,7 @@ When something is added, it's typically marked *Experimental*. When the API cont
 - **A `get-else` waits for a filter on its entity** — in a branch of an `or` or a rule such
   as `(and [(not= ?parent :none)] [(get-else $ ?parent :name "") ?name])` the lookup ran
   first and stopped the query with "Bad format for entity-id in pattern".
-  (0.8.NNNN, [#TODO])
+  (0.8.NNNN, [#1365])
 
 - **A database with `:fuse-index-roots?` can be sent to another process** — over Kabel it
   arrived without the index roots that are kept in the commit record, and reading it
